@@ -6,13 +6,124 @@ import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
 type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
-type WorkflowJob = { outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
+type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
   jobs?: Record<string, WorkflowJob>;
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
+
+test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const selector = jobs.changes?.['runs-on'] ?? '';
+  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'signed-release-http', 'web', 'web-browser', 'web-e2e'];
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
+  for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
+  const isolated = (environment: string, status: string) => runInNewContext(
+    jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
+  );
+  assert.equal(isolated('self-hosted', 'success'), 'true');
+  assert.equal(isolated('github-hosted', 'success'), 'false');
+  assert.equal(isolated('self-hosted', 'failure'), 'false');
+  const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs['api-contract']!['runs-on']!.slice(3, -2), {
+    needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
+  });
+  assert.equal(downstream('true'), 'k3s-staging-runner');
+  assert.equal(downstream('true', 'other'), 'ubuntu-latest');
+  assert.equal(downstream('false'), 'ubuntu-latest');
+  assert.equal(downstream(), 'ubuntu-latest');
+  for (const key of ['migration-smoke', 'rust-suite', 'signed-host-contracts']) {
+    const job = jobs[key] as WorkflowJob & { services: { postgres: { image: string } } };
+    assert.equal(job.steps?.find(step => step.uses === './.github/actions/local-postgres')?.if, "runner.environment == 'self-hosted'");
+    for (const [value, trigger] of [['true', 'author'], ['true', 'other'], ['false', 'author']] as const) {
+      const image = runInNewContext(job.services.postgres.image.slice(3, -2), {
+        needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
+      });
+      assert.equal(image, downstream(value, trigger) === 'ubuntu-latest' ? 'postgres:16-alpine' : '');
+    }
+  }
+  const repo = 'memeloop-online/memeloop-token-center';
+  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
+    runInNewContext(selector.slice(3, -2), { github: {
+      event_name: event, ref, repository, actor: 'author', triggering_actor: trigger,
+      event: { sender: { type: sender }, pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
+    } });
+  const master = 'refs/heads/master';
+  const pr = 'refs/pull/1/merge';
+  assert.equal(runner('push', master), 'k3s-staging-runner');
+  assert.equal(runner('workflow_dispatch', master), 'k3s-staging-runner');
+  assert.equal(runner('pull_request', pr), 'k3s-staging-runner');
+  assert.equal(runner('pull_request', pr, 'external/fork'), 'ubuntu-latest');
+  assert.equal(runner('pull_request', pr, repo, 'Bot'), 'ubuntu-latest');
+  assert.equal(runner('pull_request', pr, repo, 'User', repo, 'Bot'), 'ubuntu-latest');
+  assert.equal(runner('pull_request', pr, repo, 'User', repo, 'User', 'other'), 'ubuntu-latest');
+  assert.equal(runner('pull_request_target', master), 'ubuntu-latest');
+  assert.equal(runner('push', 'refs/tags/v1.0.0'), 'ubuntu-latest');
+  assert.equal(runner('workflow_dispatch', 'refs/heads/other'), 'ubuntu-latest');
+  assert.equal(runner('push', master, repo, 'User', 'external/fork'), 'ubuntu-latest');
+  const aggregate = (cancelled: boolean, enabled: boolean) => runInNewContext(jobs.web?.if ?? '', {
+    always: () => true, cancelled: () => cancelled, needs: { changes: { outputs: { web: String(enabled) } } },
+  });
+  assert.equal(aggregate(false, true), true);
+  assert.equal(aggregate(true, true), false);
+  assert.equal(aggregate(false, false), false);
+  const browser = jobs['web-browser']!;
+  assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-shard-${{ matrix.shard }}-${{ github.sha }}');
+  const uploads = browser.steps!.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0]?.with?.name, '${{ env.BROWSER_EVIDENCE_ARTIFACT }}');
+  assert.equal(uploads[0]?.with?.path, 'web/e2e-artifacts/');
+  assert.equal(uploads[0]?.with?.['retention-days'], 14);
+  assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
+  for (const step of jobs.web!.steps!) {
+    assert.equal(step.uses, undefined, 'Web gate must not download or re-upload shard evidence');
+    assert.equal(runInNewContext(step.if!.slice(3, -2), {
+      cancelled: () => true,
+    }), false, `${step.name} must stop on cancellation`);
+  }
+});
+
+test('both signed fixture lanes verify the installer and preserve one signature policy', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  for (const key of ['signed-host-contracts', 'signed-release-http']) {
+    const job = jobs[key]!;
+    assert.match(job.env!.MTC_FIXTURE_INSTALLER!, /@sha256:[0-9a-f]{64}$/);
+    assert.match(job.env!.MTC_FIXTURE_INSTALLER_REVISION!, /^[0-9a-f]{40}$/);
+    const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
+    const install = job.steps!.findIndex(step => step.uses === './.github/actions/install-signed-host-fixture');
+    assert.ok(setup >= 0 && install > setup);
+  }
+  const prepare = read('.github/actions/prepare-signed-host/action.yml');
+  assert.match(prepare, /sha256sum --check --strict[\s\S]*crane config[\s\S]*org\.opencontainers\.image\.revision[\s\S]*crane export[\s\S]*--mtc-cosign-runtime-check/);
+  const install = read('.github/actions/install-signed-host-fixture/action.yml');
+  assert.equal(occurrences(install, '--cosign-certificate-identity'), 1);
+  assert.equal(occurrences(install, '--cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com'), 1);
+  assert.equal(occurrences(install, '--allowed-source "$FIXTURE_SOURCE"'), 1);
+});
+
+test('real object storage runs once and partitioned tests keep their full proxy coverage', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const suite = jobs['rust-suite']!;
+  const lanes = suite.strategy!.matrix!.include! as { name: string; args?: string }[];
+  assert.deepEqual(lanes.map(lane => lane.name), ['suite-1', 'suite-2', 'suite-3', 'suite-4', 'cucumber']);
+  for (const [index, lane] of lanes.slice(0, 4).entries()) {
+    assert.equal(lane.args, `--partition hash:${index + 1}/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'`);
+  }
+  assert.equal(jobs['network-proxy-contracts'], undefined);
+  assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
+  const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
+  assert.equal(storage.length, 2);
+  for (const step of storage) {
+    assert.equal(step.if, "matrix.name == 'cucumber'");
+    assert.match(step.run!, /\/opt\/gha-fixtures\//);
+    assert.match(step.run!, /sha256sum --check --strict/);
+  }
+  const run = suite.steps!.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
+  assert.match(run, /cargo test --locked --all-features --test archive_s3/);
+  assert.match(run, /cargo test --locked --all-features --test cucumber/);
+  assert.match(run, /cargo nextest run --locked --all-targets --all-features/);
+});
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
   const action = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02';
@@ -190,9 +301,13 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(verification, /container=\$\(docker create "\$IMAGE"\)/);
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
-  for (const jobName of ['repository-security', 'dependency-security', 'api-contract', 'packaging']) {
-    assert.equal(parsed.jobs?.[jobName]?.if, undefined, `${jobName} must remain unconditional`);
+  assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
+  for (const jobName of ['repository-security', 'dependency-security', 'api-contract']) {
+    assert.equal(parsed.jobs?.[jobName]?.needs, 'changes');
+    assert.equal(parsed.jobs?.[jobName]?.if, '${{ !cancelled() }}', `${jobName} must run even if scope detection fails`);
   }
+  const deny = parsed.jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
+  assert.match(deny, /sha256sum --check --strict[\s\S]*"\$dir\/cargo-deny" --all-features check advisories bans licenses sources/);
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
@@ -250,14 +365,23 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
-  const admits = (condition: string | undefined): boolean => {
+  const admits = (condition: string | undefined, cancelled = false): boolean => {
     assert.ok(condition, 'a guarded job must have a condition');
     // These fixture expressions use GitHub's common boolean/equality subset.
     // Bracket access preserves hyphenated GitHub job identifiers in JavaScript.
-    return runInNewContext(condition.replace(/needs\.([\w-]+)/g, 'needs["$1"]').replace(/steps\.([\w-]+)/g, 'steps["$1"]'), {
-      github, needs, steps, always: () => true, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
+    return runInNewContext(condition.replace(/^\$\{\{|\}\}$/g, '').replace(/needs\.([\w-]+)/g, 'needs["$1"]').replace(/steps\.([\w-]+)/g, 'steps["$1"]'), {
+      github, needs, steps, always: () => true, cancelled: () => cancelled, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
+  for (const name of ['web', 'api-contract', 'repository-security', 'dependency-security']) {
+    assert.equal(admits(jobs[name]?.if, true), false, `${name}: a cancelled dispatch does not schedule new work`);
+    assert.equal(admits(jobs[name]?.if), true);
+  }
+  needs.changes!.result = 'failure';
+  for (const name of ['api-contract', 'repository-security', 'dependency-security']) {
+    assert.equal(admits(jobs[name]?.if), true);
+  }
+  needs.changes!.result = 'success';
   for (const name of ['publish-ghcr', 'verify-ghcr-release']) {
     assert.equal(admits(jobs[name]?.if), true, `${name}: protected official master`);
     for (const patch of [

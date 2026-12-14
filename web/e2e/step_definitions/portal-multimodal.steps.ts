@@ -464,6 +464,10 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   assert.match(seedanceUpstream.id, uuidPattern);
   await assertVisible(page.locator('.provider-account').filter({ hasText: 'Browser UI Seedance' }));
 
+  // Leaving the directory cancels its in-flight quota reads. Let the refresh
+  // triggered by account creation finish so actual request errors stay visible.
+  await page.locator('.quota-read-toolbar [role="status"]').filter({ hasText: /^正在刷新/ })
+    .waitFor({ state: 'hidden' });
   await openAppRoute(page, 'operator', 'routes');
   const routeForm = page.locator('.create-journey');
   await routeForm.locator('[data-workspace-toggle]').click();
