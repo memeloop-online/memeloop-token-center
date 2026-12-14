@@ -96,6 +96,10 @@ impl ProxyMemoryBudget {
         self.permits.register(owner)
     }
 
+    pub(super) fn idle_snapshot_epoch(&self) -> Option<u64> {
+        self.permits.idle_epoch()
+    }
+
     pub(super) fn register_snapshot_at_epoch(
         &self,
         owner: &Arc<dyn pressure::Revocable>,

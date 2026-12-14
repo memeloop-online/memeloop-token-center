@@ -124,10 +124,13 @@ impl AllocationPool {
         })
     }
 
+    pub(in crate::gateway_body) fn idle_epoch(&self) -> Option<u64> {
+        let state = self.state.lock().ok()?;
+        (state.waiters == 0).then_some(state.epoch)
+    }
+
     pub(in crate::gateway_body) fn unpressured(&self, epoch: u64) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|state| state.waiters == 0 && state.epoch == epoch)
+        self.idle_epoch() == Some(epoch)
     }
 
     pub(in crate::gateway_body) fn pressure(&self) -> Waiter {
