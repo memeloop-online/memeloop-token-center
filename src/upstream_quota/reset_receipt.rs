@@ -137,6 +137,13 @@ mod tests {
         };
         receipt.publish(&archive).await.unwrap();
         receipt.publish(&archive).await.unwrap();
+        let local = ArchiveStore::memory_for_test();
+        assert!(local.quota_reset_receipts(None).await.unwrap().is_empty());
+        assert!(receipt.publish(&local).await.is_err());
+        assert_eq!(
+            archive.quota_reset_receipts(None).await.unwrap(),
+            [receipt.key()]
+        );
         assert!(
             archive.get_bounded(&receipt.key(), 4096).await.is_err(),
             "legacy backend must remain untouched"
