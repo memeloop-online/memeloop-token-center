@@ -85,7 +85,7 @@ async fn parse_replay_with_shape(
         Some(permit) => permit,
         None => {
             if let Some(carrier) = source.carrier() {
-                carrier.seal_to_objects().await?;
+                Box::pin(carrier.seal_to_objects()).await?;
             }
             memory
                 .reserve_source_json(bytes, nodes, || {
@@ -95,8 +95,7 @@ async fn parse_replay_with_shape(
                 .ok_or_else(|| AppError::capacity_error("proxy_memory_json"))?
         }
     };
-    let download = source
-        .open_stream()
+    let download = Box::pin(source.open_stream())
         .await
         .map_err(|_| AppError::capacity_error("request_spool_read_failed"))?;
     let (cancel_on_drop, cancelled) = tokio::sync::oneshot::channel();
