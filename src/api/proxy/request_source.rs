@@ -73,6 +73,14 @@ async fn parse_replay_with_shape(
     source.release_local_retained();
     let bytes = source.len().max(required_bytes);
     let nodes = source.json_nodes().max(required_nodes);
+    // When pressure revoked the speculative parse, a single paid RAM page
+    // can still be parsed directly. Drop it before any spill or credit wait.
+    if let Some(page) = source.carrier().and_then(|carrier| carrier.resident_page())
+        && memory.try_reserve_json_shape(bytes, nodes)
+    {
+        return super::super::sse::parse_unique_json(&page)
+            .map_err(|_| AppError::BadRequest("request body must be valid JSON".into()));
+    }
     let working = match memory.try_reserve_source_json(bytes, nodes) {
         Some(permit) => permit,
         None => {
@@ -175,6 +183,34 @@ pub(super) async fn parse_normalized(
 mod tests {
     use super::*;
     use crate::gateway_body::{memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission};
+
+    #[tokio::test]
+    async fn resident_replay_parses_in_place_and_rejects_duplicate_keys() {
+        let budget = ProxyMemoryBudget::new(1024 * 1024);
+        let admission = RequestSpoolAdmission::new(std::env::temp_dir());
+        for (wire, valid) in [(r#"{"n":1}"#, true), (r#"{"n":1,"n":2}"#, false)] {
+            let memory = budget.reservation();
+            let source = admission
+                .capture_with_memory(
+                    axum::body::Body::from(wire),
+                    wire.len(),
+                    None,
+                    Some(&memory),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let result = parse_replay_with_shape(Arc::new(source), memory, 0, 0).await;
+            if valid {
+                assert_eq!(result.unwrap(), serde_json::json!({"n":1}));
+            } else {
+                assert!(matches!(result, Err(AppError::BadRequest(_))));
+            }
+            assert_eq!(admission.read_count_for_test(), 0);
+            assert_eq!(budget.snapshot().0, 0);
+        }
+    }
 
     async fn rustfs_archive() -> (
         crate::recovery_object_proxy::RecoveryObjectProxy,

@@ -1265,6 +1265,25 @@ impl BodyCarrier {
         self.sealed_reference.as_ref()
     }
 
+    /// Borrow one complete capture page without building a replay stream.
+    pub(crate) fn resident_page(self: &Arc<Self>) -> Option<Bytes> {
+        let [slot] = self.segments.as_slice() else {
+            return None;
+        };
+        let _reader = self.read_owner();
+        if self.published.lock().unwrap().is_some() {
+            return None;
+        }
+        match &*slot.lock().unwrap() {
+            Segment::Ram(bytes)
+                if bytes.len() <= CAPTURE_PAGE_BYTES && bytes.len() as u64 == self.length =>
+            {
+                Some(bytes.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// Snapshot only complete, already paid RAM. Bytes clones keep each
     /// allocation's original credit through transport cancellation or retry.
     pub(crate) fn resident_segments(self: &Arc<Self>, maximum: usize) -> Option<Vec<Bytes>> {
