@@ -25,6 +25,18 @@ struct CapturePage {
     retained: Option<OwnedSemaphorePermit>,
 }
 
+impl CapturePage {
+    fn append(&mut self, fragment: &[u8], limit: usize) {
+        // Grow fragmented requests geometrically within the leased page.
+        let required = self.bytes.len() + fragment.len();
+        if required > self.bytes.capacity() {
+            let target = required.max(self.bytes.capacity() * 2).min(limit);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(fragment);
+    }
+}
+
 pub(crate) type CarrierStream = Pin<Box<dyn Stream<Item = Result<Bytes, AppError>> + Send>>;
 
 /// Constructed only after this carrier has acquired the allocation lease, or
@@ -638,13 +650,7 @@ impl BodyCarrier {
             while !remaining.is_empty() {
                 if let Some(tail) = page.as_mut() {
                     let count = remaining.len().min(page_bytes - tail.bytes.len());
-                    // Grow fragmented requests geometrically within the leased page.
-                    let required = tail.bytes.len() + count;
-                    if required > tail.bytes.capacity() {
-                        let target = required.max(tail.bytes.capacity() * 2).min(page_bytes);
-                        tail.bytes.reserve_exact(target - tail.bytes.len());
-                    }
-                    tail.bytes.extend_from_slice(&remaining.split_to(count));
+                    tail.append(&remaining.split_to(count), page_bytes);
                     if tail.bytes.len() == page_bytes {
                         source
                             .finish_capture_page(page.take().unwrap(), &mut capture_json)
@@ -740,15 +746,16 @@ impl BodyCarrier {
                     }
                 };
                 if request_pages {
-                    page = Some(CapturePage {
-                        bytes: part.to_vec(),
+                    let mut next = CapturePage {
+                        bytes: Vec::new(),
                         lease,
                         retained,
-                    });
+                    };
+                    next.append(&part, page_bytes);
                     if part.len() == page_bytes {
-                        source
-                            .finish_capture_page(page.take().unwrap(), &mut capture_json)
-                            .await;
+                        source.finish_capture_page(next, &mut capture_json).await;
+                    } else {
+                        page = Some(next);
                     }
                     continue;
                 }
@@ -1728,6 +1735,24 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn capture_page_grows_with_frames_and_stops_at_the_lease_boundary() {
+        let mut page = CapturePage {
+            bytes: Vec::new(),
+            lease: Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+            retained: None,
+        };
+        page.append(b"abc", 9);
+        assert_eq!(page.bytes.capacity(), 3);
+        page.append(b"d", 9);
+        assert_eq!(page.bytes.capacity(), 6);
+        page.append(b"efghi", 9);
+        assert_eq!(page.bytes.capacity(), 9);
+        assert_eq!(page.bytes, b"abcdefghi");
+    }
+
     #[tokio::test]
     async fn request_carrier_same_bytes_single_and_split_use_one_paid_quantum_and_reach_eof() {
         let expected = Bytes::from(vec![b'x'; 15_287]);
@@ -1748,7 +1773,7 @@ mod tests {
                 BodyCarrier::capture(
                     stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>)),
                     CarrierCapture::new(memory.clone(), None, key())
-                        .with_request_limit(CAPTURE_PAGE_BYTES),
+                        .with_request_limit(expected.len()),
                 ),
             )
             .await
