@@ -1762,6 +1762,16 @@ mod tests {
         let output = allocation.transfer_output(buffer).unwrap();
         drop(output);
         assert_eq!(budget.snapshot().0, 0);
+
+        // The new backing alone fits, but both backings must fit during growth.
+        let blocker = budget.reservation();
+        assert!(blocker.try_grow(UNIT_BYTES, 1));
+        let mut buffer = Vec::<u8>::new();
+        assert!(allocation.reserve_vec(&mut buffer, UNIT_BYTES));
+        buffer.resize(UNIT_BYTES, 1);
+        assert!(!allocation.reserve_vec(&mut buffer, 1));
+        assert_eq!(buffer.capacity(), UNIT_BYTES);
+        assert_eq!(budget.snapshot().0, 2 * UNIT_BYTES);
     }
 
     #[test]
