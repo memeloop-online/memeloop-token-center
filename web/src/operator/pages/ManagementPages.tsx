@@ -209,17 +209,19 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const workspaceAccountId = workspace && workspace.kind !== 'create' ? workspace.account.id : undefined;
   useEffect(() => { onReadFeedbackOwnerChange(false); }, [providerScopeKey, workspace?.kind, workspaceAccountId, method, onReadFeedbackOwnerChange]);
   const [driver, setDriver] = useState('');
-  const quotaReads = useUpstreamQuotaReads(token, tenant, values);
-  const quotaReadSignature = JSON.stringify(values.map(account => [account.id, account.credential_generation, account.tenant_external_id, account.status]));
+  const quotaProviders = useMemo(() => new Map(providers.filter(p => p.quota_capabilities?.read).map(p => [p.id, p.quota_capabilities])), [providers]);
+  const quotaAccounts = useMemo(() => values.filter(account => quotaProviders.has(account.driver) && !isPendingApiKey(account)), [values, quotaProviders]);
+  const quotaReads = useUpstreamQuotaReads(token, tenant, quotaAccounts);
+  const quotaReadSignature = JSON.stringify(quotaAccounts.map(account => [account.id, account.credential_generation, account.tenant_external_id, account.status]));
   const quotaReadBusy = Boolean(quotaReads.progress?.busy) || Object.values(quotaReads.entries).some(entry => entry.busy || entry.queued);
   const quotaAutoRead = useRef('');
   useEffect(() => {
-    if (quotaReadBusy) return;
+    if (quotaReadBusy || !quotaAccounts.length) return;
     const requested = `${token}\0${tenant}\0${quotaReadSignature}`;
     if (quotaAutoRead.current === requested) return;
     quotaAutoRead.current = requested;
     void quotaReads.readAll();
-  }, [token, tenant, quotaReadSignature, quotaReadBusy]);
+  }, [token, tenant, quotaReadSignature, quotaReadBusy, quotaAccounts.length]);
   const [providerCreateGeneration, setProviderCreateGeneration] = useState(0);
   const [providerCreateDrafts, setProviderCreateDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const providerScope = useRef({ key: providerScopeKey });
@@ -643,7 +645,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             <ProviderAccountIdentity account={value} />
             <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
-            <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={pendingApiKey || Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />
+            {quotaProviders.has(value.driver) && !pendingApiKey && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
             {currentReadiness && <small className={`status ${currentReadiness.can_delete ? 'ok' : 'pending'}`}>{deletionBlockers.join(' · ')}</small>}
           </div>
           <div className="account-meta">
@@ -669,7 +671,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   return <TransportProxyGroups key={`${token}\0${writeTenant}`} token={token} tenant={writeTenant} accounts={values} onChanged={onChanged} onNavigate={onOpenProxyGroups}>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} /><section ref={providerList} className="provider-layout">
     <article className="panel provider-list" hidden={Boolean(workspace)}><div className="panel-title"><div><h2>{t('providers.title')}</h2><p className="muted">{t('providers.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>
       <LoadingProgress active={Boolean(availabilityLoading)} label={t('common.loading')} level="page" />
-      <div className="row-actions quota-read-toolbar"><Button appearance="secondary" type="button" disabled={!token || !values.some(account => account.status === 'active' && Boolean(account.tenant_external_id ?? tenant)) || Boolean(quotaReads.progress?.busy)} onClick={() => void quotaReads.readAll()}>{t('quota.refreshAll')}</Button>{quotaReads.progress && <span role="status">{t(quotaReads.progress.busy ? 'quota.batchProgress' : 'quota.batchComplete', { done: formatNumber(quotaReads.progress.done, locale), total: formatNumber(quotaReads.progress.total, locale) })}</span>}</div>
+      {quotaAccounts.length > 0 && <div className="row-actions quota-read-toolbar"><Button appearance="secondary" type="button" disabled={!token || !quotaAccounts.some(account => account.status === 'active' && Boolean(account.tenant_external_id ?? tenant)) || Boolean(quotaReads.progress?.busy)} onClick={() => void quotaReads.readAll()}>{t('quota.refreshAll')}</Button>{quotaReads.progress && <span role="status">{t(quotaReads.progress.busy ? 'quota.batchProgress' : 'quota.batchComplete', { done: formatNumber(quotaReads.progress.done, locale), total: formatNumber(quotaReads.progress.total, locale) })}</span>}</div>}
       {error && !workspace && <div className="notice error" role="alert">{error}</div>}{providerListRetry && <Button appearance="secondary" type="button" disabled={Boolean(busy)} onClick={() => void reloadCreatedProviderList()}>{t('providers.reloadAccountList')}</Button>}{providerGroups.error && <div className="notice error" role="alert">{providerGroups.error}</div>}{availabilityError && <div className="notice error" role="alert">{availabilityError}</div>}{message && !workspace && <div ref={providerSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
       <div className="account-list provider-directory">{statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('status.active')} empty={t('providers.empty')} />}{statusFilter.values.map((value) => {
         const providerAvailable = providers.some((provider) => provider.id === value.driver);
@@ -694,9 +696,9 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             </div>
             <div className="provider-directory-summary"><ProviderAccountStatus account={value} /><span>{t('providers.routes', { count: formatNumber(value.route_count, locale) })}</span></div>
             <div className="provider-directory-summary" aria-busy={Boolean(availabilityLoading && !facts)}><small>{t('providers.recentAvailability')}</small>{availabilityLoading && !facts ? <LoadingState label={t('common.loading')} variant="inline" /> : <span>{!facts ? t('providerDirectory.unavailable') : terminal > 0 ? t('providerDirectory.successful', { percent: formatPercent(facts.metrics.successful_requests / terminal, locale) }) : t('providerDirectory.noRequests')}</span>}</div>
-            <div className="provider-directory-summary" aria-busy={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)}><small>{t('quota.title')}</small><span role="status">{cachedQuota && cachedQuota.generation === generation && cachedQuota.busy ? t('quota.refreshing') : cachedQuota && cachedQuota.generation === generation && cachedQuota.queued ? t('quota.queued') : <QuotaSummary snapshot={quota} refreshFailed={quotaRefreshFailed} showWindowReset showResetCreditExpiryInTooltip={quota?.provider === 'openai-codex'} />}</span></div>
+            {quotaProviders.has(value.driver) && !isPendingApiKey(value) && <div className="provider-directory-summary" aria-busy={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)}><small>{t('quota.title')}</small><span role="status">{cachedQuota && cachedQuota.generation === generation && cachedQuota.busy ? t('quota.refreshing') : cachedQuota && cachedQuota.generation === generation && cachedQuota.queued ? t('quota.queued') : <QuotaSummary snapshot={quota} refreshFailed={quotaRefreshFailed} showWindowReset showResetCreditExpiryInTooltip={quotaProviders.get(value.driver)?.reset_credit_expiry} />}</span></div>}
             <div className="provider-directory-actions">
-              <Button appearance="secondary" type="button" disabled={!token || !(value.tenant_external_id ?? tenant) || value.status !== 'active' || Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} onClick={() => void quotaReads.read(value)}>{t('quota.refreshAccount')}</Button>
+              {quotaProviders.has(value.driver) && !isPendingApiKey(value) && <Button appearance="secondary" type="button" disabled={!token || !(value.tenant_external_id ?? tenant) || value.status !== 'active' || Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} onClick={() => void quotaReads.read(value)}>{t('quota.refreshAccount')}</Button>}
               <Button data-manage-account-trigger={value.id} appearance="secondary" type="button" aria-expanded={detailOpen} aria-controls={`provider-details-${value.id}`} disabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onClick={() => detailOpen ? returnToAccountList(value) : openAccount(value)}>{t('providerDirectory.open')}</Button>
               {accountStatus.needsReauthorization && canReauthorizeAccount(value, providers.find(provider => provider.id === value.driver)) && <Button data-reauthorization-trigger={value.id} appearance="primary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onClick={() => openReauthorization(value)}>{value.driver === 'kimi-oauth' ? connectionCopy.signInAgain : t('providers.reauthorize')}</Button>}
             </div>

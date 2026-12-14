@@ -403,7 +403,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       </div>}
       {signOut}
     </div>}
-    {scope.revalidating && scope.validated && <div className="notice" role="status">{t('operator.sessionRevalidating')}</div>}
+    {scope.revalidating && scope.validated && <div className="visually-hidden" role="status">{t('operator.sessionRevalidating')}</div>}
     {notices}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>
       <Fragment key={pageScopeKey}><Suspense fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense></Fragment>

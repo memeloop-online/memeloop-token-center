@@ -1,5 +1,5 @@
 @import './operatorFormSurfaces.css';
-.upstream-quota { border-top: 1px solid var(--picker-border); color: var(--picker-text); margin-top: 18px; padding-top: 14px; font-size: 13px; overflow-wrap: anywhere; }
+.upstream-quota { display: grid; gap: 16px; min-width: 0; color: var(--picker-text); margin-block: 16px; padding: 16px; background: var(--picker-inset); border-radius: 12px; font-size: 13px; overflow-wrap: anywhere; }
 .upstream-quota-heading, .upstream-quota-window-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .upstream-quota-heading h3 { margin: 0; font-size: 15px; }
 .upstream-quota-heading button { font-size: 13px; padding: 7px 10px; }
@@ -9,9 +9,9 @@
 .upstream-quota-credit-summary > span:focus-visible { outline: 2px solid var(--colorStrokeFocus2, #40a59a); outline-offset: 3px; border-radius: 3px; }
 .upstream-quota-credit-summary .quota-credit-info { margin-inline-start: 6px; color: var(--picker-muted); }
 .upstream-quota-windows { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
-.upstream-quota-window { background: var(--picker-inset); border-radius: 10px; min-width: 0; padding: 16px; border: 1px solid var(--picker-border); }
+.upstream-quota-window { background: var(--colorNeutralBackground1); border-radius: 8px; min-width: 0; padding: 16px; }
 .upstream-quota-window-heading strong { font-size: 20px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.upstream-quota-window meter { display: block; width: 100%; height: 18px; margin: 8px 0; accent-color: #48bfae; }
+.upstream-quota-window meter { display: block; width: 100%; height: 18px; margin: 8px 0; accent-color: var(--colorBrandBackground); }
 .provider-account .upstream-quota span, .provider-account .upstream-quota small { font: inherit; color: inherit; }
 .upstream-quota p { margin: 8px 0; line-height: 1.5; }
 .upstream-quota small { display: block; margin-top: 8px; overflow-wrap: anywhere; }

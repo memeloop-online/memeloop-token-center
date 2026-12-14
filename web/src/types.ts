@@ -971,6 +971,7 @@ export interface GenerationAsset {
 }
 
 export interface ProviderType {
+  quota_capabilities?: { read: boolean; reset_credit_expiry: boolean };
   id: string;
   display_name: string;
   protocols: string[];

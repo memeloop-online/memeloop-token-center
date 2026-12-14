@@ -245,6 +245,8 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     navRefs.current[next]?.focus();
   };
 
+  const docsLabel = locale === 'zh-CN' ? '文档' : 'Documentation';
+  const docsTitle = locale === 'zh-CN' ? '文档（在新标签页打开）' : 'Documentation (opens in a new tab)';
   let itemIndex = 0;
   return <div className={`product-app ${collapsed ? 'is-sidebar-collapsed' : ''} ${mobileOpen ? 'is-mobile-nav-open' : ''}`}>
     <a className="app-skip-link" href="#app-main-content">{label(locale, 'skip')}</a>
@@ -278,6 +280,10 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
             ><NavIcon name={item.icon} /><span>{item.label}</span></a>;
           })}
         </section>)}
+        <a className="app-nav-item" href={`https://memeloop-online.github.io/memeloop-token-center/${locale === 'zh-CN' ? 'zh' : 'en'}/`} target="_blank" rel="noopener noreferrer" title={docsTitle} aria-label={docsTitle}>
+          <svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M11 3h6v6M17 3l-9 9M8 4H3v13h13v-5" /></svg>
+          <span>{docsLabel}</span>
+        </a>
       </nav>
       <div className="app-sidebar-footer" aria-label={label(locale, 'appearance')}>
         <button type="button" onClick={changeTheme} aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')} title={theme === 'dark' ? t('theme.light') : t('theme.dark')}><span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span><b>{theme === 'dark' ? t('theme.light') : t('theme.dark')}</b></button>

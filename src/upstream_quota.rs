@@ -389,7 +389,7 @@ struct QuotaWindow {
 }
 
 #[derive(Clone, Serialize)]
-struct QuotaCapabilities {
+pub(crate) struct QuotaCapabilities {
     read: bool,
     plan: bool,
     workspace: bool,
@@ -405,7 +405,7 @@ struct QuotaCapabilities {
 }
 
 impl QuotaCapabilities {
-    fn for_provider(provider: &str) -> Self {
+    pub(crate) fn for_provider(provider: &str) -> Self {
         Self {
             read: matches!(
                 provider,
