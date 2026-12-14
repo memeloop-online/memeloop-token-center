@@ -191,13 +191,16 @@ async fn responses_capture_complete_uploads_and_preserve_transport_error_classif
 
 #[tokio::test]
 async fn explicit_control_reader_preserves_stream_failure_classification() {
+    let budget = memory::ProxyMemoryBudget::new(4 * 1024 * 1024);
     let error = admit_request_body(
         Request::post("/").body(reset_body()).unwrap(),
         Duration::from_secs(5),
         MAXIMUM,
+        Some(budget.reservation()),
     )
     .await
     .unwrap_err();
+    assert_eq!(budget.snapshot().0, 0);
     assert!(matches!(
         error,
         GatewayBodyAdmissionError::Rejected(rejection)
