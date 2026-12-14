@@ -565,6 +565,7 @@ async fn postgres_queued_price_reads_share_only_the_pending_checkout() {
         futures_util::poll!(&mut missing),
         std::task::Poll::Ready(Err(AppError::UnpricedModel))
     ));
+    drop(missing);
     let (copy, follower) = shared.await.unwrap();
     assert_eq!(price.id, copy.id);
     assert!(owner.is_some() && follower.is_none());
