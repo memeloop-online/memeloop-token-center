@@ -43,7 +43,7 @@ test('production quota row and detail refresh remain independent while another a
         return route.fulfill({ json: snapshot });
       }
       if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: accounts });
-      if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [{ id: 'http-json', display_name: 'Fixture provider', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string', writeOnly: true } } } }] });
+      if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [{ id: 'http-json', quota_capabilities: { read: true, reset_credit_expiry: false }, display_name: 'Fixture provider', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: { type: { const: 'api_key' }, value: { type: 'string', writeOnly: true } } } }] });
       if (url.pathname.endsWith('/models')) return route.fulfill({ json: { account_id: url.pathname.split('/')[4], credential_generation: 1, status: 'ready', models: [], disabled_models: [] } });
       if (url.pathname.endsWith('/access')) return route.fulfill({ json: { can_manage: false } });
       if (url.pathname.includes('monitoring')) return route.fulfill({ json: { top_upstream_models: [] } });
