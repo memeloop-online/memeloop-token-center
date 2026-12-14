@@ -853,6 +853,24 @@ impl RequestSpool {
         self.shared.json_nodes
     }
 
+    /// Use the parser's already charged scratch page as the range destination.
+    /// Match the stream's integrity contract before exposing any JSON.
+    pub(crate) async fn read_verified_page(
+        &self,
+        output: &mut [u8],
+    ) -> Result<(), RequestSpoolReadError> {
+        #[cfg(test)]
+        self.read_count.fetch_add(1, Ordering::AcqRel);
+        let carrier = self.carrier().ok_or(RequestSpoolReadError)?;
+        if output.len() != self.len() {
+            return Err(RequestSpoolReadError);
+        }
+        carrier
+            .read_verified_page(output, &self.shared.digest)
+            .await
+            .map_err(|_| RequestSpoolReadError)
+    }
+
     pub(crate) fn reclaim_for(&self, mut reserve: impl FnMut() -> bool) -> bool {
         let usage = self
             .shared
