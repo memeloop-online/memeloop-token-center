@@ -476,7 +476,7 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback
 
   signed-release-http:
-    needs: changes
+    needs: [changes, memory-binary]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 80
@@ -505,16 +505,33 @@ jobs:
           source: ghcr.io/memeloop-online/mtc-soonest-reset
           digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
           workflow: publish-examples.yml
-      - name: Build this checkout's production gateway for exact HTTP acceptance
+      - if: needs.memory-binary.outputs.memory == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
+      - if: needs.memory-binary.outputs.memory == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: memory-binary-${{ github.sha }}
+          path: ${{ runner.temp }}/release-service-input
+      - name: Use the same gateway binary as image publication
+        if: needs.memory-binary.outputs.memory == 'true'
+        run: |
+          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" "$GITHUB_SHA"
+          chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
+          echo "MTC_RELEASE_GATEWAY_BINARY=$RUNNER_TEMP/release-service-input/memeloop-token-center" >> "$GITHUB_ENV"
+      - name: Build the gateway for test-only changes without a release input
+        if: needs.memory-binary.outputs.memory == 'false'
         run: |
           test -z "${RUST_MIN_STACK+x}"
           cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
+          echo "MTC_RELEASE_GATEWAY_BINARY=$GITHUB_WORKSPACE/target/release/memeloop-token-center" >> "$GITHUB_ENV"
       - name: Verify all eleven remaining-quota requests through release HTTP
         env:
           MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
-          MTC_RELEASE_GATEWAY_BINARY: ${{ github.workspace }}/target/release/memeloop-token-center
         run: |
           set -euo pipefail
+          test -x "${MTC_RELEASE_GATEWAY_BINARY:?}"
           test -z "${RUST_MIN_STACK+x}"
           {
             git rev-parse HEAD
