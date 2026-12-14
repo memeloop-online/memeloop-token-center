@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     db::{
         CreateGroupInput, GroupKind, GroupRoutingStrategy, ReplaceGroupMembersInput,
-        UpdateGroupRoutingStrategyInput,
+        UpdateGroupRoutingStrategyInput, allocation::AllocationOutcome,
     },
     plugin::PluginRuntime,
 };
@@ -207,7 +207,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     // while a wait exceeding the single request budget retains native order.
     let saved_snapshot = fixture.state.group_routing.clone();
     let session = Uuid::now_v7();
-    assert!(
+    assert_eq!(
         fixture
             .state
             .db
@@ -223,7 +223,8 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
                 unix_millis(),
             )
             .await
-            .unwrap()
+            .unwrap(),
+        AllocationOutcome::Committed
     );
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let financial_before = sqlx::query("SELECT (SELECT COUNT(*) FROM ledger_entries) AS ledgers,(SELECT COUNT(*) FROM usage_reservations) AS reservations")
@@ -355,6 +356,20 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     assert!(preferred.received_requests().await.unwrap().is_empty());
     pool.close().await;
     fixture.state.group_routing = saved_snapshot;
+    let effective_requests = || async {
+        let (_, usage) = fixture
+            .state
+            .db
+            .allocation_revision_and_usage(
+                group.tenant_id,
+                &[fixture.accounts[1].to_string()],
+                unix_millis(),
+            )
+            .await
+            .unwrap();
+        usage.iter().map(|row| row.requests).sum::<u64>()
+    };
+    let baseline = effective_requests().await;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -458,6 +473,28 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
                 .any(|phase| { phase["stage"] == "guest_plan" && phase["outcome"] == "returned" }),
         "the selected route must have same-request plan and guest return evidence; {first_http}"
     );
+    // A busy writer may have deferred the first request too. Make the
+    // reconciliation fixture deterministic: one pending, one missing.
+    assert!(matches!(
+        fixture
+            .state
+            .db
+            .allocation_reserve(
+                group.tenant_id,
+                None,
+                request_id.unwrap(),
+                None,
+                (
+                    &fixture.accounts[1].to_string(),
+                    preferred_generation as u64
+                ),
+                unix_millis(),
+            )
+            .await
+            .unwrap(),
+        AllocationOutcome::Committed | AllocationOutcome::Conflict
+    ));
+    assert_eq!(effective_requests().await, baseline + 1);
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query("CREATE TRIGGER fail_count BEFORE INSERT ON group_allocation_reservations BEGIN SELECT RAISE(ABORT,'fail_count'); END").execute(&pool).await.unwrap();
     let response = send_resilient_chat(&fixture, None, false).await;
@@ -474,23 +511,17 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     )
     .await
     .unwrap();
+    assert_eq!(effective_requests().await, baseline + 1);
     fixture
         .state
         .db
         .refresh_allocation_usage(group.tenant_id, fixture.accounts[1], unix_millis())
         .await
         .unwrap();
-    let requests: i64 = sqlx::query_scalar(
-        "SELECT SUM(requests) FROM group_allocation_usage WHERE tenant_id=$1 AND account_id=$2",
-    )
-    .bind(group.tenant_id.to_string())
-    .bind(fixture.accounts[1].to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
     assert_eq!(
-        requests, 2,
-        "terminal history includes both actual dispatches"
+        effective_requests().await,
+        baseline + 2,
+        "usage plus pending counts each actual dispatch once"
     );
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM group_allocation_reservations a JOIN request_records r ON r.id=a.request_id WHERE a.tenant_id=$1",

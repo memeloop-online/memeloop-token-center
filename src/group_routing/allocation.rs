@@ -142,7 +142,7 @@ impl Reservation {
         self,
         state: &AppState,
         selected: &GroupRoutingCandidate,
-    ) -> Result<bool, AppError> {
+    ) -> Result<crate::db::allocation::AllocationOutcome, AppError> {
         state
             .db
             .allocation_reserve(

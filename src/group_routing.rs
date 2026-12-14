@@ -719,7 +719,8 @@ async fn prepare_inner(
                     // Only a new session needs a durable binding before dispatch.
                     // Otherwise terminal history can supply a missing count. A
                     // known revision conflict still invalidates the guest input.
-                    let committed = if reservation.requires_binding() {
+                    use crate::db::allocation::AllocationOutcome;
+                    let outcome = if reservation.requires_binding() {
                         reservation.commit(state, selected).await?
                     } else {
                         let established = reservation.preferred.is_some();
@@ -731,8 +732,10 @@ async fn prepare_inner(
                         )
                         .await
                         {
-                            Ok(Ok(counted)) if !established => counted,
-                            Ok(Ok(true)) => {
+                            Ok(Ok(AllocationOutcome::Conflict)) if !established => {
+                                AllocationOutcome::Conflict
+                            }
+                            Ok(Ok(AllocationOutcome::Committed)) => {
                                 commit_phase.finish("counted");
                                 return Ok(plan);
                             }
@@ -742,8 +745,12 @@ async fn prepare_inner(
                             }
                         }
                     };
-                    commit_phase.finish(if committed { "committed" } else { "conflict" });
-                    if !committed {
+                    commit_phase.finish(match outcome {
+                        AllocationOutcome::Committed => "committed",
+                        AllocationOutcome::Conflict => "conflict",
+                        AllocationOutcome::Busy => "busy",
+                    });
+                    if outcome != AllocationOutcome::Committed {
                         if attempt == 0 {
                             continue;
                         }
