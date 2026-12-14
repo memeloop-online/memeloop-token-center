@@ -1,3 +1,4 @@
+import { Notice } from '../design-system';
 import {
   Component,
   Suspense,
@@ -59,10 +60,7 @@ class PluginContributionBoundary extends Component<BoundaryProps, { failed: bool
 
   render() {
     if (!this.state.failed) return this.props.children;
-    return <div className="notice error" role="alert">
-      <span>This plugin view could not be loaded.</span>
-      <button type="button" className="secondary" onClick={this.props.onReset}>Try again</button>
-    </div>;
+    return <Notice action={<button type="button" className="secondary" onClick={this.props.onReset}>Try again</button>}><span>This plugin view could not be loaded.</span></Notice>;
   }
 }
 

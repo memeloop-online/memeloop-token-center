@@ -1,3 +1,4 @@
+import { Notice } from '../design-system';
 import RjsfForm from '@rjsf/core/lib/components/Form.js';
 import type { RJSFSchema } from '@rjsf/utils';
 import { useEffect, useRef, useState } from 'react';
@@ -119,7 +120,7 @@ export function GroupStrategyEditor({ kind, token, tenant, group, accounts = [],
     <p className="muted">{t('groups.strategyHelp')}</p>
     {loading && <p role="status">{t('common.loading')}</p>}
     {catalogError && <div role="alert">{catalogError}<button type="button" onClick={() => setReload(value => value + 1)}>{t('common.retry')}</button></div>}
-    {error && <div className="notice error" role="alert">{error}</div>}
+    {error && <Notice>{error}</Notice>}
     {message && <div className="notice success" role="status">{message}</div>}
     {needsListRefresh && <button type="button" disabled={saving} onClick={async () => {
       setSaving(true);

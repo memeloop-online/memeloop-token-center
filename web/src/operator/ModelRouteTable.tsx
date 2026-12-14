@@ -1,3 +1,4 @@
+import { Notice } from '../design-system';
 import { useMemo, type ReactNode } from 'react';
 import { useI18n } from '../i18n';
 import { formatNumber } from '../format';
@@ -46,7 +47,7 @@ export function ModelRouteTable({ token, routes, tenant, upstreams, providers, p
   ], [tenant, locale, t, sourceIndex, routeGroupNames, todayLabel, todayIndex]);
   const table = useTableRows(routes, columns, routeKey, locale, { column: 'today', direction: 'descending' });
   return <>
-    {today.state.kind === 'failed' && <div className="notice error" role="status">{todayLabel}: {today.state.message} <button type="button" className="secondary" onClick={() => void today.reload()}>{t('common.retry')}</button></div>}
+    {today.state.kind === 'failed' && <Notice role="status" action={<button type="button" className="secondary" onClick={() => void today.reload()}>{t('common.retry')}</button>}>{todayLabel}: {today.state.message}</Notice>}
     <div className="table-scroll windowed-table-scroll">
     <table className="model-route-list">
       <thead><tr>{columns.map(column => <TableColumnHeader key={column.id} column={column} table={table} hint={column.id === 'today' ? countHint : undefined} />)}<th>{t('routes.actions')}</th></tr></thead>

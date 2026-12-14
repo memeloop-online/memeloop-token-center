@@ -8,7 +8,7 @@ import { useQuotaClock } from './useQuotaClock';
 import type { QuotaReadState } from './useUpstreamQuotaReads';
 import './upstreamQuota.css';
 import { UpstreamQuotaReset } from './UpstreamQuotaReset';
-import { Button, DataSurface, FormSection, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
+import { Notice, Button, DataSurface, FormSection, DetailTooltip, LoadingProgress, LoadingState } from '../design-system';
 
 export function UpstreamQuotaDetails({ snapshot, refreshError, diagnostic }: { snapshot: UpstreamQuotaSnapshot; refreshError?: 'quota.readFailed' | 'quota.errorPermission'; diagnostic?: UpstreamQuotaDiagnostic }) {
   const { locale, t } = useI18n();
@@ -29,10 +29,10 @@ export function UpstreamQuotaDetails({ snapshot, refreshError, diagnostic }: { s
     </div>
     <QuotaCredits snapshot={snapshot} now={now} refreshFailed={readFailed} compact />
     {snapshot.status === 'unsupported' && <p>{t('quota.readUnsupported')}</p>}
-    {(snapshot.status !== 'unsupported' || refreshError || refreshDiagnostic.error_code) && readFailed && <div className="notice error" role="alert" data-quota-error-code={refreshDiagnostic.error_code ?? undefined} data-quota-cache-hit={String(refreshDiagnostic.cache_hit)} data-quota-attempt-count={refreshDiagnostic.attempts.length}>
+    {(snapshot.status !== 'unsupported' || refreshError || refreshDiagnostic.error_code) && readFailed && <Notice data-quota-error-code={refreshDiagnostic.error_code ?? undefined} data-quota-cache-hit={String(refreshDiagnostic.cache_hit)} data-quota-attempt-count={refreshDiagnostic.attempts.length}>
       <p>{t(errorMessage)}</p>
       <p>{snapshot.observed_at === null ? t('quota.refreshFailedNoObservation') : t('quota.refreshFailedRetainedAt', { time: new Date(snapshot.observed_at).toLocaleString(locale) })}</p>
-    </div>}
+    </Notice>}
     {hasObservation && snapshot.status === 'ready' && snapshot.windows.length === 0 && <p>{t(observation === 'historical' ? 'quota.noWindowsHistorical' : 'quota.noWindows')}</p>}
     {hasObservation && <QuotaWindowSelector snapshot={snapshot} />}
     {hasObservation && <div className="upstream-quota-windows">{snapshot.windows.map((window) => {
@@ -151,7 +151,7 @@ export function UpstreamQuota({ accountId, accountName = accountId, credentialGe
   }
   return <DataSurface className="upstream-quota" aria-label={t('quota.title')} aria-busy={busy}>
     <div className="upstream-quota-heading"><h3>{t('quota.title')}</h3><Button type="button" appearance="secondary" disabled={busy || !tenant || refreshDisabled} onClick={() => void load()}>{t(busy ? 'common.loading' : snapshot ? 'quota.refresh' : 'quota.view')}</Button></div>
-    {(error || diagnostic?.error_code) && !snapshot && <div className="notice error" role="alert" data-quota-error-code={diagnostic?.error_code ?? undefined} data-quota-cache-hit={String(diagnostic?.cache_hit ?? false)} data-quota-attempt-count={diagnostic?.attempts.length ?? 0}><p>{t(diagnostic?.error_code && diagnostic.error_code !== 'quota_not_authorized' ? quotaReadErrorMessage(diagnostic.error_code) : error ?? quotaReadErrorMessage(diagnostic?.error_code))}</p></div>}
+    {(error || diagnostic?.error_code) && !snapshot && <Notice data-quota-error-code={diagnostic?.error_code ?? undefined} data-quota-cache-hit={String(diagnostic?.cache_hit ?? false)} data-quota-attempt-count={diagnostic?.attempts.length ?? 0}><p>{t(diagnostic?.error_code && diagnostic.error_code !== 'quota_not_authorized' ? quotaReadErrorMessage(diagnostic.error_code) : error ?? quotaReadErrorMessage(diagnostic?.error_code))}</p></Notice>}
     <LoadingProgress active={busy && Boolean(snapshot)} label={t('common.loading')} />
     {!snapshot && busy && <LoadingState label={t('common.loading')} variant="compact" />}
     {!snapshot && !busy && !error && <p>{t(tenant ? 'quota.notLoaded' : 'quota.selectTenant')}</p>}

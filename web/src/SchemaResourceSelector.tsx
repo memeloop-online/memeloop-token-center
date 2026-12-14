@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react';
 import type { FieldProps, RJSFSchema, UiSchema } from '@rjsf/utils';
-import { Button, Combobox, DetailTooltip, Option } from './design-system';
+import { Notice, Button, Combobox, DetailTooltip, Option } from './design-system';
 import { useI18n } from './i18n';
 import type { ComboboxOption } from './operator/MultiCombobox';
 
@@ -67,9 +67,9 @@ export function SchemaResourceSelector({ schema, formData, onChange, fieldPathId
       {matches.map(option => <Option key={option.value} value={option.value} text={option.label} title={`${t('resourceSelector.accountId')}: ${option.value}`}><span className="resource-selector-option"><strong>{option.label}</strong><small>{option.description}</small></span></Option>)}
       {matches.length === 0 && <Option disabled value="__empty">{available.length ? t('groups.noMatches') : t('resourceSelector.allAdded')}</Option>}
     </Combobox>
-    {!sourceAvailable ? <p className="notice error" role="alert">{t('resourceSelector.unavailable')}</p> : options.length === 0 && <p className="field-hint">{t('resourceSelector.noMembers')}</p>}
+    {!sourceAvailable ? <Notice>{t('resourceSelector.unavailable')}</Notice> : options.length === 0 && <p className="field-hint">{t('resourceSelector.noMembers')}</p>}
     {values.length === 0 && options.length > 0 && <p className="field-hint">{t('resourceSelector.empty')}</p>}
-    {missing && <p className="notice error" role="alert">{t('resourceSelector.resolveMissing')}</p>}
+    {missing && <Notice>{t('resourceSelector.resolveMissing')}</Notice>}
     <ol ref={rowsRef} className="resource-selector-order" aria-label={schema.title ?? t('resourceSelector.title')}>
       {values.map((value, index) => {
         const option = options.find(item => item.value === value);

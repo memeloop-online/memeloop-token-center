@@ -4,7 +4,7 @@ import { createSessionContextLoader } from '../sessionContextReader.js';
 import { api, apiRead } from '../api.js';
 import { readArchiveRange, type ArchiveRangeLoader } from '../archiveRange.js';
 import { useI18n } from '../i18n.js';
-import { Button, Checkbox } from '../design-system';
+import { Notice, Button, Checkbox } from '../design-system';
 import { SessionDetailSurface, SessionList } from '../SessionViews.js';
 import { SessionCredentialFilter } from './SessionCredentialFilter.js';
 import { SessionRelationships } from './SessionRelationships.js';
@@ -793,7 +793,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     selected && visibleDetail && !visibleDetail.unlinked && sessionIdentityUuid.test(visibleDetail.session_id) ? visibleDetail.session_id : null,
     (session) => session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credentialDisplayName(session.key_alias, t), true));
   return <>
-    {visibleError && <div className="notice error" role="alert">{visibleError} <Button appearance="secondary" disabled={loading || detailLoading} onClick={() => errorTarget === 'detail' && selected ? void selectSession(selected) : void loadSessions(false, filters, visibleSessions.length > 0)}>{t('sessions.retryLoad')}</Button></div>}
+    {visibleError && <Notice action={<Button appearance="secondary" disabled={loading || detailLoading} onClick={() => errorTarget === 'detail' && selected ? void selectSession(selected) : void loadSessions(false, filters, visibleSessions.length > 0)}>{t('sessions.retryLoad')}</Button>}>{visibleError}</Notice>}
     <RequestRefreshControl
       intervalMs={refreshInterval}
       onIntervalChange={refreshCadence?.onIntervalChange ?? setLocalRefreshInterval}

@@ -318,22 +318,20 @@ td code {
   color:#dfbe72;
   border-color:#66572e
 }
-.notice {
+.notice:not(.fui-MessageBar) {
   border:1px solid;
   margin:14px 0;
   padding:12px 14px
 }
-.notice.error {
-  color:#f29292;
-  background:#2a1111;
-  border-color:#703c3c
-}
+.notice.fui-MessageBar { margin-block: 12px; min-width: 0; overflow-wrap: anywhere; }
+.notice .fui-MessageBarBody { min-width: 0; }
+.notice .fui-MessageBarBody p { margin: 4px 0; }
 .notice.success {
   color:#65d7b6;
   background:#0b2720;
   border-color:#286454
 }
-.notice.warning {
+.notice.warning:not(.fui-MessageBar) {
   color:#e7c277;
   background:#29210f;
   border-color:#765e2d

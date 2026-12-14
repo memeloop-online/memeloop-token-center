@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { Button, Checkbox, DataSurface, DetailTooltip, Disclosure, Field, FormSection, Input, Label, LoadingProgress, LoadingState, Select, Textarea } from '../design-system';
+import { Notice, Button, Checkbox, DataSurface, DetailTooltip, Disclosure, Field, FormSection, Input, Label, LoadingProgress, LoadingState, Select, Textarea } from '../design-system';
 import { DrawerFrame } from '../components';
 import { useI18n } from '../i18n';
 import type { UpstreamAccount } from '../types';
@@ -262,7 +262,7 @@ export function NetworkProxyWorkspace({ token, tenant, onChanged, closeRequest }
     </div>
     {editing === undefined && <div ref={feedback} tabIndex={-1} aria-label={copy.operationStatus}>
       <LoadingProgress active={busy} label={t('common.loading')} level={ready ? 'section' : 'page'} />
-      {error && <p className="notice error" role="alert">{error}</p>}
+      {error && <Notice>{error}</Notice>}
       {message && <p className="notice success" role="status">{message}</p>}
     </div>}
     <fieldset disabled={!ready || busy} style={{ border: 0, padding: 0, minWidth: 0 }}>
@@ -291,7 +291,7 @@ export function NetworkProxyWorkspace({ token, tenant, onChanged, closeRequest }
               </div>
               <Disclosure title={copy.details} open={detail?.open ?? false} onOpenChange={open => toggleDetails(proxy, open)}>
                 {detail?.loading && <LoadingState label={t('common.loading')} variant="compact" />}
-                {detail?.error && <p className="notice error" role="alert">{detail.error}</p>}
+                {detail?.error && <Notice>{detail.error}</Notice>}
                 <p>{copy.healthTitle}: {health}{proxy.active_health.checked_at ? ` · ${copy.checkedAt}: ${new Date(proxy.active_health.checked_at).toLocaleString(locale)}` : ''}{proxy.active_health.latency_ms !== null ? ` · ${copy.latency}: ${proxy.active_health.latency_ms}ms` : ''}</p>
                 <p>{copy.concurrency}: {concurrencyFailed || !snapshot ? copy.concurrencyUnknown
                   : networkProxyLiveConcurrency(snapshot, proxy.address) ?? copy.concurrencyUnknown}</p>
@@ -324,7 +324,7 @@ export function NetworkProxyWorkspace({ token, tenant, onChanged, closeRequest }
         <form onSubmit={event => { event.preventDefault(); void saveProxy(); }}>
         <div ref={feedback} tabIndex={-1} aria-label={copy.operationStatus}>
         <LoadingProgress active={busy} label={t('common.loading')} level="section" />
-        {error && <p className="notice error" role="alert">{error}</p>}
+        {error && <Notice>{error}</Notice>}
         {message && <p className="notice success" role="status">{message}</p>}
         </div>
         {!ready && <Button type="button" disabled={busy} onClick={async () => {
@@ -670,7 +670,7 @@ export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsS
     }}>{busy ? t('common.loading') : copy.refresh}</Button></div>
     <div ref={feedback} tabIndex={-1} aria-label={copy.operationStatus}>
       <LoadingProgress active={busy} label={t('common.loading')} level={ready ? 'section' : 'page'} />
-      {error && <p className="notice error" role="alert">{error}</p>}
+      {error && <Notice>{error}</Notice>}
       {message && <p className="notice success" role="status">{message}</p>}
     </div>
     <FormSection title={copy.policyTitle}>

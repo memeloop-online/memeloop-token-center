@@ -26,8 +26,8 @@ function Loading() {
 
 function Application() {
   const { surface, route, context, navigate } = useAppLocation();
-  function renderWorkspace(content: ReactNode, pluginNavigation?: PluginNavigationSection[], allowedRoutes?: ReadonlySet<string>) {
-    return <AppShell surface={surface} route={route} onNavigate={navigate} pluginNavigation={pluginNavigation} allowedRoutes={allowedRoutes}>{content}</AppShell>;
+  function renderWorkspace(content: ReactNode, pluginNavigation?: PluginNavigationSection[], allowedRoutes?: ReadonlySet<string>, account?: ReactNode) {
+    return <AppShell surface={surface} route={route} onNavigate={navigate} pluginNavigation={pluginNavigation} allowedRoutes={allowedRoutes} account={account}>{content}</AppShell>;
   }
   return <NavigationGuardProvider controller={navigate.navigationGuard}>
     {surface === 'operator'

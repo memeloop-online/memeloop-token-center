@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { api } from '../../api.js';
 import { DrawerFrame, RequestDiagnostics } from '../../components.js';
-import { Button, Disclosure, LoadingState, PageLoadingRegion } from '../../design-system/index.js';
+import { Notice, Button, Disclosure, LoadingState, PageLoadingRegion } from '../../design-system/index.js';
 import { useI18n } from '../../i18n.js';
 import type { RequestDetail, RequestView, UpstreamAccount } from '../../types.js';
 import { RequestEgressDetails } from '../RequestEgressDetails';
@@ -85,7 +85,7 @@ export function SessionsPage({ token, tenant, focus, sessionEvents, streamState,
   };
 
   return <PageLoadingRegion scopeKey={`${scopeKey}\0sessions`} label={t('common.loading')}>
-    {streamError && <div className="notice error" role="alert">{streamError}</div>}
+    {streamError && <Notice>{streamError}</Notice>}
     <article className="panel sessions-page">
       <div className="panel-title traffic-heading"><div><h2>{t('sessions.recent')}</h2><span>{t('sessions.monitorHint')}</span></div><div className="segmented" role="group" aria-label={t('sessions.monitorMode')}><button type="button" aria-pressed="false" onClick={onOpenRequests}>{t('sessions.requestsMode')}</button><button type="button" className="active" aria-pressed="true">{t('sessions.sessionsMode')}</button></div></div>
       <SessionMonitor
@@ -109,7 +109,7 @@ export function SessionsPage({ token, tenant, focus, sessionEvents, streamState,
       </>}
       {scopedSelection.phase === 'failed' && <>
         <RequestDiagnostics request={scopedSelection.request} />
-        <div className="notice error" role="alert"><span>{scopedSelection.error}</span><Button appearance="secondary" type="button" onClick={retryRequestDetail}>{t('common.retry')}</Button></div>
+        <Notice action={<Button appearance="secondary" type="button" onClick={retryRequestDetail}>{t('common.retry')}</Button>}><span>{scopedSelection.error}</span></Notice>
       </>}
       {scopedSelection.detail && <>
           <RequestDiagnostics request={scopedSelection.detail} sessionParent={sessionParent ? { label: sessionParent.label, sessionId: sessionParent.identity.session_id } : undefined} />

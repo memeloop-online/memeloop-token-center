@@ -146,11 +146,6 @@
   border-color: #86b9b1;
 }
 
-:root[data-theme='light'] .notice.error {
-  color: #8c2424;
-  background: #fff1f1;
-  border-color: #d69a9a;
-}
 
 :root[data-theme='light'] .notice.success {
   color: #17624f;

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { api } from '../../api';
-import { Button, DataSurface, LoadingProgress, LoadingState, Tab, TabList } from '../../design-system';
+import { Notice, Button, DataSurface, LoadingProgress, LoadingState, Tab, TabList } from '../../design-system';
 import { useI18n } from '../../i18n';
 import type { UpstreamAccount } from '../../types';
 import { useNavigationGuard } from '../../app/NavigationGuard';
@@ -59,7 +59,7 @@ export function ProxyGroupsPage({ token, tenant, initialAccountId, onBack }: {
     <header className="panel-title proxy-groups-title"><Button appearance="secondary" type="button" onClick={onBack}>{copy.backToAccounts}</Button><div><h2>{copy.pageTitle}</h2></div></header>
     <LoadingProgress active={Boolean(tenant) && (access.state.kind === 'idle' || access.state.kind === 'loading')} label={copy.checking} level="page" />
     {!tenant ? <p role="status">{copy.selectTenant}</p> : accessError ? <div>
-      <p className="notice error" role="alert">{accessError}</p>
+      <Notice>{accessError}</Notice>
       <Button appearance="secondary" type="button" onClick={() => void access.reload()}>{copy.retry}</Button>
     </div> : !allowed ? <LoadingState label={copy.checking} variant="compact" /> : <>
       <TabList className="network-proxy-tabs" size="large" selectedValue={tab} aria-label={copy.pageTitle} onTabSelect={(_, data) => {
@@ -70,7 +70,7 @@ export function ProxyGroupsPage({ token, tenant, initialAccountId, onBack }: {
         <Tab id={`${prefix}-policies`} value="policies" aria-controls={`${prefix}-panel`}>{networkCopy.policiesTab}</Tab>
       </TabList>
       {(accounts.state.kind === 'failed' || accounts.state.kind === 'ready' && accounts.state.refreshError) && <div>
-        <p className="notice error" role="alert">{copy.accountsFailed}</p>
+        <Notice>{copy.accountsFailed}</Notice>
         <Button appearance="secondary" type="button" onClick={() => void accounts.reload()}>{copy.retry}</Button>
       </div>}
       {initialAccountId && accounts.state.kind === 'ready' && !requestedAccount && <p role="alert">{copy.contextMissing}</p>}

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { api, ApiError } from '../api.js';
-import { Button, Disclosure, Input, LoadingState } from '../design-system';
+import { Notice, Button, Disclosure, Input, LoadingState } from '../design-system';
 import { useI18n } from '../i18n.js';
 import { credentialDisplayName } from '../identityPresentation.js';
 import { unnamedSessionName } from '../sessionTitles.js';
@@ -110,7 +110,7 @@ export function SessionRelationships({ token, tenant, identity, onOpenSession }:
   const targetValid = UUID_SHAPE.test(targetSession.trim()) && UUID_SHAPE.test(targetKey.trim());
   return <Disclosure title={t('sessions.rel.manage')}>
     {visible && state.phase === 'loading' && <LoadingState label={t('common.loading')} variant="detail" />}
-    {visible && state.phase === 'failed' && <div className="notice error" role="alert"><span>{state.error}</span><Button appearance="secondary" onClick={() => setRevision((value) => value + 1)}>{t('sessions.retryLoad')}</Button></div>}
+    {visible && state.phase === 'failed' && <Notice action={<Button appearance="secondary" onClick={() => setRevision((value) => value + 1)}>{t('sessions.retryLoad')}</Button>}><span>{state.error}</span></Notice>}
     {visible && state.phase === 'ready' && <>
       {parent && <p><b>{t('sessions.rel.parent')}</b> {onOpenSession
         ? <Button appearance="transparent" className="table-link" onClick={() => onOpenSession(parent.target)}>{labelFor(parent.target)}</Button>

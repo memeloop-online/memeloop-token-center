@@ -1,5 +1,5 @@
 import { api } from '../../api';
-import { LoadingState, PageLoadingRegion } from '../../design-system';
+import { Notice, LoadingState, PageLoadingRegion } from '../../design-system';
 import { useI18n } from '../../i18n';
 import type { PluginManifest } from '../../types';
 import { PluginRuntimeManager } from '../PluginRuntimeManager';
@@ -28,7 +28,7 @@ export function PluginsPage({ token, tenant, writeTenant, catalog, reloadCatalog
     t('common.requestFailed'),
   );
   const manager = access.state.scopeKey !== token ? null : access.state.kind === 'failed'
-    ? <p className="notice error" role="alert">{access.state.message}</p>
+    ? <Notice>{access.state.message}</Notice>
     : access.state.kind === 'ready' && access.state.value.can_view_runtime
       ? <PluginRuntimeManager key={token} token={token} tenant={tenant} canManage={access.state.value.can_manage_runtime} onPublished={reloadCatalog} /> : null;
   const content = !token || (catalog.scopeKey === token && catalog.kind === 'idle' && catalog.disabled)
@@ -36,7 +36,7 @@ export function PluginsPage({ token, tenant, writeTenant, catalog, reloadCatalog
     : catalog.scopeKey !== token || catalog.kind === 'idle' || catalog.kind === 'loading'
       ? <LoadingState label={t('common.loading')} level="page" />
       : catalog.kind === 'failed'
-        ? <div className="notice error" role="alert">{catalog.message}<button type="button" onClick={() => void reloadCatalog()}>{t('common.retry')}</button></div>
+        ? <Notice action={<button type="button" onClick={() => void reloadCatalog()}>{t('common.retry')}</button>}>{catalog.message}</Notice>
         : !tenant
           ? <p className="notice">{t('plugins.createTenantToConfigure')}</p>
           : <Plugins key={`${token}\0${tenant}\0${writeTenant}`} token={token} tenant={tenant} writeTenant={writeTenant} values={catalog.value} onRefresh={reloadCatalog} refreshError={catalog.refreshError} />;

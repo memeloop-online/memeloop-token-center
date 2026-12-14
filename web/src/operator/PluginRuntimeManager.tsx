@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
-import { Button, Checkbox, Disclosure } from '../design-system';
+import { Notice, Button, Checkbox, Disclosure } from '../design-system';
 import { useI18n } from '../i18n';
 import type { PluginManifest } from '../types';
 import { useConfirmDialog } from '../useConfirmDialog';
@@ -272,10 +272,10 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
   return <article className="panel" aria-label={text.title}>
     {confirmationDialog}
     <div className="panel-title"><div><h2>{text.title}</h2><p className="muted">{text.global}</p></div><Button appearance="secondary" disabled={busy} onClick={() => void load()}>{text.refresh}</Button></div>
-    {error && <p className="notice error" role="alert">{error}</p>}
+    {error && <Notice>{error}</Notice>}
     {message && <p className="notice" role="status">{message}</p>}
     {unavailable ? <p className="muted">{text.unavailable}</p> : <>
-      {statusError && <p className="notice error" role="alert">{statusError}</p>}
+      {statusError && <Notice>{statusError}</Notice>}
       {runtimePending && <p className="notice" role="status">{text.runtimePending}</p>}
       {!status && !statusError && <p role="status">{text.loading}</p>}
       {status && <section aria-label={text.active}>
@@ -285,7 +285,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
           <div className="managed-resource-header"><div><b>{id}</b><span>{versions.join(', ')}</span></div><Button appearance="secondary" disabled={busy || !canManage || Boolean(statusError)} onClick={() => void uninstall(id)}>{text.uninstall}</Button></div>
         </div>)}</div>}
       </section>}
-      {historyError && <p className="notice error" role="alert">{historyError}</p>}
+      {historyError && <Notice>{historyError}</Notice>}
       {!history && !historyError && <p role="status">{text.loading}</p>}
       {history && (!history.installation_enabled ? <p className="notice">{text.disabled}</p> : canManage && <CreateJourney title={text.add} description={text.addHint} open={installOpen} onOpenChange={setInstallOpen} busy={busy}>
         <form className="plugin-runtime-install-form" onSubmit={(event) => { event.preventDefault(); void resolveRelease(); }}>
@@ -295,7 +295,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
           <Disclosure title={text.network}>
             <div className="plugin-runtime-install-form">
               <p className="muted">{text.networkHint}</p>
-              {networkError && <p className="notice error" role="alert">{networkError}</p>}
+              {networkError && <Notice>{networkError}</Notice>}
               <label>{text.network}<select value={network.mode} disabled={busy} onChange={(event) => {
                 setPassword(''); setClearPassword(false);
                 const mode = event.target.value;
@@ -303,7 +303,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
               }}><option value="default">{text.defaultNetwork}</option><option value="direct">{text.direct}</option><option value="group">{text.group}</option><option value="custom">{text.custom}</option></select></label>
               {network.mode === 'group' && <>
                 {!tenant && <p className="notice">{text.needTenant}</p>}
-                {groupsError && <p className="notice error" role="alert">{groupsError}</p>}
+                {groupsError && <Notice>{groupsError}</Notice>}
                 {groupsLoading && <p role="status">{text.loading}</p>}
                 {tenant && !groupsLoading && !groupsError && groups.length === 0 && <p className="muted">{text.noGroups}</p>}
                 <label>{text.groupLabel}<select disabled={busy || !tenant} value={selectedGroup?.id ?? ''} onChange={(event) => {
@@ -323,7 +323,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
             </div>
           </Disclosure>
           <Button appearance="primary" type="submit" disabled={busy || !networkValid || (!networkReady && !networkDirty)}>{busy ? text.pending : text.resolve}</Button>
-          {networkError && <p className="notice error" role="alert">{networkError}</p>}
+          {networkError && <Notice>{networkError}</Notice>}
         </form>
         {resolution && <section className="plugin-runtime-section" aria-label={text.review}>
           <dl className="plugin-release-details"><dt>{text.source}</dt><dd>{resolution.source}</dd><dt>{text.releaseUrl}</dt><dd>{resolution.release_url}</dd><dt>{text.reference}</dt><dd>{resolution.descriptor.reference}</dd><dt>{text.issuer}</dt><dd>{resolution.descriptor.signer.issuer}</dd><dt>{text.identity}</dt><dd>{resolution.descriptor.signer.identity}</dd><dt>{text.digest}</dt><dd>{resolution.descriptor_sha256}</dd></dl>

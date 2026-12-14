@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Combobox, Option } from '@fluentui/react-components';
-import { LoadingState } from '../../design-system';
+import { Notice, LoadingState } from '../../design-system';
 import { api } from '../../api';
 import { useI18n } from '../../i18n';
 import { ModelPicker } from '../../ModelPicker';
@@ -160,7 +160,7 @@ function AssistantSettings({ token, tenant }: { token: string; tenant: string })
       </div>
     </header>
     {!tenant ? <article className="panel settings-card"><div className="empty">{t('settings.selectTenant')}</div></article> : <>
-      {error && <div className="notice error" role="alert">{error}</div>}
+      {error && <Notice>{error}</Notice>}
       {message && <div className="notice success" role="status">{message}</div>}
       <article className="settings-card" aria-busy={loading || saving}>
         <div className="settings-card-heading">

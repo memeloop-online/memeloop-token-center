@@ -1,6 +1,6 @@
 import { api } from '../../api';
 import { RequestTable } from '../../components';
-import { LoadingProgress, LoadingState, PageLoadingRegion } from '../../design-system';
+import { Notice, LoadingProgress, LoadingState, PageLoadingRegion } from '../../design-system';
 import { useI18n } from '../../i18n';
 import type { OperatorMonitoringSnapshot, RequestView, TypedFilterAst, UpstreamAccount, UsageAnalysisSessionBucket, UsageAnalysisTimeBucket } from '../../types';
 import { MonitoringSnapshot } from '../MonitoringSnapshot';
@@ -33,8 +33,8 @@ function monitoringSnapshotPath(tenant: string, now: number) {
 function OverviewMonitoringSection({ state, points, token, tenant }: { state: ResourceState<OperatorMonitoringSnapshot>; points?: UsageAnalysisTimeBucket[]; token: string; tenant: string }) {
   const { t } = useI18n();
   if (state.kind === 'idle' || state.kind === 'loading') return <article className="panel"><div className="panel-title"><h2>{t('monitoring.title')}</h2></div>{!(state.kind === 'idle' && state.disabled) && <LoadingState label={t('common.loading')} level="page" variant="detail" />}</article>;
-  if (state.kind === 'failed') return <article className="panel"><div className="panel-title"><h2>{t('monitoring.title')}</h2></div><div className="notice error" role="alert">{state.message}</div></article>;
-  return <div aria-busy={state.refreshing === true}><LoadingProgress active={state.refreshing === true} label={t('common.loading')} level="page" />{state.refreshError && <div className="notice error" role="alert">{state.refreshError}</div>}<MonitoringSnapshot snapshot={state.value} points={points} quotaSummary={<OverviewUpstreamQuota token={token} tenant={tenant} snapshot={state.value} />} /></div>;
+  if (state.kind === 'failed') return <article className="panel"><div className="panel-title"><h2>{t('monitoring.title')}</h2></div><Notice>{state.message}</Notice></article>;
+  return <div aria-busy={state.refreshing === true}><LoadingProgress active={state.refreshing === true} label={t('common.loading')} level="page" />{state.refreshError && <Notice>{state.refreshError}</Notice>}<MonitoringSnapshot snapshot={state.value} points={points} quotaSummary={<OverviewUpstreamQuota token={token} tenant={tenant} snapshot={state.value} />} /></div>;
 }
 
 function OverviewRecentRequestsSection({ state, onOpenRequest, onOpenSession }: { state: ResourceState<RequestView[]>; onOpenRequest: (requestId: string) => void; onOpenSession: (sessionId: string, keyId?: string, requestId?: string) => void }) {
@@ -43,8 +43,8 @@ function OverviewRecentRequestsSection({ state, onOpenRequest, onOpenSession }: 
     {state.kind === 'idle' || state.kind === 'loading'
       ? !(state.kind === 'idle' && state.disabled) && <LoadingState label={t('common.loading')} />
       : state.kind === 'failed'
-        ? <div className="notice error" role="alert">{state.message}</div>
-        : <><LoadingProgress active={state.refreshing === true} label={t('common.loading')} />{state.refreshError && <div className="notice error" role="alert">{state.refreshError}</div>}<RequestTable requests={state.value} onSelect={(request) => onOpenRequest(request.request_id)} onOpenSession={onOpenSession} /></>}
+        ? <Notice>{state.message}</Notice>
+        : <><LoadingProgress active={state.refreshing === true} label={t('common.loading')} />{state.refreshError && <Notice>{state.refreshError}</Notice>}<RequestTable requests={state.value} onSelect={(request) => onOpenRequest(request.request_id)} onOpenSession={onOpenSession} /></>}
   </article>;
 }
 
@@ -95,7 +95,7 @@ export function UsagePage({ token, tenant, onOpenSession }: OperatorPageProps & 
     <LoadingProgress active={resource.state.kind === 'ready' && resource.state.refreshing === true} label={t('common.loading')} />
     {upstreamMetadataDenied
       ? <div className="notice warning" role="status">{t('usage.upstreamCatalogDenied')}</div>
-      : upstreamMetadataError && <div className="notice error" role="alert">{t('usage.upstreams')}: {upstreamMetadataError}</div>}
+      : upstreamMetadataError && <Notice>{t('usage.upstreams')}: {upstreamMetadataError}</Notice>}
     <UsageAnalysis token={token} tenant={tenant} upstreams={upstreams} onOpenSession={onOpenSession} />
   </PageLoadingRegion>;
 }

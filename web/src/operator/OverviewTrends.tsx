@@ -6,7 +6,7 @@ import { costCurrencies, costOption, latencyOption, throughputOption, type Usage
 import { formatCurrencyDisplay, formatMetricDisplay, formatPercent } from '../format';
 import { LocalSettlementNotice, localSettlementLabel, localSettlementTrendLabel } from '../LocalSettlementNotice';
 import { useI18n } from '../i18n';
-import { LoadingState } from '../design-system';
+import { Notice, LoadingState } from '../design-system';
 import type { OperatorUsageAnalysisTrends, TypedFilterAst } from '../types';
 import { requestDrilldownForOverviewBucket } from './overviewDrilldown';
 import { useOperatorResource } from './hooks/useOperatorResource';
@@ -86,8 +86,8 @@ export function OverviewTrends({ state, onDrilldown }: { state: ResourceState<Op
       </div>;
 
   return <section className="overview-trends" aria-label={t('usage.trend')}>
-    {state.kind === 'failed' && <div className="notice error" role="alert">{state.message}</div>}
-    {state.kind === 'ready' && state.refreshError && <div className="notice error" role="alert">{state.refreshError}</div>}
+    {state.kind === 'failed' && <Notice>{state.message}</Notice>}
+    {state.kind === 'ready' && state.refreshError && <Notice>{state.refreshError}</Notice>}
     {!stats && state.kind !== 'failed' && <LoadingState label={t('common.loading')} className="panel" />}
     {stats && <>
       <p className="usage-time-zone">{bucketTimeZoneNote(locale, stats.time_zone)}</p>

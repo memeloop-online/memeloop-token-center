@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ApiError } from '../api';
-import { Button, Disclosure, Field, FormSection, LoadingProgress, LoadingState, Select } from '../design-system';
+import { Notice, Button, Disclosure, Field, FormSection, LoadingProgress, LoadingState, Select } from '../design-system';
 import { useI18n } from '../i18n';
 import type { RequestEgressSummaryResponse } from '../types';
 import { useOperatorResource } from './hooks/useOperatorResource';
@@ -49,7 +49,7 @@ export function RequestEgressSummaryPanel({ token, tenant }: { token: string; te
         <div className="egress-refresh-control"><Button appearance="secondary" type="button" disabled={busy} onClick={() => setEnd(Date.now())}>{copy.refresh}</Button></div>
       </div>
       <LoadingProgress active={busy} label={copy.loading} />
-      {failure && <div className="notice error" role="alert"><span>{failure}</span><Button appearance="secondary" type="button" onClick={() => void resource.reload()}>{copy.retry}</Button></div>}
+      {failure && <Notice action={<Button appearance="secondary" type="button" onClick={() => void resource.reload()}>{copy.retry}</Button>}><span>{failure}</span></Notice>}
       {!data && busy && <LoadingState label={copy.loading} variant="compact" />}
       {data && <>
         <p>{new Date(data.start).toLocaleString(locale)} ≤ {copy.observed} &lt; {new Date(data.end).toLocaleString(locale)}</p>
