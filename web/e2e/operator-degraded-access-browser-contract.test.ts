@@ -10,7 +10,7 @@ import { operatorFixturePlugin } from './support/navigation-fixture-server.js';
 declare global {
   interface Window {
     degradedStartup?: { modeUnavailable: boolean };
-    degradedFixture: { calls: string[]; mode: 'ok' | 'outage' | 'forbidden' | 'management-denied' };
+    degradedFixture: { calls: string[]; mode: 'ok' | 'outage' | 'forbidden' | 'management-denied' | 'expired' };
     degradedOidc: { sessionRequests: number; deferSession: boolean; releaseSession: (status: number) => void; switchSession: () => void; logoutRequests: Array<{ method: string; credentials: RequestCredentials | undefined; cache: RequestCache | undefined; redirect: RequestRedirect | undefined; authorization: boolean }>; logoutResponses: number; deferLogout: boolean; failLogout: boolean; networkLogout: boolean; releaseLogout: (status: number) => void; replaceSession: () => void };
   }
 }
@@ -177,6 +177,25 @@ test('a baseline 403 deauthorizes the console while a scoped API 403 stays local
   } finally { await browser.close(); await server.close(); }
 });
 
+test('an expired operator write checks the cookie once and preserves the return route without replay', { timeout: 60_000 }, async context => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    await openTenantManager(page, port);
+    await page.getByLabel('Tenant ID', { exact: true }).fill('east');
+    const before = await page.evaluate(() => window.degradedOidc.sessionRequests);
+    await setMode(page, 'expired');
+    await page.getByRole('button', { name: 'Add tenant', exact: true }).click();
+    const login = page.getByRole('link', { name: 'Sign in', exact: true });
+    await login.waitFor();
+    assert.equal(await login.getAttribute('href'), '/operator/auth/login?return_to=%2Ftenants');
+    assert.equal(await page.evaluate(() => window.degradedOidc.sessionRequests), before + 1);
+    assert.equal((await fixtureCalls(page)).filter(call => call === 'POST /internal/v1/tenant-management [-]').length, 1);
+    assert.equal(await page.locator('.tenant-manager').count(), 0);
+  } finally { await browser.close(); await server.close(); }
+});
+
 test('unified sign-in requires a click and an unavailable session read offers retry', { timeout: 60_000 }, async (context) => {
   const executablePath = await requireChromium(context);
   if (!executablePath) return;
@@ -195,7 +214,18 @@ test('unified sign-in requires a click and an unavailable session read offers re
     assert.equal(loginGets, 0);
     assert.equal(await login.getAttribute('href'), '/operator/auth/login?return_to=%2Ftenants');
     assert.equal(await page.getByText('This account does not have access to the admin center.', { exact: false }).count(), 0, 'anonymous 401 cannot imply an unbound identity');
-    await login.click();
+    const position = await login.boundingBox();
+    assert.ok(position);
+    await page.mouse.move(position.x + position.width / 2, position.y + position.height / 2);
+    await page.mouse.down();
+    const before = await page.evaluate(() => {
+      window.degradedOidc.deferSession = true;
+      const count = window.degradedOidc.sessionRequests;
+      window.dispatchEvent(new Event('focus'));
+      return count;
+    });
+    await page.waitForFunction(count => window.degradedOidc.sessionRequests === count + 1, before);
+    await page.mouse.up();
     await page.getByRole('heading', { name: 'Synthetic identity sign-in' }).waitFor();
     assert.equal(loginGets, 1);
     await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1&mode=outage`);

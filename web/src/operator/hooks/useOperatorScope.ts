@@ -197,9 +197,6 @@ export function useOperatorScope() {
   }
 
   useEffect(() => {
-    registerOperatorSessionWrites(writeOwner.current, t('operator.sessionRevalidating'));
-    clearLegacyOperatorCredential();
-    void refreshTenants();
     // Focus may arrive between pointerdown and click. Keep the sign-in link
     // mounted while checking for a login in another tab.
     const revalidate = () => {
@@ -208,6 +205,9 @@ export function useOperatorScope() {
       const pending = refreshTenants(true, true);
       if (verified) setOperatorSessionWrites(writeOwner.current, undefined, pending);
     };
+    registerOperatorSessionWrites(writeOwner.current, t('operator.sessionRevalidating'), revalidate);
+    clearLegacyOperatorCredential();
+    void refreshTenants();
     window.addEventListener('focus', revalidate);
     return () => {
       directoryAttempt.discard();
