@@ -272,10 +272,24 @@ test('failed sign-out keeps the validated page and draft and allows retry', { ti
       await page.locator('.tenant-list').waitFor();
       await page.getByLabel('Tenant ID', { exact: true }).fill('retained-draft');
       await page.evaluate(mode => { window.degradedOidc.failLogout = mode === 'http'; window.degradedOidc.networkLogout = mode === 'network'; }, failure);
-      if (mobile) await page.locator('.app-mobile-menu').click();
+      if (mobile) {
+        await page.locator('.app-mobile-menu').click();
+        const account = page.getByRole('dialog').locator('.app-account');
+        await account.getByText('Synthetic browser operator', { exact: true }).waitFor();
+        await account.getByText('Access scope: Global', { exact: true }).waitFor();
+        assert.equal(await page.locator('.app-account').count(), 1);
+        assert.equal(await account.getByRole('button', { name: 'Sign out', exact: true }).count(), 1);
+      }
       const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
       await signOut.click();
       await page.getByRole('alert').filter({ hasText: 'Could not sign out. Try again.' }).waitFor();
+      if (mobile) {
+        const sidebar = page.locator('.app-sidebar');
+        assert.equal(await sidebar.locator('.app-account .fui-MessageBar[role="alert"]').count(), 1);
+        assert.equal(await sidebar.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        assert.equal(await signOut.evaluate(node => node.getBoundingClientRect().bottom <= innerHeight), true);
+        await sidebar.screenshot({ path: `${webRoot}/e2e-artifacts/account-mobile/sign-out-failure-375.png`, animations: 'disabled' });
+      }
       assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'retained-draft');
       assert.equal(await page.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
       assert.equal(await signOut.isEnabled(), true);
