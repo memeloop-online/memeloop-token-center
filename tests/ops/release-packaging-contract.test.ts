@@ -255,7 +255,16 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(!read('src/plugin_runtime_companions.rs').includes('/usr/local/bin/cosign'));
   assert.ok(!read('Dockerfile.release').includes('npm run build'));
   assert.equal(memoryBinary?.needs, undefined);
-  assert.deepEqual(memoryBinary?.outputs, { memory: '${{ steps.memory-scope.outputs.memory }}' });
+  assert.deepEqual(memoryBinary?.outputs, {
+    memory: '${{ steps.memory-scope.outputs.memory }}',
+    gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
+  });
+  const httpSteps = parsed.jobs?.['signed-release-http']?.steps ?? [];
+  const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
+  assert.equal(gateway?.with?.path, '${{ runner.temp }}/memory-binary/memeloop-token-center');
+  assert.equal(httpSteps.find(step => step.uses?.startsWith('actions/download-artifact@'))?.with?.name, gateway?.with?.name);
+  const verifyGateway = httpSteps.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
+  assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
