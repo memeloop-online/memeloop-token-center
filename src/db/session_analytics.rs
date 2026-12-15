@@ -50,11 +50,35 @@ struct SessionAccumulator {
     archived_only_duration_sum_ms: i64,
 }
 
-// A request can finish without an upstream HTTP status (for example a local
-// cancellation or transport failure). `completed_at` therefore closes the
-// active predicate as well as the status check; retaining the status check
-// also lets PostgreSQL use the existing active-session partial index.
-//
+// Materialize once, before joining page identities or testing model matches.
+// A statement-stable clock makes the live-owner index range searchable, even
+// on partitions containing many unfinished but abandoned requests.
+pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> String {
+    let now = match backend {
+        DatabaseBackend::PostgreSql => {
+            "CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)"
+        }
+        DatabaseBackend::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)",
+    };
+    format!(
+        r#"WITH live_requests AS MATERIALIZED (
+            SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model
+              FROM request_records r
+             WHERE r.tenant_id = $1
+               AND r.completed_at IS NULL
+               AND r.proxy_owner_expires_at > {now}
+               AND r.status_code IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM proxy_operational_terminals operational
+                    WHERE operational.request_id = r.id
+                      AND operational.request_created_at = r.created_at
+                      AND operational.tenant_id = r.tenant_id
+                      AND operational.key_id = r.key_id
+                      AND operational.reservation_id = r.reservation_id)
+        ), {body}"#
+    )
+}
+
 // The default first page is the latency-sensitive Sessions entry point.  Each
 // source below first produces one row per logical session, then contributes at
 // most one page to the global candidate set.  A session in the global top N
@@ -66,7 +90,7 @@ struct SessionAccumulator {
 // Filtered and cursor requests cannot use this shortcut: applying a global
 // predicate after any source LIMIT can hide an arbitrary number of matching
 // sessions.  They continue to use the reference query in `recent_sessions`.
-pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"WITH completed_candidates AS MATERIALIZED (
+pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"completed_candidates AS MATERIALIZED (
            SELECT totals.tenant_id, totals.key_id, totals.session_id,
                   MAX(totals.last_activity_at) AS last_activity_at
              FROM session_usage_totals totals
@@ -81,11 +105,9 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"WITH completed_candid
                   COALESCE(request.conversation_cluster_id,
                       'unlinked:' || request.key_id) AS session_id,
                   MAX(request.created_at) AS last_activity_at
-             FROM request_records request
+             FROM live_requests request
             WHERE request.tenant_id = $1
               AND ($2 = '' OR request.key_id = $2)
-              AND request.status_code IS NULL
-              AND request.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals operational WHERE operational.request_id = request.id AND operational.request_created_at = request.created_at AND operational.tenant_id = request.tenant_id AND operational.key_id = request.key_id AND operational.reservation_id = request.reservation_id)
             GROUP BY request.tenant_id, request.key_id,
                      COALESCE(request.conversation_cluster_id,
                          'unlinked:' || request.key_id)
@@ -149,13 +171,11 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"WITH completed_candid
                   MAX(request.created_at) AS last_activity_at,
                   COUNT(*) AS active_requests
              FROM recent
-             JOIN request_records request
+             JOIN live_requests request
                ON request.tenant_id = recent.tenant_id
               AND request.key_id = recent.key_id
               AND COALESCE(request.conversation_cluster_id,
                       'unlinked:' || request.key_id) = recent.session_id
-              AND request.status_code IS NULL
-              AND request.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals operational WHERE operational.request_id = request.id AND operational.request_created_at = request.created_at AND operational.tenant_id = request.tenant_id AND operational.key_id = request.key_id AND operational.reservation_id = request.reservation_id)
             GROUP BY request.tenant_id, request.key_id,
                      COALESCE(request.conversation_cluster_id,
                          'unlinked:' || request.key_id)
@@ -570,7 +590,7 @@ impl Database {
         // Any global filter or cursor stays on the reference path. In those
         // cases source-local truncation would be incorrect because an arbitrary
         // number of newer non-matching sessions may precede the first match.
-        let reference_query = r#"WITH completed AS (
+        let reference_query = r#"completed AS (
                    SELECT totals.tenant_id, totals.key_id, totals.session_id,
                           MAX(totals.last_activity_at) AS last_activity_at,
                           CAST(SUM(totals.requests) AS BIGINT) AS requests,
@@ -589,11 +609,9 @@ impl Database {
                               'unlinked:' || request.key_id) AS session_id,
                           MAX(request.created_at) AS last_activity_at,
                           COUNT(*) AS active_requests
-                     FROM request_records request
+                     FROM live_requests request
                     WHERE request.tenant_id = $1
                       AND ($2 = '' OR request.key_id = $2)
-                      AND request.status_code IS NULL
-                      AND request.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals operational WHERE operational.request_id = request.id AND operational.request_created_at = request.created_at AND operational.tenant_id = request.tenant_id AND operational.key_id = request.key_id AND operational.reservation_id = request.reservation_id)
                     GROUP BY request.tenant_id, request.key_id,
                              COALESCE(request.conversation_cluster_id,
                                  'unlinked:' || request.key_id)
@@ -673,13 +691,11 @@ impl Database {
                                  AND model_usage.session_id = ranked.session_id
                                  AND model_usage.model = $7)
                            OR EXISTS (
-                              SELECT 1 FROM request_records model_active
+                              SELECT 1 FROM live_requests model_active
                                WHERE model_active.tenant_id = ranked.tenant_id
                                  AND model_active.key_id = ranked.key_id
                                  AND COALESCE(model_active.conversation_cluster_id,
                                      'unlinked:' || model_active.key_id) = ranked.session_id
-                                 AND model_active.status_code IS NULL
-                                 AND model_active.completed_at IS NULL
                                  AND model_active.model = $7)
                            OR EXISTS (
                               SELECT 1 FROM session_archive_unlinked_requests model_archive
@@ -849,10 +865,13 @@ impl Database {
         } else {
             reference_query
         };
-        let mut session_query = sqlx::query(session_query)
-            .bind(tenant_id)
-            .bind(&key_id)
-            .bind(limit);
+        let mut session_query = sqlx::query(sqlx::AssertSqlSafe(session_activity_sql(
+            self.backend,
+            session_query,
+        )))
+        .bind(tenant_id)
+        .bind(&key_id)
+        .bind(limit);
         if !use_candidate_first_page {
             session_query = session_query
                 .bind(before_last_activity_at)
@@ -903,7 +922,7 @@ impl Database {
                 )
                 .await?);
         }
-        let mut statement = "WITH requested(key_id, session_id) AS (VALUES ".to_owned();
+        let mut statement = "requested(key_id, session_id) AS (VALUES ".to_owned();
         for index in 0..identities.len() {
             if index > 0 {
                 statement.push_str(", ");
@@ -934,13 +953,11 @@ impl Database {
                           MAX(request.created_at) AS last_activity_at,
                           COUNT(*) AS active_requests
                      FROM requested
-                     JOIN request_records request
+                     JOIN live_requests request
                        ON request.tenant_id = $1
                       AND request.key_id = requested.key_id
                       AND COALESCE(request.conversation_cluster_id,
                               'unlinked:' || request.key_id) = requested.session_id
-                      AND request.status_code IS NULL
-                      AND request.completed_at IS NULL AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals operational WHERE operational.request_id = request.id AND operational.request_created_at = request.created_at AND operational.tenant_id = request.tenant_id AND operational.key_id = request.key_id AND operational.reservation_id = request.reservation_id)
                     GROUP BY request.tenant_id, request.key_id,
                              COALESCE(request.conversation_cluster_id,
                                  'unlinked:' || request.key_id)
@@ -1007,7 +1024,7 @@ impl Database {
         let query_parameter = state_parameter + 2;
         write!(
             statement,
-            "({0} = 'all' OR ({0} = 'active' AND active.active_requests > 0) OR ({0} = 'has_errors' AND COALESCE(completed.errors, 0) + COALESCE(archived.errors, 0) > 0)) AND ({2} = '' OR LOWER(ranked.session_id) LIKE {2} ESCAPE '\\' OR LOWER(filter_key.alias) LIKE {2} ESCAPE '\\' OR EXISTS (SELECT 1 FROM conversation_observations named_observation WHERE named_observation.key_id = ranked.key_id AND named_observation.cluster_id = ranked.session_id AND LOWER(named_observation.session_name) LIKE {2} ESCAPE '\\') OR EXISTS (SELECT 1 FROM session_generated_titles generated_title WHERE generated_title.tenant_id = ranked.tenant_id AND generated_title.key_id = ranked.key_id AND generated_title.session_id = ranked.session_id AND LOWER(generated_title.title) LIKE {2} ESCAPE '\\')) AND ({1} = '' OR EXISTS (SELECT 1 FROM session_usage_hourly model_usage WHERE model_usage.tenant_id = ranked.tenant_id AND model_usage.key_id = ranked.key_id AND model_usage.session_id = ranked.session_id AND model_usage.model = {1}) OR EXISTS (SELECT 1 FROM request_records model_active WHERE model_active.tenant_id = ranked.tenant_id AND model_active.key_id = ranked.key_id AND COALESCE(model_active.conversation_cluster_id, 'unlinked:' || model_active.key_id) = ranked.session_id AND model_active.status_code IS NULL AND model_active.completed_at IS NULL AND model_active.model = {1}) OR EXISTS (SELECT 1 FROM session_archive_unlinked_requests model_archive WHERE model_archive.tenant_id = ranked.tenant_id AND model_archive.key_id = ranked.key_id AND COALESCE(model_archive.conversation_cluster_id, 'unlinked:' || model_archive.key_id) = ranked.session_id AND model_archive.model = {1}))",
+            "({0} = 'all' OR ({0} = 'active' AND active.active_requests > 0) OR ({0} = 'has_errors' AND COALESCE(completed.errors, 0) + COALESCE(archived.errors, 0) > 0)) AND ({2} = '' OR LOWER(ranked.session_id) LIKE {2} ESCAPE '\\' OR LOWER(filter_key.alias) LIKE {2} ESCAPE '\\' OR EXISTS (SELECT 1 FROM conversation_observations named_observation WHERE named_observation.key_id = ranked.key_id AND named_observation.cluster_id = ranked.session_id AND LOWER(named_observation.session_name) LIKE {2} ESCAPE '\\') OR EXISTS (SELECT 1 FROM session_generated_titles generated_title WHERE generated_title.tenant_id = ranked.tenant_id AND generated_title.key_id = ranked.key_id AND generated_title.session_id = ranked.session_id AND LOWER(generated_title.title) LIKE {2} ESCAPE '\\')) AND ({1} = '' OR EXISTS (SELECT 1 FROM session_usage_hourly model_usage WHERE model_usage.tenant_id = ranked.tenant_id AND model_usage.key_id = ranked.key_id AND model_usage.session_id = ranked.session_id AND model_usage.model = {1}) OR EXISTS (SELECT 1 FROM live_requests model_active WHERE model_active.tenant_id = ranked.tenant_id AND model_active.key_id = ranked.key_id AND COALESCE(model_active.conversation_cluster_id, 'unlinked:' || model_active.key_id) = ranked.session_id AND model_active.model = {1}) OR EXISTS (SELECT 1 FROM session_archive_unlinked_requests model_archive WHERE model_archive.tenant_id = ranked.tenant_id AND model_archive.key_id = ranked.key_id AND COALESCE(model_archive.conversation_cluster_id, 'unlinked:' || model_archive.key_id) = ranked.session_id AND model_archive.model = {1}))",
             format_args!("${state_parameter}"),
             format_args!("${model_parameter}"),
             format_args!("${query_parameter}"),
@@ -1166,7 +1183,11 @@ impl Database {
                ORDER BY recent.last_activity_at DESC, recent.session_id DESC,
                         recent.key_id DESC, totals.currency ASC"#,
         );
-        let mut session_query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
+        let mut session_query = sqlx::query(sqlx::AssertSqlSafe(session_activity_sql(
+            self.backend,
+            &statement,
+        )))
+        .bind(tenant_id);
         for (key_id, session_id) in identities {
             session_query = session_query.bind(key_id.to_string()).bind(session_id);
         }
