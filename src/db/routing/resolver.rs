@@ -784,6 +784,7 @@ impl Database {
             crate::db::queued_reads::Read::Query(connection, sender) => (connection, sender),
             crate::db::queued_reads::Read::Shared(authorized) => return Ok(authorized),
         };
+        connection.query_phase(false);
         let found = sqlx::query(
             "SELECT r.id
              FROM model_routes r

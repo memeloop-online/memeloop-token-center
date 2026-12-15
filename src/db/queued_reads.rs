@@ -45,9 +45,8 @@ impl Database {
             }
         };
         let owner = Pending(reads, key);
-        let mut connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
+        let connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
         drop(owner);
-        connection.query_phase(true);
         Ok(Read::Query(connection, sender))
     }
 }
