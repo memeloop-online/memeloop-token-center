@@ -6895,6 +6895,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut headers = HeaderMap::new();
     headers.insert("x-mtc-subagent", "true".parse().unwrap());
     let from_header = conversation_hints(
+        Protocol::OpenAiResponses,
         &headers,
         &json!({"metadata": {"parent_turn_id": "parent-header"}}),
     );
@@ -6902,6 +6903,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     assert_eq!(from_header.parent_turn_id.as_deref(), Some("parent-header"));
 
     let from_body = conversation_hints(
+        Protocol::OpenAiResponses,
         &HeaderMap::new(),
         &json!({
             "metadata": {"subagent": true},
@@ -6914,7 +6916,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut orphan_headers = HeaderMap::new();
     orphan_headers.insert("x-mtc-subagent", "true".parse().unwrap());
     assert!(
-        !conversation_hints(&orphan_headers, &json!({})).subagent,
+        !conversation_hints(Protocol::OpenAiResponses, &orphan_headers, &json!({})).subagent,
         "an explicit marker without a parent reference must fail closed"
     );
 
@@ -6953,7 +6955,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
             headers.insert("x-mtc-subagent", value.parse().unwrap());
         }
         assert!(
-            !conversation_hints(&headers, &body).subagent,
+            !conversation_hints(Protocol::OpenAiResponses, &headers, &body).subagent,
             "unsupported marker was accepted: headers={headers:?}, body={body}"
         );
     }
@@ -6984,7 +6986,7 @@ fn execution_metadata_accepts_bounded_declared_values_and_w3c_trace_context() {
             .unwrap(),
     );
 
-    let hints = conversation_hints(&headers, &json!({}));
+    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
     assert_eq!(hints.session_id.as_deref(), Some("codex-session-7"));
     assert_eq!(hints.session_name.as_deref(), Some("release dogfood"));
     assert_eq!(
@@ -7025,7 +7027,7 @@ fn execution_metadata_fails_closed_for_invalid_trace_and_secret_like_labels() {
             .parse()
             .unwrap(),
     );
-    let hints = conversation_hints(&headers, &json!({}));
+    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
     assert!(hints.trace_id.is_none());
     assert!(hints.span_id.is_none());
     assert!(hints.parent_span_id.is_none());
