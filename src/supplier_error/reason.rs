@@ -33,7 +33,7 @@ macro_rules! reasons {
 }
 
 reasons! {
-    NoActivePlan => ("no_active_plan", "当前账号没有可用套餐", "quota", false, "check_plan", ["NoAvailablePlan", "NoActivePlan", "NoPlan"]),
+    NoActivePlan => ("no_active_plan", "当前账号没有可用套餐", "quota", false, "check_plan", ["NoAvailablePlan", "NoActivePlan", "NoPlan", "subscription_required"]),
     InsufficientQuota => ("insufficient_quota", "The upstream account has insufficient quota", "quota", false, "check_quota", ["insufficient_user_quota"]),
     AuthenticationInvalid => ("authentication_invalid", "The upstream authentication credentials are invalid", "authentication", false, "check_credentials", ["invalid_api_key"]),
     AuthenticationExpired => ("authentication_expired", "The upstream authentication credentials have expired", "authentication", false, "check_credentials", ["api_key_expired", "token_expired"]),

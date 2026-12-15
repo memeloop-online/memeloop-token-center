@@ -656,6 +656,11 @@ mod tests {
                 "quota",
             ),
             (
+                "subscription_required",
+                "当前账号没有可用套餐，请完成订购或续费后重试。",
+                "quota",
+            ),
+            (
                 "new_provider_code",
                 "Unsupported tool schema: tools[3].parameters",
                 "upstream",
