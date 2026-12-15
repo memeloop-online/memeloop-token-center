@@ -725,6 +725,8 @@ mod tests {
         .unwrap();
         client.initialize().await.unwrap();
         database.history_capture_pending(64).await.unwrap();
+        // A pool ping can still be part of the pre-activation cohort.
+        database.wait_for_history_capture_horizon().await;
         let owner = Uuid::now_v7();
         let mut snapshot = database
             .history_begin_source_snapshot(&source, owner)
