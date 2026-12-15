@@ -562,6 +562,7 @@ impl Database {
                 return Ok(false);
             }
         }
+        let partition = partition.predicate();
         if let Some(proof) = legacy.as_ref() {
             // Gateway registration locks the request before inserting the
             // attempt. Yield to it rather than racing the same unique key.
@@ -571,10 +572,11 @@ impl Database {
                     proof.staging.origin,
                     StagingOrigin::PublishedBareRequest { .. }
                 )
-                && sqlx::query(
+                && sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3
-                     AND created_at=$4 AND request_object=$5 FOR UPDATE SKIP LOCKED",
-                )
+                     AND created_at=$4 AND request_object=$5{partition} FOR UPDATE SKIP LOCKED",
+                )))
+                .persistent(false)
                 .bind(request_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(&proof.key_id)
@@ -593,7 +595,6 @@ impl Database {
                 return Ok(false);
             }
         }
-        let partition = partition.predicate();
         let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}")))
             .persistent(false)
             .bind(&effective.object_locator)
