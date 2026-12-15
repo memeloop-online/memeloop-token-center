@@ -5,6 +5,59 @@ use super::*;
 const MAINTENANCE_LOCK: i64 = 5569905361512744002;
 
 impl Database {
+    // Reconstruct pre-locator releases explicitly. Current catalog builders
+    // emit located SQL, which must not change the hashes of accepted upgrades.
+    fn unlocated_capture_versions(&self) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        let mut versions = self.history_capture_catalog(true, true, true, true, false)?;
+        let distinct_predecessor = self.history_capture_catalog(true, true, true, false, false)?;
+        versions.extend(
+            distinct_predecessor
+                .into_iter()
+                .filter(|d| d.table == "terminal_projection_outbox" && d.event == "UPDATE"),
+        );
+        for prior in self.history_capture_catalog(
+            false,
+            false,
+            self.can_drain_deferred_terminal_events(),
+            false,
+            false,
+        )? {
+            versions.push(prior.without_off_guard()?);
+            versions.push(prior);
+        }
+        Ok(versions)
+    }
+
+    /// The caller holds the bootstrap mutex and the capture-state barrier.
+    /// Keep trigger OIDs and partition clones; reject any unrecognized body.
+    pub(super) async fn upgrade_history_dependencies(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<(), HistoryError> {
+        let versions = self.unlocated_capture_versions()?;
+        let current = self.history_capture_catalog(true, true, true, true, true)?;
+        for (previous, next) in versions.iter().zip(&current) {
+            if previous.body == next.body || next.matches(tx).await? {
+                continue;
+            }
+            if !next.matches_version(tx, &versions).await? {
+                return Err(HistoryError::Verification(
+                    "unknown history dependency capture",
+                ));
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",
+                next.name, next.body, next.name, next.manifest,
+            ))).execute(&mut **tx).await?;
+            if !next.matches(tx).await? {
+                return Err(HistoryError::Verification(
+                    "history dependency capture upgrade",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn history_bootstrap_maintenance_lock(
         transaction: &mut Transaction<'_, Any>,
     ) -> Result<(), HistoryError> {
@@ -103,6 +156,7 @@ impl Database {
         Self::history_require_unprepared(&mut transaction).await?;
         let previous_definitions =
             self.history_capture_definitions_with_change_guards(false, false)?;
+        let unlocated = self.unlocated_capture_versions()?;
         for definition in self.history_capture_definitions()? {
             if definition.matches(&mut transaction).await? {
                 continue;
@@ -111,25 +165,12 @@ impl Database {
                 .iter()
                 .find(|old| old.name == definition.name)
                 .ok_or(HistoryError::Mismatch)?;
-            let old_body=previous.body.replacen("BEGIN IF (SELECT mode FROM request_history_state WHERE id=1)='off' THEN RETURN NULL; END IF; ","BEGIN ",1);
-            let old = CaptureDefinition {
-                table: definition.table,
-                event: definition.event,
-                name: definition.name.clone(),
-                manifest: format!(
-                    "mtc-history-bootstrap-v1-{}",
-                    crate::request_history::canonical_hash(&(
-                        1,
-                        definition.table,
-                        definition.event,
-                        &old_body
-                    ))?
-                ),
-                body: old_body,
-                sql: String::new(),
-            };
+            let old = previous.without_off_guard()?;
             let known = previous.matches(&mut transaction).await?
                 || old.matches(&mut transaction).await?
+                || definition
+                    .matches_version(&mut transaction, &unlocated)
+                    .await?
                 || self
                     .prior_terminal_matches(&definition, &mut transaction)
                     .await?;
@@ -230,6 +271,7 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
         let previous = self.history_capture_definitions_with_change_guards(true, false)?;
+        let unlocated = self.unlocated_capture_versions()?;
         let current = self.history_capture_definitions()?;
         for table in [
             "terminal_projection_outbox",
@@ -247,8 +289,9 @@ impl Database {
                 .iter()
                 .find(|d| d.name == next.name)
                 .ok_or(HistoryError::Mismatch)?;
-            let known =
-                old.matches(&mut tx).await? || self.prior_terminal_matches(next, &mut tx).await?;
+            let known = old.matches(&mut tx).await?
+                || self.prior_terminal_matches(next, &mut tx).await?
+                || next.matches_version(&mut tx, &unlocated).await?;
             if !known {
                 return Err(HistoryError::Verification(
                     "unknown terminal update capture function",
@@ -325,6 +368,37 @@ impl Database {
 }
 
 impl CaptureDefinition {
+    fn without_off_guard(&self) -> Result<Self, HistoryError> {
+        let body = self.body.replacen(
+            "BEGIN IF (SELECT mode FROM request_history_state WHERE id=1)='off' THEN RETURN NULL; END IF; ",
+            "BEGIN ", 1,
+        );
+        Ok(Self {
+            table: self.table,
+            event: self.event,
+            name: self.name.clone(),
+            manifest: format!(
+                "mtc-history-bootstrap-v1-{}",
+                crate::request_history::canonical_hash(&(1, self.table, self.event, &body))?
+            ),
+            body,
+            sql: String::new(),
+        })
+    }
+
+    async fn matches_version(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        versions: &[Self],
+    ) -> Result<bool, HistoryError> {
+        for version in versions.iter().filter(|version| version.name == self.name) {
+            if version.matches(transaction).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn matches(
         &self,
         transaction: &mut Transaction<'_, Any>,
@@ -343,6 +417,82 @@ impl CaptureDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn install_unlocated_predecessors(database: &Database) {
+        for (name, lease_guard, off_guard) in [
+            ("history_terminal_projection_outbox_update", true, true),
+            ("history_response_archive_spools_update", false, true),
+            ("history_request_records_update", false, false),
+        ] {
+            let prior = database
+                .history_capture_catalog(false, lease_guard, true, false, false)
+                .unwrap()
+                .into_iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            let prior = if off_guard {
+                prior
+            } else {
+                prior.without_off_guard().unwrap()
+            };
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $history${}$history$; COMMENT ON FUNCTION {}() IS '{}';",
+                prior.name, prior.body, prior.name, prior.manifest,
+            ))).execute(&database.pool).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_history_egress_upgrade_refreshes_both_identities_without_partition_locks() {
+        let Ok(postgres) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let database = Database::connect_with_max(fixture.url(), 2).await.unwrap();
+        database.migrate().await.unwrap();
+        database.history_bootstrap_capture().await.unwrap();
+        install_unlocated_predecessors(&database).await;
+        database.history_prepare_activation().await.unwrap();
+        database.history_prepare_activation().await.unwrap();
+        database.history_activate_capture().await.unwrap();
+        install_unlocated_predecessors(&database).await;
+        database.history_upgrade_terminal_capture().await.unwrap();
+        database.history_upgrade_terminal_capture().await.unwrap();
+        install_unlocated_predecessors(&database).await;
+        let prior = database
+            .history_capture_catalog(true, true, true, true, false)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "history_request_egress_attempts_insert")
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(prior.sql))
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        database.migrate().await.unwrap();
+        database.migrate().await.unwrap();
+        sqlx::raw_sql("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES ('request',1,'tenant','key');
+            INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ('request','tenant','key',1,'openai','fixture',1,1,1,'gap://fixture/request','reservation','USD');
+            INSERT INTO request_event_locators(id,created_at,tenant_id,key_id,request_id) VALUES ('event',2,'tenant','key','request');
+            INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,input_tokens,output_tokens,cost_micros) VALUES ('event','tenant','key','request',2,'started','openai','fixture',0,0,0);
+            DELETE FROM request_history_export;").execute(&database.pool).await.unwrap();
+        let mut tx = database.pool.begin().await.unwrap();
+        sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO request_egress_attempts (request_id,attempt_id,outbound_attempt,connect_attempt,route_id,upstream_account_id,credential_generation,transport_revision,observed_at,snapshot_json,transport_json) VALUES ('request','attempt',1,1,'route','account',1,1,2,'{}','{}')")
+            .execute(&mut *tx).await.unwrap();
+        let locks: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND relation IN (SELECT inhrelid FROM pg_inherits WHERE inhparent IN ('request_records'::regclass,'request_events'::regclass))")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(locks, 0);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM request_history_export WHERE tenant_id='tenant' AND key_id='key' AND ((source='native' AND request_id='request' AND created_at=1) OR (source='event' AND request_id='event' AND created_at=2))")
+            .fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(count, 2);
+        tx.rollback().await.unwrap();
+        database.close().await;
+        fixture.cleanup().await;
+    }
 
     #[tokio::test]
     #[ignore = "existing CI supplies PostgreSQL and ClickHouse"]

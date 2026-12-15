@@ -60,6 +60,75 @@ impl Fixture {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
+    let fixture = Fixture::new().await;
+    let mut connection = fixture.database.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE terminal_projection_outbox (
+            request_id TEXT PRIMARY KEY, completed_at BIGINT NOT NULL, projected_at BIGINT,
+            lease_owner TEXT, lease_expires_at BIGINT);
+         CREATE INDEX terminal_projection_pending_idx ON terminal_projection_outbox
+            (projected_at, lease_expires_at, completed_at, request_id);
+         INSERT INTO terminal_projection_outbox (request_id, completed_at)
+            SELECT i::text, i/8 FROM generate_series(1,20000) i;
+         ANALYZE terminal_projection_outbox",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    let oid = "SELECT 'terminal_pending_completion_order_idx'::regclass::oid::bigint";
+    terminal_order::ensure(&mut connection).await.unwrap();
+    let before: i64 = sqlx::query_scalar(oid)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    terminal_order::ensure(&mut connection).await.unwrap();
+    let after: i64 = sqlx::query_scalar(oid)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let plan = sqlx::query_scalar::<_, String>(
+        "EXPLAIN SELECT request_id FROM terminal_projection_outbox
+         WHERE projected_at IS NULL AND (lease_owner IS NULL OR lease_owner <> 'other')
+         AND (lease_expires_at IS NULL OR lease_expires_at <= 100)
+         ORDER BY completed_at, request_id LIMIT 4 FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(
+        plan.contains("terminal_pending_completion_order_idx"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Sort"), "{plan}");
+    for keys in [
+        "request_id, completed_at",
+        "completed_at, request_id DESC",
+        "completed_at NULLS FIRST, request_id",
+        "completed_at, request_id text_pattern_ops",
+        "completed_at, request_id COLLATE \"C\"",
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX terminal_pending_completion_order_idx;
+             CREATE INDEX terminal_pending_completion_order_idx ON terminal_projection_outbox
+                ({keys}) WHERE projected_at IS NULL"
+        )))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        assert!(
+            terminal_order::ensure(&mut connection).await.is_err(),
+            "{keys}"
+        );
+    }
+    drop(connection);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn postgres173_online_upgrade_reuses_index_and_rejects_wrong_definition() {
     let fixture = Fixture::new().await;
     let mut connection = fixture.database.pool.acquire().await.unwrap();
