@@ -1,4 +1,5 @@
 use super::*;
+use crate::db::allocation::AllocationOutcome;
 use crate::request_history::HistoryIdentity;
 use serde_json::json;
 
@@ -87,10 +88,11 @@ async fn exercise_coverage(url: &str) {
     let request = Uuid::now_v7();
     let unfinished = Uuid::now_v7();
     for id in [request, unfinished] {
-        assert!(
+        assert_eq!(
             db.allocation_reserve(tenant, None, id, None, (&a.to_string(), 1), now)
                 .await
-                .unwrap()
+                .unwrap(),
+            AllocationOutcome::Committed
         );
     }
     let original = snapshot(tenant, request, a, now, 1);
@@ -244,7 +246,7 @@ async fn exercise_coverage(url: &str) {
     let switch_tenant = Uuid::now_v7();
     register(&db, switch_tenant, now, 1).await;
     let switch_request = Uuid::now_v7();
-    assert!(
+    assert_eq!(
         db.allocation_reserve(
             switch_tenant,
             None,
@@ -254,7 +256,8 @@ async fn exercise_coverage(url: &str) {
             now
         )
         .await
-        .unwrap()
+        .unwrap(),
+        AllocationOutcome::Committed
     );
     deliver(&db, &[snapshot(switch_tenant, switch_request, b, now, 100)]).await;
     sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
@@ -492,7 +495,7 @@ async fn allocation_history_real_services_acceptance() {
         .await
         .unwrap();
     let request = values[0].identity.request_id;
-    assert!(
+    assert_eq!(
         db.allocation_reserve(
             tenant,
             Some(0),
@@ -502,7 +505,8 @@ async fn allocation_history_real_services_acceptance() {
             now - 1000
         )
         .await
-        .unwrap()
+        .unwrap(),
+        AllocationOutcome::Committed
     );
     // The foreground and history consumer fence the same tenant revision.
     // A failed background apply must leave its committed exact receipts intact.
@@ -513,8 +517,8 @@ async fn allocation_history_real_services_acceptance() {
         .await
         .unwrap();
     let contested_request = Uuid::now_v7();
-    assert!(
-        !db.allocation_reserve(
+    assert_eq!(
+        db.allocation_reserve(
             tenant,
             Some(1),
             contested_request,
@@ -524,6 +528,7 @@ async fn allocation_history_real_services_acceptance() {
         )
         .await
         .unwrap(),
+        AllocationOutcome::Busy,
         "foreground contention must return without an uncommitted reservation"
     );
     assert!(
@@ -562,8 +567,8 @@ async fn allocation_history_real_services_acceptance() {
             .await
             .unwrap()
     );
-    assert!(
-        !db.allocation_reserve(
+    assert_eq!(
+        db.allocation_reserve(
             tenant,
             Some(1),
             contested_request,
@@ -573,6 +578,7 @@ async fn allocation_history_real_services_acceptance() {
         )
         .await
         .unwrap(),
+        AllocationOutcome::Conflict,
         "the stale foreground revision must not overwrite the committed history batch"
     );
     let ready: i64 =
