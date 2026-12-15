@@ -134,11 +134,15 @@ impl Reservation {
         })
     }
 
+    pub fn requires_binding(&self) -> bool {
+        self.session.is_some() && self.preferred.is_none()
+    }
+
     pub async fn commit(
         self,
         state: &AppState,
         selected: &GroupRoutingCandidate,
-    ) -> Result<bool, AppError> {
+    ) -> Result<crate::db::allocation::AllocationOutcome, AppError> {
         state
             .db
             .allocation_reserve(

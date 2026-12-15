@@ -20,14 +20,22 @@ runs:
         [[ "$MTC_FIXTURE_INSTALLER" =~ ^ghcr\.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:[a-f0-9]{64}$ ]]
         dir=$(mktemp -d "$RUNNER_TEMP/verified-installer.XXXXXXXX")
         cd "$dir"
-        curl --fail --location --retry 3 --max-time 120 \
+        curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
           https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz \
           --output crane.tar.gz
         echo '5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e  crane.tar.gz' | sha256sum --check --strict
         tar -xzf crane.tar.gz crane
         ./crane config --platform linux/amd64 "$MTC_FIXTURE_INSTALLER" |
           jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision'
-        timeout 300 ./crane export --platform linux/amd64 "$MTC_FIXTURE_INSTALLER" installer.tar
+        # An interrupted layer can leave a partial tar. Start each attempt
+        # with a fresh output and keep the same pinned installer digest.
+        for attempt in 1 2 3; do
+          if timeout 300 ./crane export --platform linux/amd64 "$MTC_FIXTURE_INSTALLER" "installer-$attempt.tar"; then
+            mv "installer-$attempt.tar" installer.tar
+            break
+          fi
+          if [[ "$attempt" == 3 ]]; then exit 1; fi
+        done
         for binary in install-plugin-oci cosign; do
           tar -xOf installer.tar "usr/local/bin/$binary" > "$binary"
           test -s "$binary"

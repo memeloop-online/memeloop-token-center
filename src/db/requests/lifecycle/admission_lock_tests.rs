@@ -552,6 +552,23 @@ async fn postgres_queued_price_reads_share_only_the_pending_checkout() {
     assert!(futures_util::poll!(&mut other).is_pending());
     assert!(futures_util::poll!(&mut missing).is_pending());
     assert_eq!(db.price_reads.lock().unwrap().len(), 2);
+    let grant = |id| {
+        Box::pin(db.credential_has_authorized_route(
+            id,
+            fixture.key.tenant_id,
+            "admission-model",
+            "openai",
+        ))
+    };
+    let mut leader = grant(fixture.key.key_id);
+    let mut follower = grant(fixture.key.key_id);
+    let mut distinct = grant(Uuid::new_v4());
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    assert!(futures_util::poll!(&mut distinct).is_pending());
+    assert_eq!(db.grant_reads.lock().unwrap().len(), 2);
+    drop(distinct);
+    assert_eq!(db.grant_reads.lock().unwrap().len(), 1);
     drop(first);
     assert!(futures_util::poll!(&mut next).is_pending());
     let mut shared = read("USD");
@@ -559,6 +576,13 @@ async fn postgres_queued_price_reads_share_only_the_pending_checkout() {
     for connection in held {
         connection.finish();
     }
+    assert!(!leader.await.unwrap());
+    assert!(matches!(
+        futures_util::poll!(&mut follower),
+        std::task::Poll::Ready(Ok(false))
+    ));
+    drop(follower);
+    assert!(db.grant_reads.lock().unwrap().is_empty());
     let (price, owner) = next.await.unwrap();
     assert!(matches!(other.await, Err(AppError::UnpricedModel)));
     assert!(matches!(

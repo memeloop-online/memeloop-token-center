@@ -32,6 +32,7 @@ mod operator_identity170_tests;
 mod operator_identity_convergence;
 mod plaintext_sweep;
 pub(crate) mod started_duty;
+mod terminal_order;
 #[cfg(test)]
 mod transport_policy_tests;
 
@@ -2025,6 +2026,7 @@ impl Database {
             online173::prepare(&mut connection).await?;
             online174::prepare(&mut connection).await?;
             online175::prepare(&mut connection).await?;
+            online173::prepare_history_dependencies(&mut connection).await?;
             identity
         } else {
             None
@@ -2155,6 +2157,9 @@ impl Database {
         }
         apply_migration_range(&mut transaction, migrations, 44, 109).await?;
         apply_migration_range(&mut transaction, migrations, 110, i64::MAX).await?;
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            online173::ensure_history_dependencies(&mut transaction).await?;
+        }
         self.upgrade_generation_receipt_capture(&mut transaction)
             .await
             .map_err(|error| match error {
@@ -2191,6 +2196,9 @@ impl Database {
             online173::verify(&mut connection).await?;
             online174::verify(&mut connection).await?;
             online175::verify(&mut connection).await?;
+            // The session migration lock still serializes deploys. Build outside
+            // the transaction, including for fresh databases and current ledgers.
+            terminal_order::ensure(&mut connection).await?;
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
                 generation: 176,
             })?;

@@ -123,37 +123,65 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
         assert!(String::from_utf8_lossy(&bytes).contains("response.completed"));
     }
     server.await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        fixture.state.proxy_lifecycles.wait_for_idle().await;
-        let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-        let owner = Uuid::now_v7();
-        loop {
-            let tasks = fixture.state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap();
-            for request_id in &tasks {
-                assert!(fixture.state.db.write_claimed_terminal_stats_task(owner, *request_id).await.unwrap());
-            }
-            if !tasks.is_empty() {
-                continue;
-            }
-            let ready: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records q LEFT JOIN proxy_operational_terminals o ON o.request_id = q.id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id WHERE q.key_id = $1 AND (q.completed_at IS NOT NULL OR (o.completed_at IS NOT NULL AND p.unknown_reason IS NOT NULL))")
-                .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
-            if ready == 65 {
-                let finished: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_events WHERE key_id = $1 AND event_kind = 'finished'")
-                    .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
-                // Operational completion also projects the cancelled request,
-                // while its reservation remains financially unknown.
-                if finished == 65 {
-                    break;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        pool.close().await;
-    })
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.state.proxy_lifecycles.wait_for_idle(),
+    )
     .await
-    .unwrap();
+    .expect("all 65 stream owners must exit");
     drain_archive_capture(&fixture).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    // Drive the worker's two queues in batches. Bound stalls, not the sum
+    // of 65 real SQLite transactions. A deferred write is eligible next pass.
+    let db = &fixture.state.db;
+    let mut progress = tokio::time::Instant::now();
+    let mut previous = (0, 0);
+    loop {
+        let owner = Uuid::now_v7();
+        let mut projected = false;
+        for request in db
+            .claim_terminal_stats_write_tasks(owner, 32)
+            .await
+            .unwrap()
+        {
+            if db
+                .write_claimed_terminal_stats_task(owner, request)
+                .await
+                .unwrap()
+            {
+                projected = true;
+            }
+        }
+        db.publish_pending_proxy_started_events().await.unwrap();
+        if projected {
+            progress = tokio::time::Instant::now();
+            continue;
+        }
+        let ready: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records q LEFT JOIN proxy_operational_terminals o ON o.request_id = q.id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id WHERE q.key_id = $1 AND (q.completed_at IS NOT NULL OR (o.completed_at IS NOT NULL AND p.unknown_reason IS NOT NULL))")
+            .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+        let finished: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_events WHERE key_id = $1 AND event_kind = 'finished'",
+        )
+        .bind(fixture.key_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM terminal_projection_outbox WHERE key_id = $1 AND projected_at IS NULL")
+            .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
+        if ready == 65 && finished == 65 && pending == 0 {
+            break;
+        }
+        if (ready, finished) != previous {
+            previous = (ready, finished);
+            progress = tokio::time::Instant::now();
+            continue;
+        }
+        assert!(
+            progress.elapsed() < Duration::from_secs(5),
+            "terminal worker stalled: ready={ready}, finished={finished}, pending={pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let rows = sqlx::query(
         "SELECT COALESCE(q.status_code, o.status_code) AS status_code, q.completed_at, q.status_code AS financial_status, r.status, r.actual_micros, p.state AS pending_state, p.unknown_reason, o.error_code AS operational_error, o.completed_at AS operational_completed, (SELECT COUNT(*) FROM ledger_entries l WHERE l.source = q.reservation_id) AS ledger_count, (SELECT COUNT(*) FROM request_events e WHERE e.request_id = q.id AND e.event_kind = 'finished') AS event_count FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id LEFT JOIN pending_proxy_settlements p ON p.request_id = q.id LEFT JOIN proxy_operational_terminals o ON o.request_id = q.id",
     )
