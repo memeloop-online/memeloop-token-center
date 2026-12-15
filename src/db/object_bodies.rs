@@ -489,7 +489,7 @@ impl Database {
                 "{query}{}",
                 partition.qualified()
             )))
-            .persistent(false)
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
             .fetch_optional(&self.pool)
@@ -576,7 +576,7 @@ impl Database {
                     "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3
                      AND created_at=$4 AND request_object=$5{partition} FOR UPDATE SKIP LOCKED",
                 )))
-                .persistent(false)
+                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
                 .bind(request_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(&proof.key_id)
@@ -596,7 +596,7 @@ impl Database {
             }
         }
         let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}")))
-            .persistent(false)
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(&effective.object_locator)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
@@ -627,7 +627,7 @@ impl Database {
             let matching = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND {column}=$3{partition}{lock}"
             )))
-            .persistent(false)
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
             .bind(&effective.object_locator)

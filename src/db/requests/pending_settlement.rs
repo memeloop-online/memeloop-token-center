@@ -148,7 +148,7 @@ impl Database {
             "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
         );
         let owned = sqlx::query(sqlx::AssertSqlSafe(lock_query))
-            .persistent(false)
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(owner.request_id.to_string())
             .bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string())
