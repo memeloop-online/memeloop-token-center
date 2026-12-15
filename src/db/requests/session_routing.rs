@@ -52,9 +52,7 @@ impl Database {
             .is_some_and(|track| track.linear_generation() >= 167)
     }
 
-    /// Makes a streaming terminal visible to every gateway replica before the
-    /// downstream body is closed. This records routing evidence only; it never
-    /// settles, replays, or otherwise changes the current request.
+    /// Publishes the session terminal and key-pair signal in a single write.
     pub(crate) async fn record_key_pair_terminal(
         &self,
         input: KeyPairTerminalInput<'_>,
@@ -103,16 +101,6 @@ impl Database {
         .bind(input.endpoint)
         .execute(&self.pool)
         .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn record_session_routing_terminal(
-        &self,
-        input: SessionRoutingTerminalInput<'_>,
-    ) -> Result<(), AppError> {
-        let mut transaction = self.begin_write_transaction().await?;
-        upsert_session_routing_terminal_in_transaction(&mut transaction, input).await?;
-        transaction.commit().await?;
         Ok(())
     }
 
@@ -253,37 +241,39 @@ pub(super) async fn upsert_session_routing_terminal_from_request_in_transaction(
     Ok(())
 }
 
-async fn upsert_session_routing_terminal_in_transaction(
-    transaction: &mut Transaction<'_, Any>,
-    input: SessionRoutingTerminalInput<'_>,
-) -> Result<(), AppError> {
-    let expires_at = input
-        .observed_at
-        .saturating_add(SESSION_ROUTING_TERMINAL_TTL_MS);
-    sqlx::query(
-        "INSERT INTO session_routing_terminals (
+impl Database {
+    pub(crate) async fn record_session_routing_terminal(
+        &self,
+        input: SessionRoutingTerminalInput<'_>,
+    ) -> Result<(), AppError> {
+        let expires_at = input
+            .observed_at
+            .saturating_add(SESSION_ROUTING_TERMINAL_TTL_MS);
+        sqlx::query(
+            "INSERT INTO session_routing_terminals (
              tenant_id, principal_id, key_id, explicit_session_id, model, protocol,
              request_id, observed_at, status_code, error_code, model_route_id,
              upstream_account_id, expires_at
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          ON CONFLICT (request_id) DO NOTHING",
-    )
-    .bind(input.key.tenant_id.to_string())
-    .bind(input.key.principal_id.to_string())
-    .bind(input.key.key_id.to_string())
-    .bind(input.explicit_session_id)
-    .bind(input.model)
-    .bind(input.protocol)
-    .bind(input.request_id.to_string())
-    .bind(input.observed_at)
-    .bind(input.status_code)
-    .bind(input.error_code)
-    .bind(input.model_route_id.map(|id| id.to_string()))
-    .bind(input.upstream_account_id.map(|id| id.to_string()))
-    .bind(expires_at)
-    .execute(&mut **transaction)
-    .await?;
-    Ok(())
+        )
+        .bind(input.key.tenant_id.to_string())
+        .bind(input.key.principal_id.to_string())
+        .bind(input.key.key_id.to_string())
+        .bind(input.explicit_session_id)
+        .bind(input.model)
+        .bind(input.protocol)
+        .bind(input.request_id.to_string())
+        .bind(input.observed_at)
+        .bind(input.status_code)
+        .bind(input.error_code)
+        .bind(input.model_route_id.map(|id| id.to_string()))
+        .bind(input.upstream_account_id.map(|id| id.to_string()))
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 pub(crate) fn is_session_avoid_terminal(status_code: i64, error_code: Option<&str>) -> bool {
