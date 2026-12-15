@@ -282,16 +282,16 @@ test('failed sign-out keeps the validated page and draft and allows retry', { ti
         assert.equal(await page.locator('.app-sidebar').evaluate(node => node.scrollWidth <= node.clientWidth), true);
         await page.screenshot({ path: `${webRoot}/e2e-artifacts/account-mobile/sidebar-375.png`, animations: 'disabled' });
         await account.click();
-        await page.locator('.identity-session-details').waitFor();
+        await page.locator('.identity-session-details').getByText('Access scope: Global', { exact: true }).waitFor();
         await page.locator('.app-sidebar').waitFor({ state: 'hidden' });
       }
       const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
       await signOut.click();
       await page.getByRole('alert').filter({ hasText: 'Could not sign out. Try again.' }).waitFor();
       if (mobile) {
-        const personal = page.locator('.identity-workspace');
-        assert.equal(await personal.locator('.fui-MessageBar[role="alert"]').count(), 1);
-        assert.equal(await personal.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+        const main = page.locator('.app-main-content');
+        assert.equal(await main.locator('.fui-MessageBar[role="alert"]').count(), 1);
+        assert.equal(await main.evaluate(node => node.scrollWidth <= node.clientWidth), true);
         await signOut.scrollIntoViewIfNeeded();
         await page.screenshot({ path: `${webRoot}/e2e-artifacts/account-mobile/sign-out-failure-375.png`, animations: 'disabled' });
       }
@@ -304,6 +304,34 @@ test('failed sign-out keeps the validated page and draft and allows retry', { ti
       assert.equal(await page.locator('.tenant-manager').count(), 0);
       assert.equal(await page.evaluate(() => window.degradedOidc.logoutRequests.length), 2);
     }
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('a delayed sign-out 503 stays actionable after navigating away from personal identity', { timeout: 60_000 }, async context => {
+  const executablePath = await requireChromium(context);
+  if (!executablePath) return;
+  const { server, browser, page, port } = await openFixture(executablePath);
+  try {
+    await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1&sidebar=1`);
+    await page.locator('.tenant-list').waitFor();
+    await page.locator('.app-account').click();
+    await page.evaluate(() => { window.degradedOidc.deferLogout = true; });
+    const signOut = page.getByRole('button', { name: 'Sign out', exact: true });
+    await signOut.click();
+    await page.waitForFunction(() => window.degradedOidc.logoutRequests.length === 1);
+    await page.locator('.app-navigation a[href="/tenants"]').click();
+    await page.locator('.tenant-list').waitFor();
+    await page.evaluate(() => {
+      window.degradedOidc.deferLogout = false;
+      window.degradedOidc.releaseLogout(503);
+    });
+    const alert = page.getByRole('alert').filter({ hasText: 'Could not sign out. Try again.' });
+    await alert.waitFor();
+    assert.equal(await signOut.count(), 1);
+    await alert.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await page.getByRole('link', { name: 'Sign in', exact: true }).waitFor();
+    assert.equal(await alert.count(), 0);
+    assert.equal(await page.evaluate(() => window.degradedOidc.logoutRequests.length), 2);
   } finally { await browser.close(); await server.close(); }
 });
 

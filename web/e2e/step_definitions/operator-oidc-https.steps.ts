@@ -246,6 +246,7 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
   await beforeLeaving(this, 'sign out');
   await openPersonalIdentity(page);
   await page.getByRole('region', { name: 'Current session', exact: true }).getByText(sessionDisplayName, { exact: true }).waitFor();
+  await page.locator('.identity-session-details').getByText('Access scope: Current tenant', { exact: true }).waitFor();
   assert.equal(await page.locator('.identity-workspace [role="tab"]').count(), 1);
   const logout = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/logout');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();

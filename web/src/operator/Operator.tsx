@@ -312,11 +312,10 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     ? requestDrilldown
     : undefined;
 
-  const signOut = scope.sessionKey && <>
-    {scope.signOutError && <Notice>{scope.signOutError}</Notice>}
-    <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
-  </>;
+  const signOutAction = scope.sessionKey && <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>;
+  const signOut = !scope.signOutError && signOutAction;
   const notices = <>
+    {scope.signOutError && <Notice action={signOutAction}>{scope.signOutError}</Notice>}
     {scope.error && <Notice>{scope.error}</Notice>}
     {scope.serviceFault && <Notice action={<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button>}>{scope.serviceFault}</Notice>}
   </>;

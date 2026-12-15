@@ -5,15 +5,15 @@ import { useConfirmDialog } from '../../useConfirmDialog';
 import { useGuardedNavigation, useNavigationGuard } from '../../app/NavigationGuard';
 import { serviceCredentialScopeGroups, supportedServiceCredentialScopes } from '../serviceCredentialScopes';
 import { identityCopy } from '../identityCopy';
+import type { OperatorAccess } from '../scope/operatorAccess';
 import './identityWorkspace.css';
 
 export type IdentityTab = 'identity' | 'tenants' | 'service-credentials';
 
-export interface CurrentSessionDetails {
+export interface CurrentSessionDetails extends OperatorAccess {
   displayName: string;
   groups: readonly string[] | null;
   roles: readonly string[] | null;
-  scopes: readonly string[] | null;
 }
 
 function SessionValues({ values, empty, unavailable }: {
@@ -32,11 +32,13 @@ function SessionDetails({ session, headingId, locale }: {
   locale: string;
 }) {
   const copy = identityCopy(locale);
+  const { t } = useI18n();
   const zh = locale.startsWith('zh');
   const granted = new Set(session.scopes);
   const otherScopes = [...granted].filter(scope => !supportedServiceCredentialScopes.has(scope));
   return <section className="mtc-data-surface identity-session-details" aria-labelledby={headingId}>
     <h3 id={headingId}>{copy.sessionTitle}</h3>
+    <p>{t(session.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</p>
     <dl>
       <dt>{copy.displayName}</dt><dd>{session.displayName}</dd>
       <dt>{copy.groups}</dt><dd><SessionValues values={session.groups} empty={copy.groupsEmpty} unavailable={copy.providerUnspecified} /></dd>
