@@ -76,6 +76,12 @@ test('failed quota refresh labels retained zeroes as historical and hides unobse
     const knownCredit = windows.locator('[data-reset-credit-expiry="known"]');
     assert.match(await knownCredit.innerText(), /Next reset opportunity expires:/);
     await page.keyboard.press('Escape');
+    await windows.waitFor({ state: 'hidden' });
+    await page.locator('[data-case="summary-no-expiry"] [tabindex="0"]').focus();
+    await windows.waitFor();
+    assert.equal(await windows.locator('[data-reset-credit-expiry]').count(), 0, 'an undeclared credit expiry stays hidden even when the response includes credits');
+    assert.equal(await windows.locator('[data-quota-window-reset]').count(), 3, 'usage window reset times remain independent');
+    await page.keyboard.press('Escape');
     for (const [name, state, message] of [
       ['summary-credit-unknown', 'unknown', 'Reset opportunity expiry unknown'],
       ['summary-credit-none', 'none', 'No unexpired reset opportunities'],
