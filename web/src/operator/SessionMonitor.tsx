@@ -94,9 +94,20 @@ function requestArchivePath(tenant: string, requestId: string, side?: 'request' 
 
 class InvalidSessionPage extends Error {}
 
+function isRenderableSession(session: LogicalSessionSummary) {
+  return typeof session?.session_id === 'string' && typeof session.key_id === 'string'
+    && (session.session_name == null || typeof session.session_name === 'string')
+    && (session.key_alias == null || typeof session.key_alias === 'string')
+    && typeof session.model === 'string' && typeof session.unlinked === 'boolean'
+    && typeof session.last_status === 'string'
+    && Number.isFinite(session.last_activity_at) && Number.isFinite(session.requests)
+    && Array.isArray(session.costs)
+    && session.costs.every(value => typeof value?.currency === 'string' && typeof value.cost === 'string');
+}
+
 function validateSessionPage(response: LogicalSessionSummaryBatchResponse) {
   if (!Number.isFinite(response?.generated_at) || !Array.isArray(response?.sessions)
-    || !response.sessions.every(session => typeof session?.session_id === 'string' && typeof session.key_id === 'string')) {
+    || !response.sessions.every(isRenderableSession)) {
     throw new InvalidSessionPage();
   }
 }
@@ -751,6 +762,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       do {
         const page = await api<LogicalSessionListResponse>(sessionsPath(tenant, batchFilters, cursor), token.trim(), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) });
         if (controller.signal.aborted || generation !== scopeGeneration.current) return;
+        validateSessionPage(page);
         const candidates = page.sessions
           .filter((session) => !session.unlinked && !session.session_name?.trim() && sessionIdentityUuid.test(session.session_id))
           .map((session): SessionIdentity => ({ key_id: session.key_id, session_id: session.session_id }));

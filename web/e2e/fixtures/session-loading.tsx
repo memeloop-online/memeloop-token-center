@@ -148,10 +148,11 @@ window.fetch = async (input, init) => {
         const summaries = identities
           ? identities.flatMap(identity => candidates.filter(candidate => candidate.key_id === identity.key_id && candidate.session_id === identity.session_id))
           : candidates;
-        resolve(new Response(JSON.stringify(status === 200 && location.search === '?invalid-page' && window.sessionListReads === 1
-          ? { generated_at: Date.now(), sessions: null }
-          : status >= 200 && status < 300
-          ? { generated_at: Date.now(), sessions: summaries, ...(identities ? {} : { next_cursor: null }) }
+        const sessions = location.search === '?invalid-page' && window.sessionListReads === 1 ? null
+          : location.search === '?invalid-title' && window.sessionListReads === 1 ? [{ ...session, session_name: 123 }]
+          : summaries;
+        resolve(new Response(JSON.stringify(status >= 200 && status < 300
+          ? { generated_at: Date.now(), sessions, ...(identities ? {} : { next_cursor: null }) }
           : { error: { message: 'Fixture list unavailable' } }), { status, headers: { 'x-mtc-request-id': '019f4b00-1111-7111-8111-111111111111' } }));
       };
     });

@@ -38,10 +38,16 @@ test('initial session failures expose diagnostics and retry without reporting em
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?invalid-page`);
-    await page.waitForFunction(() => window.sessionListReads === 1);
-    await page.evaluate(() => window.resolveSessionList(true));
-    await page.getByText('Unexpected session data. Please retry.').waitFor();
+    const renderErrors: string[] = [];
+    page.on('pageerror', error => renderErrors.push(error.message));
+    for (const scenario of ['invalid-page', 'invalid-title']) {
+      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?${scenario}`);
+      await page.waitForFunction(() => window.sessionListReads === 1);
+      await page.evaluate(() => window.resolveSessionList(true));
+      await page.getByText('Unexpected session data. Please retry.').waitFor();
+      assert.equal(await page.evaluate(() => window.sessionDetailReads), 0);
+      assert.deepEqual(renderErrors, []);
+    }
     const retry = page.getByRole('button', { name: 'Retry loading sessions', exact: true });
     await retry.click();
     await page.waitForFunction(() => window.sessionListReads === 2);
