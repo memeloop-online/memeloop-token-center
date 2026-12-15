@@ -204,6 +204,8 @@ impl Database {
         request: &NewRequest,
         created_at: i64,
         defer_started: bool,
+        upstream_model: Option<&str>,
+        key: &AuthenticatedKey,
     ) -> Result<ProxyRequestOwner, AppError> {
         // Only the transaction that created this exact request may initialize
         // its owner. No acquisition retry may take over an existing request.
@@ -238,7 +240,8 @@ impl Database {
             return Err(AppError::Conflict("new request ownership changed".into()));
         }
         if thin_started {
-            super::started_duty::enqueue(tx, request, created_at).await?;
+            super::started_duty::enqueue_proxy(tx, request, created_at, upstream_model, key)
+                .await?;
         }
         Ok(owner)
     }

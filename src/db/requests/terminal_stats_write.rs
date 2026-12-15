@@ -3,6 +3,9 @@ use super::terminal_recovery::{NO_UNKNOWN_SETTLEMENT, SUCCESS_FACT_MATCH};
 use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
+// Bound the reverse index walk even when all recent requests failed. Older
+// successes remain eligible in the unbounded FIFO pass.
+const LIVE_STATS_WINDOW_MILLIS: i64 = 15 * 60 * 1_000;
 
 #[derive(Clone, Copy)]
 pub(super) enum TerminalWriteMode {
@@ -27,6 +30,14 @@ pub(super) fn terminal_claim_eligibility(
     )
 }
 
+fn pending_locator_event(archives: bool) -> &'static str {
+    if archives {
+        "(finished_event_envelope_json IS NOT NULL OR archive_event_envelope_json IS NOT NULL)"
+    } else {
+        "finished_event_envelope_json IS NOT NULL"
+    }
+}
+
 // The event cursor serializes the publication attempt. A durable obligation
 // visible at this boundary takes priority over projected. A producer
 // concurrent with the publication can register later without waiting on
@@ -36,11 +47,7 @@ pub(super) async fn terminal_events_are_delivered_in_transaction(
     request_id: &str,
     archives: bool,
 ) -> Result<bool, AppError> {
-    let locator_pending = if archives {
-        "(finished_event_envelope_json IS NOT NULL OR archive_event_envelope_json IS NOT NULL)"
-    } else {
-        "finished_event_envelope_json IS NOT NULL"
-    };
+    let locator_pending = pending_locator_event(archives);
     let clear: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT CAST(CASE WHEN EXISTS (
             SELECT 1 FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1
@@ -640,38 +647,95 @@ impl Database {
         lease_owner: Uuid,
         limit: i64,
     ) -> Result<Vec<Uuid>, AppError> {
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
         let suffix = match self.backend {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        let eligibility =
+        let mut eligibility =
             terminal_claim_eligibility(1, 3, self.can_drain_deferred_terminal_events());
-        let statement = format!(
-            "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility} ORDER BY completed_at, request_id LIMIT $4{suffix}) RETURNING request_id"
-        );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(lease_owner.to_string())
-            .bind(now.saturating_add(TERMINAL_CLAIM_TTL_MILLIS))
-            .bind(now)
-            .bind(limit)
-            .fetch_all(&mut *transaction)
-            .await
-            .inspect_err(|error| {
-                let sqlstate = error.as_database_error().and_then(|db| db.code());
-                let sqlstate = sqlstate.as_deref().filter(|code| {
-                    code.len() == 5
-                        && code
-                            .bytes()
-                            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-                });
-                tracing::error!(sqlstate, "terminal statistics write claim database failure");
-            })?;
+        if self.can_drain_deferred_terminal_events() {
+            let pending = pending_locator_event(self.can_drain_archive_events());
+            eligibility.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=terminal_projection_outbox.request_id AND {pending})"
+            ));
+        }
+        // Always reserve FIFO progress. A single-slot worker alternates across
+        // ticks, including when different Database clones service those ticks.
+        let live_limit = if limit == 1 {
+            i64::from(
+                !self
+                    .terminal_fifo_turn
+                    .fetch_xor(true, std::sync::atomic::Ordering::Relaxed),
+            )
+        } else {
+            limit - (limit / 4).max(1)
+        };
+        let mut tasks = Vec::new();
+        // First attempts precede retries. A transient event cursor conflict
+        // must not send a recent, still-unwritten success to the backlog.
+        // Our own updated leases exclude prior picks in the same transaction.
+        for (live, filter) in [(true, " AND attempts = 0"), (true, ""), (false, "")] {
+            let capacity = if live { live_limit } else { limit };
+            let remaining = capacity - tasks.len() as i64;
+            if remaining <= 0 {
+                continue;
+            }
+            let (success, order) = if live {
+                (
+                    " AND completed_at >= $5 AND statistics_outcome IS NULL AND status_code BETWEEN 200 AND 399 AND error_code = ''",
+                    "completed_at DESC, request_id DESC",
+                )
+            } else {
+                ("", "completed_at, request_id")
+            };
+            let statement = format!(
+                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id"
+            );
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(lease_owner.to_string())
+                .bind(now.saturating_add(TERMINAL_CLAIM_TTL_MILLIS))
+                .bind(now)
+                .bind(remaining);
+            if live {
+                query = query.bind(now.saturating_sub(LIVE_STATS_WINDOW_MILLIS));
+            }
+            let rows = query
+                .fetch_all(&mut *transaction)
+                .await
+                .inspect_err(|error| {
+                    let sqlstate = error.as_database_error().and_then(|db| db.code());
+                    let sqlstate = sqlstate.as_deref().filter(|code| {
+                        code.len() == 5
+                            && code
+                                .bytes()
+                                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+                    });
+                    tracing::error!(sqlstate, "terminal statistics write claim database failure");
+                })?;
+            for row in rows {
+                tasks.push(row.try_get::<String, _>("request_id")?);
+            }
+        }
         transaction.commit().await?;
-        rows.into_iter()
-            .map(|row| parse_uuid(row.try_get("request_id")?))
-            .collect()
+        // A malformed historical TEXT key keeps its normal lease for inspection
+        // and retry. It must neither roll back nor hide valid sibling claims.
+        let claimed = tasks.len();
+        let valid: Vec<_> = tasks
+            .into_iter()
+            .filter_map(|id| parse_uuid(id).ok())
+            .collect();
+        if valid.len() != claimed {
+            tracing::error!(
+                %lease_owner, invalid_count = claimed - valid.len(),
+                "terminal statistics claims contain invalid request UUIDs; left unacknowledged"
+            );
+        }
+        Ok(valid)
     }
 
     pub async fn write_claimed_terminal_stats_task(

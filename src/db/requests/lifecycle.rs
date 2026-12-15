@@ -101,7 +101,17 @@ const STARTED_EVENT_DRAFT_SQL: &str = r#"SELECT CAST($1 AS TEXT) AS event_id, CA
 
 fn admission_failure(request_id: Uuid, stage: &'static str, error: AppError) -> AppError {
     tracing::warn!(phase="request_admission", request_id=%request_id, stage, outcome="failed", error_category=error.diagnostic_category(), "request admission stage failed");
-    error
+    match error {
+        AppError::Internal { code, mut facts } => {
+            facts.stage = Some(stage);
+            AppError::Internal { code, facts }
+        }
+        AppError::Storage { code, mut facts } => {
+            facts.stage = Some(stage);
+            AppError::Storage { code, facts }
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -364,6 +374,7 @@ struct TerminalMetadata {
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
 }
 
+#[derive(Clone, Copy)]
 pub struct StartProxyRequest<'a> {
     pub request_id: Uuid,
     pub key: &'a AuthenticatedKey,
@@ -622,21 +633,67 @@ impl Database {
         output_token_limit: Option<i64>,
         owner: AdmissionOwner,
     ) -> Result<StartedProxyRequest, AppError> {
-        self.start_proxy_request_inner(
-            input,
-            None,
-            self.legacy163_mode()?,
-            upstream_model,
-            output_token_limit,
-            owner,
-        )
-        .await
-        .map_err(|error| match error {
-            error @ (AppError::Storage { .. } | AppError::Internal { .. }) => error
-                .retarget_capacity(
-                    "request_record_persist_failed",
-                    crate::error::ErrorFacts::new().phase("request_record"),
-                ),
+        let publish = self.legacy163_mode()?;
+        let retry_owner = match &owner {
+            AdmissionOwner::Initialize(_) => AdmissionOwner::Initialize(None),
+            AdmissionOwner::Unowned => AdmissionOwner::Unowned,
+        };
+        let mut result = self
+            .start_proxy_request_inner(
+                input,
+                None,
+                publish,
+                upstream_model,
+                output_token_limit,
+                owner,
+            )
+            .await;
+        // One fresh transaction is safe only after observing the previous
+        // rollback. Never replay an uncertain commit or any dispatched work.
+        if let Err(AppError::Internal {
+            code: "database_operation_failed",
+            facts,
+        }) = &result
+            && facts.phase == Some("admission_rolled_back")
+            && matches!(
+                facts.kind,
+                Some(
+                    "database_memory"
+                        | "serialization_failure"
+                        | "deadlock"
+                        | "lock_unavailable"
+                        | "database_busy"
+                )
+            )
+        {
+            tracing::warn!(phase="request_admission", request_id=%input.request_id, stage=?facts.stage, kind=?facts.kind, "retrying rolled-back admission");
+            tokio::task::yield_now().await;
+            result = self
+                .start_proxy_request_inner(
+                    input,
+                    None,
+                    publish,
+                    upstream_model,
+                    output_token_limit,
+                    retry_owner,
+                )
+                .await;
+        }
+        result.map_err(|error| match error {
+            error @ (AppError::Storage { facts, .. } | AppError::Internal { facts, .. }) => {
+                let code = if matches!(
+                    facts.stage,
+                    Some("locator" | "owner_insert_with_route_snapshot")
+                ) {
+                    "request_record_persist_failed"
+                } else {
+                    "request_admission_failed"
+                };
+                error.retarget_capacity(
+                    code,
+                    crate::error::ErrorFacts::new().phase("request_admission"),
+                )
+            }
             other => other,
         })
     }
@@ -896,17 +953,29 @@ impl Database {
             upstream_account_id: input.upstream_account_id,
             model_route_id: input.model_route_id,
         };
-        if let Err(error) = insert_request_started_record_with_model_in_transaction(
-            &mut transaction,
-            &started_request,
-            now,
-            upstream_model,
-        )
-        .await
-        {
-            BudgetHold::rollback_optional(transaction, hold).await?;
-            return Err(error);
+        macro_rules! precommit {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(mut error) => {
+                        BudgetHold::rollback_optional(transaction, hold).await?;
+                        if let AppError::Internal { facts, .. } = &mut error {
+                            facts.phase = Some("admission_rolled_back");
+                        }
+                        return Err(error);
+                    }
+                }
+            };
         }
+        precommit!(
+            insert_request_started_record_with_model_in_transaction(
+                &mut transaction,
+                &started_request,
+                now,
+                upstream_model,
+            )
+            .await
+        );
         if let Some(archive_body) = buffered_archive.as_ref() {
             BudgetHold::set_phase(&mut hold, "archive_capture");
             let prepared_request_batch = prepared_request_batch
@@ -968,48 +1037,69 @@ impl Database {
         BudgetHold::set_phase(&mut hold, "key_account_reservation");
         let reservation_span = tracing::info_span!("archive_budget_reservation", request_id = %input.request_id,
             backend_pid = ?hold.as_ref().and_then(BudgetHold::backend_pid));
-        let reservation = super::settlement::reserve_usage_with_snapshot_in_transaction(
-            &mut transaction,
-            input.key,
-            input.price,
-            input.input_token_ceiling,
-            input.output_token_ceiling,
-            now,
-            reservation_id,
-            price_snapshot_json,
-        )
-        .instrument(reservation_span)
-        .await
-        .map_err(|error| admission_failure(input.request_id, "financial_reserve", error))?;
+        let reservation = precommit!(
+            super::settlement::reserve_usage_with_snapshot_in_transaction(
+                &mut transaction,
+                input.key,
+                input.price,
+                input.input_token_ceiling,
+                input.output_token_ceiling,
+                now,
+                reservation_id,
+                price_snapshot_json,
+            )
+            .instrument(reservation_span)
+            .await
+            .map_err(|error| admission_failure(
+                input.request_id,
+                "financial_reserve",
+                error
+            ))
+        );
         // Acquire the globally serialized event cursor only after all archive
         // batches are inserted. The event and admission remain one commit,
         // without holding the cross-tenant cursor during compression/inserts.
         BudgetHold::set_phase(&mut hold, "event_cursor");
         if publish_started {
-            insert_request_started_event_in_transaction(&mut transaction, &started_request, now)
+            precommit!(
+                insert_request_started_event_in_transaction(
+                    &mut transaction,
+                    &started_request,
+                    now
+                )
                 .await
                 .map_err(|error| {
                     admission_failure(input.request_id, "started_event_history", error)
-                })?;
+                })
+            );
         }
         if !publish_started && !initialize_owner {
-            mark_started_event_pending(&mut transaction, &started_request, now)
-                .await
-                .map_err(|error| {
-                    admission_failure(input.request_id, "started_obligation", error)
-                })?;
+            precommit!(
+                mark_started_event_pending(&mut transaction, &started_request, now)
+                    .await
+                    .map_err(|error| {
+                        admission_failure(input.request_id, "started_obligation", error)
+                    })
+            );
         }
         let initial_owner = if initialize_owner {
             let lease_started = tokio::time::Instant::now();
-            let owner = self
-                .initialize_proxy_request_owner(
+            let owner = precommit!(
+                self.initialize_proxy_request_owner(
                     &mut transaction,
                     &started_request,
                     now,
                     !publish_started,
+                    upstream_model,
+                    input.key,
                 )
                 .await
-                .map_err(|error| admission_failure(input.request_id, "initial_owner", error))?;
+                .map_err(|error| admission_failure(
+                    input.request_id,
+                    "initial_owner",
+                    error
+                ))
+            );
             Some((owner, lease_started))
         } else {
             None
@@ -1059,13 +1149,17 @@ impl Database {
     ) -> Result<(), AppError> {
         let (expected_upstream_account_id, expected_model_route_id) = expected_assignment;
         let (next_upstream_account_id, next_model_route_id) = next_assignment;
-        let updated = sqlx::query(
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE request_records
              SET upstream_account_id = $1, model_route_id = $2
              WHERE id = $3 AND tenant_id = $4 AND reservation_id = $5
                AND upstream_account_id = $6 AND model_route_id = $7
-               AND completed_at IS NULL",
-        )
+               AND completed_at IS NULL{partition}",
+        )))
+        .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(next_upstream_account_id.to_string())
         .bind(next_model_route_id.to_string())
         .bind(request_id.to_string())
@@ -1078,11 +1172,12 @@ impl Database {
         if updated.rows_affected() == 1 {
             return Ok(());
         }
-        let current = sqlx::query(
+        let current = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT upstream_account_id, model_route_id, completed_at
              FROM request_records
-             WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3",
-        )
+             WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3{partition}",
+        )))
+        .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation_id.to_string())
@@ -1113,14 +1208,21 @@ impl Database {
         let mut transaction = self.begin_write_transaction().await?;
         let (expected_upstream_account_id, expected_model_route_id) = input.expected_assignment;
         let (next_upstream_account_id, next_model_route_id) = input.next_assignment;
-        let updated = sqlx::query(
+        let partition = super::request_partition(
+            &mut *transaction,
+            self.backend,
+            &input.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE request_records
              SET upstream_account_id = $1, model_route_id = $2, upstream_model = $9
              WHERE id = $3 AND tenant_id = $4 AND key_id = $5 AND reservation_id = $6
                AND upstream_account_id = $7 AND model_route_id = $8
                AND (upstream_account_id <> $1 OR model_route_id <> $2 OR upstream_model IS NULL OR upstream_model = $9)
-               AND completed_at IS NULL AND error_code IS NULL",
-        )
+               AND completed_at IS NULL AND error_code IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(next_upstream_account_id.to_string())
         .bind(next_model_route_id.to_string())
         .bind(input.request_id.to_string())
@@ -1203,9 +1305,12 @@ impl Database {
         let tenant_id = tenant_id.to_string();
         let reservation_id = reservation_id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        let attached = sqlx::query(
-            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL",
-        )
+        let partition = super::request_partition(&mut *transaction, self.backend, &request_id)
+            .await?
+            .predicate();
+        let attached = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(archived_object)
         .bind(&request_id)
         .bind(&tenant_id)
@@ -1217,9 +1322,9 @@ impl Database {
             transaction.commit().await?;
             return Ok(AttachProxyArchiveResult::Attached);
         }
-        let current = sqlx::query(
-            "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2",
-        )
+        let current = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(&request_id)
         .bind(&tenant_id)
         .fetch_optional(&mut *transaction)
@@ -1265,9 +1370,12 @@ impl Database {
         let tenant_id = tenant_id.to_string();
         let reservation_id = reservation_id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        let attached = sqlx::query(
-            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL",
-        )
+        let partition = super::request_partition(&mut *transaction, self.backend, &request_id)
+            .await?
+            .predicate();
+        let attached = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(archived_object)
         .bind(&request_id)
         .bind(&tenant_id)
@@ -1278,9 +1386,9 @@ impl Database {
         let result = if attached.rows_affected() == 1 {
             AttachProxyArchiveResult::Attached
         } else {
-            let current = sqlx::query(
-                "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2",
-            )
+            let current = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2{partition}",
+            ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(&request_id)
             .bind(&tenant_id)
             .fetch_optional(&mut *transaction)
@@ -1339,9 +1447,12 @@ impl Database {
             validate_service_tier(tier)?;
         }
         let service_tier = requested_service_tier.unwrap_or("default");
-        let marked = sqlx::query(
-            "UPDATE request_records SET error_code = 'delivery_prepared', input_tokens = $1, output_tokens = $2, service_tier = $3 WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL AND ((error_code IS NULL AND input_tokens = 0 AND output_tokens = 0) OR (error_code = 'delivery_prepared' AND input_tokens = $8 AND output_tokens = $9 AND service_tier = $10))",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let marked = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET error_code = 'delivery_prepared', input_tokens = $1, output_tokens = $2, service_tier = $3 WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL AND ((error_code IS NULL AND input_tokens = 0 AND output_tokens = 0) OR (error_code = 'delivery_prepared' AND input_tokens = $8 AND output_tokens = $9 AND service_tier = $10)){partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(input_token_ceiling)
         .bind(output_token_ceiling)
         .bind(service_tier)
@@ -1368,9 +1479,12 @@ impl Database {
         tenant_id: Uuid,
         reservation: &UsageReservation,
     ) -> Result<(), AppError> {
-        let marked = sqlx::query(
-            "UPDATE request_records SET error_code = 'delivery_started' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL AND error_code IN ('delivery_prepared', 'delivery_started')",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let marked = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET error_code = 'delivery_started' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL AND error_code IN ('delivery_prepared', 'delivery_started'){partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation.key_id.to_string())
@@ -1430,9 +1544,12 @@ impl Database {
                 gate.1.notified().await;
             }
         }
-        sqlx::query(
-            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery')",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery'){partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(stage)
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
@@ -1504,9 +1621,12 @@ impl Database {
         duration_ms: i64,
         terminal: (i64, &'static str),
     ) -> Result<FinishProxyRequestResult, AppError> {
-        let pending = sqlx::query(
-            "SELECT error_code, input_tokens, output_tokens, service_tier FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let pending = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT error_code, input_tokens, output_tokens, service_tier FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation.key_id.to_string())

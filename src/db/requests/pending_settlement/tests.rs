@@ -709,6 +709,28 @@ async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() 
         return;
     };
     let claim = f.claim().await;
+    for (column, original) in [("tenant_id", f.owner.tenant_id), ("key_id", f.owner.key_id)] {
+        let change = format!("UPDATE request_record_locators SET {column} = $2 WHERE id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(change.clone()))
+            .bind(f.owner.request_id.to_string())
+            .bind(Uuid::new_v4().to_string())
+            .execute(&f.database.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            f.database
+                .claim_pending_proxy_settlement(&f.owner, 10, 20, None)
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        sqlx::query(sqlx::AssertSqlSafe(change))
+            .bind(f.owner.request_id.to_string())
+            .bind(original.to_string())
+            .execute(&f.database.pool)
+            .await
+            .unwrap();
+        assert_eq!(f.claim().await, claim);
+    }
     sqlx::query("UPDATE request_record_locators SET created_at = created_at + 1 WHERE id = $1")
         .bind(f.owner.request_id.to_string())
         .execute(&f.database.pool)

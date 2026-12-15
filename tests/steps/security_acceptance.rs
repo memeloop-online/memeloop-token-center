@@ -1257,20 +1257,30 @@ async fn all_runtime_limits_are_enforced(world: &mut TokenCenterWorld) {
         );
     }
 
+    // Hold the first upstream response until the second admission completes.
+    // Fixed sleeps race scheduling and database work on busy runners.
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let upstream_entered = entered.clone();
+    let (release, released) = std::sync::mpsc::channel();
+    let released = std::sync::Mutex::new(released);
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_partial_json(
             json!({"model": "concurrency-policy-model"}),
         ))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(std::time::Duration::from_millis(500))
-                .set_body_json(json!({
-                    "id": "chatcmpl-concurrency",
-                    "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}
-                })),
-        )
+        .respond_with(move |_: &wiremock::Request| {
+            upstream_entered.notify_one();
+            released
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("release the in-flight upstream request after the concurrency probe");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-concurrency",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+            }))
+        })
         .with_priority(1)
         .expect(1)
         .mount(world.mock.as_ref().expect("mock server"))
@@ -1304,8 +1314,11 @@ async fn all_runtime_limits_are_enforced(world: &mut TokenCenterWorld) {
             .await
             .expect("first concurrent request")
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("first request reached the upstream");
     let second = call_model(world, &key, "concurrency-policy-model").await;
+    release.send(()).expect("upstream is still in flight");
     let first = first.await.expect("first concurrent request task");
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);

@@ -3,3 +3,9 @@
 [[profile.default.overrides]]
 filter = 'test(allocation_two_gateways_retry_share_history_and_restart)'
 threads-required = 4
+
+# These fixtures drive background SQLite writers under short real-time
+# settlement deadlines. Limit competing fixtures, not their internal traffic.
+[[profile.default.overrides]]
+filter = 'test(/api::proxy::tests::(cancellation|chat_sse_usage|codex_delivery_validation|codex_protocol_contract|memory_admission|passthrough_reservation|streaming_response_error_null)/) or test(sqlite_source_failed_state_write_retries_and_lost_writer_converges)'
+threads-required = 2

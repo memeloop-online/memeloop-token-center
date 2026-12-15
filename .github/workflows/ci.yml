@@ -184,6 +184,8 @@ jobs:
       - name: Enforce the current RustSec advisory database with no exceptions
         run: cargo audit --deny warnings
       - name: Reject forbidden dependency re-entry and verify vendored provenance
+        env:
+          NODE_USE_ENV_PROXY: '1'
         run: |
           node --test tests/ops/rust-decimal-vendor-contract.test.ts tests/ops/wreq-util-vendor-contract.test.ts tests/ops/sqlx-sqlite-vendor-contract.test.ts
           default_tree="$(cargo tree --locked --target all --prefix none)"

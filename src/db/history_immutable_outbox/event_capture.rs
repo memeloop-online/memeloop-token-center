@@ -37,6 +37,97 @@ pub(crate) struct EventDraft {
 }
 
 impl EventDraft {
+    /// A newly admitted proxy has no terminal/usage/session facts yet. Freeze
+    /// its wire view from admission inputs, without consulting partitioned
+    /// history, generation jobs, archive spools or the egress read model.
+    pub(crate) async fn prepare_proxy_start(
+        self,
+        tx: &mut Transaction<'_, Any>,
+        upstream_account_id: Option<Uuid>,
+        route_id: Option<Uuid>,
+        upstream_model: Option<&str>,
+        credential_identity: Option<crate::model::RequestCredentialIdentityView>,
+    ) -> Result<PreparedEventCapture, AppError> {
+        use crate::model::{
+            RequestArchiveState, RequestBillingView, RequestEventView, RequestLifecycleState,
+            RequestSessionContext, RequestUsageView,
+        };
+        sqlx::query("LOCK TABLE request_history_state IN ROW SHARE MODE NOWAIT")
+            .execute(&mut **tx)
+            .await?;
+        let mode: String = sqlx::query_scalar(
+            "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if mode == "off" {
+            return Ok(PreparedEventCapture {
+                draft: self,
+                capture: None,
+            });
+        }
+        let key_id = parse_uuid(self.key_id.clone())?;
+        if credential_identity
+            .as_ref()
+            .is_some_and(|identity| identity.key_id != key_id)
+        {
+            return Err(AppError::storage("started_duty_envelope"));
+        }
+        let view = RequestEventView {
+            event_id: Uuid::nil(),
+            request_id: parse_uuid(self.request_id.clone())?,
+            key_id,
+            event_at: self.event_at,
+            created_at: Some(self.event_at),
+            event_kind: self.event_kind.clone(),
+            protocol: self.protocol.clone(),
+            model: self.model.clone(),
+            upstream_account_id,
+            route_id,
+            upstream_model: upstream_model.map(str::to_owned),
+            lifecycle_state: RequestLifecycleState::Pending,
+            archive_state: RequestArchiveState::Capturing,
+            credential_identity,
+            session_context: Some(RequestSessionContext::unlinked(None)),
+            usage: RequestUsageView {
+                tokens: None,
+                generation: None,
+            },
+            billing: RequestBillingView {
+                billable: true,
+                cost: None,
+                currency: None,
+            },
+            cost: "0".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            currency: None,
+            status_code: None,
+            duration_ms: None,
+            first_output_ms: None,
+            generation_duration_ms: None,
+            completed_at: None,
+            source_completed_at: None,
+            usage_basis: None,
+            operational_terminal: None,
+            egress: None,
+            compaction: None,
+            error_code: None,
+            terminal_cause_code: None,
+            in_flight_stage: None,
+            supplier_error: None,
+        };
+        let payload = serde_json::to_value(view)
+            .map_err(|_| AppError::storage("history_envelope_serialization"))?;
+        let identity = serde_json::json!({"tenant_id":self.tenant_id,"request_id":self.request_id,"source":"native"});
+        Ok(PreparedEventCapture {
+            draft: self,
+            capture: Some((payload, identity)),
+        })
+    }
+
     pub const VALUES_SQL: &'static str = "SELECT CAST($1 AS TEXT) AS event_id, CAST($2 AS TEXT) AS tenant_id, CAST($3 AS TEXT) AS key_id, CAST($4 AS TEXT) AS request_id, CAST($5 AS BIGINT) AS event_at, CAST($6 AS TEXT) AS event_kind, CAST($7 AS TEXT) AS protocol, CAST($8 AS TEXT) AS model, CAST($9 AS BIGINT) AS status_code, CAST($10 AS BIGINT) AS duration_ms, CAST($11 AS BIGINT) AS input_tokens, CAST($12 AS BIGINT) AS output_tokens, CAST($13 AS BIGINT) AS cost_micros, CAST($14 AS TEXT) AS error_code";
 
     pub fn from_row(row: &AnyRow) -> Result<Self, AppError> {

@@ -271,6 +271,12 @@ async fn postgres_response_writer_does_not_block_streaming_on_the_budget_lock() 
         .await
         .unwrap();
 
+    sqlx::query("INSERT INTO request_record_locators(id,tenant_id,key_id,created_at) SELECT id,tenant_id,key_id,created_at FROM request_records WHERE id=$1 AND created_at=$2")
+        .bind(fixture.id.request_id.to_string())
+        .bind(now)
+        .execute(&fixture.db.pool)
+        .await
+        .unwrap();
     let mut budget_holder = fixture.db.pool.begin().await.unwrap();
     sqlx::query(
         "SELECT cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1 FOR UPDATE",
@@ -468,6 +474,7 @@ async fn postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_
         schema_track: fixture.db.schema_track.clone(),
         price_reads: Default::default(),
         grant_reads: Default::default(),
+        terminal_fifo_turn: Default::default(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -867,6 +874,7 @@ impl PgFixture {
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             price_reads: Default::default(),
             grant_reads: Default::default(),
+            terminal_fifo_turn: Default::default(),
             deferred_operational_events_test: (false, false),
             gateway_persistence: isolated_gateway_persistence(&url, &schema),
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -1053,6 +1061,7 @@ async fn postgres_seal_precedes_terminal_delivery_and_survives_producer_loss() {
         schema_track: fixture.db.schema_track.clone(),
         price_reads: Default::default(),
         grant_reads: Default::default(),
+        terminal_fifo_turn: Default::default(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -1134,6 +1143,7 @@ async fn postgres_seal_cancelled_inside_commit_remains_recoverable_after_reconne
         schema_track: fixture.db.schema_track.clone(),
         price_reads: Default::default(),
         grant_reads: Default::default(),
+        terminal_fifo_turn: Default::default(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),

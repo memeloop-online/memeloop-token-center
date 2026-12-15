@@ -5365,6 +5365,68 @@ async fn full_archive_budget_preserves_original_source_and_still_dispatches_upst
 }
 
 #[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_transient_record_insert_failure_dispatches_responses_once() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let fixture = codex_route_fixture_with_database(
+        "record-retry",
+        "archive",
+        Some(isolated.url().to_owned()),
+    )
+    .await;
+    let pool = sqlx::PgPool::connect(isolated.url()).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE SEQUENCE record_insert_attempt;
+         CREATE FUNCTION fail_first_record() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF nextval('record_insert_attempt')=1 THEN
+                RAISE EXCEPTION 'synthetic memory pressure' USING ERRCODE='53200';
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER fail_first_record BEFORE INSERT ON request_records
+         FOR EACH ROW EXECUTE FUNCTION fail_first_record();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let upstream = MockServer::start().await;
+    let sse = completed_codex_sse("forwarded once");
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let response = send_codex_route(
+        &fixture,
+        &upstream,
+        "/v1/responses",
+        json!({"model":fixture.model, "input":"retry admission", "stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap()
+            .as_ref(),
+        sse.as_bytes()
+    );
+    wait_for_request_settlement(&fixture, 1).await;
+    upstream.verify().await;
+    let counts: (i64,i64,i64,i64) = sqlx::query_as(
+        "SELECT last_value,(SELECT COUNT(*) FROM request_records),(SELECT COUNT(*) FROM usage_reservations),
+         (SELECT COUNT(*) FROM usage_reservations WHERE status='settled') FROM record_insert_attempt"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(counts, (2, 1, 1, 1));
+    pool.close().await;
+    fixture.state.db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn durable_admission_database_failure_never_dispatches_upstream() {
     let fixture = codex_route_fixture("archive-admission-database-failure").await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -6895,6 +6957,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut headers = HeaderMap::new();
     headers.insert("x-mtc-subagent", "true".parse().unwrap());
     let from_header = conversation_hints(
+        Protocol::OpenAiResponses,
         &headers,
         &json!({"metadata": {"parent_turn_id": "parent-header"}}),
     );
@@ -6902,6 +6965,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     assert_eq!(from_header.parent_turn_id.as_deref(), Some("parent-header"));
 
     let from_body = conversation_hints(
+        Protocol::OpenAiResponses,
         &HeaderMap::new(),
         &json!({
             "metadata": {"subagent": true},
@@ -6914,7 +6978,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut orphan_headers = HeaderMap::new();
     orphan_headers.insert("x-mtc-subagent", "true".parse().unwrap());
     assert!(
-        !conversation_hints(&orphan_headers, &json!({})).subagent,
+        !conversation_hints(Protocol::OpenAiResponses, &orphan_headers, &json!({})).subagent,
         "an explicit marker without a parent reference must fail closed"
     );
 
@@ -6953,7 +7017,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
             headers.insert("x-mtc-subagent", value.parse().unwrap());
         }
         assert!(
-            !conversation_hints(&headers, &body).subagent,
+            !conversation_hints(Protocol::OpenAiResponses, &headers, &body).subagent,
             "unsupported marker was accepted: headers={headers:?}, body={body}"
         );
     }
@@ -6984,7 +7048,7 @@ fn execution_metadata_accepts_bounded_declared_values_and_w3c_trace_context() {
             .unwrap(),
     );
 
-    let hints = conversation_hints(&headers, &json!({}));
+    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
     assert_eq!(hints.session_id.as_deref(), Some("codex-session-7"));
     assert_eq!(hints.session_name.as_deref(), Some("release dogfood"));
     assert_eq!(
@@ -7025,7 +7089,7 @@ fn execution_metadata_fails_closed_for_invalid_trace_and_secret_like_labels() {
             .parse()
             .unwrap(),
     );
-    let hints = conversation_hints(&headers, &json!({}));
+    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
     assert!(hints.trace_id.is_none());
     assert!(hints.span_id.is_none());
     assert!(hints.parent_span_id.is_none());
