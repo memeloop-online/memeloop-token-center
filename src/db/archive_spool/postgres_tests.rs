@@ -271,6 +271,12 @@ async fn postgres_response_writer_does_not_block_streaming_on_the_budget_lock() 
         .await
         .unwrap();
 
+    sqlx::query("INSERT INTO request_record_locators(id,tenant_id,key_id,created_at) SELECT id,tenant_id,key_id,created_at FROM request_records WHERE id=$1 AND created_at=$2")
+        .bind(fixture.id.request_id.to_string())
+        .bind(now)
+        .execute(&fixture.db.pool)
+        .await
+        .unwrap();
     let mut budget_holder = fixture.db.pool.begin().await.unwrap();
     sqlx::query(
         "SELECT cipher_bytes FROM response_archive_spool_budget WHERE singleton = 1 FOR UPDATE",

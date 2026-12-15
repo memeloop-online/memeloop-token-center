@@ -1,4 +1,6 @@
 pub(crate) mod conversations;
+mod partition;
+pub(crate) use partition::request_partition;
 mod early_terminal;
 mod lifecycle;
 mod metered_usage_write;

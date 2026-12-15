@@ -172,7 +172,14 @@ impl Database {
                     "archive_spool_capture_buffered_archive_spool_in_transaction_3",
                 ))?;
         }
-        let valid: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND completed_at IS NULL")
+        let partition = super::requests::request_partition(
+            &mut **tx,
+            self.backend,
+            &identity.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let valid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM request_records WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND completed_at IS NULL{partition}"))).persistent(false)
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
             .bind(identity.reservation_id.to_string()).fetch_one(&mut **tx).await?;
         if valid != 1 {
@@ -339,7 +346,14 @@ impl Database {
             AppError::internal("archive_spool_capture_reserved_buffered_archive_body_in_transact")
         })?;
         let gap_locator = format!("gap://{}/{}", identity.request_id, purpose.as_str());
-        let valid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT COUNT(*) FROM request_records WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND (completed_at IS NULL OR response_object IS NULL OR response_object = $4)")))
+        let partition = super::requests::request_partition(
+            &mut **tx,
+            self.backend,
+            &identity.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let valid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose, &format!("SELECT COUNT(*) FROM request_records WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND (completed_at IS NULL OR response_object IS NULL OR response_object = $4){partition}")))).persistent(false)
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
             .bind(identity.reservation_id.to_string()).bind(gap_locator).fetch_one(&mut **tx).await?;
         if valid != 1 {
@@ -474,7 +488,14 @@ impl Database {
         // until the worker binds a durable object; no other completed request
         // may be reopened for capture.
         let gap_locator = format!("gap://{}/response", identity.request_id);
-        let valid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT COUNT(*) FROM request_records WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND (completed_at IS NULL OR response_object IS NULL OR response_object = $4)")))
+        let partition = super::requests::request_partition(
+            &mut *tx,
+            self.backend,
+            &identity.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let valid: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose, &format!("SELECT COUNT(*) FROM request_records WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND (completed_at IS NULL OR response_object IS NULL OR response_object = $4){partition}")))).persistent(false)
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
             .bind(identity.reservation_id.to_string()).bind(gap_locator).fetch_one(&mut *tx).await?;
         if valid != 1 {
@@ -795,7 +816,14 @@ impl Database {
         let mut tx = self.archive_state_transaction().await?;
         let now = archive_clock(&mut tx, self.backend).await?;
         if self.can_drain_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql) {
-            sqlx::query("SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 FOR UPDATE")
+            let partition = super::requests::request_partition(
+                &mut *tx,
+                self.backend,
+                &identity.request_id.to_string(),
+            )
+            .await?
+            .predicate();
+            sqlx::query(sqlx::AssertSqlSafe(format!("SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3{partition} FOR UPDATE"))).persistent(false)
                 .bind(identity.request_id.to_string())
                 .bind(identity.tenant_id.to_string())
                 .bind(identity.reservation_id.to_string())
@@ -1036,7 +1064,14 @@ impl Database {
         let Some((_, now)) = locked_live_task(&mut tx, self.backend, task).await? else {
             return Ok(false);
         };
-        let changed = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND (response_object = $5 OR response_object IS NULL OR response_object = '')")))
+        let partition = super::requests::request_partition(
+            &mut *tx,
+            self.backend,
+            &task.identity.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let changed = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, &format!("UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND (response_object = $5 OR response_object IS NULL OR response_object = ''){partition}")))).persistent(false)
             .bind(locator).bind(task.identity.request_id.to_string()).bind(task.identity.tenant_id.to_string())
             .bind(task.identity.reservation_id.to_string()).bind(format!("gap://{}/{}", task.identity.request_id, purpose.as_str())).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
@@ -1087,9 +1122,16 @@ impl Database {
             return Ok(false);
         }
         let mut tx = self.archive_state_transaction().await?;
+        let partition = super::requests::request_partition(
+            &mut *tx,
+            self.backend,
+            &task.identity.request_id.to_string(),
+        )
+        .await?;
         let Some((_, now)) = locked_live_task(&mut tx, self.backend, task).await? else {
+            let qualified = partition.qualified();
             let receipts: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose,
-                "SELECT COUNT(*) FROM response_archive_spools s JOIN request_records r ON r.id = s.request_id AND r.tenant_id = s.tenant_id AND r.reservation_id = s.reservation_id JOIN archive_staging_attempts a ON a.attempt_id = $5 WHERE s.request_id = $1 AND s.tenant_id = $2 AND s.reservation_id = $3 AND s.state = 'bound' AND s.bound_locator = $4 AND r.response_object = $4 AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 399 AND COALESCE(r.error_code, '') = '' AND a.owner_kind = 'proxy_request' AND a.owner_id = s.request_id AND a.purpose = $8 AND a.state IN ('cleanup_pending', 'cleaned') AND a.bound_at IS NOT NULL AND a.writer_owner = $6 AND a.writer_token = $7")))
+                &format!("SELECT COUNT(*) FROM response_archive_spools s JOIN request_records r ON r.id = s.request_id AND r.tenant_id = s.tenant_id AND r.reservation_id = s.reservation_id JOIN archive_staging_attempts a ON a.attempt_id = $5 WHERE s.request_id = $1 AND s.tenant_id = $2 AND s.reservation_id = $3 AND s.state = 'bound' AND s.bound_locator = $4 AND r.response_object = $4 AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 399 AND COALESCE(r.error_code, '') = '' AND a.owner_kind = 'proxy_request' AND a.owner_id = s.request_id AND a.purpose = $8 AND a.state IN ('cleanup_pending', 'cleaned') AND a.bound_at IS NOT NULL AND a.writer_owner = $6 AND a.writer_token = $7{qualified}")))).persistent(false)
                 .bind(task.identity.request_id.to_string())
                 .bind(task.identity.tenant_id.to_string())
                 .bind(task.identity.reservation_id.to_string())
@@ -1101,7 +1143,8 @@ impl Database {
                 .fetch_one(&mut *tx).await?;
             return Ok(receipts == 1);
         };
-        let changed = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND completed_at IS NOT NULL AND status_code BETWEEN 200 AND 399 AND COALESCE(error_code, '') = '' AND response_object = $5")))
+        let partition = partition.predicate();
+        let changed = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, &format!("UPDATE request_records SET response_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND completed_at IS NOT NULL AND status_code BETWEEN 200 AND 399 AND COALESCE(error_code, '') = '' AND response_object = $5{partition}")))).persistent(false)
             .bind(locator).bind(task.identity.request_id.to_string()).bind(task.identity.tenant_id.to_string())
             .bind(task.identity.reservation_id.to_string()).bind(format!("gap://{}/{}", task.identity.request_id, purpose.as_str())).execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
@@ -1301,8 +1344,11 @@ impl Database {
         {
             // GC already owns s. Never wait for q behind that lock, and never
             // acquire q or its event anchor after the shared budget row.
+            let partition = super::requests::request_partition(&mut *tx, self.backend, &id)
+                .await?
+                .qualified();
             let owner = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose,
-                "SELECT r.id, r.tenant_id, r.key_id FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1 FOR UPDATE OF r SKIP LOCKED")))
+                &format!("SELECT r.id, r.tenant_id, r.key_id FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1{partition} FOR UPDATE OF r SKIP LOCKED")))).persistent(false)
                 .bind(&id).fetch_optional(&mut *tx).await?;
             if let Some(owner) = owner.as_ref() {
                 let tenant: String = owner.try_get("tenant_id")?;
@@ -1318,7 +1364,7 @@ impl Database {
                 }
             } else {
                 let exists: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose,
-                    "SELECT COUNT(*) FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1")))
+                    &format!("SELECT COUNT(*) FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1{partition}")))).persistent(false)
                     .bind(&id).fetch_one(&mut *tx).await?;
                 if exists != 0 {
                     return Ok(None);
@@ -1547,8 +1593,11 @@ async fn emit_response_archive_transition_event_in_transaction(
         ArchiveEventTransition::Gap => "archive_gap",
     };
     let request_id = request_id.to_string();
+    let partition =
+        super::requests::request_partition(&mut **tx, database.backend, &request_id).await?;
+    let qualified = partition.qualified();
     let owner = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose,
-        "SELECT r.tenant_id, locator.key_id FROM request_records r JOIN request_record_locators locator ON locator.id = r.id AND locator.tenant_id = r.tenant_id JOIN response_archive_spools s ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id WHERE r.id = $1")))
+        &format!("SELECT r.tenant_id, locator.key_id FROM request_records r JOIN request_record_locators locator ON locator.id = r.id AND locator.tenant_id = r.tenant_id JOIN response_archive_spools s ON s.request_id = r.id AND s.tenant_id = r.tenant_id AND s.reservation_id = r.reservation_id WHERE r.id = $1{qualified}")))).persistent(false)
     .bind(&request_id)
     .fetch_optional(&mut **tx)
     .await?;
@@ -1567,8 +1616,9 @@ async fn emit_response_archive_transition_event_in_transaction(
         event_id: Uuid::nil().to_string(),
         event_at: now,
     };
+    let partition = partition.predicate();
     let draft_row = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose,
-        r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST($3 AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $4 AND tenant_id = $5 AND key_id = $6"#)))
+        &format!(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST($3 AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $4 AND tenant_id = $5 AND key_id = $6{partition}"#)))).persistent(false)
     .bind(&draft_cursor.event_id)
     .bind(draft_cursor.event_at)
     .bind(event_kind)

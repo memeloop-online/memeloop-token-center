@@ -354,7 +354,15 @@ impl Database {
             .filter(|key| key.owner.id() == identity.request_id)
             .ok_or_else(|| AppError::internal("gateway_request_source_identity"))?;
         let mut tx = self.begin_write_transaction().await?;
-        let owned = sqlx::query("UPDATE request_records SET request_object=request_object WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 AND request_object=$4 RETURNING id")
+        let partition = super::requests::request_partition(
+            &mut *tx,
+            self.backend,
+            &identity.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let owned = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE request_records SET request_object=request_object WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 AND request_object=$4{partition} RETURNING id")))
+            .persistent(false)
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(locator)
             .fetch_optional(&mut *tx).await?;
         if owned.is_none() {

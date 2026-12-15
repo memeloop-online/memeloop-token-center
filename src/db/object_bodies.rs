@@ -472,6 +472,9 @@ impl Database {
         // An archive worker may discover a CAS root produced from a historical
         // original. Verify that original outside SQL locks; only the exact
         // observed pointer and complete request identity may then be replaced.
+        let partition =
+            super::requests::request_partition(&self.pool, self.backend, &request_id.to_string())
+                .await?;
         let legacy = if owner.is_some() {
             let query = match side {
                 "request" => {
@@ -482,11 +485,15 @@ impl Database {
                 }
                 _ => return Err(AppError::BadRequest("invalid raw archive side".into())),
             };
-            let row = sqlx::query(query)
-                .bind(request_id.to_string())
-                .bind(tenant_id.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{query}{}",
+                partition.qualified()
+            )))
+            .persistent(false)
+            .bind(request_id.to_string())
+            .bind(tenant_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
             if let Some(row) = row {
                 let old: Option<String> = row.try_get("old_locator")?;
                 if let Some(old) = old.filter(|old| {
@@ -586,7 +593,9 @@ impl Database {
                 return Ok(false);
             }
         }
-        let changed = sqlx::query(statement)
+        let partition = partition.predicate();
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}")))
+            .persistent(false)
             .bind(&effective.object_locator)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
@@ -615,8 +624,9 @@ impl Database {
                 ""
             };
             let matching = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND {column}=$3{lock}"
+                "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND {column}=$3{partition}{lock}"
             )))
+            .persistent(false)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
             .bind(&effective.object_locator)
