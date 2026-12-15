@@ -580,22 +580,10 @@ async fn postgres_long_prefix_storage_and_lossless_replay() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    let schema = format!("prefix_storage_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    contract(isolated.as_str()).await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    // The archive writer's advisory lock is database-wide, not schema-local.
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    contract(fixture.url()).await;
+    fixture.cleanup().await;
 }
 
 async fn prepared_paths_contract(url: &str) {
@@ -698,16 +686,8 @@ async fn postgres_prefix_preload_releases_picker_scope_before_graph_receive() {
 
 async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned_reopened: bool) {
     let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
-    let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
-    let schema = format!("prefix_preload_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut url = url::Url::parse(&postgres).unwrap();
-    url.query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(url.as_str(), 8).await.unwrap();
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+    let database = Database::connect_with_max(fixture.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     let actor = key(&database, "preload-lock").await;
     let body = json!({"messages":[{"role":"user","content":"preload graph"}]});
@@ -924,11 +904,7 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
         sqlx::raw_sql("DROP VIEW context_nodes; ALTER TABLE prefix_nodes RENAME TO context_nodes; DROP FUNCTION prefix_receive_gate()")
             .execute(&database.pool).await.unwrap();
         database.pool.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
+        fixture.cleanup().await;
         return;
     }
     if change_roots {
@@ -1024,9 +1000,5 @@ async fn prefix_preload_contract(change_roots: bool, identity_only: bool, pruned
     sqlx::raw_sql("DROP VIEW context_nodes; ALTER TABLE prefix_nodes RENAME TO context_nodes; DROP FUNCTION prefix_receive_gate()")
         .execute(&database.pool).await.unwrap();
     database.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    admin.close().await;
+    fixture.cleanup().await;
 }
