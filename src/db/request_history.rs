@@ -14,6 +14,14 @@ use crate::request_history::{
 
 const COLUMNS: &str = "source, request_id, tenant_id, key_id, created_at";
 
+// Migration 21 backfilled both globally unique ownership tables. New sources
+// claim their immutable locator in the same transaction as the source row.
+// Preserve all four source namespaces, including cross-source ID collisions.
+const LOCATED_SOURCES: &str = "(SELECT 'native' AS source, id AS request_id, tenant_id, key_id, created_at FROM request_record_locators
+    UNION ALL SELECT 'generation', id, tenant_id, key_id, created_at FROM generation_jobs
+    UNION ALL SELECT 'archive', archive_request_id, tenant_id, key_id, source_started_at FROM session_archive_unlinked_requests
+    UNION ALL SELECT 'event', id, tenant_id, key_id, created_at FROM request_event_locators) located_sources";
+
 struct CaptureDefinition {
     table: &'static str,
     event: &'static str,
@@ -237,6 +245,23 @@ impl Database {
         generation_receipt_guard: bool,
         distinct_terminal_ids: bool,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        self.history_capture_catalog(
+            projected_updates_only,
+            terminal_lease_guard,
+            generation_receipt_guard,
+            distinct_terminal_ids,
+            true,
+        )
+    }
+
+    fn history_capture_catalog(
+        &self,
+        projected_updates_only: bool,
+        terminal_lease_guard: bool,
+        generation_receipt_guard: bool,
+        distinct_terminal_ids: bool,
+        located_dependencies: bool,
+    ) -> Result<Vec<CaptureDefinition>, HistoryError> {
         let sources = [
             ("request_events", Some(("event", "event_id", "event_at"))),
             ("request_records", Some(("native", "id", "created_at"))),
@@ -264,6 +289,21 @@ impl Database {
         ];
         let mut definitions = Vec::new();
         for (table, identity) in sources {
+            let point = located_dependencies
+                && matches!(self.backend, DatabaseBackend::PostgreSql)
+                && matches!(
+                    table,
+                    "proxy_operational_terminals"
+                        | "pending_proxy_settlements"
+                        | "conversation_observations"
+                        | "request_archive_spools"
+                        | "response_archive_spools"
+                        | "request_egress_attempts"
+                        | "request_upstream_transport_diagnostics"
+                        | "request_stats_facts"
+                        | "terminal_projection_outbox"
+                        | "request_records"
+                );
             for event in ["INSERT", "UPDATE", "DELETE"] {
                 let record = if event == "DELETE" { "OLD" } else { "NEW" };
                 let select = if let Some((source, id, created_at)) = identity {
@@ -288,7 +328,12 @@ impl Database {
                         "tenants" => format!("tenant_id = {record}.id"),
                         _ => format!("request_id = {record}.request_id"),
                     };
-                    format!("SELECT {COLUMNS} FROM request_history_source_ids WHERE {predicate}")
+                    let source = if point {
+                        LOCATED_SOURCES
+                    } else {
+                        "request_history_source_ids"
+                    };
+                    format!("SELECT {COLUMNS} FROM {source} WHERE {predicate}")
                 };
                 let select = format!(
                     "{select} {} (SELECT mode FROM request_history_state WHERE id = 1) != 'off'",
@@ -322,7 +367,12 @@ impl Database {
                         ),
                         _ => format!("request_id = {record}.request_id"),
                     };
-                    enqueue.push_str(&format!("INSERT INTO request_history_export ({COLUMNS}) SELECT 'event', event_id, tenant_id, key_id, event_at FROM request_events WHERE {event_predicate} AND (SELECT mode FROM request_history_state WHERE id = 1) != 'off' ON CONFLICT (source, request_id) DO UPDATE SET revision = {revision}, snapshot = NULL;"));
+                    let events = if point {
+                        "id, tenant_id, key_id, created_at FROM request_event_locators"
+                    } else {
+                        "event_id, tenant_id, key_id, event_at FROM request_events"
+                    };
+                    enqueue.push_str(&format!("INSERT INTO request_history_export ({COLUMNS}) SELECT 'event', {events} WHERE {event_predicate} AND (SELECT mode FROM request_history_state WHERE id = 1) != 'off' ON CONFLICT (source, request_id) DO UPDATE SET revision = {revision}, snapshot = NULL;"));
                 }
                 if event == "UPDATE" && identity.is_none() {
                     // A correction may move a metadata row between requests.
@@ -509,6 +559,9 @@ impl Database {
         .try_get("mode")?;
         if mode == "off" {
             return Ok(());
+        }
+        if pg {
+            self.upgrade_history_dependencies(tx).await?;
         }
         let next = self.generation_receipt_capture_definition(true)?;
         if !self.generation_receipt_capture_matches(tx, &next).await? {
