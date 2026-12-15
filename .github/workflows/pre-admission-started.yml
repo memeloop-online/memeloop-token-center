@@ -43,7 +43,7 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Verify admission cursor isolation and durable lifecycle publication
         run: |
-          cargo test --locked --all-features --lib postgres_event_partition_locks_ -- --include-ignored --nocapture --test-threads=1
+          cargo test --locked --all-features --lib -- postgres_event_partition_locks_ db::history_immutable_outbox::event_capture::tests:: --include-ignored --nocapture --test-threads=1
           cargo test --locked --all-features --lib request_history_real_services_acceptance_terminal_claim_ignores_export_lock -- --ignored --nocapture
           cargo test --locked --all-features --lib postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_effects -- --nocapture
           cargo test --locked --all-features --lib db::tests::terminal_stats_write::exact_recovery:: -- --nocapture --test-threads=1

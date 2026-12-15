@@ -2577,8 +2577,14 @@ pub(crate) async fn allocate_request_event_cursor(
     request_id: &str,
 ) -> Result<RequestEventCursor, AppError> {
     lock_request_event_cursor(transaction).await?;
-    allocate_request_event_cursor_after_lock(transaction, now, tenant_id, key_id, request_id, None)
-        .await
+    let mut cursor = request_event_candidate_after_lock(transaction, now, None).await?;
+    while !cursor
+        .claim(transaction, tenant_id, key_id, request_id)
+        .await?
+    {
+        cursor.advance()?;
+    }
+    Ok(cursor)
 }
 
 pub(crate) async fn lock_request_event_cursor(
@@ -2599,12 +2605,9 @@ pub(crate) async fn lock_request_event_cursor(
 
 /// The caller must retain the ordering lock in this same transaction. Only
 /// pass the immediately preceding successful insert under that lock.
-pub(crate) async fn allocate_request_event_cursor_after_lock(
+pub(crate) async fn request_event_candidate_after_lock(
     transaction: &mut Transaction<'_, Any>,
     now: i64,
-    tenant_id: &str,
-    key_id: &str,
-    request_id: &str,
     previous: Option<RequestEventCursor>,
 ) -> Result<RequestEventCursor, AppError> {
     let last = if previous.is_some() {
@@ -2630,7 +2633,7 @@ pub(crate) async fn allocate_request_event_cursor_after_lock(
         };
         row.map(|(event_at, event_id)| RequestEventCursor { event_at, event_id })
     };
-    let mut cursor = match last {
+    Ok(match last {
         Some(mut last) if last.event_at >= now => {
             last.advance()?;
             last
@@ -2639,28 +2642,31 @@ pub(crate) async fn allocate_request_event_cursor_after_lock(
             event_id: fresh_v7_at(now)?,
             event_at: now,
         },
-    };
+    })
+}
 
-    loop {
+impl RequestEventCursor {
+    pub(crate) async fn claim(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        tenant_id: &str,
+        key_id: &str,
+        request_id: &str,
+    ) -> Result<bool, AppError> {
         let claimed = sqlx::query(
             "INSERT INTO request_event_locators (id, created_at, tenant_id, key_id, request_id) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(id) DO NOTHING",
         )
-        .bind(&cursor.event_id)
-        .bind(cursor.event_at)
+        .bind(&self.event_id)
+        .bind(self.event_at)
         .bind(tenant_id)
         .bind(key_id)
         .bind(request_id)
         .execute(&mut **transaction)
         .await?;
-        if claimed.rows_affected() == 1 {
-            return Ok(cursor);
-        }
-        cursor.advance()?;
+        Ok(claimed.rows_affected() == 1)
     }
-}
 
-impl RequestEventCursor {
-    fn advance(&mut self) -> Result<(), AppError> {
+    pub(crate) fn advance(&mut self) -> Result<(), AppError> {
         if let Some(event_id) = increment_v7_random_b(&self.event_id, self.event_at) {
             self.event_id = event_id;
         } else {

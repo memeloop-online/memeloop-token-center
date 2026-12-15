@@ -22,6 +22,83 @@ fn draft(now: i64) -> EventDraft {
 
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
+async fn postgres_event_capture_retries_locator_and_preserves_exact_revision_bytes() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let db = Database::connect(isolated.url()).await.unwrap();
+    db.migrate().await.unwrap();
+    db.history_start().await.unwrap();
+    let now = unix_millis();
+    let event = draft(now);
+    let mut tx = db.pool.begin().await.unwrap();
+    let mut prepared = event.clone().prepare(&mut tx).await.unwrap();
+    prepared.capture.as_mut().unwrap().0["nested"] =
+        serde_json::json!({"revision":null,"text":"\"revision\":null\n雪"});
+    let mut cursor = crate::db::allocate_request_event_cursor(
+        &mut tx,
+        now,
+        &event.tenant_id,
+        &event.key_id,
+        &event.request_id,
+    )
+    .await
+    .unwrap();
+    let claimed = cursor.clone();
+    prepared.insert(&mut tx, &mut cursor, true).await.unwrap();
+    assert_ne!(cursor.event_id, claimed.event_id);
+    let (count, locators): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM request_events WHERE request_id=$1),
+                (SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)",
+    )
+    .bind(&event.request_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!((count, locators), (1, 2));
+    let (revision, snapshot): (i64, String) = sqlx::query_as(
+        "SELECT x.revision,o.snapshot FROM request_history_export x
+         JOIN request_history_immutable_outbox o ON o.revision=x.revision
+         WHERE x.source='event' AND x.request_id=$1",
+    )
+    .bind(&cursor.event_id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let mut envelope: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(envelope["revision"], revision);
+    assert_eq!(
+        envelope["payload"]["nested"]["text"],
+        "\"revision\":null\n雪"
+    );
+    assert_eq!(snapshot, serde_json::to_string(&envelope).unwrap());
+    let identity = serde_json::from_value(envelope.clone()).unwrap();
+    insert_postgres_capture(&mut tx, &identity, &envelope, true)
+        .await
+        .unwrap();
+    envelope["payload"]["nested"]["revision"] = revision.into();
+    assert!(matches!(
+        insert_postgres_capture(&mut tx, &identity, &envelope, true).await,
+        Err(AppError::Storage {
+            code: "history_envelope_revision_conflict",
+            ..
+        })
+    ));
+    let mut changed = identity;
+    changed.tenant_id = Uuid::now_v7();
+    assert!(matches!(
+        insert_postgres_capture(&mut tx, &changed, &envelope, true).await,
+        Err(AppError::Storage {
+            code: "history_identity_changed",
+            ..
+        })
+    ));
+    tx.rollback().await.unwrap();
+    db.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires CI PostgreSQL"]
 async fn postgres_event_partition_locks_prune_old_leaves_and_preserve_pair_order() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
