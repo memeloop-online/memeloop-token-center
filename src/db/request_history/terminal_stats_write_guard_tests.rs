@@ -74,10 +74,14 @@ async fn request_history_real_services_acceptance_terminal_claim_ignores_export_
     assert_eq!(oid, after);
     assert_eq!(before_clones, clones().await);
     let id = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO request_record_locators (id,tenant_id,key_id,created_at) VALUES ($1,'tenant','key',1)")
+        .bind(&id).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ($1,'tenant','key',1,'openai','fixture',1,1,1,'gap://fixture/request',$2,'USD')").bind(&id).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ($1,'tenant','key',86400001,'openai','fixture',1,1,1,'gap://fixture/request',$2,'USD')").bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO terminal_projection_outbox (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,model,protocol,status_code,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,generation_units,billing_unit,service_tier,currency,cost_micros,usage_basis,session_id,response_object) VALUES ($1,$2,'tenant','key','account',1,2,'fixture','openai',200,'','','',1,1,1,0,0,0,'','default','USD',1,'provider_reported','session','gap://fixture/response')").bind(&id).bind(Uuid::now_v7().to_string()).execute(&database.pool).await.unwrap();
     let event = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO request_event_locators (id,tenant_id,key_id,request_id,created_at) VALUES ($1,'tenant','key',$2,1)")
+        .bind(&event).bind(&id).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,input_tokens,output_tokens,cost_micros) VALUES ($1,'tenant','key',$2,1,'started','openai','fixture',0,0,0)")
         .bind(&event).bind(&id).execute(&database.pool).await.unwrap();
     sqlx::query("INSERT INTO response_archive_spools (request_id,tenant_id,reservation_id,state,next_attempt_at,created_at,updated_at,expires_at,cipher_bytes) SELECT id,tenant_id,reservation_id,'capturing',1,1,1,2,1024 FROM request_records WHERE id=$1")

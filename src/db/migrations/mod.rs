@@ -2025,6 +2025,7 @@ impl Database {
             online173::prepare(&mut connection).await?;
             online174::prepare(&mut connection).await?;
             online175::prepare(&mut connection).await?;
+            online173::prepare_history_dependencies(&mut connection).await?;
             identity
         } else {
             None
@@ -2155,6 +2156,9 @@ impl Database {
         }
         apply_migration_range(&mut transaction, migrations, 44, 109).await?;
         apply_migration_range(&mut transaction, migrations, 110, i64::MAX).await?;
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            online173::ensure_history_dependencies(&mut transaction).await?;
+        }
         self.upgrade_generation_receipt_capture(&mut transaction)
             .await
             .map_err(|error| match error {

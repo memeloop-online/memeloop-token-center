@@ -20,6 +20,33 @@ struct Status {
     qualified_name: String,
 }
 
+const EVENT_DEPENDENCIES: Index = Index {
+    name: "request_event_locators_request_id_idx",
+    table: "request_event_locators",
+    columns: "request_id",
+    statement: "CREATE INDEX request_event_locators_request_id_idx ON request_event_locators (request_id)",
+};
+
+pub(super) async fn prepare_history_dependencies(
+    connection: &mut AnyConnection,
+) -> Result<(), sqlx::Error> {
+    prepare_indexes(connection, &[EVENT_DEPENDENCIES]).await
+}
+
+pub(super) async fn ensure_history_dependencies(
+    connection: &mut AnyConnection,
+) -> Result<(), sqlx::Error> {
+    match inspect(connection, &EVENT_DEPENDENCIES).await? {
+        Some(status) if status.correct && status.usable => Ok(()),
+        Some(_) => Err(conflict(&EVENT_DEPENDENCIES)),
+        // Fresh databases create the table in this transaction.
+        None => sqlx::query(EVENT_DEPENDENCIES.statement)
+            .execute(connection)
+            .await
+            .map(|_| ()),
+    }
+}
+
 async fn inspect(
     connection: &mut AnyConnection,
     index: &Index,
@@ -56,7 +83,7 @@ async fn inspect(
 
 fn conflict(index: &Index) -> sqlx::Error {
     sqlx::Error::Protocol(format!(
-        "migration173 index {} has an incompatible or unprepared catalog definition",
+        "locator index {} has an incompatible or unprepared catalog definition",
         index.name
     ))
 }
@@ -75,7 +102,14 @@ pub(super) async fn prepare(connection: &mut AnyConnection) -> Result<(), sqlx::
     if applied.is_some() {
         return Ok(());
     }
-    for index in &INDEXES {
+    prepare_indexes(connection, &INDEXES).await
+}
+
+async fn prepare_indexes(
+    connection: &mut AnyConnection,
+    indexes: &[Index],
+) -> Result<(), sqlx::Error> {
+    for index in indexes {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
             .bind(index.table)
             .fetch_one(&mut *connection)
@@ -84,7 +118,7 @@ pub(super) async fn prepare(connection: &mut AnyConnection) -> Result<(), sqlx::
             return Ok(());
         }
     }
-    for index in &INDEXES {
+    for index in indexes {
         match inspect(connection, index).await? {
             Some(status) if !status.correct => return Err(conflict(index)),
             Some(status) if status.usable => continue,
