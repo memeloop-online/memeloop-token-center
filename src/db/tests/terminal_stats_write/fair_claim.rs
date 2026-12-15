@@ -80,6 +80,29 @@ async fn exercise(db: &Database) {
             .await
             .unwrap();
     assert_eq!(attempts, 15);
+
+    let malformed = enqueue(db, 1, 0, None).await;
+    sqlx::query(
+        "UPDATE terminal_projection_outbox SET request_id='invalid-id' WHERE request_id=$1",
+    )
+    .bind(malformed.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let live = enqueue(db, unix_millis(), 0, None).await;
+    let sibling = enqueue(db, 2, 0, None).await;
+    let mixed = db.claim_terminal_stats_write_tasks(owner, 3).await.unwrap();
+    assert_eq!(mixed, [live, sibling]);
+    let held: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id='invalid-id'
+         AND lease_owner=$1 AND lease_expires_at > $2 AND projected_at IS NULL AND attempts=1",
+    )
+    .bind(owner.to_string())
+    .bind(now)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(held, 1);
 }
 
 #[tokio::test]

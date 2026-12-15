@@ -718,11 +718,24 @@ impl Database {
                     tracing::error!(sqlstate, "terminal statistics write claim database failure");
                 })?;
             for row in rows {
-                tasks.push(parse_uuid(row.try_get("request_id")?)?);
+                tasks.push(row.try_get::<String, _>("request_id")?);
             }
         }
         transaction.commit().await?;
-        Ok(tasks)
+        // A malformed historical TEXT key keeps its normal lease for inspection
+        // and retry. It must neither roll back nor hide valid sibling claims.
+        let claimed = tasks.len();
+        let valid: Vec<_> = tasks
+            .into_iter()
+            .filter_map(|id| parse_uuid(id).ok())
+            .collect();
+        if valid.len() != claimed {
+            tracing::error!(
+                %lease_owner, invalid_count = claimed - valid.len(),
+                "terminal statistics claims contain invalid request UUIDs; left unacknowledged"
+            );
+        }
+        Ok(valid)
     }
 
     pub async fn write_claimed_terminal_stats_task(
