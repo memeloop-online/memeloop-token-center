@@ -12,6 +12,35 @@ pub(super) struct Reservation {
     pub preferred: Option<String>,
 }
 
+pub(super) async fn session_preference(
+    state: &AppState,
+    tenant: Uuid,
+    request: Uuid,
+    seed: Uuid,
+    identity: Option<crate::db::allocation::AllocationSession<'_>>,
+) -> Result<Option<(String, u64)>, AppError> {
+    let session = (seed != request).then_some(seed);
+    let phase = SnapshotPhase::new(request, "group_allocation_preference");
+    #[cfg(test)]
+    wait_for_snapshot_peers().await;
+    let now = crate::db::unix_millis();
+    let result = match (identity, session) {
+        (Some(identity), _) if identity.key.tenant_id != tenant => {
+            Err(AppError::internal("allocation_session_scope"))
+        }
+        (Some(identity), session) => {
+            state
+                .db
+                .allocation_preferred_session(identity, session, now)
+                .await
+        }
+        (None, Some(session)) => state.db.allocation_session(tenant, session, now).await,
+        (None, None) => Ok(None),
+    };
+    phase.finish(if result.is_ok() { "returned" } else { "error" });
+    result
+}
+
 impl Reservation {
     pub async fn read(
         state: &AppState,
@@ -19,23 +48,10 @@ impl Reservation {
         request: Uuid,
         session: Uuid,
         input: &GroupRoutingInput,
-        session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
+        preference: Option<&(String, u64)>,
     ) -> Result<Self, AppError> {
         let now = crate::db::unix_millis();
         let session = (session != request).then_some(session);
-        let preference = if let Some(identity) = session_identity {
-            if identity.key.tenant_id != tenant {
-                return Err(AppError::internal("allocation_session_scope"));
-            }
-            state
-                .db
-                .allocation_preferred_session(identity, session, now)
-                .await?
-        } else if let Some(session) = session {
-            state.db.allocation_session(tenant, session, now).await?
-        } else {
-            None
-        };
         let preferred = preference
             .filter(|(id, generation)| {
                 input.candidates.iter().any(|candidate| {
@@ -44,7 +60,7 @@ impl Reservation {
                         && candidate.health == GroupRoutingHealth::Healthy
                 })
             })
-            .map(|(id, _)| id);
+            .map(|(id, _)| id.clone());
         if preferred.is_some() {
             return Ok(Self {
                 tenant,

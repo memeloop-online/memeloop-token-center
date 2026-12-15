@@ -270,17 +270,22 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         current.sort_by_key(|candidate| candidate.account_id != fixture.accounts[0]);
         let native_order = current.clone();
         let started = tokio::time::Instant::now();
-        crate::group_routing::QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST
+        // All three independent reads must start before any can finish.
+        // Serializing one would hit the deadline and leave native order.
+        crate::group_routing::SNAPSHOT_READ_BARRIER
             .scope(
-                delay,
-                crate::group_routing::prepare(
-                    &mut state,
-                    group.tenant_id,
-                    session,
-                    request,
-                    started + Duration::from_millis(request_ms),
-                    &mut current,
-                    None,
+                std::sync::Arc::new(tokio::sync::Barrier::new(3)),
+                crate::group_routing::QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST.scope(
+                    delay,
+                    crate::group_routing::prepare(
+                        &mut state,
+                        group.tenant_id,
+                        session,
+                        request,
+                        started + Duration::from_millis(request_ms),
+                        &mut current,
+                        None,
+                    ),
                 ),
             )
             .await
@@ -437,6 +442,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
                         "group_routing_candidate_snapshot"
                             | "group_routing_transient_snapshot"
                             | "group_routing_quota_snapshot"
+                            | "group_allocation_preference"
                             | "group_allocation_read"
                             | "group_allocation_commit"
                             | "group_routing_plan"
