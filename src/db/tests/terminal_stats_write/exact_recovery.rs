@@ -483,11 +483,53 @@ async fn exact_contract(db: &Database) {
         .await
         .unwrap();
     if matches!(db.backend, DatabaseBackend::PostgreSql) {
-        assert!(
-            db.write_claimed_terminal_stats_task(owner, neighbor)
+        // A stream of queued foreground writers used to starve every
+        // publication-only retry. Observe a real waiting worker, then prove
+        // neither the outbox nor the fact is held for the duration of its wait.
+        let mut gate = db.pool.begin().await.unwrap();
+        crate::db::requests::lock_request_event_cursor(&mut gate)
+            .await
+            .unwrap();
+        let release = async {
+            loop {
+                let queued: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                       SELECT 1 FROM pg_locks held JOIN pg_locks waiting
+                         USING (locktype,database,classid,objid,objsubid)
+                       WHERE held.pid=pg_backend_pid() AND held.locktype='advisory'
+                         AND held.granted AND NOT waiting.granted)",
+                )
+                .fetch_one(&mut *gate)
                 .await
-                .unwrap()
-        );
+                .unwrap();
+                if queued {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            sqlx::query(
+                "SELECT t.request_id FROM terminal_projection_outbox t
+                 JOIN request_stats_facts f ON f.request_id=t.request_id
+                 WHERE t.request_id=$1 AND t.projected_at IS NULL
+                   AND t.statistics_outcome='applied' FOR UPDATE OF t,f NOWAIT",
+            )
+            .bind(neighbor.to_string())
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+            gate.rollback().await.unwrap();
+        };
+        let published = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                db.write_claimed_terminal_stats_task(owner, neighbor),
+                release
+            )
+            .0
+        })
+        .await
+        .expect("worker must queue for its turn without business locks")
+        .unwrap();
+        assert!(published);
     } else {
         assert_eq!(
             db.recover_terminal_stats_batch(batch)

@@ -2709,7 +2709,7 @@ pub(crate) async fn allocate_request_event_cursor(
 
 pub(crate) async fn lock_request_event_cursor(
     transaction: &mut Transaction<'_, Any>,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     if transaction.as_mut().backend_name() == "PostgreSQL" {
         // One fixed namespace/key pair serializes the global SSE cursor until
         // the caller commits. It is deliberately independent of tenant data.

@@ -348,6 +348,10 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
         eprintln!("MTC_TEST_POSTGRES_URL is unset; skipping PostgreSQL session plan contract");
         return;
     };
+    // EXPLAIN measures physical work across tenants. Concurrent pagination
+    // fixtures must not grow the cluster indexes between the two samples.
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database_url = isolated.url().to_owned();
     let mut config = Config::for_test(database_url.clone());
     config.key_pepper = String::from_utf8(PEPPER.to_vec()).expect("UTF-8 pepper");
     let state = AppState::initialize(config)
@@ -831,6 +835,10 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     );
     assert_eq!(request.request.cost, "0");
     assert_eq!(request.request.billing.cost.as_deref(), Some("0"));
+    plan_pool.close().await;
+    pool.close().await;
+    state.db.close().await;
+    isolated.cleanup().await;
 }
 
 #[tokio::test]
