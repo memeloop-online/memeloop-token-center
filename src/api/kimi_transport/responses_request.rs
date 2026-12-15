@@ -951,12 +951,7 @@ pub(in crate::api) fn convert_owned_with_dialect(
     if let Some(limit) = request.get("max_output_tokens") {
         output["max_tokens"] = limit.clone();
     }
-    for name in [
-        "temperature",
-        "top_p",
-        "parallel_tool_calls",
-        "service_tier",
-    ] {
+    for name in ["temperature", "top_p", "service_tier"] {
         if let Some(value) = request.get(name) {
             output[name] = value.clone();
         }
@@ -991,6 +986,9 @@ pub(in crate::api) fn convert_owned_with_dialect(
     };
     if !declarations.is_empty() {
         output["tools"] = Value::Array(declarations.into_values().map(|(_, tool)| tool).collect());
+        if let Some(parallel) = request.get("parallel_tool_calls") {
+            output["parallel_tool_calls"] = parallel.clone();
+        }
         if let Some(choice) = mapped_tool_choice {
             output["tool_choice"] = choice;
         }
@@ -1494,7 +1492,16 @@ mod tests {
 
     #[test]
     fn unused_host_search_tools_are_omitted_while_model_visible_tools_survive() {
+        let host_only = convert(&json!({
+            "input":"hello", "tools":[{"type":"tool_search"}],
+            "parallel_tool_calls":true, "tool_choice":"auto"
+        }))
+        .unwrap();
+        for field in ["tools", "parallel_tool_calls", "tool_choice"] {
+            assert!(host_only.get(field).is_none());
+        }
         let request = json!({
+            "parallel_tool_calls":false,
             "input": [
                 {"role":"user","content":"delegate this task"},
                 {"type":"additional_tools","tools":[
@@ -1527,6 +1534,7 @@ mod tests {
         );
         assert!(!converted.to_string().contains("web_search"));
         assert!(!converted.to_string().contains("tool_search"));
+        assert_eq!(converted["parallel_tool_calls"], false);
         assert_eq!(converted["tool_choice"], "auto");
 
         let named_required = convert(&json!({
