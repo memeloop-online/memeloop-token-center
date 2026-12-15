@@ -11,6 +11,9 @@ use sqlx::AnyPool;
 
 use super::*;
 
+#[path = "../support/session_lease.rs"]
+mod session_lease;
+
 async fn start_postgres_service(world: &mut TokenCenterWorld) {
     let database_url = std::env::var("MTC_TEST_POSTGRES_URL")
         .expect("the @postgres runner requires MTC_TEST_POSTGRES_URL");
@@ -231,6 +234,9 @@ async fn active_request_in_session(
         })
         .await
         .expect("start active logical-session request");
+    let pool = AnyPool::connect(&state.config.database_url).await.unwrap();
+    session_lease::lease_request(&pool, key, request_id).await;
+    pool.close().await;
     state
         .db
         .record_conversation_observation(

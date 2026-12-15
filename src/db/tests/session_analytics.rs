@@ -14,6 +14,66 @@ use crate::{AppState, api, config::Config};
 const PEPPER: &[u8] = b"session candidate-first test pepper is long enough";
 
 #[tokio::test]
+async fn session_activity_and_model_matches_require_a_live_owner() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Database::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("session-leases.db").display()
+    ))
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let tenant = "session-leases";
+    let key = crate::db::requests::conversations::prefix_storage::tests::key(&db, tenant).await;
+    let identities = [(key.key_id, format!("unlinked:{}", key.key_id))];
+    for (model, expiry) in [
+        ("expired", Some(1_i64)),
+        ("missing", None),
+        ("running", Some(i64::MAX)),
+    ] {
+        sqlx::query(
+            "INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,
+                 input_tokens,output_tokens,cost_micros,request_object,reservation_id,proxy_owner_expires_at)
+             VALUES ($1,$2,$3,1,'openai-responses',$4,0,0,0,'memory://request',$1,$5)",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(key.tenant_id.to_string())
+        .bind(key.key_id.to_string())
+        .bind(model)
+        .bind(expiry)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    for (state, model, expected) in [
+        ("all", None, 1),
+        ("active", Some("running"), 1),
+        ("all", Some("expired"), 0),
+        ("all", Some("missing"), 0),
+    ] {
+        let filter = LogicalSessionListFilter {
+            limit: 10,
+            state: state.into(),
+            model: model.map(String::from),
+            ..Default::default()
+        };
+        for rows in [
+            db.self_recent_sessions(key.tenant_id, filter.clone())
+                .await
+                .unwrap(),
+            db.operator_session_summaries(tenant, &identities, filter)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(rows.len(), expected);
+            if let Some(row) = rows.first() {
+                assert_eq!(row.active_requests, 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn unlinked_bucket_keeps_identity_and_pages_mixed_sources_without_gaps() {
     let directory = tempfile::tempdir().unwrap();
     let db = Database::connect(&format!(
@@ -431,6 +491,12 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     .execute(&pool)
     .await
     .expect("live completed and active session metadata");
+    sqlx::query("UPDATE request_records SET proxy_owner_expires_at = $1 WHERE id = $2")
+        .bind(i64::MAX)
+        .bind(active_request.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO request_records (id,tenant_id,key_id,created_at,completed_at,protocol,model,status_code,duration_ms,input_tokens,output_tokens,cost_micros,request_object,response_object,reservation_id) VALUES ($1,$2,$3,$4,$5,'openai-responses','gpt-unlinked',NULL,9,5,6,25,'memory://request','memory://response',$6)",
     )
@@ -941,7 +1007,7 @@ async fn insert_history(
     last: i64,
 ) {
     sqlx::query(
-        "WITH source AS (SELECT value, md5($7 || value::TEXT) AS hash FROM generate_series($5, $6) value), rows AS (SELECT value, substring(hash FROM 1 FOR 8) || '-' || substring(hash FROM 9 FOR 4) || '-7' || substring(hash FROM 14 FOR 3) || '-8' || substring(hash FROM 18 FOR 3) || '-' || substring(hash FROM 21 FOR 12) AS id FROM source) INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, status_code, duration_ms, input_tokens, output_tokens, cost_micros, request_object, response_object, reservation_id, conversation_cluster_id) SELECT id, $1, $2, $3 + value, 'openai-responses', 'gpt-scale', 200, 1, 1, 1, 1, 'memory://request', 'memory://response', id, $4 FROM rows",
+        "WITH source AS (SELECT value, md5($7 || value::TEXT) AS hash FROM generate_series($5, $6) value), rows AS (SELECT value, substring(hash FROM 1 FOR 8) || '-' || substring(hash FROM 9 FOR 4) || '-7' || substring(hash FROM 14 FOR 3) || '-8' || substring(hash FROM 18 FOR 3) || '-' || substring(hash FROM 21 FOR 12) AS id FROM source) INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, proxy_owner_expires_at, input_tokens, output_tokens, cost_micros, request_object, reservation_id, conversation_cluster_id) SELECT id, $1, $2, $3 + value, 'openai-responses', 'gpt-scale', $3 + value, 1, 1, 1, 'memory://request', id, $4 FROM rows",
     )
     .bind(key.tenant_id.to_string())
     .bind(key.key_id.to_string())
@@ -978,7 +1044,10 @@ async fn explain_candidate_first(
 ) -> Value {
     let statement = format!(
         "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON, TIMING OFF) {}",
-        super::super::session_analytics::RECENT_SESSIONS_FIRST_PAGE_SQL
+        super::super::session_analytics::session_activity_sql(
+            DatabaseBackend::PostgreSql,
+            super::super::session_analytics::RECENT_SESSIONS_FIRST_PAGE_SQL,
+        )
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(statement))
         .bind(tenant_id.to_string())
