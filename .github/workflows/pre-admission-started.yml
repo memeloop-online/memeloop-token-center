@@ -9,6 +9,7 @@ on:
       - src/db/request_history/bootstrap.rs
       - src/db/request_history/terminal_stats_write_guard_tests.rs
       - src/db/tests/terminal_stats_write/exact_recovery.rs
+      - src/db/tests/terminal_stats_write/fair_claim.rs
       - migrations/common/0164_proxy_started_obligation.sql
       - src/proxy_lifecycle.rs
       - src/proxy_lifecycle/owner.rs
@@ -41,6 +42,11 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
+      - name: Verify live and historical terminal claim fairness
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib db::tests::terminal_stats_write::fair_claim:: -- --include-ignored --test-threads=1 | tee "$RUNNER_TEMP/fair-claims.log"
+          grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/fair-claims.log"
       - name: Verify admission cursor isolation and durable lifecycle publication
         run: |
           cargo test --locked --all-features --lib postgres_event_partition_locks_ -- --include-ignored --nocapture --test-threads=1
