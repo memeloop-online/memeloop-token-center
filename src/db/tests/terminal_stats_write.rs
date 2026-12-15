@@ -6,6 +6,7 @@ mod archive_binding;
 mod cache_coverage;
 mod exact_recovery;
 mod fact_read;
+mod fair_claim;
 mod recovery;
 mod semantic_isolation;
 mod semantic_retry;

@@ -332,6 +332,7 @@ pub struct Database {
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     price_reads: std::sync::Arc<queued_reads::PriceReads>,
     grant_reads: std::sync::Arc<queued_reads::GrantReads>,
+    terminal_fifo_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
     deferred_operational_events_test: (bool, bool),
@@ -863,6 +864,7 @@ impl Database {
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             price_reads: Default::default(),
             grant_reads: Default::default(),
+            terminal_fifo_turn: Default::default(),
             auxiliary_pool_max_connections: auxiliary_maximum_connections,
             connection_profile: profile,
             #[cfg(test)]
@@ -1069,6 +1071,7 @@ impl Database {
             schema_track: self.schema_track.clone(),
             price_reads: Default::default(),
             grant_reads: Default::default(),
+            terminal_fifo_turn: self.terminal_fifo_turn.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
             connection_profile: self.connection_profile,
             #[cfg(test)]
