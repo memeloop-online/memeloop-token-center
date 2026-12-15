@@ -29,6 +29,14 @@ type CandidateKey = (Uuid, Uuid, i64);
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static QUOTA_SNAPSHOT_READ_WAIT_FOR_TEST: Duration;
+    pub(crate) static SNAPSHOT_READ_BARRIER: Arc<tokio::sync::Barrier>;
+}
+
+#[cfg(test)]
+async fn wait_for_snapshot_peers() {
+    if let Ok(barrier) = SNAPSHOT_READ_BARRIER.try_with(Arc::clone) {
+        barrier.wait().await;
+    }
 }
 
 /// Snapshot diagnostics deliberately exclude policy, identity and SQL data.
@@ -449,25 +457,6 @@ async fn prepare_inner(
         .iter()
         .map(|(key, scope)| (key.1, key.2, scope.id.clone()))
         .collect::<Vec<_>>();
-    let signal_snapshot = SnapshotPhase::new(request_id, "group_routing_transient_snapshot");
-    let scoped_signals = state
-        .db
-        .group_routing_v2_transient_signals(&scoped_signal_keys)
-        .await;
-    signal_snapshot.finish(if scoped_signals.is_ok() {
-        "returned"
-    } else {
-        "error"
-    });
-    let scoped_signals = scoped_signals?
-        .into_iter()
-        .map(|entry| {
-            (
-                (entry.account_id, entry.generation, entry.policy_scope),
-                entry.signal,
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
     for (index, candidate) in candidates.iter().enumerate() {
         if let Some(binding) = bindings.get(&(
             candidate.route_id,
@@ -505,10 +494,24 @@ async fn prepare_inner(
         .collect::<BTreeMap<_, _>>()
         .into_values()
         .collect();
-    let quota_observations = if quota_candidates.is_empty() {
-        BTreeMap::new()
-    } else {
+    let read_signals = async {
+        let phase = SnapshotPhase::new(request_id, "group_routing_transient_snapshot");
+        #[cfg(test)]
+        wait_for_snapshot_peers().await;
+        let result = state
+            .db
+            .group_routing_v2_transient_signals(&scoped_signal_keys)
+            .await;
+        phase.finish(if result.is_ok() { "returned" } else { "error" });
+        result
+    };
+    let read_quota = async {
+        if quota_candidates.is_empty() {
+            return BTreeMap::new();
+        }
         let quota_snapshot = SnapshotPhase::new(request_id, "group_routing_quota_snapshot");
+        #[cfg(test)]
+        wait_for_snapshot_peers().await;
         let observations = crate::upstream_quota::observations::routing_observations(
             state,
             tenant_id,
@@ -540,6 +543,41 @@ async fn prepare_inner(
             }
         }
     };
+    let read_preference = || {
+        allocation::session_preference(
+            state,
+            tenant_id,
+            request_id,
+            selection_seed,
+            session_identity,
+        )
+    };
+    let initial_preference = async {
+        if buckets.values().any(|members| {
+            state
+                .plugins
+                .group_routing_uses_allocation_context(&members[0].2.plugin_id)
+        }) {
+            #[cfg(test)]
+            wait_for_snapshot_peers().await;
+            read_preference().await
+        } else {
+            Ok(None)
+        }
+    };
+    // These reads depend only on authorized bindings, not on one another.
+    // Keep preference failures local to allocation-enabled buckets.
+    let (scoped_signals, quota_observations, preference) =
+        tokio::join!(read_signals, read_quota, initial_preference);
+    let scoped_signals = scoped_signals?
+        .into_iter()
+        .map(|entry| {
+            (
+                (entry.account_id, entry.generation, entry.policy_scope),
+                entry.signal,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let quota_now_ms = crate::db::unix_millis();
     let mut policies = BTreeMap::new();
     let mut ranks = BTreeMap::new();
@@ -654,6 +692,16 @@ async fn prepare_inner(
         let result = async {
             for attempt in 0..2 {
                 let reservation = if uses_allocation {
+                    let refreshed;
+                    let preference = if attempt == 0 {
+                        preference
+                            .as_ref()
+                            .map_err(|_| AppError::internal("allocation_preference_read"))?
+                    } else {
+                        // Another writer may have established this session.
+                        refreshed = read_preference().await?;
+                        &refreshed
+                    };
                     let read_phase = SnapshotPhase::new(request_id, "group_allocation_read");
                     let mut reservation = allocation::Reservation::read(
                         state,
@@ -661,7 +709,7 @@ async fn prepare_inner(
                         request_id,
                         selection_seed,
                         &input,
-                        session_identity,
+                        preference.as_ref(),
                     )
                     .await?;
                     read_phase.finish("returned");

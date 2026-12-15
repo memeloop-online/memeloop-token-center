@@ -12,6 +12,36 @@ pub(super) struct Reservation {
     pub preferred: Option<String>,
 }
 
+pub(super) async fn session_preference(
+    state: &AppState,
+    tenant: Uuid,
+    request: Uuid,
+    seed: Uuid,
+    identity: Option<crate::db::allocation::AllocationSession<'_>>,
+) -> Result<Option<crate::db::allocation::SessionPreference>, AppError> {
+    let session = (seed != request).then_some(seed);
+    let phase = SnapshotPhase::new(request, "group_allocation_preference");
+    let now = crate::db::unix_millis();
+    let result = match (identity, session) {
+        (Some(identity), _) if identity.key.tenant_id != tenant => {
+            Err(AppError::internal("allocation_session_scope"))
+        }
+        (Some(identity), session) => {
+            state
+                .db
+                .allocation_preferred_session(identity, session, now)
+                .await
+        }
+        (None, Some(session)) => state.db.allocation_session(tenant, session, now).await,
+        (None, None) => {
+            phase.finish("skipped");
+            return Ok(None);
+        }
+    };
+    phase.finish(if result.is_ok() { "returned" } else { "error" });
+    result.map(Some)
+}
+
 impl Reservation {
     pub async fn read(
         state: &AppState,
@@ -19,24 +49,12 @@ impl Reservation {
         request: Uuid,
         session: Uuid,
         input: &GroupRoutingInput,
-        session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
+        preference: Option<&crate::db::allocation::SessionPreference>,
     ) -> Result<Self, AppError> {
-        let now = crate::db::unix_millis();
+        let now = preference.map_or_else(crate::db::unix_millis, |snapshot| snapshot.observed_at);
         let session = (session != request).then_some(session);
-        let preference = if let Some(identity) = session_identity {
-            if identity.key.tenant_id != tenant {
-                return Err(AppError::internal("allocation_session_scope"));
-            }
-            state
-                .db
-                .allocation_preferred_session(identity, session, now)
-                .await?
-        } else if let Some(session) = session {
-            state.db.allocation_session(tenant, session, now).await?
-        } else {
-            None
-        };
         let preferred = preference
+            .and_then(|snapshot| snapshot.account.as_ref())
             .filter(|(id, generation)| {
                 input.candidates.iter().any(|candidate| {
                     candidate.account_id == *id
@@ -44,7 +62,7 @@ impl Reservation {
                         && candidate.health == GroupRoutingHealth::Healthy
                 })
             })
-            .map(|(id, _)| id);
+            .map(|(id, _)| id.clone());
         if preferred.is_some() {
             return Ok(Self {
                 tenant,
@@ -69,6 +87,9 @@ impl Reservation {
             .db
             .allocation_revision_and_usage(tenant, &ids, now)
             .await?;
+        // A session may have been bound while quota or usage was loading.
+        // Fence the write at the earlier preference read, even on a miss.
+        let revision = preference.map_or(revision, |snapshot| snapshot.revision);
         let mut usage_by_account: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for row in &usage {
             usage_by_account
