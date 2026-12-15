@@ -1091,6 +1091,7 @@ impl Database {
                     now,
                     !publish_started,
                     upstream_model,
+                    input.key,
                 )
                 .await
                 .map_err(|error| admission_failure(

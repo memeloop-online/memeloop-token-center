@@ -46,12 +46,15 @@ impl EventDraft {
         upstream_account_id: Option<Uuid>,
         route_id: Option<Uuid>,
         upstream_model: Option<&str>,
+        credential_identity: Option<crate::model::RequestCredentialIdentityView>,
     ) -> Result<PreparedEventCapture, AppError> {
         use crate::model::{
-            RequestArchiveState, RequestBillingView, RequestCredentialIdentityView,
-            RequestEventView, RequestLifecycleState, RequestSessionAssociation,
+            RequestArchiveState, RequestBillingView, RequestEventView, RequestLifecycleState,
             RequestSessionContext, RequestUsageView,
         };
+        sqlx::query("LOCK TABLE request_history_state IN ROW SHARE MODE NOWAIT")
+            .execute(&mut **tx)
+            .await?;
         let mode: String = sqlx::query_scalar(
             "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT",
         )
@@ -64,9 +67,12 @@ impl EventDraft {
             });
         }
         let key_id = parse_uuid(self.key_id.clone())?;
-        let (tenant_external_id, key_alias, principal_external_id): (String, String, String) =
-            sqlx::query_as("SELECT t.external_id,COALESCE(k.alias,'__retired_credential__'),COALESCE(p.external_id,'__retired_principal__') FROM tenants t LEFT JOIN key_records k ON k.tenant_id=t.id AND k.id=$2 LEFT JOIN principals p ON p.tenant_id=t.id AND p.id=k.principal_id WHERE t.id=$1")
-                .bind(&self.tenant_id).bind(&self.key_id).fetch_one(&mut **tx).await?;
+        if credential_identity
+            .as_ref()
+            .is_some_and(|identity| identity.key_id != key_id)
+        {
+            return Err(AppError::storage("started_duty_envelope"));
+        }
         let view = RequestEventView {
             event_id: Uuid::nil(),
             request_id: parse_uuid(self.request_id.clone())?,
@@ -81,21 +87,8 @@ impl EventDraft {
             upstream_model: upstream_model.map(str::to_owned),
             lifecycle_state: RequestLifecycleState::Pending,
             archive_state: RequestArchiveState::Capturing,
-            credential_identity: Some(RequestCredentialIdentityView {
-                tenant_external_id,
-                key_id,
-                key_alias,
-                principal_external_id,
-            }),
-            session_context: Some(RequestSessionContext {
-                association: RequestSessionAssociation::Unlinked,
-                captured: None,
-                session_id: None,
-                session_name: None,
-                task_kind: None,
-                agent_id: None,
-                semantics_source: None,
-            }),
+            credential_identity,
+            session_context: Some(RequestSessionContext::unlinked(None)),
             usage: RequestUsageView {
                 tokens: None,
                 generation: None,

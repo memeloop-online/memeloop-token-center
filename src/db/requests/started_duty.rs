@@ -38,20 +38,33 @@ pub(super) async fn enqueue_proxy(
     request: &NewRequest,
     created_at: i64,
     upstream_model: Option<&str>,
+    key: &AuthenticatedKey,
 ) -> Result<(), AppError> {
     let legacy = mark_legacy(tx, request, created_at).await?;
     let draft = frozen_draft(request, created_at);
     let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
-    let envelope = match draft
-        .clone()
-        .prepare_proxy_start(
+    let mut credential = None;
+    let preparation = async {
+        // Freeze the authenticated alias and principal, not a later owner
+        // of the same key. If even this read fails, keep identity unknown.
+        sqlx::query("LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT")
+            .execute(&mut *savepoint).await?;
+        let (tenant_external_id, principal_external_id): (String, String) = sqlx::query_as(
+            "SELECT t.external_id,p.external_id FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id=$2 WHERE t.id=$1"
+        ).bind(key.tenant_id.to_string()).bind(key.principal_id.to_string()).fetch_one(&mut *savepoint).await?;
+        credential = Some(crate::model::RequestCredentialIdentityView {
+            tenant_external_id, principal_external_id, key_id: key.key_id, key_alias: key.alias.clone(),
+        });
+        draft.clone().prepare_proxy_start(
             &mut savepoint,
             request.upstream_account_id,
             request.model_route_id,
             upstream_model,
+            credential.clone(),
         )
         .await
-    {
+    }.await;
+    let envelope = match preparation {
         Ok(prepared) => {
             savepoint.commit().await?;
             serde_json::to_string(&prepared)
@@ -63,7 +76,7 @@ pub(super) async fn enqueue_proxy(
             // A distinct envelope keeps older publishers from mistaking this
             // for a frozen off-mode event. Never rebuild from a mutable request.
             serde_json::json!({"draft":draft,"pending_proxy_start":{
-                "account":request.upstream_account_id,"route":request.model_route_id,"model":upstream_model
+                "account":request.upstream_account_id,"route":request.model_route_id,"model":upstream_model,"credential":credential
             },"capture":"pending"}).to_string()
         }
     };
@@ -206,13 +219,20 @@ pub(super) async fn take(
                 account: Option<Uuid>,
                 route: Option<Uuid>,
                 model: Option<String>,
+                credential: Option<crate::model::RequestCredentialIdentityView>,
             }
             let pending: Pending = serde_json::from_value(frozen["pending_proxy_start"].clone())
                 .map_err(|_| AppError::storage("started_duty_envelope"))?;
             let draft: EventDraft = serde_json::from_value(draft.clone())
                 .map_err(|_| AppError::storage("started_duty_envelope"))?;
             draft
-                .prepare_proxy_start(tx, pending.account, pending.route, pending.model.as_deref())
+                .prepare_proxy_start(
+                    tx,
+                    pending.account,
+                    pending.route,
+                    pending.model.as_deref(),
+                    pending.credential,
+                )
                 .await?
         } else {
             serde_json::from_value(frozen)

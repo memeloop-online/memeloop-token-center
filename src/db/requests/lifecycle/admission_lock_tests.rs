@@ -764,8 +764,8 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
     .await
     .unwrap();
     let mut history = fixture.contender.pool.begin().await.unwrap();
-    sqlx::query("SELECT mode FROM request_history_state WHERE id=1 FOR UPDATE")
-        .fetch_one(&mut *history)
+    sqlx::query("LOCK TABLE request_history_state IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *history)
         .await
         .unwrap();
     let mut cursor = fixture.contender.pool.begin().await.unwrap();
@@ -836,6 +836,11 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
     let reference = draft.prepare(&mut probe).await.unwrap();
     assert_eq!(frozen, serde_json::to_value(reference).unwrap());
     probe.rollback().await.unwrap();
+    sqlx::query("UPDATE key_records SET alias='renamed-after-admission' WHERE id=$1")
+        .bind(fixture.key.key_id.to_string())
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM request_records WHERE id=$1")
         .bind(request_id.to_string())
         .execute(&fixture.contender.pool)
@@ -852,6 +857,7 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
         "cursor contention must roll back the claim"
     );
     cursor.rollback().await.unwrap();
+    fixture.database.history_start().await.unwrap();
     fixture
         .database
         .publish_pending_proxy_started_events()
@@ -871,6 +877,16 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
     .await
     .unwrap();
     assert_eq!(count, 1);
+    let alias: String = sqlx::query_scalar(
+        "SELECT o.snapshot::jsonb->'payload'->'credential_identity'->>'key_alias'
+         FROM request_history_immutable_outbox o JOIN request_events e ON e.event_id=o.request_id
+         WHERE o.source='event' AND e.request_id=$1 AND e.event_kind='started'",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(alias, fixture.key.alias);
     assert_eq!(
         fixture
             .database
