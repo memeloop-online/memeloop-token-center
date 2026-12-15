@@ -789,6 +789,7 @@ mod tests {
                     .allocation_session(duplicate_tenant, duplicate_session, now)
                     .await
                     .unwrap()
+                    .account
                     .unwrap()
                     .0,
                 "a"
