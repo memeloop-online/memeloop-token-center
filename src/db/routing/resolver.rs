@@ -306,18 +306,29 @@ impl Database {
         } = selection;
         // Availability is read in the existing candidate snapshot, never by a
         // remote probe or a new per-attempt health query.
-        // Only the signal mode changes the SQL. Share the text across queued
-        // reads, keeping every grant, timestamp and result request-local.
-        static SQL: [std::sync::OnceLock<String>; 2] = [const { std::sync::OnceLock::new() }; 2];
+        // Share SQL text, never grants or candidate data, across queued reads.
+        static SQL: [[std::sync::OnceLock<String>; 2]; 2] =
+            [const { [const { std::sync::OnceLock::new() }; 2] }; 2];
         let signals = self.key_pair_signals_enabled();
-        let statement = SQL[usize::from(signals)].get_or_init(|| format!(
+        let pg = matches!(self.backend, super::super::DatabaseBackend::PostgreSql);
+        // Keep the catalog view correlated with the selected route. OFFSET 0
+        // prevents PostgreSQL from flattening this into a tenant-wide scan.
+        let candidates = if pg {
+            "JOIN LATERAL (
+                 SELECT * FROM model_route_eligible_upstream_accounts
+                 WHERE tenant_id = r.tenant_id AND model_route_id = r.id OFFSET 0
+             ) candidates ON TRUE"
+        } else {
+            "JOIN model_route_eligible_upstream_accounts candidates
+               ON candidates.tenant_id = r.tenant_id AND candidates.model_route_id = r.id"
+        };
+        let statement = SQL[usize::from(pg)][usize::from(signals)].get_or_init(|| format!(
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                      a.credential_generation,
                      {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
-             JOIN model_route_eligible_upstream_accounts candidates
-               ON candidates.tenant_id = r.tenant_id AND candidates.model_route_id = r.id
+             {candidates}
              JOIN upstream_accounts a ON a.id = candidates.upstream_account_id AND a.tenant_id = r.tenant_id
              LEFT JOIN upstream_service_probes service_probe
                ON service_probe.upstream_account_id = a.id
