@@ -329,6 +329,7 @@ async fn journal_recovery_projects_terminal_after_writer_replacement() {
         fixture.state.db.independent_persistence_pool(),
     );
     assert!(journal.append(terminal.clone()).await);
+    journal.drain_for_test().await;
     assert!(
         tokio::fs::read_dir(directory.path())
             .await

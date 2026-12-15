@@ -306,7 +306,11 @@ impl Database {
         } = selection;
         // Availability is read in the existing candidate snapshot, never by a
         // remote probe or a new per-attempt health query.
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        // Only the signal mode changes the SQL. Share the text across queued
+        // reads, keeping every grant, timestamp and result request-local.
+        static SQL: [std::sync::OnceLock<String>; 2] = [const { std::sync::OnceLock::new() }; 2];
+        let signals = self.key_pair_signals_enabled();
+        let statement = SQL[usize::from(signals)].get_or_init(|| format!(
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                      a.credential_generation,
@@ -341,17 +345,18 @@ impl Database {
              ORDER BY r.priority ASC, r.id ASC, a.id ASC
              LIMIT $5",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 4, "candidates.upstream_model"),
-        )))
-        .bind(tenant_id.to_string())
-        .bind(public_model)
-        .bind(protocol)
-        .bind(key_id.to_string())
-        .bind(PROXY_ROUTING_POLICY.candidate_query_limit())
-        .bind(unix_millis())
-        .bind(request_endpoint)
-        .fetch_all(&self.pool)
-        .await?;
+            key_pair_rank = key_pair_rank_sql(signals, 4, "candidates.upstream_model"),
+        ));
+        let rows = sqlx::query(statement.as_str())
+            .bind(tenant_id.to_string())
+            .bind(public_model)
+            .bind(protocol)
+            .bind(key_id.to_string())
+            .bind(PROXY_ROUTING_POLICY.candidate_query_limit())
+            .bind(unix_millis())
+            .bind(request_endpoint)
+            .fetch_all(&self.pool)
+            .await?;
         let rows = if rows.is_empty() && allow_empty_fallback {
             // An empty authorized set must not stop the request. Catalog
             // eligibility and grants can hide every account; dispatch still
