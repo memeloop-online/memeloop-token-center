@@ -716,27 +716,41 @@ async fn prepare_inner(
                         .find(|candidate| candidate.health == GroupRoutingHealth::Healthy)
                         .ok_or_else(|| AppError::internal("allocation_healthy_candidate"))?;
                     let commit_phase = SnapshotPhase::new(request_id, "group_allocation_commit");
-                    if reservation.preferred.is_some() {
+                    // Only a new session needs a durable binding before dispatch.
+                    // Otherwise terminal history can supply a missing count. A
+                    // known revision conflict still invalidates the guest input.
+                    use crate::db::allocation::AllocationOutcome;
+                    let outcome = if reservation.requires_binding() {
+                        reservation.commit(state, selected).await?
+                    } else {
+                        let established = reservation.preferred.is_some();
                         let count_deadline = hook_deadline
                             .min(tokio::time::Instant::now() + Duration::from_millis(5));
-                        let counted = matches!(
-                            tokio::time::timeout_at(
-                                count_deadline,
-                                reservation.commit(state, selected)
-                            )
-                            .await,
-                            Ok(Ok(true))
-                        );
-                        commit_phase.finish(if counted {
-                            "counted"
-                        } else {
-                            "background_reconciliation"
-                        });
-                        return Ok(plan);
-                    }
-                    let committed = reservation.commit(state, selected).await?;
-                    commit_phase.finish(if committed { "committed" } else { "conflict" });
-                    if !committed {
+                        match tokio::time::timeout_at(
+                            count_deadline,
+                            reservation.commit(state, selected),
+                        )
+                        .await
+                        {
+                            Ok(Ok(AllocationOutcome::Conflict)) if !established => {
+                                AllocationOutcome::Conflict
+                            }
+                            Ok(Ok(AllocationOutcome::Committed)) => {
+                                commit_phase.finish("counted");
+                                return Ok(plan);
+                            }
+                            _ => {
+                                commit_phase.finish("background_reconciliation");
+                                return Ok(plan);
+                            }
+                        }
+                    };
+                    commit_phase.finish(match outcome {
+                        AllocationOutcome::Committed => "committed",
+                        AllocationOutcome::Conflict => "conflict",
+                        AllocationOutcome::Busy => "busy",
+                    });
+                    if outcome != AllocationOutcome::Committed {
                         if attempt == 0 {
                             continue;
                         }

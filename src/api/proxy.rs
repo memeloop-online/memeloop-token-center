@@ -1107,49 +1107,6 @@ async fn proxy_with_cancellation_guard(
     };
     super::early_request::observe_model(original_request_json.get("model"));
     json_parse.finish("completed", None, Some(request_body_length));
-    // Requests waiting for JSON memory should not retain the much larger
-    // routing, admission and settlement state machine.
-    Box::pin(route_parsed_request(
-        state,
-        headers,
-        body,
-        protocol,
-        key,
-        pinned_route,
-        pinned_account,
-        memory,
-        conversation_spool,
-        cancellation,
-        proxy_lifecycle_permit,
-        original_request_json,
-        request_body_length,
-        preparation,
-        diagnostic_context,
-    ))
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn route_parsed_request(
-    mut state: AppState,
-    headers: HeaderMap,
-    mut body: Bytes,
-    protocol: Protocol,
-    key: AuthenticatedKey,
-    pinned_route: Option<Uuid>,
-    pinned_account: Option<Uuid>,
-    memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
-    mut conversation_spool: Option<
-        std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>,
-    >,
-    cancellation: &mut lifecycle::CancellationGuard,
-    proxy_lifecycle_permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
-    original_request_json: Value,
-    request_body_length: usize,
-    preparation: proxy_diagnostics::Phase,
-    diagnostic_context: proxy_diagnostics::Context,
-) -> Result<Response, AppError> {
-    let request_id = diagnostic_context.request_id;
     let official_codex_client =
         crate::api::request_normalization::is_official_codex_user_agent(&headers);
     let conversation_hints = conversation_hints(&headers, &original_request_json);
@@ -1157,13 +1114,13 @@ async fn route_parsed_request(
     let traffic_policy =
         proxy_diagnostics::Phase::new(diagnostic_context, "request_traffic_policy");
     let (policy_input, pinned_envelope) = traffic_policy_input(original_request_json, pinned_route);
-    let applied = super::traffic::apply_traffic_policy_with_memory(
+    let applied = Box::pin(super::traffic::apply_traffic_policy_with_memory(
         &state,
         &key,
         TrafficPolicyProtocols::same(protocol.name()),
         policy_input,
         memory.clone(),
-    )
+    ))
     .await?;
     traffic_policy.finish("completed", None, None);
     if pinned_envelope.is_some_and(|original| applied.changes_pinned_envelope(&original)) {
@@ -1179,7 +1136,7 @@ async fn route_parsed_request(
         );
         return Err(AppError::Forbidden);
     }
-    let mut request_json = applied.request_json;
+    let request_json = applied.request_json;
     let model = applied.model;
     super::early_request::observe_model(Some(&Value::String(model.clone())));
     let codex_multi_agent_v2_request = matches!(protocol, Protocol::OpenAiResponses)
@@ -1187,7 +1144,6 @@ async fn route_parsed_request(
         && crate::api::request_normalization::has_codex_multi_agent_v2_shape(&request_json);
     preparation.finish("completed", None, Some(request_body_length));
     let route_preparation = proxy_diagnostics::Phase::new(diagnostic_context, "route_preparation");
-    let selection_seed = routing_selection_seed(&key, request_id, &conversation_hints);
     let avoid_route_account = session_route_account_to_avoid(
         &state,
         &key,
@@ -1208,18 +1164,70 @@ async fn route_parsed_request(
         // its stable seed is still passed to group_routing::prepare.
         selection_seed: request_id,
     };
-    let mut candidates = state
-        .db
-        .list_upstream_candidates_for_dispatch(
-            key.key_id,
-            key.tenant_id,
-            &model,
-            protocol.name(),
-            route_selection,
-            pinned_account.is_some(),
-        )
-        .await?;
+    let candidates = Box::pin(state.db.list_upstream_candidates_for_dispatch(
+        key.key_id,
+        key.tenant_id,
+        &model,
+        protocol.name(),
+        route_selection,
+        pinned_account.is_some(),
+    ))
+    .await?;
     candidate_query.finish("completed", None, None);
+    // Allocate the admission and settlement future only once both policy
+    // and candidate lookups have returned. Neither queue needs that state.
+    Box::pin(route_parsed_request(
+        state,
+        headers,
+        body,
+        protocol,
+        key,
+        pinned_route,
+        pinned_account,
+        memory,
+        conversation_spool,
+        cancellation,
+        proxy_lifecycle_permit,
+        request_json,
+        request_body_length,
+        route_preparation,
+        diagnostic_context,
+        conversation_hints,
+        model,
+        codex_multi_agent_v2_request,
+        route_selection,
+        candidates,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_parsed_request(
+    mut state: AppState,
+    headers: HeaderMap,
+    mut body: Bytes,
+    protocol: Protocol,
+    key: AuthenticatedKey,
+    pinned_route: Option<Uuid>,
+    pinned_account: Option<Uuid>,
+    memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
+    mut conversation_spool: Option<
+        std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>,
+    >,
+    cancellation: &mut lifecycle::CancellationGuard,
+    proxy_lifecycle_permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
+    mut request_json: Value,
+    request_body_length: usize,
+    route_preparation: proxy_diagnostics::Phase,
+    diagnostic_context: proxy_diagnostics::Context,
+    conversation_hints: crate::conversation::ConversationHints,
+    model: String,
+    codex_multi_agent_v2_request: bool,
+    route_selection: RouteSelectionOptions,
+    mut candidates: Vec<AuthorizedUpstreamCandidate>,
+) -> Result<Response, AppError> {
+    let request_id = diagnostic_context.request_id;
+    let selection_seed = routing_selection_seed(&key, request_id, &conversation_hints);
     tracing::info!(
         request_id = %request_id,
         key_id = %key.key_id,
