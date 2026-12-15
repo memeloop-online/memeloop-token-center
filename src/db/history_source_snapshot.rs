@@ -839,8 +839,8 @@ mod tests {
                 .unwrap();
         assert_eq!(receipts, 0, "pending epoch cannot obtain a source receipt");
         // Finish a round trip after the rejected RR rollback, then keep the
-        // socket idle and checked out while observing the horizon. Dropping a
-        // checkout starts an asynchronous return-to-pool ping of its own.
+        // socket idle through both activations. Returning it between them can
+        // add the pool's asynchronous ping to the second transaction cohort.
         {
             let mut source_connection = source.pool.acquire().await.unwrap();
             sqlx::query("SELECT 1")
@@ -862,22 +862,22 @@ mod tests {
                 }
             }
             assert!(horizon_ready);
+            // A second activation in the backfill gap must also fail before
+            // reading a source or cursor.
+            let rejected = database
+                .history_backfill_page_after_ready(64, async {
+                    database.history_start().await?;
+                    Ok(())
+                })
+                .await;
+            assert!(matches!(rejected, Err(HistoryError::Changed)));
+            let phase: String =
+                sqlx::query_scalar("SELECT phase FROM request_history_activation WHERE id=1")
+                    .fetch_one(&database.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(phase, "pending", "the interleaved activation actually ran");
         }
-        // The next preflight naturally drains that cohort. A second activation
-        // in the backfill gap must also fail before reading a source or cursor.
-        let rejected = database
-            .history_backfill_page_after_ready(64, async {
-                database.history_start().await?;
-                Ok(())
-            })
-            .await;
-        assert!(matches!(rejected, Err(HistoryError::Changed)));
-        let phase: String =
-            sqlx::query_scalar("SELECT phase FROM request_history_activation WHERE id=1")
-                .fetch_one(&database.pool)
-                .await
-                .unwrap();
-        assert_eq!(phase, "pending", "the interleaved activation actually ran");
         let progressed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM request_history_backfill WHERE done<>0 OR after_id<>''",
         )
