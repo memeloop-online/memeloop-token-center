@@ -75,27 +75,34 @@ pub(super) fn normalize_codex_multi_agent_v2(
 
     prepare_plaintext_collaboration_tools(request, true)?;
     if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
-        let mut normalized = Vec::with_capacity(input.len());
+        let had_input = !input.is_empty();
         let mut needs_readable_task = false;
-        for mut item in input.clone() {
+        // The caller owns this forwarding copy and discards it on error.
+        // Keep the original strings, images and tool results in place.
+        let mut kept = 0;
+        for index in 0..input.len() {
+            let item = &mut input[index];
             if item.get("type").and_then(Value::as_str) == Some("agent_message") {
-                if is_empty_agent_notification(&item) {
+                if is_empty_agent_notification(item) {
                     continue;
                 }
-                needs_readable_task |= rewrite_agent_message(&mut item)?;
+                needs_readable_task |= rewrite_agent_message(item)?;
                 if item["content"].as_array().is_none_or(Vec::is_empty) {
                     continue;
                 }
             }
-            if needs_readable_task && has_readable_user_message(&item) {
+            if needs_readable_task && has_readable_user_message(item) {
                 needs_readable_task = false;
             }
-            normalized.push(item);
+            if kept != index {
+                input.swap(kept, index);
+            }
+            kept += 1;
         }
-        if (normalized.is_empty() && !input.is_empty()) || needs_readable_task {
+        if (kept == 0 && had_input) || needs_readable_task {
             return Err(malformed_agent_message());
         }
-        *input = normalized;
+        input.truncate(kept);
     }
     Ok(())
 }
@@ -630,8 +637,13 @@ mod tests {
             request["input"][2].clone(),
             request["input"][4].clone()
         ]});
+        let output = request["input"][4]["output"].as_str().unwrap().as_ptr();
         normalize_codex_multi_agent_v2(&mut request, true).unwrap();
         assert_eq!(request, expected);
+        assert_eq!(
+            request["input"][2]["output"].as_str().unwrap().as_ptr(),
+            output
+        );
     }
 
     #[test]
