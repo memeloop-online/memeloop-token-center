@@ -1577,6 +1577,10 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "请求记录没有写入数据库",
             "the request record could not be persisted",
         ),
+        "request_admission_failed" => (
+            "请求准入暂时不可用，未转发至上游",
+            "request admission is unavailable; the request was not forwarded upstream",
+        ),
         "response_archive_too_large" => (
             "已保存的原始返回 JSON 超过读取上限，无法读回",
             "the stored raw return document could not be read back because it is larger than the reader limit",
@@ -1781,6 +1785,13 @@ pub(crate) fn sqlx_error_kind(error: &sqlx::Error) -> &'static str {
         sqlx::Error::Database(error) if error.code().as_deref() == Some("55P03") => {
             "lock_unavailable"
         }
+        sqlx::Error::Database(error) if error.code().as_deref() == Some("53200") => {
+            "database_memory"
+        }
+        sqlx::Error::Database(error) if error.code().as_deref() == Some("40001") => {
+            "serialization_failure"
+        }
+        sqlx::Error::Database(error) if error.code().as_deref() == Some("40P01") => "deadlock",
         sqlx::Error::Database(error)
             if error.code().as_deref().is_some_and(|code| {
                 matches!(code, "5" | "6" | "SQLITE_BUSY" | "SQLITE_LOCKED")
