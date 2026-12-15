@@ -172,11 +172,12 @@ async fn initialize_postgres_connection(
     profile: ConnectionProfile,
 ) -> Result<(), sqlx::Error> {
     let (statement, lock, idle) = match profile {
-        ConnectionProfile::Serve => ("0", "0", "30000"),
-        ConnectionProfile::ConversationProjector => ("10000", "1000", "15000"),
-        ConnectionProfile::Migration => ("900000", "60000", "300000"),
+        ConnectionProfile::Serve => (Some("0"), "0", "30000"),
+        // Deep prefix reads and inserts use the database's statement budget.
+        ConnectionProfile::ConversationProjector => (None, "1000", "15000"),
+        ConnectionProfile::Migration => (Some("900000"), "60000", "300000"),
     };
-    sqlx::query("SELECT set_config('application_name', CASE WHEN current_setting('application_name') = '' THEN $1 ELSE current_setting('application_name') END, false), set_config('statement_timeout', $2, false), set_config('lock_timeout', $3, false), set_config('idle_in_transaction_session_timeout', $4, false), set_config('client_connection_check_interval', '1000', false)")
+    sqlx::query("SELECT set_config('application_name', CASE WHEN current_setting('application_name') = '' THEN $1 ELSE current_setting('application_name') END, false), set_config('statement_timeout', COALESCE($2, current_setting('statement_timeout')), false), set_config('lock_timeout', $3, false), set_config('idle_in_transaction_session_timeout', $4, false), set_config('client_connection_check_interval', '1000', false)")
         .bind(application_name).bind(statement).bind(lock).bind(idle)
         .execute(connection).await?;
     Ok(())

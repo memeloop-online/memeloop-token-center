@@ -241,6 +241,17 @@ async fn postgres_serve_waits_without_statement_or_lock_deadlines_and_migration_
     drop(held);
     persistence.close().await;
 
+    let mut archive_url = url::Url::parse(&database_url).unwrap();
+    archive_url
+        .query_pairs_mut()
+        .append_pair("options", "-c statement_timeout=42000");
+    let archive = Database::connect_for_conversation_projector(archive_url.as_str(), 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(postgres_timeout(&archive, "statement_timeout").await, "42s");
+    assert_eq!(postgres_timeout(&archive, "lock_timeout").await, "1s");
+    archive.close().await;
+
     let migration = Database::connect_for_migration(&database_url, 1)
         .await
         .unwrap();
