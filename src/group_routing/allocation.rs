@@ -18,11 +18,9 @@ pub(super) async fn session_preference(
     request: Uuid,
     seed: Uuid,
     identity: Option<crate::db::allocation::AllocationSession<'_>>,
-) -> Result<Option<(String, u64)>, AppError> {
+) -> Result<Option<crate::db::allocation::SessionPreference>, AppError> {
     let session = (seed != request).then_some(seed);
     let phase = SnapshotPhase::new(request, "group_allocation_preference");
-    #[cfg(test)]
-    wait_for_snapshot_peers().await;
     let now = crate::db::unix_millis();
     let result = match (identity, session) {
         (Some(identity), _) if identity.key.tenant_id != tenant => {
@@ -35,10 +33,13 @@ pub(super) async fn session_preference(
                 .await
         }
         (None, Some(session)) => state.db.allocation_session(tenant, session, now).await,
-        (None, None) => Ok(None),
+        (None, None) => {
+            phase.finish("skipped");
+            return Ok(None);
+        }
     };
     phase.finish(if result.is_ok() { "returned" } else { "error" });
-    result
+    result.map(Some)
 }
 
 impl Reservation {
@@ -48,11 +49,12 @@ impl Reservation {
         request: Uuid,
         session: Uuid,
         input: &GroupRoutingInput,
-        preference: Option<&(String, u64)>,
+        preference: Option<&crate::db::allocation::SessionPreference>,
     ) -> Result<Self, AppError> {
-        let now = crate::db::unix_millis();
+        let now = preference.map_or_else(crate::db::unix_millis, |snapshot| snapshot.observed_at);
         let session = (session != request).then_some(session);
         let preferred = preference
+            .and_then(|snapshot| snapshot.account.as_ref())
             .filter(|(id, generation)| {
                 input.candidates.iter().any(|candidate| {
                     candidate.account_id == *id
@@ -85,6 +87,9 @@ impl Reservation {
             .db
             .allocation_revision_and_usage(tenant, &ids, now)
             .await?;
+        // A session may have been bound while quota or usage was loading.
+        // Fence the write at the earlier preference read, even on a miss.
+        let revision = preference.map_or(revision, |snapshot| snapshot.revision);
         let mut usage_by_account: BTreeMap<&str, Vec<_>> = BTreeMap::new();
         for row in &usage {
             usage_by_account

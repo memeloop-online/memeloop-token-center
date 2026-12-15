@@ -21,6 +21,24 @@ pub(crate) struct AllocationSession<'a> {
     pub protocol: &'a str,
 }
 
+pub(crate) struct SessionPreference {
+    pub account: Option<(String, u64)>,
+    pub revision: i64,
+    pub observed_at: i64,
+}
+
+impl SessionPreference {
+    fn from_row(row: sqlx::any::AnyRow, observed_at: i64) -> Self {
+        Self {
+            account: row
+                .get::<Option<String>, _>("account_id")
+                .map(|id| (id, row.get::<i64, _>("generation") as u64)),
+            revision: row.get("revision"),
+            observed_at,
+        }
+    }
+}
+
 pub(crate) struct AllocationUsage {
     pub account: String,
     pub hour: i64,
@@ -73,15 +91,15 @@ impl Database {
         tenant: Uuid,
         session: Uuid,
         now: i64,
-    ) -> Result<Option<(String, u64)>, AppError> {
-        let row = sqlx::query("SELECT CASE WHEN t.status_code>=200 AND t.status_code<400 AND COALESCE(t.error_code,'')='' THEN COALESCE(t.upstream_account_id,s.account_id) ELSE s.account_id END AS account_id,CASE WHEN t.status_code>=200 AND t.status_code<400 AND COALESCE(t.error_code,'')='' AND t.upstream_account_id IS NOT NULL THEN -1 ELSE s.generation END AS generation FROM group_allocation_sessions s LEFT JOIN session_routing_terminals t ON t.request_id=s.request_id AND t.tenant_id=s.tenant_id WHERE s.tenant_id=$1 AND s.session_key=$2 AND s.expires_at>$3")
-            .bind(tenant.to_string()).bind(session.to_string()).bind(now).fetch_optional(&self.pool).await?;
-        Ok(row.map(|row| {
-            (
-                row.get("account_id"),
-                row.get::<i64, _>("generation") as u64,
-            )
-        }))
+    ) -> Result<SessionPreference, AppError> {
+        let row = sqlx::query("SELECT fence.revision,
+            CASE WHEN t.status_code>=200 AND t.status_code<400 AND COALESCE(t.error_code,'')='' THEN COALESCE(t.upstream_account_id,s.account_id) ELSE s.account_id END AS account_id,
+            CASE WHEN t.status_code>=200 AND t.status_code<400 AND COALESCE(t.error_code,'')='' AND t.upstream_account_id IS NOT NULL THEN -1 ELSE s.generation END AS generation
+            FROM (SELECT COALESCE((SELECT revision FROM group_allocation_revisions WHERE tenant_id=$1),0) AS revision) fence
+            LEFT JOIN group_allocation_sessions s ON s.tenant_id=$1 AND s.session_key=$2 AND s.expires_at>$3
+            LEFT JOIN session_routing_terminals t ON t.request_id=s.request_id AND t.tenant_id=s.tenant_id")
+            .bind(tenant.to_string()).bind(session.to_string()).bind(now).fetch_one(&self.pool).await?;
+        Ok(SessionPreference::from_row(row, now))
     }
 
     pub(crate) async fn allocation_preferred_session(
@@ -89,7 +107,7 @@ impl Database {
         identity: AllocationSession<'_>,
         session: Option<Uuid>,
         now: i64,
-    ) -> Result<Option<(String, u64)>, AppError> {
+    ) -> Result<SessionPreference, AppError> {
         let scope = if self.key_pair_signals_enabled() {
             "AND has_explicit_session=1"
         } else {
@@ -107,10 +125,12 @@ impl Database {
                 FROM group_allocation_sessions s LEFT JOIN session_routing_terminals t ON t.request_id=s.request_id AND t.tenant_id=s.tenant_id
                 WHERE s.tenant_id=$1 AND s.session_key=$8 AND s.expires_at>$7
             )
-            SELECT account_id,generation FROM (
+            SELECT fence.revision,account_id,generation
+            FROM (SELECT COALESCE((SELECT revision FROM group_allocation_revisions WHERE tenant_id=$1),0) AS revision) fence
+            LEFT JOIN (
                 SELECT account_id,generation,0 AS priority FROM actual
                 UNION ALL SELECT account_id,generation,1 AS priority FROM binding
-            ) AS preferences ORDER BY priority LIMIT 1"
+            ) AS preferences ON TRUE ORDER BY priority LIMIT 1"
         )))
             .bind(identity.key.tenant_id.to_string())
             .bind(identity.key.principal_id.to_string())
@@ -120,14 +140,9 @@ impl Database {
             .bind(identity.protocol)
             .bind(now)
             .bind(session.map(|id| id.to_string()))
-            .fetch_optional(&self.pool)
+            .fetch_one(&self.pool)
             .await?;
-        Ok(row.map(|row| {
-            (
-                row.get("account_id"),
-                row.get::<i64, _>("generation") as u64,
-            )
-        }))
+        Ok(SessionPreference::from_row(row, now))
     }
 
     /// New-session selections share a revision fence. Established sessions append their request count.
@@ -368,6 +383,12 @@ mod tests {
         let now = unix_millis();
         let accounts = vec!["a".to_owned(), "b".to_owned()];
         let session = Uuid::now_v7();
+        let unbound = first
+            .allocation_session(tenant, session, now)
+            .await
+            .unwrap();
+        assert!(unbound.account.is_none());
+        assert_eq!(unbound.revision, 0);
         let (empty_revision, empty_usage) = first
             .allocation_revision_and_usage(tenant, &accounts, now)
             .await
@@ -447,7 +468,8 @@ mod tests {
                 loser
                     .allocation_session(tenant, session, now + index)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .account,
                 Some((expected_session_account.to_owned(), 1)),
                 "the session-bearing request keeps its identity when retrying the revision fence"
             );
@@ -481,9 +503,30 @@ mod tests {
         let persisted = second
             .allocation_session(tenant, session, now)
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(persisted, (expected_session_account.to_owned(), 1));
+        assert_eq!(
+            persisted.account,
+            Some((expected_session_account.to_owned(), 1))
+        );
+        assert_eq!(
+            persisted.revision,
+            first.allocation_revision(tenant).await.unwrap()
+        );
+        assert_eq!(
+            first
+                .allocation_reserve(
+                    tenant,
+                    Some(unbound.revision),
+                    Uuid::now_v7(),
+                    Some(session),
+                    ("stale", 1),
+                    now + 99
+                )
+                .await
+                .unwrap(),
+            AllocationOutcome::Conflict,
+            "an earlier session miss must not replace a concurrent binding"
+        );
         let request = Uuid::now_v7();
         let revision = first.allocation_revision(tenant).await.unwrap();
         assert_eq!(
@@ -522,7 +565,8 @@ mod tests {
             first
                 .allocation_preferred_session(identity, Some(session), now + 102)
                 .await
-                .unwrap(),
+                .unwrap()
+                .account,
             Some(("b".into(), u64::MAX))
         );
         assert!(
@@ -530,6 +574,7 @@ mod tests {
                 .allocation_preferred_session(identity, None, now + 102)
                 .await
                 .unwrap()
+                .account
                 .is_none()
         );
         sqlx::query("INSERT INTO session_routing_terminals(tenant_id,principal_id,key_id,explicit_session_id,model,protocol,request_id,observed_at,status_code,upstream_account_id,expires_at) VALUES($1,$2,$3,'conversation','model','openai',$4,$5,200,'actual',$6)")
@@ -539,7 +584,8 @@ mod tests {
                 first
                     .allocation_preferred_session(identity, binding, now + 103)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .account,
                 Some(("actual".into(), u64::MAX))
             );
         }
@@ -561,7 +607,8 @@ mod tests {
                 first
                     .allocation_preferred_session(other, Some(session), now + 103)
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .account,
                 Some(("b".into(), u64::MAX))
             );
         }
@@ -586,7 +633,8 @@ mod tests {
                         now + 103
                     )
                     .await
-                    .unwrap(),
+                    .unwrap()
+                    .account,
                 Some(("b".into(), u64::MAX))
             );
         }
@@ -606,6 +654,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
+                .account
                 .is_none()
         );
         assert!(
@@ -613,6 +662,7 @@ mod tests {
                 .allocation_preferred_session(identity, Some(session), now + DAY_MS + 101)
                 .await
                 .unwrap()
+                .account
                 .is_none()
         );
         drop(first);
@@ -622,6 +672,7 @@ mod tests {
                 .allocation_session(tenant, session, now + 102)
                 .await
                 .unwrap()
+                .account
                 .unwrap()
                 .0,
             "b"
@@ -851,6 +902,7 @@ mod tests {
                 .allocation_session(tenant, session, now + DAY_MS + 102)
                 .await
                 .unwrap()
+                .account
                 .is_none()
         );
     }

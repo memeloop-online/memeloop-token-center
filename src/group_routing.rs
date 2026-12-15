@@ -558,6 +558,8 @@ async fn prepare_inner(
                 .plugins
                 .group_routing_uses_allocation_context(&members[0].2.plugin_id)
         }) {
+            #[cfg(test)]
+            wait_for_snapshot_peers().await;
             read_preference().await
         } else {
             Ok(None)
