@@ -8,7 +8,7 @@ import { emptyRequestFilters, requestsPath, statsPath, type RequestFilters } fro
 import { baseURL, eventually, generationMockCounts, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
 import { assertWindowedRequestCount, revealWindowedTableRow } from '../support/windowed-table.js';
-import { appPreferenceControls, openAppRoute } from './app-route.support.js';
+import { setAppPreference, openAppRoute, openPersonalIdentity } from './app-route.support.js';
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
 
 const operatorGenerationCancellations = new WeakMap<DogfoodWorld, { status: number; body: { status: string } }>();
@@ -93,12 +93,12 @@ Then('自助门户显示自己的 51 条请求和分页统计', async function (
   await assertVisible(page.getByText(model, { exact: true }).first());
   await assertWindowedRequestCount(page.locator('.self-history .request-table'), 5);
 
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await assertExactText(metric(page, 'Tokens'), '600');
   await assertContains(metric(page, 'Available balance (USD)'), '$');
   await assertExactText(metric(page, 'Local settlement'), '—');
-  await appPreferenceControls(page).getByRole('button', { name: '中文', exact: true }).click();
+  await setAppPreference(page, 'zh-CN');
   await assertAttribute(page.locator('html'), 'lang', 'zh-CN');
 });
 
@@ -797,8 +797,8 @@ Then('取消任务不扣费且请求统计反映多模态用量', async function
 Then('普通凭据在英文暗色主题下仍无法访问管理端', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const observation = requireMultimodalObservation(this);
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to dark theme' }).click();
+  await setAppPreference(page, 'en');
+  await setAppPreference(page, 'dark');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
   await eventually(async () => {
@@ -818,8 +818,10 @@ Then('普通凭据在英文暗色主题下仍无法访问管理端', async funct
   await assertAttribute(operatorPage.locator('html'), 'data-theme', 'dark');
   const signOut = operatorPage.getByRole('button', { name: 'Sign out', exact: true });
   const signIn = operatorPage.getByRole('link', { name: 'Sign in', exact: true });
-  await signOut.or(signIn).waitFor();
-  if (await signOut.isVisible()) {
+  const account = operatorPage.locator('.app-account');
+  await account.or(signIn).waitFor({ state: 'attached' });
+  if (await account.count()) {
+    await openPersonalIdentity(operatorPage);
     const logout = operatorPage.waitForResponse(response => response.request().method() === 'POST'
       && new URL(response.url()).pathname === '/operator/auth/logout');
     await signOut.click();

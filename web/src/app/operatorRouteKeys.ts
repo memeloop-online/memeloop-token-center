@@ -13,4 +13,5 @@ export const operatorRouteKeys = [
   'service-credentials',
   'plugins',
   'system-settings',
+  'identity',
 ] as const;

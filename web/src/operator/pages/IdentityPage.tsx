@@ -7,7 +7,7 @@ import { serviceCredentialScopeGroups, supportedServiceCredentialScopes } from '
 import { identityCopy } from '../identityCopy';
 import './identityWorkspace.css';
 
-export type IdentityTab = 'tenants' | 'service-credentials';
+export type IdentityTab = 'identity' | 'tenants' | 'service-credentials';
 
 export interface CurrentSessionDetails {
   displayName: string;
@@ -100,15 +100,18 @@ export function IdentityPage({ tab, onNavigate, session, children, allowedRoutes
   if (allowedRoutes && !allowedRoutes.has(tab)) return null;
   return <section ref={workspace} className="identity-workspace" aria-label={copy.title} onFocusCapture={trackDraft} onPointerDownCapture={trackDraft} onKeyDownCapture={trackDraft}>
     {confirmationDialog}
-    <header className="panel-title"><div><h2>{copy.title}</h2><p className="muted">{copy.description}</p></div></header>
-    {session && <SessionDetails session={session} headingId={`${prefix}-session`} locale={locale} />}
+    <header className="panel-title"><div><h2>{copy.title}</h2>{tab !== 'identity' && <p className="muted">{copy.description}</p>}</div></header>
     <TabList selectedValue={tab} aria-label={copy.title} onTabSelect={(_, data) => {
       const next = data.value;
-      if (next !== tab && (next === 'tenants' || next === 'service-credentials') && (!allowedRoutes || allowedRoutes.has(next))) void navigate(() => onNavigate(next));
+      if (next !== tab && (next === 'identity' || next === 'tenants' || next === 'service-credentials') && (!allowedRoutes || allowedRoutes.has(next))) void navigate(() => onNavigate(next));
     }}>
+      {allowedRoutes?.has('identity') && <Tab id={`${prefix}-identity`} value="identity" aria-controls={`${prefix}-identity-panel`}>{copy.sessionTitle}</Tab>}
       {(!allowedRoutes || allowedRoutes.has('tenants')) && <Tab id={`${prefix}-tenants`} value="tenants" aria-controls={`${prefix}-tenants-panel`}>{copy.tenants}</Tab>}
       {(!allowedRoutes || allowedRoutes.has('service-credentials')) && <Tab id={`${prefix}-service-credentials`} value="service-credentials" aria-controls={`${prefix}-service-credentials-panel`}>{copy.services}</Tab>}
     </TabList>
-    <div key={tab} id={`${prefix}-${tab}-panel`} role="tabpanel" aria-labelledby={`${prefix}-${tab}`} tabIndex={0}>{children}</div>
+    <div key={tab} id={`${prefix}-${tab}-panel`} role="tabpanel" aria-labelledby={`${prefix}-${tab}`} tabIndex={0}>
+      {(tab === 'identity' || !allowedRoutes?.has('identity')) && session && <SessionDetails session={session} headingId={`${prefix}-session`} locale={locale} />}
+      {children}
+    </div>
   </section>;
 }
