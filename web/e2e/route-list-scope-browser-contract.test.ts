@@ -159,7 +159,8 @@ test('large route and request tables retain stable actions with a viewport-sized
           const memory = (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory;
           return { ...window.tableScale, readyMs: performance.now() - window.tableScale.startedAt,
             mountedRows: rows.length, documentNodes: document.querySelectorAll('*').length,
-            viewportHeight: viewport.clientHeight, mountedHeight: rows.reduce((sum, row) => sum + row.getBoundingClientRect().height, 0),
+            viewportHeight: table.matches('.request-table') ? innerHeight : viewport.clientHeight,
+            mountedHeight: rows.reduce((sum, row) => sum + row.getBoundingClientRect().height, 0),
             largestRow: rows.reduce((max, row) => Math.max(max, row.getBoundingClientRect().height), 0), heapBytes: memory?.usedJSHeapSize ?? null };
         }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute });
         if (!baseline) {
@@ -174,11 +175,22 @@ test('large route and request tables retain stable actions with a viewport-sized
         }
         let filterMs: number | null = null;
         const scrollStarted = performance.now();
-        await table.evaluate(element => { const viewport = element.closest('.table-scroll')!; viewport.scrollTop = viewport.scrollHeight; });
+        await table.evaluate((element, usePage) => {
+          const viewport = usePage ? document.documentElement : element.closest('.table-scroll')!;
+          viewport.scrollTop = viewport.scrollHeight;
+        }, !baseline && kind === 'requests');
         const last = table.locator(`[${attribute}="${id(size - 1)}"]`);
         await last.waitFor();
         const scrollMs = performance.now() - scrollStarted;
         if (kind === 'requests') {
+          if (!baseline) {
+            assert.ok(await table.evaluate(element => {
+              const viewport = element.closest('.table-scroll')!;
+              const header = element.querySelector('thead')!.getBoundingClientRect();
+              return scrollY > 0 && viewport.scrollHeight <= viewport.clientHeight + 1
+                && Math.abs(header.top) < 2 && header.bottom < innerHeight;
+            }), 'the page scrolls while the request header stays at the viewport top');
+          }
           await last.getByRole('button', { name: /^Open details for / }).click();
           assert.equal(await page.locator('[data-table-selection]').innerText(), id(size - 1));
         } else {
@@ -207,24 +219,44 @@ test('large route and request tables retain stable actions with a viewport-sized
         if (!baseline) {
           const modelLabel = kind === 'routes' ? 'Public model' : 'Model';
           const sortHeader = table.locator('th').filter({ has: page.getByRole('button', { name: modelLabel, exact: true }) });
-          const columnFilter = sortHeader.getByRole('textbox', { name: `Filter: ${modelLabel}`, exact: true });
+          const columnFilter = sortHeader.getByRole('textbox', { name: kind === 'requests' ? 'Filter Model' : `Filter: ${modelLabel}`, exact: true });
           await columnFilter.fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
           await page.waitForFunction(({ selector, attribute, expected }) => {
             const rows = document.querySelectorAll(`${selector} tbody tr[${attribute}]`);
             return rows.length === 1 && rows[0].getAttribute(attribute) === expected;
           }, { selector: kind === 'routes' ? '.model-route-list' : '.request-table', attribute, expected: id(size - 1) });
+          if (kind === 'requests') {
+            assert.ok(await last.evaluate(row => {
+              const rect = row.getBoundingClientRect();
+              return rect.top >= row.closest('table')!.tHead!.getBoundingClientRect().bottom - 1 && rect.bottom <= innerHeight;
+            }), 'filtering from the end shows the matching row below the header without scrolling');
+          }
           await columnFilter.fill('');
           if (kind === 'requests') await sortHeader.getByRole('button').click();
           assert.equal(await sortHeader.getAttribute('aria-sort'), 'ascending');
           await sortHeader.getByRole('button').click();
           assert.equal(await sortHeader.getAttribute('aria-sort'), 'descending');
-          await table.evaluate(element => { element.closest('.table-scroll')!.scrollTop = 0; });
+          await table.evaluate(element => {
+            if (element.matches('.request-table')) window.scrollTo(0, 0);
+            else element.closest('.table-scroll')!.scrollTop = 0;
+          });
           await table.locator(`[${attribute}="${id(size - 1)}"]`).waitFor();
           await last.evaluate(row => row.focus());
           await page.keyboard.press('End');
           await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(0) });
           await page.keyboard.press('Home');
           await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(size - 1) });
+          if (kind === 'requests' && size === sizes[0]) {
+            await page.setViewportSize({ width: 390, height: 844 });
+            await columnFilter.fill('Scale model 000000');
+            await table.locator(`[data-request-id="${id(0)}"]`).waitFor();
+            await page.waitForFunction(() => {
+              const table = document.querySelector('.request-table')!;
+              const row = table.querySelector('tr[data-request-id]')!.getBoundingClientRect();
+              return table.getAttribute('aria-rowcount') === '2' && document.documentElement.scrollWidth <= innerWidth + 1
+                && row.top >= table.querySelector('thead')!.getBoundingClientRect().bottom - 1 && row.top < innerHeight;
+            });
+          }
         }
         assert.equal(await page.evaluate(() => window.routeListWrites), 0);
         assert.deepEqual(failures, []);
