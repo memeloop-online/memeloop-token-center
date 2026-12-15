@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { requestColumnFilter, requestColumnHint } from '../src/requestTablePresentation.js';
+
+test('request header filters explain the loaded scope and omit raw numeric fields', () => {
+  assert.match(requestColumnHint('zh-CN'), /已加载/);
+  assert.match(requestColumnHint('en'), /loaded requests only/);
+  assert.equal(requestColumnFilter('model', '模型', 'zh-CN'), '筛选模型');
+  assert.equal(requestColumnFilter('credential', 'Credential', 'en'), 'Filter Credential');
+  for (const column of ['tokens', 'cost', 'duration', 'tps', 'status', 'actions']) {
+    assert.equal(requestColumnFilter(column, column, 'en'), false);
+  }
+});
 import { averageRequestOutputTps, generationRequestOutputTps, nonCachedRequestInput, requestCostCopy, requestCredentialLabel, requestDisplayedCost, requestDurationTooltip, requestIsPending, requestUsageIsActual } from '../src/requestTablePresentation.js';
 import { mergeLiveRequestEvents, requestViewFromEvent } from '../src/operator/traffic/requestTraffic.js';
 import type { RequestEvent } from '../src/types.js';

@@ -1,4 +1,5 @@
 import { WindowedTableBody } from './tables/WindowedTableBody';
+import { requestColumnFilter, requestColumnHint } from './requestTablePresentation';
 import { siteIconUrl, siteName } from './siteBrand';
 import { TableColumnHeader } from './tables/TableColumnHeader';
 import { useTableRows, type TableColumn } from './tables/useTableRows';
@@ -333,6 +334,7 @@ export function RequestTable({
     { id: 'tps', label: 'TPS', value: request => generationRequestOutputTps(request) },
   ], [t, locale, credentialAlias, showsSession]);
   const table = useTableRows(requests, columns, requestTableKey, locale);
+  const filterHintId = useId();
   if (!requests.length) return <div className="empty">{t('common.noRequests')}</div>;
 
   const copy = {
@@ -340,9 +342,13 @@ export function RequestTable({
     pendingUsage: t('request.pendingUsage'),
   };
   return (
-    <div className="table-scroll request-table-scroll windowed-table-scroll" role="region" aria-label={t('request.table')} tabIndex={0}>
+    <>
+    <p id={filterHintId} className="request-column-hint">{requestColumnHint(locale)}</p>
+    <div className="table-scroll request-table-scroll" role="region" aria-label={t('request.table')} tabIndex={0}>
       <table className="request-table">
-        <thead><tr>{columns.map(column => <TableColumnHeader key={column.id} column={column} table={table} hint={column.id === 'tps' ? copy.tpsHint : undefined} />)}{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
+        <thead><tr>{columns.map(column => <TableColumnHeader key={column.id} column={column} table={table}
+          filterLabel={requestColumnFilter(column.id, column.label, locale)} filterHintId={filterHintId}
+          hint={column.id === 'tps' ? copy.tpsHint : undefined} />)}{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
         <WindowedTableBody rows={table.values} rowKey={requestTableKey} columnCount={columns.length + Number(Boolean(onSelect))}>
           {(request) => {
             const context = request.session_context;
@@ -400,6 +406,7 @@ export function RequestTable({
       </table>
       {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
+    </>
   );
 }
 

@@ -55,8 +55,10 @@
    work and its outcome instead of requiring a horizontal hunt for the model. */
 @media (width <= 600px) {
   .request-table-scroll table.request-table { display: block; width: 100%; min-width: 0; }
-  .request-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .request-table tbody { display: grid; gap: 20px; width: 100%; }
+  .request-table thead { display: block; overflow-x: auto; }
+  .request-table thead tr { display: flex; }
+  .request-table tbody { display: grid; width: 100%; }
+  .request-table tbody tr.windowed-table-spacer { padding: 0; border: 0; }
   .request-table tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; padding: 0 0 20px; border-bottom: 1px solid #33484e; }
   :root[data-theme='light'] .request-table tbody tr { border-bottom-color: #d0dfe2; }
   .request-table tbody tr td { display: block; width: auto; min-width: 0; max-width: none; padding: 0; border: 0; white-space: normal; overflow-wrap: anywhere; }
@@ -126,3 +128,8 @@
 .request-provider-payload { min-width: 0; }
 .request-provider-payload summary { cursor: pointer; }
 .request-provider-payload pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+.request-column-hint { font-size: 13px; line-height: 1.55; }
+.table-scroll.request-table-scroll { overflow-x: auto; overflow-y: hidden; contain: inline-size; overflow-anchor: none; }
+.request-table thead { position: relative; z-index: 1; background: var(--colorNeutralBackground1, #071014); }
+.request-table th { vertical-align: top; }
+.request-table tr:focus-visible { outline: 2px solid var(--colorStrokeFocus2); outline-offset: -2px; }

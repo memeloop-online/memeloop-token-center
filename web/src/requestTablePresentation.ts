@@ -149,3 +149,14 @@ export function requestCredentialLabel(request: RequestView, fallback: string | 
   return request.credential_identity === undefined && fallback?.trim()
     ? { label: fallback.trim() } : { key: 'request.missingCredential' };
 }
+
+export function requestColumnFilter(id: string, label: string, locale: string): string | false {
+  if (!['receivedAt', 'credential', 'model', 'session'].includes(id)) return false;
+  return locale === 'zh-CN' ? `筛选${label}` : `Filter ${label}`;
+}
+
+export function requestColumnHint(locale: string) {
+  return locale === 'zh-CN'
+    ? '列筛选仅匹配已加载的请求。输入部分文字即可筛选，清空输入框可取消该列筛选。'
+    : 'Column filters match text in loaded requests only. Clear a field to remove its filter.';
+}

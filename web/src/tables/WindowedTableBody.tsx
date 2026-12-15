@@ -2,6 +2,26 @@ import { cloneElement, useLayoutEffect, useMemo, useRef, useState, type HTMLAttr
 import { TableRowHeights } from './TableRowHeights';
 import './windowedTable.css';
 
+function geometry(section: HTMLTableSectionElement, viewport: HTMLElement) {
+  const page = viewport === document.documentElement;
+  const table = section.closest('table')!;
+  const header = table.tHead;
+  const bar = page ? table.closest('.app-stage')?.querySelector('.app-context-bar') : null;
+  const inset = Math.max(0, bar?.getBoundingClientRect().bottom ?? 0);
+  const headerHeight = header?.offsetHeight ?? 0;
+  if (page && header) {
+    // Horizontal overflow captures CSS sticky. Move the original header with
+    // the page while keeping its widths and horizontal offset native.
+    const rect = table.getBoundingClientRect();
+    const shift = Math.max(0, Math.min(inset - rect.top, rect.height - headerHeight));
+    header.style.transform = `translateY(${shift}px)`;
+  }
+  const top = viewport.scrollTop;
+  const origin = page ? inset : viewport.getBoundingClientRect().top;
+  return { top, height: Math.max(1, viewport.clientHeight - inset - headerHeight),
+    bodyTop: section.getBoundingClientRect().top - origin + top - headerHeight };
+}
+
 /** One measured window for native tables. Focused rows remain mounted while scrolling. */
 export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, children }: {
   rows: readonly T[]; rowKey: (row: T) => string; columnCount: number; focusRowKey?: string;
@@ -27,10 +47,11 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   const visible = [...resident].sort((a, b) => a - b);
 
   const syncViewport = (section: HTMLTableSectionElement, viewport: HTMLElement) => {
-    const next = { top: viewport.scrollTop, height: viewport.clientHeight, bodyTop: section.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop };
+    const next = geometry(section, viewport);
     const scroll = Math.max(0, next.top - next.bodyTop);
     const index = heightIndex.indexAt(scroll);
-    anchor.current = keys[index] ? { key: keys[index], offset: scroll - heightIndex.offset(index) } : undefined;
+    anchor.current = next.top > next.bodyTop && scroll < heightIndex.offset(keys.length) && keys[index]
+      ? { key: keys[index], offset: scroll - heightIndex.offset(index) } : undefined;
     setView(current => current.top === next.top && current.height === next.height && current.bodyTop === next.bodyTop ? current : next);
   };
 
@@ -40,27 +61,36 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   }, [indexes]);
 
   useLayoutEffect(() => {
-    const section = body.current; const viewport = section?.closest<HTMLElement>('.windowed-table-scroll');
-    if (!section || !viewport) return;
+    const section = body.current; if (!section) return;
+    const viewport = section.closest<HTMLElement>('.windowed-table-scroll') ?? document.documentElement;
     const saved = anchor.current;
     if (saved) {
       const index = indexes.get(saved.key);
-      const bodyTop = section.getBoundingClientRect().top - viewport.getBoundingClientRect().top + viewport.scrollTop;
-      viewport.scrollTop = index === undefined ? 0 : bodyTop + heightIndex.offset(index) + saved.offset;
+      const { bodyTop } = geometry(section, viewport);
+      viewport.scrollTop = bodyTop + (index === undefined ? 0 : heightIndex.offset(index) + saved.offset);
     }
     syncViewport(section, viewport);
   }, [heightIndex, measurement]);
 
   useLayoutEffect(() => {
-    const section = body.current; const viewport = section?.closest<HTMLElement>('.windowed-table-scroll');
-    if (!section || !viewport) return;
+    const section = body.current; if (!section) return;
+    const viewport = section.closest<HTMLElement>('.windowed-table-scroll') ?? document.documentElement;
     const table = section.closest('table')!;
     table.setAttribute('aria-rowcount', String(keys.length + 1));
     table.setAttribute('aria-colcount', String(columnCount));
     const update = () => syncViewport(section, viewport);
     const resize = new ResizeObserver(update);
-    resize.observe(viewport); viewport.addEventListener('scroll', update, { passive: true }); update();
-    return () => { resize.disconnect(); viewport.removeEventListener('scroll', update); };
+    const target = viewport === document.documentElement ? window : viewport;
+    resize.observe(viewport);
+    if (table.tHead) resize.observe(table.tHead);
+    target.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    update();
+    return () => {
+      resize.disconnect();
+      target.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+    };
   }, [heightIndex, columnCount]);
 
   useLayoutEffect(() => {
@@ -88,11 +118,11 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   }, [heightIndex, first, last, focused]);
 
   const reveal = (index: number, focus: boolean) => {
-    const viewport = body.current?.closest<HTMLElement>('.windowed-table-scroll');
-    if (!viewport || !keys[index]) return;
+    if (!body.current || !keys[index]) return;
+    const viewport = body.current.closest<HTMLElement>('.windowed-table-scroll') ?? document.documentElement;
     if (focus) { pendingFocus.current = keys[index]; setFocused(keys[index]); }
     const target = view.bodyTop + heightIndex.offset(index);
-    if (target < viewport.scrollTop || target + heightIndex.height(index) > viewport.scrollTop + viewport.clientHeight) viewport.scrollTop = target;
+    if (target < viewport.scrollTop || target + heightIndex.height(index) > viewport.scrollTop + view.height) viewport.scrollTop = target;
     setView(current => ({ ...current, top: viewport.scrollTop }));
   };
   useLayoutEffect(() => {
