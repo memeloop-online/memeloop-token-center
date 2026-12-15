@@ -16,6 +16,7 @@ enum RequestListBind {
 struct PortableRequestListQuery {
     statement: String,
     binds: Vec<RequestListBind>,
+    persistent: bool,
 }
 
 impl PortableRequestListQuery {
@@ -23,6 +24,7 @@ impl PortableRequestListQuery {
         Self {
             statement: statement.to_owned(),
             binds: Vec::new(),
+            persistent: true,
         }
     }
 
@@ -496,8 +498,9 @@ impl Database {
         query: PortableRequestListQuery,
     ) -> Result<Vec<RequestView>, AppError> {
         // `$N` placeholders are understood by both native drivers behind sqlx::Any. The
-        // statement itself only contains literals assembled below; every request value is bound.
-        let mut statement = sqlx::query(sqlx::AssertSqlSafe(query.statement));
+        // PostgreSQL point reads additionally embed a typed partition timestamp.
+        let mut statement =
+            sqlx::query(sqlx::AssertSqlSafe(query.statement)).persistent(query.persistent);
         for value in query.binds {
             statement = match value {
                 RequestListBind::I64(value) => statement.bind(value),
@@ -526,13 +529,14 @@ impl Database {
         &self,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<Option<RequestView>, AppError> {
-        let query = build_request_list_query_for_history(
+        let query = build_request_list_query_with_partition(
             RequestListScope::Global,
             &RequestListFilter {
                 limit: 1,
                 ..RequestListFilter::default()
             },
             Some(identity),
+            matches!(self.backend, DatabaseBackend::PostgreSql),
         );
         Ok(self.fetch_request_list(query).await?.into_iter().next())
     }
@@ -1110,6 +1114,7 @@ fn build_request_list_query_with_partition(
         // Keep the full bound identity check, including time. This additional
         // typed constant permits plan-time pruning even under force_generic_plan.
         query.push(&format!(" AND r.created_at = {}", identity.created_at));
+        query.persistent = false;
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
@@ -3037,6 +3042,20 @@ mod history_point_contract_tests {
             Some(&identity),
         );
         let before_page = query.statement.split("OFFSET 0) r").next().unwrap();
+        let pg = build_request_list_query_with_partition(
+            RequestListScope::Global,
+            &RequestListFilter::default(),
+            Some(&identity),
+            true,
+        );
+        assert!(!pg.persistent);
+        assert!(
+            pg.statement
+                .split("OFFSET 0) r")
+                .next()
+                .unwrap()
+                .contains(" AND r.created_at = 12345 ")
+        );
         for predicate in [
             "AND r.id =",
             "AND r.tenant_id =",

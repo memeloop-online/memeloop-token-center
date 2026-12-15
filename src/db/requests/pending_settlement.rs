@@ -135,16 +135,15 @@ impl Database {
         // Record the dispatch stage with the claim; rejected claims roll it back.
         // Prune PostgreSQL partitions using the globally unique locator. The
         // locked row supplies the route even after a concurrent reassignment.
-        let partition = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)"
-            }
-            DatabaseBackend::Sqlite => "",
-        };
+        let partition =
+            super::request_partition(&mut *tx, self.backend, &owner.request_id.to_string())
+                .await?
+                .predicate();
         let lock_query = format!(
             "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
         );
         let owned = sqlx::query(sqlx::AssertSqlSafe(lock_query))
+            .persistent(false)
             .bind(owner.request_id.to_string())
             .bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string())

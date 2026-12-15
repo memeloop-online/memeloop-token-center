@@ -162,7 +162,8 @@ impl Database {
             }
             if require_expired {
                 let now = self.request_owner_now(&mut tx).await?;
-                let eligible = sqlx::query("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.proxy_owner_token = $7 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")
+                let eligible = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.created_at = {created_at} AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.proxy_owner_token = $7 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")))
+                .persistent(false)
                 .bind(claim.request_id.to_string()).bind(created_at).bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string()).bind(now).bind(claim.owner_token.to_string())
                 .fetch_optional(&mut *tx).await?;
                 if eligible.is_none() {
@@ -283,7 +284,8 @@ impl Database {
         .await?;
             let draft_cursor = crate::db::RequestEventCursor { event_id: Uuid::nil().to_string(), event_at: terminal.completed_at };
             let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut tx, &claim.request_id.to_string(), !self.legacy163_mode()?).await?;
-            let draft_row = sqlx::query(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST($3 AS BIGINT) AS status_code, CAST($4 AS BIGINT) AS duration_ms, CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(0 AS BIGINT) AS cost_micros, CAST($5 AS TEXT) AS error_code FROM request_records WHERE id = $6 AND created_at = $7 AND tenant_id = $8 AND key_id = $9"#)
+            let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST($3 AS BIGINT) AS status_code, CAST($4 AS BIGINT) AS duration_ms, CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(0 AS BIGINT) AS cost_micros, CAST($5 AS TEXT) AS error_code FROM request_records WHERE id = $6 AND created_at = $7 AND created_at = {created_at} AND tenant_id = $8 AND key_id = $9"#)))
+                .persistent(false)
                 .bind(&draft_cursor.event_id).bind(draft_cursor.event_at).bind(terminal.status_code)
                 .bind(terminal.duration_ms).bind(&terminal.error_code)
                 .bind(claim.request_id.to_string()).bind(created_at)
@@ -371,7 +373,8 @@ impl Database {
             let Some(created_at) = created_at else {
                 continue;
             };
-            let eligible = sqlx::query("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")
+            let eligible = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.created_at = {created_at} AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")))
+                .persistent(false)
                 .bind(request_id.to_string()).bind(created_at).bind(&tenant).bind(&key).bind(row.try_get::<String,_>("reservation_id")?).bind(now).fetch_optional(&self.pool).await?;
             if eligible.is_none() {
                 continue;
