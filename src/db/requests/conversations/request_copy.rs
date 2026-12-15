@@ -1,0 +1,321 @@
+//! A reviewed request can be readable without a response. Its receipt never
+//! constitutes complete semantic coverage or authority to retire raw roots.
+use super::*;
+use crate::archive::{SemanticCoverageState, SemanticPublication};
+use crate::db::ExactRequestArchiveCopy;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestSessionReceipt {
+    prior_snapshot_sha256: String,
+    response_gap: String,
+    leaf: String,
+    publication: SemanticPublication,
+}
+
+impl RequestSessionReceipt {
+    fn matches(&self, copy: &ExactRequestArchiveCopy, leaf: &str) -> bool {
+        self.publication.tenant_id == copy.tenant_id
+            && self.publication.request_id == copy.request_id
+            && Some(&self.prior_snapshot_sha256) == copy.semantic_snapshot_sha256.as_ref()
+            && Some(&self.response_gap) == copy.response_gap.as_ref()
+            && self.response_gap == format!("gap://{}/response", copy.request_id)
+            && self.leaf == leaf
+            && !leaf.is_empty()
+    }
+}
+
+impl Database {
+    pub async fn project_exact_request_copy(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+    ) -> Result<bool, AppError> {
+        self.verify_reviewed_session_archive_schema().await?;
+        let Some(review) = copy.terminal_review(&copy.request.object_locator) else {
+            return Ok(false);
+        };
+        let Some(gap) = copy.response_gap.as_ref() else {
+            return Ok(false);
+        };
+        if !self.exact_request_archive_copy_is_bound(copy).await?
+            || !self.exact_request_archive_root_is_readable(copy).await?
+        {
+            return Ok(false);
+        }
+        if self.request_copy_projection_matches(copy, true).await? {
+            return Ok(true);
+        }
+        let archive = self.body_archive()?;
+        let (tenant, hints, successful) = self.conversation_object_context(copy.request_id).await?;
+        if tenant != copy.tenant_id || !successful {
+            return Ok(false);
+        }
+        let Some(body) = archive
+            .prepare_session_body_with_exact_sources(
+                Some(self.clone()),
+                tenant,
+                copy.request_id,
+                hints,
+                copy.request.object_locator.clone(),
+                None,
+                false,
+                None,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let snapshot = archived_session_snapshot(&body.atoms, &body.nodes);
+        let Some(leaf) = snapshot.leaf.clone() else {
+            return Ok(false);
+        };
+        let receipt = RequestSessionReceipt {
+            prior_snapshot_sha256: review.semantic_snapshot_sha256.to_owned(),
+            response_gap: gap.clone(),
+            leaf,
+            publication: body.publication,
+        };
+        if body.coverage_complete || !self.request_session_readable(copy, &receipt).await? {
+            return Ok(false);
+        }
+        let mut encoded = serde_json::to_value(&snapshot)
+            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
+        encoded["request_only_session_v1"] = serde_json::to_value(&receipt)
+            .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
+
+        // Claim after streaming, never across storage I/O. The final projector
+        // transaction fences both locators, the hold and snapshot again.
+        let owner = Uuid::now_v7();
+        let now = unix_millis();
+        let mut tx = self.begin_write_transaction().await?;
+        if !self
+            .lock_reviewed_terminal_body(&mut tx, review, now)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let claimed = sqlx::query(
+            "UPDATE conversation_projection_outbox
+            SET terminal_lease_owner=$1,terminal_lease_expires_at=$2,attempts=attempts+1
+            WHERE request_id=$3 AND semantic_payload_snapshot_json IS NULL",
+        )
+        .bind(owner.to_string())
+        .bind(now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS))
+        .bind(copy.request_id.to_string())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        if claimed != 1 {
+            return Ok(false);
+        }
+        let result = self
+            .store_reviewed_body(
+                owner,
+                ReviewedSource::Request(copy),
+                body.atoms,
+                &body.nodes,
+                &body.media,
+                &snapshot,
+                &encoded.to_string(),
+            )
+            .await;
+        if !matches!(result, Ok(true)) {
+            sqlx::query(
+                "UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL,
+                terminal_lease_expires_at=NULL WHERE request_id=$1 AND terminal_lease_owner=$2
+                AND projected_at IS NULL",
+            )
+            .bind(copy.request_id.to_string())
+            .bind(owner.to_string())
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(result? && self.request_copy_projection_matches(copy, true).await?)
+    }
+
+    async fn request_session_readable(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        receipt: &RequestSessionReceipt,
+    ) -> Result<bool, AppError> {
+        let archive = self.body_archive()?;
+        if !receipt.matches(copy, &receipt.leaf)
+            || archive
+                .raw_capture_reference(copy.tenant_id, copy.request_id, "response")
+                .await?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let manifest = archive
+            .semantic_manifest_at_verified_reference(&receipt.publication)
+            .await?;
+        if manifest.coverage.coverage_state != SemanticCoverageState::Partial
+            || manifest.coverage.observed_terminal
+            || !manifest
+                .coverage
+                .gaps
+                .iter()
+                .any(|gap| gap == "response_missing")
+            || manifest
+                .raw_sources
+                .as_ref()
+                .is_none_or(|raw| raw.request != copy.request || raw.response.is_some())
+            || manifest
+                .semantic_head
+                .as_ref()
+                .is_none_or(|head| head.node_hash != receipt.leaf)
+        {
+            return Ok(false);
+        }
+        let page = archive
+            .read_semantic_view_page(
+                copy.tenant_id,
+                copy.request_id,
+                receipt.publication.revision,
+                None,
+            )
+            .await?;
+        Ok(page
+            .instances
+            .last()
+            .is_some_and(|item| item.node_hash == receipt.leaf))
+    }
+
+    pub(super) async fn bind_request_copy_session(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        owner: Uuid,
+        write: &ExactSecondaryWrite<'_>,
+    ) -> Result<bool, AppError> {
+        use sha2::{Digest, Sha256};
+        let ReviewedSource::Request(copy) = write.source else {
+            return Ok(false);
+        };
+        let id = copy.request_id.to_string();
+        let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            " FOR UPDATE OF o,r,a SKIP LOCKED"
+        } else {
+            ""
+        };
+        let select = format!("SELECT o.semantic_snapshot_json FROM conversation_projection_outbox o
+            JOIN request_records r ON r.id=o.request_id AND r.key_id=o.key_id AND r.tenant_id=o.tenant_id
+            JOIN archive_staging_attempts a ON a.owner_id=r.id AND a.attempt_id=r.id
+            WHERE r.id=$1 AND r.tenant_id=$2 AND r.key_id=$3 AND r.created_at=$4
+              AND r.request_object=$5 AND r.response_object=$6 AND r.completed_at IS NOT NULL
+              AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL
+              AND o.terminal_lease_owner=$7 AND o.terminal_lease_expires_at>=$8
+              AND o.projected_at IS NULL AND o.semantic_payload_snapshot_json IS NULL
+              AND o.lease_owner='terminal-v118' AND o.lease_expires_at=9223372036854775807
+              AND a.owner_kind='proxy_request' AND a.purpose='request' AND a.backend_identity IS NULL
+              AND a.state='cleanup_pending' AND a.historical_retirement=$9 AND a.lease_owner IS NULL
+              AND a.lease_token IS NULL AND a.bound_locator IS NULL
+              AND NOT EXISTS (SELECT 1 FROM response_archive_spools s WHERE s.request_id=r.id
+                AND s.state IN ('capturing','pending','uploading'))
+              AND EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=r.id AND l.key_id=r.key_id
+                AND l.tenant_id=r.tenant_id AND l.created_at=r.created_at){lock}");
+        let original = sqlx::query_scalar::<_, Option<String>>(sqlx::AssertSqlSafe(select))
+            .bind(&id)
+            .bind(copy.tenant_id.to_string())
+            .bind(copy.key_id.to_string())
+            .bind(copy.created_at)
+            .bind(&copy.request.object_locator)
+            .bind(&copy.response_gap)
+            .bind(owner.to_string())
+            .bind(unix_millis())
+            .bind(copy.receipt(None)?)
+            .fetch_optional(&mut **tx)
+            .await?
+            .flatten();
+        if original.is_none_or(|s| {
+            Some(format!("{:x}", Sha256::digest(s.as_bytes()))) != copy.semantic_snapshot_sha256
+        }) {
+            return Ok(false);
+        }
+        Ok(sqlx::query(
+            "UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1
+            WHERE request_id=$2 AND terminal_lease_owner=$3 AND projected_at IS NULL",
+        )
+        .bind(write.encoded)
+        .bind(id)
+        .bind(owner.to_string())
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+            == 1)
+    }
+
+    pub(crate) async fn request_copy_projection_matches(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        require_projected: bool,
+    ) -> Result<bool, AppError> {
+        let mut connection = self.pool.acquire().await?;
+        let receipt = self
+            .request_copy_receipt(&mut connection, copy, false)
+            .await?;
+        drop(connection);
+        match receipt {
+            Some(Some(receipt)) => self.request_session_readable(copy, &receipt).await,
+            Some(None) => Ok(!require_projected),
+            None => Ok(false),
+        }
+    }
+
+    pub(in crate::db) async fn lock_projected_request_copy(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        copy: &ExactRequestArchiveCopy,
+    ) -> Result<bool, AppError> {
+        Ok(self
+            .request_copy_receipt(tx, copy, true)
+            .await?
+            .flatten()
+            .is_some())
+    }
+
+    // None: rejected; Some(None): original pending-copy contract.
+    async fn request_copy_receipt(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        copy: &ExactRequestArchiveCopy,
+        lock: bool,
+    ) -> Result<Option<Option<RequestSessionReceipt>>, AppError> {
+        let suffix = if lock && matches!(self.backend, DatabaseBackend::PostgreSql) {
+            " FOR UPDATE OF o SKIP LOCKED"
+        } else {
+            ""
+        };
+        let query = format!("SELECT o.projected_at,o.semantic_snapshot_json,
+            (SELECT c.leaf_node_hash FROM conversation_observations c WHERE c.request_id=o.request_id
+             AND c.key_id=o.key_id) AS leaf FROM conversation_projection_outbox o
+            WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3
+              AND (o.projected_at IS NULL OR (o.statistics_outcome='session_body'
+                AND o.lease_owner IS NULL AND o.terminal_lease_owner IS NULL)){suffix}");
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(copy.request_id.to_string())
+            .bind(copy.tenant_id.to_string())
+            .bind(copy.key_id.to_string())
+            .fetch_optional(conn)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if row.try_get::<Option<i64>, _>("projected_at")?.is_none() {
+            return Ok(Some(None));
+        }
+        let Some(leaf) = row.try_get::<Option<String>, _>("leaf")? else {
+            return Ok(None);
+        };
+        let receipt = row
+            .try_get::<Option<String>, _>("semantic_snapshot_json")?
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|mut v| {
+                serde_json::from_value::<RequestSessionReceipt>(v["request_only_session_v1"].take())
+                    .ok()
+            });
+        Ok(receipt.filter(|r| r.matches(copy, &leaf)).map(Some))
+    }
+}

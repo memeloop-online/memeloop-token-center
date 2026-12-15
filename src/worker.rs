@@ -1565,6 +1565,7 @@ pub async fn deliver_exact_request_archive_copy(
 ) -> Result<bool, AppError> {
     if !db.exact_request_archive_copy_is_bound(exact).await?
         || !db.exact_request_archive_root_is_readable(exact).await?
+        || !db.request_copy_projection_matches(exact, false).await?
     {
         return Ok(false);
     }

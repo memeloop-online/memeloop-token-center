@@ -11,6 +11,7 @@ pub(super) fn completed_receipt(snapshot: &str) -> String {
             "semantic_coverage_pending",
             "semantic_coverage_ack",
             "historical_retirement_ack_v1",
+            "request_only_session_v1",
         ] {
             if let Some(value) = value.get(field) {
                 receipt[field] = value.clone();

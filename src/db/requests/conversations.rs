@@ -24,6 +24,7 @@ mod archive_retry;
 mod identity_update;
 mod independent_body;
 pub(crate) mod prefix_storage;
+mod request_copy;
 mod retention;
 mod semantic_payload;
 
@@ -186,12 +187,28 @@ struct ConversationSemanticSnapshot {
 }
 
 struct ExactSecondaryWrite<'a> {
-    claim: &'a ExactSecondaryBodyClaim,
+    source: ReviewedSource<'a>,
     stored_prefix: prefix_storage::PrefixPaths,
-    objects: &'a [crate::archive::CasArchiveObject; 2],
     snapshot: &'a ConversationSemanticSnapshot,
     encoded: &'a str,
-    staging: &'a [crate::db::object_bodies::VerifiedLegacyStaging],
+}
+
+enum ReviewedSource<'a> {
+    Pair {
+        claim: &'a ExactSecondaryBodyClaim,
+        objects: &'a [crate::archive::CasArchiveObject; 2],
+        staging: &'a [crate::db::object_bodies::VerifiedLegacyStaging],
+    },
+    Request(&'a crate::db::ExactRequestArchiveCopy),
+}
+
+impl ReviewedSource<'_> {
+    fn identity(&self) -> (Uuid, Uuid) {
+        match self {
+            Self::Pair { claim, .. } => (claim.tenant_id, claim.request_id),
+            Self::Request(copy) => (copy.tenant_id, copy.request_id),
+        }
+    }
 }
 
 fn empty_semantic_snapshot(item: &ConversationSemanticSnapshot) -> bool {
@@ -667,7 +684,16 @@ impl Database {
         archive_write: &ExactSecondaryWrite<'_>,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
-        let exact = archive_write.claim;
+        let ReviewedSource::Pair {
+            claim: exact,
+            objects,
+            staging,
+        } = archive_write.source
+        else {
+            return self
+                .bind_request_copy_session(tx, owner, archive_write)
+                .await;
+        };
         let id = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
@@ -696,7 +722,7 @@ impl Database {
         }
         // The reaper may only claim this predecessor once the normal
         // history/coverage readback has confirmed the persisted hold.
-        for proof in archive_write.staging {
+        for proof in staging {
             if !Self::hold_verified_legacy_staging(tx, exact.request_id, proof).await? {
                 return Ok(false);
             }
@@ -706,7 +732,7 @@ impl Database {
             AND request_object=$7 AND response_object=$8
             AND completed_at IS NOT NULL AND status_code BETWEEN 200 AND 299 AND error_code IS NULL
             AND EXISTS (SELECT 1 FROM request_record_locators WHERE id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6)")
-            .bind(&archive_write.objects[0].object_locator).bind(&archive_write.objects[1].object_locator)
+            .bind(&objects[0].object_locator).bind(&objects[1].object_locator)
             .bind(&id).bind(&tenant).bind(&key).bind(exact.created_at)
             .bind(&exact.request.object_locator).bind(&exact.response.object_locator)
             .execute(&mut **tx).await?.rows_affected() != 1 {
@@ -1400,6 +1426,34 @@ impl Database {
             .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
         encoded["semantic_coverage_pending"] = serde_json::to_value(publication)
             .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
+        self.store_reviewed_body(
+            owner,
+            ReviewedSource::Pair {
+                claim: exact,
+                objects,
+                staging: &staging,
+            },
+            atoms,
+            nodes,
+            media,
+            &snapshot,
+            &encoded.to_string(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store_reviewed_body(
+        &self,
+        owner: Uuid,
+        source: ReviewedSource<'_>,
+        atoms: Vec<SemanticAtom>,
+        nodes: &[PrefixNode],
+        media: &[crate::conversation::SessionMediaLocator],
+        snapshot: &ConversationSemanticSnapshot,
+        encoded: &str,
+    ) -> Result<bool, AppError> {
+        let (tenant_id, request_id) = source.identity();
         // Only immutable content is installed ahead of the final transaction.
         // The reviewed snapshot and original locator pair remain retryable.
         let mut tx = self.begin_write_transaction().await?;
@@ -1408,8 +1462,8 @@ impl Database {
             WHERE request_id=$1 AND tenant_id=$2 AND terminal_lease_owner=$3
             AND projected_at IS NULL AND terminal_lease_expires_at >= $4",
         )
-        .bind(exact.request_id.to_string())
-        .bind(exact.tenant_id.to_string())
+        .bind(request_id.to_string())
+        .bind(tenant_id.to_string())
         .bind(owner.to_string())
         .bind(unix_millis())
         .fetch_optional(&mut *tx)
@@ -1421,7 +1475,7 @@ impl Database {
         let mut stored_prefix = prefix_storage::PrefixPaths::default();
         Self::store_archived_session_body_in_transaction(
             &mut tx,
-            &exact.tenant_id.to_string(),
+            &tenant_id.to_string(),
             observed_at,
             atoms,
             nodes,
@@ -1430,17 +1484,14 @@ impl Database {
         )
         .await?;
         tx.commit().await?;
-        let encoded = encoded.to_string();
         self.archive_claimed_conversation(
             owner,
-            exact.request_id,
+            request_id,
             Some(ExactSecondaryWrite {
-                claim: exact,
+                source,
                 stored_prefix,
-                objects,
-                snapshot: &snapshot,
-                encoded: &encoded,
-                staging: &staging,
+                snapshot,
+                encoded,
             }),
         )
         .await
@@ -1729,7 +1780,7 @@ impl Database {
             )
             .await?;
             let stored_prefix = if let Some(exact) = &mut exact {
-                if tenant != exact.claim.tenant_id.to_string() {
+                if tenant != exact.source.identity().0.to_string() {
                     return Err(AppError::Conflict(
                         "conversation prefix tenant changed".into(),
                     ));

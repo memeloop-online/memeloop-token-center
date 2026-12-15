@@ -32,7 +32,7 @@ pub struct ExactRequestArchiveCopy {
 }
 
 impl ExactRequestArchiveCopy {
-    fn receipt(
+    pub(super) fn receipt(
         &self,
         ack: Option<(
             i64,
@@ -903,7 +903,8 @@ impl Database {
             &snapshot.read_model["archive"],
             &exact.request.object_locator,
             exact.response_gap.as_deref(),
-        ) && self.exact_request_archive_root_is_readable(exact).await?)
+        ) && self.exact_request_archive_root_is_readable(exact).await?
+            && self.request_copy_projection_matches(exact, false).await?)
     }
 
     pub(crate) async fn reviewed_staging_root_is_readable(
@@ -964,9 +965,10 @@ impl Database {
         };
         if revision <= 0
             || hash.is_empty()
-            || !self
+            || !(self
                 .lock_reviewed_terminal_body(tx, review, unix_millis())
                 .await?
+                || self.lock_projected_request_copy(tx, exact).await?)
         {
             return Ok(false);
         }
