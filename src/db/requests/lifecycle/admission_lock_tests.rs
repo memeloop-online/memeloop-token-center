@@ -746,6 +746,28 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
         .await
         .expect("PostgreSQL fixture required");
     let request_id = Uuid::now_v7();
+    // Fail once *after* the budget writes. PostgreSQL sequences survive
+    // rollback, so a successful retry must still leave exactly one hold.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE admission_attempt;
+         CREATE FUNCTION fail_first_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF nextval('admission_attempt') = 1 THEN
+                RAISE EXCEPTION 'synthetic memory pressure' USING ERRCODE='53200';
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER fail_first_owner BEFORE UPDATE OF proxy_owner_token ON request_records
+         FOR EACH ROW EXECUTE FUNCTION fail_first_owner();",
+    )
+    .execute(&fixture.database.pool)
+    .await
+    .unwrap();
+    let mut history = fixture.contender.pool.begin().await.unwrap();
+    sqlx::query("SELECT mode FROM request_history_state WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *history)
+        .await
+        .unwrap();
     let mut cursor = fixture.contender.pool.begin().await.unwrap();
     sqlx::query("SELECT pg_advisory_xact_lock($1,$2)")
         .bind(REQUEST_EVENT_CURSOR_LOCK_NAMESPACE)
@@ -793,6 +815,27 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
         .unwrap()
     };
     assert_eq!(pending().await, 1);
+    let deferred: bool = sqlx::query_scalar(
+        "SELECT event_envelope_json::jsonb->>'capture'='pending' FROM request_started_event_duties WHERE request_id=$1",
+    ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
+    assert!(deferred);
+    history.rollback().await.unwrap();
+    let mut probe = fixture.contender.pool.begin().await.unwrap();
+    sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
+        .execute(&mut *probe)
+        .await
+        .unwrap();
+    let prepared =
+        prepare_pending_started_in_transaction(&mut probe, &request_id.to_string(), true)
+            .await
+            .unwrap()
+            .unwrap();
+    let frozen = serde_json::to_value(prepared).unwrap();
+    let draft: crate::db::history_immutable_outbox::EventDraft =
+        serde_json::from_value(frozen["draft"].clone()).unwrap();
+    let reference = draft.prepare(&mut probe).await.unwrap();
+    assert_eq!(frozen, serde_json::to_value(reference).unwrap());
+    probe.rollback().await.unwrap();
     sqlx::query("DELETE FROM request_records WHERE id=$1")
         .bind(request_id.to_string())
         .execute(&fixture.contender.pool)

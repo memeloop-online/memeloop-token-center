@@ -101,7 +101,17 @@ const STARTED_EVENT_DRAFT_SQL: &str = r#"SELECT CAST($1 AS TEXT) AS event_id, CA
 
 fn admission_failure(request_id: Uuid, stage: &'static str, error: AppError) -> AppError {
     tracing::warn!(phase="request_admission", request_id=%request_id, stage, outcome="failed", error_category=error.diagnostic_category(), "request admission stage failed");
-    error
+    match error {
+        AppError::Internal { code, mut facts } => {
+            facts.stage = Some(stage);
+            AppError::Internal { code, facts }
+        }
+        AppError::Storage { code, mut facts } => {
+            facts.stage = Some(stage);
+            AppError::Storage { code, facts }
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -364,6 +374,7 @@ struct TerminalMetadata {
     cache_coverage: Option<crate::model::CacheUsageCoverage>,
 }
 
+#[derive(Clone, Copy)]
 pub struct StartProxyRequest<'a> {
     pub request_id: Uuid,
     pub key: &'a AuthenticatedKey,
@@ -622,21 +633,67 @@ impl Database {
         output_token_limit: Option<i64>,
         owner: AdmissionOwner,
     ) -> Result<StartedProxyRequest, AppError> {
-        self.start_proxy_request_inner(
-            input,
-            None,
-            self.legacy163_mode()?,
-            upstream_model,
-            output_token_limit,
-            owner,
-        )
-        .await
-        .map_err(|error| match error {
-            error @ (AppError::Storage { .. } | AppError::Internal { .. }) => error
-                .retarget_capacity(
-                    "request_record_persist_failed",
-                    crate::error::ErrorFacts::new().phase("request_record"),
-                ),
+        let publish = self.legacy163_mode()?;
+        let retry_owner = match &owner {
+            AdmissionOwner::Initialize(_) => AdmissionOwner::Initialize(None),
+            AdmissionOwner::Unowned => AdmissionOwner::Unowned,
+        };
+        let mut result = self
+            .start_proxy_request_inner(
+                input,
+                None,
+                publish,
+                upstream_model,
+                output_token_limit,
+                owner,
+            )
+            .await;
+        // One fresh transaction is safe only after observing the previous
+        // rollback. Never replay an uncertain commit or any dispatched work.
+        if let Err(AppError::Internal {
+            code: "database_operation_failed",
+            facts,
+        }) = &result
+            && facts.phase == Some("admission_rolled_back")
+            && matches!(
+                facts.kind,
+                Some(
+                    "database_memory"
+                        | "serialization_failure"
+                        | "deadlock"
+                        | "lock_unavailable"
+                        | "database_busy"
+                )
+            )
+        {
+            tracing::warn!(phase="request_admission", request_id=%input.request_id, stage=?facts.stage, kind=?facts.kind, "retrying rolled-back admission");
+            tokio::task::yield_now().await;
+            result = self
+                .start_proxy_request_inner(
+                    input,
+                    None,
+                    publish,
+                    upstream_model,
+                    output_token_limit,
+                    retry_owner,
+                )
+                .await;
+        }
+        result.map_err(|error| match error {
+            error @ (AppError::Storage { facts, .. } | AppError::Internal { facts, .. }) => {
+                let code = if matches!(
+                    facts.stage,
+                    Some("locator" | "owner_insert_with_route_snapshot")
+                ) {
+                    "request_record_persist_failed"
+                } else {
+                    "request_admission_failed"
+                };
+                error.retarget_capacity(
+                    code,
+                    crate::error::ErrorFacts::new().phase("request_admission"),
+                )
+            }
             other => other,
         })
     }
@@ -896,17 +953,29 @@ impl Database {
             upstream_account_id: input.upstream_account_id,
             model_route_id: input.model_route_id,
         };
-        if let Err(error) = insert_request_started_record_with_model_in_transaction(
-            &mut transaction,
-            &started_request,
-            now,
-            upstream_model,
-        )
-        .await
-        {
-            BudgetHold::rollback_optional(transaction, hold).await?;
-            return Err(error);
+        macro_rules! precommit {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(mut error) => {
+                        BudgetHold::rollback_optional(transaction, hold).await?;
+                        if let AppError::Internal { facts, .. } = &mut error {
+                            facts.phase = Some("admission_rolled_back");
+                        }
+                        return Err(error);
+                    }
+                }
+            };
         }
+        precommit!(
+            insert_request_started_record_with_model_in_transaction(
+                &mut transaction,
+                &started_request,
+                now,
+                upstream_model,
+            )
+            .await
+        );
         if let Some(archive_body) = buffered_archive.as_ref() {
             BudgetHold::set_phase(&mut hold, "archive_capture");
             let prepared_request_batch = prepared_request_batch
@@ -968,48 +1037,68 @@ impl Database {
         BudgetHold::set_phase(&mut hold, "key_account_reservation");
         let reservation_span = tracing::info_span!("archive_budget_reservation", request_id = %input.request_id,
             backend_pid = ?hold.as_ref().and_then(BudgetHold::backend_pid));
-        let reservation = super::settlement::reserve_usage_with_snapshot_in_transaction(
-            &mut transaction,
-            input.key,
-            input.price,
-            input.input_token_ceiling,
-            input.output_token_ceiling,
-            now,
-            reservation_id,
-            price_snapshot_json,
-        )
-        .instrument(reservation_span)
-        .await
-        .map_err(|error| admission_failure(input.request_id, "financial_reserve", error))?;
+        let reservation = precommit!(
+            super::settlement::reserve_usage_with_snapshot_in_transaction(
+                &mut transaction,
+                input.key,
+                input.price,
+                input.input_token_ceiling,
+                input.output_token_ceiling,
+                now,
+                reservation_id,
+                price_snapshot_json,
+            )
+            .instrument(reservation_span)
+            .await
+            .map_err(|error| admission_failure(
+                input.request_id,
+                "financial_reserve",
+                error
+            ))
+        );
         // Acquire the globally serialized event cursor only after all archive
         // batches are inserted. The event and admission remain one commit,
         // without holding the cross-tenant cursor during compression/inserts.
         BudgetHold::set_phase(&mut hold, "event_cursor");
         if publish_started {
-            insert_request_started_event_in_transaction(&mut transaction, &started_request, now)
+            precommit!(
+                insert_request_started_event_in_transaction(
+                    &mut transaction,
+                    &started_request,
+                    now
+                )
                 .await
                 .map_err(|error| {
                     admission_failure(input.request_id, "started_event_history", error)
-                })?;
+                })
+            );
         }
         if !publish_started && !initialize_owner {
-            mark_started_event_pending(&mut transaction, &started_request, now)
-                .await
-                .map_err(|error| {
-                    admission_failure(input.request_id, "started_obligation", error)
-                })?;
+            precommit!(
+                mark_started_event_pending(&mut transaction, &started_request, now)
+                    .await
+                    .map_err(|error| {
+                        admission_failure(input.request_id, "started_obligation", error)
+                    })
+            );
         }
         let initial_owner = if initialize_owner {
             let lease_started = tokio::time::Instant::now();
-            let owner = self
-                .initialize_proxy_request_owner(
+            let owner = precommit!(
+                self.initialize_proxy_request_owner(
                     &mut transaction,
                     &started_request,
                     now,
                     !publish_started,
+                    upstream_model,
                 )
                 .await
-                .map_err(|error| admission_failure(input.request_id, "initial_owner", error))?;
+                .map_err(|error| admission_failure(
+                    input.request_id,
+                    "initial_owner",
+                    error
+                ))
+            );
             Some((owner, lease_started))
         } else {
             None

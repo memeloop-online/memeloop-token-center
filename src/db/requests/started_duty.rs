@@ -29,6 +29,52 @@ pub(super) async fn enqueue(
     request: &NewRequest,
     created_at: i64,
 ) -> Result<(), AppError> {
+    let legacy = mark_legacy(tx, request, created_at).await?;
+    insert_frozen(tx, request, created_at, legacy).await
+}
+
+pub(super) async fn enqueue_proxy(
+    tx: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+    created_at: i64,
+    upstream_model: Option<&str>,
+) -> Result<(), AppError> {
+    let legacy = mark_legacy(tx, request, created_at).await?;
+    let draft = frozen_draft(request, created_at);
+    let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
+    let envelope = match draft
+        .clone()
+        .prepare_proxy_start(
+            &mut savepoint,
+            request.upstream_account_id,
+            request.model_route_id,
+            upstream_model,
+        )
+        .await
+    {
+        Ok(prepared) => {
+            savepoint.commit().await?;
+            serde_json::to_string(&prepared)
+                .map_err(|_| AppError::storage("started_duty_envelope"))?
+        }
+        Err(error) => {
+            savepoint.rollback().await?;
+            tracing::warn!(phase="request_admission", stage="started_history", request_id=%request.request_id, error_category=error.diagnostic_category(), outcome="deferred", "started history preparation deferred to duty publisher");
+            // A distinct envelope keeps older publishers from mistaking this
+            // for a frozen off-mode event. Never rebuild from a mutable request.
+            serde_json::json!({"draft":draft,"pending_proxy_start":{
+                "account":request.upstream_account_id,"route":request.model_route_id,"model":upstream_model
+            },"capture":"pending"}).to_string()
+        }
+    };
+    insert_envelope(tx, request, created_at, legacy, envelope).await
+}
+
+async fn mark_legacy(
+    tx: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+    created_at: i64,
+) -> Result<bool, AppError> {
     let legacy:bool=sqlx::query_scalar("SELECT legacy_writers_active FROM request_started_duty_receipt WHERE singleton=1 FOR SHARE")
         .fetch_one(&mut **tx).await?;
     if legacy {
@@ -41,7 +87,7 @@ pub(super) async fn enqueue(
             ));
         }
     }
-    insert_frozen(tx, request, created_at, legacy).await
+    Ok(legacy)
 }
 
 async fn insert_frozen(
@@ -53,6 +99,16 @@ async fn insert_frozen(
     let prepared = frozen_draft(request, created_at).prepare(tx).await?;
     let envelope =
         serde_json::to_string(&prepared).map_err(|_| AppError::storage("started_duty_envelope"))?;
+    insert_envelope(tx, request, created_at, legacy, envelope).await
+}
+
+async fn insert_envelope(
+    tx: &mut Transaction<'_, Any>,
+    request: &NewRequest,
+    created_at: i64,
+    legacy: bool,
+    envelope: String,
+) -> Result<(), AppError> {
     let inserted=sqlx::query("INSERT INTO request_started_event_duties(request_id,created_at,tenant_id,key_id,reservation_id,protocol,model,request_object,legacy_marker,event_envelope_json) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(request_id) DO NOTHING")
         .bind(request.request_id.to_string()).bind(created_at).bind(request.tenant_id.to_string())
         .bind(request.key_id.to_string()).bind(request.reservation_id.to_string())
@@ -144,8 +200,24 @@ pub(super) async fn take(
                 "started duty envelope identity changed".into(),
             ));
         }
-        let prepared: PreparedEventCapture = serde_json::from_value(frozen)
-            .map_err(|_| AppError::storage("started_duty_envelope"))?;
+        let prepared: PreparedEventCapture = if frozen["capture"] == "pending" {
+            #[derive(serde::Deserialize)]
+            struct Pending {
+                account: Option<Uuid>,
+                route: Option<Uuid>,
+                model: Option<String>,
+            }
+            let pending: Pending = serde_json::from_value(frozen["pending_proxy_start"].clone())
+                .map_err(|_| AppError::storage("started_duty_envelope"))?;
+            let draft: EventDraft = serde_json::from_value(draft.clone())
+                .map_err(|_| AppError::storage("started_duty_envelope"))?;
+            draft
+                .prepare_proxy_start(tx, pending.account, pending.route, pending.model.as_deref())
+                .await?
+        } else {
+            serde_json::from_value(frozen)
+                .map_err(|_| AppError::storage("started_duty_envelope"))?
+        };
         // Native preparation is frozen, but the off-mode fence must still be
         // acquired before any caller owns the global event cursor.
         prepared.lock_publication_mode(tx).await?;
