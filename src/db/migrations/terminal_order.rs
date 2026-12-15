@@ -36,7 +36,7 @@ async fn present(connection: &mut AnyConnection) -> Result<bool, sqlx::Error> {
         None => Ok(false),
         Some((true, true, _)) => Ok(true),
         Some((true, false, _)) => Err(sqlx::Error::Protocol(
-            "terminal_pending_completion_order_idx is not usable; check for an active or interrupted concurrent build before retrying".into(),
+            "terminal_pending_completion_order_idx is not usable; wait for any active build in pg_stat_progress_create_index. If still INVALID with no active build, have the index owner run REINDEX INDEX CONCURRENTLY terminal_pending_completion_order_idx outside a transaction, then retry migration".into(),
         )),
         _ => Err(sqlx::Error::Protocol(
             "terminal_pending_completion_order_idx does not match the pending terminal claim order".into(),

@@ -103,15 +103,26 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
         "{plan}"
     );
     assert!(!plan.contains("Sort"), "{plan}");
-    sqlx::raw_sql(
-        "DROP INDEX terminal_pending_completion_order_idx;
-         CREATE INDEX terminal_pending_completion_order_idx ON terminal_projection_outbox
-            (request_id, completed_at) WHERE projected_at IS NULL",
-    )
-    .execute(&mut *connection)
-    .await
-    .unwrap();
-    assert!(terminal_order::ensure(&mut connection).await.is_err());
+    for keys in [
+        "request_id, completed_at",
+        "completed_at, request_id DESC",
+        "completed_at NULLS FIRST, request_id",
+        "completed_at, request_id text_pattern_ops",
+        "completed_at, request_id COLLATE \"C\"",
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP INDEX terminal_pending_completion_order_idx;
+             CREATE INDEX terminal_pending_completion_order_idx ON terminal_projection_outbox
+                ({keys}) WHERE projected_at IS NULL"
+        )))
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        assert!(
+            terminal_order::ensure(&mut connection).await.is_err(),
+            "{keys}"
+        );
+    }
     drop(connection);
     fixture.cleanup().await;
 }
