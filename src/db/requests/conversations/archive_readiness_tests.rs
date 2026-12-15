@@ -3873,7 +3873,6 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
     historical_session_retirement_case(false).await;
     historical_session_retirement_case(true).await;
     run_postgres(Some("isolated request-only retirement"), |url| async move {
-        exact_request_archive_case(url.clone(), false, true, true, false).await;
         exact_request_archive_case(url, false, true, true, true).await;
     })
     .await;
@@ -4999,11 +4998,50 @@ async fn exact_request_archive_case(
     assert_eq!(hold.is_some(), !competing);
     assert!(archive.source_object_exists(&old).await.unwrap());
     if project {
+        if services {
+            let (writer, reader) = crate::request_history::exact_native::fixture_roles(
+                &std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap(),
+                &std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap(),
+            )
+            .await;
+            let identity = crate::request_history::HistoryIdentity {
+                source: "native".into(),
+                tenant_id: tenant,
+                key_id: exact.key_id,
+                request_id: rid,
+                created_at,
+            };
+            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
+                .await
+                .unwrap();
+            exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+            assert!(
+                db.confirm_request_copy_readback(&exact, &reader)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1"
+                )
+                .bind(&id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+                hold.clone().unwrap()
+            );
+        }
         let stale = crate::db::ExactRequestArchiveCopy {
             semantic_snapshot_sha256: Some("0".repeat(64)),
             ..exact.clone()
         };
         assert!(!db.project_exact_request_copy(&stale).await.unwrap());
+        sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,terminal_lease_expires_at=$2 WHERE request_id=$3")
+            .bind(owner.to_string()).bind(i64::MAX).bind(&id).execute(&db.pool).await.unwrap();
+        assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+        sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at=1 WHERE request_id=$1")
+            .bind(&id).execute(&db.pool).await.unwrap();
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
         assert!(!db.project_exact_request_copy(&stale).await.unwrap());

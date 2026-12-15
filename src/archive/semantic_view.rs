@@ -29,7 +29,7 @@ impl ArchiveStore {
             .map(|(_, manifest)| manifest)
     }
 
-    pub(super) async fn semantic_publication_manifest(
+    pub(crate) async fn semantic_publication_manifest(
         &self,
         tenant: Uuid,
         request: Uuid,
