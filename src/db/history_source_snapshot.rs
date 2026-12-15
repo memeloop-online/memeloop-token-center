@@ -827,6 +827,7 @@ mod tests {
         let source = Database::connect_with_max(fixture.url(), 1).await.unwrap();
         // Deterministically race the successful horizon preflight with a new
         // activation epoch before either source barrier is acquired.
+        database.wait_for_history_capture_horizon().await;
         let rejected = database
             .history_begin_source_snapshot_after_ready(&source, Uuid::now_v7(), async {
                 database.history_start().await?;
@@ -849,21 +850,10 @@ mod tests {
                 .execute(&mut *source_connection)
                 .await
                 .unwrap();
-            let horizon_ready = database.history_capture_horizon_ready().await.unwrap();
-            if !horizon_ready {
-                // Failure-only metadata: identify whether the stored cohort is
-                // still live without printing session IDs, SQL or business data.
-                let diagnostic = sqlx::query_scalar::<_, String>(
-                    r#"WITH activation AS (SELECT phase, COALESCE(transactions_json, '[]')::jsonb AS cohort FROM request_history_activation WHERE id=1), live AS (SELECT a.state, a.pid=pg_backend_pid() AS observer FROM activation CROSS JOIN LATERAL jsonb_array_elements(cohort) identity JOIN pg_locks l ON l.locktype='virtualxid' AND l.mode='ExclusiveLock' AND l.granted AND l.pid::BIGINT=(identity->>'pid')::BIGINT AND l.virtualxid::TEXT=identity->>'virtualxid' JOIN pg_stat_activity a ON a.pid=l.pid AND a.backend_start=(identity->>'backend_start')::timestamptz) SELECT json_build_object('phase', phase, 'stored_cohort_count', jsonb_array_length(cohort), 'live_cohort_count', (SELECT COUNT(*) FROM live), 'observer_count', (SELECT COUNT(*) FROM live WHERE observer), 'idle_in_transaction_count', (SELECT COUNT(*) FROM live WHERE state='idle in transaction'), 'active_count', (SELECT COUNT(*) FROM live WHERE state='active'))::TEXT FROM activation"#,
-                )
-                .fetch_one(&database.pool)
-                .await;
-                match diagnostic {
-                    Ok(summary) => eprintln!("HISTORY_SOURCE_HORIZON_NOT_READY {summary}"),
-                    Err(_) => eprintln!("HISTORY_SOURCE_HORIZON_NOT_READY metadata_unavailable"),
-                }
-            }
-            assert!(horizon_ready);
+            // The stored cohort may still contain an asynchronous pool ping
+            // on the first inspection. Require it to drain before racing the
+            // next activation, just as for the source snapshot above.
+            database.wait_for_history_capture_horizon().await;
             // A second activation in the backfill gap must also fail before
             // reading a source or cursor.
             let rejected = database
@@ -892,6 +882,7 @@ mod tests {
         let key = Uuid::now_v7().to_string();
         // No unrelated writer socket participates in either activation horizon.
         // Open it only after the snapshot preflight has accepted the cohort.
+        database.wait_for_history_capture_horizon().await;
         let mut writer = None;
         let mut snapshot = database.history_begin_source_snapshot_after_ready(
             &source, Uuid::now_v7(), async {

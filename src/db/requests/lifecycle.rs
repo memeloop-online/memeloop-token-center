@@ -1059,13 +1059,17 @@ impl Database {
     ) -> Result<(), AppError> {
         let (expected_upstream_account_id, expected_model_route_id) = expected_assignment;
         let (next_upstream_account_id, next_model_route_id) = next_assignment;
-        let updated = sqlx::query(
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE request_records
              SET upstream_account_id = $1, model_route_id = $2
              WHERE id = $3 AND tenant_id = $4 AND reservation_id = $5
                AND upstream_account_id = $6 AND model_route_id = $7
-               AND completed_at IS NULL",
-        )
+               AND completed_at IS NULL{partition}",
+        )))
+        .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(next_upstream_account_id.to_string())
         .bind(next_model_route_id.to_string())
         .bind(request_id.to_string())
@@ -1078,11 +1082,12 @@ impl Database {
         if updated.rows_affected() == 1 {
             return Ok(());
         }
-        let current = sqlx::query(
+        let current = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT upstream_account_id, model_route_id, completed_at
              FROM request_records
-             WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3",
-        )
+             WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3{partition}",
+        )))
+        .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation_id.to_string())
@@ -1113,14 +1118,21 @@ impl Database {
         let mut transaction = self.begin_write_transaction().await?;
         let (expected_upstream_account_id, expected_model_route_id) = input.expected_assignment;
         let (next_upstream_account_id, next_model_route_id) = input.next_assignment;
-        let updated = sqlx::query(
+        let partition = super::request_partition(
+            &mut *transaction,
+            self.backend,
+            &input.request_id.to_string(),
+        )
+        .await?
+        .predicate();
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE request_records
              SET upstream_account_id = $1, model_route_id = $2, upstream_model = $9
              WHERE id = $3 AND tenant_id = $4 AND key_id = $5 AND reservation_id = $6
                AND upstream_account_id = $7 AND model_route_id = $8
                AND (upstream_account_id <> $1 OR model_route_id <> $2 OR upstream_model IS NULL OR upstream_model = $9)
-               AND completed_at IS NULL AND error_code IS NULL",
-        )
+               AND completed_at IS NULL AND error_code IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(next_upstream_account_id.to_string())
         .bind(next_model_route_id.to_string())
         .bind(input.request_id.to_string())
@@ -1203,9 +1215,12 @@ impl Database {
         let tenant_id = tenant_id.to_string();
         let reservation_id = reservation_id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        let attached = sqlx::query(
-            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL",
-        )
+        let partition = super::request_partition(&mut *transaction, self.backend, &request_id)
+            .await?
+            .predicate();
+        let attached = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(archived_object)
         .bind(&request_id)
         .bind(&tenant_id)
@@ -1217,9 +1232,9 @@ impl Database {
             transaction.commit().await?;
             return Ok(AttachProxyArchiveResult::Attached);
         }
-        let current = sqlx::query(
-            "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2",
-        )
+        let current = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(&request_id)
         .bind(&tenant_id)
         .fetch_optional(&mut *transaction)
@@ -1265,9 +1280,12 @@ impl Database {
         let tenant_id = tenant_id.to_string();
         let reservation_id = reservation_id.to_string();
         let mut transaction = self.begin_write_transaction().await?;
-        let attached = sqlx::query(
-            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL",
-        )
+        let partition = super::request_partition(&mut *transaction, self.backend, &request_id)
+            .await?
+            .predicate();
+        let attached = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET request_object = $1 WHERE id = $2 AND tenant_id = $3 AND reservation_id = $4 AND request_object = $5 AND completed_at IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(archived_object)
         .bind(&request_id)
         .bind(&tenant_id)
@@ -1278,9 +1296,9 @@ impl Database {
         let result = if attached.rows_affected() == 1 {
             AttachProxyArchiveResult::Attached
         } else {
-            let current = sqlx::query(
-                "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2",
-            )
+            let current = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT reservation_id, request_object, completed_at FROM request_records WHERE id = $1 AND tenant_id = $2{partition}",
+            ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(&request_id)
             .bind(&tenant_id)
             .fetch_optional(&mut *transaction)
@@ -1339,9 +1357,12 @@ impl Database {
             validate_service_tier(tier)?;
         }
         let service_tier = requested_service_tier.unwrap_or("default");
-        let marked = sqlx::query(
-            "UPDATE request_records SET error_code = 'delivery_prepared', input_tokens = $1, output_tokens = $2, service_tier = $3 WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL AND ((error_code IS NULL AND input_tokens = 0 AND output_tokens = 0) OR (error_code = 'delivery_prepared' AND input_tokens = $8 AND output_tokens = $9 AND service_tier = $10))",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let marked = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET error_code = 'delivery_prepared', input_tokens = $1, output_tokens = $2, service_tier = $3 WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL AND ((error_code IS NULL AND input_tokens = 0 AND output_tokens = 0) OR (error_code = 'delivery_prepared' AND input_tokens = $8 AND output_tokens = $9 AND service_tier = $10)){partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(input_token_ceiling)
         .bind(output_token_ceiling)
         .bind(service_tier)
@@ -1368,9 +1389,12 @@ impl Database {
         tenant_id: Uuid,
         reservation: &UsageReservation,
     ) -> Result<(), AppError> {
-        let marked = sqlx::query(
-            "UPDATE request_records SET error_code = 'delivery_started' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL AND error_code IN ('delivery_prepared', 'delivery_started')",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let marked = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET error_code = 'delivery_started' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL AND error_code IN ('delivery_prepared', 'delivery_started'){partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation.key_id.to_string())
@@ -1430,9 +1454,12 @@ impl Database {
                 gate.1.notified().await;
             }
         }
-        sqlx::query(
-            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery')",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery'){partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(stage)
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
@@ -1504,9 +1531,12 @@ impl Database {
         duration_ms: i64,
         terminal: (i64, &'static str),
     ) -> Result<FinishProxyRequestResult, AppError> {
-        let pending = sqlx::query(
-            "SELECT error_code, input_tokens, output_tokens, service_tier FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL",
-        )
+        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
+            .await?
+            .predicate();
+        let pending = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT error_code, input_tokens, output_tokens, service_tier FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL{partition}",
+        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation.key_id.to_string())

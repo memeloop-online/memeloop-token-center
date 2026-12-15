@@ -472,6 +472,9 @@ impl Database {
         // An archive worker may discover a CAS root produced from a historical
         // original. Verify that original outside SQL locks; only the exact
         // observed pointer and complete request identity may then be replaced.
+        let partition =
+            super::requests::request_partition(&self.pool, self.backend, &request_id.to_string())
+                .await?;
         let legacy = if owner.is_some() {
             let query = match side {
                 "request" => {
@@ -482,11 +485,15 @@ impl Database {
                 }
                 _ => return Err(AppError::BadRequest("invalid raw archive side".into())),
             };
-            let row = sqlx::query(query)
-                .bind(request_id.to_string())
-                .bind(tenant_id.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "{query}{}",
+                partition.qualified()
+            )))
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+            .bind(request_id.to_string())
+            .bind(tenant_id.to_string())
+            .fetch_optional(&self.pool)
+            .await?;
             if let Some(row) = row {
                 let old: Option<String> = row.try_get("old_locator")?;
                 if let Some(old) = old.filter(|old| {
@@ -555,6 +562,7 @@ impl Database {
                 return Ok(false);
             }
         }
+        let partition = partition.predicate();
         if let Some(proof) = legacy.as_ref() {
             // Gateway registration locks the request before inserting the
             // attempt. Yield to it rather than racing the same unique key.
@@ -564,10 +572,11 @@ impl Database {
                     proof.staging.origin,
                     StagingOrigin::PublishedBareRequest { .. }
                 )
-                && sqlx::query(
+                && sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3
-                     AND created_at=$4 AND request_object=$5 FOR UPDATE SKIP LOCKED",
-                )
+                     AND created_at=$4 AND request_object=$5{partition} FOR UPDATE SKIP LOCKED",
+                )))
+                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
                 .bind(request_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(&proof.key_id)
@@ -586,7 +595,8 @@ impl Database {
                 return Ok(false);
             }
         }
-        let changed = sqlx::query(statement)
+        let changed = sqlx::query(sqlx::AssertSqlSafe(format!("{statement}{partition}")))
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(&effective.object_locator)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
@@ -615,8 +625,9 @@ impl Database {
                 ""
             };
             let matching = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND {column}=$3{lock}"
+                "SELECT id FROM request_records WHERE id=$1 AND tenant_id=$2 AND {column}=$3{partition}{lock}"
             )))
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
             .bind(&effective.object_locator)
