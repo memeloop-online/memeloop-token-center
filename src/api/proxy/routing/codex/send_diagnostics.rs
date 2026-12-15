@@ -3,7 +3,7 @@ use ::hyper::body::Body;
 use std::{
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -13,32 +13,52 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub(in crate::api::proxy) struct BodyConsumption {
-    polls: Arc<AtomicU64>,
-    bytes: Arc<AtomicU64>,
+    state: Arc<BodyPollState>,
+}
+
+#[derive(Default)]
+struct BodyPollState {
+    polls: AtomicU64,
+    bytes: AtomicU64,
+    final_data_poll: OnceLock<std::time::Instant>,
 }
 
 impl BodyConsumption {
     pub(in crate::api::proxy) fn attach(&self, request: &mut reqwest::Request) {
+        self.wrap(request, None);
+    }
+
+    pub(super) fn attach_timed(&self, request: &mut reqwest::Request, payload_bytes: usize) {
+        self.wrap(request, Some(payload_bytes as u64));
+    }
+
+    fn wrap(&self, request: &mut reqwest::Request, payload_bytes: Option<u64>) {
         if let Some(body) = request.body_mut().take() {
             *request.body_mut() = Some(reqwest::Body::wrap(ObservedRequestBody {
                 inner: body,
                 consumption: self.clone(),
+                payload_bytes,
             }));
         }
     }
 
+    pub(super) fn final_data_poll(&self) -> Option<std::time::Instant> {
+        self.state.final_data_poll.get().copied()
+    }
+
     pub(super) fn polls(&self) -> u64 {
-        self.polls.load(Ordering::Relaxed)
+        self.state.polls.load(Ordering::Relaxed)
     }
 
     pub(super) fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
+        self.state.bytes.load(Ordering::Relaxed)
     }
 }
 
 struct ObservedRequestBody {
     inner: reqwest::Body,
     consumption: BodyConsumption,
+    payload_bytes: Option<u64>,
 }
 
 impl Body for ObservedRequestBody {
@@ -49,14 +69,19 @@ impl Body for ObservedRequestBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<::hyper::body::Frame<Self::Data>, Self::Error>>> {
-        self.consumption.polls.fetch_add(1, Ordering::Relaxed);
+        self.consumption.state.polls.fetch_add(1, Ordering::Relaxed);
         let result = Pin::new(&mut self.inner).poll_frame(cx);
         if let Poll::Ready(Some(Ok(frame))) = &result
             && let Some(data) = frame.data_ref()
         {
-            self.consumption
-                .bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            let state = &self.consumption.state;
+            let len = data.len() as u64;
+            let prior = state.bytes.fetch_add(len, Ordering::Relaxed);
+            // A known-length body may never be polled for EOF. This is the
+            // local data handoff, not a socket write or a remote acknowledgement.
+            if len != 0 && self.payload_bytes == Some(prior + len) {
+                let _ = state.final_data_poll.set(std::time::Instant::now());
+            }
         }
         result
     }

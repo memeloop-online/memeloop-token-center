@@ -587,7 +587,7 @@ async fn send_codex_attempt_once(
         let mut request = request.map_err(|_| ProxySendError::CandidateUnavailable)?;
         let websocket = crate::api::responses_ws::current();
         if websocket.is_none() {
-            body_consumption.attach(&mut request);
+            body_consumption.attach_timed(&mut request, route.forwarded_body.len());
         }
             egress = egress::AttemptRecorder::begin(
                 state,
@@ -639,7 +639,10 @@ async fn send_codex_attempt_once(
                     classify_codex_send_error(error, body_consumption.polls(), body_consumption.bytes())
                 })?
             };
-            send_observation.headers_available(response.status().as_u16());
+            send_observation.headers_available_with_body_poll(
+                response.status().as_u16(),
+                body_consumption.final_data_poll(),
+            );
             super::oauth_rejection::observe(state, route.route.account_id, route.route.credential_generation, response.status(), account_bearer).await;
             IndependentProbeTarget::response(response.status());
             Ok(response)
