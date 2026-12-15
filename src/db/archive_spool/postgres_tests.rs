@@ -467,6 +467,7 @@ async fn postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
         price_reads: Default::default(),
+        grant_reads: Default::default(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -865,6 +866,7 @@ impl PgFixture {
             deferred_request_events: crate::config::DeferredRequestEvents::Off,
             schema_track: std::sync::Arc::new(std::sync::OnceLock::new()),
             price_reads: Default::default(),
+            grant_reads: Default::default(),
             deferred_operational_events_test: (false, false),
             gateway_persistence: isolated_gateway_persistence(&url, &schema),
             oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -1050,6 +1052,7 @@ async fn postgres_seal_precedes_terminal_delivery_and_survives_producer_loss() {
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
         price_reads: Default::default(),
+        grant_reads: Default::default(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
@@ -1130,6 +1133,7 @@ async fn postgres_seal_cancelled_inside_commit_remains_recoverable_after_reconne
         // Reopening the same mapped schema preserves its migration-verified track.
         schema_track: fixture.db.schema_track.clone(),
         price_reads: Default::default(),
+        grant_reads: Default::default(),
         deferred_operational_events_test: fixture.db.deferred_operational_events_test,
         gateway_persistence: isolated_gateway_persistence(&fixture.url, &fixture.schema),
         oauth_refresh_write_phase_seam: std::sync::Arc::new(tokio::sync::Mutex::new(None)),

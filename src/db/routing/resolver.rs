@@ -774,6 +774,16 @@ impl Database {
         public_model: &str,
         protocol: &str,
     ) -> Result<bool, AppError> {
+        let key = (
+            tenant_id,
+            key_id,
+            public_model.to_owned(),
+            protocol.to_owned(),
+        );
+        let (mut connection, sender) = match self.queued_read(&self.grant_reads, key).await? {
+            crate::db::queued_reads::Read::Query(connection, sender) => (connection, sender),
+            crate::db::queued_reads::Read::Shared(authorized) => return Ok(authorized),
+        };
         let found = sqlx::query(
             "SELECT r.id
              FROM model_routes r
@@ -794,8 +804,10 @@ impl Database {
         .bind(public_model)
         .bind(protocol)
         .bind(key_id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await?;
+        connection.finish();
+        let _ = sender.send(found.is_some());
         Ok(found.is_some())
     }
 }
