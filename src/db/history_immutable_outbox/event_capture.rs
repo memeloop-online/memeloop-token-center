@@ -367,6 +367,10 @@ impl FrozenGenerationEvents {
 }
 
 impl PreparedEventCapture {
+    pub(crate) fn publication_inputs(&self) -> (&EventDraft, bool) {
+        (&self.draft, self.capture.is_some())
+    }
+
     /// Fence a frozen off-mode draft before its caller takes the global cursor.
     pub(crate) async fn lock_publication_mode(
         &self,

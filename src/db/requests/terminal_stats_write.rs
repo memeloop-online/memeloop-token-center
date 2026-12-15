@@ -2,6 +2,8 @@ use super::super::*;
 use super::terminal_recovery::{NO_UNKNOWN_SETTLEMENT, SUCCESS_FACT_MATCH};
 use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
+mod queued_notification;
+
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 // Bound the reverse index walk even when all recent requests failed. Older
 // successes remain eligible in the unbounded FIFO pass.
@@ -785,9 +787,12 @@ impl Database {
         let owner = lease_owner.to_string();
         timings.enter(StatsWriteStage::OutboxClaim);
         let now = unix_millis();
-        let claimed = sqlx::query(
-            "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome",
-        )
+        let claimed = sqlx::query(match self.backend {
+            // Keep the original tuple version as a short-lived fence if the
+            // prepared notification must move to a cursor-only transaction.
+            DatabaseBackend::PostgreSql => "SELECT xmin::text AS receipt_version, tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR UPDATE",
+            DatabaseBackend::Sqlite => "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome",
+        })
         .bind(&request_id)
         .bind(&owner)
         .bind(now)
@@ -942,6 +947,18 @@ impl Database {
             let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
             if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
                 transaction.rollback().await?;
+                // Only a committed fact can cross the rollback boundary. A
+                // started duty still belongs to its original transaction.
+                if cursor_busy && notification_only && !pruned && pending_started.is_none()
+                    && let Some(event) = prepared
+                {
+                    timings.enter(StatsWriteStage::EventPublish);
+                    let published = self.publish_queued_notification(&owner, &task, event).await?;
+                    if !published {
+                        self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+                    }
+                    return Ok(published);
+                }
                 if cursor_busy && let TerminalWriteMode::Exact(identity) = mode && tokio::time::Instant::now() < deadline {
                     retries += 1;
                     tracing::info!(%request_id, retries, reason = "event_cursor_busy", "retrying exact terminal statistics write");
