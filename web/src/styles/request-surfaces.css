@@ -133,3 +133,4 @@
 .request-table thead { position: relative; z-index: 1; background: var(--colorNeutralBackground1, #071014); }
 .request-table th { vertical-align: top; }
 .request-table tr:focus-visible { outline: 2px solid var(--colorStrokeFocus2); outline-offset: -2px; }
+.request-table tbody :is(tr, [tabindex], button, a) { scroll-margin-block-start: var(--windowed-header-clearance, 0px); }

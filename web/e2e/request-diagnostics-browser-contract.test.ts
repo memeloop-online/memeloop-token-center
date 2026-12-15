@@ -175,11 +175,15 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     await historicalGapDiagnostics.locator('.request-detail-timing').focus();
     await page.getByRole('tooltip').filter({ hasText: /Received at:.*Completed at: Not recorded.*Duration: Not recorded/ }).waitFor();
     // Focusing the diagnostics below the list can evict its first rows.
-    await revealWindowedTableRow(table, recordedRow);
+    await table.evaluate(element => element.scrollIntoView({ block: 'start' }));
+    await recordedRow.waitFor();
     assert.equal(await recordedRow.locator('.request-credential-cell').innerText(), 'Research key');
     assert.equal(await recordedRow.locator('.request-credential-cell').evaluate(cell => cell.nextElementSibling?.classList.contains('request-model-cell')), true, 'the credential alias is adjacent to the model');
     assert.equal(await page.locator('.request-technical-cell, .request-technical-heading, .request-technical-info').count(), 0, 'technical data has no blank column or isolated information icon');
     await recordedRow.locator('.request-routing-info').focus();
+    assert.ok(await recordedRow.locator('.request-routing-info').evaluate(trigger =>
+      document.activeElement === trigger && trigger.getBoundingClientRect().top >= trigger.closest('table')!.tHead!.getBoundingClientRect().bottom - 1),
+    'the focused routing details stay below the request header');
     const routingTooltip = page.getByRole('tooltip').filter({ hasText: 'Service account:' });
     await routingTooltip.waitFor();
     assert.doesNotMatch(await routingTooltip.innerText(), new RegExp(`${upstreamId}|${routeId}|Final upstream ID|Final route ID`), 'routine tooltips do not expose internal identifiers');
@@ -218,7 +222,8 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     await timedRow.locator('[data-rate="generation"]').focus();
     await page.getByRole('tooltip').filter({ hasText: 'Waiting for the upstream to start' }).waitFor();
     assert.match(await page.getByRole('tooltip').filter({ hasText: 'Waiting for the upstream to start' }).innerText(), /234/);
-    await revealWindowedTableRow(table, recordedRow);
+    await table.evaluate(element => element.scrollIntoView({ block: 'start' }));
+    await recordedRow.waitFor();
 
     assert.equal(await stage('check Clipboard API', () => page!.evaluate(() => typeof navigator.clipboard?.writeText), history, current), 'function', 'the fixture must exercise the browser Clipboard API');
     await stage('click request copy control', () => recordedRow.locator('.request-id-control.compact .copy-control button').click({ timeout: stepTimeout }), history, current);

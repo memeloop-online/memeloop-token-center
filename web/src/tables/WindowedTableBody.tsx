@@ -15,6 +15,10 @@ function geometry(section: HTMLTableSectionElement, viewport: HTMLElement) {
     const rect = table.getBoundingClientRect();
     const shift = Math.max(0, Math.min(inset - rect.top, rect.height - headerHeight));
     header.style.transform = `translateY(${shift}px)`;
+    const clearance = `${inset + headerHeight}px`;
+    if (table.style.getPropertyValue('--windowed-header-clearance') !== clearance) {
+      table.style.setProperty('--windowed-header-clearance', clearance);
+    }
   }
   const top = viewport.scrollTop;
   const origin = page ? inset : viewport.getBoundingClientRect().top;
@@ -112,7 +116,7 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
     const requested = pendingFocus.current;
     if (requested) {
       const row = [...section.querySelectorAll<HTMLElement>('tr[data-window-key]')].find(row => row.dataset.windowKey === requested);
-      if (row) { row.focus({ preventScroll: true }); pendingFocus.current = undefined; }
+      if (row) { pendingFocus.current = undefined; row.focus({ preventScroll: true }); }
     }
     return () => observer.disconnect();
   }, [heightIndex, first, last, focused]);
@@ -120,7 +124,14 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   const reveal = (index: number, focus: boolean) => {
     if (!body.current || !keys[index]) return;
     const viewport = body.current.closest<HTMLElement>('.windowed-table-scroll') ?? document.documentElement;
-    if (focus) { pendingFocus.current = keys[index]; setFocused(keys[index]); }
+    if (focus) {
+      // End/Home can target an already mounted (even already focused) row.
+      // Such a no-op need not render; do not leave a deferred focus behind.
+      const mounted = body.current.querySelector<HTMLElement>(`tr[aria-rowindex="${index + 2}"]`);
+      pendingFocus.current = mounted ? undefined : keys[index];
+      setFocused(keys[index]);
+      mounted?.focus({ preventScroll: true });
+    }
     const target = view.bodyTop + heightIndex.offset(index);
     if (target < viewport.scrollTop || target + heightIndex.height(index) > viewport.scrollTop + view.height) viewport.scrollTop = target;
     setView(current => ({ ...current, top: viewport.scrollTop }));
@@ -156,6 +167,9 @@ export function WindowedTableBody<T>({ rows, rowKey, columnCount, focusRowKey, c
   spacer(cursor, rows.length);
   return <tbody ref={body} onKeyDown={keyboard} onFocusCapture={event => {
     const row = (event.target as HTMLElement).closest<HTMLElement>('tr[data-window-key]');
-    if (row) setFocused(row.dataset.windowKey);
+    if (row) {
+      pendingFocus.current = undefined;
+      setFocused(row.dataset.windowKey);
+    }
   }}>{parts}</tbody>;
 }

@@ -247,7 +247,12 @@ test('large route and request tables retain stable actions with a viewport-sized
           await page.keyboard.press('Home');
           await page.waitForFunction(({ attribute, expected }) => document.activeElement?.getAttribute(attribute) === expected, { attribute, expected: id(size - 1) });
           if (kind === 'requests' && size === sizes[0]) {
+            // A repeated boundary key must not steal focus on the next resize.
+            await page.keyboard.press('Home');
+            await columnFilter.focus();
             await page.setViewportSize({ width: 390, height: 844 });
+            await page.waitForFunction(() => getComputedStyle(document.querySelector('.request-table')!).display === 'block');
+            assert.ok(await columnFilter.evaluate(input => document.activeElement === input));
             await columnFilter.fill('Scale model 000000');
             await table.locator(`[data-request-id="${id(0)}"]`).waitFor();
             await page.waitForFunction(() => {
