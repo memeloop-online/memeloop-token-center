@@ -1,12 +1,13 @@
 import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import { createRoot } from 'react-dom/client';
 import { useLayoutEffect, useState } from 'react';
-import { I18nProvider } from '../../src/i18n';
+import { I18nProvider, useI18n } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system';
 import { AppShell } from '../../src/app/AppShell';
 import { AuthorizationCodeConnection } from '../../src/operator/AuthorizationCodeConnection';
 import { TransportProxyGroups } from '../../src/operator/TransportProxyGroupManager';
 import { ProvidersPage } from '../../src/operator/pages/ManagementPages';
+import { PluginUpstreamAccountResetSettings } from '../../src/operator/pluginContributions';
 import type { ProviderType, UpstreamAccount } from '../../src/types';
 import '../../src/styles.css';
 import '../../src/theme.css';
@@ -40,11 +41,15 @@ function Fixture() {
   return <main style={{ maxWidth: 720, margin: 'auto', padding: 16 }}><button onClick={() => setTenant('fixture-b')}>Switch scope</button><output data-testid="account-reads">{reads}</output>{new URLSearchParams(location.search).has('groups') ? <TransportProxyGroups token="fixture-token" tenant={tenant} accounts={[]} onChanged={async () => {}} onNavigate={() => {}}>{connection}</TransportProxyGroups> : connection}</main>;
 }
 function ScopedProvidersFixture() {
+  const { locale } = useI18n();
   const [tenant, setTenant] = useState('fixture-a');
   const [token, setToken] = useState('fixture-token');
   useLayoutEffect(() => activateOperatorFixtureSession(token), [token]);
   const [writeTenant, setWriteTenant] = useState<string>();
-  const content = <><button onClick={() => setTenant(current => current === 'fixture-a' ? 'fixture-b' : 'fixture-a')}>Switch tenant</button><button onClick={() => setToken('next-fixture-token')}>Switch credential</button><button onClick={() => setWriteTenant(current => current ? undefined : 'fixture-b')}>Switch write tenant</button><ProvidersPage token={token} tenant={tenant} writeTenant={writeTenant} /></>;
+  const content = <><button onClick={() => setTenant(current => current === 'fixture-a' ? 'fixture-b' : 'fixture-a')}>Switch tenant</button><button onClick={() => setToken('next-fixture-token')}>Switch credential</button><button onClick={() => setWriteTenant(current => current ? undefined : 'fixture-b')}>Switch write tenant</button><ProvidersPage token={token} tenant={tenant} writeTenant={writeTenant}
+    renderResetSettings={(account, snapshot) => <PluginUpstreamAccountResetSettings contributions={[]} token={token}
+      accountId={account.id} accountName={account.name} provider={account.driver} tenant={account.tenant_external_id ?? tenant}
+      quotaSnapshot={snapshot} locale={locale} onNavigate={() => { throw new Error('Unexpected navigation'); }} />} /></>;
   return new URLSearchParams(location.search).has('app-shell') ? <AppShell surface="operator" route="providers" onNavigate={() => {}}>{content}</AppShell> : content;
 }
 const params = new URLSearchParams(location.search);
