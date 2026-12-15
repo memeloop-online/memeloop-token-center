@@ -544,12 +544,27 @@ pub(super) async fn capture_identity_in_transaction(
     identity: &crate::request_history::HistoryIdentity,
     revision: i64,
 ) -> Result<(), AppError> {
-    let changed = sqlx::query("INSERT INTO request_history_identities (source,request_id,tenant_id,key_id,created_at,head_revision) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(source,request_id) DO UPDATE SET head_revision=CASE WHEN excluded.head_revision>request_history_identities.head_revision THEN excluded.head_revision ELSE request_history_identities.head_revision END WHERE request_history_identities.tenant_id=excluded.tenant_id AND request_history_identities.key_id=excluded.key_id AND request_history_identities.created_at=excluded.created_at")
-        .bind(&identity.source).bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string()).bind(identity.created_at).bind(revision).execute(&mut **transaction).await?;
+    let changed = sqlx::query(sqlx::AssertSqlSafe(identity_upsert_sql(
+        "VALUES ($1,$2,$3,$4,$5,$6)",
+    )))
+    .bind(&identity.source)
+    .bind(identity.request_id.to_string())
+    .bind(identity.tenant_id.to_string())
+    .bind(identity.key_id.to_string())
+    .bind(identity.created_at)
+    .bind(revision)
+    .execute(&mut **transaction)
+    .await?;
     if changed.rows_affected() != 1 {
         return Err(AppError::storage("history_identity_changed"));
     }
     Ok(())
+}
+
+fn identity_upsert_sql(rows: &str) -> String {
+    format!(
+        "INSERT INTO request_history_identities (source,request_id,tenant_id,key_id,created_at,head_revision) {rows} ON CONFLICT(source,request_id) DO UPDATE SET head_revision=CASE WHEN excluded.head_revision>request_history_identities.head_revision THEN excluded.head_revision ELSE request_history_identities.head_revision END WHERE request_history_identities.tenant_id=excluded.tenant_id AND request_history_identities.key_id=excluded.key_id AND request_history_identities.created_at=excluded.created_at"
+    )
 }
 
 async fn insert_envelope_in_transaction(
@@ -582,12 +597,16 @@ async fn insert_envelope_in_transaction(
 // Compare the exact stored bytes, matching the former Rust String equality.
 // A successful capture sends only CommandComplete, never the snapshot body.
 fn immutable_envelope_upsert_sql(postgres: bool) -> String {
+    immutable_envelope_upsert_from(postgres, "VALUES ($1,$2,$3,$4,$5,$6,$7)")
+}
+
+fn immutable_envelope_upsert_from(postgres: bool, rows: &str) -> String {
     let collation = if postgres { "\"C\"" } else { "BINARY" };
     let equal = ["source", "request_id", "tenant_id", "key_id", "snapshot"]
         .map(|field| format!("request_history_immutable_outbox.{field} COLLATE {collation} = excluded.{field} COLLATE {collation}"))
         .join(" AND ");
     format!(
-        "INSERT INTO request_history_immutable_outbox (revision,source,request_id,tenant_id,key_id,created_at,snapshot) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(revision) DO UPDATE SET snapshot=request_history_immutable_outbox.snapshot WHERE {equal} AND request_history_immutable_outbox.created_at=excluded.created_at"
+        "INSERT INTO request_history_immutable_outbox (revision,source,request_id,tenant_id,key_id,created_at,snapshot) {rows} ON CONFLICT(revision) DO UPDATE SET snapshot=request_history_immutable_outbox.snapshot WHERE {equal} AND request_history_immutable_outbox.created_at=excluded.created_at"
     )
 }
 

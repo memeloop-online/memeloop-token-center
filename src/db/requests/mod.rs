@@ -35,10 +35,10 @@ pub use lifecycle::{
 };
 pub(crate) use lifecycle::{
     ProxyRequestUpstreamAttribution, RequestArchiveAdmission, RequestEventCursor,
-    StartedProxyRequest, SwitchProxyCandidateInput, allocate_request_event_cursor_after_lock,
-    insert_request_started_record_in_transaction, lock_request_event_cursor,
-    publish_request_started_with_obligation_in_transaction, record_request_finished_in_transaction,
-    record_request_finished_with_stats_in_transaction,
+    StartedProxyRequest, SwitchProxyCandidateInput, insert_request_started_record_in_transaction,
+    lock_request_event_cursor, publish_request_started_with_obligation_in_transaction,
+    record_request_finished_in_transaction, record_request_finished_with_stats_in_transaction,
+    request_event_candidate_after_lock,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{
