@@ -276,6 +276,7 @@ async fn assert_network_cancellation(reset_stream: bool, pre_header: bool) {
             .await,
         Err(crate::codex_clients::DispatchError::Capacity)
     ));
+    let cancellation_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     if reset_stream {
         request_stream.send_reset(http2::Reason::CANCEL);
         drop(body);
@@ -300,12 +301,16 @@ async fn assert_network_cancellation(reset_stream: bool, pre_header: bool) {
     )
     .await
     .expect("lifecycle permit must be returned without upstream EOF");
-    let _dispatch = fixture
-        .state
-        .codex_clients
-        .acquire_dispatch(&route, &fixture.state.metrics)
-        .await
-        .expect("dispatch permit must be returned without upstream EOF");
+    let _dispatch = tokio::time::timeout_at(
+        cancellation_deadline,
+        fixture
+            .state
+            .codex_clients
+            .acquire_dispatch(&route, &fixture.state.metrics),
+    )
+    .await
+    .expect("real HTTP/2 cancellation must not wait for a provider timeout")
+    .expect("dispatch permit must be returned without upstream EOF");
     let rows = fixture
         .state
         .db
@@ -389,11 +394,6 @@ async fn real_http2_downstream_reset_and_tcp_close_cancel_once_and_release_permi
     // Ambiguous pre-header upstream reset is covered by codex_wire_delivery;
     // it ends the request rather than manufacturing another cancelable POST.
     for (reset_stream, pre_header) in [(true, false), (false, false), (true, true), (false, true)] {
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            assert_network_cancellation(reset_stream, pre_header),
-        )
-        .await
-        .expect("real HTTP/2 cancellation must not wait for a provider timeout");
+        assert_network_cancellation(reset_stream, pre_header).await;
     }
 }

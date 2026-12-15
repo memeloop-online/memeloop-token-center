@@ -3041,6 +3041,7 @@ async fn gated_completed_sse_upstream_endpoint(
 
 async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usize) {
     tokio::time::timeout(Duration::from_secs(3), async {
+        let mut delay = Duration::from_millis(1);
         loop {
             let rows = fixture
                 .state
@@ -3051,7 +3052,8 @@ async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usiz
             if rows.len() == expected && rows.iter().all(|row| row.completed_at.is_some()) {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(50));
         }
     })
     .await

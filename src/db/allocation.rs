@@ -6,6 +6,13 @@ use uuid::Uuid;
 pub(crate) const HOUR_MS: i64 = 3_600_000;
 pub(crate) const DAY_MS: i64 = 24 * HOUR_MS;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AllocationOutcome {
+    Committed,
+    Conflict,
+    Busy,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AllocationSession<'a> {
     pub key: &'a crate::model::AuthenticatedKey,
@@ -132,7 +139,7 @@ impl Database {
         session: Option<Uuid>,
         selected: (&str, u64),
         now: i64,
-    ) -> Result<bool, AppError> {
+    ) -> Result<AllocationOutcome, AppError> {
         let (account, generation) = selected;
         let mut tx = self.begin_write_transaction().await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
@@ -157,17 +164,17 @@ impl Database {
                         .as_deref()
                         == Some("55P03") =>
                 {
-                    tx.rollback().await?;
-                    return Ok(false);
+                    return Ok(AllocationOutcome::Busy);
                 }
                 Err(error) => return Err(error.into()),
             }
         } else {
             1
         };
+        // Return known conflicts without another await. SQLx rolls back on
+        // drop; waiting for rollback could turn a conflict into a count timeout.
         if changed != 1 {
-            tx.rollback().await?;
-            return Ok(false);
+            return Ok(AllocationOutcome::Conflict);
         }
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             // Both refreshs consume the exact newly inserted reservation in this transaction.
@@ -198,17 +205,15 @@ impl Database {
                 .fetch_one(&mut *tx)
                 .await?;
             if inserted != 1 {
-                tx.rollback().await?;
-                return Ok(false);
+                return Ok(AllocationOutcome::Conflict);
             }
             tx.commit().await?;
-            return Ok(true);
+            return Ok(AllocationOutcome::Committed);
         }
         let inserted=sqlx::query("INSERT INTO group_allocation_reservations(tenant_id,request_id,account_id,session_key,generation,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(tenant_id,request_id) DO NOTHING")
             .bind(tenant.to_string()).bind(request.to_string()).bind(account).bind(session.map(|id|id.to_string()).unwrap_or_default()).bind(generation as i64).bind(now).execute(&mut *tx).await?.rows_affected();
         if inserted != 1 {
-            tx.rollback().await?;
-            return Ok(false);
+            return Ok(AllocationOutcome::Conflict);
         }
         sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests) VALUES($1,$2,$3,1) ON CONFLICT(tenant_id,account_id,hour_bucket) DO UPDATE SET requests=group_allocation_pending.requests+1")
             .bind(tenant.to_string()).bind(account).bind(now/HOUR_MS).execute(&mut *tx).await?;
@@ -217,7 +222,7 @@ impl Database {
                 .bind(tenant.to_string()).bind(session.to_string()).bind(account).bind(generation as i64).bind(now).bind(now+DAY_MS).bind(request.to_string()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(true)
+        Ok(AllocationOutcome::Committed)
     }
 
     /// Bootstrap and refresh from the existing hourly aggregate in the quota worker.
@@ -399,8 +404,8 @@ mod tests {
                     now + index
                 ),
             );
-            let left = left.unwrap();
-            let right = right.unwrap();
+            let left = left.unwrap() == AllocationOutcome::Committed;
+            let right = right.unwrap() == AllocationOutcome::Committed;
             assert_ne!(left, right, "exactly one revision holder reserves first");
             let loser = if left { &second } else { &first };
             let request = if left { right_request } else { left_request };
@@ -423,7 +428,7 @@ mod tests {
                 b + 1,
                 "the second gateway sees the first reservation immediately"
             );
-            assert!(
+            assert_eq!(
                 loser
                     .allocation_reserve(
                         tenant,
@@ -434,7 +439,8 @@ mod tests {
                         now + index
                     )
                     .await
-                    .unwrap()
+                    .unwrap(),
+                AllocationOutcome::Committed
             );
             expected_session_account = if left { "a" } else { "b" };
             assert_eq!(
@@ -480,7 +486,7 @@ mod tests {
         assert_eq!(persisted, (expected_session_account.to_owned(), 1));
         let request = Uuid::now_v7();
         let revision = first.allocation_revision(tenant).await.unwrap();
-        assert!(
+        assert_eq!(
             first
                 .allocation_reserve(
                     tenant,
@@ -491,7 +497,8 @@ mod tests {
                     now + 100
                 )
                 .await
-                .unwrap()
+                .unwrap(),
+            AllocationOutcome::Committed
         );
         sqlx::query("INSERT INTO session_routing_terminals(tenant_id,principal_id,key_id,explicit_session_id,model,protocol,request_id,observed_at,status_code,upstream_account_id,expires_at) VALUES($1,$2,$3,'session','model','openai',$4,$5,200,'b',$6)")
             .bind(tenant.to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(request.to_string()).bind(now+101).bind(now+DAY_MS).execute(&first.pool).await.unwrap();
@@ -631,11 +638,12 @@ mod tests {
         assert!(usage.iter().any(|row| row.requests >= 90));
         if matches!(restarted.backend, DatabaseBackend::PostgreSql) {
             let locked_tenant = Uuid::now_v7();
-            assert!(
+            assert_eq!(
                 restarted
                     .allocation_reserve(locked_tenant, Some(0), Uuid::now_v7(), None, ("a", 1), now)
                     .await
-                    .unwrap()
+                    .unwrap(),
+                AllocationOutcome::Committed
             );
             let mut holder = restarted.begin_write_transaction().await.unwrap();
             sqlx::query(
@@ -646,18 +654,20 @@ mod tests {
             .await
             .unwrap();
             let retry_request = Uuid::now_v7();
-            assert!(
-                !second
-                    .allocation_reserve(locked_tenant, Some(1), retry_request, None, ("b", 1), now)
-                    .await
-                    .unwrap()
-            );
-            holder.rollback().await.unwrap();
-            assert!(
+            assert_eq!(
                 second
                     .allocation_reserve(locked_tenant, Some(1), retry_request, None, ("b", 1), now)
                     .await
-                    .unwrap()
+                    .unwrap(),
+                AllocationOutcome::Busy
+            );
+            holder.rollback().await.unwrap();
+            assert_eq!(
+                second
+                    .allocation_reserve(locked_tenant, Some(1), retry_request, None, ("b", 1), now)
+                    .await
+                    .unwrap(),
+                AllocationOutcome::Committed
             );
             let usage = second
                 .allocation_usage(locked_tenant, &accounts, now)
@@ -668,7 +678,7 @@ mod tests {
         let duplicate_tenant = Uuid::now_v7();
         let duplicate_request = Uuid::now_v7();
         let duplicate_session = Uuid::now_v7();
-        assert!(
+        assert_eq!(
             restarted
                 .allocation_reserve(
                     duplicate_tenant,
@@ -679,11 +689,27 @@ mod tests {
                     now
                 )
                 .await
-                .unwrap()
+                .unwrap(),
+            AllocationOutcome::Committed
+        );
+        assert_eq!(
+            second
+                .allocation_reserve(
+                    duplicate_tenant,
+                    Some(0),
+                    Uuid::now_v7(),
+                    None,
+                    ("b", 1),
+                    now
+                )
+                .await
+                .unwrap(),
+            AllocationOutcome::Conflict,
+            "a stale sessionless revision is not a lock timeout"
         );
         for revision in [Some(1), None] {
-            assert!(
-                !second
+            assert_eq!(
+                second
                     .allocation_reserve(
                         duplicate_tenant,
                         revision,
@@ -693,7 +719,8 @@ mod tests {
                         now + 1
                     )
                     .await
-                    .unwrap()
+                    .unwrap(),
+                AllocationOutcome::Conflict
             );
             assert_eq!(
                 second.allocation_revision(duplicate_tenant).await.unwrap(),
@@ -734,7 +761,7 @@ mod tests {
                     observed
                 ),
             );
-            if matches!(reservation, Ok(true)) {
+            if matches!(reservation, Ok(AllocationOutcome::Committed)) {
                 committed += 1;
             }
             let ledger: i64 = sqlx::query_scalar(

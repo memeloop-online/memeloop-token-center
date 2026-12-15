@@ -23,8 +23,6 @@ use super::limits::{
 use super::proxy_diagnostics;
 
 const CONTROL_BODY_READ_DEADLINE: Duration = Duration::from_secs(60);
-const CONTROL_BODY_PERMIT_WAIT: Duration = Duration::from_secs(1);
-const CONTROL_BODY_READ_CONCURRENCY: usize = 4;
 const DISABLED_BOOTSTRAP_SERVICE_TOKENS: [&str; 2] = [
     "bootstrap-disabled-for-this-role",
     "bootstrap-disabled-for-migration",
@@ -32,9 +30,6 @@ const DISABLED_BOOTSTRAP_SERVICE_TOKENS: [&str; 2] = [
 
 #[cfg(test)]
 mod role_bootstrap_tests;
-
-static CONTROL_BODY_READ_PERMITS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(CONTROL_BODY_READ_CONCURRENCY);
 
 pub(super) async fn authenticate_control_before_body(
     State(state): State<AppState>,
@@ -46,26 +41,7 @@ pub(super) async fn authenticate_control_before_body(
         *request.method(),
         axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
     ) {
-        let _permit = match tokio::time::timeout(
-            CONTROL_BODY_PERMIT_WAIT,
-            CONTROL_BODY_READ_PERMITS.acquire(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => {
-                return Err(AppError::internal(
-                    "auth_authenticate_control_before_body_1",
-                ));
-            }
-            Err(_) => {
-                return Ok(control_body_rejection(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "control_body_capacity_exhausted",
-                    "control request body capacity is exhausted",
-                ));
-            }
-        };
+        let memory = state.proxy_memory_budget.reservation();
         let maximum = match request.uri().path() {
             "/internal/v1/native-oauth-imports/kimi-cohort" => {
                 super::MAX_NATIVE_KIMI_COHORT_REQUEST
@@ -76,14 +52,17 @@ pub(super) async fn authenticate_control_before_body(
             request,
             CONTROL_BODY_READ_DEADLINE,
             maximum,
+            Some(memory.clone()),
         )
         .await
         {
             Ok(request) => request,
-            // The control-plane reader has its own permit, but preserve the
-            // service-capacity classification if that implementation changes.
             Err(crate::gateway_body::GatewayBodyAdmissionError::CapacityExhausted) => {
-                return Err(AppError::capacity_error("control_request_body_capacity"));
+                return Ok(control_body_rejection(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "control_body_capacity_exhausted",
+                    "control request body capacity is exhausted",
+                ));
             }
             Err(crate::gateway_body::GatewayBodyAdmissionError::RequestSpoolUnavailable) => {
                 return Err(AppError::capacity_error("request_spool_unavailable"));
@@ -102,12 +81,10 @@ pub(super) async fn authenticate_control_before_body(
                 return Ok(classified_body_rejection(rejection));
             }
         };
-        // Keep the permit through parsing and handler execution. Releasing it
-        // immediately after buffering would still allow many maximum-sized
-        // JSON values to be parsed and retained concurrently.
-        return Ok(normalize_control_extractor_rejection(
-            next.run(request).await,
-        ));
+        // Extractors can drop the request while the handler still owns parsed JSON.
+        let response = next.run(request).await;
+        drop(memory);
+        return Ok(normalize_control_extractor_rejection(response));
     }
     Ok(normalize_control_extractor_rejection(
         next.run(request).await,
@@ -469,12 +446,11 @@ pub(super) async fn admit_cloud_webhook_before_body(
         request,
         CLOUD_WEBHOOK_BODY_READ_DEADLINE,
         MAX_CLOUD_WEBHOOK_BODY,
+        None,
     )
     .await
     {
         Ok(request) => request,
-        // This path has an independent webhook permit. See the same note on
-        // the control-plane reader above.
         Err(crate::gateway_body::GatewayBodyAdmissionError::CapacityExhausted) => {
             return Err(AppError::capacity_error("cloud_webhook_body_capacity"));
         }
