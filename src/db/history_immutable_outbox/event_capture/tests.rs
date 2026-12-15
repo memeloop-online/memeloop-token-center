@@ -22,7 +22,7 @@ fn draft(now: i64) -> EventDraft {
 
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
-async fn postgres_event_capture_retries_locator_and_preserves_exact_revision_bytes() {
+async fn postgres_event_partition_locks_retry_locator_and_preserve_exact_revision_bytes() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let db = Database::connect(isolated.url()).await.unwrap();
