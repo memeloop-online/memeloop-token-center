@@ -7,6 +7,7 @@ import test from 'node:test';
 
 import { chromium, type Page } from 'playwright';
 import { createServer } from 'vite';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const artifactRoot = join(webRoot, 'e2e-artifacts', 'request-diagnostics');
@@ -92,12 +93,15 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     await stage('wait recorded diagnostics', () => recordedDiagnostics.waitFor({ state: 'visible', timeout: stepTimeout }), history, current);
     await stage('wait historical diagnostics', () => historicalGapDiagnostics.waitFor({ state: 'visible', timeout: stepTimeout }), history, current);
 
-    const recordedRow = page.locator('tbody tr').filter({ has: page.locator(`code[title="${requestId}"]`) });
+    const table = fixture.locator('.request-table');
+    const recordedRow = table.locator(`tr[data-request-id="${requestId}"]`);
+    const gapRow = table.locator('tr[data-request-id="3d9f7abc-b767-4668-a8d1-baa042ea1df2"]');
     assert.equal(await stage('count recorded request row', () => recordedRow.count(), history, current), 1);
     const tableId = recordedRow.locator('.request-id-control.compact code');
     assert.equal(await stage('read table request ID title', () => tableId.getAttribute('title'), history, current), requestId);
     assert.equal(await stage('read table request ID', () => tableId.textContent(), history, current), requestId);
     assert.match(await stage('read recorded cache split', () => recordedRow.locator('.request-token-cell .request-value-info').getAttribute('aria-label'), history, current) ?? '', /Cache read 40.*Cache write 20/);
+    assert.match(await recordedRow.locator('.request-status-cause').textContent() ?? '', /The upstream connection was reset/);
     const recordedText = await stage('read recorded diagnostics', () => recorded.textContent(), history, current) ?? '';
     assert.match(recordedText, /The upstream connection was reset/, 'the recorded terminal cause takes precedence over a legacy error code');
     assert.match(recordedText, /Production Codex/);
@@ -142,7 +146,6 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
       assert.doesNotMatch(tooltipText, /http_429|Authorization:|Bearer\s|(?:api[_ -]?key|secret|password)\s*[:=]|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/i);
       await page.keyboard.press('Escape');
     }
-    assert.match(await recordedRow.locator('.request-status-cause').textContent() ?? '', /The upstream connection was reset/);
     await recordedDiagnostics.getByRole('button', { name: 'Production Codex · Details', exact: true }).click();
     const metadata = page.locator('.request-metadata-surface');
     await metadata.waitFor({ state: 'visible' });
@@ -171,6 +174,8 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.equal(await recordedDiagnostics.locator('.request-detail-primary .request-token-cell').count(), 1);
     await historicalGapDiagnostics.locator('.request-detail-timing').focus();
     await page.getByRole('tooltip').filter({ hasText: /Received at:.*Completed at: Not recorded.*Duration: Not recorded/ }).waitFor();
+    // Focusing the diagnostics below the list can evict its first rows.
+    await revealWindowedTableRow(table, recordedRow);
     assert.equal(await recordedRow.locator('.request-credential-cell').innerText(), 'Research key');
     assert.equal(await recordedRow.locator('.request-credential-cell').evaluate(cell => cell.nextElementSibling?.classList.contains('request-model-cell')), true, 'the credential alias is adjacent to the model');
     assert.equal(await page.locator('.request-technical-cell, .request-technical-heading, .request-technical-info').count(), 0, 'technical data has no blank column or isolated information icon');
@@ -186,9 +191,14 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.match(await recordedRow.locator('.request-tps-cell').innerText(), /Average TPS\s+—/, 'failed delivery is not compared with successful generation in the list');
     assert.match(await recordedDiagnostics.locator('[data-rate="average"]').innerText(), /Average TPS\s+—/, 'failed delivery has no average throughput in details');
     assert.match(await recordedDiagnostics.locator('[data-rate="generation"]').innerText(), /Generation TPS\s+—/, 'failed delivery has no generation throughput in details');
-    assert.match(await page.locator('tbody tr').nth(1).locator('.request-tps-cell').innerText(), /Average TPS\s+—/, 'missing duration never becomes zero TPS');
-    assert.match(await page.locator('tbody tr').nth(1).locator('.request-token-primary').innerText(), /Uncached input\s*—[\s\S]*Output\s*—/);
-    const runningRow = page.locator('tbody tr').nth(2);
+    assert.match(await recordedRow.locator('[data-rate="generation"]').innerText(), /Generation TPS\s+—/, 'missing generation timing does not borrow the average');
+    await revealWindowedTableRow(table, gapRow);
+    assert.match(await gapRow.locator('.request-tps-cell').innerText(), /Average TPS\s+—/, 'missing duration never becomes zero TPS');
+    assert.match(await gapRow.locator('.request-token-primary').innerText(), /Uncached input\s*—[\s\S]*Output\s*—/);
+    assert.match(await gapRow.locator('.request-token-cell .request-value-info').getAttribute('aria-label') ?? '', /Input tokens: 160.*Output tokens: 32/);
+    assert.equal((await stage('read historical table currency', () => gapRow.locator('.request-cost-cell').textContent(), history, current))?.trim(), '—', 'an explicit historical null currency must not inherit the current credential currency');
+    const runningRow = table.locator('tr[data-request-id="running-request"]');
+    await revealWindowedTableRow(table, runningRow);
     assert.match(await runningRow.locator('.request-token-cell').innerText(), /Running/);
     assert.match(await runningRow.locator('.request-token-cell').innerText(), /Usage pending settlement/);
     await runningRow.locator('.request-token-pending').focus();
@@ -196,20 +206,19 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.doesNotMatch(await runningRow.locator('.request-token-cell').innerText(), /0/, 'unsettled zero-valued counters are not presented as measured usage');
     assert.equal(await runningRow.locator('.request-cost-cell').innerText(), '—');
     assert.match(await runningRow.locator('.request-tps-cell').innerText(), /Average TPS\s+—/);
-    const timedRow = page.locator('tbody tr').nth(3);
+    const timedRow = table.locator('tr[data-request-id="timed-request"]');
+    await revealWindowedTableRow(table, timedRow);
     assert.equal(await timedRow.locator('.request-outcome').getAttribute('data-outcome'), 'completed');
     await timedRow.locator('.request-outcome').focus();
     await page.getByRole('tooltip').filter({ hasText: 'The server recorded a normal finish' }).waitFor();
     assert.match(await timedRow.locator('.request-tps-cell').innerText(), /Generation TPS\s+32/);
     assert.match(await timedRow.locator('.request-tps-cell').innerText(), /Average TPS\s+25\.93/, 'average includes the first-output wait and remains alongside generation throughput');
-    assert.match(await recordedRow.locator('[data-rate="generation"]').innerText(), /Generation TPS\s+—/, 'missing generation timing does not borrow the average');
     assert.match(await historicalGapDiagnostics.locator('[data-rate="average"]').innerText(), /Average TPS\s+—/);
     assert.match(await historicalGapDiagnostics.locator('[data-rate="generation"]').innerText(), /Generation TPS\s+—/);
     await timedRow.locator('[data-rate="generation"]').focus();
     await page.getByRole('tooltip').filter({ hasText: 'Waiting for the upstream to start' }).waitFor();
     assert.match(await page.getByRole('tooltip').filter({ hasText: 'Waiting for the upstream to start' }).innerText(), /234/);
-    assert.match(await page.locator('tbody tr').nth(1).locator('.request-token-cell .request-value-info').getAttribute('aria-label') ?? '', /Input tokens: 160.*Output tokens: 32/);
-    assert.equal((await stage('read historical table currency', () => page!.locator('tbody tr').nth(1).locator('.request-cost-cell').textContent(), history, current))?.trim(), '—', 'an explicit historical null currency must not inherit the current credential currency');
+    await revealWindowedTableRow(table, recordedRow);
 
     assert.equal(await stage('check Clipboard API', () => page!.evaluate(() => typeof navigator.clipboard?.writeText), history, current), 'function', 'the fixture must exercise the browser Clipboard API');
     await stage('click request copy control', () => recordedRow.locator('.request-id-control.compact .copy-control button').click({ timeout: stepTimeout }), history, current);
@@ -273,7 +282,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
         }
         for (const diagnostics of layout.diagnostics) assert.ok(diagnostics.scrollWidth <= diagnostics.clientWidth, `${theme} ${width}px each detail diagnostics surface must remain contained`);
         if (width < 600) {
-          await recordedRow.evaluate((row) => row.scrollIntoView({ block: 'start' }));
+          await table.evaluate((element) => element.scrollIntoView({ block: 'start' }));
           const priority = await recordedRow.evaluate((row) => {
             const boxes = {} as Record<'model' | 'credential' | 'tokens' | 'cost' | 'status' | 'time', { top: number; bottom: number; left: number; right: number; text: string }>;
             // Keep this browser closure self-contained: a named nested function
@@ -322,7 +331,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.doesNotMatch(await ceilingCostTip.innerText(), /cost is 0/);
 
     await page.goto(`${origin}/e2e/fixtures/request-diagnostics.html?usage-basis=not_observed`);
-    const failedUnobservedRow = page.locator('tbody tr').first();
+    const failedUnobservedRow = recordedRow;
     const failedUnobservedDiagnostics = page.locator('[data-fixture-request="recorded"] .request-diagnostics');
     await failedUnobservedDiagnostics.waitFor();
     assert.equal(await failedUnobservedRow.locator('.request-cost-cell').innerText(), '$35.00');
