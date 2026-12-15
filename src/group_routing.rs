@@ -763,6 +763,12 @@ async fn prepare_inner(
                         .filter_map(|item| planned_candidate(&input, &item.directive))
                         .find(|candidate| candidate.health == GroupRoutingHealth::Healthy)
                         .ok_or_else(|| AppError::internal("allocation_healthy_candidate"))?;
+                    // Explicit sessions follow their latest successful terminal.
+                    // History accounts for this request without a provisional
+                    // count. Seed-only callers still need binding renewal.
+                    if session_identity.is_some() && reservation.preferred.is_some() {
+                        return Ok(plan);
+                    }
                     let commit_phase = SnapshotPhase::new(request_id, "group_allocation_commit");
                     // Only a new session needs a durable binding before dispatch.
                     // Otherwise terminal history can supply a missing count. A
