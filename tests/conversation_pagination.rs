@@ -17,6 +17,9 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "support/session_lease.rs"]
+mod session_lease;
+
 const PEPPER: &[u8] = b"conversation paging test pepper is long enough";
 
 struct Fixture {
@@ -955,7 +958,7 @@ async fn logical_session_api_is_stable_key_scoped_and_cursor_paginated() {
         "Codex",
     )
     .await;
-    let (_second_request, second_cluster) = observe_request(
+    let (second_request, second_cluster) = observe_request(
         &fixture.state,
         &fixture.key,
         &json!({"input": [{"role": "user", "content": "unrelated second session"}]}),
@@ -965,6 +968,9 @@ async fn logical_session_api_is_stable_key_scoped_and_cursor_paginated() {
     .await;
     assert_ne!(first_cluster, second_cluster);
 
+    for request in [first_request, second_request] {
+        session_lease::lease_request(&fixture.pool, &fixture.key, request).await;
+    }
     let (status, first_page) = fixture.get("/self/v1/sessions?limit=1").await;
     assert_eq!(status, StatusCode::OK, "{first_page}");
     let cursor = first_page["next_cursor"]

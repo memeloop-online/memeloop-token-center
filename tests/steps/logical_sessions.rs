@@ -11,6 +11,9 @@ use sqlx::AnyPool;
 
 use super::*;
 
+#[path = "../support/session_lease.rs"]
+mod session_lease;
+
 async fn start_postgres_service(world: &mut TokenCenterWorld) {
     let database_url = std::env::var("MTC_TEST_POSTGRES_URL")
         .expect("the @postgres runner requires MTC_TEST_POSTGRES_URL");
@@ -231,21 +234,8 @@ async fn active_request_in_session(
         })
         .await
         .expect("start active logical-session request");
-    // This fixture bypasses the proxy, which normally owns and renews the lease.
     let pool = AnyPool::connect(&state.config.database_url).await.unwrap();
-    let leased = sqlx::query(
-        "UPDATE request_records SET proxy_owner_token = $1, proxy_owner_expires_at = $2
-         WHERE id = $3 AND tenant_id = $4 AND key_id = $5 AND completed_at IS NULL",
-    )
-    .bind(Uuid::now_v7().to_string())
-    .bind(unix_millis() + 300_000)
-    .bind(request_id.to_string())
-    .bind(key.tenant_id.to_string())
-    .bind(key.key_id.to_string())
-    .execute(&pool)
-    .await
-    .expect("lease active logical-session request");
-    assert_eq!(leased.rows_affected(), 1);
+    session_lease::lease_request(&pool, key, request_id).await;
     pool.close().await;
     state
         .db
