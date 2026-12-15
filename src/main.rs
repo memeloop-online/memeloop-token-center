@@ -103,6 +103,9 @@ enum Command {
         manifest_sha256: String,
         #[arg(long)]
         deliver_history: bool,
+        /// Project only the verified request; keep the recorded response gap.
+        #[arg(long, conflicts_with_all = ["deliver_history", "retire_staging_attempt"])]
+        project_session: bool,
         /// Authorize the reaper only for the verified old request attempt.
         #[arg(long, conflicts_with = "deliver_history")]
         retire_staging_attempt: Option<uuid::Uuid>,
@@ -471,6 +474,7 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             manifest,
             manifest_sha256,
             deliver_history,
+            project_session,
             retire_staging_attempt,
         } => {
             use sha2::{Digest, Sha256};
@@ -483,7 +487,16 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
             let (db, archive) = worker::connect_reviewed_session_archive(&config)
                 .await
                 .map_err(|_| "session_body_recovery_initialization_failed")?;
-            if let Some(attempt) = retire_staging_attempt {
+            if project_session {
+                let projected = db
+                    .project_exact_request_copy(&exact)
+                    .await
+                    .map_err(|_| "exact_request_archive_session_failed")?;
+                println!(
+                    "{}",
+                    serde_json::json!({"request_session_readable": projected})
+                );
+            } else if let Some(attempt) = retire_staging_attempt {
                 let owner = memeloop_token_center::archive_staging::ArchiveStagingLeaseOwner::new(
                     "reviewed-request-copy",
                 )

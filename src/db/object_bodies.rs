@@ -32,7 +32,7 @@ pub struct ExactRequestArchiveCopy {
 }
 
 impl ExactRequestArchiveCopy {
-    fn receipt(
+    pub(super) fn receipt(
         &self,
         ack: Option<(
             i64,
@@ -800,6 +800,13 @@ impl Database {
         let Some(marker) = marker else {
             return Ok(false);
         };
+        Self::request_copy_marker_matches(exact, &marker)
+    }
+
+    pub(super) fn request_copy_marker_matches(
+        exact: &ExactRequestArchiveCopy,
+        marker: &str,
+    ) -> Result<bool, AppError> {
         let ack = marker.strip_prefix("verified:").and_then(|encoded| {
             serde_json::from_str::<HistoricalStagingHold>(encoded)
                 .ok()?
@@ -914,7 +921,8 @@ impl Database {
             &snapshot.read_model["archive"],
             &exact.request.object_locator,
             exact.response_gap.as_deref(),
-        ) && self.exact_request_archive_root_is_readable(exact).await?)
+        ) && self.exact_request_archive_root_is_readable(exact).await?
+            && self.request_copy_projection_matches(exact).await?)
     }
 
     pub(crate) async fn reviewed_staging_root_is_readable(
@@ -970,14 +978,12 @@ impl Database {
         revision: i64,
         hash: &str,
     ) -> Result<bool, AppError> {
-        let Some(review) = exact.terminal_review(&exact.request.object_locator) else {
-            return Ok(false);
-        };
         if revision <= 0
             || hash.is_empty()
-            || !self
-                .lock_reviewed_terminal_body(tx, review, unix_millis())
-                .await?
+            || exact
+                .terminal_review(&exact.request.object_locator)
+                .is_none()
+            || !self.lock_projected_request_copy(tx, exact).await?
         {
             return Ok(false);
         }
@@ -990,7 +996,10 @@ impl Database {
             ON r.id=h.request_id AND r.tenant_id=h.tenant_id AND r.key_id=h.key_id AND r.created_at=h.created_at
             WHERE h.source='native' AND h.request_id=$1 AND h.tenant_id=$2 AND h.key_id=$3 AND h.created_at=$4
               AND h.head_revision=$5 AND h.acknowledged_revision=$5 AND h.acknowledged_hash=$6
-              AND r.request_object=$7 AND r.response_object IS NOT DISTINCT FROM $8 {lock}");
+              AND r.request_object=$7 AND r.response_object IS NOT DISTINCT FROM $8
+              AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 299 AND r.error_code IS NULL
+              AND EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=r.id AND l.key_id=r.key_id
+                AND l.tenant_id=r.tenant_id AND l.created_at=r.created_at) {lock}");
         Ok(sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(query))
             .bind(exact.request_id.to_string())
             .bind(exact.tenant_id.to_string())

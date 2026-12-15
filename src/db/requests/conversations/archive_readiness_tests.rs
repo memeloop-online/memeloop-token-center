@@ -3873,7 +3873,7 @@ async fn historical_retirement_waits_for_current_history_on_real_services() {
     historical_session_retirement_case(false).await;
     historical_session_retirement_case(true).await;
     run_postgres(Some("isolated request-only retirement"), |url| async move {
-        exact_request_archive_case(url, false, true, true).await;
+        exact_request_archive_case(url, false, true, true, true).await;
     })
     .await;
 }
@@ -4826,11 +4826,18 @@ async fn exact_request_archive_binding_requires_published_readable_root() {
 
 async fn exact_request_archive_root_contract(url: String) {
     for (competing, terminal) in [(true, false), (false, false), (false, true)] {
-        exact_request_archive_case(url.clone(), competing, terminal, false).await;
+        exact_request_archive_case(url.clone(), competing, terminal, false, false).await;
     }
+    exact_request_archive_case(url, false, true, false, true).await;
 }
 
-async fn exact_request_archive_case(url: String, competing: bool, terminal: bool, services: bool) {
+async fn exact_request_archive_case(
+    url: String,
+    competing: bool,
+    terminal: bool,
+    services: bool,
+    project: bool,
+) {
     use crate::archive_staging::{
         ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
         ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
@@ -4864,7 +4871,11 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
     else {
         panic!("expected a new legacy staging fixture");
     };
-    let payload = Bytes::from_static(b"complete reviewed request");
+    let payload = if project {
+        Bytes::from_static(br#"{"messages":[{"role":"user","content":"actual reviewed request"}]}"#)
+    } else {
+        Bytes::from_static(b"complete reviewed request")
+    };
     assert!(db.abandon_archive_staging_attempt(&lease).await.unwrap());
     let candidate = archive
         .put_tenant_content(tenant, payload.clone())
@@ -4986,6 +4997,97 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
     );
     assert_eq!(hold.is_some(), !competing);
     assert!(archive.source_object_exists(&old).await.unwrap());
+    if project {
+        if services {
+            let (writer, reader) = crate::request_history::exact_native::fixture_roles(
+                &std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap(),
+                &std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap(),
+            )
+            .await;
+            let identity = crate::request_history::HistoryIdentity {
+                source: "native".into(),
+                tenant_id: tenant,
+                key_id: exact.key_id,
+                request_id: rid,
+                created_at,
+            };
+            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
+                .await
+                .unwrap();
+            exact.expected_history_target = Some(reader.target_identity().await.unwrap());
+            assert!(
+                db.confirm_request_copy_readback(&exact, &reader)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(
+                    "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1"
+                )
+                .bind(&id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+                hold.clone().unwrap()
+            );
+        }
+        let stale = crate::db::ExactRequestArchiveCopy {
+            semantic_snapshot_sha256: Some("0".repeat(64)),
+            ..exact.clone()
+        };
+        assert!(!db.project_exact_request_copy(&stale).await.unwrap());
+        sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,terminal_lease_expires_at=$2 WHERE request_id=$3")
+            .bind(owner.to_string()).bind(i64::MAX).bind(&id).execute(&db.pool).await.unwrap();
+        assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+        sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at=1 WHERE request_id=$1")
+            .bind(&id).execute(&db.pool).await.unwrap();
+        assert!(db.project_exact_request_copy(&exact).await.unwrap());
+        assert!(db.project_exact_request_copy(&exact).await.unwrap());
+        assert!(!db.project_exact_request_copy(&stale).await.unwrap());
+        let row = sqlx::query("SELECT c.semantic_snapshot_json, c.attempts, o.leaf_node_hash,
+                    r.response_object, r.request_object FROM conversation_projection_outbox c
+                    JOIN conversation_observations o ON o.request_id=c.request_id
+                    JOIN request_records r ON r.id=c.request_id WHERE c.request_id=$1
+                    AND c.projected_at IS NOT NULL AND c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL")
+            .bind(&id).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(row.get::<String, _>("response_object"), gap);
+        assert_eq!(
+            row.get::<String, _>("request_object"),
+            candidate.object_locator
+        );
+        assert_eq!(row.get::<i64, _>("attempts"), 8);
+        let receipt: serde_json::Value =
+            serde_json::from_str(&row.get::<String, _>("semantic_snapshot_json")).unwrap();
+        assert!(receipt.get("semantic_coverage_pending").is_none());
+        let partial = &receipt["request_only_session_v1"];
+        assert_eq!(partial["leaf"], row.get::<String, _>("leaf_node_hash"));
+        let page = archive
+            .read_semantic_view_page(
+                tenant,
+                rid,
+                partial["publication"]["revision"].as_u64().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.instances.len(), 1);
+        assert!(!page.coverage.observed_terminal);
+        assert!(
+            page.coverage
+                .gaps
+                .iter()
+                .any(|gap| gap == "response_missing")
+        );
+        assert!(
+            archive
+                .raw_capture_reference(tenant, rid, "response")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(archive.source_object_exists(&old).await.unwrap());
+    }
     if services {
         let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
         let name = std::env::var("MTC_REQUEST_HISTORY_DATABASE").unwrap();
@@ -5143,7 +5245,7 @@ async fn exact_request_archive_case(url: String, competing: bool, terminal: bool
                 .unwrap()
         );
     }
-    if terminal {
+    if terminal && !project {
         let untouched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_projection_outbox
                 WHERE request_id=$1 AND projected_at IS NULL AND attempts=7 AND lease_owner='terminal-v118'
                   AND lease_expires_at=9223372036854775807 AND terminal_lease_owner IS NULL
