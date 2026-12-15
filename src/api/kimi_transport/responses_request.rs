@@ -429,11 +429,11 @@ enum ToolBridgeDisposition {
 fn tool_bridge_disposition(kind: &str) -> ToolBridgeDisposition {
     match kind {
         "function" | "custom" | "namespace" => ToolBridgeDisposition::Translate,
-        // Codex may advertise this Responses host tool even when the current
+        // Codex may advertise these Responses host tools even when the current
         // task does not use it. Chat transports have no equivalent contract,
         // so an unused declaration is left with the Responses host instead of
         // being represented as a function the upstream could falsely invoke.
-        "web_search" => ToolBridgeDisposition::OmitHostManaged,
+        "web_search" | "tool_search" => ToolBridgeDisposition::OmitHostManaged,
         _ => ToolBridgeDisposition::Reject,
     }
 }
@@ -468,6 +468,7 @@ fn input_references_host_tool(request: &Value, kind: &str) -> bool {
                     item_kind == kind
                         || item_kind == call.as_str()
                         || item_kind == call_output.as_str()
+                        || (kind == "tool_search" && item_kind == "tool_search_output")
                 })
         })
     })
@@ -1492,16 +1493,18 @@ mod tests {
     }
 
     #[test]
-    fn unused_host_web_search_is_omitted_while_model_visible_tools_survive() {
+    fn unused_host_search_tools_are_omitted_while_model_visible_tools_survive() {
         let request = json!({
             "input": [
                 {"role":"user","content":"delegate this task"},
                 {"type":"additional_tools","tools":[
+                    {"type":"tool_search"},
                     {"type":"web_search"},
                     {"type":"custom","name":"patch"}
                 ]}
             ],
             "tools": [
+                {"type":"tool_search","execution":"client"},
                 {"type":"web_search"},
                 {"type":"function","name":"lookup","parameters":{"type":"object"}},
                 {"type":"namespace","name":"collaboration","tools":[
@@ -1523,6 +1526,7 @@ mod tests {
             BTreeSet::from(["collaboration__spawn_agent", "lookup", "patch"])
         );
         assert!(!converted.to_string().contains("web_search"));
+        assert!(!converted.to_string().contains("tool_search"));
         assert_eq!(converted["tool_choice"], "auto");
 
         let named_required = convert(&json!({
@@ -1541,8 +1545,12 @@ mod tests {
     }
 
     #[test]
-    fn active_host_web_search_and_other_builtin_tools_fail_closed() {
+    fn active_host_search_tools_and_other_builtin_tools_fail_closed() {
         for request in [
+            json!({"input":"hello","tools":[{"type":"tool_search"}],
+                "tool_choice":{"type":"tool_search"}}),
+            json!({"input":[{"type":"tool_search_output","tools":[]}],
+                "tools":[{"type":"tool_search"}]}),
             json!({"input":"hello","tools":[{"type":"web_search"}],
                 "tool_choice":{"type":"web_search"}}),
             json!({"input":"hello","tools":[{"type":"web_search"}],
