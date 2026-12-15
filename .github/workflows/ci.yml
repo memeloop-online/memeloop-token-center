@@ -831,7 +831,13 @@ jobs:
             shard_args=(${{ matrix.args }})
             # Keep real elapsed-time coverage on release tags and manual runs.
             if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
-              shard_args[-1]+=' and not (test(=api::proxy::tests::responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once) or test(=api::proxy::tests::codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance))'
+              for elapsed_case in \
+                responses_transport::explicit_900_second_timeout_streams_past_600_and_settles_once \
+                codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance \
+                codex_protocol_contract::native_tls_socks_h1_h2_310_seconds_silence_keeps_progress_and_settles_once
+              do
+                shard_args[-1]+=" and not test(=api::proxy::tests::$elapsed_case)"
+              done
             fi
             printf 'nextest filterset: %s\n' "${shard_args[-1]}"
             cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 "${shard_args[@]}"
