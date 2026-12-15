@@ -77,22 +77,46 @@ impl UpstreamSend {
             connect_attempt,
             started: Instant::now(),
         };
-        observation.emit("send_started", None);
+        observation.emit("send_started", None, None, observation.started);
         observation
     }
 
     pub(super) fn headers_available(&self, status: u16) {
-        self.emit("headers_available", Some(status));
+        self.headers_available_with_body_poll(status, None);
     }
 
-    fn emit(&self, phase: &'static str, status: Option<u16>) {
+    pub(super) fn headers_available_with_body_poll(
+        &self,
+        status: u16,
+        final_poll: Option<Instant>,
+    ) {
+        self.emit(
+            "headers_available",
+            Some(status),
+            final_poll,
+            Instant::now(),
+        );
+    }
+
+    fn emit(
+        &self,
+        phase: &'static str,
+        status: Option<u16>,
+        final_poll: Option<Instant>,
+        now: Instant,
+    ) {
+        let poll = final_poll.filter(|at| (self.started..=now).contains(at));
         tracing::info!(
             request_id = %self.context.request_id,
             outbound_attempt = self.outbound_attempt,
             connect_attempt = self.connect_attempt,
             phase,
-            elapsed_ms = self.started.elapsed().as_millis() as u64,
-            request_elapsed_ms = self.context.started.elapsed().as_millis() as u64,
+            elapsed_ms = now.duration_since(self.started).as_millis() as u64,
+            request_elapsed_ms = now.saturating_duration_since(self.context.started).as_millis() as u64,
+            send_to_final_body_poll_ms = poll.map(|at| at.duration_since(self.started).as_millis() as u64),
+            final_body_poll_to_headers_ms = poll.map(|at| now.duration_since(at).as_millis() as u64),
+            body_consumption_scope = poll.map(|_| "transport_body_poll_not_wire_commit"),
+            wire_delivery_state = poll.map(|_| "unknown"),
             status,
             "proxy upstream execute observation"
         );
@@ -245,6 +269,47 @@ mod tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn upstream_send_splits_only_observed_local_handoffs_within_the_attempt() {
+        use std::time::Duration;
+        let writer = Writer::default();
+        let sink = writer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let send = UpstreamSend::start(Context::new(), 1, 1);
+            let headers = send.started + Duration::from_secs(169);
+            let poll = send.started + Duration::from_millis(42);
+            for at in [Some(poll), None, Some(headers + Duration::from_secs(1))] {
+                send.emit("headers_available", Some(200), at, headers);
+            }
+        });
+        let bytes = writer.0.lock().unwrap();
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 4);
+        let fields = &events[1]["fields"];
+        assert_eq!(fields["elapsed_ms"], 169_000);
+        assert_eq!(fields["send_to_final_body_poll_ms"], 42);
+        assert_eq!(fields["final_body_poll_to_headers_ms"], 168_958);
+        assert_eq!(
+            fields["body_consumption_scope"],
+            "transport_body_poll_not_wire_commit"
+        );
+        assert_eq!(fields["wire_delivery_state"], "unknown");
+        for event in [&events[0], &events[2], &events[3]] {
+            let fields = &event["fields"];
+            assert!(fields.get("send_to_final_body_poll_ms").is_none());
+            assert!(fields.get("final_body_poll_to_headers_ms").is_none());
         }
     }
 

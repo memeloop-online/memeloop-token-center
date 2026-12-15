@@ -356,16 +356,47 @@ async fn native_request_991089_tls_encoded_contract() {
                 request.body().unwrap().size_hint().exact(),
                 Some(LENGTH as u64)
             );
-            observed.attach(&mut request);
+            observed.attach_timed(&mut request, LENGTH);
             request
         })
         .await;
     assert_eq!(consumption.bytes(), LENGTH as u64);
     assert!(consumption.polls() > 0);
+    assert!(consumption.final_data_poll().is_some());
     evidence["body_polled_bytes"] = serde_json::json!(consumption.bytes());
     evidence["body_polls"] = serde_json::json!(consumption.polls());
     evidence["body_polling_is_wire_ack"] = serde_json::json!(false);
     crate::http2_upload_tests::native_encoded::emit(evidence);
+}
+
+#[tokio::test]
+async fn timed_body_marks_only_the_final_data_frame_without_waiting_for_eof() {
+    use http_body_util::BodyExt;
+    let frames = [Bytes::from_static(b"ab"), Bytes::from_static(b"c")];
+    let stream = futures_util::stream::iter(frames.map(Ok::<_, std::io::Error>));
+    let mut request = crate::build_codex_http_client()
+        .unwrap()
+        .post("https://example.test/responses")
+        .body(reqwest::Body::wrap_stream(stream))
+        .build()
+        .unwrap();
+    let consumption = BodyConsumption::default();
+    consumption.attach_timed(&mut request, 3);
+    let mut body = request.body_mut().take().unwrap();
+    assert!(consumption.final_data_poll().is_none());
+    assert_eq!(
+        body.frame().await.unwrap().unwrap().into_data().unwrap(),
+        "ab"
+    );
+    assert!(consumption.final_data_poll().is_none());
+    assert_eq!(
+        body.frame().await.unwrap().unwrap().into_data().unwrap(),
+        "c"
+    );
+    let last = consumption.final_data_poll().unwrap();
+    assert_eq!(consumption.bytes(), 3);
+    assert!(body.frame().await.is_none());
+    assert_eq!(consumption.final_data_poll(), Some(last));
 }
 
 #[tokio::test]
@@ -380,7 +411,7 @@ async fn body_observation_preserves_frames_length_and_end_stream_without_claimin
             .unwrap();
         let headers = request.headers().clone();
         let original_end = request.body().unwrap().is_end_stream();
-        consumption.attach(&mut request);
+        consumption.attach_timed(&mut request, payload.len());
         assert_eq!(request.headers(), &headers);
         assert_eq!(
             request.body().unwrap().size_hint().exact(),
@@ -402,6 +433,7 @@ async fn body_observation_preserves_frames_length_and_end_stream_without_claimin
         assert!(body.is_end_stream());
         assert!(consumption.polls() > 0);
         assert_eq!(consumption.bytes(), payload.len() as u64);
+        assert_eq!(consumption.final_data_poll().is_some(), !payload.is_empty());
     }
 }
 
