@@ -41,7 +41,6 @@ enum StreamPoll<T> {
 // five minutes as stalled. Keep a generous margin below that client limit
 // while avoiding a material per-request event rate.
 const CODEX_RESPONSES_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const SESSION_ROUTING_TERMINAL_PUBLISH_TIMEOUT: Duration = Duration::from_millis(250);
 
 async fn poll_upstream_or_downstream_closed<T>(
     body_sender: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
@@ -952,6 +951,8 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             {
                 Some(crate::db::KeyPairSignal::Recovered)
             } else { None };
+            let observed_at = crate::db::unix_millis();
+            let mut routing_terminal_pre_published = false;
             if background_state.db.key_pair_signals_enabled()
                 && let Some(signal) = key_pair_signal
                 && let Some(conversation) = conversation.as_ref()
@@ -963,8 +964,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 let (route_id, account_id) = upstream_attempt.route_assignment();
                 let (account_generation, transport_revision) = upstream_attempt.route_epoch();
                 let database = background_state.routing_persistence_db.clone();
-                let observed_at = crate::db::unix_millis();
-                background_state.routing_persistence.submit(8192, async move {
+                routing_terminal_pre_published = background_state.routing_persistence.submit(8192, async move {
                     database.record_key_pair_terminal(crate::db::KeyPairTerminalInput {
                         key: &key, request_id, explicit_session_id: session.as_deref(),
                         model: &model, protocol: protocol.name(), status_code: classification.status_code,
@@ -978,8 +978,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             let routing_terminal_observed_at = conversation
                 .as_ref()
                 .and_then(|conversation| conversation.hints.session_id.as_ref())
-                .map(|_| crate::db::unix_millis());
-            let routing_terminal_pre_published = routing_terminal_observed_at.is_some();
+                .map(|_| observed_at);
             if let Some(observed_at) = routing_terminal_observed_at
                 && let Some(conversation) = conversation.as_ref()
                 && let Some(session_id) = conversation.hints.session_id.as_deref()
@@ -1000,31 +999,31 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                         observed_at,
                     },
                 );
-                let database = background_state.routing_persistence_db.clone();
-                let key = conversation.key.clone();
-                let session_id = session_id.to_owned();
-                let public_model = public_model.clone();
-                background_state
-                    .routing_persistence
-                    .submit(8192, async move {
-                        let evidence = database.record_session_routing_terminal(
-                            crate::db::SessionRoutingTerminalInput {
-                                key: &key,
-                                request_id,
-                                explicit_session_id: &session_id,
-                                model: &public_model,
-                                protocol: protocol.name(),
-                                status_code: classification.status_code,
-                                error_code: classification.error_code,
-                                model_route_id: Some(model_route_id),
-                                upstream_account_id: Some(upstream_account_id),
-                                observed_at,
-                            },
-                        );
-                        tokio::time::timeout(SESSION_ROUTING_TERMINAL_PUBLISH_TIMEOUT, evidence)
-                            .await
-                            .map_err(|_| AppError::internal("streaming_site_1"))?
-                    });
+                // A key-pair signal already carries the same session terminal.
+                if !routing_terminal_pre_published {
+                    let database = background_state.routing_persistence_db.clone();
+                    let key = conversation.key.clone();
+                    let session_id = session_id.to_owned();
+                    let public_model = public_model.clone();
+                    routing_terminal_pre_published = background_state
+                        .routing_persistence
+                        .submit(8192, async move {
+                            database.record_session_routing_terminal(
+                                crate::db::SessionRoutingTerminalInput {
+                                    key: &key,
+                                    request_id,
+                                    explicit_session_id: &session_id,
+                                    model: &public_model,
+                                    protocol: protocol.name(),
+                                    status_code: classification.status_code,
+                                    error_code: classification.error_code,
+                                    model_route_id: Some(model_route_id),
+                                    upstream_account_id: Some(upstream_account_id),
+                                    observed_at,
+                                },
+                            ).await
+                        });
+                }
             }
             waits.terminal(transport_error.unwrap_or("completed"));
             drop(body_sender);
@@ -1117,7 +1116,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 ),
             )
             .await
-            .unwrap_or(Err(AppError::internal("streaming_site_1")))
+            .unwrap_or(Err(AppError::internal("proxy_lifecycle_deadline_expiry_timeout")))
             {
                 Ok(FinishProxyRequestResult::Finished { .. }) => {
                     deadline_metrics.observe_proxy_lifecycle_deadline(
