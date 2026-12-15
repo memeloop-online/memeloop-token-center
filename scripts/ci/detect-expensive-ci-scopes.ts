@@ -89,7 +89,12 @@ const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
 const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0;
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
-const postgresOpsPr = verifiedPr && paths.every(path => /^ops\/postgres\/[^/]+\.(?:md|sql)$/.test(path));
+const postgresOpsInputs = new Set([
+  'ops/postgres/README.md',
+  'ops/postgres/history-partition-backfill.sql',
+  'ops/postgres/history-partition-indexes.sql',
+]);
+const postgresOpsPr = verifiedPr && paths.every(path => postgresOpsInputs.has(path));
 const memory = eventName === 'push' || fullCoverage || (!postgresOpsPr && paths.some((path) => !memorySafe.test(path)));
 // Both sides of rename/copy records participate, so a move to or from any
 // executable path stays full. Documentation and the browser application have

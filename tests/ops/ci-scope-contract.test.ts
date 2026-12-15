@@ -111,7 +111,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [requestPaths, requestOnly],
       [['src/db/requests/stats.rs'], requestOnly],
       [[leaf, 'src/db/requests/conversations.rs'], full],
-      [[sql, 'ops/postgres/README.md'], staticContractsOnly],
+      [[sql, 'ops/postgres/README.md', 'ops/postgres/history-partition-backfill.sql'], staticContractsOnly],
+      [['ops/postgres/unknown.sql'], full],
+      [[sql, 'ops/postgres/unknown.sql'], full],
+      [['ops/postgres/unknown.md'], full],
       [[sql, 'ops/postgres/driver.ts'], full],
       [[sql, 'migrations/postgres/0001_init.sql'], fullPlugin],
     ];
