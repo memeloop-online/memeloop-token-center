@@ -135,10 +135,15 @@ impl Database {
         // Record the dispatch stage with the claim; rejected claims roll it back.
         // Prune PostgreSQL partitions using the globally unique locator. The
         // locked row supplies the route even after a concurrent reassignment.
-        let partition =
+        let mut partition =
             super::request_partition(&mut *tx, self.backend, &owner.request_id.to_string())
                 .await?
                 .predicate();
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            // Keep the ownership fence in the UPDATE snapshot as well as
+            // supplying a constant for plan-time partition pruning.
+            partition.push_str(" AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)");
+        }
         let lock_query = format!(
             "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
         );
