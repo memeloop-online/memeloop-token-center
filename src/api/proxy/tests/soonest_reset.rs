@@ -810,6 +810,10 @@ async fn remaining_quota_contract(release_http: bool) {
         .fetch_one(&pool)
         .await
         .unwrap();
+        assert_eq!(
+            reserved, 1,
+            "only the first request in an explicit session needs a provisional count"
+        );
         eprintln!(
             "allocation diagnostic reserved={reserved}, high={}, low={}",
             high.received_requests().await.unwrap().len(),
@@ -864,6 +868,28 @@ async fn remaining_quota_contract(release_http: bool) {
         "both choices committed through the allocation path"
     );
     eprintln!("release-http stage=historical-correction high=5 low=1 bindings={bindings}");
+    // The latest successful terminal must sustain affinity independently of
+    // both the original binding and fresh quota evidence.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        responses_transport::wait_for_financial_events(&fixture.state, fixture.key_id, 6),
+    )
+    .await
+    .unwrap();
+    let initial_request = request_ids.lock().unwrap()[0].clone();
+    let expired = sqlx::query(
+        "UPDATE group_allocation_sessions SET expires_at=0 WHERE tenant_id=$1 AND request_id=$2",
+    )
+    .bind(group.tenant_id.to_string())
+    .bind(initial_request)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expired.rows_affected(),
+        1,
+        "reuse must not rewrite the binding"
+    );
     sqlx::query("UPDATE upstream_quota_observations SET valid_until=0")
         .execute(&pool)
         .await
