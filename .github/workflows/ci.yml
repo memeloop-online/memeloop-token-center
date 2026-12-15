@@ -506,18 +506,17 @@ jobs:
           digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
           workflow: publish-examples.yml
       - if: needs.memory-binary.outputs.memory == 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24.18.0
-      - if: needs.memory-binary.outputs.memory == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: memory-binary-${{ github.sha }}
+          name: http-gateway-${{ github.sha }}
           path: ${{ runner.temp }}/release-service-input
       - name: Use the same gateway binary as image publication
         if: needs.memory-binary.outputs.memory == 'true'
+        env:
+          GATEWAY_SHA256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
         run: |
-          node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" "$GITHUB_SHA"
+          cd "$RUNNER_TEMP/release-service-input"
+          printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           echo "MTC_RELEASE_GATEWAY_BINARY=$RUNNER_TEMP/release-service-input/memeloop-token-center" >> "$GITHUB_ENV"
       - name: Build the gateway for test-only changes without a release input
@@ -1111,6 +1110,7 @@ jobs:
     # Run the same fail-closed scope detector here so runner queueing overlaps changes.
     outputs:
       memory: ${{ steps.memory-scope.outputs.memory }}
+      gateway_sha256: ${{ steps.gateway.outputs.sha256 }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -1185,8 +1185,20 @@ jobs:
           "$RUNNER_TEMP/memory-binary"
           "$GITHUB_SHA"
       - name: Normalize exported binary permissions for artifact transport
+        id: gateway
         if: steps.memory-scope.outputs.memory == 'true'
-        run: chmod 0644 "$RUNNER_TEMP/memory-binary/memeloop-token-center"
+        run: |
+          cd "$RUNNER_TEMP/memory-binary"
+          chmod 0644 memeloop-token-center
+          jq -er --arg rev "$GITHUB_SHA" 'select(.revision == $rev) | .files["memeloop-token-center"] | select(test("^[a-f0-9]{64}$")) | "sha256=\(.)"' release-service-input.json >> "$GITHUB_OUTPUT"
+      - name: Export just the gateway for the signed HTTP test
+        if: steps.memory-scope.outputs.memory == 'true'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: http-gateway-${{ github.sha }}
+          path: ${{ runner.temp }}/memory-binary/memeloop-token-center
+          if-no-files-found: error
+          retention-days: 1
       - name: Upload the exact-revision memory acceptance binary
         if: steps.memory-scope.outputs.memory == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
