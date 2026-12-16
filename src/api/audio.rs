@@ -654,7 +654,8 @@ fn upstream_form(
     metadata: &RewrittenAudioMetadata,
     upstream_model: &str,
 ) -> Result<Form, AppError> {
-    let part = Part::bytes(file.bytes.to_vec())
+    let length = file.bytes.len() as u64;
+    let part = Part::stream_with_length(file.bytes, length)
         .file_name("audio.wav")
         .mime_str("audio/wav")
         .map_err(|_| AppError::internal("audio_upstream_form_1"))?;
@@ -903,7 +904,7 @@ async fn finish_audio_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{body::Body, http::Request};
+    use axum::{body::Body, extract::FromRequest, http::Request};
     use rust_decimal::Decimal;
     use tower::ServiceExt;
     use wiremock::{
@@ -1089,7 +1090,8 @@ mod tests {
             .upsert_generation_price(model, "USD", "second", Decimal::new(25, 2))
             .await
             .unwrap();
-        let (boundary, multipart) = multipart_body(model, &wav(16_000, 1, 24_001));
+        let audio = wav(16_000, 1, 24_001);
+        let (boundary, multipart) = multipart_body(model, &audio);
         let response = router_for_role(state.clone(), RuntimeRole::Gateway)
             .oneshot(
                 Request::post("/v1/audio/transcriptions")
@@ -1153,6 +1155,26 @@ mod tests {
                 .windows(b"0.3".len())
                 .any(|window| window == b"0.3")
         );
+        let sent = requests.into_iter().next().unwrap();
+        assert_eq!(
+            sent.headers[header::CONTENT_LENGTH],
+            sent.body.len().to_string()
+        );
+        let request = Request::post("/v1/audio/transcriptions")
+            .header(header::CONTENT_TYPE, &sent.headers[header::CONTENT_TYPE])
+            .body(Body::from(sent.body))
+            .unwrap();
+        let mut fields = Multipart::from_request(request, &()).await.unwrap();
+        let mut files = 0;
+        while let Some(field) = fields.next_field().await.unwrap() {
+            if field.name() == Some("file") {
+                files += 1;
+                assert_eq!(field.file_name(), Some("audio.wav"));
+                assert_eq!(field.content_type(), Some("audio/wav"));
+                assert_eq!(field.bytes().await.unwrap().as_ref(), audio.as_slice());
+            }
+        }
+        assert_eq!(files, 1);
 
         state.persistence.drain_for_test().await;
         let _writers = tokio::time::timeout(
