@@ -1234,6 +1234,49 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
+        Ok(self.extend_archive_lease(lease_owner, request_id).await?)
+    }
+
+    /// Only the periodic heartbeat may defer a contended renewal. The final
+    /// archive transaction locks this very row; cancelling it on a lock timeout
+    /// would roll back the work that the heartbeat is meant to protect.
+    pub(crate) async fn heartbeat_session_body_archive(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        interval: std::time::Duration,
+    ) -> Result<bool, AppError> {
+        match self.extend_archive_lease(lease_owner, request_id).await {
+            Ok(renewed) => return Ok(renewed),
+            Err(sqlx::Error::Database(error))
+                if matches!(self.backend, DatabaseBackend::PostgreSql)
+                    && error.code().as_deref() == Some("55P03") => {}
+            Err(error) => return Err(error.into()),
+        }
+        // A nonlocking snapshot is not a renewal. Continue only if the same
+        // committed owner already has enough time for the next heartbeat.
+        let expiry: Option<i64> = sqlx::query_scalar(
+            "SELECT CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END
+             FROM conversation_projection_outbox WHERE request_id=$1
+             AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner)=$2
+             AND CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END IS NOT NULL",
+        )
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let next =
+            unix_millis().saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
+        let valid = expiry.is_some_and(|until| until > next);
+        tracing::warn!(%request_id, valid, stage="archive_heartbeat_contended", "archive heartbeat could not extend the lease");
+        Ok(valid)
+    }
+
+    async fn extend_archive_lease(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
         let now = unix_millis();
         let updated = sqlx::query(
             "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END, lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $4",
