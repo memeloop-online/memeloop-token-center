@@ -853,7 +853,13 @@ async fn codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_respon
             assert!(!text.contains("final-only-private-marker"));
             assert!(!text.contains("server_is_overloaded"));
         }
-        wait_for_request_settlement(&fixture, 1).await;
+        let receipt = cancellation::assert_single_unknown_receipt(
+            &fixture,
+            i64::from(status),
+            Some(&format!("http_{status}")),
+        )
+        .await;
+        assert_eq!(receipt["terminal_cause"], "upstream_http_status");
         let records = fixture
             .state
             .db
@@ -910,7 +916,9 @@ async fn codex_retry_http_headers_end_delivery_before_delayed_quota_body() {
     assert!(String::from_utf8_lossy(&delivery).contains("response.failed"));
     release.send(()).unwrap();
     server.await.unwrap();
-    wait_for_request_settlement(&fixture, 1).await;
+    let receipt =
+        cancellation::assert_single_unknown_receipt(&fixture, 429, Some("http_429")).await;
+    assert_eq!(receipt["terminal_cause"], "upstream_http_status");
     let records = fixture
         .state
         .db
