@@ -75,27 +75,46 @@ pub(super) fn normalize_codex_multi_agent_v2(
 
     prepare_plaintext_collaboration_tools(request, true)?;
     if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
-        let mut normalized = Vec::with_capacity(input.len());
         let mut needs_readable_task = false;
-        for mut item in input.clone() {
+        // Preserve agent messages on rejection. Ordinary history and tool
+        // results stay in place while we prepare the replacement envelopes.
+        let mut changes = Vec::new();
+        let mut removed = 0;
+        for item in input.iter() {
             if item.get("type").and_then(Value::as_str) == Some("agent_message") {
-                if is_empty_agent_notification(&item) {
+                if is_empty_agent_notification(item) {
+                    changes.push(None);
+                    removed += 1;
                     continue;
                 }
-                needs_readable_task |= rewrite_agent_message(&mut item)?;
-                if item["content"].as_array().is_none_or(Vec::is_empty) {
-                    continue;
+                let mut message = serde_json::json!({"content": item.get("content")});
+                needs_readable_task |= rewrite_agent_message(&mut message)?;
+                if message["content"].as_array().is_none_or(Vec::is_empty) {
+                    changes.push(None);
+                    removed += 1;
+                } else {
+                    needs_readable_task &= !has_readable_user_message(&message);
+                    changes.push(Some(message));
                 }
-            }
-            if needs_readable_task && has_readable_user_message(&item) {
+            } else if needs_readable_task && has_readable_user_message(item) {
                 needs_readable_task = false;
             }
-            normalized.push(item);
         }
-        if (normalized.is_empty() && !input.is_empty()) || needs_readable_task {
+        if (removed > 0 && removed == input.len()) || needs_readable_task {
             return Err(malformed_agent_message());
         }
-        *input = normalized;
+        if !changes.is_empty() {
+            let mut changes = changes.into_iter();
+            input.retain_mut(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("agent_message") {
+                    let Some(Some(message)) = changes.next() else {
+                        return false;
+                    };
+                    *item = message;
+                }
+                true
+            });
+        }
     }
     Ok(())
 }
@@ -630,8 +649,13 @@ mod tests {
             request["input"][2].clone(),
             request["input"][4].clone()
         ]});
+        let output = request["input"][4]["output"].as_str().unwrap().as_ptr();
         normalize_codex_multi_agent_v2(&mut request, true).unwrap();
         assert_eq!(request, expected);
+        assert_eq!(
+            request["input"][2]["output"].as_str().unwrap().as_ptr(),
+            output
+        );
     }
 
     #[test]
