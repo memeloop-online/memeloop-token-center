@@ -2,7 +2,23 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { connectionSchema, isPrivateProxyUrl } from '../src/operator/upstreamConnectionPolicy.js';
-import { canBindTransportGroup, quotaCapabilityFor } from '../src/operator/providerAccountState.js';
+import { accountDetailFromList, canBindTransportGroup, quotaCapabilityFor } from '../src/operator/providerAccountState.js';
+
+test('only the current scoped list may grant group access after an account write', () => {
+  const receipt = { id: 'a', tenant_id: 't', tenant_external_id: 'tenant', credential_generation: 3, updated_at: 10 };
+  const listed = { ...receipt, can_bind_transport_group: true };
+  assert.equal(accountDetailFromList(receipt, [listed], 'tenant'), listed);
+  const newer = { ...listed, updated_at: 11 };
+  assert.equal(accountDetailFromList(receipt, [newer], 'tenant'), newer);
+  const rotated = { ...newer, credential_generation: 4 };
+  assert.equal(accountDetailFromList(listed, [rotated], 'tenant'), rotated);
+  for (const rows of [[], [{ ...listed, id: 'other' }], [{ ...listed, tenant_id: 'other' }],
+    [{ ...listed, tenant_external_id: 'other' }], [{ ...listed, updated_at: 9 }],
+    [{ ...listed, credential_generation: 4 }], [{ ...newer, credential_generation: 2 }],
+    [{ ...listed, can_bind_transport_group: false }]]) {
+    assert.equal(accountDetailFromList(listed, rows, 'tenant').can_bind_transport_group, false);
+  }
+});
 
 test('quota discovery follows provider declarations and excludes pending keys', () => {
   const capabilities = { read: true, reset_credit_expiry: false };

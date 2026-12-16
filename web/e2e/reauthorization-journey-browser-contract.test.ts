@@ -210,7 +210,7 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
         if (failPoll) { failPoll = false; return route.fulfill({ status: 503, json: { error: { message: 'do-not-display-raw-provider-error' } } }); }
         if (pollCount === 2) return route.fulfill({ status: 202, json: { status: 'pending', retry_after_seconds: 10 } });
         account = { ...account, credential_generation: 4, updated_at: 5 };
-        return route.fulfill({ json: account });
+        return route.fulfill({ json: { ...account, can_bind_transport_group: undefined } });
       });
       await page.goto(`${origin}/e2e/fixtures/authorization-code.html?full-page`);
       await editProviderAccount(page, 'reauthorization-fixture');
@@ -288,6 +288,8 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
       await workspace.waitFor({ state: 'detached' });
       await page.getByText(chinese ? '已登录，账号授权已更新。' : 'Signed in. Account authorization updated.', { exact: true }).waitFor();
       await page.locator('.provider-detail-workspace').waitFor();
+      await page.locator('.provider-detail-workspace .network-proxy-policy-workspace').waitFor();
+      assert.equal(await page.locator('.provider-detail-workspace .provider-proxy-value').count(), 0, 'the same-version account listing restores policy access after a receipt without list permissions');
       assert.equal(await page.locator('.provider-directory-row').isVisible(), false);
       for (const width of [390, 1440]) {
         await page.setViewportSize({ width, height: 1000 });

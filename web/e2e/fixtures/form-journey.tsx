@@ -168,7 +168,7 @@ window.fetch = async (input, init) => {
       account.updated_at++;
       return new Response(JSON.stringify(!path.endsWith('/transport-proxy') && !Object.hasOwn(data, 'config')
         ? { id: account.id, name: account.name, updated_at: account.updated_at, tenant_id: account.tenant_id, tenant_external_id: account.tenant_external_id }
-        : account));
+        : { ...account, can_bind_transport_group: undefined }));
     }
     if (!workflows || !['/internal/v1/model-routes', '/internal/v1/model-routes/route-existing'].includes(path) || !['POST', 'PUT'].includes(method)) throw new Error('Mutation outside the explicit local workflow fixture');
     if (window.failNextFormWrite) { window.failNextFormWrite = false; return new Response(JSON.stringify({ error: { message: '模拟保存失败，草稿仍在' } }), { status: 400 }); }
