@@ -286,6 +286,24 @@ async fn verify(config: Config) {
     db.finish_quota_observation(&target, lease, Some(&value), 110)
         .await
         .unwrap();
+    let held = db.hold_group_snapshot_pool_for_tests().await;
+    let mut wrong_provider = candidates.clone();
+    wrong_provider[0].driver = "other".into();
+    let mut valid = Box::pin(db.routing_quota_observations(auth.tenant_id, &candidates, 105));
+    let mut reset = Box::pin(db.routing_quota_observations(auth.tenant_id, &candidates, 190));
+    let mut mismatch =
+        Box::pin(db.routing_quota_observations(auth.tenant_id, &wrong_provider, 105));
+    assert!(futures_util::poll!(&mut valid).is_pending());
+    assert!(futures_util::poll!(&mut reset).is_pending());
+    assert!(futures_util::poll!(&mut mismatch).is_pending());
+    assert_eq!(db.pool.group_reads.quota.lock().unwrap().len(), 1);
+    for connection in held {
+        connection.finish();
+    }
+    let (valid, reset, mismatch) = tokio::join!(valid, reset, mismatch);
+    assert_eq!(valid.unwrap().len(), 1);
+    assert!(reset.unwrap().is_empty());
+    assert!(mismatch.unwrap().is_empty());
     assert_eq!(
         db.routing_quota_observations(auth.tenant_id, &candidates, 105)
             .await

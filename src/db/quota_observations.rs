@@ -6,6 +6,12 @@ use crate::{
 use futures_util::TryStreamExt;
 use std::collections::BTreeMap;
 
+#[derive(Clone, Default)]
+pub(super) struct QuotaBatch {
+    cutoff: i64,
+    rows: std::sync::Arc<[(i64, RoutingQuotaObservation)]>,
+}
+
 impl Database {
     /// Reads configuration window names from persisted account observations.
     pub(crate) async fn quota_window_metadata(
@@ -375,6 +381,64 @@ impl Database {
                 "quota observation candidate limit exceeded".into(),
             ));
         }
+        let mut scope: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.account_id, c.credential_generation, c.transport_revision))
+            .collect();
+        scope.sort_unstable();
+        scope.dedup();
+        let batch = loop {
+            match self
+                .queued_read(&self.pool.group_reads.quota, (tenant_id, scope.clone()))
+                .await?
+            {
+                queued_reads::Read::Query(connection, sender) => {
+                    let batch = self
+                        .read_quota_batch(connection, tenant_id, candidates, now)
+                        .await?;
+                    let _ = sender.send(batch.clone());
+                    break batch;
+                }
+                // A caller with an earlier clock needs rows the SQL cutoff
+                // might already have excluded; use a fresh read in that case.
+                queued_reads::Read::Shared(batch) if batch.cutoff <= now => break batch,
+                queued_reads::Read::Shared(_) => continue,
+            }
+        };
+        for (expires, value) in batch.rows.iter() {
+            if *expires > now
+                && value.observed_at >= 0
+                && value.observed_at <= now
+                && value.valid_until > now
+                && value.windows.len() <= 64
+                && value.windows.iter().all(|window| {
+                    !window.id.is_empty()
+                        && window.id.len() <= 512
+                        && window.remaining_fraction.is_none_or(|fraction| {
+                            fraction.is_finite() && (0.0..=1.0).contains(&fraction)
+                        })
+                        && window.reset_at.is_none_or(|at| at > now)
+                })
+                && candidates.iter().any(|candidate| {
+                    candidate.account_id == value.account_id
+                        && candidate.credential_generation == value.generation
+                        && candidate.transport_revision == value.config_revision
+                        && candidate.driver == value.provider
+                })
+            {
+                output.insert((value.account_id, value.generation), value.clone());
+            }
+        }
+        Ok(output)
+    }
+
+    async fn read_quota_batch(
+        &self,
+        mut connection: request_connection::RequestConnection,
+        tenant_id: Uuid,
+        candidates: &[AuthorizedUpstreamCandidate],
+        now: i64,
+    ) -> Result<QuotaBatch, AppError> {
         let values = (0..candidates.len())
             .map(|index| {
                 format!(
@@ -387,7 +451,7 @@ impl Database {
             .collect::<Vec<_>>()
             .join(",");
         let statement = format!("WITH candidates(account_id,generation,revision) AS (VALUES {values})
-            SELECT DISTINCT q.observation_json FROM candidates c
+            SELECT DISTINCT q.valid_until,q.observation_json FROM candidates c
             JOIN upstream_accounts a ON a.id=c.account_id AND a.tenant_id=$1 AND a.status='active'
                 AND a.credential_generation=c.generation AND a.updated_at=c.revision
             JOIN upstream_quota_observations q ON q.upstream_account_id=a.id AND q.tenant_id=a.tenant_id
@@ -402,7 +466,9 @@ impl Database {
                 .bind(candidate.credential_generation)
                 .bind(candidate.transport_revision);
         }
-        let mut rows = query.fetch(&self.pool);
+        connection.query_phase(true);
+        let mut rows = query.fetch(&mut *connection);
+        let mut observations = Vec::new();
         let mut bytes = 0_usize;
         while let Some(row) = rows.try_next().await? {
             let json: String = row.try_get("observation_json")?;
@@ -422,29 +488,14 @@ impl Database {
             let value: RoutingQuotaObservation = serde_json::from_str(&json).map_err(|_| {
                 AppError::internal("quota_observations_routing_quota_observations_1")
             })?;
-            if value.observed_at >= 0
-                && value.observed_at <= now
-                && value.valid_until > now
-                && value.windows.len() <= 64
-                && value.windows.iter().all(|window| {
-                    !window.id.is_empty()
-                        && window.id.len() <= 512
-                        && window.remaining_fraction.is_none_or(|fraction| {
-                            fraction.is_finite() && (0.0..=1.0).contains(&fraction)
-                        })
-                        && window.reset_at.is_none_or(|at| at > now)
-                })
-                && candidates.iter().any(|candidate| {
-                    candidate.account_id == value.account_id
-                        && candidate.credential_generation == value.generation
-                        && candidate.transport_revision == value.config_revision
-                        && candidate.driver == value.provider
-                })
-            {
-                output.insert((value.account_id, value.generation), value);
-            }
+            observations.push((row.try_get("valid_until")?, value));
         }
-        Ok(output)
+        drop(rows);
+        connection.finish();
+        Ok(QuotaBatch {
+            cutoff: now,
+            rows: observations.into(),
+        })
     }
 }
 
