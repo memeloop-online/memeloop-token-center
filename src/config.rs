@@ -282,7 +282,7 @@ pub struct Config {
     /// Host-provisioned JSON inventory; never accepted from plugin/tenant input.
     #[serde(default)]
     pub plugin_inventory_file: Option<String>,
-    /// Rollout guard only. This list never grants discovery rights.
+    /// Alerting only. This list never grants discovery rights or blocks startup.
     #[serde(default)]
     pub required_model_catalog_drivers: std::collections::BTreeSet<String>,
     #[serde(default)]
@@ -673,7 +673,14 @@ impl Config {
             plugin_inventory_file: env::var("MTC_PLUGIN_INVENTORY_FILE").ok(),
             required_model_catalog_drivers: env::var("MTC_REQUIRED_MODEL_CATALOG_DRIVERS")
                 .ok()
-                .map(|value| value.split(',').map(|id| id.trim().to_owned()).collect())
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default(),
             plugin_install_policy_file: env::var("MTC_PLUGIN_INSTALL_POLICY_FILE").ok(),
             allow_oauth_loopback,

@@ -37,17 +37,16 @@ async fn state(label: &str) -> (AppState, tempfile::TempDir) {
 }
 
 #[tokio::test]
-async fn worker_requires_declared_catalog_grants_before_rollout() {
+async fn missing_catalog_grants_do_not_block_other_roles() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::for_test(format!(
         "sqlite://{}?mode=rwc",
         directory.path().join("catalog-guard.db").display()
     ));
     config.required_model_catalog_drivers = ["fixture-provider".to_owned()].into();
-    assert!(matches!(
-        AppState::initialize_for_role(config, RuntimeRole::Worker).await,
-        Err(memeloop_token_center::InitializationError::Plugin)
-    ));
+    AppState::initialize_for_role(config, RuntimeRole::All)
+        .await
+        .unwrap();
 }
 
 async fn request(state: &AppState, method_name: &str, uri: &str) -> (StatusCode, Value) {

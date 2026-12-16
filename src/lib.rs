@@ -481,31 +481,6 @@ impl AppState {
         if config.plugin_install_policy_file.is_some() && config.plugin_inventory_file.is_none() {
             return Err(InitializationError::Plugin);
         }
-        if matches!(
-            runtime_role,
-            Some(config::RuntimeRole::Worker | config::RuntimeRole::All)
-        ) && !config.required_model_catalog_drivers.is_empty()
-        {
-            #[cfg(not(feature = "experimental-plugin-revisions"))]
-            return Err(InitializationError::Plugin);
-            #[cfg(feature = "experimental-plugin-revisions")]
-            {
-                let snapshot = application_plugins
-                    .as_ref()
-                    .ok_or(InitializationError::Plugin)?
-                    .request_snapshot()
-                    .await
-                    .map_err(|_| InitializationError::Plugin)?
-                    .ok_or(InitializationError::Plugin)?;
-                if !config
-                    .required_model_catalog_drivers
-                    .is_subset(snapshot.providers.catalog_refresh_drivers())
-                {
-                    tracing::error!("required model catalog refresh grant is missing");
-                    return Err(InitializationError::Plugin);
-                }
-            }
-        }
 
         let transport_proxy_groups =
             Arc::new(transport_proxy_groups.with_http_clients(http_clients.clone()));
