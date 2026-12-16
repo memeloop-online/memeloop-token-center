@@ -344,26 +344,29 @@ pub(super) async fn inspect_stream(
                     let evidence = error
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
+                    // Both retry paths must prove that a tool event cannot follow.
+                    // Never wait on a live tail or lose a chunk used to disprove EOF.
+                    let rejected_before_execution = one_complete_event
+                        && if evidence.is_some() {
+                            quota_only_event(event_name, &value, error)
+                        } else {
+                            strict_capacity_event(event_name, &value, error)
+                        }
+                        && match parts.content_length {
+                            Some(length) => length == inspected as u64,
+                            None => match parts.stream.next().now_or_never() {
+                                Some(None) => {
+                                    parts.stream = Box::pin(stream::empty());
+                                    true
+                                }
+                                Some(Some(chunk)) => {
+                                    prefix.push(chunk);
+                                    false
+                                }
+                                None => false,
+                            },
+                        };
                     if let Some((kind, evidence)) = evidence {
-                        // A quota signal is still useful for health when the stream
-                        // contains additional output. Never wait on a live tail or
-                        // lose the chunk used to disprove a terminal rejection.
-                        let rejected_before_execution = one_complete_event
-                            && quota_only_event(event_name, &value, error)
-                            && match parts.content_length {
-                                Some(length) => length == inspected as u64,
-                                None => match parts.stream.next().now_or_never() {
-                                    Some(None) => {
-                                        parts.stream = Box::pin(stream::empty());
-                                        true
-                                    }
-                                    Some(Some(chunk)) => {
-                                        prefix.push(chunk);
-                                        false
-                                    }
-                                    None => false,
-                                },
-                            };
                         preexecution_replay = rejected_before_execution
                             && !evidence.exhausted
                             && strict_preexecution_stream_error(event_name, &value, error);
@@ -373,11 +376,7 @@ pub(super) async fn inspect_stream(
                             rejected_before_execution,
                         });
                     }
-                    preexecution_replay = one_complete_event
-                        && parts
-                            .content_length
-                            .is_none_or(|length| length == inspected as u64)
-                        && strict_capacity_event(event_name, &value, error);
+                    preexecution_replay = rejected_before_execution;
                     break 'read None;
                 }
                 _ => break 'read None,
@@ -1019,60 +1018,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_followed_by_tool_output_never_authorizes_replay() {
-        let rejection = Bytes::from_static(
-            b"data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\n",
-        );
-        let tool = Bytes::from_static(
-            b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
-        );
-        let combined = Bytes::from([&rejection[..], &tool[..]].concat());
-        for (chunks, length, delayed) in [
-            (vec![combined.clone()], None, false),
-            (vec![rejection.clone(), tool.clone()], None, false),
-            (
-                vec![rejection.clone(), tool.clone()],
-                Some(combined.len() as u64),
-                false,
-            ),
-            (vec![rejection.clone(), tool.clone()], None, true),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
+    async fn rejection_followed_by_tool_output_never_authorizes_replay() {
+        for code in ["rate_limit_exceeded", "server_is_overloaded"] {
+            let rejection = Bytes::from(format!(
+                "data: {{\"type\":\"error\",\"error\":{{\"code\":\"{code}\"}}}}\n\n"
+            ));
+            let tool = Bytes::from_static(
+                b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
             );
-            let original = chunks.clone();
-            let response = UpstreamResponse::Prefetched {
-                status: StatusCode::OK,
-                headers,
-                version: http::Version::HTTP_2,
-                content_length: length,
-                stream: Box::pin(stream::iter(chunks.into_iter().enumerate()).then(
-                    move |(index, chunk)| async move {
-                        if delayed && index > 0 {
-                            tokio::task::yield_now().await;
-                        }
-                        Ok(chunk)
-                    },
-                )),
-            };
-            let (response, quota, replay) = classify_stream_quota_with_replay(
-                response,
-                crate::provider::SseFramingLimits::default(),
-                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
-            )
-            .await;
-            assert!(
-                !quota
-                    .expect("retain health evidence")
-                    .rejected_before_execution
-            );
-            assert!(!replay);
-            assert_eq!(
-                response.bytes_stream().collect::<Vec<_>>().await,
-                original.into_iter().map(Ok).collect::<Vec<_>>()
-            );
+            let combined = Bytes::from([&rejection[..], &tool[..]].concat());
+            for (chunks, length, delayed) in [
+                (vec![rejection.clone()], None, false),
+                (vec![rejection.clone()], Some(rejection.len() as u64), false),
+                (vec![combined.clone()], None, false),
+                (vec![rejection.clone(), tool.clone()], None, false),
+                (
+                    vec![rejection.clone(), tool.clone()],
+                    Some(combined.len() as u64),
+                    false,
+                ),
+                (vec![rejection.clone(), tool.clone()], None, true),
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                let original = chunks.clone();
+                let response = UpstreamResponse::Prefetched {
+                    status: StatusCode::OK,
+                    headers,
+                    version: http::Version::HTTP_2,
+                    content_length: length,
+                    stream: Box::pin(stream::iter(chunks.into_iter().enumerate()).then(
+                        move |(index, chunk)| async move {
+                            if delayed && index > 0 {
+                                tokio::task::yield_now().await;
+                            }
+                            Ok(chunk)
+                        },
+                    )),
+                };
+                let (response, quota, replay) = classify_stream_quota_with_replay(
+                    response,
+                    crate::provider::SseFramingLimits::default(),
+                    &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+                )
+                .await;
+                let terminal = original.as_slice() == std::slice::from_ref(&rejection);
+                if code == "rate_limit_exceeded" {
+                    assert_eq!(
+                        quota
+                            .expect("retain health evidence")
+                            .rejected_before_execution,
+                        terminal
+                    );
+                } else {
+                    assert!(quota.is_none());
+                }
+                assert_eq!(replay, terminal, "{code} {original:?}");
+                assert_eq!(
+                    response.bytes_stream().collect::<Vec<_>>().await,
+                    original.into_iter().map(Ok).collect::<Vec<_>>()
+                );
+            }
         }
     }
 
