@@ -763,6 +763,19 @@ enum ArchiveBeforeTerminal {
 }
 
 impl Fixture {
+    async fn wait_for_source_write_failure(
+        &self,
+        baseline: u64,
+    ) -> Result<(), tokio::time::error::Elapsed> {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.state.db.request_source_write_failures_for_test() <= baseline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
     async fn source_capturing(db: &Database, request_id: Uuid) -> bool {
         let capturing: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND state = 'capturing'",
@@ -1794,6 +1807,7 @@ async fn failed_source_metadata_contract(database_url: String) {
             .is_err()
     );
     assert!(fixture.state.proxy_memory_budget.snapshot().0 > 0);
+    let failures = fixture.state.db.request_source_write_failures_for_test();
     store.resume_writes_for_test(fixture.state.archive.clone());
     assert!(source.upload_outcome().await);
     source.release_retained();
@@ -1805,6 +1819,10 @@ async fn failed_source_metadata_contract(database_url: String) {
     })
     .await
     .expect("completed Put releases raw bytes while its metadata retries");
+    fixture
+        .wait_for_source_write_failure(failures)
+        .await
+        .expect("the held archive pool must fail metadata persistence after a successful Put");
     let pending: String =
         sqlx::query_scalar("SELECT state FROM request_archive_spools WHERE request_id = $1")
             .bind(fixture.request_id.to_string())
@@ -1813,7 +1831,11 @@ async fn failed_source_metadata_contract(database_url: String) {
             .unwrap();
     assert_eq!(pending, "capturing");
     drop(held);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Allow this request's actual first backoff (including jitter), then
+    // keep the original five-second budget for the successful write.
+    let first_retry =
+        crate::gateway_body::request_spool::source_retry_delay(fixture.request_id, &mut 0);
+    tokio::time::timeout(first_retry + Duration::from_secs(5), async {
         loop {
             let state: String = sqlx::query_scalar(
                 "SELECT state FROM request_archive_spools WHERE request_id = $1",
@@ -1825,7 +1847,7 @@ async fn failed_source_metadata_contract(database_url: String) {
             if state == "bound" {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1879,11 +1901,9 @@ async fn expired_live_source_writer_contract(database_url: String) {
         tokio::pin!(heartbeat);
         tokio::select! {
             result = &mut heartbeat => panic!("pending source heartbeat unexpectedly ended: {result:?}"),
-            result = tokio::time::timeout(Duration::from_secs(5), async {
-                while fixture.state.db.request_source_write_failures_for_test() == failures {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }) => result.expect("the held archive pool must actually fail a heartbeat"),
+            result = fixture.wait_for_source_write_failure(failures) => {
+                result.expect("the held archive pool must actually fail a heartbeat");
+            }
         }
         assert!(
             !release.is_closed(),
