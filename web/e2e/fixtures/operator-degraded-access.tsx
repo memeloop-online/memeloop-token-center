@@ -17,7 +17,7 @@ import '../../src/app-shell.css';
 // forbidden: the baseline tenant-scope read answers a definitive 403.
 // management-denied: only the tenant-management API answers 403; the
 // baseline tenant-scope read stays healthy.
-type Mode = 'ok' | 'outage' | 'forbidden' | 'management-denied';
+type Mode = 'ok' | 'outage' | 'forbidden' | 'management-denied' | 'expired';
 
 interface TenantRecord {
   external_id: string;
@@ -67,7 +67,8 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.pathname === '/ui-assets/operator-login-mode') return modeUnavailable
     ? Response.json({ unified: false, operator_origin: location.origin }, { status: 503 }) : Response.json({ unified: true, operator_origin: location.origin });
   const method = init?.method ?? 'GET';
-  const browserIdentity = sessionAvailable && !new Headers(init?.headers).has('Authorization') && init?.credentials === 'same-origin';
+  const browserIdentity = sessionAvailable && window.degradedFixture.mode !== 'expired'
+    && !new Headers(init?.headers).has('Authorization') && init?.credentials === 'same-origin';
   if (url.pathname === '/operator/auth/session') {
     window.degradedOidc.sessionRequests += 1;
     const epoch = sessionEpoch();
