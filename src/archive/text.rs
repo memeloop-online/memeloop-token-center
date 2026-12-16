@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use futures_util::StreamExt;
+use object_store::ObjectStore;
 use uuid::Uuid;
 
 use super::{ArchiveDownload, ArchiveStore, CasArchiveObject};
@@ -61,7 +62,19 @@ impl ArchiveStore {
                 "invalid conversation text range".into(),
             ));
         }
-        let mut stream = self.open_tenant_content(tenant_id, object).await?.stream;
+        // This reader always drains the verified stream, even for a small
+        // character slice. The CAS reference supplies both trailer fields;
+        // no suffix request is needed to discover the logical length.
+        let mut stream = if object.object_locator.ends_with(super::compressed::SUFFIX) {
+            object.validate_tenant(tenant_id)?;
+            let digest = blake3::Hash::from_hex(&object.blake3_digest)
+                .map_err(|_| AppError::storage("archive_cas_reference_invalid"))?;
+            let (store, key) = self.resolve_read(&object.object_locator)?;
+            let result = store.get_opts(&key, Default::default()).await?;
+            Self::compressed_candidate(result, object.size_bytes, digest)?.stream
+        } else {
+            self.open_tenant_content(tenant_id, object).await?.stream
+        };
         let mut pending = Vec::new();
         let mut result = String::new();
         let mut chars = 0_u64;

@@ -6,7 +6,7 @@ import type { RequestListResponse } from '../../src/types.js';
 import { baseURL, eventually, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
 import { assertWindowedRequestCount } from '../support/windowed-table.js';
-import { appPreferenceControls, openAppRoute } from './app-route.support.js';
+import { setAppPreference, openAppRoute } from './app-route.support.js';
 import { openIndividualAuthorization } from './form-disclosure.support.js';
 
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
@@ -454,13 +454,13 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await onboarding.getByRole('option', { name: /^OpenAI Codex/ }).click();
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await onboarding.getByLabel('Service provider').click();
   for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await page.keyboard.press('Escape');
-  await appPreferenceControls(page).getByRole('button', { name: '中文', exact: true }).click();
+  await setAppPreference(page, 'zh-CN');
   await onboarding.getByLabel('连接名称').fill('codex-primary');
   assert.equal(await onboarding.getByRole('button', { name: '开始登录', exact: true }).isEnabled(), true, 'Codex supports the server default egress');
   await onboarding.getByRole('checkbox', { name: '使用账号网络代理', exact: true }).check();
@@ -490,7 +490,7 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await assertNotContains(page.locator('body'), '订阅桥接');
   await assertNotContains(page.locator('body'), '插件 OAuth Adapter');
 
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await assertVisible(onboarding.getByRole('heading', { name: 'Add upstream', exact: true }));
   await assertContains(onboarding, 'Connection or credential changes affect model requests using that account.');

@@ -1355,17 +1355,19 @@ mod tests {
 
     #[tokio::test]
     async fn client_cancellation_does_not_abandon_the_admitted_audio_lifecycle() {
-        let upstream = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/v1/audio/transcriptions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(250))
-                    .set_body_json(json!({"text":"completed after disconnect"})),
-            )
-            .expect(1)
-            .mount(&upstream)
-            .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (admitted, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/v1/audio/transcriptions",
+            axum::routing::post(move |_: bytes::Bytes| async move {
+                let (release, cancelled) = tokio::sync::oneshot::channel::<()>();
+                admitted.send(release).unwrap();
+                cancelled.await.unwrap();
+                axum::Json(json!({"text":"completed after disconnect"}))
+            }),
+        );
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (state, _directory) = crate::api::tests::test_state().await;
         let tenant = "audio-cancellation-test";
         let model = "local-asr-cancellation";
@@ -1376,7 +1378,7 @@ mod tests {
                     tenant_external_id: tenant.to_owned(),
                     name: "local-asr-cancellation".to_owned(),
                     driver: "http-json".to_owned(),
-                    config: json!({"base_url":upstream.uri(),"network_scope":"private"}),
+                    config: json!({"base_url":endpoint,"network_scope":"private"}),
                     credential: UpstreamCredential::None,
                     oauth_session_id: None,
                     oauth_driver: None,
@@ -1433,18 +1435,14 @@ mod tests {
             )
             .body(Body::from(multipart))
             .unwrap();
-        let task =
+        let mut task =
             tokio::spawn(router_for_role(state.clone(), RuntimeRole::Gateway).oneshot(request));
 
-        let mut admitted = false;
-        for _ in 0..100 {
-            if !upstream.received_requests().await.unwrap().is_empty() {
-                admitted = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(admitted, "audio request did not reach the delayed upstream");
+        let release = tokio::select! {
+            signal = requests.recv() => signal.expect("audio upstream stopped before admission"),
+            result = &mut task => panic!("audio request returned before release: {}", result.unwrap().unwrap().status()),
+            _ = tokio::time::sleep(Duration::from_secs(15)) => panic!("audio request did not reach the gated upstream"),
+        };
         assert_eq!(
             state
                 .db
@@ -1460,35 +1458,25 @@ mod tests {
 
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
 
-        let mut settled = false;
-        for _ in 0..100 {
-            let snapshot = state.db.key_limit_snapshot(issued.key_id).await.unwrap();
-            if snapshot.concurrency.active == 0 {
-                settled = true;
-                assert_eq!(snapshot.concurrency.remaining, Some(1));
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            settled,
-            "detached audio lifecycle did not settle promptly after cancellation"
-        );
-        let mut resources_released = false;
-        for _ in 0..100 {
-            if state.image_response_permits.available_permits() == 2
-                && state.proxy_memory_budget.snapshot().0 == 0
-            {
-                resources_released = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            resources_released,
-            "detached audio lifecycle retained process resources after terminalization"
-        );
+        let permits = tokio::time::timeout(
+            Duration::from_secs(15),
+            state.image_response_permits.acquire_many(2),
+        )
+        .await
+        .expect("detached audio lifecycle retained media permits")
+        .unwrap();
+        drop(permits);
+        assert_eq!(state.image_response_permits.available_permits(), 2);
+        // Request capture also owns the upload memory independently of media admission.
+        state.persistence.drain_for_test().await;
+        assert_eq!(state.proxy_memory_budget.snapshot().0, 0);
+        assert!(requests.try_recv().is_err(), "duplicate audio request");
+        upstream.abort();
+        let snapshot = state.db.key_limit_snapshot(issued.key_id).await.unwrap();
+        assert_eq!(snapshot.concurrency.active, 0);
+        assert_eq!(snapshot.concurrency.remaining, Some(1));
         let authenticated = state
             .db
             .authenticate_key(&issued.key, state.config.key_pepper.as_bytes())

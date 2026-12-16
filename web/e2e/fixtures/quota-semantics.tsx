@@ -46,6 +46,7 @@ function Preview() {
     <section data-case="kimi-choice"><QuotaSummary snapshot={kimi} /><UpstreamQuotaDetails snapshot={kimi} /></section>
     <section data-case="kimi-other-account"><QuotaSummary snapshot={{ ...kimi, upstream_account_id: 'another-kimi' }} /></section>
     <section data-case="summary"><QuotaSummary snapshot={summarySnapshot} showResetCreditExpiryInTooltip /></section>
+    <section data-case="summary-no-expiry"><QuotaSummary snapshot={{ ...summarySnapshot, capabilities: { ...summarySnapshot.capabilities, reset_credit_expiry: false } }} showResetCreditExpiryInTooltip /></section>
     <section data-case="summary-credit-unknown"><QuotaSummary snapshot={{ ...summarySnapshot, reset_credits: [{ status: 'available', granted_at: now - 60_000, expires_at: null, source: 'codex_reset_credits' }] }} showResetCreditExpiryInTooltip /></section>
     <section data-case="summary-credit-none"><QuotaSummary snapshot={{ ...summarySnapshot, reset_capability: { ...summarySnapshot.reset_capability, available_credits: 0 }, reset_credits: [] }} showResetCreditExpiryInTooltip /></section>
     <section data-case="summary-retained"><QuotaSummary snapshot={retained} refreshFailed /></section>

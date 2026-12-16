@@ -389,6 +389,16 @@ mod exact_read_tests {
         miss_once: AtomicBool,
         fail_once: AtomicBool,
     }
+    impl ArchiveStore {
+        pub(crate) fn counting_body_reads_for_test() -> (Self, impl Fn() -> usize) {
+            let store = Arc::new(ObservedStore::default());
+            let mut archive = super::super::tests::memory_store();
+            archive.inner = store.clone();
+            (archive, move || {
+                std::mem::take(&mut *store.gets.lock().unwrap()).len()
+            })
+        }
+    }
     impl std::fmt::Display for ObservedStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("exact-publication-synthetic-store")
@@ -477,6 +487,19 @@ mod exact_read_tests {
         };
         let first = publish().await.unwrap();
         assert_eq!(counts(), (2, 1));
+        let (text, total) = archive
+            .read_tenant_text_range(tenant, &first, 0..3)
+            .await
+            .unwrap();
+        assert_eq!((text.as_str(), total), ("syn", 14));
+        assert_eq!(counts(), (1, 0));
+        assert!(
+            archive
+                .read_tenant_text_range(Uuid::now_v7(), &first, 0..3)
+                .await
+                .is_err()
+        );
+        assert_eq!(counts(), (0, 0));
         assert_eq!(publish().await.unwrap(), first);
         assert_eq!(counts(), (1, 0));
         store.miss_once.store(true, Ordering::SeqCst);
@@ -497,6 +520,13 @@ mod exact_read_tests {
         let (_, to) = archive.resolve(&first.object_locator).unwrap();
         store.inner.copy(&from, &to).await.unwrap();
         assert_eq!(counts(), (2, 1));
+        assert!(
+            archive
+                .read_tenant_text_range(tenant, &first, 0..3)
+                .await
+                .is_err()
+        );
+        assert_eq!(counts(), (1, 0));
         store.miss_once.store(true, Ordering::SeqCst);
         assert!(publish().await.is_err());
         assert_eq!(counts(), (2, 1));

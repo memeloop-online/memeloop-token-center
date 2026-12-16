@@ -47,7 +47,7 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
   await mkdir(artifacts, { recursive: true });
   const browser = await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1440, height: 1000 } });
     page.setDefaultTimeout(8_000);
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/request-config-settings.html`);
     const runtime = page.locator('.runtime-settings');

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ApiError, apiResponse, apiDiagnosticMessage, registerOperatorSessionWrites, setOperatorSessionWrites } from '../../api';
+import { ApiError, apiResponse, apiDiagnosticMessage, registerOperatorSessionWrites, setOperatorSessionWrites, unregisterOperatorSessionWrites } from '../../api';
 import { loadAllControlPages } from '../../controlListPages';
 import { clearLegacyOperatorCredential, readRememberedOperatorTenant, rememberOperatorTenant, tenantForCredential } from '../../credentialStorage';
 import { useI18n } from '../../i18n';
@@ -85,6 +85,7 @@ export function useOperatorScope() {
   const directoryRecovery = useRef(false);
   const [directoryAttempt] = useState(() => new DirectoryAttemptBridge<PluginManifest[]>());
   const scopeRead = useRef<AbortController | null>(null);
+  const rejectedDuringRead = useRef<string | undefined>(undefined);
   const signOutRead = useRef<AbortController | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [signOutError, setSignOutError] = useState('');
@@ -130,6 +131,7 @@ export function useOperatorScope() {
     scopeRead.current?.abort();
     const controller = new AbortController();
     scopeRead.current = controller;
+    rejectedDuringRead.current = undefined;
     const request = ++sequence.current;
     // Verified-session revalidation keeps the existing directory behavior.
     const initialIdentity = !stateRef.current.validated;
@@ -171,6 +173,11 @@ export function useOperatorScope() {
         }
       }
       if (!owns()) return;
+      // This read may have captured a valid cookie before a later API 401.
+      // Keep waiting writes fenced until a newer read confirms this identity.
+      if (rejectedDuringRead.current === sessionKey) {
+        return await revalidateSession();
+      }
       const tenants = directory ?? [];
       const tenant = !directory && canSelectKnownTenant(stateRef.current)
         ? stateRef.current.tenant
@@ -196,22 +203,30 @@ export function useOperatorScope() {
     } finally { if (scopeRead.current === controller) { scopeRead.current = null; setRevalidating(false); } }
   }
 
+  function revalidateSession(): Promise<void> {
+    const verified = stateRef.current.validated;
+    const pending = refreshTenants(true, true);
+    if (verified) setOperatorSessionWrites(writeOwner.current, undefined, pending);
+    return pending;
+  }
+
   useEffect(() => {
-    registerOperatorSessionWrites(writeOwner.current, t('operator.sessionRevalidating'));
-    clearLegacyOperatorCredential();
-    void refreshTenants();
     // Focus may arrive between pointerdown and click. Keep the sign-in link
     // mounted while checking for a login in another tab.
     const revalidate = () => {
-      if (scopeRead.current || signOutRead.current) return;
-      const verified = stateRef.current.validated;
-      const pending = refreshTenants(true, true);
-      if (verified) setOperatorSessionWrites(writeOwner.current, undefined, pending);
+      if (!scopeRead.current && !signOutRead.current) void revalidateSession();
     };
+    registerOperatorSessionWrites(writeOwner.current, t('operator.sessionRevalidating'), key => {
+      if (!stateRef.current.validated || stateRef.current.sessionKey !== key || signOutRead.current) return;
+      if (scopeRead.current) rejectedDuringRead.current = key;
+      else void revalidateSession();
+    });
+    clearLegacyOperatorCredential();
+    void refreshTenants();
     window.addEventListener('focus', revalidate);
     return () => {
       directoryAttempt.discard();
-      setOperatorSessionWrites(writeOwner.current);
+      unregisterOperatorSessionWrites(writeOwner.current);
       scopeRead.current?.abort();
       signOutRead.current?.abort();
       sequence.current += 1;

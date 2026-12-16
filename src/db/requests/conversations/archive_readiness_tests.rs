@@ -4529,6 +4529,73 @@ async fn exact_prefix_contract(url: String) {
 }
 
 #[tokio::test]
+async fn postgres_archive_heartbeat_defers_only_while_the_committed_lease_covers_the_next_tick() {
+    run_postgres(None, contended_archive_heartbeat_contract).await;
+}
+
+async fn contended_archive_heartbeat_contract(url: String) {
+    let fixture = Fixture::new(url.clone(), true).await;
+    let db = &fixture.state.db;
+    let projector = Database::connect_for_conversation_projector(&url, 2, 2)
+        .await
+        .unwrap();
+    let request = fixture.request_id;
+    let owner = Uuid::now_v7();
+    let period = std::time::Duration::from_secs(30);
+    for (remaining, expected) in [(300_000, true), (15_000, false)] {
+        let until = unix_millis() + remaining;
+        sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL, lease_owner='terminal-v118', lease_expires_at=9223372036854775807, terminal_lease_owner=$1, terminal_lease_expires_at=$2 WHERE request_id=$3")
+                .bind(owner.to_string()).bind(until).bind(request.to_string())
+                .execute(&db.pool).await.unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT request_id FROM conversation_projection_outbox WHERE request_id=$1 FOR UPDATE",
+        )
+        .bind(request.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let actual = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            projector.heartbeat_session_body_archive(owner, request, period),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual, expected);
+        tx.commit().await.unwrap();
+        let unchanged: i64 = sqlx::query_scalar("SELECT terminal_lease_expires_at FROM conversation_projection_outbox WHERE request_id=$1")
+                .bind(request.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(unchanged, until);
+    }
+    assert!(
+        !projector
+            .heartbeat_session_body_archive(Uuid::now_v7(), request, period)
+            .await
+            .unwrap()
+    );
+    assert!(
+        projector
+            .heartbeat_session_body_archive(owner, request, period)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=$1 WHERE request_id=$2")
+        .bind(unix_millis())
+        .bind(request.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        !projector
+            .heartbeat_session_body_archive(owner, request, period)
+            .await
+            .unwrap()
+    );
+    projector.close().await;
+}
+
+#[tokio::test]
 async fn exact_secondary_session_body_claim_rejects_stale_or_concurrent_input() {
     run_sqlite(exact_secondary_claim_contract).await;
     run_postgres(None, exact_secondary_claim_contract).await;

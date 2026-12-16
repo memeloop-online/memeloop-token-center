@@ -83,6 +83,10 @@ pub(super) async fn transport_group_headers(request: Request, next: Next) -> Res
     }
 }
 
+pub(super) fn can_manage_groups(service: &crate::model::AuthenticatedService) -> bool {
+    service.tenant_external_id.is_none() && service.allows("providers:write")
+}
+
 pub(super) async fn transport_group_access(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -93,8 +97,7 @@ pub(super) async fn transport_group_access(
             Ok((
                 StatusCode::OK,
                 json!({
-                    "can_manage": service.tenant_external_id.is_none()
-                        && service.allows("providers:write"),
+                    "can_manage": can_manage_groups(&service),
                 }),
             ))
         }
@@ -312,10 +315,24 @@ pub(super) async fn validate_binding_provider(
         .db
         .upstream_account_with_current_credential(account_id, state.config.key_pepper.as_bytes())
         .await?;
+    validate_binding_credential(state, &account, &credential, flow.as_deref())
+}
+
+pub(super) fn validate_binding_credential(
+    state: &AppState,
+    account: &crate::provider::UpstreamAccountView,
+    credential: &crate::provider::UpstreamCredential,
+    flow: Option<&str>,
+) -> Result<(), AppError> {
+    if account.auth_kind != "oauth" || credential.auth_kind() != "oauth" {
+        return Err(AppError::BadRequest(
+            "provider does not support managed OAuth transport".into(),
+        ));
+    }
     if account.driver == crate::oauth::codex_device::PROVIDER_DRIVER {
         return Ok(());
     }
-    if flow.as_deref() != Some(crate::oauth::authorization_code::FLOW) {
+    if flow != Some(crate::oauth::authorization_code::FLOW) {
         return Err(AppError::BadRequest(
             "provider does not support managed OAuth transport".into(),
         ));
@@ -325,5 +342,5 @@ pub(super) async fn validate_binding_provider(
         .get(&account.driver)
         .and_then(|provider| provider.oauth_adapter.as_ref())
         .ok_or_else(|| AppError::Conflict("OAuth provider contribution is unavailable".into()))?;
-    crate::oauth::authorization_code::validate_installed_contribution(&credential, adapter)
+    crate::oauth::authorization_code::validate_installed_contribution(credential, adapter)
 }

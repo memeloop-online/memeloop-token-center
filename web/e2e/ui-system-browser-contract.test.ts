@@ -6,6 +6,7 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 import { fixtureAssets } from './support/fixture-assets.js';
+import { revealWindowedTableRow } from './support/windowed-table.js';
 
 const routes = [
   { name: 'operator-overview', ready: '.overview-trend-card canvas', surface: '.overview-trend-card', action: '.overview-trend-card [role="tab"][id$="-data-tab"]' },
@@ -164,7 +165,12 @@ test('shared surfaces contain long content and retain keyboard actions across lo
         }
         if (route.name === 'request-diagnostics') {
           assert.equal(await action.textContent(), 'session_'.repeat(40), `${label}: full label retained`);
-          const sessionCell = await page.locator('.request-session-cell').first().evaluate(cell => {
+          // Focusing diagnostics scrolls past the table. Returning to a row can
+          // remount earlier records, so never retarget the first resident trigger.
+          const table = page.locator('.request-table');
+          const recorded = table.locator('tr[data-request-id="5a3bc0cc-8d47-4cee-9b5e-2581f8d99d13"]');
+          await revealWindowedTableRow(table, recorded);
+          const sessionCell = await recorded.locator('.request-session-cell').evaluate(cell => {
             const bounds = cell.getBoundingClientRect();
             return {
               client: cell.clientWidth,
@@ -183,10 +189,10 @@ test('shared surfaces contain long content and retain keyboard actions across lo
             assert.ok(child.left >= sessionCell.left && child.right <= sessionCell.right, `${label}: session child inside its table cell`);
           }
           assert.equal(await page.locator('.request-session-cell details, .request-session-cell summary').count(), 0, `${label}: metadata uses no disclosure triangle`);
-          const metadataToggle = page.getByRole('button', { name: locale === 'en' ? 'Task and agent details' : '任务与代理详情', exact: true }).first();
-          const metadata = page.locator('.request-session-metadata-popover').first();
+          const metadataToggle = recorded.getByRole('button', { name: locale === 'en' ? 'Task and agent details' : '任务与代理详情', exact: true });
+          const metadata = recorded.locator('.request-session-metadata-popover');
           const expectedMetadata = `turn · ${'agent_'.repeat(40)}`;
-          const collapsedHeight = await page.locator('tbody tr').first().evaluate(row => row.getBoundingClientRect().height);
+          const collapsedHeight = await recorded.evaluate(row => row.getBoundingClientRect().height);
           assert.equal(await metadata.count(), 0, `${label}: secondary metadata starts outside the layout`);
           await metadataToggle.focus();
           assert.equal(await metadataToggle.evaluate(element => getComputedStyle(element).outlineStyle !== 'none'), true, `${label}: metadata focus visible`);
@@ -195,7 +201,7 @@ test('shared surfaces contain long content and retain keyboard actions across lo
           assert.equal(await metadataToggle.getAttribute('aria-expanded'), 'true', `${label}: trigger exposes popover state`);
           assert.equal(await metadata.getAttribute('aria-modal'), 'false', `${label}: metadata does not block the request page`);
           assert.equal(await metadata.locator('code').textContent(), expectedMetadata, `${label}: full metadata available without hover`);
-          const openHeight = await page.locator('tbody tr').first().evaluate(row => row.getBoundingClientRect().height);
+          const openHeight = await recorded.evaluate(row => row.getBoundingClientRect().height);
           assert.equal(openHeight, collapsedHeight, `${label}: popover does not expand the row`);
           const metadataBounds = await metadata.evaluate(element => { const bounds = element.getBoundingClientRect(); return { left: bounds.left, right: bounds.right }; });
           assert.ok(metadataBounds.left >= 0 && metadataBounds.right <= width, `${label}: metadata popover fits viewport`);

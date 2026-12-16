@@ -474,6 +474,7 @@ fn validate_provider_config(driver: &str, config: &Value) -> Result<(), AppError
 struct UpstreamAccountReadView {
     #[serde(flatten)]
     account: crate::provider::UpstreamAccountView,
+    can_bind_transport_group: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     oauth_refresh: Option<crate::oauth::OAuthRefreshStatus>,
 }
@@ -486,14 +487,26 @@ pub(in crate::api) async fn list_upstreams(
     let service = require_service(&headers, &state, "providers:read").await?;
     let state = state.pin_application_plugins().await?;
     let tenant = management_tenant(&service, query.tenant_external_id)?;
+    let can_manage_groups = crate::api::transport_proxy_groups::can_manage_groups(&service);
+    let mut bindable = std::collections::HashSet::new();
     let mut values = state
         .db
-        .list_upstream_accounts_page_with_transport(
+        .list_upstream_accounts_with_transport_projection(
             tenant.as_deref(),
             query.before_created_at,
             query.before_id,
             query.limit,
             state.config.key_pepper.as_bytes(),
+            |account, credential, flow| {
+                if can_manage_groups
+                    && crate::api::transport_proxy_groups::validate_binding_credential(
+                        &state, account, credential, flow,
+                    )
+                    .is_ok()
+                {
+                    bindable.insert(account.id);
+                }
+            },
         )
         .await?;
     for account in &mut values {
@@ -526,6 +539,7 @@ pub(in crate::api) async fn list_upstreams(
         values
             .into_iter()
             .map(|account| UpstreamAccountReadView {
+                can_bind_transport_group: bindable.contains(&account.id),
                 oauth_refresh: statuses.remove(&account.id),
                 account,
             })
