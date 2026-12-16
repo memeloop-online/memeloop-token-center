@@ -91,9 +91,9 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.match(job.env!.MTC_FIXTURE_INSTALLER!, /@sha256:[0-9a-f]{64}$/);
   assert.match(job.env!.MTC_FIXTURE_INSTALLER_REVISION!, /^[0-9a-f]{40}$/);
   const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
-  const install = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
+  const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
-  assert.ok(setup >= 0 && install > setup && http > install);
+  assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
   const prepare = read('.github/actions/prepare-signed-host/action.yml');
   assert.match(prepare, /sha256sum --check --strict[\s\S]*crane config[\s\S]*org\.opencontainers\.image\.revision[\s\S]*crane export[\s\S]*--mtc-cosign-runtime-check/);
   const install = read('.github/actions/install-signed-host-fixture/action.yml');
