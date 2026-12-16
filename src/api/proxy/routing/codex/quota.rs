@@ -4,7 +4,7 @@ use crate::{
     db::{SupplierQuotaEvidence, UpstreamFailureKind},
     plugin::provider_forward::{ConcurrencyRefusalMatcher, SupplierErrorEvidence},
 };
-use futures_util::{FutureExt, StreamExt, stream};
+use futures_util::{StreamExt, stream};
 
 const MAX_BODY: usize = 64 * 1024;
 const MAX_CHUNKS: usize = 256;
@@ -345,7 +345,7 @@ pub(super) async fn inspect_stream(
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
                     // Both retry paths must prove that a tool event cannot follow.
-                    // Never wait on a live tail or lose a chunk used to disprove EOF.
+                    // A chunked response can deliver EOF on a later transport poll.
                     let rejected_before_execution = one_complete_event
                         && if evidence.is_some() {
                             quota_only_event(event_name, &value, error)
@@ -354,17 +354,31 @@ pub(super) async fn inspect_stream(
                         }
                         && match parts.content_length {
                             Some(length) => length == inspected as u64,
-                            None => match parts.stream.next().now_or_never() {
-                                Some(None) => {
-                                    parts.stream = Box::pin(stream::empty());
-                                    true
+                            None => {
+                                let tail = tokio::time::timeout(
+                                    upstream_error::MAX_ERROR_WAIT,
+                                    parts.stream.next(),
+                                );
+                                let next = match downstream {
+                                    Some(sender) => tokio::select! {
+                                        biased;
+                                        _ = sender.closed() => break 'read None,
+                                        next = tail => next,
+                                    },
+                                    None => tail.await,
+                                };
+                                match next {
+                                    Ok(None) => {
+                                        parts.stream = Box::pin(stream::empty());
+                                        true
+                                    }
+                                    Ok(Some(chunk)) => {
+                                        prefix.push(chunk);
+                                        false
+                                    }
+                                    Err(_) => false,
                                 }
-                                Some(Some(chunk)) => {
-                                    prefix.push(chunk);
-                                    false
-                                }
-                                None => false,
-                            },
+                            }
                         };
                     if let Some((kind, evidence)) = evidence {
                         preexecution_replay = rejected_before_execution
