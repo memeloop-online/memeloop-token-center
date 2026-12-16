@@ -807,16 +807,18 @@ impl Database {
         exact: &ExactRequestArchiveCopy,
         marker: &str,
     ) -> Result<bool, AppError> {
-        let ack = marker.strip_prefix("verified:").and_then(|encoded| {
-            serde_json::from_str::<HistoricalStagingHold>(encoded)
-                .ok()?
-                .request_copy_v1
-        });
+        let ack = Self::request_copy_marker_ack(marker);
         Ok(marker
             == exact.receipt(
                 ack.as_ref()
                     .map(|a| (a.revision, a.hash.as_str(), &a.target)),
             )?)
+    }
+
+    fn request_copy_marker_ack(marker: &str) -> Option<super::archive_staging::RequestCopyAck> {
+        serde_json::from_str::<HistoricalStagingHold>(marker.strip_prefix("verified:")?)
+            .ok()?
+            .request_copy_v1
     }
 
     /// Only the independently read native head authorizes a request-only hold.
@@ -865,27 +867,68 @@ impl Database {
         }
         let marker = exact.receipt(Some((revision, &hash, &target)))?;
         let id = exact.request_id.to_string();
+        // The reaper takes the attempt lock before checking history. Never wait
+        // for it while holding the authority and native head in reverse order.
+        let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            " FOR UPDATE SKIP LOCKED"
+        } else {
+            ""
+        };
+        let select = format!(
+            "SELECT historical_retirement,state FROM archive_staging_attempts
+             WHERE owner_kind='proxy_request' AND owner_id=$1 AND attempt_id=$1 AND purpose='request'
+               AND backend_identity IS NULL AND bound_locator IS NULL
+               AND historical_retirement IS NOT NULL AND state IN ('cleanup_pending','cleaned'){lock}"
+        );
+        let Some((previous, state)) =
+            sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(select))
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(None);
+        };
+        if previous == marker {
+            tx.commit().await?;
+            return Ok(Some(marker));
+        }
+        let refresh = previous != exact.receipt(None)?;
+        if refresh {
+            let Some(ack) = Self::request_copy_marker_ack(&previous) else {
+                return Ok(None);
+            };
+            if ack.revision <= 0
+                || ack.revision >= revision
+                || ack.hash.len() != 64
+                || !ack.hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || ack.target != target
+                || previous != exact.receipt(Some((ack.revision, &ack.hash, &target)))?
+            {
+                return Ok(None);
+            }
+            // A completed attempt is immutable. Report its actual receipt, not
+            // a synthetic authorization for a later revision.
+            if state == "cleaned" {
+                tx.commit().await?;
+                return Ok(Some(previous));
+            }
+        }
+        let now = super::archive_staging::archive_database_now(&mut tx, self.backend).await?;
+        // Refreshing the same roots does not shorten the two-empty grace
+        // period. Fence expired tokens using the same DB clock as the reaper.
         let changed = sqlx::query(
-            "UPDATE archive_staging_attempts SET historical_retirement=$1,next_cleanup_at=$2,updated_at=$2
+            "UPDATE archive_staging_attempts SET historical_retirement=$1,updated_at=$2,
+               next_cleanup_at=CASE WHEN $5=1 THEN next_cleanup_at ELSE $2 END,
+               lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL
              WHERE owner_kind='proxy_request' AND owner_id=$3 AND attempt_id=$3 AND purpose='request'
                AND backend_identity IS NULL AND bound_locator IS NULL AND state='cleanup_pending'
-               AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL
-               AND historical_retirement=$4 AND empty_observed_at IS NULL")
-            .bind(&marker).bind(unix_millis()).bind(&id).bind(exact.receipt(None)?)
+               AND ((lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL)
+                 OR ($5=1 AND lease_expires_at <= $2))
+               AND historical_retirement=$4 AND ($5=1 OR empty_observed_at IS NULL)")
+            .bind(&marker).bind(now).bind(&id).bind(&previous).bind(i64::from(refresh))
             .execute(&mut *tx).await?.rows_affected();
-        let verified = changed == 1
-            || sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM archive_staging_attempts WHERE attempt_id=$1 AND owner_id=$1
-             AND owner_kind='proxy_request' AND purpose='request' AND backend_identity IS NULL
-             AND historical_retirement=$2 AND state IN ('cleanup_pending','cleaned')",
-            )
-            .bind(id)
-            .bind(&marker)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
         tx.commit().await?;
-        Ok(verified.then_some(marker))
+        Ok((changed == 1).then_some(marker))
     }
 
     async fn request_copy_readable(
