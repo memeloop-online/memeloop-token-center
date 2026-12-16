@@ -23401,6 +23401,10 @@
             "type": "boolean",
             "description": "True only for a global operator viewing a current OAuth or proxied API-key credential supported by the explicit transport operation."
           },
+          "can_bind_transport_group": {
+            "type": "boolean",
+            "description": "Listed accounts only. True when the global operator has providers:write and the current credential and provider support managed transport groups."
+          },
           "import_source_identity_hash": {
             "type": [
               "string",
