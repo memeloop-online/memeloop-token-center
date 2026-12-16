@@ -96,9 +96,17 @@ Then('管理员可以重命名凭据并查看当前限制状态', async function
   const resource = page.locator('.managed-resource').filter({ has: page.locator(`b[title*="${seed.clientKeyId}"]`) });
   await assertContains(resource, 'Browser E2E credential');
 
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
-  const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+  const openCredentialEditor = async () => {
+    await resource.getByRole('button', { name: '更多操作', exact: true }).click();
+    await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+    const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+    // Saving an alias disables the editor and cancels any pending credential read.
+    const original = editor.getByRole('textbox', { name: '凭据原值', exact: true, disabled: false });
+    await assertVisible(original);
+    assert.ok((await original.inputValue()) === seed.clientCredential, 'credential editor loaded the seeded value');
+    return editor;
+  };
+  const editor = await openCredentialEditor();
   await editor.getByRole('textbox', { name: '凭据别名', exact: true }).fill('Browser E2E renamed credential');
   const renameResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/alias`) &&
@@ -127,9 +135,7 @@ Then('管理员可以重命名凭据并查看当前限制状态', async function
   await assertContains(page.locator('.credential-active-editor'), '每日额度');
 
   await page.locator('.create-journey [data-workspace-toggle]').click();
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
-  const restoreEditor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+  const restoreEditor = await openCredentialEditor();
   await restoreEditor.getByRole('textbox', { name: '凭据别名', exact: true }).fill('Browser E2E credential');
   const restoreResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/alias`) &&
@@ -434,6 +440,7 @@ Then('趋势下钻使用 UTC 毫秒完整闭区间', async function (this: Dogfo
   assert.equal(to - from, 3_600_000 - 1, 'hour drilldown must include the complete final millisecond');
 
   await page.getByRole('tab', { name: '总览', exact: true }).click();
+  await assertUsageTotalTokens(page, response);
 });
 
 Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', async function (this: DogfoodWorld) {
@@ -441,13 +448,16 @@ Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', as
   await page.route('**/internal/v1/usage-analysis?**', async (route) => {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(localizationUsageFixture()) });
   });
+  const overview = page.waitForResponse(response => response.url().includes('/internal/v1/usage-analysis?')
+    && new URL(response.url()).searchParams.get('projection') === 'overview');
   await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await assertUsageTotalTokens(page, await overview);
   const exactMetric = (label: string) => metric(page, label).locator('.metric-exact');
   await assertExactText(metric(page, '总词元'), '1万亿');
-  await assertAttribute(exactMetric('总词元'), 'title', '1,000,100,111,227');
+  await assertAttribute(exactMetric('总词元'), 'title', '1,000,100,111,300');
   await assertExactText(metric(page, '生成计费单位'), '1.23万');
   await assertAttribute(exactMetric('生成计费单位'), 'title', '12,345');
-  await assertExactText(metric(page, '缓存词元'), '0');
+  await assertExactText(metric(page, '缓存词元'), '73');
   const costs = page.locator('.usage-cost-lines');
   await assertContains(costs, '¥2.5');
   await assertContains(costs, 'US$1.25');
@@ -476,10 +486,10 @@ Then('英文大数使用紧凑 K、M、B 或 T 且 tooltip 保留精确值并可
   const page = this.requirePage();
   const exactMetric = (label: string) => metric(page, label).locator('.metric-exact');
   await assertExactText(metric(page, 'Total tokens'), '1T');
-  await assertAttribute(exactMetric('Total tokens'), 'title', '1,000,100,111,227');
+  await assertAttribute(exactMetric('Total tokens'), 'title', '1,000,100,111,300');
   await assertExactText(metric(page, 'Generation billing units'), '12.35K');
   await assertAttribute(exactMetric('Generation billing units'), 'title', '12,345');
-  await assertExactText(metric(page, 'Cached tokens'), '0');
+  await assertExactText(metric(page, 'Cached tokens'), '73');
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
   await setAppPreference(page, 'light');
   await assertAttribute(page.locator('html'), 'data-theme', 'light');

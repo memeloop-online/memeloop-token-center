@@ -466,83 +466,8 @@ jobs:
           cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance
           cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback
 
-  signed-release-http:
-    needs: [changes, memory-binary]
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
-    timeout-minutes: 80
-    env:
-      CARGO_BUILD_JOBS: "2"
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
-      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/checkout-plugin-examples
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
-        with:
-          toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
-      - uses: ./.github/actions/prepare-signed-host
-      - name: Install the same fixed signed Soonest Reset fixture
-        uses: ./.github/actions/install-signed-host-fixture
-        with:
-          source: ghcr.io/memeloop-online/mtc-soonest-reset
-          digest: sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d
-          workflow: publish-examples.yml
-      - if: needs.memory-binary.outputs.memory == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: http-gateway-${{ github.sha }}
-          path: ${{ runner.temp }}/release-service-input
-      - name: Use the same gateway binary as image publication
-        if: needs.memory-binary.outputs.memory == 'true'
-        env:
-          GATEWAY_SHA256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
-        run: |
-          cd "$RUNNER_TEMP/release-service-input"
-          printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
-          chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
-          echo "MTC_RELEASE_GATEWAY_BINARY=$RUNNER_TEMP/release-service-input/memeloop-token-center" >> "$GITHUB_ENV"
-      - name: Build the gateway for test-only changes without a release input
-        if: needs.memory-binary.outputs.memory == 'false'
-        run: |
-          test -z "${RUST_MIN_STACK+x}"
-          cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
-          echo "MTC_RELEASE_GATEWAY_BINARY=$GITHUB_WORKSPACE/target/release/memeloop-token-center" >> "$GITHUB_ENV"
-      - name: Verify all eleven remaining-quota requests through release HTTP
-        env:
-          MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
-        run: |
-          set -euo pipefail
-          test -x "${MTC_RELEASE_GATEWAY_BINARY:?}"
-          test -z "${RUST_MIN_STACK+x}"
-          {
-            git rev-parse HEAD
-            echo 'package=ghcr.io/memeloop-online/mtc-soonest-reset@sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d'
-            echo "installer=$MTC_FIXTURE_INSTALLER"
-            sha256sum "$MTC_SOONEST_RESET_PACKAGE/plugin.wasm" "$MTC_RELEASE_GATEWAY_BINARY"
-          } | tee "$RUNNER_TEMP/remaining-quota-release-identity.log"
-          cargo test --locked --all-features --lib --color never -- --ignored --exact api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http --nocapture 2>&1 | tee "$RUNNER_TEMP/remaining-quota-release-http.log"
-          grep -Fx 'test api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http ... ok' "$RUNNER_TEMP/remaining-quota-release-http.log"
-          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/remaining-quota-release-http.log"
-      - name: Retain exact release HTTP and baseline diagnostic evidence
-        if: always()
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: remaining-quota-release-http-${{ github.sha }}
-          path: ${{ runner.temp }}/remaining-quota-*.log
-          if-no-files-found: warn
-          retention-days: 14
-
   signed-host-contracts:
-    needs: changes
+    needs: [changes, memory-binary]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 80
@@ -657,6 +582,51 @@ jobs:
           name: soonest-reset-component-${{ github.sha }}
           path: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset/
           if-no-files-found: error
+          retention-days: 14
+
+      - if: needs.memory-binary.outputs.memory == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: http-gateway-${{ github.sha }}
+          path: ${{ runner.temp }}/release-service-input
+      - name: Use the same gateway binary as image publication
+        if: needs.memory-binary.outputs.memory == 'true'
+        env:
+          GATEWAY_SHA256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP/release-service-input"
+          printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
+          chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
+          echo "MTC_RELEASE_GATEWAY_BINARY=$RUNNER_TEMP/release-service-input/memeloop-token-center" >> "$GITHUB_ENV"
+      - name: Build the gateway for test-only changes without a release input
+        if: needs.memory-binary.outputs.memory == 'false'
+        run: |
+          test -z "${RUST_MIN_STACK+x}"
+          cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
+          echo "MTC_RELEASE_GATEWAY_BINARY=$GITHUB_WORKSPACE/target/release/memeloop-token-center" >> "$GITHUB_ENV"
+      - name: Verify all eleven remaining-quota requests through release HTTP
+        env:
+          MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
+        run: |
+          set -euo pipefail
+          test -x "${MTC_RELEASE_GATEWAY_BINARY:?}"
+          test -z "${RUST_MIN_STACK+x}"
+          {
+            git rev-parse HEAD
+            echo 'package=ghcr.io/memeloop-online/mtc-soonest-reset@sha256:2263b92e28f1677441c8a8b1d19e2611bc66f0d073b3d5785e7d395f6749b06d'
+            echo "installer=$MTC_FIXTURE_INSTALLER"
+            sha256sum "$MTC_SOONEST_RESET_PACKAGE/plugin.wasm" "$MTC_RELEASE_GATEWAY_BINARY"
+          } | tee "$RUNNER_TEMP/remaining-quota-release-identity.log"
+          cargo test --locked --all-features --lib --color never -- --ignored --exact api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http --nocapture 2>&1 | tee "$RUNNER_TEMP/remaining-quota-release-http.log"
+          grep -Fx 'test api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http ... ok' "$RUNNER_TEMP/remaining-quota-release-http.log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/remaining-quota-release-http.log"
+      - name: Retain exact release HTTP and baseline diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: remaining-quota-release-http-${{ github.sha }}
+          path: ${{ runner.temp }}/remaining-quota-*.log
+          if-no-files-found: warn
           retention-days: 14
 
   rust-suite:
@@ -1269,7 +1239,6 @@ jobs:
       (needs.web.result == 'success' || (needs.changes.outputs.web == 'false' && needs.web.result == 'skipped')) &&
       (needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')) &&
       (needs.signed-host-contracts.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-host-contracts.result == 'skipped')) &&
-      (needs.signed-release-http.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-release-http.result == 'skipped')) &&
       (needs.rust-suite.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust-suite.result == 'skipped')) &&
       (needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped'))
     needs:
@@ -1279,7 +1248,6 @@ jobs:
       - web
       - rust
       - signed-host-contracts
-      - signed-release-http
       - rust-suite
       - migration-smoke
       - api-contract
