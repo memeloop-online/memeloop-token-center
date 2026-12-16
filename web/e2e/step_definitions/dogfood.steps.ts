@@ -96,9 +96,17 @@ Then('管理员可以重命名凭据并查看当前限制状态', async function
   const resource = page.locator('.managed-resource').filter({ has: page.locator(`b[title*="${seed.clientKeyId}"]`) });
   await assertContains(resource, 'Browser E2E credential');
 
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
-  const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+  const openCredentialEditor = async () => {
+    await resource.getByRole('button', { name: '更多操作', exact: true }).click();
+    await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+    const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+    // Saving an alias disables the editor and cancels any pending credential read.
+    const original = editor.getByRole('textbox', { name: '凭据原值', exact: true, disabled: false });
+    await assertVisible(original);
+    assert.ok((await original.inputValue()) === seed.clientCredential, 'credential editor loaded the seeded value');
+    return editor;
+  };
+  const editor = await openCredentialEditor();
   await editor.getByRole('textbox', { name: '凭据别名', exact: true }).fill('Browser E2E renamed credential');
   const renameResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/alias`) &&
@@ -127,9 +135,7 @@ Then('管理员可以重命名凭据并查看当前限制状态', async function
   await assertContains(page.locator('.credential-active-editor'), '每日额度');
 
   await page.locator('.create-journey [data-workspace-toggle]').click();
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
-  const restoreEditor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+  const restoreEditor = await openCredentialEditor();
   await restoreEditor.getByRole('textbox', { name: '凭据别名', exact: true }).fill('Browser E2E credential');
   const restoreResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/alias`) &&
