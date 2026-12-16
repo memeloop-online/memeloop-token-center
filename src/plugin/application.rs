@@ -748,6 +748,14 @@ impl ApplicationPlugins {
                 return Ok(current.snapshot.clone());
             }
         }
+        // Warm requests only clone the published snapshot. Keep the database
+        // and revision loader out of the request future even when it is idle.
+        Box::pin(self.cold_request_snapshot()).await
+    }
+
+    async fn cold_request_snapshot(
+        self: &Arc<Self>,
+    ) -> Result<Option<Arc<ApplicationPluginSnapshot>>, AppError> {
         if self.baseline_is_independent().await? {
             return Ok(None);
         }

@@ -10,6 +10,18 @@ use wit_parser::Resolve;
 
 const PROVIDER: &str = "example-oauth-http";
 
+#[test]
+fn published_snapshot_does_not_embed_the_revision_loader() {
+    fn frame<'a, F: std::future::Future>(
+        _: impl FnOnce(&'a Arc<ApplicationPlugins>) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let warm = frame(ApplicationPlugins::request_snapshot);
+    let cold = frame(ApplicationPlugins::cold_request_snapshot);
+    assert!(warm < cold, "snapshot: {warm} bytes; loader: {cold}");
+}
+
 pub(super) fn write_inventory(root: &std::path::Path, second: bool) {
     let package = root.join("example-policy-rewrite");
     std::fs::create_dir_all(&package).unwrap();
