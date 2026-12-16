@@ -5042,6 +5042,42 @@ async fn exact_request_archive_case(
         assert!(!db.project_exact_request_copy(&exact).await.unwrap());
         sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_expires_at=1 WHERE request_id=$1")
             .bind(&id).execute(&db.pool).await.unwrap();
+        if !services {
+            let (_, hints, _) = db.conversation_object_context(rid).await.unwrap();
+            let body = archive
+                .prepare_session_body_with_exact_sources(
+                    Some(db.clone()),
+                    tenant,
+                    rid,
+                    hints,
+                    candidate.object_locator.clone(),
+                    None,
+                    false,
+                    None,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let mut prefix =
+                serde_json::to_value(super::archived_session_snapshot(&body.atoms, &body.nodes))
+                    .unwrap();
+            let update = "UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2";
+            prefix["other_receipt"] = serde_json::json!(true);
+            sqlx::query(update)
+                .bind(prefix.to_string())
+                .bind(&id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+            prefix.as_object_mut().unwrap().remove("other_receipt");
+            sqlx::query(update)
+                .bind(prefix.to_string())
+                .bind(&id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
         assert!(!db.project_exact_request_copy(&stale).await.unwrap());

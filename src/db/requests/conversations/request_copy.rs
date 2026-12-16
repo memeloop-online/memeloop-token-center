@@ -88,12 +88,27 @@ impl Database {
         let owner = Uuid::now_v7();
         let now = unix_millis();
         let mut tx = self.begin_write_transaction().await?;
-        let Some((prior_owner, prior_expiry)) = sqlx::query_as::<_,(Option<String>,Option<i64>)>(
-            "SELECT terminal_lease_owner,terminal_lease_expires_at FROM conversation_projection_outbox
+        let Some((prior_owner, prior_expiry, Some(previous))) = sqlx::query_as::<_,(Option<String>,Option<i64>,Option<String>)>(
+            "SELECT terminal_lease_owner,terminal_lease_expires_at,semantic_snapshot_json FROM conversation_projection_outbox
              WHERE request_id=$1 AND projected_at IS NULL AND (terminal_lease_expires_at<=$2 OR
                (terminal_lease_owner IS NULL AND terminal_lease_expires_at IS NULL))")
             .bind(copy.request_id.to_string()).bind(now).fetch_optional(&mut *tx).await?
         else { return Ok(false) };
+        // A previous worker may have saved the prefix before it stopped. Accept
+        // only the exact prefix rebuilt from the bound request, never a partial
+        // match or a snapshot containing additional receipt fields.
+        use sha2::{Digest, Sha256};
+        let claimed_hash = format!("{:x}", Sha256::digest(previous.as_bytes()));
+        if claimed_hash != review.semantic_snapshot_sha256
+            && serde_json::from_str::<serde_json::Value>(&previous).ok()
+                != Some(
+                    serde_json::to_value(&snapshot)
+                        .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?,
+                )
+        {
+            return Ok(false);
+        }
+        review.semantic_snapshot_sha256 = &claimed_hash;
         review.expected_terminal_lease_owner = prior_owner.as_deref();
         review.expected_terminal_lease_expires_at = prior_expiry;
         if !self
@@ -121,7 +136,7 @@ impl Database {
         let result = self
             .store_reviewed_body(
                 owner,
-                ReviewedSource::Request(copy),
+                ReviewedSource::Request(copy, &claimed_hash),
                 body.atoms,
                 &body.nodes,
                 &body.media,
@@ -219,7 +234,7 @@ impl Database {
         write: &ExactSecondaryWrite<'_>,
     ) -> Result<bool, AppError> {
         use sha2::{Digest, Sha256};
-        let ReviewedSource::Request(copy) = write.source else {
+        let ReviewedSource::Request(copy, claimed_hash) = write.source else {
             return Ok(false);
         };
         let id = copy.request_id.to_string();
@@ -263,9 +278,7 @@ impl Database {
         if !Self::request_copy_marker_matches(copy, &marker)? {
             return Ok(false);
         }
-        if original.is_none_or(|s| {
-            Some(format!("{:x}", Sha256::digest(s.as_bytes()))) != copy.semantic_snapshot_sha256
-        }) {
+        if original.is_none_or(|s| format!("{:x}", Sha256::digest(s.as_bytes())) != claimed_hash) {
             return Ok(false);
         }
         // An older worker may already have acknowledged history before this
