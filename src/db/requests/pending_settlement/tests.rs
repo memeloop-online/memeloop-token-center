@@ -664,7 +664,7 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
     let (_, checkout) = snapshot().await.unwrap().unwrap();
     assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     assert!(
-        db.claim_pending_proxy_settlement_with(&f.owner, -1, 20, None, Some(checkout))
+        db.claim_pending_proxy_settlement_with(&f.owner, -1, 20, None, checkout)
             .await
             .is_err()
     );
@@ -680,7 +680,7 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
         .unwrap();
     let claim = tokio::time::timeout(
         Duration::from_secs(5),
-        db.claim_pending_proxy_settlement_with(&f.owner, 10, 20, None, Some(checkout)),
+        db.claim_pending_proxy_settlement_with(&f.owner, 10, 20, None, checkout),
     )
     .await
     .unwrap()
@@ -699,6 +699,63 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
     );
     assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
     assert_eq!(f.claim().await, claim);
+
+    // Hold the only checkout while readers queue. Cancel the first reader
+    // before SQL and require its replacement to finish all peers without
+    // giving up the connection it will transfer to settlement.
+    let (_, held) = snapshot().await.unwrap().unwrap();
+    let mut cancelled = Box::pin(snapshot());
+    let mut owner = Box::pin(snapshot());
+    let mut follower = Box::pin(snapshot());
+    let mut wrong_key = Box::pin(db.reload_dispatch_snapshot(
+        account.id,
+        revision,
+        generation,
+        b"different dispatch credential key",
+    ));
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    assert!(futures_util::poll!(&mut owner).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    assert!(futures_util::poll!(&mut wrong_key).is_pending());
+    drop(cancelled);
+    assert!(futures_util::poll!(&mut owner).is_pending());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    assert!(futures_util::poll!(&mut wrong_key).is_pending());
+    let mut stale_revision =
+        Box::pin(db.reload_dispatch_snapshot(account.id, revision + 1, generation, pepper));
+    let mut stale_generation =
+        Box::pin(db.reload_dispatch_snapshot(account.id, revision, generation + 1, pepper));
+    assert!(futures_util::poll!(&mut stale_revision).is_pending());
+    assert!(futures_util::poll!(&mut stale_generation).is_pending());
+    {
+        let pending = db.pool.dispatch_reads.lock().unwrap();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(
+            pending[&(account.id, revision, generation)].receiver_count(),
+            2
+        );
+    }
+    drop(stale_revision);
+    drop(stale_generation);
+    drop(held);
+    let (leader, peer, invalid) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(owner, follower, wrong_key)
+    })
+    .await
+    .unwrap();
+    let (_, checkout) = leader.unwrap().unwrap();
+    assert!(checkout.is_some());
+    assert!(peer.unwrap().unwrap().1.is_none());
+    assert!(invalid.is_err());
+    assert!(db.pool.dispatch_reads.lock().unwrap().is_empty());
+    drop(checkout);
+
+    sqlx::query("UPDATE upstream_credentials SET revoked_at = 1 WHERE upstream_account_id = $1")
+        .bind(account.id.to_string())
+        .execute(&f.database.pool)
+        .await
+        .unwrap();
+    assert!(snapshot().await.unwrap().is_none());
     db.close().await;
     f.close().await;
 }

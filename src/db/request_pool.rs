@@ -167,6 +167,7 @@ pub(crate) struct RequestPool {
     backend: DatabaseBackend,
     diagnostics: Arc<PoolDiagnostics>,
     pub(super) group_reads: Arc<super::queued_reads::GroupReads>,
+    pub(super) dispatch_reads: Arc<super::queued_reads::DispatchReads>,
 }
 
 impl fmt::Debug for RequestPool {
@@ -187,6 +188,7 @@ impl From<SqlxPool> for RequestPool {
             backend,
             diagnostics: PoolDiagnostics::new("unclassified"),
             group_reads: Default::default(),
+            dispatch_reads: Default::default(),
         }
     }
 }
