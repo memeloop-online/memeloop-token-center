@@ -3794,6 +3794,11 @@ mod rebuild_partition_tests;
 
 #[tokio::test]
 async fn postgres_independent_body_completes_alongside_online_writers() {
+    independent_body_with_references(false).await;
+    independent_body_with_references(true).await;
+}
+
+async fn independent_body_with_references(with_parent: bool) {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
     let fixture = Fixture::new(isolated.url().to_owned(), false).await;
@@ -3801,6 +3806,9 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     let request = fixture.request_id.to_string();
     let hints = ConversationHints {
         session_id: Some("independent-body".into()),
+        turn_id: with_parent.then(|| "current-turn".into()),
+        parent_turn_id: with_parent.then(|| "prior-turn".into()),
+        branch_id: with_parent.then(|| "current-branch".into()),
         ..Default::default()
     };
     sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='resp-independent' WHERE request_id=$2")
@@ -3832,6 +3840,13 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         .unwrap();
     assert!(body.nodes.len() > 1);
     let prefix = archived_session_snapshot(&body.atoms[..1], &body.nodes[..1]);
+    let prior_request = Uuid::now_v7();
+    let prior_hints = ConversationHints {
+        session_id: hints.session_id.clone(),
+        turn_id: hints.parent_turn_id.clone(),
+        branch_id: with_parent.then(|| "prior-branch".into()),
+        ..Default::default()
+    };
     let mut seed = db.pool.begin().await.unwrap();
     lock_request_stats_rebuild_in_transaction(&mut seed)
         .await
@@ -3849,9 +3864,9 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         &mut seed,
         ConversationObservationInput {
             key: &fixture.key,
-            request_id: Uuid::now_v7(),
+            request_id: prior_request,
             request_json: &serde_json::json!({}),
-            hints: &hints,
+            hints: &prior_hints,
             client_name: None,
             upstream_response_id: None,
             observed_at: 1,
@@ -3867,16 +3882,22 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         .await
         .unwrap();
     let owner = fixture.claim().await;
-    let mut pending_parent = db.pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO conversation_unresolved_explicit_parents (child_observation_id,tenant_id,principal_id,key_id,parent_reference,subagent,created_at) SELECT o.id,p.tenant_id,p.principal_id,p.key_id,'resp-independent',0,p.observed_at FROM conversation_projection_outbox p JOIN conversation_observations o USING(request_id) WHERE p.request_id=$1")
-        .bind(&request).execute(&mut *pending_parent).await.unwrap();
-    assert!(
-        !independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
-            .await
-            .unwrap(),
-        "resolving a parent must use the exclusive transaction"
-    );
-    pending_parent.rollback().await.unwrap();
+    for reference in [Some("resp-independent"), hints.turn_id.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let mut pending_parent = db.pool.begin().await.unwrap();
+        let inserted = sqlx::query("INSERT INTO conversation_unresolved_explicit_parents (child_observation_id,tenant_id,principal_id,key_id,parent_reference,subagent,created_at) SELECT o.id,p.tenant_id,p.principal_id,p.key_id,$3,0,p.observed_at FROM conversation_projection_outbox p JOIN conversation_observations o ON o.request_id=$2 AND o.key_id=p.key_id WHERE p.request_id=$1")
+            .bind(&request).bind(prior_request.to_string()).bind(reference).execute(&mut *pending_parent).await.unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+        assert!(
+            !independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
+                .await
+                .unwrap(),
+            "resolving {reference} must use the exclusive transaction"
+        );
+        pending_parent.rollback().await.unwrap();
+    }
     let mut online = db.pool.begin().await.unwrap();
     lock_request_stats_writer_in_transaction(&mut online)
         .await
@@ -3903,6 +3924,28 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
             .await
             .unwrap()
     );
+    for reference in [
+        hints.turn_id.as_deref(),
+        hints.parent_turn_id.as_deref(),
+        Some("resp-independent"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))"
+            )
+            .bind(format!(
+                "{}:{}:{key}:{reference}",
+                fixture.key.tenant_id, fixture.key.principal_id
+            ))
+            .bind(CONVERSATION_REFERENCE_LOCK_SEED)
+            .fetch_one(&mut *online)
+            .await
+            .unwrap()
+        );
+    }
     same_session.rollback().await.unwrap();
     fixture.assert_completed_by(owner, true).await;
     online.rollback().await.unwrap();
@@ -3916,6 +3959,21 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     let edges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_edges e JOIN conversation_observations o ON o.id=e.to_observation_id WHERE o.request_id=$1")
         .bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
     assert_eq!(edges, 1, "enrichment preserves the semantic prefix edge");
+    if with_parent {
+        let branch: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversation_edges e
+             JOIN conversation_observations parent ON parent.id=e.from_observation_id
+             JOIN conversation_observations child ON child.id=e.to_observation_id
+             WHERE child.request_id=$1 AND parent.request_id=$2 AND parent.cluster_id=child.cluster_id
+             AND child.parent_turn_id=parent.turn_id AND e.relation_kind='branch'",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(prior_request.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(branch, 1);
+    }
     db.pool.close().await;
     isolated.cleanup().await;
 }
