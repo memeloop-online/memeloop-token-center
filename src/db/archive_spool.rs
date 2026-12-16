@@ -40,8 +40,6 @@ const SPOOL_OVERHEAD: i64 = 1024;
 pub(super) const CAPTURE_TTL: i64 = 30 * 60 * 1000;
 const RETENTION: i64 = 7 * 24 * 60 * 60 * 1000;
 const LEASE_TTL: i64 = 60 * 1000;
-const GC_CHUNK_LIMIT: i64 = 64;
-const GC_BYTE_LIMIT: i64 = 1024 * 1024;
 const LOAD_CHUNK_LIMIT: i64 = 256;
 pub(crate) const LOAD_BYTE_LIMIT: i64 = 1024 * 1024;
 
@@ -1260,7 +1258,7 @@ impl Database {
             // Check only between committed batches. Cancelling a SQL future
             // at a wall-clock deadline can leave the pooled connection waiting
             // for its asynchronous rollback and race the next BEGIN. Each GC
-            // transaction is already bounded by row/chunk/byte limits.
+            // transaction handles one empty spool.
             if time_budget.is_some_and(|budget| started.elapsed() >= budget) {
                 break;
             }
@@ -1275,7 +1273,8 @@ impl Database {
         // Select and mutate one request-owned spool before touching the global
         // counter. Empty GC polls therefore never queue behind active streams,
         // and a real cleanup holds the budget row only for its final decrement
-        // and commit. Each transaction remains bounded to 64 chunks/1 MiB.
+        // and commit. Skip retained bodies before LIMIT so they cannot starve
+        // later empty spools. Only the archive migration owns retained bytes.
         let mut tx = self.archive_state_transaction().await?;
         let mut hold = BudgetHold::late("cleanup", None);
         hold.phase("gc_select_and_delete");
@@ -1287,12 +1286,14 @@ impl Database {
                        SELECT s.request_id, s.updated_at AS eligible_at
                        FROM response_archive_spools s
                        WHERE s.cleaned_at IS NULL AND s.state = 'bound'
+                         AND s.cipher_bytes = $1
                        ORDER BY s.updated_at, s.request_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED
                      ),
                      expired_candidate AS MATERIALIZED (
                        SELECT s.request_id, s.expires_at AS eligible_at
                        FROM response_archive_spools s CROSS JOIN db_clock c
                        WHERE s.cleaned_at IS NULL AND s.expires_at <= c.db_now
+                         AND s.cipher_bytes = $1
                        ORDER BY s.expires_at, s.request_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED
                      ),
                      chosen AS (
@@ -1302,15 +1303,17 @@ impl Database {
                      )
                      SELECT s.request_id, s.state, s.cipher_bytes, c.db_now
                      FROM chosen JOIN response_archive_spools s USING (request_id) CROSS JOIN db_clock c")))
+                .bind(SPOOL_OVERHEAD)
                 .fetch_optional(&mut *tx)
                 .await?
             }
             DatabaseBackend::Sqlite => {
                 let hint_now = super::unix_millis();
-                let bound = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT request_id, updated_at AS eligible_at FROM response_archive_spools WHERE cleaned_at IS NULL AND state = 'bound' ORDER BY updated_at, request_id LIMIT 1")))
+                let bound = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT request_id, updated_at AS eligible_at FROM response_archive_spools WHERE cleaned_at IS NULL AND state = 'bound' AND cipher_bytes = $1 ORDER BY updated_at, request_id LIMIT 1")))
+                    .bind(SPOOL_OVERHEAD)
                     .fetch_optional(&mut *tx).await?;
-                let expired = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT request_id, expires_at AS eligible_at FROM response_archive_spools WHERE cleaned_at IS NULL AND expires_at <= $1 ORDER BY expires_at, request_id LIMIT 1")))
-                    .bind(hint_now).fetch_optional(&mut *tx).await?;
+                let expired = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT request_id, expires_at AS eligible_at FROM response_archive_spools WHERE cleaned_at IS NULL AND expires_at <= $1 AND cipher_bytes = $2 ORDER BY expires_at, request_id LIMIT 1")))
+                    .bind(hint_now).bind(SPOOL_OVERHEAD).fetch_optional(&mut *tx).await?;
                 let mut candidate: Option<(i64, String)> = None;
                 for candidate_row in [bound, expired].into_iter().flatten() {
                     let item = (
@@ -1333,7 +1336,10 @@ impl Database {
                 .await?
             }
         };
-        let Some(row) = row else { return Ok(None) };
+        let Some(row) = row else {
+            hold.commit(tx).await?;
+            return Ok(None);
+        };
         let id: String = row.try_get("request_id")?;
         let now: i64 = row.try_get("db_now")?;
         let previous_state: String = row.try_get("state")?;
@@ -1377,65 +1383,23 @@ impl Database {
             || (may_continue_events && self.has_pending_request_events(&mut tx, &id).await?);
         let retained: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(
             purpose,
-            "SELECT COUNT(*) FROM response_archive_spool_chunks WHERE request_id = $1",
+            "SELECT COUNT(*) FROM (SELECT 1 FROM response_archive_spool_chunks WHERE request_id = $1 LIMIT 1) retained_chunk",
         )))
         .bind(&id)
         .fetch_one(&mut *tx)
         .await?;
         if retained != 0 {
-            tx.commit().await?;
+            hold.commit(tx).await?;
             return Ok(None);
         }
-        let chunk_sql = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT seq, CAST(OCTET_LENGTH(ciphertext) AS BIGINT) AS cipher_len FROM response_archive_spool_chunks WHERE request_id = $1 ORDER BY seq LIMIT $2"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT seq, LENGTH(CAST(ciphertext AS BLOB)) AS cipher_len FROM response_archive_spool_chunks WHERE request_id = $1 ORDER BY seq LIMIT $2"
-            }
-        };
-        let chunks = sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, chunk_sql)))
-            .bind(&id)
-            .bind(GC_CHUNK_LIMIT)
-            .fetch_all(&mut *tx)
-            .await?;
-        let mut released = 0_i64;
-        let mut last_seq = None;
-        for chunk in chunks {
-            let bytes = chunk.try_get::<i64, _>("cipher_len")? + CHUNK_OVERHEAD;
-            // Reserve final-spool overhead even when this batch may be last.
-            if released + bytes + SPOOL_OVERHEAD > GC_BYTE_LIMIT {
-                break;
-            }
-            released += bytes;
-            last_seq = Some(chunk.try_get::<i64, _>("seq")?);
-        }
-        if let Some(seq) = last_seq {
-            sqlx::query(sqlx::AssertSqlSafe(spool_sql(
-                purpose,
-                "DELETE FROM response_archive_spool_chunks WHERE request_id = $1 AND seq <= $2",
-            )))
-            .bind(&id)
-            .bind(seq)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let remaining: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(spool_sql(purpose, "SELECT COUNT(*) FROM (SELECT seq FROM response_archive_spool_chunks WHERE request_id = $1 LIMIT 1) remaining_chunk")))
-            .bind(&id).fetch_one(&mut *tx).await?;
-        let cleaned = remaining == 0;
-        if cleaned {
-            released += SPOOL_OVERHEAD;
-        }
+        let released = SPOOL_OVERHEAD;
         let accounted: i64 = row.try_get("cipher_bytes")?;
-        if released > accounted || (cleaned && released != accounted) {
+        if released != accounted {
             return Err(AppError::internal("archive_spool_site_4"));
         }
-        // Partial cleanup fences expired uploaders immediately, but retains
-        // the fixed overhead and cleaned_at=NULL until the final chunk is gone.
-        // Every deletion and both accounting changes commit or roll back together.
         let bound = previous_state == "bound";
         sqlx::query(sqlx::AssertSqlSafe(spool_sql(purpose, "UPDATE response_archive_spools SET state = $1, cleaned_at = $2, cipher_bytes = cipher_bytes - $3, updated_at = $4, expires_at = CASE WHEN $5 = 1 THEN expires_at ELSE $4 END, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE request_id = $6")))
-            .bind(if bound { "bound" } else { "gap" }).bind(cleaned.then_some(now))
+            .bind(if bound { "bound" } else { "gap" }).bind(now)
             .bind(released).bind(now).bind(i64::from(bound)).bind(&id).execute(&mut *tx).await?;
         let transition_request = if matches!(previous_state.as_str(), "bound" | "gap") {
             None
@@ -1479,7 +1443,7 @@ impl Database {
             .await?;
         }
         hold.commit(tx).await?;
-        Ok(Some(cleaned))
+        Ok(Some(true))
     }
 
     #[cfg(test)]
