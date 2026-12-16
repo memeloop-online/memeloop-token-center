@@ -108,6 +108,28 @@ async fn generic_declared_identity_reauthorization_start_preserves_client_and_ac
         .unwrap();
     assert!(account.can_reauthorize);
     let application = router_for_role(state.clone(), RuntimeRole::Control);
+    let listed = application
+        .clone()
+        .oneshot(
+            Request::get("/internal/v1/upstreams?tenant_external_id=default")
+                .header(header::AUTHORIZATION, "Bearer test-service-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed: Vec<Value> = serde_json::from_slice(
+        &axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let listed = listed
+        .iter()
+        .find(|row| row["id"] == json!(account.id))
+        .unwrap();
+    assert_eq!(listed["can_bind_transport_group"], true);
     let body = json!({"account_name":account.name,"upstream_account_id":account.id,"provider_driver":"fixture-generic","provider_config":config});
     let response = application
         .clone()
