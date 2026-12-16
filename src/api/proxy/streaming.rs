@@ -218,7 +218,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         let _upstream_activity = upstream_activity;
         let upstream = match deferred_replay {
             Some((replay, recovery)) => upstream.before_original_capture(|raw| {
-                replay.select(raw, &background_state, recovery, &body_sender, &mut upstream_attempt)
+                replay.select(raw, &background_state, recovery, &body_sender)
             }).await,
             None => upstream,
         };
@@ -227,10 +227,19 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             // reach the client. Keep the real HTTP response as the final raw
             // archive and use the same settlement path as a synchronous retry.
             let status = upstream.status();
-            let _ = body_sender.try_send(Ok(crate::api::sse::safe_failure_event(
-                "upstream_rejected", "upstream_http_response",
-            )));
+            let _ = body_sender.try_send(if matches!(protocol, Protocol::OpenAiChat) {
+                downstream_stream_failure(protocol, is_sse, None, "upstream rejected the retry")
+            } else {
+                Ok(crate::api::sse::safe_failure_event("upstream_rejected", "upstream_http_response"))
+            });
             drop(body_sender);
+            let terminal = routing::outcome::classify_response_failure(status, None).map_or(
+                UpstreamAttemptTerminal::Inconclusive,
+                |(kind, reason)| UpstreamAttemptTerminal::Failed {
+                    kind, reason, failure_stage: "upstream_response",
+                },
+            );
+            upstream_attempt.complete(terminal).await;
             let request = BufferedRequest {
                 archive_write_scope,
                 session_preference,

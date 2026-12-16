@@ -77,7 +77,6 @@ impl DeferredReplay {
         state: &AppState,
         mut recovery: PreExecutionRecovery,
         sender: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-        upstream_attempt: &mut UpstreamAttemptGuard,
     ) -> UpstreamResponse {
         let retry_at = match quota::parse_retry_after(response.headers(), unix_millis()) {
             quota::RetryAfter::Unusable => return response,
@@ -147,38 +146,33 @@ impl DeferredReplay {
         }
         if !response.status().is_success() {
             let status = response.status();
-            let (response, quota) = if matches!(
+            // No candidate can follow this attempt. Observe the body through
+            // the bounded final reader, never wait for it before notifying the
+            // client, and never cancel its capture on downstream disconnect.
+            return if matches!(
                 status,
                 StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
             ) {
                 let observed = unix_millis();
-                let (response, kind, evidence) = tokio::select! {
-                    _ = sender.closed() => return failed("downstream_disconnected"),
-                    result = super::super::classify_account_supplier_quota(state, &self.route.route, response) => result,
-                };
-                if status == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
+                if status == StatusCode::TOO_MANY_REQUESTS {
                     publish_supplier_quota(
                         state,
                         &self.route.route,
                         context.request_id,
                         observed,
-                        evidence,
+                        quota::quota_evidence(response.headers(), None, observed),
                     );
                 }
-                (response, Some(kind))
+                observe_quota_body(
+                    response,
+                    state,
+                    &self.route.route,
+                    context.request_id,
+                    observed,
+                )
             } else {
-                (response, None)
+                response
             };
-            let terminal = super::super::outcome::classify_response_failure(status, quota).map_or(
-                UpstreamAttemptTerminal::Inconclusive,
-                |(kind, reason)| UpstreamAttemptTerminal::Failed {
-                    kind,
-                    reason,
-                    failure_stage: "upstream_response",
-                },
-            );
-            upstream_attempt.complete(terminal).await;
-            return response;
         }
         let admission = codex_transport::admit_event_stream_response(
             response,
