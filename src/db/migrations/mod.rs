@@ -1943,7 +1943,7 @@ impl Database {
             )
             .await?;
             snapshot.commit().await?;
-            if !report.is_some_and(|r| r.track.linear_generation() == 163) {
+            if report.is_none_or(|r| r.track.linear_generation() != 163) {
                 return Err(sqlx::Error::Protocol(
                     "capability track changed; restart validation required".into(),
                 ));
