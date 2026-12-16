@@ -2158,6 +2158,10 @@ impl Database {
                     continue;
                 }
                 Err(ConversationContentError::WriterBusy(reason)) => *reason,
+                Err(error) => match error.retryable_sqlstate() {
+                    Some(sqlstate) => sqlstate,
+                    None => break (transaction, result),
+                },
                 Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
                 _ => break (transaction, result),
             };
