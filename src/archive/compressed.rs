@@ -143,6 +143,18 @@ impl ArchiveStore {
         logical: u64,
         digest: blake3::Hash,
     ) -> Result<(), AppError> {
+        let mut download = Self::compressed_candidate(result, logical, digest)?;
+        while let Some(chunk) = download.stream.next().await {
+            chunk.map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn compressed_candidate(
+        result: GetResult,
+        logical: u64,
+        digest: blake3::Hash,
+    ) -> Result<ArchiveDownload, AppError> {
         let metadata = Metadata {
             physical: result.meta.size,
             logical,
@@ -150,11 +162,7 @@ impl ArchiveStore {
             etag: None,
             version: None,
         };
-        let mut download = Self::decode_compressed(result, metadata, 0..logical)?;
-        while let Some(chunk) = download.stream.next().await {
-            chunk.map_err(storage)?;
-        }
-        Ok(())
+        Self::decode_compressed(result, metadata, 0..logical)
     }
 
     fn decode_compressed(

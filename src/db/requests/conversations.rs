@@ -1584,14 +1584,22 @@ impl Database {
         .bind(leaf_node_hash)
         .fetch_all(&self.pool)
         .await?;
-        let mut turns = Vec::new();
+        use futures_util::{StreamExt, TryStreamExt};
+        use std::collections::HashMap;
+        // One shared page of in-flight dialogue reads across callers; the
+        // object store keeps its existing connection pool and routing.
+        const WIDTH: usize = crate::db::session_reading::CONTEXT_PAGE_NODES as usize;
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(WIDTH);
+        let mut positions = Vec::with_capacity(rows.len());
+        let mut last_position = Vec::new();
+        let mut unique = HashMap::<String, usize>::new();
         let mut previous = None;
         // Release the SQL query and its connection before opening body objects.
         for row in rows {
             let parent: Option<String> = row.try_get("parent_hash")?;
             let depth: i64 = row.try_get("depth")?;
             if depth
-                != i64::try_from(turns.len())
+                != i64::try_from(positions.len())
                     .unwrap_or(i64::MAX)
                     .saturating_add(1)
                 || parent != previous
@@ -1599,23 +1607,48 @@ impl Database {
                 return Err(AppError::storage("conversation_prefix_incomplete"));
             }
             let reference: Option<String> = row.try_get("content_json")?;
-            let content = self
-                .read_body_reference(
-                    tenant_id,
-                    reference
-                        .as_deref()
-                        .ok_or_else(|| AppError::storage("conversation_body_missing"))?,
-                )
-                .await?;
-            let value = serde_json::from_str(&content)
-                .map_err(|_| AppError::internal("conversations_export_training_dialogue_1"))?;
-            turns.push(value);
+            let reference =
+                reference.ok_or_else(|| AppError::storage("conversation_body_missing"))?;
+            let next = unique.len();
+            let index = *unique.entry(reference).or_insert(next);
+            if index == next {
+                last_position.push(positions.len());
+            } else {
+                last_position[index] = positions.len();
+            }
+            positions.push(index);
             previous = Some(row.try_get::<String, _>("node_hash")?);
         }
         if previous.as_deref() != Some(leaf_node_hash) {
             return Err(AppError::storage("conversation_prefix_incomplete"));
         }
-        Ok(crate::conversation::training_dialogue(&turns))
+        let mut turns = vec![None; unique.len()];
+        let mut reads = futures_util::stream::iter(unique)
+            .map(|(reference, index)| async move {
+                let _permit = READS.acquire().await.map_err(|_| AppError::Overloaded)?;
+                let content = self.read_body_reference(tenant_id, &reference).await?;
+                let value = serde_json::from_str(&content)
+                    .map_err(|_| AppError::internal("conversations_export_training_dialogue_1"))?;
+                Ok::<_, AppError>((
+                    index,
+                    crate::conversation::training_dialogue(&[value]).pop(),
+                ))
+            })
+            .buffer_unordered(WIDTH);
+        while let Some((index, turn)) = reads.try_next().await? {
+            turns[index] = turn;
+        }
+        Ok(positions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(position, index)| {
+                if position == last_position[index] {
+                    turns[index].take()
+                } else {
+                    turns[index].clone()
+                }
+            })
+            .collect())
     }
 
     /// Processes one task claimed by `lease_owner`. The observation writes,
