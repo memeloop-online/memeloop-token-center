@@ -334,13 +334,11 @@ jobs:
         with:
           persist-credentials: false
       # Native services pull before steps can recover a rejected hosted login.
+      - uses: ./.github/actions/pull-hosted-images
+        with:
+          compose-file: .github/fixtures/rust-services.yml
       - name: Start healthy ClickHouse and PostgreSQL fixtures
-        run: |
-          fixtures=.github/fixtures/rust-services.yml
-          images=$(docker compose -f "$fixtures" config --images)
-          mapfile -t images <<< "$images"
-          bash scripts/ci/hosted-docker-pull.sh "${images[@]}"
-          docker compose -f "$fixtures" up --pull never --wait
+        run: docker compose -f .github/fixtures/rust-services.yml up --pull never --wait
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
