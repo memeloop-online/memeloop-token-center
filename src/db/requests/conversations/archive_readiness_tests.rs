@@ -757,11 +757,41 @@ async fn postgres_identity_scheduler_bounds_pages_and_revisits_delayed_evidence(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArchiveBeforeTerminal {
     Pending,
+    SourceRegistered,
     Bound,
     UnownedResponse,
 }
 
 impl Fixture {
+    async fn source_capturing(db: &Database, request_id: Uuid) -> bool {
+        let capturing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND state = 'capturing'",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        capturing == 1
+    }
+
+    async fn with_paused_source(
+        database_url: String,
+        admission: crate::gateway_body::request_spool::RequestSpoolAdmission,
+    ) -> Self {
+        Database::with_source_pool_timeout_for_test(
+            std::time::Duration::from_millis(250),
+            Self::new_with_source_order(
+                database_url,
+                true,
+                Some("openai"),
+                Some(admission),
+                ArchiveBeforeTerminal::SourceRegistered,
+                true,
+            ),
+        )
+        .await
+    }
+
     async fn new(database_url: String, inline_request: bool) -> Self {
         Self::new_with_protocol(database_url, inline_request, None).await
     }
@@ -906,6 +936,10 @@ impl Fixture {
             model_route_id: None,
         };
         let reservation = if let Some(source) = source.as_ref() {
+            if archive_before_terminal == ArchiveBeforeTerminal::SourceRegistered {
+                // Open the lazy archive connection before the writer's first attempt.
+                drop(state.db.hold_gateway_archive_connection_for_test().await);
+            }
             let held = state.db.saturate_gateway_persistence_for_test().await;
             let admitted = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -926,7 +960,18 @@ impl Fixture {
             tenant_id: key.tenant_id,
             reservation_id: reservation.id,
         };
-        if archive_before_terminal == ArchiveBeforeTerminal::Bound {
+        if archive_before_terminal == ArchiveBeforeTerminal::SourceRegistered {
+            // The first SQLite BEGIN must not race the fixture's terminal writes:
+            // one busy retry already backs off for at least the entire assertion window.
+            use std::time::Duration;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !Self::source_capturing(&state.db, request_id).await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the admitted source must register before its metadata outage");
+        } else if archive_before_terminal == ArchiveBeforeTerminal::Bound {
             for (purpose, body) in archive_bodies() {
                 assert!(
                     response_archive_spool::capture_buffered(&state, identity, purpose, body).await
@@ -1733,31 +1778,15 @@ async fn failed_source_metadata_contract(database_url: String) {
     let release = store.pause_next_write();
     let admission =
         RequestSpoolAdmission::new(std::path::PathBuf::new()).with_memory_store(store.clone());
-    // Inject the metadata outage explicitly. Production now gives a healthy
-    // cold/queued connection ten seconds rather than failing within 250ms.
-    let mut fixture = Database::with_source_pool_timeout_for_test(
-        Duration::from_millis(250),
-        Fixture::new_with_source(database_url, true, Some("openai"), Some(admission)),
-    )
-    .await;
+    let mut fixture = Fixture::with_paused_source(database_url, admission).await;
     let source = fixture.source.take().unwrap();
     let locator = source.object_locator().unwrap().to_owned();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let capturing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND state = 'capturing'")
-                .bind(fixture.request_id.to_string()).fetch_one(&fixture.state.db.pool).await.unwrap();
-            if capturing == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    }).await.expect("the real admitted request must have a live source writer");
+    assert!(
+        Fixture::source_capturing(&fixture.state.db, fixture.request_id).await,
+        "the real admitted request must have a live source writer"
+    );
     fixture.assert_deferred().await;
-    let held = fixture
-        .state
-        .db
-        .hold_gateway_archive_connection_for_test()
-        .await;
+    let held = fixture.state.db.hold_gateway_archive_pool_for_test().await;
     release.send(()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(300), source.upload_outcome())
@@ -1818,30 +1847,16 @@ async fn expired_live_source_writer_contract(database_url: String) {
     let release = store.pause_next_write();
     let admission =
         RequestSpoolAdmission::new(std::path::PathBuf::new()).with_memory_store(store.clone());
-    let mut fixture = Database::with_source_pool_timeout_for_test(
-        Duration::from_millis(250),
-        Fixture::new_with_source(database_url, true, Some("openai"), Some(admission)),
-    )
-    .await;
+    let mut fixture = Fixture::with_paused_source(database_url, admission).await;
     let source = fixture.source.take().unwrap();
     let locator = source.object_locator().unwrap().to_owned();
     let length = source.len();
     let digest = source.digest();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let capturing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1 AND state = 'capturing'")
-                .bind(fixture.request_id.to_string()).fetch_one(&fixture.state.db.pool).await.unwrap();
-            if capturing == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("the admitted source must register before its metadata outage");
-    let held = fixture
-        .state
-        .db
-        .hold_gateway_archive_connection_for_test()
-        .await;
+    assert!(
+        Fixture::source_capturing(&fixture.state.db, fixture.request_id).await,
+        "the admitted source must register before its metadata outage"
+    );
+    let held = fixture.state.db.hold_gateway_archive_pool_for_test().await;
     drop(source);
     let charged = fixture.state.proxy_memory_budget.snapshot().0;
     assert!(
@@ -1853,6 +1868,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
         // The background writer may be between its normal 20-second ticks;
         // a five-second assertion must not depend on that timer firing.
         let (_outcome, receiver) = tokio::sync::watch::channel(None);
+        let failures = fixture.state.db.request_source_write_failures_for_test();
         let heartbeat = fixture.state.db.wait_request_source_upload(
             fixture.identity,
             &locator,
@@ -1863,7 +1879,11 @@ async fn expired_live_source_writer_contract(database_url: String) {
         tokio::pin!(heartbeat);
         tokio::select! {
             result = &mut heartbeat => panic!("pending source heartbeat unexpectedly ended: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            result = tokio::time::timeout(Duration::from_secs(5), async {
+                while fixture.state.db.request_source_write_failures_for_test() == failures {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.expect("the held archive pool must actually fail a heartbeat"),
         }
         assert!(
             !release.is_closed(),
