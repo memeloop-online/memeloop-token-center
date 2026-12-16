@@ -173,6 +173,57 @@ async fn verify_group_selection(config: Config) {
     assert!(batch.iter().all(|(_, _, binding)| binding.id
         == format!("{}:provider", Uuid::from_u128(30))
         && binding.version == 7));
+    // Freeze checkout, not SQL execution: only callers already queued may
+    // observe the same snapshot. Exercise both orderings and cancellation.
+    let held = db.hold_group_snapshot_pool_for_tests().await;
+    let reversed = [tuples[1], tuples[0]];
+    let mut readers: Vec<_> = (0..512)
+        .map(|index| {
+            let input = if index % 2 == 0 { &tuples } else { &reversed };
+            Box::pin(db.candidate_group_strategies(tenant, input))
+        })
+        .collect();
+    for reader in &mut readers {
+        assert!(futures_util::poll!(reader).is_pending());
+    }
+    let queues = &db.pool.group_reads.bindings;
+    {
+        let pending = queues.lock().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.values().next().unwrap().receiver_count(), 511);
+    }
+    let other_generation = [(route, account, 2), tuples[1]];
+    let mut changed = Box::pin(db.candidate_group_strategies(tenant, &other_generation));
+    let mut other = Box::pin(db.candidate_group_strategies(candidates[1].0, &tuples));
+    assert!(futures_util::poll!(&mut changed).is_pending());
+    assert!(futures_util::poll!(&mut other).is_pending());
+    assert_eq!(queues.lock().unwrap().len(), 3);
+    drop(readers.remove(0));
+    for reader in &mut readers {
+        assert!(futures_util::poll!(reader).is_pending());
+    }
+    assert_eq!(queues.lock().unwrap().len(), 3);
+    for connection in held {
+        connection.finish();
+    }
+    let (bindings, changed, other) =
+        tokio::join!(futures_util::future::join_all(readers), changed, other);
+    assert!(other.unwrap().is_empty());
+    assert!(
+        changed
+            .unwrap()
+            .iter()
+            .any(|(_, _, row)| row.generation == 2 && row.health == "authentication")
+    );
+    for result in bindings {
+        let rows = result.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|(_, _, row)| row.version == 7 && row.generation == 1)
+        );
+    }
+    assert!(queues.lock().unwrap().is_empty());
     // A committed priority change affects both members, as do clear/install.
     for (priority, config, expected_kind, expected_id, version) in [
         (

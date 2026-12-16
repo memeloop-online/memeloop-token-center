@@ -15,6 +15,54 @@ use tracing_subscriber::layer::SubscriberExt;
 use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
 use wit_parser::Resolve;
 
+#[tokio::test]
+async fn traffic_policy_queue_does_not_embed_grant_or_plugin_frames() {
+    use std::mem::size_of_val;
+
+    let (state, _directory) = crate::api::tests::test_state().await;
+    let key = AuthenticatedKey {
+        key_id: Uuid::nil(),
+        tenant_id: Uuid::nil(),
+        principal_id: Uuid::nil(),
+        account_id: Uuid::nil(),
+        alias: "test".into(),
+        currency: "USD".into(),
+        credential_generation: 0,
+        policy: KeyPolicy::default(),
+    };
+    let protocols = TrafficPolicyProtocols::same("openai");
+    let policy = apply_traffic_policy_with_memory(
+        &state,
+        &key,
+        protocols,
+        Value::Null,
+        state.proxy_memory_budget.reservation(),
+    );
+    let grant = state.db.credential_has_authorized_route(
+        key.key_id,
+        key.tenant_id,
+        "test",
+        protocols.routing,
+    );
+    let plugin = apply_traffic_plugin(
+        state.plugins.clone(),
+        &state,
+        &key,
+        protocols.client,
+        Value::Null,
+        "test".into(),
+        None,
+    );
+    let check = authorize_traffic_model(&state, &key, protocols.routing, "test");
+    let (check, grant) = (size_of_val(&check), size_of_val(&grant));
+    let (queued, plugin) = (size_of_val(&policy), size_of_val(&plugin));
+    assert!(check < grant, "grant wrapper: {check} bytes; SQL: {grant}");
+    assert!(
+        queued < plugin,
+        "traffic policy frame: {queued} bytes; plugin: {plugin}"
+    );
+}
+
 async fn fixture(post_auth: Option<&str>) -> (tempfile::TempDir, AppState, AuthenticatedKey) {
     fixture_with_normalize_log(post_auth, false).await
 }

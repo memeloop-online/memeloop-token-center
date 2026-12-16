@@ -1,4 +1,5 @@
 //! Strategy selection follows authorization; these queries never grant routes.
+use super::queued_reads::Read;
 use super::routing::TransientHealthSignal;
 use super::{AppError, Database, GroupRoutingStrategy};
 use sqlx::Row;
@@ -14,6 +15,7 @@ pub(crate) struct CandidateGroupStrategy {
     pub generation: i64,
 }
 
+#[derive(Clone)]
 pub(crate) struct ScopedTransientHealthSignal {
     pub(crate) account_id: Uuid,
     pub(crate) generation: i64,
@@ -61,6 +63,18 @@ impl Database {
                 "group routing candidate limit exceeded".into(),
             ));
         }
+        // The query returns a set. Never reorder a request's candidates or
+        // share its selection seed, session preference or resulting plan.
+        let mut scope = candidates.to_vec();
+        scope.sort_unstable();
+        scope.dedup();
+        let (mut connection, sender) = match self
+            .queued_read(&self.pool.group_reads.bindings, (tenant_id, scope))
+            .await?
+        {
+            Read::Query(connection, sender) => (connection, sender),
+            Read::Shared(bindings) => return Ok(bindings),
+        };
         let values = (0..candidates.len())
             .map(|index| {
                 format!(
@@ -107,9 +121,10 @@ impl Database {
                 .bind(account.to_string())
                 .bind(*generation);
         }
-        query
-            .fetch_all(&self.pool)
-            .await?
+        connection.query_phase(true);
+        let rows = query.fetch_all(&mut *connection).await?;
+        connection.finish();
+        let bindings = rows
             .into_iter()
             .map(|row| {
                 Ok((
@@ -138,7 +153,11 @@ impl Database {
                     },
                 ))
             })
-            .collect()
+            .collect::<Result<Vec<_>, AppError>>()?;
+        if sender.receiver_count() != 0 {
+            let _ = sender.send(bindings.clone());
+        }
+        Ok(bindings)
     }
 
     /// Read only exact v2 policy scopes. The legacy schema-103 signal table is
@@ -156,6 +175,17 @@ impl Database {
                 "group_routing_group_routing_v2_transient_signals_1",
             ));
         }
+        // Each policy scope already includes tenant, route, group, strategy
+        // version and plugin fingerprint. Keep multiplicity intact.
+        let mut key = scopes.to_vec();
+        key.sort_unstable();
+        let (mut connection, sender) = match self
+            .queued_read(&self.pool.group_reads.signals, key)
+            .await?
+        {
+            Read::Query(connection, sender) => (connection, sender),
+            Read::Shared(signals) => return Ok(signals),
+        };
         let values = (0..scopes.len())
             .map(|index| {
                 format!(
@@ -189,9 +219,10 @@ impl Database {
                 .bind(*generation)
                 .bind(policy_scope);
         }
-        query
-            .fetch_all(&self.pool)
-            .await?
+        connection.query_phase(true);
+        let rows = query.fetch_all(&mut *connection).await?;
+        connection.finish();
+        let signals = rows
             .into_iter()
             .map(|row| {
                 Ok(ScopedTransientHealthSignal {
@@ -213,7 +244,11 @@ impl Database {
                     },
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, AppError>>()?;
+        if sender.receiver_count() != 0 {
+            let _ = sender.send(signals.clone());
+        }
+        Ok(signals)
     }
 }
 
