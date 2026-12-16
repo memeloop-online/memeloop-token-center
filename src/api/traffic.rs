@@ -57,7 +57,7 @@ pub(super) async fn proxy_openai_chat(
     proxy_source_or_body(state, headers, body, Protocol::OpenAiChat, memory, spool).await
 }
 
-async fn proxy_source_or_body(
+fn proxy_source_or_body(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
@@ -66,14 +66,15 @@ async fn proxy_source_or_body(
     spool: Option<
         axum::Extension<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
     >,
-) -> Result<Response, AppError> {
-    match spool {
-        Some(axum::Extension(spool)) => {
-            super::proxy::proxy_spooled_responses(state, headers, body, memory, spool, protocol)
-                .await
-        }
-        None => super::proxy::proxy(state, headers, body, protocol, memory).await,
-    }
+) -> impl std::future::Future<Output = Result<Response, AppError>> {
+    super::proxy::proxy_gateway_request(
+        state,
+        headers,
+        body,
+        memory,
+        spool.map(|extension| extension.0),
+        protocol,
+    )
 }
 
 pub(super) async fn proxy_openai_responses(
@@ -86,12 +87,12 @@ pub(super) async fn proxy_openai_responses(
     >,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    super::proxy::proxy_spooled_responses(
+    super::proxy::proxy_gateway_request(
         state,
         headers,
         Bytes::new(),
         memory,
-        spool,
+        Some(spool),
         Protocol::OpenAiResponses,
     )
     .await
@@ -107,12 +108,12 @@ pub(super) async fn proxy_openai_responses_compact(
     >,
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
-    super::proxy::proxy_spooled_responses(
+    super::proxy::proxy_gateway_request(
         state,
         headers,
         Bytes::new(),
         memory,
-        spool,
+        Some(spool),
         Protocol::OpenAiResponsesCompact,
     )
     .await
@@ -415,7 +416,9 @@ async fn apply_traffic_policy_inner(
             requested_model,
         ));
     }
-    let applied = apply_traffic_plugin(
+    // Configuration resolution and plugin execution are not live during
+    // either grant lookup. Allocate their state only between those checks.
+    let applied = Box::pin(apply_traffic_plugin(
         plugins,
         state,
         key,
@@ -423,7 +426,7 @@ async fn apply_traffic_policy_inner(
         original_request_json,
         requested_model,
         memory,
-    )
+    ))
     .await?;
     authorize_traffic_model(state, key, protocols.routing, &applied.model).await?;
     Ok(applied)
@@ -471,10 +474,13 @@ async fn authorize_traffic_model(
     routing_protocol: &str,
     model: &str,
 ) -> Result<(), AppError> {
-    if state
-        .db
-        .credential_has_authorized_route(key.key_id, key.tenant_id, model, routing_protocol)
-        .await?
+    if Box::pin(state.db.credential_has_authorized_route(
+        key.key_id,
+        key.tenant_id,
+        model,
+        routing_protocol,
+    ))
+    .await?
     {
         Ok(())
     } else {
