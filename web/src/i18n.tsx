@@ -1926,24 +1926,65 @@ const schemaFields: Record<string, [string, string]> = {
   batch_size: ['生成数量', 'Output count'],
 };
 
-interface I18nValue { locale: Locale; setLocale: (locale: Locale) => void; t: (key: string, variables?: Variables) => string }
+type Theme = 'light' | 'dark';
+interface I18nValue {
+  locale: Locale;
+  localePreference: Locale | 'auto';
+  themePreference: Theme | 'auto';
+  theme: Theme;
+  setLocale: (locale: Locale | 'auto') => void;
+  setTheme: (theme: Theme | 'auto') => void;
+  t: (key: string, variables?: Variables) => string;
+}
 const I18nContext = createContext<I18nValue | undefined>(undefined);
 
+function readPreferences() {
+  const language = localStorage.getItem('mtc-locale');
+  const color = localStorage.getItem('mtc-theme');
+  const localePreference: Locale | 'auto' = language === 'zh-CN' || language === 'en' ? language : 'auto';
+  const themePreference: Theme | 'auto' = color === 'dark' || color === 'light' ? color : 'auto';
+  const preferred = navigator.languages?.find(value => /^(zh|en)(-|$)/i.test(value)) ?? navigator.language;
+  const locale: Locale = localePreference === 'auto' ? /^zh(-|$)/i.test(preferred) ? 'zh-CN' : 'en' : localePreference;
+  const theme: Theme = themePreference === 'auto' ? matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark' : themePreference;
+  return { localePreference, themePreference, locale, theme };
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocale] = useState<Locale>(() => localStorage.getItem('mtc-locale') === 'en' ? 'en' : 'zh-CN');
+  const [preferences, update] = useState(readPreferences);
+  const { locale } = preferences;
   useEffect(() => {
-    localStorage.setItem('mtc-locale', locale);
+    const query = matchMedia('(prefers-color-scheme: light)');
+    const sync = () => update(readPreferences());
+    const storage = (event: StorageEvent) => {
+      if (!event.key || event.key === 'mtc-locale' || event.key === 'mtc-theme') sync();
+    };
+    window.addEventListener('storage', storage);
+    window.addEventListener('languagechange', sync);
+    query.addEventListener('change', sync);
+    return () => {
+      window.removeEventListener('storage', storage);
+      window.removeEventListener('languagechange', sync);
+      query.removeEventListener('change', sync);
+    };
+  }, []);
+  useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
+  function save(key: string, value: string) {
+    if (value === 'auto') localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+    update(readPreferences());
+  }
   const value = useMemo<I18nValue>(() => ({
-    locale,
-    setLocale,
+    ...preferences,
+    setLocale: value => save('mtc-locale', value),
+    setTheme: value => save('mtc-theme', value),
     t: (key, variables) => {
       const template = translationCatalogs[locale][key] ?? translationCatalogs.en[key] ?? key;
       return Object.entries(variables ?? {}).reduce((text, [name, replacement]) =>
         text.replaceAll(`{{${name}}}`, String(replacement)), template);
     },
-  }), [locale]);
+  }), [preferences]);
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

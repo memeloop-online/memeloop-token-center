@@ -16,7 +16,7 @@ import {
 } from '../support/runtime.js';
 import { requestEventFixture } from '../support/request-event-fixture.js';
 import type { DogfoodWorld } from '../support/world.js';
-import { appPreferenceControls, openAppRoute } from './app-route.support.js';
+import { setAppPreference, openAppRoute } from './app-route.support.js';
 import { clientCredentialInput } from './dogfood.support.js';
 import { defaultRequestRefreshInterval } from '../../src/operator/traffic/requestRefresh.js';
 
@@ -217,7 +217,7 @@ Then('六类可靠关系、候选关系、未关联请求和语义执行图被�
   await visible(candidate.locator('.edge-list'));
   assert.match(await candidate.textContent() ?? '', /不计入会话统计/);
   await drawer.getByRole('button', { name: '关闭', exact: true }).click();
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await page.locator('.session-card[data-session-association="confirmed"]').first().getByRole('button', { name: /^Open / }).click();
   const englishDrawer = page.locator('.session-detail-region .session-detail');
   await visible(englishDrawer);
@@ -226,7 +226,7 @@ Then('六类可靠关系、候选关系、未关联请求和语义执行图被�
     assert.match(englishText, new RegExp(sentence), `missing English natural-language relationship: ${sentence}`);
   }
   await englishDrawer.getByRole('button', { name: 'Close', exact: true }).click();
-  await appPreferenceControls(page).getByRole('button', { name: '中文', exact: true }).click();
+  await setAppPreference(page, 'zh-CN');
   const seed = runtime.requireSeed();
   await page.route('**/internal/v1/sessions?**', async (route) => {
     await route.fulfill({
@@ -549,9 +549,9 @@ Then('会话界面支持中英文亮暗主题、键盘和 320 与 375 像素视�
   await page.keyboard.press('Enter');
   await visible(page.locator('.self-sessions .session-detail'));
   await page.locator('.self-sessions .session-detail').getByRole('button', { name: '关闭', exact: true }).click();
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await visible(page.getByRole('heading', { name: 'My sessions and requests', exact: true }));
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to dark theme' }).click();
+  await setAppPreference(page, 'dark');
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.setViewportSize({ width: 375, height: 812 });
   await noHorizontalOverflow(page);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { openPersonalIdentity } from './app-route.support.js';
 import type { Locator, Page, Response } from 'playwright';
 import { formatMetricDisplay } from '../../src/format.js';
 import { baseURL, eventually, model, runtime, tenant } from '../support/runtime.js';
@@ -96,8 +97,7 @@ export async function openScopedSettings(page: Page, navigate: () => Promise<unk
 
 export async function signOutOperator(world: DogfoodWorld): Promise<void> {
   const page = world.requirePage();
-  const menu = page.locator('.app-mobile-menu[aria-expanded="false"]');
-  if (await menu.isVisible()) await menu.click();
+  await openPersonalIdentity(page);
   const logout = page.waitForResponse(response => response.request().method() === 'POST'
     && new URL(response.url()).pathname === '/operator/auth/logout');
   world.expectSessionReadCancellation();

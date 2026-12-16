@@ -67,6 +67,10 @@ test('service notice preserves shell, distinguishes dependency failures and hist
       await refresh.click();
       await notice.getByText(/archive check failed|归档检查失败/i).waitFor();
       assert.equal(await notice.getAttribute('role'), 'status');
+      await page.setViewportSize({ width: 320, height: 640 });
+      assert.equal(await page.locator('main > .fui-MessageBar:first-child').count(), 1);
+      assert.equal(await notice.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+      await page.screenshot({ path: fileURLToPath(new URL(`../e2e-artifacts/account-mobile/archive-${locale}-320.png`, import.meta.url)), animations: 'disabled' });
       body = { status: 'degraded', checks: { archive: 'ok' } };
       await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
       await notice.getByText(/temporarily unknown|暂时无法确认服务状态/).waitFor();

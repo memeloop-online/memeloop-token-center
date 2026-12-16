@@ -2,6 +2,7 @@ import { emptyTypedFilterAst } from './traffic/requestTraffic';
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Shell } from '../components';
 import { PublicLanding } from '../app/PublicLanding';
+import { AppearanceSettings } from '../app/AppearanceSettings';
 import { operatorRoutesFor, pricingAccessFor } from './scope/operatorAccess';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
@@ -20,7 +21,7 @@ import { isOperatorRouteKey, type OperatorRouteKey } from './scope/operatorRoute
 import { isPluginRouteKey } from '../app/routes';
 import { useGuardedNavigation } from '../app/NavigationGuard';
 import { resolvePluginNavigationContext, type PluginNavigationContext } from './pluginNavigationContext';
-import { IdentityPage } from './pages/IdentityPage';
+import { IdentityPage, type IdentityTab } from './pages/IdentityPage';
 import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
 import { operatorLoginHref } from '../app/routes';
@@ -149,6 +150,10 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   const mountableRoutes = operatorRoutesFor(scope.sessionAccess, Boolean(scope.tenant));
   const routes = scope.canSelectKnownTenant ? operatorRoutesFor(scope.sessionAccess, true) : mountableRoutes;
   const allowedRoutes = new Set<string>(routes);
+  if (scope.activeSessionKey && renderWorkspace) {
+    allowedRoutes.add('identity');
+    allowedRoutes.add('system-settings');
+  }
   if (scope.tenant && allowedRoutes.has('plugins')) {
     for (const key of pluginRegistry.pages.keys()) allowedRoutes.add(key);
   }
@@ -209,7 +214,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     });
   }
 
-  function navigateIdentityTab(next: 'tenants' | 'service-credentials') {
+  function navigateIdentityTab(next: IdentityTab) {
     if (route === undefined) setInternalRoute(next);
     onRouteChange?.(next);
   }
@@ -307,11 +312,10 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     ? requestDrilldown
     : undefined;
 
-  const signOut = scope.sessionKey && <>
-    {scope.signOutError && <Notice>{scope.signOutError}</Notice>}
-    <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>
-  </>;
+  const signOutAction = scope.sessionKey && <Button appearance="secondary" disabled={scope.signingOut} onClick={() => { void scope.signOut(); }}>{t('operator.signOut')}</Button>;
+  const signOut = !scope.signOutError && signOutAction;
   const notices = <>
+    {scope.signOutError && <Notice action={signOutAction}>{scope.signOutError}</Notice>}
     {scope.error && <Notice>{scope.error}</Notice>}
     {scope.serviceFault && <Notice action={<Button appearance="secondary" onClick={scope.retry} disabled={scope.authenticating || scope.signingOut}>{t('common.retry')}</Button>}>{scope.serviceFault}</Notice>}
   </>;
@@ -331,7 +335,11 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   let page: ReactNode = null;
   // A known-tenant entry can be visible before the user supplies an exact ID.
   // Never turn that empty selection into an all-tenant resource request.
-  if (scope.activeSessionKey && scope.validated && (isOperatorRouteKey(activeRoute) ? mountableRoutes.includes(activeRoute) : pluginRoute)) {
+  if (activeRoute === 'identity') {
+    page = <IdentityPage allowedRoutes={allowedRoutes} session={sessionDisplay} tab="identity" onNavigate={navigateIdentityTab}>{signOut}</IdentityPage>;
+  } else if (activeRoute === 'system-settings' && !mountableRoutes.includes(activeRoute)) {
+    page = <AppearanceSettings />;
+  } else if (scope.activeSessionKey && scope.validated && (isOperatorRouteKey(activeRoute) ? mountableRoutes.includes(activeRoute) : pluginRoute)) {
     const pageProps = { token: scope.activeSessionKey, tenant: scope.tenant, writeTenant: scope.writeTenant, tenants: scope.tenants };
     if (isOperatorRouteKey(activeRoute)) {
       switch (activeRoute) {
@@ -355,7 +363,7 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
         case 'credentials': page = <CredentialsPage {...pageProps} />; break;
         case 'service-credentials': page = <IdentityPage allowedRoutes={allowedRoutes} session={sessionDisplay} tab="service-credentials" onNavigate={navigateIdentityTab}><ServiceCredentialsPage {...pageProps} /></IdentityPage>; break;
         case 'plugins': page = <PluginsPage {...pageProps} catalog={pluginCatalog.state} reloadCatalog={pluginCatalog.reload} />; break;
-        case 'system-settings': page = <SystemSettingsPage {...pageProps} />; break;
+        case 'system-settings': page = <><AppearanceSettings /><SystemSettingsPage {...pageProps} /></>; break;
       }
       const extensions = pluginRegistry.pageExtensions.get(activeRoute);
       if (page && extensions && scope.tenant) {
@@ -377,14 +385,14 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     }
   }
 
-  const account = scope.sessionKey && <div className="app-account">
-    {sessionDisplay && <div className="operator-session-display">
-      <b title={sessionDisplay.displayName}>{sessionDisplay.displayName}</b>
-      <span>{t(sessionDisplay.authorizationScope === 'global' ? 'operator.sessionScopeGlobal' : 'operator.sessionScopeTenant')}</span>
-    </div>}
-    {signOut}
-  </div>;
+  const accountName = sessionDisplay?.displayName ?? identityCopy(locale).sessionTitle;
+  const account = <span className="operator-session-display" title={accountName}>
+    <span className="app-avatar" aria-hidden="true">{Array.from(accountName)[0]?.toLocaleUpperCase(locale)}</span>
+    <b>{accountName}</b>
+  </span>;
+  const personal = activeRoute === 'identity' || (activeRoute === 'system-settings' && !routes.includes(activeRoute));
   const content = <>
+    {!personal && <>
     {emptyTenantScope && <div className="console-context"><div><b>{t('operator.noTenants')}</b></div>{activeRoute !== 'tenants' && allowedRoutes.has('tenants') && scope.sessionAccess?.scopes?.includes('tenants:write') && <Button appearance="secondary" onClick={() => void navigate('tenants')}>{t('tenants.create')}</Button>}</div>}
     {!emptyTenantScope && routes.length === 0 && <div className="notice" role="status">{scope.sessionAccess?.scopes
       ? (locale.startsWith('zh') ? '当前账号暂无可访问页面。' : 'No pages are available for this account.')
@@ -402,11 +410,12 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       const tenant = event.target.value;
       void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.setTenant(tenant); });
     }}>{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</select></label></div>}
+    </>}
     {showNavigation && visibleNavigation.length > 0 && <nav className="tabs" role="tablist" aria-label={t('operator.sections')}>{visibleNavigation.map((item) => {
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';
       return <button id={`operator-tab-${item.domId}`} role="tab" aria-selected={selected} aria-controls={`operator-panel-${item.domId}`} tabIndex={selected ? 0 : -1} key={item.route} className={selected ? 'active' : ''} onClick={() => navigate(item.route)} onKeyDown={(event) => changeRouteByKeyboard(event, item.route)}>{item.domId === 'tenants' ? identityCopy(locale).title : item.route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : t(item.label)}</button>;
     })}</nav>}
-    {!renderWorkspace && account}
+    {!renderWorkspace && activeRoute !== 'identity' && signOut}
     {scope.revalidating && scope.validated && <div className="visually-hidden" role="status">{t('operator.sessionRevalidating')}</div>}
     {notices}
     <section id={`operator-panel-${pageId(activeRoute)}`} role="tabpanel" aria-labelledby={showNavigation ? `operator-tab-${pageId(activeRoute)}` : undefined} tabIndex={0}>

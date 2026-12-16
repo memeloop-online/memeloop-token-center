@@ -130,8 +130,9 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'failed discovery is not an empty scope');
       unavailable = false;
       await page.getByRole('alert').getByRole('button', { name: 'Retry', exact: true }).click();
-      await page.locator('.console-context').getByText('No tenants are available to this credential.', { exact: true }).waitFor();
-      if (view === 'tenants' || view === 'providers' || view === 'system-settings') await page.getByLabel('Tenant ID', { exact: true }).waitFor();
+      if (view === 'system-settings') await page.locator('.app-appearance').waitFor();
+      else await page.locator('.console-context').getByText('No tenants are available to this credential.', { exact: true }).waitFor();
+      if (view === 'tenants' || view === 'providers') await page.getByLabel('Tenant ID', { exact: true }).waitFor();
       if (view === 'plugins') await page.getByText('Create a tenant to configure plugins.', { exact: true }).waitFor();
       const allowed = new Set(['/internal/v1/tenants', '/internal/v1/plugins', view === 'service-credentials' ? '/internal/v1/service-tokens' : view === 'plugins' ? '/internal/v1/plugins/runtime-access' : '/internal/v1/tenant-management']);
       assert.deepEqual(calls.filter(path => !allowed.has(path)), [], 'confirmed empty discovery must not enable tenant-scoped resources');
@@ -154,7 +155,7 @@ test('a service-only account opens the permitted identity tab without reading un
   assert.ok(address && typeof address === 'object');
   const browser = await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ locale: 'zh-CN', colorScheme: 'dark' });
     const calls: string[] = [];
     await page.route('**/operator/auth/session', route => route.fulfill({ json: { ...operatorFixtureSession, scopes: ['service_tokens:read'] } }));
     await page.route('**/internal/v1/**', route => {
@@ -167,8 +168,27 @@ test('a service-only account opens the permitted identity tab without reading un
     await page.waitForURL('**/service-credentials');
     const links = page.locator('.app-sidebar nav a[href^="/"]');
     assert.equal(await page.locator('.app-sidebar nav a[target="_blank"][href^="https://"]').count(), 1);
-    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/service-credentials']);
-    assert.equal(await page.locator('.identity-workspace [role=tab]').count(), 1);
+    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/service-credentials', '/system-settings']);
+    await page.locator('.identity-workspace [role=tab]').first().waitFor();
+    assert.equal(await page.locator('.identity-workspace [role=tab]').count(), 2);
+    await page.locator('.app-account').click();
+    await page.waitForURL('**/identity');
+    await page.locator('.identity-session-details').waitFor();
+    assert.equal(await page.locator('.identity-workspace button:not([role=tab])').count(), 1);
+    await page.locator('.app-navigation a[href="/system-settings"]').click();
+    await page.locator('.app-appearance').waitFor();
+    assert.equal(await page.locator('.system-settings').count(), 0);
+    const preferences = page.locator('.app-appearance');
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang, document.documentElement.dataset.theme, localStorage.getItem('mtc-theme'), localStorage.getItem('mtc-locale')]), ['zh-CN', 'dark', null, null]);
+    await preferences.getByLabel('语言', { exact: true }).selectOption('en');
+    await preferences.getByLabel('Color theme', { exact: true }).selectOption('light');
+    await page.reload();
+    await preferences.getByLabel('Language', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang, document.documentElement.dataset.theme]), ['en', 'light']);
+    await preferences.getByLabel('Color theme', { exact: true }).selectOption('auto');
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
     assert.deepEqual([...new Set(calls)], ['/internal/v1/service-tokens']);
   } finally {
     await browser.close();

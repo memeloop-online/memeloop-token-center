@@ -18,39 +18,15 @@ import { requestCompletedAt, requestErrorCopy, requestFailureCause, requestStatu
 import { credentialDisplayName, principalDisplayName } from './identityPresentation.js';
 
 export function Shell({ children, operator = false }: { children: ReactNode; operator?: boolean }) {
-  const { locale, setLocale, t } = useI18n();
-  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
-  );
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('mtc-theme', theme);
-    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#f4f7f5' : '#071014');
-  }, [theme]);
+  const { t } = useI18n();
   return (
     <div className="app-shell">
       <aside className="rail">
         <div className="brand-mark"><img src={siteIconUrl} alt={siteName} /></div>
         <div className="rail-line" />
-        <button
-          className="theme-toggle"
-          type="button"
-          aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')}
-          title={theme === 'dark' ? t('theme.light') : t('theme.dark')}
-          onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}
-        >
-          {theme === 'dark' ? '☀' : '☾'}
-        </button>
-        <button className="language-toggle" type="button" aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')} onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')} title={locale === 'zh-CN' ? t('language.en') : t('language.zh')}>
-          {locale === 'zh-CN' ? 'EN' : '中'}
-        </button>
         <div className="rail-label">{t(operator ? 'shell.operator' : 'shell.selfService')}</div>
       </aside>
       <main className="main">
-        <div className="mobile-controls">
-          <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')} onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '☀' : '☾'}</button>
-          <button className="language-toggle" type="button" aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')} onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}>{locale === 'zh-CN' ? 'EN' : '中'}</button>
-        </div>
         {children}
       </main>
     </div>

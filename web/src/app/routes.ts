@@ -9,6 +9,7 @@ export const portalRouteKeys = [
   'usage',
   'generations',
   'generate',
+  'system-settings',
 ] as const;
 
 export type PortalRouteKey = (typeof portalRouteKeys)[number];

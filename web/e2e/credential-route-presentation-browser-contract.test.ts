@@ -17,7 +17,7 @@ test('route models lead compact chips, scope remains visible, details do not cha
   const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
-    const page = await browser.newPage({ hasTouch: true });
+    const page = await browser.newPage({ hasTouch: true, locale: 'zh-CN' });
     const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html`);
     await page.getByRole('button', { name: /单独授权模型|Individual model grants/ }).click();
@@ -62,7 +62,7 @@ test('catalog loading and failure stay honest, retry restores readable names, de
   const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
-    const loading = await browser.newPage();
+    const loading = await browser.newPage({ locale: 'zh-CN' });
     await loading.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html?catalog=loading`);
     await loading.getByRole('status').filter({ hasText: '正在读取模型路由目录…' }).first().waitFor();
     await loading.getByRole('button', { name: /单独授权模型/ }).click();
@@ -74,7 +74,7 @@ test('catalog loading and failure stay honest, retry restores readable names, de
     assert.match(await loading.locator('.credential-route-preview').innerText(), /直接授权/);
     await loading.close();
 
-    const page = await browser.newPage({ viewport: { width: 1123, height: 900 } });
+    const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1123, height: 900 } });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html?catalog=error`);
     await page.getByRole('alert').filter({ hasText: '模型路由目录读取失败' }).first().waitFor();
     const initial = await page.getByTestId('grant-ids').textContent();
