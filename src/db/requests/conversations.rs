@@ -199,14 +199,14 @@ enum ReviewedSource<'a> {
         objects: &'a [crate::archive::CasArchiveObject; 2],
         staging: &'a [crate::db::object_bodies::VerifiedLegacyStaging],
     },
-    Request(&'a crate::db::ExactRequestArchiveCopy),
+    Request(&'a crate::db::ExactRequestArchiveCopy, &'a str),
 }
 
 impl ReviewedSource<'_> {
     fn identity(&self) -> (Uuid, Uuid) {
         match self {
             Self::Pair { claim, .. } => (claim.tenant_id, claim.request_id),
-            Self::Request(copy) => (copy.tenant_id, copy.request_id),
+            Self::Request(copy, _) => (copy.tenant_id, copy.request_id),
         }
     }
 }
