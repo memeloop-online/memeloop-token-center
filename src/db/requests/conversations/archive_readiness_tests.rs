@@ -763,6 +763,43 @@ enum ArchiveBeforeTerminal {
 }
 
 impl Fixture {
+    async fn block_source_write(
+        &self,
+        state: &'static str,
+    ) -> Option<crate::db::request_connection::RequestConnection> {
+        let db = &self.state.db;
+        if matches!(db.backend, DatabaseBackend::Sqlite) {
+            return Some(db.hold_gateway_archive_connection_for_test().await);
+        }
+        // PostgreSQL queues pool waiters without failing the transaction. In
+        // this isolated database, reject only this request's next spool write.
+        // NOT VALID leaves the committed capturing row intact. PostgreSQL
+        // checks the proposed INSERT before ON CONFLICT, including heartbeats.
+        assert!(matches!(state, "bound" | "capturing"));
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE request_archive_spools ADD CONSTRAINT source_write_outage
+             CHECK (request_id <> '{}' OR state <> '{state}') NOT VALID",
+            self.request_id
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        None
+    }
+
+    async fn resume_source_writes(
+        &self,
+        held: Option<crate::db::request_connection::RequestConnection>,
+    ) {
+        if matches!(self.state.db.backend, DatabaseBackend::PostgreSql) {
+            sqlx::query("ALTER TABLE request_archive_spools DROP CONSTRAINT source_write_outage")
+                .execute(&self.state.db.pool)
+                .await
+                .unwrap();
+        }
+        drop(held);
+    }
+
     async fn wait_for_source_write_failure(
         &self,
         baseline: u64,
@@ -791,16 +828,13 @@ impl Fixture {
         database_url: String,
         admission: crate::gateway_body::request_spool::RequestSpoolAdmission,
     ) -> Self {
-        Database::with_source_pool_timeout_for_test(
-            std::time::Duration::from_millis(250),
-            Self::new_with_source_order(
-                database_url,
-                true,
-                Some("openai"),
-                Some(admission),
-                ArchiveBeforeTerminal::SourceRegistered,
-                true,
-            ),
+        Self::new_with_source_order(
+            database_url,
+            true,
+            Some("openai"),
+            Some(admission),
+            ArchiveBeforeTerminal::SourceRegistered,
+            true,
         )
         .await
     }
@@ -1799,7 +1833,7 @@ async fn failed_source_metadata_contract(database_url: String) {
         "the real admitted request must have a live source writer"
     );
     fixture.assert_deferred().await;
-    let held = fixture.state.db.hold_gateway_archive_pool_for_test().await;
+    let held = fixture.block_source_write("bound").await;
     release.send(()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(300), source.upload_outcome())
@@ -1822,7 +1856,7 @@ async fn failed_source_metadata_contract(database_url: String) {
     fixture
         .wait_for_source_write_failure(failures)
         .await
-        .expect("the held archive pool must fail metadata persistence after a successful Put");
+        .expect("metadata persistence must fail after a successful Put");
     let pending: String =
         sqlx::query_scalar("SELECT state FROM request_archive_spools WHERE request_id = $1")
             .bind(fixture.request_id.to_string())
@@ -1830,7 +1864,7 @@ async fn failed_source_metadata_contract(database_url: String) {
             .await
             .unwrap();
     assert_eq!(pending, "capturing");
-    drop(held);
+    fixture.resume_source_writes(held).await;
     // Allow this request's actual first backoff (including jitter), then
     // keep the original five-second budget for the successful write.
     let first_retry =
@@ -1878,7 +1912,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
         Fixture::source_capturing(&fixture.state.db, fixture.request_id).await,
         "the admitted source must register before its metadata outage"
     );
-    let held = fixture.state.db.hold_gateway_archive_pool_for_test().await;
+    let held = fixture.block_source_write("capturing").await;
     drop(source);
     let charged = fixture.state.proxy_memory_budget.snapshot().0;
     assert!(
@@ -1886,7 +1920,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
         "the pending Put still owns the raw bytes after request drop"
     );
     {
-        // Explicitly poll this writer's real heartbeat while its pool is held.
+        // Explicitly poll this writer's real heartbeat during the outage.
         // The background writer may be between its normal 20-second ticks;
         // a five-second assertion must not depend on that timer firing.
         let (_outcome, receiver) = tokio::sync::watch::channel(None);
@@ -1902,7 +1936,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
         tokio::select! {
             result = &mut heartbeat => panic!("pending source heartbeat unexpectedly ended: {result:?}"),
             result = fixture.wait_for_source_write_failure(failures) => {
-                result.expect("the held archive pool must actually fail a heartbeat");
+                result.expect("the metadata outage must actually fail a heartbeat");
             }
         }
         assert!(
@@ -1910,7 +1944,7 @@ async fn expired_live_source_writer_contract(database_url: String) {
             "metadata failure must retain the paused Put"
         );
         assert_eq!(fixture.state.proxy_memory_budget.snapshot().0, charged);
-        drop(held);
+        fixture.resume_source_writes(held).await;
     }
     sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
         .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
