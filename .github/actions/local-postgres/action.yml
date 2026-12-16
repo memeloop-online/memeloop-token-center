@@ -1,30 +1,35 @@
 name: Local PostgreSQL fixture
-description: Start an isolated loopback PostgreSQL 16 cluster from the runner's read-only image.
+description: Start an isolated loopback PostgreSQL 16 cluster from the runner's local binaries.
 runs:
   using: composite
   steps:
     - shell: bash
       run: |
         set -euo pipefail
-        test "$RUNNER_ENVIRONMENT" = self-hosted
         test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-        source=/opt/gha-fixtures/postgres/usr
         pg=$(mktemp -d "$RUNNER_TEMP/pg.XXXXXXXX")
-        mkdir -p "$pg/usr/lib/postgresql" "$pg/usr/share/postgresql" "$pg/lib"
-        cp -R "$source/lib/postgresql/16" "$pg/usr/lib/postgresql/"
-        # The image keeps the sample config one level above the versioned directory.
-        cp -R "$source/share/postgresql/." "$pg/usr/share/postgresql/"
-        sample="$pg/usr/share/postgresql/16/postgresql.conf.sample"
-        if [[ ! -f "$sample" ]]; then
-          cp --remove-destination "$source/share/postgresql/postgresql.conf.sample" "$sample"
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
+          source=/opt/gha-fixtures/postgres/usr
+          mkdir -p "$pg/usr/lib/postgresql" "$pg/usr/share/postgresql" "$pg/lib"
+          cp -R "$source/lib/postgresql/16" "$pg/usr/lib/postgresql/"
+          # The image keeps the sample config one level above the versioned directory.
+          cp -R "$source/share/postgresql/." "$pg/usr/share/postgresql/"
+          sample="$pg/usr/share/postgresql/16/postgresql.conf.sample"
+          if [[ ! -f "$sample" ]]; then
+            cp --remove-destination "$source/share/postgresql/postgresql.conf.sample" "$sample"
+          fi
+          bin="$pg/usr/lib/postgresql/16/bin"
+          export LD_LIBRARY_PATH="$pg/lib"
+          for cmd in postgres psql initdb pg_ctl createdb; do
+            while read -r lib; do
+              cp -L "$source/lib/x86_64-linux-gnu/$lib" "$pg/lib/"
+            done < <(ldd "$bin/$cmd" | awk '/not found/ { print $1 }')
+          done
+          echo "LD_LIBRARY_PATH=$pg/lib" >> "$GITHUB_ENV"
+        else
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          bin=/usr/lib/postgresql/16/bin
         fi
-        bin="$pg/usr/lib/postgresql/16/bin"
-        export LD_LIBRARY_PATH="$pg/lib"
-        for cmd in postgres psql initdb pg_ctl createdb; do
-          while read -r lib; do
-            cp -L "$source/lib/x86_64-linux-gnu/$lib" "$pg/lib/"
-          done < <(ldd "$bin/$cmd" | awk '/not found/ { print $1 }')
-        done
         "$bin/postgres" --version | grep -E 'PostgreSQL\) 16\.'
         printf '%s\n' token_center > "$pg/password"
         "$bin/initdb" -U token_center --auth-local=trust --auth-host=scram-sha-256 --pwfile="$pg/password" -D "$pg/data"
@@ -32,4 +37,3 @@ runs:
         "$bin/createdb" -h "$pg" -U token_center memeloop_token_center_test
         "$bin/psql" -X -v ON_ERROR_STOP=1 postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test -c 'SELECT version()'
         echo "$bin" >> "$GITHUB_PATH"
-        echo "LD_LIBRARY_PATH=$pg/lib" >> "$GITHUB_ENV"
