@@ -592,7 +592,10 @@ fn project_node(
         .and_then(|value| value.get("phase").or_else(|| value.get("channel")))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let raw_text = node.content.as_ref().and_then(message_text);
+    let raw_text = node
+        .content
+        .as_ref()
+        .and_then(|value| SessionContextNode::message_text(&node.role, &node.kind, value));
     let text = match (node.role.as_str(), details, phase.as_deref()) {
         ("user", _, _)
         | ("assistant", true, _)
@@ -601,8 +604,9 @@ fn project_node(
         _ => None,
     };
     let text_complete = text.is_some() && text == raw_text;
-    let text_cursor = if matches!(node.role.as_str(), "user" | "assistant")
-        && matches!(node.kind.as_str(), "message" | "agent_message")
+    let text_cursor = if SessionContextNode::readable(&node.role, &node.kind)
+        && node.content_chars.is_some()
+        && (node.content.is_none() || raw_text.is_some())
     {
         Some(encode_cursor(
             scope,
@@ -637,31 +641,6 @@ fn project_node(
         content_cursor,
         text_cursor,
     })
-}
-
-fn message_text(value: &Value) -> Option<String> {
-    let content = value.get("content")?;
-    if let Some(text) = content.as_str() {
-        return Some(text.to_owned());
-    }
-    let parts = content.as_array()?;
-    let mut text = String::new();
-    let mut found = false;
-    for part in parts {
-        // Tool results can appear in a user-role Anthropic content array.
-        // Only explicitly textual blocks participate in the initial page.
-        if !matches!(
-            part.get("type").and_then(Value::as_str),
-            Some("text" | "input_text" | "output_text")
-        ) {
-            continue;
-        }
-        if let Some(part) = part.get("text").and_then(Value::as_str) {
-            text.push_str(part);
-            found = true;
-        }
-    }
-    found.then_some(text)
 }
 
 fn last_paragraph(value: &str) -> String {
@@ -921,6 +900,52 @@ mod tests {
     }
 
     #[test]
+    fn canonical_turns_use_only_visible_parts_and_scoped_text_cursors() {
+        let original = scope();
+        let turn = |role: &str, content| SessionContextNode {
+            hash: "node".into(),
+            parent: None,
+            atom: "atom".into(),
+            depth: 1,
+            role: role.into(),
+            kind: "turn".into(),
+            content_chars: Some(40_000),
+            content,
+        };
+        let body = json!({"role":"user","parts":[
+            {"kind":"text","text":"你好"},
+            {"kind":"tool_result","type":"text","text":"hidden"},
+            {"kind":"reasoning","text":"hidden"},
+            {"kind":"image","text":"hidden"},
+            {"kind":"text","text":"😀"}
+        ]});
+        let item =
+            project_node(turn("user", Some(body.clone())), &original, true, b"pepper").unwrap();
+        assert_eq!(item.text.as_deref(), Some("你好😀"));
+        assert!(item.text_complete);
+        for role in ["assistant", "tool", "developer"] {
+            let mismatch =
+                project_node(turn(role, Some(body.clone())), &original, true, b"pepper").unwrap();
+            assert!(mismatch.text.is_none() && mismatch.text_cursor.is_none());
+        }
+        let mut legacy = turn("assistant", None);
+        legacy.content_chars = None;
+        let unavailable = project_node(legacy, &original, true, b"pepper").unwrap();
+        assert!(unavailable.text.is_none() && unavailable.text_cursor.is_none());
+        let large = project_node(turn("assistant", None), &original, true, b"pepper").unwrap();
+        let token = large.text_cursor.unwrap();
+        assert!(matches!(
+            decode_cursor(&token, &original, b"pepper").unwrap(),
+            Position::Text { offset: 0, .. }
+        ));
+        let foreign = SessionContextScope {
+            key_id: Uuid::now_v7(),
+            ..original
+        };
+        assert!(decode_cursor(&token, &foreign, b"pepper").is_err());
+    }
+
+    #[test]
     fn overview_extracts_only_visible_text_never_tools_or_reasoning() {
         let value = json!({"content":[
             {"type":"input_text","text":"完整问题"},
@@ -928,7 +953,10 @@ mod tests {
             {"type":"thinking","text":"hidden reasoning"},
             {"type":"text","text":"第二部分"}
         ]});
-        assert_eq!(message_text(&value).as_deref(), Some("完整问题第二部分"));
+        assert_eq!(
+            SessionContextNode::message_text("user", "message", &value).as_deref(),
+            Some("完整问题第二部分")
+        );
         assert_eq!(last_paragraph("first\n\nlast\nline\n"), "last\nline");
         assert_eq!(last_paragraph("first\r\n \r\n末段"), "末段");
     }
