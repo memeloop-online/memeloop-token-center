@@ -11,7 +11,7 @@ test('route account metadata, explicit help and access preview preserve the exac
   const origin = `http://127.0.0.1:${address.port}`;
   const browser = await chromium.launch({ headless: true });
   try {
-    const page = await browser.newPage({ hasTouch: true });
+    const page = await browser.newPage({ hasTouch: true, locale: 'zh-CN' });
     await page.clock.setFixedTime(new Date('2026-09-14T08:00:00Z'));
     const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
     await page.route('**/*', route => new URL(route.request().url()).origin === origin && !new URL(route.request().url()).pathname.startsWith('/internal/') ? route.continue() : route.abort());

@@ -1,11 +1,5 @@
-export const selfPortalRoutes = [
-  'overview',
-  'requests',
-  'sessions',
-  'usage',
-  'generations',
-  'generate',
-] as const;
+import { portalRouteKeys as selfPortalRoutes } from '../app/routes.js';
+export { selfPortalRoutes };
 
 export type SelfPortalRoute = typeof selfPortalRoutes[number];
 

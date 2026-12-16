@@ -4,11 +4,32 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, readdirSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 import test from 'node:test';
-import { contains, excludes, repository, run } from './contract-helpers.ts';
+import { contains, excludes, read, repository, run } from './contract-helpers.ts';
 
 const vendor = resolve(repository, 'vendor/rust_decimal');
 const sha256 = (payload: Buffer | string): string => createHash('sha256').update(payload).digest('hex');
 const fileSha = (path: string): string => sha256(readFileSync(path));
+
+test('Cargo keeps the reviewed zstd packages without the retired wreq stack', () => {
+  const cargo = read('Cargo.toml');
+  assert.match(cargo, /^zstd = "0\.14\.3"$/m);
+  assert.doesNotMatch(cargo, /^\s*wreq(?:-util|-proto|-rt)?\s*=/m);
+  const lock = read('Cargo.lock');
+  assert.doesNotMatch(lock, /^name = "wreq(?:-util|-proto|-rt)?"$/m);
+  const packages = lock.split('[[package]]');
+  for (const [name, version, checksum] of [
+    ['zstd', '0.14.3', 'db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70'],
+    ['zstd-safe', '8.2.0', 'ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b'],
+    ['zstd-sys', '2.1.2+zstd.1.5.7', '481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3'],
+  ] as const) {
+    const entries = packages.filter((entry) => entry.startsWith(`\nname = "${name}"\n`));
+    assert.equal(entries.length, 1, `exactly one selected ${name} package`);
+    const entry = entries[0]!;
+    assert(entry.includes(`\nversion = "${version}"\n`));
+    assert(entry.includes('\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'));
+    assert(entry.includes(`\nchecksum = "${checksum}"\n`));
+  }
+});
 
 function files(root: string): string[] {
   return readdirSync(root, { withFileTypes: true }).flatMap((entry) => {

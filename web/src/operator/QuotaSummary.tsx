@@ -7,6 +7,14 @@ import './upstreamQuota.css';
 import { useQuotaClock } from './useQuotaClock';
 import { quotaCreditPresentation } from './upstreamQuota';
 
+export function QuotaResetCreditExpiry({ snapshot, now, as: Tag = 'span' }: { snapshot: UpstreamQuotaSnapshot; now?: number; as?: 'span' | 'p' }) {
+  const { t, locale } = useI18n();
+  const clock = useQuotaClock();
+  if (!snapshot.capabilities?.reset_credit_expiry) return null;
+  const expiry = quotaResetCreditExpiry(snapshot, now ?? clock);
+  return <Tag data-reset-credit-expiry={expiry.state}>{t(expiry.state === 'known' ? 'quota.creditExpiresAt' : expiry.state === 'none' ? 'quota.noUnexpiredCredits' : 'quota.creditExpiryUnknown', { time: expiry.at === undefined ? '—' : new Date(expiry.at).toLocaleString(locale) })}</Tag>;
+}
+
 export function QuotaCredits({ snapshot, now, refreshFailed = false, compact = false }: { snapshot: UpstreamQuotaSnapshot; now: number; refreshFailed?: boolean; compact?: boolean }) {
   const { t, locale } = useI18n();
   const presentation = quotaCreditPresentation(snapshot, locale, now, refreshFailed);
@@ -62,7 +70,6 @@ export function QuotaSummary({
   const preference = useQuotaWindowPreference(snapshot);
   const presentation = quotaSummaryPresentation(snapshot, now, refreshFailed, preference.value);
   const highest = snapshot ? quotaSummaryWindow(snapshot, preference.value) : undefined;
-  const resetCreditExpiry = snapshot ? quotaResetCreditExpiry(snapshot, now) : undefined;
   const text = t(presentation.key, {
     name: highest && snapshot ? label(snapshot.provider, highest) : '',
     percent: formatPercent(presentation.usedPercent === null ? null : presentation.usedPercent / 100, locale),
@@ -88,10 +95,7 @@ export function QuotaSummary({
     <p>{t(historical ? 'quota.lastObservedAt' : 'quota.observedAt', { time: new Date(snapshot.observed_at!).toLocaleString(locale) })}</p>
     {historical && <p>{text}</p>}
     <QuotaCredits snapshot={snapshot} now={now} refreshFailed={refreshFailed} />
-    {showResetCreditExpiryInTooltip && resetCreditExpiry && <p data-reset-credit-expiry={resetCreditExpiry.state}>{t(
-      resetCreditExpiry.state === 'known' ? 'quota.creditExpiresAt' : resetCreditExpiry.state === 'none' ? 'quota.noUnexpiredCredits' : 'quota.creditExpiryUnknown',
-      { time: resetCreditExpiry.at === undefined ? '—' : new Date(resetCreditExpiry.at).toLocaleString(locale) },
-    )}</p>}
+    {showResetCreditExpiryInTooltip && <QuotaResetCreditExpiry snapshot={snapshot} now={now} as="p" />}
     <ul>{snapshot.windows.map(window => <li key={window.id}>
       <span>{label(snapshot.provider, window)}</span>
       <strong>{mode === 'remaining' ? t('quota.usedPercentValue', { percent: formatPercent(quotaUsedPercent(window) === null ? null : quotaUsedPercent(window)! / 100, locale) }) : formatPercent(quotaUsedPercent(window) === null ? null : quotaUsedPercent(window)! / 100, locale)}</strong>

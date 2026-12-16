@@ -1052,6 +1052,28 @@ impl Database {
         limit: i64,
         key_material: &[u8],
     ) -> Result<Vec<UpstreamAccountView>, AppError> {
+        self.list_upstream_accounts_with_transport_projection(
+            tenant_external_id,
+            before_created_at,
+            before_id,
+            limit,
+            key_material,
+            |_, _, _| {},
+        )
+        .await
+    }
+
+    /// Project additional control-plane capabilities while the current
+    /// credential is open, without returning credentials or rereading accounts.
+    pub(crate) async fn list_upstream_accounts_with_transport_projection(
+        &self,
+        tenant_external_id: Option<&str>,
+        before_created_at: Option<i64>,
+        before_id: Option<Uuid>,
+        limit: i64,
+        key_material: &[u8],
+        mut project: impl FnMut(&UpstreamAccountView, &UpstreamCredential, Option<&str>),
+    ) -> Result<Vec<UpstreamAccountView>, AppError> {
         let before_created_at = before_created_at.unwrap_or(i64::MAX);
         let before_id = before_id
             .map(|value| value.to_string())
@@ -1115,7 +1137,12 @@ impl Database {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|row| upstream_account_view_with_transport(row, key_material))
+            .map(|row| {
+                let flow: Option<String> = row.try_get("oauth_driver")?;
+                project_account_transport(row, key_material, |account, credential| {
+                    project(account, credential, flow.as_deref());
+                })
+            })
             .collect()
     }
     /// Lists every upstream account for a global operator. Tenant-scoped
@@ -1300,11 +1327,20 @@ pub(super) fn upstream_account_view_with_transport(
     row: sqlx::any::AnyRow,
     key_material: &[u8],
 ) -> Result<UpstreamAccountView, AppError> {
+    project_account_transport(row, key_material, |_, _| {})
+}
+
+fn project_account_transport(
+    row: sqlx::any::AnyRow,
+    key_material: &[u8],
+    project: impl FnOnce(&UpstreamAccountView, &UpstreamCredential),
+) -> Result<UpstreamAccountView, AppError> {
     let ciphertext: Option<String> = row.try_get("credential_ciphertext")?;
     let mut view = upstream_account_view(row)?;
     if let Some(ciphertext) = ciphertext {
         let credential = open_credential(&ciphertext, key_material)?;
         view.attach_proxy_metadata(&credential, key_material)?;
+        project(&view, &credential);
     } else {
         view.can_update_transport_proxy = false;
     }

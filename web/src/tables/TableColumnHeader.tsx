@@ -2,7 +2,8 @@ import { Button, DetailTooltip, Input } from '../design-system';
 import { useI18n } from '../i18n';
 import type { TableColumn, useTableRows } from './useTableRows';
 
-export function TableColumnHeader<T>({ column, table, hint }: {
+export function TableColumnHeader<T>({ column, table, hint, filterLabel, filterHintId }: {
+  filterLabel?: string | false; filterHintId?: string;
   column: TableColumn<T>; table: ReturnType<typeof useTableRows<T>>; hint?: string;
 }) {
   const { t } = useI18n();
@@ -13,8 +14,9 @@ export function TableColumnHeader<T>({ column, table, hint }: {
   return <th scope="col" aria-sort={direction}>
     <div className="table-column-controls">
       {hint ? <DetailTooltip content={hint}>{action}</DetailTooltip> : action}
-      <Input size="small" aria-label={`${t('filter.open')}: ${column.label}`} value={table.filters[column.id] ?? ''}
-        onChange={(_, data) => table.filter(column.id, data.value)} />
+      {filterLabel !== false && <Input size="small" placeholder={filterLabel}
+        aria-label={filterLabel ?? `${t('filter.open')}: ${column.label}`} aria-describedby={filterHintId}
+        value={table.filters[column.id] ?? ''} onChange={(_, data) => table.filter(column.id, data.value)} />}
     </div>
   </th>;
 }

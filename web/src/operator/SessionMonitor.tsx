@@ -1,7 +1,7 @@
 import { createSemanticViewLoader } from '../semanticViewReader.js';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createSessionContextLoader } from '../sessionContextReader.js';
-import { api, apiRead } from '../api.js';
+import { api, apiRead, ApiError, apiDiagnosticMessage } from '../api.js';
 import { readArchiveRange, type ArchiveRangeLoader } from '../archiveRange.js';
 import { useI18n } from '../i18n.js';
 import { Notice, Button, Checkbox } from '../design-system';
@@ -92,10 +92,24 @@ function requestArchivePath(tenant: string, requestId: string, side?: 'request' 
   return `/internal/v1/requests/${encodeURIComponent(requestId)}${side ? `/archive/${side}` : ''}${query ? `?${query}` : ''}`;
 }
 
-function messageOf(reason: unknown, fallback: string) {
-  // Browser-generated timeout strings are not product copy.
-  if (reason instanceof Error && (reason.name === 'TimeoutError' || reason.name === 'AbortError')) return fallback;
-  return reason instanceof Error ? reason.message : fallback;
+class InvalidSessionPage extends Error {}
+
+function isRenderableSession(session: LogicalSessionSummary) {
+  return typeof session?.session_id === 'string' && typeof session.key_id === 'string'
+    && (session.session_name == null || typeof session.session_name === 'string')
+    && (session.key_alias == null || typeof session.key_alias === 'string')
+    && typeof session.model === 'string' && typeof session.unlinked === 'boolean'
+    && typeof session.last_status === 'string'
+    && Number.isFinite(session.last_activity_at) && Number.isFinite(session.requests)
+    && Array.isArray(session.costs)
+    && session.costs.every(value => typeof value?.currency === 'string' && typeof value.cost === 'string');
+}
+
+function validateSessionPage(response: LogicalSessionSummaryBatchResponse) {
+  if (!Number.isFinite(response?.generated_at) || !Array.isArray(response?.sessions)
+    || !response.sessions.every(isRenderableSession)) {
+    throw new InvalidSessionPage();
+  }
 }
 
 export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOverflowed, focus, streamState, onSelectRequest, onOpenUnlinkedRequests, onReturnOrigin, refreshCadence }: {
@@ -112,6 +126,14 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   refreshCadence?: { intervalMs: number; paused: boolean; onIntervalChange: (value: number) => void };
 }) {
   const { locale, t } = useI18n();
+  function messageOf(reason: unknown, fallback: string) {
+    if (reason instanceof InvalidSessionPage) return t('sessions.invalidResponse');
+    if (reason instanceof Error && reason.name === 'TimeoutError') return t('sessions.readTimeout');
+    if (!(reason instanceof ApiError)) return fallback;
+    return apiDiagnosticMessage(reason, fallback, {
+      requestId: t('request.correlationId'), streamInterrupted: t('request.streamInterrupted'),
+    });
+  }
   const scopeKey = `${tenant}\0${token}`;
   const [sessions, setSessions] = useState<LogicalSessionSummary[]>([]);
   const [listScope, setListScope] = useState('');
@@ -239,6 +261,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
             { attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal },
           );
       if (!request.isCurrent() || sequence !== listSequence.current) return false;
+      validateSessionPage(response);
       const page = response.sessions;
       const resetActiveTail = background && loadedOlderList.current && selectedFilters.state === 'active';
       setSessions((current) => {
@@ -309,6 +332,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
       });
       if (!request.isCurrent() || sequence !== listSequence.current) return undefined;
+      validateSessionPage(response);
       setListScope(requestScope);
       return response;
     } catch (reason) {
@@ -738,6 +762,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       do {
         const page = await api<LogicalSessionListResponse>(sessionsPath(tenant, batchFilters, cursor), token.trim(), { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) });
         if (controller.signal.aborted || generation !== scopeGeneration.current) return;
+        validateSessionPage(page);
         const candidates = page.sessions
           .filter((session) => !session.unlinked && !session.session_name?.trim() && sessionIdentityUuid.test(session.session_id))
           .map((session): SessionIdentity => ({ key_id: session.key_id, session_id: session.session_id }));
@@ -765,6 +790,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   const visibleSessions = listScope === scopeKey ? sessions : [];
   const visibleDetail = detailScope === scopeKey ? detail : undefined;
   const visibleError = errorScope === scopeKey ? error : '';
+  const listUnavailable = visibleError && errorTarget === 'list' && listScope !== scopeKey;
   const visibleNamingBatch = namingBatch?.scope === scopeKey ? namingBatch : undefined;
   const openSessionIdentity = (target: SessionIdentity) => {
     const next: SessionFilters = { q: target.session_id, keyId: target.key_id, model: '', state: '' };
@@ -822,6 +848,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       <label>{t('sessions.state')}<select value={draft.state} onChange={(event) => setDraft({ ...draft, state: event.target.value as SessionFilters['state'] })}><option value="">{t('common.all')}</option><option value="active">{t('sessions.filter.active')}</option><option value="has_errors">{t('sessions.filter.hasErrors')}</option></select></label>
       <div className="filter-actions"><button type="submit" disabled={loading}>{t('traffic.applyFilters')}</button><button type="button" className="secondary" disabled={loading || !Object.values(filters).some(Boolean)} onClick={() => { setDraft(emptySessionFilters); setFilters(emptySessionFilters); }}>{t('traffic.clearFilters')}</button></div>
     </form>
+    {!listUnavailable && <>
     <p className="muted session-result-count">{loading && !visibleSessions.length ? t('common.loading') : t('sessions.serverFiltered', { count: visibleSessions.length })}{listScope === scopeKey && generatedAt > 0 && <> · {t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}</>}</p>
     <div className="session-workspace">
       <section className="session-browser" aria-label={t('sessions.recent')}>
@@ -834,7 +861,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       </section>
       <div className="session-detail-region">
         {!visibleDetail && detailLoading && <div className="session-detail-skeleton" role="status" aria-label={t('common.loading')}><i /><i /><i /><i /></div>}
-        {!visibleDetail && !detailLoading && <div className="empty">{selected && visibleError ? <button type="button" className="secondary" onClick={() => void selectSession(selected)}>{t('sessions.retryLoad')}</button> : t('sessions.selectHint')}</div>}
+        {!visibleDetail && !detailLoading && !visibleError && <div className="empty">{t('sessions.selectHint')}</div>}
         {visibleDetail && <SessionDetailSurface detail={visibleDetail} summary={selected} showDiagnosticIds loading={detailLoading} onLoadOlder={() => void loadEarlier()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader}
           backNav={<p className="session-origin-nav"><Button appearance="transparent" className="table-link" onClick={returnFromDetail}><span aria-hidden="true">←</span> {t(returnOrigin ? 'sessions.backToRequest' : 'sessions.backToList')}</Button></p>}
           parentNav={selectedParent ? <p className="session-parent-nav"><Button appearance="transparent" className="table-link"
@@ -855,5 +882,6 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       </div>
     </div>
     {returnTailHeight > 0 && <div aria-hidden="true" style={{ height: returnTailHeight }} />}
+    </>}
   </>;
 }

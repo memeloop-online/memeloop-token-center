@@ -3,8 +3,8 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { selfPortalRouteFromSearch, selfPortalRoutes, selfPortalSearchForRoute } from '../src/self/routes.js';
 
-test('portal route adapter accepts only the six public view keys', () => {
-  assert.deepEqual(selfPortalRoutes, ['overview', 'requests', 'sessions', 'usage', 'generations', 'generate']);
+test('portal route adapter accepts the public views and local settings', () => {
+  assert.deepEqual(selfPortalRoutes, ['overview', 'requests', 'sessions', 'usage', 'generations', 'generate', 'system-settings']);
   assert.equal(selfPortalRouteFromSearch('?view=sessions'), 'sessions');
   assert.equal(selfPortalRouteFromSearch('?view=unknown'), 'overview');
   assert.equal(selfPortalSearchForRoute('overview'), '');

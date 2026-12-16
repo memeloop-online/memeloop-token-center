@@ -11,6 +11,7 @@ declare global {
       calls: number;
       directories: string[];
       writeCalls: number;
+      read: () => Promise<unknown>;
       write: () => Promise<unknown>;
       previousWrite: () => Promise<unknown>;
       mismatchedPages: boolean;
@@ -25,6 +26,7 @@ declare global {
 }
 const fixture = window.loginCycleFixture = {
   directories: [] as string[],
+  read: async (): Promise<unknown> => {},
   calls: 0, writeCalls: 0, write: async (): Promise<unknown> => {}, previousWrite: async (): Promise<unknown> => {}, mismatchedPages: new URLSearchParams(location.search).has('changed'), publishedCounts: [] as number[], pageCalls: [] as Window['loginCycleFixture']['pageCalls'],
   previousRelease: (_status: number) => {}, release: (_status: number) => {}, invoke: (_action: Action) => {},
   state: { sessionKey: '', validated: false, status: '', tenant: '', count: 0 } as Window['loginCycleFixture']['state'],
@@ -66,6 +68,7 @@ function Fixture() {
   fixture.publishedCounts.push(scope.tenants.length);
   fixture.state = { sessionKey: scope.sessionKey, validated: scope.validated, status: scope.status.kind, cycle: scope.loginCycle, tenant: scope.tenant, count: scope.tenants.length };
   fixture.write = () => api('/internal/v1/tenant-management', scope.sessionKey, { method: 'POST', body: '{}' });
+  fixture.read = () => api('/internal/v1/providers', scope.sessionKey);
   fixture.invoke = action => {
     if (action === 'logout') void scope.signOut();
     else if (action === 'refresh') void scope.refreshTenants();

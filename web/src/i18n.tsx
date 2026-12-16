@@ -345,6 +345,8 @@ const zh = {
   'sessions.serverFiltered': '已显示 {{count}} 项', 'sessions.generatedAt': '更新于 {{time}}', 'sessions.live.connecting': '正在连接实时请求流…', 'sessions.live.live': '实时连接正常', 'sessions.live.refreshing': '收到新请求，正在刷新…',
   'sessions.live.reconnecting': '正在重新连接…', 'sessions.live.idle': '实时连接未启动', 'sessions.loadFailed': '无法载入会话', 'sessions.detailFailed': '无法载入会话详情',
   'sessions.retryLoad': '重试载入会话',
+  'sessions.readTimeout': '会话读取超时，请重试。',
+  'sessions.invalidResponse': '会话数据格式异常，请重试。',
   'sessions.credentialCatalogDenied': '无客户端凭据目录权限（keys:read），可直接粘贴凭据 ID 筛选。',
   'sessions.title.generate': 'AI 生成标题',
   'sessions.title.generating': '正在生成标题…',
@@ -1292,6 +1294,8 @@ const en = {
   'sessions.serverFiltered': '{{count}} shown', 'sessions.generatedAt': 'Updated {{time}}', 'sessions.live.connecting': 'Connecting to the live request stream…', 'sessions.live.live': 'Live connection healthy', 'sessions.live.refreshing': 'New request received; refreshing…',
   'sessions.live.reconnecting': 'Reconnecting…', 'sessions.live.idle': 'Live connection not started', 'sessions.loadFailed': 'Could not load sessions', 'sessions.detailFailed': 'Could not load session details',
   'sessions.retryLoad': 'Retry loading sessions',
+  'sessions.readTimeout': 'The session request timed out. Please retry.',
+  'sessions.invalidResponse': 'Unexpected session data. Please retry.',
   'sessions.credentialCatalogDenied': 'No client credential directory access (keys:read); paste a credential ID to filter.',
   'sessions.title.generate': 'Generate AI title',
   'sessions.title.generating': 'Generating title…',
@@ -1922,24 +1926,65 @@ const schemaFields: Record<string, [string, string]> = {
   batch_size: ['生成数量', 'Output count'],
 };
 
-interface I18nValue { locale: Locale; setLocale: (locale: Locale) => void; t: (key: string, variables?: Variables) => string }
+type Theme = 'light' | 'dark';
+interface I18nValue {
+  locale: Locale;
+  localePreference: Locale | 'auto';
+  themePreference: Theme | 'auto';
+  theme: Theme;
+  setLocale: (locale: Locale | 'auto') => void;
+  setTheme: (theme: Theme | 'auto') => void;
+  t: (key: string, variables?: Variables) => string;
+}
 const I18nContext = createContext<I18nValue | undefined>(undefined);
 
+function readPreferences() {
+  const language = localStorage.getItem('mtc-locale');
+  const color = localStorage.getItem('mtc-theme');
+  const localePreference: Locale | 'auto' = language === 'zh-CN' || language === 'en' ? language : 'auto';
+  const themePreference: Theme | 'auto' = color === 'dark' || color === 'light' ? color : 'auto';
+  const preferred = navigator.languages?.find(value => /^(zh|en)(-|$)/i.test(value)) ?? navigator.language;
+  const locale: Locale = localePreference === 'auto' ? /^zh(-|$)/i.test(preferred) ? 'zh-CN' : 'en' : localePreference;
+  const theme: Theme = themePreference === 'auto' ? matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark' : themePreference;
+  return { localePreference, themePreference, locale, theme };
+}
+
 export function I18nProvider({ children }: { children: ReactNode }) {
-  const [locale, setLocale] = useState<Locale>(() => localStorage.getItem('mtc-locale') === 'en' ? 'en' : 'zh-CN');
+  const [preferences, update] = useState(readPreferences);
+  const { locale } = preferences;
   useEffect(() => {
-    localStorage.setItem('mtc-locale', locale);
+    const query = matchMedia('(prefers-color-scheme: light)');
+    const sync = () => update(readPreferences());
+    const storage = (event: StorageEvent) => {
+      if (!event.key || event.key === 'mtc-locale' || event.key === 'mtc-theme') sync();
+    };
+    window.addEventListener('storage', storage);
+    window.addEventListener('languagechange', sync);
+    query.addEventListener('change', sync);
+    return () => {
+      window.removeEventListener('storage', storage);
+      window.removeEventListener('languagechange', sync);
+      query.removeEventListener('change', sync);
+    };
+  }, []);
+  useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
+  function save(key: string, value: string) {
+    if (value === 'auto') localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+    update(readPreferences());
+  }
   const value = useMemo<I18nValue>(() => ({
-    locale,
-    setLocale,
+    ...preferences,
+    setLocale: value => save('mtc-locale', value),
+    setTheme: value => save('mtc-theme', value),
     t: (key, variables) => {
       const template = translationCatalogs[locale][key] ?? translationCatalogs.en[key] ?? key;
       return Object.entries(variables ?? {}).reduce((text, [name, replacement]) =>
         text.replaceAll(`{{${name}}}`, String(replacement)), template);
     },
-  }), [locale]);
+  }), [preferences]);
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 

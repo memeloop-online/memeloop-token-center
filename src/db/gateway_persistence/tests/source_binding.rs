@@ -1,9 +1,10 @@
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires CI PostgreSQL"]
 async fn postgres_source_binding_uses_owned_partition_and_preserves_replay() {
-    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let database = Database::connect(isolated.url()).await.unwrap();
     let fixture = Fixture::with_database(database, tempfile::tempdir().unwrap()).await;
@@ -99,6 +100,13 @@ async fn postgres_source_binding_uses_owned_partition_and_preserves_replay() {
             .await
             .unwrap();
     assert_eq!(absent, 0, "ownership mismatch writes no staging state");
+    let request_version = "SELECT xmin::text FROM request_records WHERE id=$1 AND created_at=$2";
+    let before: String = sqlx::query_scalar(request_version)
+        .bind(request_id.to_string())
+        .bind(created_at)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
     assert!(
         db.record_request_source_state(
             identity,
@@ -110,6 +118,45 @@ async fn postgres_source_binding_uses_owned_partition_and_preserves_replay() {
         )
         .await
         .unwrap()
+    );
+    let stage_version = "SELECT xmin::text FROM archive_staging_attempts WHERE attempt_id=$1";
+    let stage_before: String = sqlx::query_scalar(stage_version)
+        .bind(request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    db.locked_source_owner(&mut tx, identity, &locator)
+        .await
+        .unwrap()
+        .unwrap();
+    db.locked_source_stage(&mut tx, identity)
+        .await
+        .unwrap()
+        .unwrap();
+    for sql in [
+        "SELECT id FROM request_records WHERE id=$1 FOR NO KEY UPDATE NOWAIT",
+        "SELECT attempt_id FROM archive_staging_attempts WHERE attempt_id=$1 FOR NO KEY UPDATE NOWAIT",
+    ] {
+        let error = sqlx::query(sql)
+            .bind(request_id.to_string())
+            .execute(&db.gateway_persistence.pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+    }
+    tx.commit().await.unwrap();
+    let stage_after: String = sqlx::query_scalar(stage_version)
+        .bind(request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stage_before, stage_after,
+        "locking must not rewrite the stage"
     );
     assert!(
         db.record_request_source_state(
@@ -123,6 +170,13 @@ async fn postgres_source_binding_uses_owned_partition_and_preserves_replay() {
         .await
         .unwrap()
     );
+    let after: String = sqlx::query_scalar(request_version)
+        .bind(request_id.to_string())
+        .bind(created_at)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after, "source binding must not rewrite the request");
     assert!(
         !db.record_request_source_state(
             identity,
@@ -149,8 +203,18 @@ async fn postgres_source_binding_uses_owned_partition_and_preserves_replay() {
         .await
         .unwrap();
     assert_eq!(status, "reserved");
-    let plan = sqlx::query_scalar::<_, String>("EXPLAIN (FORMAT TEXT) UPDATE request_records SET request_object=request_object WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 AND request_object=$4 AND created_at=$5 AND key_id=$6 RETURNING key_id")
-        .bind(request_id.to_string()).bind(fixture.key.tenant_id.to_string()).bind(reservation.id.to_string()).bind(&locator).bind(created_at).bind(fixture.key.key_id.to_string()).fetch_all(&db.pool).await.unwrap();
+    let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (FORMAT TEXT) {PG_SOURCE_OWNER}"
+    )))
+    .bind(request_id.to_string())
+    .bind(fixture.key.tenant_id.to_string())
+    .bind(reservation.id.to_string())
+    .bind(&locator)
+    .bind(created_at)
+    .bind(fixture.key.key_id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
     let relation_scans: Vec<_> = plan
         .iter()
         .filter(|line| line.contains("Scan ") && line.contains("request_records_"))

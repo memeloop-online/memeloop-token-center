@@ -6,8 +6,9 @@ import type { Page, Request } from 'playwright';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { DogfoodWorld } from '../support/world.js';
 
+import { openPersonalIdentity } from './app-route.support.js';
+
 const sessionDisplayName = 'Synthetic OIDC tenant operator';
-const tenantScopeLabel = 'Access scope: Current tenant';
 
 interface Observation { path: string; status: number }
 interface ScenarioEvidence {
@@ -93,7 +94,7 @@ When('the operator explicitly signs in through the synthetic HTTPS identity prov
   try {
     await beforeLeaving(this, 'explicit sign-in');
     await page.getByRole('link', { name: 'Sign in', exact: true }).click();
-    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+    await page.locator('.app-account').waitFor();
   } catch { throw new Error('Explicit HTTPS OIDC login did not establish the operator session'); }
   const url = new URL(page.url());
   assert.equal(url.origin, runtime.oidc!.origin);
@@ -168,10 +169,10 @@ Then('the existing scoped accounts remain authorized after reloading', async fun
     assert.ok(accounts.some(account => account.id === runtime.requireSeed().otherUpstreamId));
     assert.ok(runtime.oidcOtherAccount);
     assert.ok(!accounts.some(account => account.id === runtime.oidcOtherAccount!.id));
-    await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Sign out', exact: true }).count(), 0);
     const identity = page.locator('.app-sidebar .operator-session-display');
     await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
-    await identity.getByText(tenantScopeLabel, { exact: true }).waitFor();
+    assert.equal(await identity.getByText(/Access scope:/).count(), 0);
     const context = await page.evaluate(async () => {
       const response = await fetch('/operator/auth/session', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
       return { status: response.status, value: await response.json() as { session_epoch: string; authorization_scope: string; tenant_external_id: string; groups: string[]; roles: string[]; scopes: string[] } };
@@ -243,6 +244,10 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
   const identity = page.locator('.operator-session-display');
   await identity.getByText(sessionDisplayName, { exact: true }).waitFor();
   await beforeLeaving(this, 'sign out');
+  await openPersonalIdentity(page);
+  await page.getByRole('region', { name: 'Current session', exact: true }).getByText(sessionDisplayName, { exact: true }).waitFor();
+  await page.locator('.identity-session-details').getByText('Access scope: Current tenant', { exact: true }).waitFor();
+  assert.equal(await page.locator('.identity-workspace [role="tab"]').count(), 1);
   const logout = page.waitForResponse(response => new URL(response.url()).pathname === '/operator/auth/logout');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   const logoutResponse = await logout;

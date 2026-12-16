@@ -26,9 +26,12 @@ export function apiDiagnosticMessage(reason: unknown, fallback: string, labels: 
 }
 
 // This UI fence never authorizes a request; the server still validates its cookie.
-let operatorWrites: { owner: object; sessionKey?: string; message: string; pending?: Promise<void> } | undefined;
-export function registerOperatorSessionWrites(owner: object, message: string): void {
-  operatorWrites = { owner, message };
+let operatorWrites: { owner: object; sessionKey?: string; message: string; pending?: Promise<void>; revalidate?: (key: string) => void } | undefined;
+export function registerOperatorSessionWrites(owner: object, message: string, revalidate?: (key: string) => void): void {
+  operatorWrites = { owner, message, revalidate };
+}
+export function unregisterOperatorSessionWrites(owner: object): void {
+  if (operatorWrites?.owner === owner) operatorWrites = undefined;
 }
 export function setOperatorSessionWrites(owner: object, sessionKey?: string, pending?: Promise<void>): void {
   if (operatorWrites?.owner === owner) {
@@ -68,6 +71,11 @@ export async function apiResponse<T>(
     init.signal?.throwIfAborted();
   }
   const response = await fetch(path, apiRequestInit(path, credential, init));
+  // Discovery reads use an empty key. The scope owns identity even while
+  // writes are paused, so let it match the rejecting request to its session.
+  if (response.status === 401 && path.startsWith('/internal/v1/') && credential && !init.signal?.aborted) {
+    operatorWrites?.revalidate?.(credential);
+  }
   const requestId = responseRequestId(response);
   const text = await response.text();
   let body: T | { error?: { code?: string; message?: string; message_en?: string } } = {} as T;

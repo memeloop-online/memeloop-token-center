@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import type { Locator, Page } from 'playwright';
+import type { Page } from 'playwright';
 
 export type AppSurface = 'operator' | 'portal';
 
@@ -62,8 +62,25 @@ export async function openUsageDimension(page: Page, label: string): Promise<voi
   assert.equal(await button.getAttribute('aria-pressed'), 'true');
 }
 
-export function appPreferenceControls(page: Page): Locator {
-  return (page.viewportSize()?.width ?? 1280) < 900
-    ? page.locator('.app-mobile-preferences')
-    : page.locator('.app-sidebar-footer');
+export async function setAppPreference(page: Page, value: 'en' | 'zh-CN' | 'light' | 'dark') {
+  // Change the real setting in a sibling tab without abandoning the draft or
+  // drilldown whose localized state the journey is checking.
+  const href = await page.locator('.app-navigation a[href$="system-settings"]').getAttribute('href');
+  assert.ok(href);
+  const settings = await page.context().newPage();
+  try {
+    await settings.goto(new URL(href, page.url()).href);
+    const language = value === 'en' || value === 'zh-CN';
+    await settings.locator('.app-appearance').getByRole('combobox', {
+      name: language ? /^(Language|语言)$/ : /^(Color theme|主题配色)$/,
+    }).selectOption(value);
+    await page.waitForFunction(({ language, value }) => (language ? document.documentElement.lang : document.documentElement.dataset.theme) === value, { language, value });
+  } finally { await settings.close(); }
+}
+
+export async function openPersonalIdentity(page: Page) {
+  const menu = page.locator('.app-mobile-menu[aria-expanded="false"]');
+  if (await menu.isVisible()) await menu.click();
+  await page.locator('.app-sidebar .app-account').click();
+  await page.locator('.app-main-content[data-route="identity"]').waitFor();
 }

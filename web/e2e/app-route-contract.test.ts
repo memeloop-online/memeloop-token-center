@@ -13,8 +13,8 @@ import {
 } from '../src/app/routes.js';
 
 test('portal and operator expose the complete product route sets', () => {
-  assert.deepEqual(portalRouteKeys, ['overview', 'requests', 'sessions', 'usage', 'generations', 'generate']);
-  assert.deepEqual(operatorRouteKeys, ['overview', 'requests', 'sessions', 'usage', 'generations', 'providers', 'proxy-groups', 'routes', 'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings']);
+  assert.deepEqual(portalRouteKeys, ['overview', 'requests', 'sessions', 'usage', 'generations', 'generate', 'system-settings']);
+  assert.deepEqual(operatorRouteKeys, ['overview', 'requests', 'sessions', 'usage', 'generations', 'providers', 'proxy-groups', 'routes', 'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings', 'identity']);
 });
 
 configureAppRouting('https://example.test', 'https://example.test');

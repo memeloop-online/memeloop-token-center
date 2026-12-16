@@ -24,6 +24,24 @@ use crate::response_archive_spool::{BufferedArchive, BufferedArchivePurpose};
 
 const TASK_LIMIT: usize = 16;
 const BYTE_LIMIT: usize = 32 * 1024 * 1024;
+// The locked subquery samples the lease clock only after any request writer
+// has finished. A key-share lock alone would allow request_object to change.
+const PG_SOURCE_OWNER: &str = "
+    SELECT owned.*, CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT) AS now_ms
+    FROM (
+        SELECT created_at, key_id FROM request_records
+        WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND request_object = $4
+          AND created_at = $5 AND key_id = $6
+        FOR NO KEY UPDATE
+    ) owned";
+
+fn source_write_lock(backend: DatabaseBackend) -> &'static str {
+    match backend {
+        DatabaseBackend::PostgreSql => " FOR NO KEY UPDATE",
+        DatabaseBackend::Sqlite => "", // BEGIN IMMEDIATE already serializes writers.
+    }
+}
+
 #[cfg(test)]
 const JOB_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -343,6 +361,66 @@ impl Database {
         }
     }
 
+    async fn locked_source_owner(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        identity: ArchiveSpoolIdentity,
+        locator: &str,
+    ) -> Result<Option<sqlx::any::AnyRow>, sqlx::Error> {
+        let request_id = identity.request_id.to_string();
+        let tenant_id = identity.tenant_id.to_string();
+        let query = match self.backend {
+            DatabaseBackend::Sqlite => sqlx::query(
+                "SELECT r.created_at, r.key_id, CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT) AS now_ms
+                 FROM request_record_locators l JOIN request_records r
+                   ON r.id = l.id AND r.tenant_id = l.tenant_id AND r.created_at = l.created_at AND r.key_id = l.key_id
+                 WHERE l.id = $1 AND l.tenant_id = $2 AND r.reservation_id = $3 AND r.request_object = $4",
+            )
+            .bind(request_id)
+            .bind(tenant_id)
+            .bind(identity.reservation_id.to_string())
+            .bind(locator),
+            DatabaseBackend::PostgreSql => {
+                // Resolve before planning and avoid a generic plan that locks unrelated partitions.
+                let Some(record) = sqlx::query(
+                    "SELECT created_at, key_id FROM request_record_locators WHERE id = $1 AND tenant_id = $2",
+                )
+                .bind(&request_id)
+                .bind(&tenant_id)
+                .fetch_optional(&mut **tx)
+                .await? else {
+                    return Ok(None);
+                };
+                sqlx::query(PG_SOURCE_OWNER)
+                    .persistent(false)
+                    .bind(request_id)
+                    .bind(tenant_id)
+                    .bind(identity.reservation_id.to_string())
+                    .bind(locator)
+                    .bind(record.try_get::<i64, _>("created_at")?)
+                    .bind(record.try_get::<String, _>("key_id")?)
+            }
+        };
+        query.fetch_optional(&mut **tx).await
+    }
+
+    async fn locked_source_stage(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        identity: ArchiveSpoolIdentity,
+    ) -> Result<Option<sqlx::any::AnyRow>, sqlx::Error> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT state, lease_owner, lease_token, lease_expires_at, backend_identity
+             FROM archive_staging_attempts WHERE attempt_id = $1 AND owner_kind = 'proxy_request'
+               AND owner_id = $1 AND purpose = 'request' AND writer_owner = 'gateway-source'
+               AND writer_token = $1{}",
+            source_write_lock(self.backend)
+        )))
+        .bind(identity.request_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await
+    }
+
     async fn retire_request_source_metadata(
         &self,
         identity: ArchiveSpoolIdentity,
@@ -354,30 +432,19 @@ impl Database {
             .filter(|key| key.owner.id() == identity.request_id)
             .ok_or_else(|| AppError::internal("gateway_request_source_identity"))?;
         let mut tx = self.begin_write_transaction().await?;
-        let partition = super::requests::request_partition(
-            &mut *tx,
-            self.backend,
-            &identity.request_id.to_string(),
-        )
-        .await?
-        .predicate();
-        let owned = sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE request_records SET request_object=request_object WHERE id=$1 AND tenant_id=$2 AND reservation_id=$3 AND request_object=$4{partition} RETURNING id")))
-            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
-            .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(locator)
-            .fetch_optional(&mut *tx).await?;
+        let owned = self.locked_source_owner(&mut tx, identity, locator).await?;
         if owned.is_none() {
             return Ok(false);
         }
         // Match the existing request -> stage -> spool lock order.
-        let stage = sqlx::query("UPDATE archive_staging_attempts SET updated_at=updated_at WHERE attempt_id=$1 AND owner_kind='proxy_request' AND owner_id=$1 AND purpose='request' AND writer_owner='gateway-source' AND writer_token=$1 RETURNING backend_identity")
-            .bind(identity.request_id.to_string()).fetch_optional(&mut *tx).await?;
+        let stage = self.locked_source_stage(&mut tx, identity).await?;
         if let Some(stage) = stage
             && stage.try_get::<Option<String>, _>("backend_identity")?
                 != key.backend_identity_text()
         {
             return Ok(false);
         }
-        let row = sqlx::query("UPDATE request_archive_spools SET updated_at=updated_at WHERE request_id=$1 RETURNING tenant_id,reservation_id,bound_locator,body_byte_count,body_blake3,cipher_bytes,chunk_count")
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT tenant_id,reservation_id,bound_locator,body_byte_count,body_blake3,cipher_bytes,chunk_count FROM request_archive_spools WHERE request_id=$1{}", source_write_lock(self.backend))))
             .bind(identity.request_id.to_string()).fetch_optional(&mut *tx).await?;
         if let Some(row) = row {
             let expected_digest = blake3::Hash::from_bytes(digest).to_hex().to_string();
@@ -860,64 +927,29 @@ impl Database {
                 let _ = SOURCE_BEGIN_BUSY.try_with(|busy| busy.set(true));
             }
         })?;
-        let (created_at, owned) = match self.backend {
-            DatabaseBackend::Sqlite => {
-                // BEGIN IMMEDIATE already serializes writers. Check the exact
-                // locator-owned row without issuing a no-op record update.
-                let owned = sqlx::query("SELECT r.created_at, r.key_id FROM request_record_locators l JOIN request_records r ON r.id = l.id AND r.tenant_id = l.tenant_id AND r.created_at = l.created_at AND r.key_id = l.key_id WHERE l.id = $1 AND l.tenant_id = $2 AND r.reservation_id = $3 AND r.request_object = $4")
-                    .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
-                    .bind(identity.reservation_id.to_string()).bind(locator)
-                    .fetch_optional(&mut *transaction).await?;
-                let Some(owned) = owned else {
-                    return Ok(false);
-                };
-                (owned.try_get::<i64, _>("created_at")?, owned)
-            }
-            DatabaseBackend::PostgreSql => {
-                let record_locator = sqlx::query(
-            "SELECT created_at, key_id FROM request_record_locators WHERE id = $1 AND tenant_id = $2",
-        )
-        .bind(identity.request_id.to_string())
-        .bind(identity.tenant_id.to_string())
-        .fetch_optional(&mut *transaction)
-        .await?;
-                let Some(record_locator) = record_locator else {
-                    return Ok(false);
-                };
-                let created_at: i64 = record_locator.try_get("created_at")?;
-                let key_id: String = record_locator.try_get("key_id")?;
-                let owned = sqlx::query("UPDATE request_records SET request_object = request_object WHERE id = $1 AND tenant_id = $2 AND reservation_id = $3 AND request_object = $4 AND created_at = $5 AND key_id = $6 RETURNING key_id")
-            .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string()).bind(locator).bind(created_at).bind(&key_id)
-            .fetch_optional(&mut *transaction).await?;
-                let Some(owned) = owned else {
-                    return Ok(false);
-                };
-                (created_at, owned)
-            }
+        let Some(owned) = self
+            .locked_source_owner(&mut transaction, identity, locator)
+            .await?
+        else {
+            return Ok(false);
         };
-        let clock = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)"
-            }
-        };
-        let now: i64 = sqlx::query_scalar(clock)
-            .fetch_one(&mut *transaction)
-            .await?;
+        let created_at: i64 = owned.try_get("created_at")?;
+        let now: i64 = owned.try_get("now_ms")?;
         let expires_at =
             now.saturating_add(crate::archive_staging::ARCHIVE_STAGING_WRITE_LEASE_MILLIS);
-        let inserted = sqlx::query("INSERT INTO archive_staging_attempts (attempt_id, owner_kind, owner_id, purpose, intent_digest, state, writer_owner, writer_token, lease_owner, lease_token, lease_expires_at, next_cleanup_at, created_at, updated_at, backend_identity) VALUES ($1, 'proxy_request', $1, 'request', $2, 'writing', 'gateway-source', $1, 'gateway-source', $1, $3, NULL, $4, $4, $5) ON CONFLICT(attempt_id) DO NOTHING")
+        let inserted = sqlx::query("INSERT INTO archive_staging_attempts (attempt_id, owner_kind, owner_id, purpose, intent_digest, state, writer_owner, writer_token, lease_owner, lease_token, lease_expires_at, next_cleanup_at, created_at, updated_at, backend_identity) VALUES ($1, 'proxy_request', $1, 'request', $2, 'writing', 'gateway-source', $1, 'gateway-source', $1, $3, NULL, $4, $4, $5) ON CONFLICT(attempt_id) DO NOTHING RETURNING state, lease_owner, lease_token, lease_expires_at, backend_identity")
             .bind(identity.request_id.to_string()).bind(blake3::Hash::from_bytes(digest).to_hex().to_string())
             .bind(expires_at).bind(now).bind(&backend_identity)
-            .execute(&mut *transaction).await?;
-        if recovery && success == Some(false) && inserted.rows_affected() == 1 {
+            .fetch_optional(&mut *transaction).await?;
+        let fresh = inserted.is_some();
+        if recovery && success == Some(false) && fresh {
             transaction.commit().await?;
             return Ok(false);
         }
-        let stage = sqlx::query("UPDATE archive_staging_attempts SET updated_at = updated_at WHERE attempt_id = $1 AND owner_kind = 'proxy_request' AND owner_id = $1 AND purpose = 'request' AND writer_owner = 'gateway-source' AND writer_token = $1 RETURNING state, lease_owner, lease_token, lease_expires_at, backend_identity")
-            .bind(identity.request_id.to_string()).fetch_optional(&mut *transaction).await?;
+        let stage = match inserted {
+            Some(row) => Some(row),
+            None => self.locked_source_stage(&mut transaction, identity).await?,
+        };
         let Some(stage) = stage else {
             return Ok(false);
         };
@@ -931,9 +963,13 @@ impl Database {
             && stage
                 .try_get::<Option<i64>, _>("lease_expires_at")?
                 .is_some_and(|expiry| expiry > now);
-        let existing: Option<String> = sqlx::query_scalar("SELECT state FROM request_archive_spools WHERE request_id = $1 AND tenant_id = $2 AND reservation_id = $3")
+        let existing: Option<String> = if success.is_some() || recovery {
+            sqlx::query_scalar("SELECT state FROM request_archive_spools WHERE request_id = $1 AND tenant_id = $2 AND reservation_id = $3")
             .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string()).bind(identity.reservation_id.to_string())
-            .fetch_optional(&mut *transaction).await?;
+            .fetch_optional(&mut *transaction).await?
+        } else {
+            None
+        };
         if recovery {
             if success == Some(false) && (live || existing.as_deref() == Some("bound")) {
                 return Ok(false);
@@ -959,7 +995,7 @@ impl Database {
         if success.is_some() {
             sqlx::query("UPDATE archive_staging_attempts SET state = 'cleanup_pending', lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, next_cleanup_at = $2, updated_at = $2 WHERE attempt_id = $1")
                 .bind(identity.request_id.to_string()).bind(now).execute(&mut *transaction).await?;
-        } else {
+        } else if !fresh {
             sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = $2, updated_at = $3 WHERE attempt_id = $1 AND state = 'writing'")
                 .bind(identity.request_id.to_string()).bind(expires_at).bind(now).execute(&mut *transaction).await?;
         }

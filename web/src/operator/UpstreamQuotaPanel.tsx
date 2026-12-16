@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
 import { formatCountdown, formatNumber, formatPercent } from '../format';
 import { useI18n } from '../i18n';
-import { UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, quotaEffectiveSnapshot, quotaObservationState, quotaReadErrorMessage, quotaRefreshDiagnostic, quotaRemaining, quotaResetCreditExpiry, quotaSourceLabel, quotaUnitMessage, quotaUsedPercent, upstreamQuotaPath, type UpstreamQuotaDiagnostic, type UpstreamQuotaSnapshot } from './upstreamQuota';
-import { QuotaCredits, QuotaWindowSelector, useQuotaWindowLabel } from './QuotaSummary';
+import { UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, quotaEffectiveSnapshot, quotaObservationState, quotaReadErrorMessage, quotaRefreshDiagnostic, quotaRemaining, quotaSourceLabel, quotaUnitMessage, quotaUsedPercent, upstreamQuotaPath, type UpstreamQuotaDiagnostic, type UpstreamQuotaSnapshot } from './upstreamQuota';
+import { QuotaCredits, QuotaResetCreditExpiry, QuotaWindowSelector, useQuotaWindowLabel } from './QuotaSummary';
 import { useQuotaClock } from './useQuotaClock';
 import type { QuotaReadState } from './useUpstreamQuotaReads';
 import './upstreamQuota.css';
@@ -57,13 +57,6 @@ export function UpstreamQuotaDetails({ snapshot, refreshError, diagnostic }: { s
   </div>;
 }
 
-export function QuotaResetCreditExpiry({ snapshot, now }: { snapshot: UpstreamQuotaSnapshot; now?: number }) {
-  const { t, locale } = useI18n();
-  const clock = useQuotaClock();
-  const expiry = quotaResetCreditExpiry(snapshot, now ?? clock);
-  return <span data-reset-credit-expiry={expiry.state}>{t(expiry.state === 'known' ? 'quota.creditExpiresAt' : expiry.state === 'none' ? 'quota.noUnexpiredCredits' : 'quota.creditExpiryUnknown', { time: expiry.at === undefined ? '—' : new Date(expiry.at).toLocaleString(locale) })}</span>;
-}
-
 /** Capability discovery must remain visible even when the first read fails.
  * An absent snapshot is unknown, never evidence that a supplier supports reset.
  * Rendering without a snapshot performs no request. An actionable snapshot may
@@ -82,7 +75,7 @@ export function UpstreamQuotaResetSection({ accountId, accountName, tenant, toke
     <div className="upstream-quota-reset-heading">
       {capability?.available_credits !== null && capability?.available_credits !== undefined && <span>{t('quota.resetCredits', { available: formatNumber(capability.available_credits, locale), applicable: capability.applicable_credits === null ? '—' : formatNumber(capability.applicable_credits, locale) })}</span>}
     </div>
-      {snapshot.provider === 'openai-codex' && <QuotaResetCreditExpiry snapshot={snapshot} />}
+      <QuotaResetCreditExpiry snapshot={snapshot} />
       {capability?.credit_error_code && <p>{t('quota.resetCreditsUnavailable')} {t(quotaReadErrorMessage(capability.credit_error_code))}</p>}
     <UpstreamQuotaReset accountId={accountId} accountName={accountName} tenant={tenant} token={token} snapshot={snapshot} canRecover={canRecover} onQuotaChanged={onQuotaChanged} />
     {resetSettings}

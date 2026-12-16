@@ -23,4 +23,6 @@ createRoot(document.getElementById('root')!).render(<I18nProvider><main style={{
   <section data-state="pending"><UpstreamQuotaResetSection {...props} /></section>
   <section data-state="failed"><UpstreamQuotaResetSection {...props} readFailed /></section>
   <section data-state="snapshot"><UpstreamQuotaResetSection {...props} snapshot={snapshot} /></section>
+  <section data-state="no-expiry"><UpstreamQuotaResetSection {...props} snapshot={{ ...snapshot, capabilities: { ...snapshot.capabilities, reset_credit_expiry: false } }} /></section>
+  <section data-state="declared-expiry"><UpstreamQuotaResetSection {...props} snapshot={{ ...snapshot, provider: 'fixture-provider' }} /></section>
 </main></I18nProvider>);

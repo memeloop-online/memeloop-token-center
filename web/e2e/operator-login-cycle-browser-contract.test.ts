@@ -10,6 +10,7 @@ declare global {
       calls: number;
       directories: string[];
       writeCalls: number;
+      read: () => Promise<unknown>;
       write: () => Promise<unknown>;
       previousWrite: () => Promise<unknown>;
       mismatchedPages: boolean;
@@ -36,6 +37,36 @@ test('cookie session discovery commits all 101 tenants only after the last page 
   const fixturePort = address.port;
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
+    const expiring = await browser.newPage();
+    await expiring.goto(`http://127.0.0.1:${fixturePort}/e2e/fixtures/operator-login-cycle.html?access=bound`);
+    await expiring.waitForFunction(() => window.loginCycleFixture.state.status === 'ready');
+    const race = await expiring.evaluate(async () => {
+      const fixture = window.loginCycleFixture;
+      const original = window.fetch;
+      let checks = 0;
+      let release!: () => void;
+      const delayed = new Promise<void>(resolve => { release = resolve; });
+      window.fetch = async (input, init) => {
+        if (input === '/internal/v1/providers') return new Response(null, { status: 401 });
+        if (input === '/operator/auth/session') {
+          if (++checks > 1) return new Response(null, { status: 401 });
+          const stale = await original(input, init);
+          await delayed;
+          return stale;
+        }
+        return original(input, init);
+      };
+      window.dispatchEvent(new Event('focus'));
+      const write = fixture.write().then(() => 'sent', () => 'blocked');
+      const rejected = await Promise.allSettled([fixture.read(), fixture.read()]);
+      const before = checks;
+      release();
+      const outcome = await write;
+      return { before, checks, outcome, writes: fixture.writeCalls, reads: rejected.map(result => result.status) };
+    });
+    assert.deepEqual(race, { before: 1, checks: 2, outcome: 'blocked', writes: 0, reads: ['rejected', 'rejected'] });
+    await expiring.waitForFunction(() => window.loginCycleFixture.state.status === 'disconnected');
+    await expiring.close();
     for (const access of ['bound', 'global', 'unknown', 'managed', 'manual']) {
       const page = await browser.newPage();
       await page.addInitScript(() => localStorage.setItem('mtc.operator.tenant.v1', 'stale'));

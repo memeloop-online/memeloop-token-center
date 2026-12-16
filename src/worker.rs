@@ -1663,6 +1663,8 @@ pub(crate) fn reviewed_archive_matches(
         && archive.get("response_object") == Some(&serde_json::json!(response))
 }
 
+const ARCHIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
 async fn archive_session_body_with_lease(
     db: &crate::db::Database,
     archive: &crate::archive::ArchiveStore,
@@ -1686,7 +1688,7 @@ async fn archive_session_body_with_lease(
         exact,
     ));
     drive_archive_with_heartbeat(lease_owner, request_id, archive_write, || {
-        db.renew_session_body_archive(lease_owner, request_id)
+        db.heartbeat_session_body_archive(lease_owner, request_id, ARCHIVE_HEARTBEAT_INTERVAL)
     })
     .await
 }
@@ -1703,7 +1705,7 @@ where
     F: FnMut() -> R,
 {
     tokio::pin!(archive);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    let mut heartbeat = tokio::time::interval(ARCHIVE_HEARTBEAT_INTERVAL);
     heartbeat.tick().await;
     loop {
         tokio::select! {
