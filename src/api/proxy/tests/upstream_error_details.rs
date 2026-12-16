@@ -804,6 +804,60 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
 }
 
 #[tokio::test]
+async fn codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_response() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (status, code) in [(401, "invalid_api_key"), (429, "rate_limit_exceeded")] {
+        let fixture = codex_route_fixture(&format!("overload-then-{status}")).await;
+        let upstream = MockServer::start().await;
+        let initial = AtomicBool::new(true);
+        let rejection =
+            json!({"error":{"code":code,"message":"final-only-private-marker"}}).to_string();
+        let expected = rejection.clone();
+        Mock::given(method("POST"))
+            .and(header_matcher("chatgpt-account-id", "account-123"))
+            .respond_with(move |_: &wiremock::Request| {
+                if initial.swap(false,Ordering::Relaxed) {
+                    ResponseTemplate::new(200).insert_header("retry-after","0")
+                        .set_body_raw("data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\"}}\n\n","text/event-stream")
+                } else {
+                    ResponseTemplate::new(status).set_body_raw(rejection.clone(),"application/json")
+                }
+            }).expect(2).mount(&upstream).await;
+        let response = send_codex_route(
+            &fixture,
+            &upstream,
+            "/v1/responses",
+            json!({"model":fixture.model,"input":"retry final rejection","stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("response.failed"));
+        assert!(!text.contains("final-only-private-marker"));
+        assert!(!text.contains("server_is_overloaded"));
+        wait_for_request_settlement(&fixture, 1).await;
+        let records = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(records[0].status_code, Some(i64::from(status)));
+        assert_eq!(records[0].error_code, Some(format!("http_{status}")));
+        assert_eq!(
+            restored_rejection(&fixture, records[0].request_id)
+                .await
+                .as_ref(),
+            expected.as_bytes()
+        );
+        upstream.verify().await;
+    }
+}
+
+#[tokio::test]
 async fn responses_overload_retries_once_and_preserves_exact_diagnostic_without_standby() {
     use tracing::instrument::WithSubscriber;
     for (label, code, expected_logs) in [

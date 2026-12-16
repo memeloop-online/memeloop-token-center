@@ -161,7 +161,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         protocol,
         is_codex_route,
         is_kimi_route,
-        codex_retry,
+        mut codex_retry,
         codex_chat_model,
         codex_chat_include_usage,
         mut upstream_attempt,
@@ -187,6 +187,10 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     let pending_terminals = state.pending_terminals.clone();
     let status_code = i64::from(status.as_u16());
     let BufferedRequest {
+        archive_write_scope,
+        session_preference,
+        memory_admission_wait,
+        original_response_capture,
         reservation,
         input_token_ceiling,
         output_token_ceiling,
@@ -212,6 +216,46 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         let request_memory = memory;
         let _stream_activity = stream_activity;
         let _upstream_activity = upstream_activity;
+        let upstream = match deferred_replay {
+            Some((replay, recovery)) => upstream.before_original_capture(|raw| {
+                replay.select(raw, &background_state, recovery, &body_sender, &mut upstream_attempt)
+            }).await,
+            None => upstream,
+        };
+        if !upstream.status().is_success() {
+            // Headers are already committed, so only a terminal SSE error may
+            // reach the client. Keep the real HTTP response as the final raw
+            // archive and use the same settlement path as a synchronous retry.
+            let status = upstream.status();
+            let _ = body_sender.try_send(Ok(crate::api::sse::safe_failure_event(
+                "upstream_rejected", "upstream_http_response",
+            )));
+            drop(body_sender);
+            let request = BufferedRequest {
+                archive_write_scope,
+                session_preference,
+                state: &background_state,
+                reservation,
+                request_id,
+                memory_admission_wait,
+                input_token_ceiling,
+                output_token_ceiling,
+                output_token_limit,
+                requested_service_tier,
+                conversation,
+                protocol,
+                tenant_id,
+                original_response_capture,
+                memory: request_memory,
+            };
+            if let Err(error) = finish_upstream_http_error(&request, upstream).await {
+                tracing::warn!(%request_id, stage = "codex_retry_http_finalization",
+                    error_category = error.diagnostic_category(), "Codex retry receipt failed");
+            }
+            codex_retry.complete(CodexRetryTerminal::Failed);
+            stream_owner.finish("http_rejection", Some(status.as_u16()), None);
+            return;
+        }
         let deadline_database = background_state.db.clone();
         let deadline_metrics = background_state.metrics.clone();
         let deadline_reservation = reservation.clone();
@@ -238,12 +282,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             // The request owner attached the raw capture at response headers,
             // before protocol checks or translation can stop delivery.
 
-            let upstream = match deferred_replay {
-                Some((replay, recovery)) => upstream.before_original_capture(|raw| {
-                    replay.wrap(raw, background_state.clone(), recovery, body_sender.downgrade())
-                }),
-                None => upstream,
-            };
             let mut upstream_stream = upstream.bytes_stream();
             let mut usage_capture = Vec::new();
             let mut capture_memory = background_state

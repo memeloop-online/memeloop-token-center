@@ -1,9 +1,7 @@
 //! Single-route HTTP streams return their headers before the first body event.
 //! Only the live delivery owner may turn that event into another POST.
 use super::*;
-use futures_util::{StreamExt, stream};
-
-type Downstream = tokio::sync::mpsc::WeakSender<Result<Bytes, std::io::Error>>;
+use futures_util::stream;
 
 #[derive(Default)]
 struct FinalUnlessDiscarded(Option<egress::FinalSelection>);
@@ -73,55 +71,28 @@ impl DeferredReplay {
         self.first.0 = selection;
     }
 
-    pub(in crate::api::proxy) fn wrap(
-        self: Box<Self>,
-        response: UpstreamResponse,
-        state: AppState,
-        recovery: PreExecutionRecovery,
-        downstream: Downstream,
-    ) -> UpstreamResponse {
-        UpstreamResponse::Prefetched {
-            status: response.status(),
-            headers: response.headers().clone(),
-            version: response.version(),
-            content_length: None,
-            stream: Box::pin(
-                stream::once(self.select(response, state, recovery, downstream)).flatten(),
-            ),
-        }
-    }
-
-    async fn select(
+    pub(in crate::api::proxy) async fn select(
         mut self: Box<Self>,
         response: UpstreamResponse,
-        state: AppState,
+        state: &AppState,
         mut recovery: PreExecutionRecovery,
-        downstream: Downstream,
-    ) -> upstream_response::UpstreamByteStream {
-        let Some(sender) = downstream.upgrade().filter(|sender| !sender.is_closed()) else {
-            return response.bytes_stream();
-        };
+        sender: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+        upstream_attempt: &mut UpstreamAttemptGuard,
+    ) -> UpstreamResponse {
         let retry_at = match quota::parse_retry_after(response.headers(), unix_millis()) {
-            quota::RetryAfter::Unusable => return response.bytes_stream(),
+            quota::RetryAfter::Unusable => return response,
             quota::RetryAfter::Valid(at) => Some(at),
             quota::RetryAfter::Missing => None,
         };
-        let inspect = quota::classify_stream_quota_with_replay(
+        let (response, quota, replay) = quota::inspect_stream(
             response,
             self.context.transport_policy.sse_framing_limits,
             &state.proxy_memory_budget,
-        );
-        tokio::pin!(inspect);
-        let (response, quota, replay) = tokio::select! {
-            inspected = &mut inspect => inspected,
-            _ = sender.closed() => {
-                // The archive can drain in the background, never re-dispatch.
-                drop(self);
-                return inspect.await.0.bytes_stream();
-            }
-        };
+            Some(sender),
+        )
+        .await;
         if !replay || quota.is_some() || sender.is_closed() {
-            return response.bytes_stream();
+            return response;
         }
         #[cfg(test)]
         super::super::test_preexecution_wait(self.route.route.account_id).notify_one();
@@ -131,7 +102,7 @@ impl DeferredReplay {
             retry = recovery.wait_and_claim(true, retry_at) => retry,
         };
         if !retry || sender.is_closed() {
-            return response.bytes_stream();
+            return response;
         }
         let mut context = self.context;
         let attempt = crate::archive::RawResponseAttempt {
@@ -142,57 +113,86 @@ impl DeferredReplay {
             status_code: response.status().as_u16(),
         };
         self.first.0.take();
-        drop(response.with_discarded_attempt_capture(&state, self.identity, attempt));
+        let failed = |code: &'static str| UpstreamResponse::Prefetched {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            version: ::http::Version::HTTP_11,
+            content_length: None,
+            stream: Box::pin(stream::iter([Err(code)])),
+        };
+        drop(response.with_discarded_attempt_capture(state, self.identity, attempt));
         context.outbound_attempt = context.outbound_attempt.saturating_add(1);
         let plan = self.route.codex.as_ref().expect("native Codex route");
         let session =
             codex_transport::websocket::WireSession::resolve(&plan.session_id, None, false)
                 .expect("HTTP session");
-        let result = send_codex_attempt(
-            &state,
+        let send = send_codex_attempt(
+            state,
             &self.headers,
             &self.target_url,
             &self.route,
             session,
             context,
-        )
-        .await;
+        );
+        let result = tokio::select! {
+            biased;
+            _ = sender.closed() => return failed("downstream_disconnected"),
+            result = send => result,
+        };
         let Ok((response, _activity, selection)) = result else {
-            return Box::pin(stream::iter([Err(
-                upstream_response::UPSTREAM_STREAM_ERROR,
-            )]));
+            return failed(upstream_response::UPSTREAM_STREAM_ERROR);
         };
         if let Some(selection) = selection {
             selection.select();
         }
         if !response.status().is_success() {
-            let result_status = response.status().as_u16();
-            // Downstream already has SSE headers. Keep the new HTTP rejection
-            // as raw evidence and fail the stream instead of injecting JSON.
-            drop(response.with_discarded_attempt_capture(
-                &state,
-                self.identity,
-                crate::archive::RawResponseAttempt {
-                    outbound_attempt: context.outbound_attempt,
-                    subattempt: 0,
-                    upstream_account_id: self.route.route.account_id,
-                    model_route_id: self.route.route.route_id,
-                    status_code: result_status,
+            let status = response.status();
+            let (response, quota) = if matches!(
+                status,
+                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+            ) {
+                let observed = unix_millis();
+                let (response, kind, evidence) = tokio::select! {
+                    _ = sender.closed() => return failed("downstream_disconnected"),
+                    result = super::super::classify_account_supplier_quota(state, &self.route.route, response) => result,
+                };
+                if status == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
+                    publish_supplier_quota(
+                        state,
+                        &self.route.route,
+                        context.request_id,
+                        observed,
+                        evidence,
+                    );
+                }
+                (response, Some(kind))
+            } else {
+                (response, None)
+            };
+            let terminal = super::super::outcome::classify_response_failure(status, quota).map_or(
+                UpstreamAttemptTerminal::Inconclusive,
+                |(kind, reason)| UpstreamAttemptTerminal::Failed {
+                    kind,
+                    reason,
+                    failure_stage: "upstream_response",
                 },
-            ));
-            return Box::pin(stream::iter([Err("upstream_failed_response")]));
+            );
+            upstream_attempt.complete(terminal).await;
+            return response;
         }
-        match codex_transport::admit_event_stream_response(
+        let admission = codex_transport::admit_event_stream_response(
             response,
             context.transport_policy.sse_framing_limits,
-        )
-        .await
-        {
-            Ok(response) => response.bytes_stream(),
+        );
+        match tokio::select! {
+            _ = sender.closed() => return failed("downstream_disconnected"),
+            result = admission => result,
+        } {
+            Ok(response) => response,
             Err(
                 codex_transport::ResponseAdmissionError::Invalid(code)
                 | codex_transport::ResponseAdmissionError::Ambiguous(code),
-            ) => Box::pin(stream::iter([Err(code)])),
+            ) => failed(code),
         }
     }
 }

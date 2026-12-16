@@ -236,6 +236,19 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
     Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
     bool,
 ) {
+    inspect_stream(response, limits, memory, None).await
+}
+
+pub(super) async fn inspect_stream(
+    response: UpstreamResponse,
+    limits: crate::provider::SseFramingLimits,
+    memory: &crate::gateway_body::memory::ProxyMemoryBudget,
+    downstream: Option<&tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>>,
+) -> (
+    UpstreamResponse,
+    Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
+    bool,
+) {
     let is_sse = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -252,9 +265,7 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
     {
         return (response, None, false);
     }
-    let Ok(reservation) = memory.temporary(MAX_BODY * 8) else {
-        return (response, None, false);
-    };
+    let mut reservation = None;
     let mut parts = response.into_parts();
     let mut framer = crate::api::sse::BoundedSseFramer::with_limits(limits);
     let mut identity = crate::api::sse::ResponseIdentityGate::default();
@@ -268,9 +279,24 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
         if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
             tokio::task::yield_now().await;
         }
-        let Some(chunk) = parts.stream.next().await else {
+        let next = match downstream {
+            Some(sender) => tokio::select! {
+                biased;
+                _ = sender.closed() => break None,
+                next = parts.stream.next() => next,
+            },
+            None => parts.stream.next().await,
+        };
+        let Some(chunk) = next else {
             break None;
         };
+        if reservation.is_none() && chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+            let Ok(permit) = memory.temporary(MAX_BODY * 8) else {
+                prefix.push(chunk);
+                break None;
+            };
+            reservation = Some(permit);
+        }
         let batch = match &chunk {
             Ok(bytes) if bytes.len() <= MAX_BODY.saturating_sub(inspected) => {
                 inspected += bytes.len();
@@ -324,7 +350,10 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
                     preexecution_replay = one_complete_event
-                        && (strict_capacity_event(event_name, &value, error)
+                        && ((parts
+                            .content_length
+                            .is_none_or(|length| length == inspected as u64)
+                            && strict_capacity_event(event_name, &value, error))
                             || (evidence
                                 .as_ref()
                                 .is_some_and(|(_, evidence)| !evidence.exhausted)
@@ -335,6 +364,9 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
             }
         }
     };
+    if downstream.is_some_and(|sender| sender.is_closed()) {
+        reservation.take();
+    }
     let response = UpstreamResponse::Prefetched {
         status: parts.status,
         headers: parts.headers,
@@ -1187,6 +1219,41 @@ mod tests {
                 assert_eq!(memory.snapshot().0, 0);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_delivery_releases_inspection_budget_before_archive_drain() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let memory = crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        let prefix = Bytes::from_static(b"data: {");
+        let response = UpstreamResponse::Prefetched {
+            status: StatusCode::OK,
+            headers,
+            version: http::Version::HTTP_2,
+            content_length: None,
+            stream: Box::pin(stream::iter([Ok(prefix.clone())]).chain(stream::pending())),
+        };
+        let inspect = inspect_stream(
+            response,
+            crate::provider::SseFramingLimits::default(),
+            &memory,
+            Some(&sender),
+        );
+        tokio::pin!(inspect);
+        assert!(futures_util::poll!(&mut inspect).is_pending());
+        assert!(memory.snapshot().0 > 0);
+        drop(receiver);
+        let (response, _, retry) = inspect.await;
+        assert!(!retry);
+        assert_eq!(memory.snapshot().0, 0);
+        let mut raw = response.bytes_stream();
+        assert_eq!(raw.next().await, Some(Ok(prefix)));
+        assert!(futures_util::poll!(raw.next()).is_pending());
     }
 
     #[tokio::test(start_paused = true)]
