@@ -189,10 +189,7 @@ pub(in crate::api::proxy) struct ProxyRouteResponse {
         crate::db::UpstreamFailureKind,
         crate::db::SupplierQuotaEvidence,
     )>,
-    pub(in crate::api::proxy) preoutput_quota: Option<(
-        crate::db::UpstreamFailureKind,
-        crate::db::SupplierQuotaEvidence,
-    )>,
+    pub(in crate::api::proxy) preoutput_quota: Option<super::codex::quota::StreamQuota>,
     pub(in crate::api::proxy) egress_selection: Option<super::codex::egress::FinalSelection>,
     pub(in crate::api::proxy) response: UpstreamResponse,
     pub(in crate::api::proxy) upstream_activity: crate::metrics::ActivityGuard,

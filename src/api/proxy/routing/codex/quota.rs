@@ -4,7 +4,7 @@ use crate::{
     db::{SupplierQuotaEvidence, UpstreamFailureKind},
     plugin::provider_forward::{ConcurrencyRefusalMatcher, SupplierErrorEvidence},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 
 const MAX_BODY: usize = 64 * 1024;
 const MAX_CHUNKS: usize = 256;
@@ -214,14 +214,17 @@ pub(in crate::api::proxy) async fn classify_rate_limit(
     (response, kind)
 }
 
+pub(in crate::api::proxy) struct StreamQuota {
+    pub(in crate::api::proxy) kind: UpstreamFailureKind,
+    pub(in crate::api::proxy) evidence: SupplierQuotaEvidence,
+    pub(in crate::api::proxy) rejected_before_execution: bool,
+}
+
 pub(in crate::api::proxy) async fn classify_stream_quota(
     response: UpstreamResponse,
     limits: crate::provider::SseFramingLimits,
     memory: &crate::gateway_body::memory::ProxyMemoryBudget,
-) -> (
-    UpstreamResponse,
-    Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
-) {
+) -> (UpstreamResponse, Option<StreamQuota>) {
     let (response, rejection, _) =
         classify_stream_quota_with_replay(response, limits, memory).await;
     (response, rejection)
@@ -231,11 +234,7 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
     response: UpstreamResponse,
     limits: crate::provider::SseFramingLimits,
     memory: &crate::gateway_body::memory::ProxyMemoryBudget,
-) -> (
-    UpstreamResponse,
-    Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
-    bool,
-) {
+) -> (UpstreamResponse, Option<StreamQuota>, bool) {
     inspect_stream(response, limits, memory, None).await
 }
 
@@ -244,11 +243,7 @@ pub(super) async fn inspect_stream(
     limits: crate::provider::SseFramingLimits,
     memory: &crate::gateway_body::memory::ProxyMemoryBudget,
     downstream: Option<&tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>>,
-) -> (
-    UpstreamResponse,
-    Option<(UpstreamFailureKind, SupplierQuotaEvidence)>,
-    bool,
-) {
+) -> (UpstreamResponse, Option<StreamQuota>, bool) {
     let is_sse = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -349,16 +344,41 @@ pub(super) async fn inspect_stream(
                     let evidence = error
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
+                    if let Some((kind, evidence)) = evidence {
+                        // A quota signal is still useful for health when the stream
+                        // contains additional output. Never wait on a live tail or
+                        // lose the chunk used to disprove a terminal rejection.
+                        let rejected_before_execution = one_complete_event
+                            && quota_only_event(event_name, &value, error)
+                            && match parts.content_length {
+                                Some(length) => length == inspected as u64,
+                                None => match parts.stream.next().now_or_never() {
+                                    Some(None) => {
+                                        parts.stream = Box::pin(stream::empty());
+                                        true
+                                    }
+                                    Some(Some(chunk)) => {
+                                        prefix.push(chunk);
+                                        false
+                                    }
+                                    None => false,
+                                },
+                            };
+                        preexecution_replay = rejected_before_execution
+                            && !evidence.exhausted
+                            && strict_preexecution_stream_error(event_name, &value, error);
+                        break 'read Some(StreamQuota {
+                            kind,
+                            evidence,
+                            rejected_before_execution,
+                        });
+                    }
                     preexecution_replay = one_complete_event
-                        && ((parts
+                        && parts
                             .content_length
                             .is_none_or(|length| length == inspected as u64)
-                            && strict_capacity_event(event_name, &value, error))
-                            || (evidence
-                                .as_ref()
-                                .is_some_and(|(_, evidence)| !evidence.exhausted)
-                                && strict_preexecution_stream_error(event_name, &value, error)));
-                    break 'read evidence;
+                        && strict_capacity_event(event_name, &value, error);
+                    break 'read None;
                 }
                 _ => break 'read None,
             }
@@ -439,6 +459,34 @@ fn strict_capacity_event(event: Option<&str>, value: &Value, error: Option<&Valu
         }
         _ => event == Some("error") && !root.contains_key("error"),
     })
+}
+
+fn quota_only_event(event: Option<&str>, value: &Value, error: Option<&Value>) -> bool {
+    let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
+        return false;
+    };
+    let flat = event == Some("error") && !root.contains_key("error");
+    error.iter().all(|(key, field)| match key.as_str() {
+        "code" | "type" | "message" | "msg" => field.is_null() || field.is_string(),
+        "param" => field.is_null(),
+        "resets_at" | "resets_in_seconds" => field.is_i64(),
+        "metered_feature" | "limit_name" | "model" => field.is_null() || field.is_string(),
+        _ => false,
+    }) && (flat
+        || root.iter().all(|(key, field)| match key.as_str() {
+            "type" => field.as_str() == event,
+            "error" => matches!(event, None | Some("error")),
+            "response" if matches!(event, Some("response.failed" | "response.error")) => {
+                field.as_object().is_some_and(|response| {
+                    response.iter().all(|(key, field)| match key.as_str() {
+                        "id" | "error" => true,
+                        "status" => field.as_str() == Some("failed"),
+                        _ => false,
+                    })
+                })
+            }
+            _ => false,
+        }))
 }
 
 fn strict_preexecution_stream_error(
@@ -967,6 +1015,64 @@ mod tests {
             assert_eq!(kind, UpstreamFailureKind::Authentication);
             assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), want_read);
             assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_followed_by_tool_output_never_authorizes_replay() {
+        let rejection = Bytes::from_static(
+            b"data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\n",
+        );
+        let tool = Bytes::from_static(
+            b"data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
+        );
+        let combined = Bytes::from([&rejection[..], &tool[..]].concat());
+        for (chunks, length, delayed) in [
+            (vec![combined.clone()], None, false),
+            (vec![rejection.clone(), tool.clone()], None, false),
+            (
+                vec![rejection.clone(), tool.clone()],
+                Some(combined.len() as u64),
+                false,
+            ),
+            (vec![rejection.clone(), tool.clone()], None, true),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            let original = chunks.clone();
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::OK,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: length,
+                stream: Box::pin(stream::iter(chunks.into_iter().enumerate()).then(
+                    move |(index, chunk)| async move {
+                        if delayed && index > 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        Ok(chunk)
+                    },
+                )),
+            };
+            let (response, quota, replay) = classify_stream_quota_with_replay(
+                response,
+                crate::provider::SseFramingLimits::default(),
+                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+            )
+            .await;
+            assert!(
+                !quota
+                    .expect("retain health evidence")
+                    .rejected_before_execution
+            );
+            assert!(!replay);
+            assert_eq!(
+                response.bytes_stream().collect::<Vec<_>>().await,
+                original.into_iter().map(Ok).collect::<Vec<_>>()
+            );
         }
     }
 
