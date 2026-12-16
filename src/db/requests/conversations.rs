@@ -1798,9 +1798,9 @@ impl Database {
             )
             .await?;
             read.commit().await?;
-            let independent = exact.is_none()
-                && matches!(self.backend, DatabaseBackend::PostgreSql)
-                && snapshot.as_ref().is_some_and(|s| s.leaf.is_some())
+            let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
+                && leaf.is_some()
+                && (rebuilt_snapshot.is_some() || snapshot.is_some())
                 && hints
                     .session_id
                     .as_deref()
@@ -1817,22 +1817,13 @@ impl Database {
         let mut retries = 0_u64;
         let (transaction, result) = loop {
             let mut transaction = self.begin_write_transaction().await?;
-            if independent {
-                match independent_body::try_lock(&mut transaction, request_id, lease_owner).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        // A merge or membership change needs the original exclusive
-                        // transaction. Never upgrade a shared gate in place.
-                        transaction.rollback().await?;
-                        independent = false;
-                        continue;
-                    }
-                    Err(error) => break (transaction, Err(error)),
-                }
-            }
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
-        if !independent && !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
-            return Err(ConversationContentError::StatsWriterBusy);
+        if independent {
+            if !independent_body::try_lock(&mut transaction, request_id, lease_owner).await? {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
+        } else if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+            return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
         }
         let now = unix_millis();
         let terminal = sqlx::query(
@@ -1989,7 +1980,7 @@ impl Database {
         .bind(request_id.to_string())
         .fetch_one(&mut *transaction)
         .await? != 0;
-        let rewrote_existing = if (independent || !identity_pending) && let Some(snapshot) = snapshot.as_ref() {
+        let rewrote_existing = if !identity_pending && let Some(snapshot) = snapshot.as_ref() {
             let tenant = tenant_id.to_string();
             let request = request_id.to_string();
             rewrite_session_body_observation_in_transaction(
@@ -2004,9 +1995,6 @@ impl Database {
             false
         };
         if !rewrote_existing {
-            if independent {
-                return Err(ConversationContentError::CandidatesChanged);
-            }
             self.record_conversation_observation_with_prepared_paths_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {
@@ -2022,6 +2010,7 @@ impl Database {
                 },
                 snapshot.as_ref(),
                 Some(&prepared_paths),
+                independent,
             )
             .await?;
         }
@@ -2085,7 +2074,14 @@ impl Database {
         .await?)
         }.await;
             let contention = match &result {
-                Err(ConversationContentError::StatsWriterBusy) => "stats_writer_busy",
+                Err(ConversationContentError::RequiresRebuild) if independent => {
+                    // Release the shared gate, source rows and any partial delta
+                    // before retrying the entire operation under exclusive mode.
+                    transaction.rollback().await?;
+                    independent = false;
+                    continue;
+                }
+                Err(ConversationContentError::WriterBusy(reason)) => *reason,
                 Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
                 _ => break (transaction, result),
             };
@@ -2130,7 +2126,8 @@ impl Database {
                 let rollback_confirmed = transaction.rollback().await.is_ok();
                 let failure_kind = match &error {
                     ConversationContentError::CandidatesChanged => "candidates_changed",
-                    ConversationContentError::StatsWriterBusy => "stats_writer_busy",
+                    ConversationContentError::WriterBusy(reason) => *reason,
+                    ConversationContentError::RequiresRebuild => "requires_rebuild",
                     ConversationContentError::Database(_) => "database",
                     ConversationContentError::Application(_) => "application",
                 };
@@ -2219,6 +2216,7 @@ impl Database {
             input,
             None,
             None,
+            false,
         )
         .await
         .map_err(Into::into)
@@ -2236,6 +2234,7 @@ impl Database {
             input,
             snapshot,
             None,
+            false,
         )
         .await
     }
@@ -2246,6 +2245,7 @@ impl Database {
         input: ConversationObservationInput<'_>,
         snapshot: Option<&ConversationSemanticSnapshot>,
         prepared_paths: Option<&prefix_storage::PreparedCandidatePaths>,
+        independent: bool,
     ) -> Result<Uuid, ConversationContentError> {
         let ConversationObservationInput {
             key,
@@ -2258,9 +2258,8 @@ impl Database {
             attach_request_record,
             content_stored,
         } = input;
-        // The owning transaction takes the exclusive archive write gate before source locks:
-        // identity publication can reclassify or merge sessions and replace their aggregates.
-        // Re-entering shared mode here never upgrades a writer that already holds source locks.
+        // The owner already holds the gate. Independent archives can apply
+        // deltas but must restart under exclusive mode for any replacement.
         lock_request_stats_writer_in_transaction(transaction).await?;
         let atoms = extract_atoms(request_json);
         let nodes = build_prefix(&atoms);
@@ -2432,6 +2431,18 @@ impl Database {
         let mut candidate_selection: Option<ConversationSelection> = None;
         for row in candidates {
             let candidate_session: Option<String> = row.try_get("explicit_session_id")?;
+            if independent {
+                if candidate_session.is_none() {
+                    return Err(ConversationContentError::RequiresRebuild);
+                }
+                if candidate_session == hints.session_id
+                    && let Some(existing) = &existing_identity
+                    && existing.try_get::<String, _>("cluster_id")?
+                        != row.try_get::<String, _>("cluster_id")?
+                {
+                    return Err(ConversationContentError::RequiresRebuild);
+                }
+            }
             let candidate_turn: Option<String> = row.try_get("turn_id")?;
             let candidate_response: Option<String> = row.try_get("upstream_response_id")?;
             let candidate_branch: Option<String> = row.try_get("branch_id")?;
@@ -2741,7 +2752,9 @@ impl Database {
             enqueue_initial_session_title(transaction, key.tenant_id, key.key_id, cluster_id)
                 .await?;
         }
-        if let Some(request_created_at) = request_created_at {
+        if let Some(request_created_at) = request_created_at
+            && !(independent && enriching_identity)
+        {
             let attached = sqlx::query(
                 "UPDATE request_records SET conversation_cluster_id = $1 WHERE id = $2 AND created_at = $3",
             )
@@ -2755,12 +2768,16 @@ impl Database {
             if attached.rows_affected() != 1 && snapshot.rows_affected() != 1 {
                 return Err(AppError::internal("conversations_site_1").into());
             }
-            if request_fact_exists {
-                reclassify_request_session_in_transaction(
-                    transaction,
-                    parse_uuid(request_id.clone())?,
-                )
-                .await?;
+            if request_fact_exists
+                && let super::super::session_rollup::SessionProjection::RequiresRebuild =
+                    reclassify_request_session_in_transaction(
+                        transaction,
+                        parse_uuid(request_id.clone())?,
+                        !independent,
+                    )
+                    .await?
+            {
+                return Err(ConversationContentError::RequiresRebuild);
             }
         }
         if let Some(turn_id) = hints.turn_id.as_deref() {

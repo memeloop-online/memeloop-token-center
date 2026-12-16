@@ -3737,6 +3737,25 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='resp-independent' WHERE request_id=$2")
         .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
         .execute(&db.pool).await.unwrap();
+    let mut seed = db.pool.begin().await.unwrap();
+    lock_request_stats_rebuild_in_transaction(&mut seed)
+        .await
+        .unwrap();
+    db.record_conversation_observation_in_transaction(
+        &mut seed,
+        ConversationObservationInput {
+            key: &fixture.key,
+            request_id: Uuid::now_v7(),
+            request_json: &serde_json::json!({"messages":[{"role":"user","content":"archive question"}]}),
+            hints: &hints,
+            client_name: None,
+            upstream_response_id: None,
+            observed_at: 1,
+            attach_request_record: false,
+            content_stored: false,
+        },
+    ).await.unwrap();
+    seed.commit().await.unwrap();
     db.update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
@@ -3789,7 +3808,76 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         row.get::<String, _>("upstream_response_id"),
         "resp-independent"
     );
-    assert_eq!(row.get::<i64, _>("request_count"), 1);
+    assert_eq!(row.get::<i64, _>("request_count"), 2);
+    let edges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_edges e JOIN conversation_observations o ON o.id=e.to_observation_id WHERE o.request_id=$1")
+        .bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(edges, 1, "enrichment preserves the semantic prefix edge");
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_incomplete_delta_restarts_only_under_exclusive_gate() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let request = fixture.request_id.to_string();
+    let hints = ConversationHints {
+        session_id: Some("missing-daily".into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1 WHERE request_id=$2")
+        .bind(serde_json::to_string(&hints).unwrap())
+        .bind(&request)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let owner = fixture.claim().await;
+    let key = fixture.key.key_id.to_string();
+    let missing = sqlx::query("DELETE FROM session_usage_daily WHERE key_id=$1")
+        .bind(&key)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(missing.rows_affected(), 1);
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    let result =
+        crate::worker::recover_claimed_session_body(&fixture.state, owner, fixture.request_id)
+            .await;
+    assert!(matches!(result, Err(AppError::Conflict(_))));
+    let rollback: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_stats_facts f
+        JOIN terminal_projection_outbox t USING(request_id) JOIN request_records r ON r.id=f.request_id
+        JOIN session_usage_totals s ON s.session_id=f.session_id AND s.key_id=f.key_id
+        JOIN session_usage_hourly h ON h.session_id=f.session_id AND h.key_id=f.key_id
+        WHERE f.request_id=$1 AND f.session_id='unlinked:' || f.key_id AND t.session_id=f.session_id
+          AND r.conversation_cluster_id IS NULL AND s.requests=1 AND h.requests=1
+          AND s.cost_micros=f.cost_micros AND h.cost_micros=f.cost_micros
+          AND NOT EXISTS (SELECT 1 FROM conversation_observations WHERE request_id=$1)")
+        .bind(&request).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(rollback, 1);
+    online.rollback().await.unwrap();
+    fixture
+        .assert_completed_by(fixture.claim().await, true)
+        .await;
+    let restored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM session_usage_daily d
+        JOIN request_stats_facts f ON d.session_id=f.session_id AND d.key_id=f.key_id
+        WHERE f.request_id=$1 AND d.requests=1 AND d.cost_micros=f.cost_micros",
+    )
+    .bind(&request)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(restored, 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
 }
 
 #[tokio::test]
@@ -5085,7 +5173,60 @@ async fn exact_request_archive_case(
                 .unwrap();
             assert!(!db.project_exact_request_copy(&stale).await.unwrap());
         }
-        assert!(db.project_exact_request_copy(&exact).await.unwrap());
+        if !services && matches!(db.backend, DatabaseBackend::PostgreSql) {
+            let hints = ConversationHints {
+                session_id: Some("reviewed-first-attachment".into()),
+                ..Default::default()
+            };
+            sqlx::query(
+                "UPDATE conversation_projection_outbox SET hints_json=$1 WHERE request_id=$2",
+            )
+            .bind(serde_json::to_string(&hints).unwrap())
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let before: i64 = sqlx::query_scalar("SELECT f.cost_micros FROM request_stats_facts f
+                JOIN terminal_projection_outbox t USING(request_id) JOIN request_records r ON r.id=f.request_id
+                WHERE f.request_id=$1 AND f.session_id='unlinked:' || f.key_id AND t.session_id=f.session_id
+                  AND r.conversation_cluster_id IS NULL AND NOT EXISTS
+                  (SELECT 1 FROM conversation_observations o WHERE o.request_id=f.request_id)")
+                .bind(&id).fetch_one(&db.pool).await.unwrap();
+            assert!(before > 0);
+            let mut online = db.pool.begin().await.unwrap();
+            lock_request_stats_writer_in_transaction(&mut online)
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                assert!(db.project_exact_request_copy(&exact).await.unwrap());
+                assert!(db.project_exact_request_copy(&exact).await.unwrap());
+            })
+            .await
+            .expect("first attachment and replay must coexist with online writers");
+            online.rollback().await.unwrap();
+            let session: String = sqlx::query_scalar("SELECT o.cluster_id FROM conversation_observations o
+                JOIN request_stats_facts f USING(request_id) JOIN terminal_projection_outbox t USING(request_id)
+                JOIN request_records r ON r.id=f.request_id WHERE o.request_id=$1
+                  AND o.cluster_id=f.session_id AND t.session_id=f.session_id
+                  AND r.conversation_cluster_id=f.session_id AND f.cost_micros=$2")
+                .bind(&id).bind(before).fetch_one(&db.pool).await.unwrap();
+            for table in [
+                "session_usage_totals",
+                "session_usage_hourly",
+                "session_usage_daily",
+            ] {
+                let sql =
+                    format!("SELECT session_id,requests,cost_micros FROM {table} WHERE key_id=$1");
+                let totals: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                    .bind(fixture.key.key_id.to_string())
+                    .fetch_all(&db.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(totals, vec![(session.clone(), 1, before)], "{table}");
+            }
+        } else {
+            assert!(db.project_exact_request_copy(&exact).await.unwrap());
+        }
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
         assert!(!db.project_exact_request_copy(&stale).await.unwrap());
         let row = sqlx::query("SELECT c.semantic_snapshot_json, c.attempts, o.leaf_node_hash,

@@ -5,17 +5,18 @@ pub(crate) enum ConversationContentError {
     Application(Box<AppError>),
     Database(sqlx::Error),
     CandidatesChanged,
-    StatsWriterBusy,
+    WriterBusy(&'static str),
+    RequiresRebuild,
 }
 
 impl ConversationContentError {
     pub(super) fn retry_after_confirmed_rollback(&self) -> bool {
-        matches!(self, Self::CandidatesChanged | Self::StatsWriterBusy)
+        matches!(self, Self::CandidatesChanged | Self::WriterBusy(_))
             || self.retryable_sqlstate().is_some()
     }
 
     pub(super) fn is_stats_writer_busy(&self) -> bool {
-        matches!(self, Self::StatsWriterBusy)
+        matches!(self, Self::WriterBusy(_))
     }
 
     pub(super) fn retryable_sqlstate(&self) -> Option<&'static str> {
@@ -49,8 +50,11 @@ impl From<ConversationContentError> for AppError {
         match error {
             ConversationContentError::Application(error) => *error,
             ConversationContentError::Database(error) => error.into(),
-            ConversationContentError::StatsWriterBusy => {
+            ConversationContentError::WriterBusy(_) => {
                 AppError::Conflict("conversation archive writer busy".into())
+            }
+            ConversationContentError::RequiresRebuild => {
+                AppError::Conflict("conversation archive requires exclusive rebuild".into())
             }
             ConversationContentError::CandidatesChanged => AppError::Conflict(
                 "conversation candidates changed during prefix preparation".into(),
