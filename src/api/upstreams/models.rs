@@ -562,18 +562,19 @@ async fn sync_account_models(
 
 enum CatalogScope<'a> {
     Tenant(&'a str),
-    Scheduled,
+    Scheduled { retry_before: i64 },
 }
 
 pub(crate) async fn sync_scheduled_account_models(
     state: &AppState,
     account_id: Uuid,
+    retry_before: i64,
     blocking: &crate::worker::BlockingTasks,
 ) {
     if let Err(error) = sync_account_models_selected(
         state,
         account_id,
-        CatalogScope::Scheduled,
+        CatalogScope::Scheduled { retry_before },
         Some(blocking),
         None,
     )
@@ -600,22 +601,22 @@ async fn sync_account_models_selected(
         .tenant_external_id
         .as_deref()
         .ok_or(AppError::NotFound)?;
-    // Recheck the account used for the lease, not just the earlier batch scan.
-    match scope {
+    let scheduled_retry_before = match scope {
         CatalogScope::Tenant(expected) if expected != tenant_external_id => {
             return Err(AppError::NotFound);
         }
-        CatalogScope::Scheduled
-            if account.status != "active"
-                || !state
-                    .providers
-                    .catalog_refresh_drivers()
-                    .contains(&account.driver) =>
-        {
-            return Err(AppError::NotFound);
+        CatalogScope::Tenant(_) => None,
+        CatalogScope::Scheduled { retry_before } => {
+            if !state
+                .providers
+                .catalog_refresh_drivers()
+                .contains(&account.driver)
+            {
+                return Err(AppError::NotFound);
+            }
+            Some(retry_before)
         }
-        _ => {}
-    }
+    };
     if account.driver == "http-json" && account.status != "active" {
         return Err(AppError::Conflict(
             "enable this upstream before synchronizing models".into(),
@@ -641,12 +642,13 @@ async fn sync_account_models_selected(
     let lease_id = Uuid::now_v7();
     if !state
         .db
-        .claim_upstream_model_catalog_sync_with_timeout(
+        .claim_upstream_model_catalog_sync_with_policy(
             account_id,
             tenant_external_id,
             generation,
             lease_id,
             catalog_timeout.as_millis() as u64,
+            scheduled_retry_before,
         )
         .await?
     {

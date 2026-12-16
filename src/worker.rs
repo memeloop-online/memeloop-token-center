@@ -767,12 +767,13 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                 );
             }
             let after = *catalog_after.lock().unwrap_or_else(|e| e.into_inner());
+            let retry_before = now.saturating_sub(MODEL_CATALOG_RETRY_MILLIS);
             match pinned
                 .db
                 .list_model_catalog_refresh_candidates(
                     pinned.providers.catalog_refresh_drivers(),
                     after,
-                    now.saturating_sub(MODEL_CATALOG_RETRY_MILLIS),
+                    retry_before,
                     now,
                     20,
                 )
@@ -785,8 +786,13 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                         if *shutdown.borrow() {
                             break;
                         }
-                        api::sync_scheduled_account_models(&pinned, account_id, &catalog_blocking)
-                            .await;
+                        api::sync_scheduled_account_models(
+                            &pinned,
+                            account_id,
+                            retry_before,
+                            &catalog_blocking,
+                        )
+                        .await;
                     }
                 }
                 Err(error) => {

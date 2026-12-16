@@ -1475,6 +1475,7 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
         .await
         .unwrap();
     let first_lease = Uuid::now_v7();
+    let retry_before = unix_millis() - 3_600_000;
     assert!(
         state
             .db
@@ -1491,12 +1492,13 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
     assert!(
         state
             .db
-            .claim_upstream_model_catalog_sync_with_timeout(
+            .claim_upstream_model_catalog_sync_with_policy(
                 account.id,
                 "cas-tenant",
                 1,
                 first_lease,
-                60_000
+                60_000,
+                Some(retry_before),
             )
             .await
             .unwrap()
@@ -1538,6 +1540,44 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
         .unwrap();
     assert_eq!(result, ReplaceModelCatalogResult::Replaced);
 
+    // A second worker retained the same batch while the first finished.
+    assert!(
+        !state
+            .db
+            .claim_upstream_model_catalog_sync_with_policy(
+                account.id,
+                "cas-tenant",
+                1,
+                Uuid::now_v7(),
+                60_000,
+                Some(retry_before),
+            )
+            .await
+            .unwrap()
+    );
+    let manual_lease = Uuid::now_v7();
+    assert!(
+        state
+            .db
+            .claim_upstream_model_catalog_sync(account.id, "cas-tenant", 1, manual_lease)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        state
+            .db
+            .record_upstream_model_catalog_failure(
+                account.id,
+                "cas-tenant",
+                1,
+                manual_lease,
+                "connection_failed",
+            )
+            .await
+            .unwrap(),
+        ReplaceModelCatalogResult::Replaced
+    );
+
     let rotated = state
         .db
         .rotate_upstream_credential(
@@ -1567,6 +1607,24 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
         .set_upstream_account_status(account.id, "cas-tenant", "disabled", rotated.updated_at)
         .await
         .unwrap();
+    assert_eq!(
+        disabled.credential_generation,
+        rotated.credential_generation
+    );
+    assert!(
+        !state
+            .db
+            .claim_upstream_model_catalog_sync_with_policy(
+                account.id,
+                "cas-tenant",
+                rotated.credential_generation,
+                Uuid::now_v7(),
+                60_000,
+                Some(unix_millis()),
+            )
+            .await
+            .unwrap()
+    );
     state
         .db
         .delete_upstream_account(account.id, "cas-tenant", disabled.updated_at)

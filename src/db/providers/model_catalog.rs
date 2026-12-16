@@ -191,16 +191,36 @@ impl Database {
         lease_id: Uuid,
         request_timeout_millis: u64,
     ) -> Result<bool, AppError> {
+        self.claim_upstream_model_catalog_sync_with_policy(
+            account_id,
+            tenant_external_id,
+            credential_generation,
+            lease_id,
+            request_timeout_millis,
+            None,
+        )
+        .await
+    }
+
+    pub async fn claim_upstream_model_catalog_sync_with_policy(
+        &self,
+        account_id: Uuid,
+        tenant_external_id: &str,
+        credential_generation: i64,
+        lease_id: Uuid,
+        request_timeout_millis: u64,
+        scheduled_retry_before: Option<i64>,
+    ) -> Result<bool, AppError> {
         if !(1..=1_260_000).contains(&request_timeout_millis) {
             return Err(AppError::BadRequest("invalid model catalog timeout".into()));
         }
         let mut transaction = self.begin_write_transaction().await?;
         let account_sql = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT a.tenant_id, a.credential_generation FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2 FOR UPDATE OF a"
+                "SELECT a.tenant_id, a.credential_generation, a.status FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2 FOR UPDATE OF a"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT a.tenant_id, a.credential_generation FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2"
+                "SELECT a.tenant_id, a.credential_generation, a.status FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2"
             }
         };
         let account = sqlx::query(account_sql)
@@ -211,13 +231,16 @@ impl Database {
             .ok_or(AppError::NotFound)?;
         let tenant_id: String = account.try_get("tenant_id")?;
         let current_generation: i64 = account.try_get("credential_generation")?;
-        if current_generation != credential_generation {
+        if current_generation != credential_generation
+            || (scheduled_retry_before.is_some()
+                && account.try_get::<String, _>("status")? != "active")
+        {
             transaction.rollback().await?;
             return Ok(false);
         }
         let now = unix_millis();
         let lease = sqlx::query(
-            "SELECT credential_generation, sync_lease_expires_at FROM upstream_model_catalog_state WHERE upstream_account_id = $1",
+            "SELECT credential_generation, sync_lease_expires_at, last_attempt_at FROM upstream_model_catalog_state WHERE upstream_account_id = $1",
         )
         .bind(account_id.to_string())
         .fetch_optional(&mut *transaction)
@@ -225,8 +248,12 @@ impl Database {
         if let Some(lease) = lease {
             let lease_generation: i64 = lease.try_get("credential_generation")?;
             let lease_expires_at: Option<i64> = lease.try_get("sync_lease_expires_at")?;
-            if lease_generation == credential_generation
-                && lease_expires_at.is_some_and(|expires_at| expires_at > now)
+            // A peer may have finished and released its lease since the batch scan.
+            let last_attempt: Option<i64> = lease.try_get("last_attempt_at")?;
+            if (lease_generation == credential_generation
+                && lease_expires_at.is_some_and(|expires_at| expires_at > now))
+                || scheduled_retry_before
+                    .is_some_and(|cutoff| last_attempt.is_some_and(|at| at > cutoff))
             {
                 transaction.rollback().await?;
                 return Ok(false);
