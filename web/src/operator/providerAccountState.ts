@@ -6,7 +6,7 @@ export function canBindTransportGroup(account: Pick<UpstreamAccount, 'can_bind_t
     && (!account.tenant_external_id || account.tenant_external_id === tenant);
 }
 
-type AccountVersion = Pick<UpstreamAccount, 'id' | 'tenant_id' | 'tenant_external_id' | 'credential_generation' | 'updated_at' | 'can_bind_transport_group'>;
+type AccountVersion = Pick<UpstreamAccount, 'id' | 'tenant_id' | 'tenant_external_id' | 'credential_generation' | 'updated_at' | 'can_bind_transport_group' | 'can_update_transport_proxy'>;
 
 /** Writes omit list-only permissions. Never carry one over from a previous credential or a failed refresh. */
 export function accountDetailFromList<T extends AccountVersion>(receipt: T, accounts: readonly T[], tenant: string): T {
@@ -16,7 +16,18 @@ export function accountDetailFromList<T extends AccountVersion>(receipt: T, acco
     // never combine permissions from one generation with data from another.
     && ((row.updated_at >= receipt.updated_at && row.credential_generation === receipt.credential_generation)
       || (row.updated_at > receipt.updated_at && row.credential_generation > receipt.credential_generation)));
-  return current ?? { ...receipt, can_bind_transport_group: false };
+  return current ?? { ...receipt, can_bind_transport_group: false, can_update_transport_proxy: false };
+}
+
+/** Preserve the editor's draft and compare-and-set revision; refresh only its transport permissions. */
+export function accountEditorFromList<T extends AccountVersion>(editor: T, accounts: readonly T[], tenant: string): T {
+  const current = accountDetailFromList(editor, accounts, tenant);
+  const sameGeneration = current.credential_generation === editor.credential_generation;
+  return {
+    ...editor,
+    can_bind_transport_group: sameGeneration && current.can_bind_transport_group === true,
+    can_update_transport_proxy: sameGeneration && current.can_update_transport_proxy === true,
+  };
 }
 
 export function quotaCapabilityFor(providers: Pick<ProviderType, 'id' | 'quota_capabilities'>[]) {

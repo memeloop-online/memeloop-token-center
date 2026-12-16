@@ -36,7 +36,7 @@ import { inferManagedRouteProtocol, managedRouteProtocols, type CatalogRouteActi
 import { consumeRouteDraftPrefill, consumeRouteFocus, storeCatalogRouteAction } from '../routePrefill';
 import { providerDisplayName } from '../providerDisplayName';
 import { ProviderAccountStatus, providerAccountStatus } from '../providerAccountStatus';
-import { accountDetailFromList, isPendingApiKey, quotaCapabilityFor } from '../providerAccountState';
+import { accountDetailFromList, accountEditorFromList, isPendingApiKey, quotaCapabilityFor } from '../providerAccountState';
 import { useQuotaClock } from '../useQuotaClock';
 import '../routeFormScope.css';
 import {
@@ -199,9 +199,12 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const renderGeneration = workspaceGeneration.current;
   const returnFocus = useRef<{ accountId: string; target: 'manage-account' | 'inline-edit' | 'reauthorization' | 'rotation'; trigger?: HTMLElement | null } | undefined>(undefined);
   const detailHeading = useRef<HTMLHeadingElement>(null);
-  const editing = workspace?.kind === 'settings' ? workspace.account : undefined;
+  const editorAccount = useMemo(() => workspace?.kind === 'settings' || workspace?.kind === 'reauthorization'
+    ? accountEditorFromList(workspace.account, listFailed ? [] : values, writeTenant) : undefined,
+  [workspace, listFailed, values, writeTenant]);
+  const editing = workspace?.kind === 'settings' ? editorAccount : undefined;
   const rotating = workspace?.kind === 'rotation' ? workspace.account : undefined;
-  const reauthorizing = workspace?.kind === 'reauthorization' ? workspace.account : undefined;
+  const reauthorizing = workspace?.kind === 'reauthorization' ? editorAccount : undefined;
   const detailAccount = workspace?.kind === 'account' ? accountDetailFromList(workspace.account, listFailed ? [] : values, writeTenant) : undefined;
   const providerWorkspaceOpen = workspace?.kind === 'create';
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);

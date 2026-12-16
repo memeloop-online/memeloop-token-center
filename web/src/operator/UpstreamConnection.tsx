@@ -67,7 +67,10 @@ export function UpstreamConnection(props: UpstreamConnectionProps) {
         onChanged={props.onChanged} closeRequest={closeRequest} embedded disabled={props.disabled} onEditingChange={props.onEditingChange}
         onPolicySaved={saved => {
           if (saved.account_id !== props.account.id || saved.tenant_external_id !== props.tenant) return;
-          props.onSaved?.({ ...props.account, updated_at: saved.account_updated_at, credential_generation: saved.credential_generation });
+          props.onSaved?.({
+            ...props.account, updated_at: saved.account_updated_at, credential_generation: saved.credential_generation,
+            can_bind_transport_group: false, can_update_transport_proxy: false,
+          });
         }} />
     </section>;
   }

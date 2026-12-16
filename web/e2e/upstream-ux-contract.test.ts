@@ -2,7 +2,21 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { connectionSchema, isPrivateProxyUrl } from '../src/operator/upstreamConnectionPolicy.js';
-import { accountDetailFromList, canBindTransportGroup, quotaCapabilityFor } from '../src/operator/providerAccountState.js';
+import { accountDetailFromList, accountEditorFromList, canBindTransportGroup, quotaCapabilityFor } from '../src/operator/providerAccountState.js';
+
+test('settings and reauthorization preserve their drafts but never inherit transport permissions', () => {
+  const draft = { id: 'a', tenant_id: 't', tenant_external_id: 'tenant', credential_generation: 2, updated_at: 20,
+    name: 'draft', config: { retries: 4 }, can_bind_transport_group: true, can_update_transport_proxy: true };
+  const listed = { ...draft, name: 'stored', config: { retries: 1 }, updated_at: 21 };
+  const denied = { ...draft, can_bind_transport_group: false, can_update_transport_proxy: false };
+  assert.deepEqual(accountEditorFromList(denied, [listed], 'tenant'), draft);
+  assert.deepEqual(accountEditorFromList(draft, [], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [denied], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [{ ...listed, credential_generation: 3 }], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [{ ...listed, credential_generation: 1 }], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [{ ...listed, can_bind_transport_group: false }], 'tenant'),
+    { ...draft, can_bind_transport_group: false });
+});
 
 test('only the current scoped list may grant group access after an account write', () => {
   const receipt = { id: 'a', tenant_id: 't', tenant_external_id: 'tenant', credential_generation: 3, updated_at: 10 };
