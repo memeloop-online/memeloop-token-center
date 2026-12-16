@@ -804,7 +804,138 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
 }
 
 #[tokio::test]
-async fn responses_overload_exact_diagnostic_preserves_authorized_standby_without_replay() {
+async fn codex_delayed_replay_http_rejection_is_the_final_receipt_and_raw_response() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for (status, code, chat) in [
+        (401, "invalid_api_key", false),
+        (429, "rate_limit_exceeded", false),
+        (401, "invalid_api_key", true),
+    ] {
+        let fixture = codex_route_fixture(&format!("overload-then-{status}")).await;
+        if chat {
+            set_codex_chat_control_policy(&fixture, "provider_default").await;
+        }
+        let upstream = MockServer::start().await;
+        let initial = AtomicBool::new(true);
+        let rejection =
+            json!({"error":{"code":code,"message":"final-only-private-marker"}}).to_string();
+        let expected = rejection.clone();
+        Mock::given(method("POST"))
+            .and(header_matcher("chatgpt-account-id", "account-123"))
+            .respond_with(move |_: &wiremock::Request| {
+                if initial.swap(false,Ordering::Relaxed) {
+                    ResponseTemplate::new(200).insert_header("retry-after","0")
+                        .set_body_raw("data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\"}}\n\n","text/event-stream")
+                } else {
+                    ResponseTemplate::new(status).set_body_raw(rejection.clone(),"application/json")
+                }
+            }).expect(2).mount(&upstream).await;
+        let (path, request) = if chat {
+            (
+                "/v1/chat/completions",
+                json!({"model":fixture.model,"messages":[{"role":"user","content":"retry final rejection"}],"stream":true,"max_completion_tokens":64}),
+            )
+        } else {
+            (
+                "/v1/responses",
+                json!({"model":fixture.model,"input":"retry final rejection","stream":true}),
+            )
+        };
+        let response = send_codex_route(&fixture, &upstream, path, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY).await;
+        if chat {
+            assert!(body.is_err(), "Chat retains its transport-error contract");
+        } else {
+            let body = body.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("response.failed"));
+            assert!(!text.contains("final-only-private-marker"));
+            assert!(!text.contains("server_is_overloaded"));
+        }
+        let receipt = cancellation::assert_single_unknown_receipt(
+            &fixture,
+            i64::from(status),
+            Some(&format!("http_{status}")),
+        )
+        .await;
+        assert_eq!(receipt["terminal_cause"], "upstream_http_status");
+        let records = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(records[0].status_code, Some(i64::from(status)));
+        assert_eq!(records[0].error_code, Some(format!("http_{status}")));
+        assert_eq!(
+            restored_rejection(&fixture, records[0].request_id)
+                .await
+                .as_ref(),
+            expected.as_bytes()
+        );
+        upstream.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_retry_http_headers_end_delivery_before_delayed_quota_body() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let fixture = codex_route_fixture("overload-then-gated-429").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let final_body = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#;
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        assert!(first.read(&mut buf).await.unwrap() > 0);
+        let event = "data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\"}}\n\n";
+        first.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{event}",event.len()).as_bytes()).await.unwrap();
+        first.shutdown().await.unwrap();
+        let (mut second, _) = listener.accept().await.unwrap();
+        assert!(second.read(&mut buf).await.unwrap() > 0);
+        second.write_all(format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",final_body.len()).as_bytes()).await.unwrap();
+        wait.await.unwrap();
+        second.write_all(final_body.as_bytes()).await.unwrap();
+    });
+    let response = send_codex_route_to_endpoint(
+        &fixture,
+        endpoint,
+        "/v1/responses",
+        json!({"model":fixture.model,"input":"gated http rejection","stream":true}),
+    )
+    .await;
+    let delivery = tokio::time::timeout(
+        Duration::from_secs(3),
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY),
+    )
+    .await
+    .expect("do not wait for the rejected body")
+    .unwrap();
+    assert!(String::from_utf8_lossy(&delivery).contains("response.failed"));
+    release.send(()).unwrap();
+    server.await.unwrap();
+    let receipt =
+        cancellation::assert_single_unknown_receipt(&fixture, 429, Some("http_429")).await;
+    assert_eq!(receipt["terminal_cause"], "upstream_http_status");
+    let records = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(records[0].status_code, Some(429));
+    assert_eq!(
+        restored_rejection(&fixture, records[0].request_id)
+            .await
+            .as_ref(),
+        final_body.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn responses_overload_retries_once_and_preserves_exact_diagnostic_without_standby() {
     use tracing::instrument::WithSubscriber;
     for (label, code, expected_logs) in [
         ("overload-exact", "server_is_overloaded", 1),
@@ -834,7 +965,7 @@ async fn responses_overload_exact_diagnostic_preserves_authorized_standby_withou
                 .respond_with(
                     ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"),
                 )
-                .expect(1)
+                .expect(2)
                 .mount(&upstream)
                 .await;
             Mock::given(method("POST"))

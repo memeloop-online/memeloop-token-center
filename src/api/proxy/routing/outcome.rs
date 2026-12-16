@@ -128,7 +128,7 @@ pub(in crate::api::proxy) fn attempt_failure_stage(
     }
 }
 
-fn classify_response_failure(
+pub(in crate::api::proxy) fn classify_response_failure(
     status: StatusCode,
     rate_limit: Option<UpstreamFailureKind>,
 ) -> Option<(UpstreamFailureKind, UpstreamHealthReason)> {

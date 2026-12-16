@@ -28,6 +28,7 @@ pub(super) fn observe_quota_body(
     observed_at: i64,
 ) -> UpstreamResponse {
     let parts = response.into_parts();
+    let rate_limited = parts.status == StatusCode::TOO_MANY_REQUESTS;
     let headers = parts.headers.clone();
     let stream = futures_util::stream::unfold(
         (
@@ -52,7 +53,9 @@ pub(super) fn observe_quota_body(
             }
             if let Some(body) = body {
                 let evidence = routing::quota_evidence(&headers, Some(&body), observed_at);
-                publish_supplier_quota(&state, &route, request_id, observed_at, evidence);
+                if rate_limited || evidence.exhausted {
+                    publish_supplier_quota(&state, &route, request_id, observed_at, evidence);
+                }
             }
             None
         },

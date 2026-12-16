@@ -113,6 +113,10 @@ fn resume_pending_delivery_after_send_disconnect(
 }
 
 pub(super) struct StreamingResponse<'a> {
+    pub(super) deferred_replay: Option<(
+        Box<routing::codex::DeferredReplay>,
+        routing::PreExecutionRecovery,
+    )>,
     pub(super) state: &'a AppState,
     pub(super) upstream: UpstreamResponse,
     pub(super) status: StatusCode,
@@ -149,6 +153,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     let StreamingResponse {
         state,
         upstream,
+        deferred_replay,
         status,
         content_type,
         is_sse,
@@ -156,7 +161,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         protocol,
         is_codex_route,
         is_kimi_route,
-        codex_retry,
+        mut codex_retry,
         codex_chat_model,
         codex_chat_include_usage,
         mut upstream_attempt,
@@ -182,6 +187,10 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     let pending_terminals = state.pending_terminals.clone();
     let status_code = i64::from(status.as_u16());
     let BufferedRequest {
+        archive_write_scope,
+        session_preference,
+        memory_admission_wait,
+        original_response_capture,
         reservation,
         input_token_ceiling,
         output_token_ceiling,
@@ -207,6 +216,55 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         let request_memory = memory;
         let _stream_activity = stream_activity;
         let _upstream_activity = upstream_activity;
+        let upstream = match deferred_replay {
+            Some((replay, recovery)) => upstream.before_original_capture(|raw| {
+                replay.select(raw, &background_state, recovery, &body_sender)
+            }).await,
+            None => upstream,
+        };
+        if !upstream.status().is_success() {
+            // Headers are already committed, so only a terminal SSE error may
+            // reach the client. Keep the real HTTP response as the final raw
+            // archive and use the same settlement path as a synchronous retry.
+            let status = upstream.status();
+            let _ = body_sender.try_send(if matches!(protocol, Protocol::OpenAiChat) {
+                downstream_stream_failure(protocol, is_sse, None, "upstream rejected the retry")
+            } else {
+                Ok(crate::api::sse::safe_failure_event("upstream_rejected", "upstream_http_response"))
+            });
+            drop(body_sender);
+            let terminal = routing::outcome::classify_response_failure(status, None).map_or(
+                UpstreamAttemptTerminal::Inconclusive,
+                |(kind, reason)| UpstreamAttemptTerminal::Failed {
+                    kind, reason, failure_stage: "upstream_response",
+                },
+            );
+            upstream_attempt.complete(terminal).await;
+            let request = BufferedRequest {
+                archive_write_scope,
+                session_preference,
+                state: &background_state,
+                reservation,
+                request_id,
+                memory_admission_wait,
+                input_token_ceiling,
+                output_token_ceiling,
+                output_token_limit,
+                requested_service_tier,
+                conversation,
+                protocol,
+                tenant_id,
+                original_response_capture,
+                memory: request_memory,
+            };
+            if let Err(error) = finish_upstream_http_error(&request, upstream).await {
+                tracing::warn!(%request_id, stage = "codex_retry_http_finalization",
+                    error_category = error.diagnostic_category(), "Codex retry receipt failed");
+            }
+            codex_retry.complete(CodexRetryTerminal::Failed);
+            stream_owner.finish("http_rejection", Some(status.as_u16()), None);
+            return;
+        }
         let deadline_database = background_state.db.clone();
         let deadline_metrics = background_state.metrics.clone();
         let deadline_reservation = reservation.clone();

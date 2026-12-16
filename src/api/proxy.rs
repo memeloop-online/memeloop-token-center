@@ -1689,6 +1689,7 @@ fn dispatch_admitted_proxy_request<'a>(
         let (
             mut active_route,
             upstream,
+            deferred_replay,
             upstream_activity,
             mut codex_retry,
             sse_framing_limits,
@@ -2145,14 +2146,17 @@ fn dispatch_admitted_proxy_request<'a>(
                 continue;
             }
             match result {
-                Ok(result) => {
-                    if let Some(selection) = &result.egress_selection {
+                Ok(mut result) => {
+                    if let Some(replay) = &mut result.deferred_replay {
+                        replay.hold_selection(result.egress_selection.take());
+                    } else if let Some(selection) = &result.egress_selection {
                         selection.select();
                     }
                     note_in_flight_stage(&buffered_request, "upstream_response_body");
                     break (
                         active_route,
                         result.response,
+                        result.deferred_replay,
                         result.upstream_activity,
                         result.codex_retry,
                         result.sse_framing_limits,
@@ -2515,6 +2519,7 @@ fn dispatch_admitted_proxy_request<'a>(
         streaming::stream_response(streaming::StreamingResponse {
             state,
             upstream,
+            deferred_replay: deferred_replay.map(|replay| (replay, preexecution_recovery)),
             status,
             content_type,
             is_sse,

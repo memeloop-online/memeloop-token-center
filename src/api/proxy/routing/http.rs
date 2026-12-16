@@ -502,6 +502,7 @@ where
                 admission_authority,
                 codex_transient_bad_request: false,
                 preoutput_quota,
+                deferred_replay: None,
                 preoutput_replay_proven: false,
                 egress_selection,
                 response,
