@@ -113,6 +113,10 @@ fn resume_pending_delivery_after_send_disconnect(
 }
 
 pub(super) struct StreamingResponse<'a> {
+    pub(super) deferred_replay: Option<(
+        Box<routing::codex::DeferredReplay>,
+        routing::PreExecutionRecovery,
+    )>,
     pub(super) state: &'a AppState,
     pub(super) upstream: UpstreamResponse,
     pub(super) status: StatusCode,
@@ -149,6 +153,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     let StreamingResponse {
         state,
         upstream,
+        deferred_replay,
         status,
         content_type,
         is_sse,
@@ -233,6 +238,12 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             // The request owner attached the raw capture at response headers,
             // before protocol checks or translation can stop delivery.
 
+            let upstream = match deferred_replay {
+                Some((replay, recovery)) => upstream.before_original_capture(|raw| {
+                    replay.wrap(raw, background_state.clone(), recovery, body_sender.downgrade())
+                }),
+                None => upstream,
+            };
             let mut upstream_stream = upstream.bytes_stream();
             let mut usage_capture = Vec::new();
             let mut capture_memory = background_state

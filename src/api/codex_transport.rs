@@ -138,6 +138,20 @@ fn codex_client_identity(headers: &http::HeaderMap) -> CodexClientIdentity<'_> {
     )
 }
 
+pub(super) fn replay_headers(headers: &http::HeaderMap) -> http::HeaderMap {
+    let mut retained = http::HeaderMap::new();
+    for name in PASSTHROUGH_HEADERS
+        .iter()
+        .copied()
+        .chain(["originator", "user-agent"])
+    {
+        for value in headers.get_all(name) {
+            retained.append(name, value.clone());
+        }
+    }
+    retained
+}
+
 fn select_codex_client_identity<'a>(
     originator: Option<&'a str>,
     user_agent: Option<&'a str>,
@@ -233,6 +247,7 @@ fn bounded_visible_ascii(value: &str, max_bytes: usize) -> bool {
         && value.bytes().all(|byte| matches!(byte, b' '..=b'~'))
 }
 
+#[derive(Clone)]
 pub(super) struct PreparedCodexRequest {
     pub downstream_stream: bool,
     pub store_disabled: bool,

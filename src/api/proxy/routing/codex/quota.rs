@@ -324,10 +324,11 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
                         .filter(|error| error.is_object())
                         .and_then(|error| stream_quota_evidence(&parts.headers, error));
                     preexecution_replay = one_complete_event
-                        && evidence
-                            .as_ref()
-                            .is_some_and(|(_, evidence)| !evidence.exhausted)
-                        && strict_preexecution_stream_error(event_name, &value, error);
+                        && (strict_capacity_event(event_name, &value, error)
+                            || (evidence
+                                .as_ref()
+                                .is_some_and(|(_, evidence)| !evidence.exhausted)
+                                && strict_preexecution_stream_error(event_name, &value, error)));
                     break 'read evidence;
                 }
                 _ => break 'read None,
@@ -349,6 +350,63 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
         ),
     };
     (response, rejection, preexecution_replay)
+}
+
+// This evidence authorizes a single same-account retry, not a quota write or
+// a candidate transition. Never infer it from sanitized output or prose.
+fn capacity_error(error: &serde_json::Map<String, Value>) -> bool {
+    use crate::supplier_error::SafeReason;
+    let overload = |code: &str| SafeReason::from_code(code) == Some(SafeReason::ServerOverloaded);
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(overload)
+        && error.iter().all(|(key, value)| match key.as_str() {
+            "code" => true,
+            "type" => {
+                value.is_null()
+                    || value.as_str().is_some_and(|kind| {
+                        matches!(kind, "server_error" | "overloaded_error" | "error")
+                            || overload(kind)
+                    })
+            }
+            "param" => value.is_null(),
+            "message" => {
+                value.is_null()
+                    || value.as_str().is_some_and(|message| {
+                        SafeReason::from_supplier(None, Some(message)).is_none()
+                    })
+            }
+            _ => false,
+        })
+}
+
+fn strict_capacity_event(event: Option<&str>, value: &Value, error: Option<&Value>) -> bool {
+    let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
+        return false;
+    };
+    if !capacity_error(error) {
+        return false;
+    }
+    // The caller has already checked event/payload agreement and response ID.
+    root.iter().all(|(key, field)| match key.as_str() {
+        "type" => field.as_str() == event,
+        "sequence_number" => field.as_u64() == Some(0),
+        "error" => matches!(event, Some("error") | None),
+        "response" if matches!(event, Some("response.failed" | "response.error")) => {
+            field.as_object().is_some_and(|response| {
+                response.iter().all(|(key, field)| match key.as_str() {
+                    "id" | "error" => true,
+                    "object" => field.as_str() == Some("response"),
+                    "status" => field.as_str() == Some("failed"),
+                    "usage" => field.is_null(),
+                    "output" => field.as_array().is_some_and(Vec::is_empty),
+                    _ => false,
+                })
+            })
+        }
+        _ => event == Some("error") && !root.contains_key("error"),
+    })
 }
 
 fn strict_preexecution_stream_error(
@@ -595,17 +653,20 @@ async fn inspect_supplier_rejection(
     SupplierQuotaEvidence,
     bool,
 ) {
-    if !matches!(
-        response.status(),
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-    ) {
+    let codex_capacity = direct == Some(true) && capacity_status(response.status());
+    if !codex_capacity
+        && !matches!(
+            response.status(),
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+        )
+    {
         let evidence = quota_evidence(response.headers(), None, unix_millis());
         return (response, UpstreamFailureKind::RateLimited, evidence, false);
     }
     let mut parts = response.into_parts();
     let forbidden = parts.status == StatusCode::FORBIDDEN;
     let direct_429 = direct.is_some() && parts.status == StatusCode::TOO_MANY_REQUESTS;
-    if forbidden
+    if (forbidden || codex_capacity)
         && (upstream_error::rejection_content_class(&parts.headers) != "json"
             || parts
                 .headers
@@ -633,11 +694,12 @@ async fn inspect_supplier_rejection(
     }
     let mut prefix = Vec::new();
     let mut body = Vec::new();
-    let max_body = if forbidden {
+    let max_body = if forbidden || codex_capacity {
         upstream_error::MAX_ERROR_BYTES
     } else {
         MAX_BODY
     };
+    let deadline = tokio::time::Instant::now() + upstream_error::MAX_ERROR_WAIT;
     let complete = loop {
         if prefix.len() >= MAX_CHUNKS {
             break false;
@@ -645,7 +707,15 @@ async fn inspect_supplier_rejection(
         if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
             tokio::task::yield_now().await;
         }
-        match parts.stream.next().await {
+        let next = if codex_capacity {
+            let Ok(next) = tokio::time::timeout_at(deadline, parts.stream.next()).await else {
+                break false;
+            };
+            next
+        } else {
+            parts.stream.next().await
+        };
+        match next {
             Some(Ok(chunk)) => {
                 let fits = body.len().saturating_add(chunk.len()) <= max_body;
                 if fits {
@@ -678,7 +748,7 @@ async fn inspect_supplier_rejection(
         && value
             .as_ref()
             .is_some_and(|value| concurrency_rejected_before_execution(value, concurrency));
-    let direct_rejected = direct_429
+    let direct_rejected = (direct_429 || codex_capacity)
         && complete
         && !evidence.exhausted
         && upstream_error::rejection_content_class(&parts.headers) == "json"
@@ -690,9 +760,15 @@ async fn inspect_supplier_rejection(
         && parts
             .content_length
             .is_none_or(|length| length == body.len() as u64)
-        && value
-            .as_ref()
-            .is_some_and(|value| direct_temporary_rejection(value, direct.unwrap_or(false)));
+        && value.as_ref().is_some_and(|value| {
+            (direct_429 && direct_temporary_rejection(value, direct.unwrap_or(false)))
+                || (direct == Some(true)
+                    && value.as_object().is_some_and(|root| root.len() == 1)
+                    && value
+                        .get("error")
+                        .and_then(Value::as_object)
+                        .is_some_and(capacity_error))
+        });
     let kind = if forbidden && !evidence.exhausted && !concurrency_rejected {
         UpstreamFailureKind::Authentication
     } else {
@@ -710,6 +786,13 @@ async fn inspect_supplier_rejection(
         kind,
         evidence,
         concurrency_rejected || direct_rejected,
+    )
+}
+
+pub(in crate::api::proxy::routing) fn capacity_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
     )
 }
 
@@ -911,6 +994,76 @@ mod tests {
             assert_eq!(
                 reconstructed.bytes_stream().collect::<Vec<_>>().await,
                 [Ok(exact)]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn capacity_replay_is_not_quota_and_stops_on_execution_or_conflicting_evidence() {
+        let failure = json!({"type":"response.failed","response":{"id":"resp-1","object":"response","status":"failed","error":{"code":"server_is_overloaded","message":"at capacity"}}});
+        let event = |value: &Value| format!("data: {value}\n\n");
+        for (prefix, field, value, replay) in [
+            ("", "usage", Value::Null, true),
+            ("", "usage", json!({"input_tokens": 1}), false),
+            ("", "output", json!([{"type":"function_call"}]), false),
+            ("", "tool_calls", json!([{}]), false),
+            ("", "status", json!("in_progress"), false),
+            (
+                "",
+                "error",
+                json!({"code":"slow_down","message":"Quota exhausted"}),
+                false,
+            ),
+            (
+                "",
+                "error",
+                json!({"code":"slow_down","accepted":true}),
+                false,
+            ),
+            ("", "error", json!({"type":"overloaded_error"}), false),
+            (
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\"}}\n\n",
+                "usage",
+                Value::Null,
+                false,
+            ),
+            (
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n",
+                "usage",
+                Value::Null,
+                false,
+            ),
+            (
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
+                "usage",
+                Value::Null,
+                false,
+            ),
+        ] {
+            let mut failure = failure.clone();
+            failure["response"][field] = value;
+            let body = Bytes::from(format!("{prefix}{}", event(&failure)));
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            let response = UpstreamResponse::for_test(
+                headers,
+                http::Version::HTTP_2,
+                vec![Ok(body.slice(..3)), Ok(body.slice(3..))],
+            );
+            let (original, quota, can_replay) = classify_stream_quota_with_replay(
+                response,
+                crate::provider::SseFramingLimits::default(),
+                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+            )
+            .await;
+            assert!(quota.is_none());
+            assert_eq!(can_replay, replay, "{body:?}");
+            assert_eq!(
+                original.bytes_stream().collect::<Vec<_>>().await,
+                [Ok(body.slice(..3)), Ok(body.slice(3..))]
             );
         }
     }

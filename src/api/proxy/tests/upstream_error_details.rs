@@ -804,7 +804,7 @@ fn exact_overload_evidence_requires_structured_code_not_message_or_alias() {
 }
 
 #[tokio::test]
-async fn responses_overload_exact_diagnostic_preserves_authorized_standby_without_replay() {
+async fn responses_overload_retries_once_and_preserves_exact_diagnostic_without_standby() {
     use tracing::instrument::WithSubscriber;
     for (label, code, expected_logs) in [
         ("overload-exact", "server_is_overloaded", 1),
@@ -834,7 +834,7 @@ async fn responses_overload_exact_diagnostic_preserves_authorized_standby_withou
                 .respond_with(
                     ResponseTemplate::new(200).set_body_raw(sse.clone(), "text/event-stream"),
                 )
-                .expect(1)
+                .expect(2)
                 .mount(&upstream)
                 .await;
             Mock::given(method("POST"))

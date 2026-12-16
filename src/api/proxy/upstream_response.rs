@@ -431,6 +431,22 @@ pub(in crate::api) enum UpstreamResponse {
 }
 
 impl UpstreamResponse {
+    // A deferred first-event decision must happen inside the archive tap:
+    // a discarded attempt and the final wire response have distinct roots.
+    pub(super) fn before_original_capture(self, wrap: impl FnOnce(Self) -> Self) -> Self {
+        match self {
+            Self::DeferredOriginal(mut capture) => {
+                let raw = capture
+                    .response
+                    .take()
+                    .expect("unactivated original capture");
+                capture.response = Some(wrap(raw));
+                Self::DeferredOriginal(capture)
+            }
+            raw => wrap(raw),
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(
         headers: HeaderMap,
