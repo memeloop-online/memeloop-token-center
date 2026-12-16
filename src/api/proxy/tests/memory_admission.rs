@@ -15,11 +15,13 @@ async fn routing_queue_does_not_embed_the_billing_transaction() {
             crate::db::AdmissionOwner::Initialize(None),
         )
     });
-    let (state, _directory) = crate::api::tests::test_state().await;
+    let (mut state, _directory) = crate::api::tests::test_state().await;
     let context = proxy_diagnostics::Context::new();
     let mut cancellation = lifecycle::CancellationGuard::default();
+    let memory = state.proxy_memory_budget.reservation();
+    let permit = state.proxy_lifecycles.start();
     let routing = route_parsed_request(
-        state.clone(),
+        &mut state,
         HeaderMap::new(),
         Bytes::new(),
         Protocol::OpenAiResponses,
@@ -35,10 +37,10 @@ async fn routing_queue_does_not_embed_the_billing_transaction() {
         },
         None,
         None,
-        state.proxy_memory_budget.reservation(),
+        memory,
         None,
         &mut cancellation,
-        state.proxy_lifecycles.start(),
+        permit,
         Value::Null,
         0,
         proxy_diagnostics::Phase::new(context, "route_preparation"),
