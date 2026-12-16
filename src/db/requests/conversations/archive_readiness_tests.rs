@@ -2744,8 +2744,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
         .is_err()
     );
     let mut fresh = Fixture::new(database_url, true).await;
-    // Both tasks use exactly the same backing objects, without delaying any
-    // reads belonging to the fresh request.
+    // Both tasks use exactly the same backing objects.
     fresh.state.archive = historical.state.archive.clone();
     fresh.state.db = fresh
         .state
@@ -2762,7 +2761,10 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     .execute(&fresh.state.db.pool)
     .await
     .unwrap();
+    let financial_events = fresh.projected_event_ids().await;
+    assert_eq!(financial_events.len(), 1);
     let gate = Database::gate_coverage_read_for_test(historical.request_id);
+    let fresh_gate = Database::gate_coverage_read_for_test(fresh.request_id);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(crate::worker::run_until_shutdown(
         fresh.state.clone(),
@@ -2773,19 +2775,87 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
         gate: gate.clone(),
         worker: worker.abort_handle(),
     };
+    let _fresh_cleanup = CoverageWorkerGuard {
+        request: fresh.request_id,
+        gate: fresh_gate.clone(),
+        worker: worker.abort_handle(),
+    };
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
         .await
         .expect("the real worker must enter historical manifest recovery");
+    tokio::time::timeout(std::time::Duration::from_secs(10), fresh_gate.0.notified())
+        .await
+        .expect("a fresh archive must start during historical recovery");
+    // Test exclusivity while the worker actually owns the raw read. A later
+    // rolled-back stats/cursor conflict can release this lease and allow a retry.
+    let live_claim = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT terminal_lease_owner, attempts FROM conversation_projection_outbox
+             WHERE request_id=$1 AND projected_at IS NULL AND terminal_lease_expires_at>$2",
+        )
+        .bind(fresh.request_id.to_string())
+        .bind(unix_millis())
+        .fetch_one(&fresh.state.db.pool)
+        .await
+        .unwrap()
+    };
+    let first = live_claim().await;
+    assert_eq!(first.1, 1, "one archive owner must claim the fresh body");
+    let competitor = fresh
+        .state
+        .db
+        .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
+        .await
+        .unwrap();
+    assert!(
+        competitor
+            .iter()
+            .all(|task| task.request_id != fresh.request_id),
+        "a competing worker must not claim a live raw read"
+    );
+    assert_eq!(live_claim().await, first, "the live owner must not change");
+
+    // This body has no declared session, so its write needs the exclusive
+    // stats gate. Force a real rollback and observe the released lease before
+    // letting the next claim succeed, rather than inferring overlap from attempts.
+    let mut online = fresh.state.db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    fresh_gate.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            let projected: Option<i64> = sqlx::query_scalar(
-                "SELECT projected_at FROM conversation_projection_outbox WHERE request_id=$1",
+            let deferred: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM conversation_projection_outbox
+                 WHERE request_id=$1 AND projected_at IS NULL AND terminal_lease_owner IS NULL
+                   AND terminal_lease_expires_at>$2 AND lease_owner='terminal-v118'",
+            )
+            .bind(fresh.request_id.to_string())
+            .bind(unix_millis())
+            .fetch_one(&fresh.state.db.pool)
+            .await
+            .unwrap();
+            if deferred == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the busy stats gate must release ownership and schedule a retry");
+    assert_eq!(fresh.projected_event_ids().await, financial_events);
+    online.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (projected, attempts): (Option<i64>, i64) = sqlx::query_as(
+                "SELECT projected_at, attempts FROM conversation_projection_outbox WHERE request_id=$1",
             )
             .bind(fresh.request_id.to_string())
             .fetch_one(&fresh.state.db.pool)
             .await
             .unwrap();
             if projected.is_some() {
+                assert!(attempts > first.1, "the released owner cannot commit");
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2793,14 +2863,13 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     })
     .await
     .expect("eligible body must complete while historical GET is blocked");
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT attempts FROM conversation_projection_outbox WHERE request_id=$1",
-    )
-    .bind(fresh.request_id.to_string())
-    .fetch_one(&fresh.state.db.pool)
-    .await
-    .unwrap();
-    assert_eq!(attempts, 1, "one archive owner must claim the fresh body");
+    let completed_events = fresh.projected_event_ids().await;
+    assert!(completed_events.contains(&financial_events[0]));
+    assert_eq!(
+        completed_events.len(),
+        financial_events.len() + 1,
+        "only one semantic archive write may commit, including after a retry"
+    );
     gate.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
