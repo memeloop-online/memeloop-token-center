@@ -742,6 +742,31 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
     .await
     .unwrap();
     assert_eq!(frozen, 1);
+    // The same capture trigger must also see an unlocked rollup path for
+    // synchronous prepaid settlement, including the finished event draft.
+    let sync = db
+        .clone()
+        .with_terminal_stats_write_enabled(false)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
+    let (key, reservation, id) = admitted(&sync, false).await;
+    sync.finish_proxy_request(finish(&key, &reservation, id))
+        .await
+        .unwrap();
+    let settled: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT requests FROM usage_daily_aggregates WHERE key_id=$1),
+                (SELECT requests FROM request_daily_aggregates WHERE key_id=$1),
+                (SELECT COUNT(*) FROM request_events WHERE request_id=$2 AND event_kind='finished'),
+                (SELECT COUNT(*) FROM request_history_immutable_outbox o
+                 JOIN request_history_export x ON x.revision=o.revision AND x.source=o.source AND x.request_id=o.request_id
+                 WHERE o.source='native' AND o.request_id=$2)",
+    )
+    .bind(key.key_id.to_string())
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(settled, (1, 1, 1, 1));
     // The mixed fixture deliberately leaves unfinished obligations. Only
     // introduce them after capture activation has verified a drained queue.
     mixed_recovery_window(&db).await;
