@@ -77,7 +77,9 @@ async fn credential_expiring_after_resolution_skips_to_prepared_standby() {
         .await
         .unwrap();
     let request_id = Uuid::now_v7();
-    let request = json!({"model": fixture.model, "input": "expiry race", "stream": false});
+    let request = std::sync::Arc::new(
+        json!({"model": fixture.model, "input": "expiry race", "stream": false}),
+    );
     let candidates = fixture
         .state
         .db
@@ -110,7 +112,7 @@ async fn credential_expiring_after_resolution_skips_to_prepared_standby() {
             request_memory: None,
             codex_multi_agent_v2_request: false,
         },
-        original_body_length: serde_json::to_vec(&request).unwrap().len(),
+        original_body_length: serde_json::to_vec(request.as_ref()).unwrap().len(),
         candidates,
         selection: RouteSelectionOptions {
             request_endpoint: None,
@@ -206,11 +208,11 @@ async fn local_codex_chat_protocol_keeps_priority_over_native_candidate() {
         .await
         .unwrap();
 
-    let request = json!({
+    let request = std::sync::Arc::new(json!({
         "model": fixture.model,
         "messages": [{"role": "user", "content": "local mismatch"}],
         "stream": false
-    });
+    }));
     let mut snapshot_refresh_used = false;
     let prepared = prepare_authorized_proxy_routes(AuthorizedProxyRoutesInput {
         request: ProxyRequestContext {
@@ -223,7 +225,7 @@ async fn local_codex_chat_protocol_keeps_priority_over_native_candidate() {
             request_memory: None,
             codex_multi_agent_v2_request: false,
         },
-        original_body_length: serde_json::to_vec(&request).unwrap().len(),
+        original_body_length: serde_json::to_vec(request.as_ref()).unwrap().len(),
         candidates,
         selection: RouteSelectionOptions {
             request_endpoint: None,
@@ -500,8 +502,9 @@ async fn stale_snapshot_refresh_is_request_bounded_and_does_not_restore_revoked_
         .execute(&pool)
         .await
         .unwrap();
-    let request =
-        json!({"model": fixture.model, "input": "fresh snapshot contract", "stream": false});
+    let request = std::sync::Arc::new(
+        json!({"model": fixture.model, "input": "fresh snapshot contract", "stream": false}),
+    );
     let context = ProxyRequestContext {
         state: &fixture.state,
         key: &key,
@@ -583,8 +586,9 @@ async fn stale_snapshot_refresh_rechecks_revoked_grants() {
         .execute(&pool)
         .await
         .unwrap();
-    let request =
-        json!({"model": fixture.model, "input": "revoked grant contract", "stream": false});
+    let request = std::sync::Arc::new(
+        json!({"model": fixture.model, "input": "revoked grant contract", "stream": false}),
+    );
     let mut used = false;
     assert!(
         prepare_authorized_proxy_routes(AuthorizedProxyRoutesInput {
@@ -649,8 +653,9 @@ async fn stale_snapshot_refresh_does_not_admit_real_quota_exhaustion() {
         .execute(&pool)
         .await
         .unwrap();
-    let request =
-        json!({"model": fixture.model, "input": "revoked grant contract", "stream": false});
+    let request = std::sync::Arc::new(
+        json!({"model": fixture.model, "input": "revoked grant contract", "stream": false}),
+    );
     let mut used = false;
     assert!(
         prepare_authorized_proxy_routes(AuthorizedProxyRoutesInput {

@@ -748,18 +748,20 @@ mod tests {
         };
         let mut expected = request.clone();
         expected["model"] = json!("upstream-model");
+        let request = std::sync::Arc::new(request);
         for driver in ["openai-compatible", "one-api"] {
+            let context = ProxyRequestContext {
+                state: &state,
+                key: &key,
+                model: "public-model",
+                protocol: Protocol::OpenAiResponses,
+                request_id: Uuid::now_v7(),
+                request_json: &request,
+                request_memory: None,
+                codex_multi_agent_v2_request: true,
+            };
             let planned = plan_proxy_route(ProxyRoutePlanInput {
-                request: ProxyRequestContext {
-                    state: &state,
-                    key: &key,
-                    model: "public-model",
-                    protocol: Protocol::OpenAiResponses,
-                    request_id: Uuid::now_v7(),
-                    request_json: &request,
-                    request_memory: None,
-                    codex_multi_agent_v2_request: true,
-                },
+                request: context,
                 route: route(driver),
                 preparation_now: unix_millis(),
             })
@@ -771,7 +773,20 @@ mod tests {
             );
             assert!(planned.responses_chat.is_none(), "{driver}");
             assert!(planned.responses_anthropic.is_none(), "{driver}");
-            assert_eq!(planned.forwarded_json, expected, "{driver}");
+            assert_eq!(*planned.forwarded_json, expected, "{driver}");
+            assert_eq!(request["model"], "public-model");
+            let mut unchanged = route(driver);
+            unchanged.upstream_model = "public-model".into();
+            let passthrough = plan_proxy_route(ProxyRoutePlanInput {
+                request: context,
+                route: unchanged,
+                preparation_now: unix_millis(),
+            })
+            .unwrap();
+            assert!(std::sync::Arc::ptr_eq(
+                &passthrough.forwarded_json,
+                &request
+            ));
         }
     }
 

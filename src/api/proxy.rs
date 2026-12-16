@@ -1267,6 +1267,8 @@ async fn route_parsed_request(
         ))
         .await?;
     }
+    // Native plans can share the normalized tree while waiting for admission.
+    let request_json = std::sync::Arc::new(request_json);
     let mut strategy_candidates =
         crate::group_routing::candidate_snapshot_if_enabled(state, &candidates);
     let request_context = ProxyRequestContext {
@@ -1649,7 +1651,7 @@ fn dispatch_admitted_proxy_request<'a>(
     protocol: Protocol,
     request_id: Uuid,
     diagnostic_context: proxy_diagnostics::Context,
-    request_json: Value,
+    request_json: std::sync::Arc<Value>,
     codex_multi_agent_v2_request: bool,
     mut buffered_request: BufferedRequest<'a>,
     cancellation: &'a mut lifecycle::CancellationGuard,

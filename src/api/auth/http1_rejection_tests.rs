@@ -92,7 +92,7 @@ impl Server {
                 }),
             )
             .layer(middleware::from_fn_with_state(
-                state.clone(),
+                Arc::new(state.clone()),
                 authenticate_gateway_before_body,
             ))
             .layer(middleware::from_fn(
@@ -109,7 +109,7 @@ impl Server {
                 },
             ))
             .layer(middleware::from_fn_with_state(
-                state.clone(),
+                state.metrics.clone(),
                 crate::api::health::observe_http,
             ));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

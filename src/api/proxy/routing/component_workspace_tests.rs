@@ -45,7 +45,7 @@ async fn component_body_preparation_retains_only_the_dispatched_prepared_body() 
             upstream_model: "vendor-model".into(),
             credential: crate::provider::UpstreamCredential::None,
         },
-        forwarded_json: request,
+        forwarded_json: request.into(),
         output_token_ceiling: 1,
         output_token_limit: Some(1),
         upstream_stream: false,
