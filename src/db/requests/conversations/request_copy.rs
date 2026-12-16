@@ -200,11 +200,14 @@ impl Database {
             {
                 return Ok(false);
             }
-            for instance in page.instances {
-                archive
-                    .verify_tenant_content(copy.tenant_id, &instance.body)
-                    .await?;
-            }
+            // A manifest page bounds the working set. Stream independent bodies
+            // together instead of paying a cross-node round trip per message.
+            futures_util::future::try_join_all(
+                page.instances
+                    .iter()
+                    .map(|instance| archive.verify_tenant_content(copy.tenant_id, &instance.body)),
+            )
+            .await?;
             first = false;
             expected_end = Some(page.first_ordinal);
             cursor = page.previous;
