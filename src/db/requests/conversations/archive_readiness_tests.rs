@@ -3737,31 +3737,66 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='resp-independent' WHERE request_id=$2")
         .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
         .execute(&db.pool).await.unwrap();
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    // Streamed archives hash the canonical body, not the raw message JSON.
+    // Seed the previous observation with the actual first node of that path.
+    let source = db
+        .session_body_locators(fixture.request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let body = fixture
+        .state
+        .archive
+        .prepare_session_body_streamed(
+            fixture.key.tenant_id,
+            fixture.request_id,
+            hints.clone(),
+            source.request,
+            source.response,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(body.nodes.len() > 1);
+    let prefix = archived_session_snapshot(&body.atoms[..1], &body.nodes[..1]);
     let mut seed = db.pool.begin().await.unwrap();
     lock_request_stats_rebuild_in_transaction(&mut seed)
         .await
         .unwrap();
-    db.record_conversation_observation_in_transaction(
+    store_conversation_content_in_transaction(
+        &mut seed,
+        &fixture.key.tenant_id.to_string(),
+        &body.atoms[..1],
+        &body.nodes[..1],
+        1,
+    )
+    .await
+    .unwrap();
+    db.record_conversation_observation_with_snapshot_in_transaction(
         &mut seed,
         ConversationObservationInput {
             key: &fixture.key,
             request_id: Uuid::now_v7(),
-            request_json: &serde_json::json!({"messages":[{"role":"user","content":"archive question"}]}),
+            request_json: &serde_json::json!({}),
             hints: &hints,
             client_name: None,
             upstream_response_id: None,
             observed_at: 1,
             attach_request_record: false,
-            content_stored: false,
+            content_stored: true,
         },
-    ).await.unwrap();
+        Some(&prefix),
+    )
+    .await
+    .unwrap();
     seed.commit().await.unwrap();
     db.update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
-    fixture.capture().await;
-    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
-    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     let owner = fixture.claim().await;
     let mut pending_parent = db.pool.begin().await.unwrap();
     sqlx::query("INSERT INTO conversation_unresolved_explicit_parents (child_observation_id,tenant_id,principal_id,key_id,parent_reference,subagent,created_at) SELECT o.id,p.tenant_id,p.principal_id,p.key_id,'resp-independent',0,p.observed_at FROM conversation_projection_outbox p JOIN conversation_observations o USING(request_id) WHERE p.request_id=$1")
@@ -3812,6 +3847,89 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     let edges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_edges e JOIN conversation_observations o ON o.id=e.to_observation_id WHERE o.request_id=$1")
         .bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
     assert_eq!(edges, 1, "enrichment preserves the semantic prefix edge");
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_concurrent_session_moves_conserve_one_unlinked_bucket() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let first = fixture.request_id;
+    let second = Uuid::now_v7();
+    seed_identity_page_task(&fixture, second, Some("second-session"), true).await;
+    let mut seed = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut seed)
+        .await
+        .unwrap();
+    let second_cost: i64 = sqlx::query_scalar(
+        "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,created_at,model,protocol,
+            status_class,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,
+            output_tokens,cached_input_tokens,cache_write_tokens,generation_units,currency,cost_micros,session_id)
+         SELECT $1,tenant_id,key_id,created_at,model,protocol,status_class,error_code,
+            upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,cached_input_tokens,
+            cache_write_tokens,generation_units,currency,cost_micros+7,session_id
+         FROM request_stats_facts WHERE request_id=$2 AND session_id='unlinked:' || key_id
+         RETURNING cost_micros")
+        .bind(second.to_string()).bind(first.to_string()).fetch_one(&mut *seed).await.unwrap();
+    crate::db::add_request_fact_to_session_rollup_in_transaction(&mut seed, &second.to_string(), 1)
+        .await
+        .unwrap();
+    seed.commit().await.unwrap();
+
+    let barrier = tokio::sync::Barrier::new(2);
+    let migrate = |request: Uuid, session: Uuid| {
+        let barrier = &barrier;
+        async move {
+            let mut tx = db.pool.begin().await.unwrap();
+            lock_request_stats_writer_in_transaction(&mut tx)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE terminal_projection_outbox SET session_id=$1 WHERE request_id=$2")
+                .bind(session.to_string())
+                .bind(request.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            barrier.wait().await;
+            assert!(matches!(
+                reclassify_request_session_in_transaction(&mut tx, request, false)
+                    .await
+                    .unwrap(),
+                crate::db::session_rollup::SessionProjection::Complete
+            ));
+            tx.commit().await.unwrap();
+        }
+    };
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(migrate(first, a), migrate(second, b));
+    })
+    .await
+    .expect("distinct moves from the same source must make progress");
+    let mut expected = vec![
+        (a.to_string(), 1, second_cost - 7),
+        (b.to_string(), 1, second_cost),
+    ];
+    expected.sort();
+    for table in [
+        "session_usage_totals",
+        "session_usage_hourly",
+        "session_usage_daily",
+    ] {
+        let sql = format!(
+            "SELECT session_id,requests,cost_micros FROM {table} WHERE key_id=$1 ORDER BY session_id"
+        );
+        let totals: Vec<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(fixture.key.key_id.to_string())
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(totals, expected, "{table}");
+    }
     db.pool.close().await;
     isolated.cleanup().await;
 }
