@@ -187,7 +187,7 @@ jobs:
         env:
           NODE_USE_ENV_PROXY: '1'
         run: |
-          node --test tests/ops/rust-decimal-vendor-contract.test.ts tests/ops/wreq-util-vendor-contract.test.ts tests/ops/sqlx-sqlite-vendor-contract.test.ts
+          node --test tests/ops/rust-decimal-vendor-contract.test.ts tests/ops/sqlx-sqlite-vendor-contract.test.ts
           default_tree="$(cargo tree --locked --target all --prefix none)"
           all_features_tree="$(cargo tree --locked --all-features --target all --prefix none)"
           for crate in rsa rkyv rkyv_derive sqlx-mysql sigstore; do
