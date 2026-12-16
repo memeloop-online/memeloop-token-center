@@ -7,6 +7,7 @@ use super::{Database, request_connection::RequestConnection};
 pub(super) type Reads<K, V> = Mutex<HashMap<K, watch::Sender<V>>>;
 pub(super) type PriceReads = Reads<(String, String), Option<super::ModelPrice>>;
 pub(super) type GrantReads = Reads<(uuid::Uuid, uuid::Uuid, String, String), bool>;
+pub(super) type DispatchReads = Reads<(Uuid, i64, i64), Option<std::sync::Arc<sqlx::any::AnyRow>>>;
 
 type BindingKey = (Uuid, Vec<(Uuid, Uuid, i64)>);
 type Binding = (Uuid, Uuid, super::group_routing::CandidateGroupStrategy);
