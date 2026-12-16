@@ -877,13 +877,6 @@ impl Database {
                     "unacknowledged terminal statistics write already has a fact".into(),
                 ));
             }
-            super::metered_usage_write::write_metered_request_fact_in_transaction(
-                &mut transaction,
-                &request_id,
-                true,
-                1,
-            )
-            .await?;
         }
         }
         timings.enter(StatsWriteStage::AckUpdate);
@@ -914,13 +907,9 @@ impl Database {
             )
             .await?;
         }
-        if defer_notification {
-            // Keep projected_at NULL: the normal skip-locked queue now owns
-            // publication. Never acquire the event cursor with these rows held.
-            timings.enter(StatsWriteStage::Commit);
-            transaction.commit().await?;
-            return Ok(true);
-        }
+        let (pending_started, prepared) = if defer_notification {
+            (None, None)
+        } else {
         let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, &request_id, !self.legacy163_mode()?).await?;
         timings.enter(StatsWriteStage::EventPrepare);
         let draft_cursor = crate::db::RequestEventCursor {
@@ -943,6 +932,30 @@ impl Database {
             ),
             None => None,
         };
+        (pending_started, prepared)
+        };
+        // Snapshots read the individual fact, not its aggregates. Take shared
+        // day/session locks only after preparing them, still before the cursor
+        // and in the same transaction as the fact and its acknowledgement.
+        // Replacement must still subtract the old fact before overwriting it.
+        if !notification_only && !pruned {
+            timings.enter(StatsWriteStage::FactWrite);
+            super::metered_usage_write::write_metered_request_fact_in_transaction(
+                &mut transaction,
+                &request_id,
+                true,
+                1,
+            )
+            .await?;
+        }
+        if defer_notification {
+            // Keep projected_at NULL: the normal skip-locked queue now owns
+            // publication. Never acquire the event cursor with these rows held.
+            timings.enter(StatsWriteStage::Commit);
+            transaction.commit().await?;
+            return Ok(true);
+        }
+        timings.enter(StatsWriteStage::EventPrepare);
         if self.can_drain_deferred_terminal_events() {
             let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
             if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {

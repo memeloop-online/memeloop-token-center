@@ -107,7 +107,7 @@ async fn refresh_snapshot(
     route.base_url = snapshot.base_url;
     route.config = snapshot.config;
     route.credential = snapshot.credential;
-    Ok((PreparedRouteReadiness::Ready, Some(checkout)))
+    Ok((PreparedRouteReadiness::Ready, checkout))
 }
 
 /// Credential expiry at the exact header-application timestamp is a readiness
