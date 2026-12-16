@@ -10,6 +10,7 @@ for (const script of [
   'tests/ops/candidate-publish-contract.test.ts',
   'tests/ops/readme-canonical-contract.test.ts',
   'tests/ops/request-stats-reconcile-static.ts',
+  'tests/ops/history-partition-backfill-static.ts',
   'scripts/ci/compact-runtime-probe.test.ts',
 ]) {
   const result = spawnSync(process.execPath, ['--test', script], { cwd: repository, encoding: 'utf8', stdio: 'inherit', shell: false });

@@ -99,9 +99,31 @@ test('verified merge scope ignores a stale event base and fails closed for an un
         (path.startsWith('src/') ? fullPlugin : full), path);
     }
     const leaf = 'src/api/proxy/lifecycle/cancellation.rs';
-    const leaves = [leaf, 'src/db/requests/lifecycle/admission_lock_tests.rs', 'src/db/requests/pending_settlement.rs'];
-    const requestPaths = [leaf, 'src/api/proxy.rs', 'src/gateway_body/carrier.rs'];
-    for (const paths of [...leaves.map(path => [path]), leaves, requestPaths, [leaf, 'src/bin/install-plugin-oci.rs'], [leaf, 'web/App.tsx'], [leaf, 'src/api/routes/control.rs'], [leaf, 'openapi/openapi.yaml'], [leaf, 'unknown.txt']]) {
+    const requestPaths = [
+      leaf, 'src/api/proxy.rs', 'src/gateway_body/carrier.rs', 'src/proxy_lifecycle/owner.rs',
+      'src/db/requests/lifecycle/admission_lock_tests.rs', 'src/db/requests/pending_settlement.rs',
+      'src/db/request_history/bootstrap.rs', 'src/db/request_pool.rs', 'src/db/gateway_persistence.rs',
+      'src/db/history_immutable_outbox/event_capture.rs', 'src/db/tests/terminal_stats_write/exact_recovery.rs',
+    ];
+    const sql = 'ops/postgres/history-partition-indexes.sql';
+    const requestOnly = { ...full, browser_contracts: 'false' };
+    const matrix: [string[], typeof full][] = [
+      [requestPaths, requestOnly],
+      [['src/db/requests/stats.rs'], requestOnly],
+      [[leaf, 'src/db/requests/conversations.rs'], full],
+      [[sql, 'ops/postgres/README.md', 'ops/postgres/history-partition-backfill.sql'], staticContractsOnly],
+      [['ops/postgres/unknown.sql'], full],
+      [[sql, 'ops/postgres/unknown.sql'], full],
+      [['ops/postgres/unknown.md'], full],
+      [[sql, 'ops/postgres/driver.ts'], full],
+      [[sql, 'migrations/postgres/0001_init.sql'], fullPlugin],
+    ];
+    for (const other of [
+      'src/bin/install-plugin-oci.rs', 'web/App.tsx', 'src/api/routes/control.rs', 'openapi/openapi.yaml',
+      'src/db/credentials/service_tokens.rs', 'src/db/session_analytics.rs', 'src/db/plugin_installer_network.rs',
+      'src/db/requests/data.sql', 'src/db/requests_extra.rs', 'unknown.txt', sql,
+    ]) matrix.push([[leaf, other], fullPlugin]);
+    for (const [paths, expected] of matrix) {
       git('read-tree', actualBase);
       for (const path of paths) {
         mkdirSync(join(temporary, path.slice(0, path.lastIndexOf('/') + 1)), { recursive: true });
@@ -112,16 +134,14 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const checkout = commit('verified browser boundary', actualBase, candidate);
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate).scopes;
-      assert.equal(result.web, 'true', 'real-service Web E2E remains enabled');
-      const requestOnly = paths.every(path => requestPaths.includes(path));
-      assert.equal(result.browser_contracts, String(!requestOnly && !paths.every(path => leaves.includes(path))), paths.join(', '));
-      assert.equal(result.plugin_installer, String(!requestOnly), paths.join(', '));
-      assert.equal(result.rust, 'true');
-      assert.equal(scopes('pull_request', paths.map(path => ['M', path] as Change)).browser_contracts, 'true', 'unverified file lists cannot authorize skips');
-      assert.equal(scopes('workflow_dispatch', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
-      assert.equal(scopes('push', paths.map(path => ['M', path] as Change)).browser_contracts, 'true');
+      assert.deepEqual(result, expected, paths.join(', '));
+      const changes = paths.map(path => ['M', path] as Change);
+      assert.deepEqual(scopes('pull_request', changes), paths.every(path => path.startsWith('ops/')) ? full : fullPlugin,
+        'unverified file lists cannot authorize skips');
+      assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
+      assert.deepEqual(scopes('push', changes), fullPlugin);
     }
-    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf]] as const) {
+    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf], [sql, 'migrations/moved.sql'], ['migrations/moved.sql', sql]] as const) {
       git('read-tree', actualBase);
       mkdirSync(join(temporary, from.slice(0, from.lastIndexOf('/'))), { recursive: true });
       writeFileSync(join(temporary, from), 'identical rename payload\n'); git('add', from);
@@ -132,7 +152,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const candidate = commit('cross-boundary rename', base);
       const checkout = commit('verified rename', base, candidate); git('update-ref', 'HEAD', checkout);
       assert.match(git('diff', '--name-status', '--find-renames=100%', base, checkout), /^R100\t/m);
-      assert.equal(resolve(checkout, candidate).scopes.browser_contracts, 'true', `${from} -> ${to}`);
+      assert.deepEqual(resolve(checkout, candidate).scopes, fullPlugin, `${from} -> ${to}`);
     }
     git('update-ref', 'HEAD', prHead);
     assert.deepEqual(resolve(prHead, prHead).scopes, fullPlugin, 'one-parent checkout must not grant skips');
