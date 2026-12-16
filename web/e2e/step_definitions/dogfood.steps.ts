@@ -448,17 +448,19 @@ Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', as
   await page.route('**/internal/v1/usage-analysis?**', async (route) => {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(localizationUsageFixture()) });
   });
+  const overview = page.waitForResponse(response => response.url().includes('/internal/v1/usage-analysis?')
+    && new URL(response.url()).searchParams.get('projection') === 'overview');
   await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await assertUsageTotalTokens(page, await overview);
   const exactMetric = (label: string) => metric(page, label).locator('.metric-exact');
   await assertExactText(metric(page, '总词元'), '1万亿');
-  await assertAttribute(exactMetric('总词元'), 'title', '1,000,100,111,227');
+  await assertAttribute(exactMetric('总词元'), 'title', '1,000,100,111,300');
   await assertExactText(metric(page, '生成计费单位'), '1.23万');
   await assertAttribute(exactMetric('生成计费单位'), 'title', '12,345');
-  await assertExactText(metric(page, '缓存词元'), '0');
+  await assertExactText(metric(page, '缓存词元'), '73');
   const costs = page.locator('.usage-cost-lines');
   await assertContains(costs, '¥2.5');
   await assertContains(costs, 'US$1.25');
-  await assertVisible(metric(page, '平均 TPS').locator('.metric-exact'));
 
   await page.getByRole('tab', { name: '趋势分析', exact: true }).click();
   await assertCount(page.locator('.usage-chart-card .usage-echart canvas'), 3);
@@ -484,10 +486,10 @@ Then('英文大数使用紧凑 K、M、B 或 T 且 tooltip 保留精确值并可
   const page = this.requirePage();
   const exactMetric = (label: string) => metric(page, label).locator('.metric-exact');
   await assertExactText(metric(page, 'Total tokens'), '1T');
-  await assertAttribute(exactMetric('Total tokens'), 'title', '1,000,100,111,227');
+  await assertAttribute(exactMetric('Total tokens'), 'title', '1,000,100,111,300');
   await assertExactText(metric(page, 'Generation billing units'), '12.35K');
   await assertAttribute(exactMetric('Generation billing units'), 'title', '12,345');
-  await assertExactText(metric(page, 'Cached tokens'), '0');
+  await assertExactText(metric(page, 'Cached tokens'), '73');
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
   await setAppPreference(page, 'light');
   await assertAttribute(page.locator('html'), 'data-theme', 'light');

@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { openPersonalIdentity } from './app-route.support.js';
 import type { Locator, Page, Response } from 'playwright';
+import { totalTokens } from '../../src/charts/usageCharts.js';
 import { formatMetricDisplay } from '../../src/format.js';
+import type { OperatorUsageAnalysis } from '../../src/types.js';
 import { baseURL, eventually, model, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
 import { requestEventFixture } from '../support/request-event-fixture.js';
@@ -272,9 +274,8 @@ export function metric(page: Page, label: string): Locator {
 }
 
 export async function assertUsageTotalTokens(page: Page, response: Response) {
-  const payload = await response.json() as { summary: { input_tokens: number; output_tokens: number } };
-  const total = payload.summary.input_tokens + payload.summary.output_tokens;
-  const display = formatMetricDisplay(total, 'zh-CN');
+  const payload = await response.json() as Pick<OperatorUsageAnalysis, 'summary'>;
+  const display = formatMetricDisplay(totalTokens(payload.summary), 'zh-CN');
   const totalMetric = metric(page, '总词元');
   await assertExactText(totalMetric, display.text);
   await assertAttribute(totalMetric.locator('.metric-exact'), 'title', display.title ?? display.text);
@@ -501,7 +502,7 @@ export function usageMetrics(overrides: Record<string, unknown> = {}) {
 
 export function localizationUsageFixture() {
   const bucketStart = Date.UTC(2026, 7, 16, 12);
-  const summary = usageMetrics({ cache_write_tokens: 1_000_000_000_000, generation_units: 12_345 });
+  const summary = usageMetrics({ cached_input_tokens: 73, cache_write_tokens: 1_000_000_000_000, generation_units: 12_345 });
   return {
     from_created_at: bucketStart,
     to_created_at: bucketStart + 3_600_000 - 1,
@@ -520,7 +521,7 @@ export function localizationUsageFixture() {
     by_upstream: [{ id: runtime.requireSeed().upstreamId, label: runtime.requireSeed().upstreamName, ...summary }],
     by_protocol: [{ id: 'openai', label: 'openai', ...summary }],
     by_status: [
-      { id: 'success', label: 'success', ...usageMetrics({ requests: 111_226, success: 111_226, failed: 0, cache_write_tokens: 1_000_000_000_000 }) },
+      { id: 'success', label: 'success', ...summary, requests: 111_226, success: 111_226, failed: 0 },
       { id: 'error', label: 'failed', ...usageMetrics({ requests: 1, success: 0, failed: 1 }) },
     ],
     errors: [{ id: 'http_429', label: 'http_429', ...usageMetrics({ requests: 1, success: 0, failed: 1 }) }],
