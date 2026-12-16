@@ -329,29 +329,16 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    services:
-      clickhouse:
-        image: clickhouse/clickhouse-server:25.8
-        env:
-          CLICKHOUSE_SKIP_USER_SETUP: "1"
-        ports: ["8123:8123"]
-        options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
-          --health-interval 5s --health-timeout 3s --health-retries 20
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: memeloop_token_center_test
-          POSTGRES_USER: token_center
-          POSTGRES_PASSWORD: token_center
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
-          --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Native services pull before steps can recover a rejected hosted login.
+      - uses: ./.github/actions/pull-hosted-images
+        with:
+          compose-file: .github/fixtures/rust-services.yml
+      - name: Start healthy ClickHouse and PostgreSQL fixtures
+        run: docker compose -f .github/fixtures/rust-services.yml up --pull never --wait
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -1108,7 +1095,7 @@ jobs:
           echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
           echo 'target=linux/amd64' >> "$GITHUB_OUTPUT"
       - if: steps.memory-scope.outputs.memory == 'true'
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: ./.github/actions/setup-hosted-buildx
       - name: Build, runtime-smoke, and export the exact Docker-native service input
         if: steps.memory-scope.outputs.memory == 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -1210,7 +1197,7 @@ jobs:
           node scripts/ci/verify-release-service-input.ts
           "$RUNNER_TEMP/release-service-input"
           "$GITHUB_SHA"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: ./.github/actions/setup-hosted-buildx
       - name: Assemble and runtime-smoke the final image from the downloaded input
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -1324,7 +1311,7 @@ jobs:
           mkdir -p "$destination"
           tar -xzf "$archive" -C "$destination" crane
           echo "$destination" >> "$GITHUB_PATH"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: ./.github/actions/setup-hosted-buildx
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -1415,7 +1402,7 @@ jobs:
           pattern: image-digest-*-${{ github.sha }}
           path: ${{ runner.temp }}/release-evidence
           merge-multiple: true
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: ./.github/actions/setup-hosted-buildx
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
@@ -1623,7 +1610,7 @@ jobs:
         run: node --test tests/ops/memory-binary-contract.test.ts
       - name: Validate fail-closed expensive CI scope detection
         run: node --test tests/ops/ci-scope-contract.test.ts
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: ./.github/actions/setup-hosted-buildx
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
       - name: Build the cached hardened plugin installer contract image
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
