@@ -87,9 +87,10 @@ function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged,
   const [saved, setSaved] = useState(false);
   const [connection, setConnection] = useState<ProxyConnection>();
   const [readError, setReadError] = useState(false);
-  // The list capability already reflects the current service authority. Do
-  // not automatically issue a privileged read for a tenant-only editor.
-  const [requested, setRequested] = useState((embedded || readOnOpen) && account.can_update_transport_proxy === true);
+  // A new credential can mount before its list permission arrives. Keep the
+  // read intent independent of authority; the effect checks the live grant.
+  const [manualRead, setManualRead] = useState(false);
+  const requested = embedded || readOnOpen || manualRead;
   const scope = `${token}\0${tenant}\0${account.id}\0${account.credential_generation}`;
   const owner = useRef(scope);
   owner.current = scope;
@@ -162,7 +163,7 @@ function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged,
       <ProxyValue value={connection.proxy_url} actions={editProxyAction} />
     </div>}
     {readError && <p role="status">{copy.readFailed}</p>}
-    {!requested && !disabled && canEditProxy && <Button type="button" appearance="secondary" onClick={() => setRequested(true)}>{copy.viewProxy}</Button>}
+    {!requested && !disabled && canEditProxy && <Button type="button" appearance="secondary" onClick={() => setManualRead(true)}>{copy.viewProxy}</Button>}
     {canEditProxy && <>{!readableProxy && editProxyAction}
       {editing && <div className="upstream-proxy-editor" onKeyDown={(event) => { if (event.key === 'Enter' && event.target instanceof HTMLInputElement) { event.preventDefault(); void save(); } }}>
         <ProxyInput value={proxy} onChange={setProxy} disabled={busy} generic={!strictOAuthProxy} plaintext required hint={strictOAuthProxy && !codex ? (locale.startsWith('zh') ? '使用私网或 Tailnet IP 的 socks5h:// 代理，用于登录及该账号后续请求。' : 'Use a private or Tailnet IP socks5h:// proxy for login and subsequent account requests.') : undefined} />
