@@ -5378,8 +5378,30 @@ async fn exact_request_archive_case(
                   (SELECT 1 FROM conversation_observations o WHERE o.request_id=f.request_id)")
                 .bind(&id).fetch_one(&db.pool).await.unwrap();
             assert!(before > 0);
+            // The sequence survives rollback. Only the first old-session
+            // subtraction encounters a real 55P03 inside session_usage_delta.
+            for statement in [
+                "CREATE TABLE rollup_lock_probe (id integer)",
+                "CREATE SEQUENCE rollup_subtractions",
+                "CREATE FUNCTION contend_on_first_subtraction() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF nextval('rollup_subtractions') = 1 THEN
+                         LOCK TABLE rollup_lock_probe IN ACCESS EXCLUSIVE MODE NOWAIT;
+                     END IF;
+                     RETURN NEW;
+                 END $$",
+                "CREATE TRIGGER contend_on_subtraction BEFORE UPDATE ON session_usage_totals
+                 FOR EACH ROW WHEN (NEW.requests < OLD.requests)
+                 EXECUTE FUNCTION contend_on_first_subtraction()",
+            ] {
+                sqlx::query(statement).execute(&db.pool).await.unwrap();
+            }
             let mut online = db.pool.begin().await.unwrap();
             lock_request_stats_writer_in_transaction(&mut online)
+                .await
+                .unwrap();
+            sqlx::query("LOCK TABLE rollup_lock_probe IN ACCESS SHARE MODE")
+                .execute(&mut *online)
                 .await
                 .unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -5389,6 +5411,15 @@ async fn exact_request_archive_case(
             .await
             .expect("first attachment and replay must coexist with online writers");
             online.rollback().await.unwrap();
+            let subtractions: i64 =
+                sqlx::query_scalar("SELECT last_value FROM rollup_subtractions")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                subtractions, 2,
+                "one rolled-back delta and one successful retry"
+            );
             let session: String = sqlx::query_scalar("SELECT o.cluster_id FROM conversation_observations o
                 JOIN request_stats_facts f USING(request_id) JOIN terminal_projection_outbox t USING(request_id)
                 JOIN request_records r ON r.id=f.request_id WHERE o.request_id=$1
