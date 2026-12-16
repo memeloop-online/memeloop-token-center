@@ -87,7 +87,7 @@ async function fixture(context: TestContext, { locale = 'en', reauthorize = fals
     await page.getByRole('button', { name: chinese ? '重新授权' : 'Authorize again', exact: true }).click();
   } else {
     await add.click();
-    await page.getByRole('button', { name: chinese ? '账户授权' : 'Account authorization', exact: true }).click();
+    await page.locator('.authorization-form').waitFor();
   }
   const workspace = page.locator('.create-journey:has(.authorization-form)');
   const code = workspace.locator('.manual-authorization input');
@@ -338,7 +338,6 @@ for (const control of ['Switch tenant', 'Switch credential']) test(`pending Clau
   await journey.add.waitFor();
   assert.equal((await journey.calls())[1].aborted, true);
   await journey.add.click();
-  await journey.page.getByRole('button', { name: 'Account authorization', exact: true }).click();
   await journey.start.waitFor();
   await journey.page.clock.runFor(100);
   const reads = journey.reads();

@@ -17,9 +17,9 @@ declare global {
 }
 
 const account = {
-  id: 'account-native', tenant_external_id: 'fixture', name: '研发订阅', driver: 'openai-codex', auth_kind: 'oauth', connection_method: 'oauth',
-  status: 'active', config: { base_url: 'https://chatgpt.com/backend-api/codex' }, has_proxy: true, proxy_scheme: 'socks5h',
-  proxy_remote_dns: true, can_update_transport_proxy: true, credential_generation: 7, route_count: 0, created_at: 1, updated_at: 100,
+  id: 'account-native', tenant_external_id: 'fixture', name: '研发订阅', driver: 'fixture-pkce', auth_kind: 'oauth', connection_method: 'oauth',
+  status: 'active', config: { base_url: 'https://api.example.invalid' }, has_proxy: true, proxy_scheme: 'socks5h',
+  proxy_remote_dns: true, can_update_transport_proxy: true, can_bind_transport_group: true, credential_generation: 7, route_count: 0, created_at: 1, updated_at: 100,
 };
 const slowAccess = new URL(location.href).searchParams.get('access') === 'slow';
 
@@ -43,7 +43,7 @@ globalThis.fetch = async (input, init) => {
     value = { can_manage: false };
   }
   if (url.pathname === '/internal/v1/upstreams') value = [account];
-  if (url.pathname === '/internal/v1/provider-types') value = [{ id: 'openai-codex', display_name: 'Codex', source: 'builtin', protocols: ['openai'], credential_schema: { type: 'object', properties: {} }, config_schema: { type: 'object', properties: {} } }];
+  if (url.pathname === '/internal/v1/provider-types') value = [{ id: account.driver, display_name: 'Fixture PKCE', source: 'plugin', oauth_adapter: { flow_kind: 'authorization_code_pkce' }, protocols: ['openai'], credential_schema: { type: 'object', properties: {} }, config_schema: { type: 'object', properties: {} } }];
   if (url.pathname.includes('monitoring')) value = { contract_version: 'v1', top_upstream_models: [] };
   if (url.pathname.includes('availability')) value = { contract_version: 'upstream_account_availability_v1', accounts: [] };
   return new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json', ...(['/internal/v1/tenants', '/internal/v1/plugins'].includes(url.pathname) ? operatorFixtureSessionHeaders : {}) } });

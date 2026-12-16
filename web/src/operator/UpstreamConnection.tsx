@@ -10,6 +10,7 @@ import { SecretInput } from '../SecretInput';
 import { CopyButton } from '../CopyButton';
 import { providerConnectionCopy } from './providerConnectionCopy';
 import { NetworkProxyPolicyWorkspace } from './NetworkProxyManager';
+import { canBindTransportGroup } from './providerAccountState';
 import './pages/identityWorkspace.css';
 
 interface ProxyConnection {
@@ -58,7 +59,7 @@ function EndpointSummary({ account, embedded = false }: { account: UpstreamAccou
 
 export function UpstreamConnection(props: UpstreamConnectionProps) {
   const closeRequest = useRef<(() => Promise<boolean>) | null>(null);
-  if (props.account.driver === 'openai-codex' && props.account.auth_kind === 'oauth' && props.account.can_update_transport_proxy === true) {
+  if (canBindTransportGroup(props.account, props.tenant)) {
     return <section className="upstream-connection unified-account-proxy">
       <dl><EndpointSummary account={props.account} embedded={props.embedded} /></dl>
       <NetworkProxyPolicyWorkspace key={`${props.token}\0${props.tenant}\0${props.account.id}\0${props.account.credential_generation}`}
@@ -73,13 +74,7 @@ export function UpstreamConnection(props: UpstreamConnectionProps) {
   return <LegacyUpstreamConnection {...props} />;
 }
 
-function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged, onEditingChange, onSaved, embedded = false, readOnOpen = false }: {
-  account: UpstreamAccount; token: string; tenant: string; disabled: boolean; onChanged: () => Promise<void>;
-  onEditingChange?: (editing: boolean) => void;
-  onSaved?: (account: UpstreamAccount) => void;
-  embedded?: boolean;
-  readOnOpen?: boolean;
-}) {
+function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged, onEditingChange, onSaved, embedded = false, readOnOpen = false }: UpstreamConnectionProps) {
   const { t, locale } = useI18n();
   const copy = providerConnectionCopy(locale);
   const [editing, setEditing] = useState(false);

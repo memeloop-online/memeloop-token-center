@@ -249,7 +249,8 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
       await page.getByRole('button', { name: text.reauthorize, exact: true }).click();
     } else {
       await page.locator('.create-journey [data-workspace-toggle]').click();
-      await page.getByRole('button', { name: text.method, exact: true }).click();
+      await page.locator('.authorization-form').waitFor();
+      assert.equal(await page.getByRole('button', { name: text.method, exact: true }).count(), 0);
     }
     return { page, pageErrors, writes, state, text, releaseStart: () => { assert.ok(releaseStart); releaseStart(); }, releaseList: () => { assert.ok(releaseList); releaseList(); } };
   }
@@ -398,7 +399,7 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
       const completed = scoped.page.waitForResponse(response => response.url().endsWith('/oauth/kimi/start'));
       scoped.releaseStart(); await completed;
       await scoped.page.locator('.create-journey [data-workspace-toggle]').click();
-      await scoped.page.getByRole('button', { name: scoped.text.method, exact: true }).click();
+      await scoped.page.locator('.authorization-form').waitFor();
       assert.equal(await scoped.page.getByText('MOCK-KIMI', { exact: true }).count(), 0, 'late previous-scope login cannot restore a session');
       assert.equal(scoped.writes.length, 1);
       await scoped.page.close();

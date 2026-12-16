@@ -1,7 +1,15 @@
 import type { ProviderType, UpstreamAccount } from '../types.js';
 
-export function readableQuotaProviders(providers: ProviderType[]) {
-  return new Map(providers.filter(p => p.quota_capabilities?.read).map(p => [p.id, p.quota_capabilities]));
+/** Only the account listing validates both the installed adapter and the caller's authority. */
+export function canBindTransportGroup(account: Pick<UpstreamAccount, 'can_bind_transport_group' | 'tenant_external_id'>, tenant: string) {
+  return account.can_bind_transport_group === true && Boolean(tenant)
+    && (!account.tenant_external_id || account.tenant_external_id === tenant);
+}
+
+export function quotaCapabilityFor(providers: Pick<ProviderType, 'id' | 'quota_capabilities'>[]) {
+  const readable = new Map(providers.filter(p => p.quota_capabilities?.read === true).map(p => [p.id, p.quota_capabilities]));
+  return (account: AccountStatusInput & { driver: string }) =>
+    isPendingApiKey(account) ? undefined : readable.get(account.driver);
 }
 
 export interface OAuthRefreshStatus {
