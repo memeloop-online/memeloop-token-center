@@ -30,14 +30,15 @@ test('plugin installer image uses official pinned Cosign and is non-root', (cont
   excludes(dockerfile, /^ARG\s+COSIGN_(?:VERSION|SHA|DIGEST|COMMIT)/m);
   contains('Dockerfile', '/usr/local/bin/cosign');
   contains('Dockerfile', '/usr/local/bin/install-plugin-oci');
-  contains('src/plugin_runtime_companions.rs', 'COSIGN_VERIFIER_VERSION: &str = "v3.1.4-mtc.2"');
+  contains('src/plugin_runtime_companions.rs', 'COSIGN_VERIFIER_VERSION: &str = "v3.1.4-mtc.3"');
   contains(dockerfile, '--features plugin-distribution,experimental-plugin-revisions');
   excludes('Cargo.toml', /^sigstore\s*=/m);
+  contains('packaging/cosign/v3.1.4-xnet-security.patch', '+\tgolang.org/x/net v0.64.0 // indirect');
   for (const builder of ['Dockerfile', dockerfile]) {
     contains(builder, 'https://api.github.com/repos/sigstore/cosign/tarball/0e48502cf5ef34e2e60bbd3617aa19945712f705');
     contains(builder, 'sha256:04215e967f12c2388c9179b0f18097626a4f1d370cf315f404bebe16218f4cb1');
     contains(builder, 'GOSUMDB=sum.golang.org');
-    contains(builder, 'golang.org/x/net@v0.62.0');
+    contains(builder, 'golang.org/x/net[[:space:]]+v0\\.64\\.0[[:space:]]');
     contains(builder, 'go mod edit -require=github.com/klauspost/compress@v1.20.2');
     contains(builder, 'GOSUMDB=sum.golang.org go mod download github.com/klauspost/compress');
     contains(builder, 'go version -m /tmp/cosign');
@@ -70,9 +71,9 @@ test('plugin installer image uses official pinned Cosign and is non-root', (cont
     }
     assert.equal(run('docker', ['image', 'inspect', '--format', '{{.Config.User}}', image]).trim(), '10001:10001');
     assert.equal(run('docker', ['image', 'inspect', '--format', '{{json .Config.Entrypoint}}', image]).trim(), '["/usr/local/bin/install-plugin-oci"]');
-    assert.equal(run('docker', ['image', 'inspect', '--format', '{{index .Config.Labels "io.memeloop.cosign.version"}}', image]).trim(), 'v3.1.4-mtc.2');
+    assert.equal(run('docker', ['image', 'inspect', '--format', '{{index .Config.Labels "io.memeloop.cosign.version"}}', image]).trim(), 'v3.1.4-mtc.3');
     const version = JSON.parse(run('docker', ['run', '--rm', '--entrypoint', '/usr/local/bin/cosign', image, 'version', '--json'])) as { gitVersion?: string; goVersion?: string };
-    assert.equal(version.gitVersion, 'v3.1.4-mtc.2');
+    assert.equal(version.gitVersion, 'v3.1.4-mtc.3');
     assert.equal(version.goVersion, goVersion);
     const help = run('docker', ['run', '--rm', image, '--help']);
     assert.match(help, /--inventory-file/);

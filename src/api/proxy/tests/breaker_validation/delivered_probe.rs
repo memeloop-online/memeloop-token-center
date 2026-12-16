@@ -191,31 +191,18 @@ async fn codex_concurrent_admission_does_not_wait_for_validated_output_or_eof() 
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let rows = fixture
-                .state
-                .db
-                .list_requests(fixture.key_id, 10)
-                .await
-                .unwrap();
-            if rows
-                .iter()
-                .filter(|row| row.status_code == Some(200) && row.completed_at.is_some())
-                .count()
-                == 2
-            {
-                for row in rows.iter().filter(|row| row.status_code == Some(200)) {
-                    assert_eq!((row.input_tokens, row.output_tokens), (3, 2));
-                    assert_eq!(row.cost, "0.000005");
-                    assert_exactly_once_side_effects(&fixture, row.request_id, Some("resp-codex"))
-                        .await;
-                }
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_request_settlement(&fixture, 2).await;
+    let rows = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.status_code, Some(200));
+        assert_eq!((row.input_tokens, row.output_tokens), (3, 2));
+        assert_eq!(row.cost, "0.000005");
+        assert_exactly_once_side_effects(&fixture, row.request_id, Some("resp-codex")).await;
+    }
 }
