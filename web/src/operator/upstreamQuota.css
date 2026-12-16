@@ -18,6 +18,7 @@
 .upstream-quota p { margin: 8px 0; line-height: 1.5; }
 .upstream-quota small { display: block; margin-top: 8px; overflow-wrap: anywhere; }
 .upstream-quota-reset { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 20px; padding: 0; }
+.upstream-quota-reset:empty { display: none; }
 .upstream-quota-reset h3, .upstream-quota-reset p { margin: 0; }
 .upstream-quota-reset-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 16px; }
 .upstream-quota-window-reset { display: flex; flex-wrap: wrap; gap: 4px 14px; }

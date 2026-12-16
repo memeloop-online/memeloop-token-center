@@ -629,6 +629,7 @@ test('account workspace returns without retained details, shares list tracks and
       await expiredDetails.getByRole('button', { name: labels.back, exact: true }).click();
       const manage = page.locator('[data-manage-account-trigger="account-fixture-a"]');
       const details = await manageProviderAccount(page, 'account-fixture-a');
+      assert.equal(await details.locator('.upstream-quota').count(), 0, 'accounts without a quota declaration omit the panel');
       assert.equal(await rows.first().isVisible(), false, 'account details and the directory are mutually exclusive');
       assert.equal(await page.locator('.provider-directory .provider-detail-workspace').count(), 0, 'details have one standalone mount point');
       assert.equal(await details.locator('.provider-model-catalog').count(), 1);
@@ -750,6 +751,27 @@ test('account workspace returns without retained details, shares list tracks and
           releasePendingRoutes();
           await statisticsStarted;
           await rows.nth(2).waitFor();
+          const busySummaries = expiredRow.locator('.provider-directory-summary[aria-busy="true"]');
+          await busySummaries.first().waitFor();
+          await expiredRow.locator('[data-manage-account-trigger]').click();
+          const opened = await expiredDetails.elementHandle();
+          releaseStatistics();
+          await busySummaries.first().waitFor({ state: 'detached' });
+          assert.ok(await opened.evaluate(node => node.isConnected), 'the first click keeps the same account workspace mounted when statistics arrive');
+          assert.equal(await rows.first().isVisible(), false);
+          const panel = expiredDetails.locator('.upstream-quota');
+          await panel.locator('.upstream-quota-details').waitFor();
+          const resetSlot = panel.locator('.upstream-quota-reset');
+          assert.equal(await resetSlot.count(), 1, 'the plugin slot is mounted even without contributions');
+          assert.equal(await resetSlot.evaluate(node => getComputedStyle(node).display), 'none', 'the empty plugin slot takes no layout space');
+          const insets = await panel.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            const heading = node.querySelector('.upstream-quota-heading')!.getBoundingClientRect();
+            return [heading.left - box.left, box.right - heading.right];
+          });
+          assert.ok(insets.every(inset => inset >= 16), `${locale} ${width}px quota content retains both shared insets`);
+          await page.screenshot({ path: `${artifacts}/quota-${locale}-${width}.png`, fullPage: true });
+          await expiredDetails.getByRole('button', { name: labels.back, exact: true }).click();
         } finally {
           releasePendingRoutes();
           releaseStatistics();
