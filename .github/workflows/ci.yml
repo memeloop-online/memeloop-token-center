@@ -329,29 +329,18 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-    services:
-      clickhouse:
-        image: clickhouse/clickhouse-server:25.8
-        env:
-          CLICKHOUSE_SKIP_USER_SETUP: "1"
-        ports: ["8123:8123"]
-        options: >-
-          --health-cmd "clickhouse-client --query 'SELECT 1'"
-          --health-interval 5s --health-timeout 3s --health-retries 20
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_DB: memeloop_token_center_test
-          POSTGRES_USER: token_center
-          POSTGRES_PASSWORD: token_center
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
-          --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Native services pull before steps can recover a rejected hosted login.
+      - name: Start healthy ClickHouse and PostgreSQL fixtures
+        run: |
+          fixtures=.github/fixtures/rust-services.yml
+          images=$(docker compose -f "$fixtures" config --images)
+          mapfile -t images <<< "$images"
+          bash scripts/ci/hosted-docker-pull.sh "${images[@]}"
+          docker compose -f "$fixtures" up --pull never --wait
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

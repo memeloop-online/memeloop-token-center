@@ -10,17 +10,7 @@ runs:
         set -euo pipefail
         image=moby/buildkit:buildx-stable-1
         echo "image=$image" >> "$GITHUB_OUTPUT"
-        if ! result=$(docker pull --quiet "$image" 2>&1); then
-          if [[ "$result" != *"incorrect username or password"* ]]; then
-            printf '%s\n' "$result" >&2
-            exit 1
-          fi
-          # Keep the runner's config untouched. Buildx and the subsequent GHCR
-          # login must use the same fresh config for the remainder of this job.
-          echo "::warning::Docker Hub rejected the hosted login; retrying public pulls anonymously."
-          config=$(mktemp -d "$RUNNER_TEMP/docker.XXXXXXXX")
-          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
-        fi
+        bash scripts/ci/hosted-docker-pull.sh "$image"
     - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       with:
         driver-opts: image=${{ steps.buildkit.outputs.image }}
