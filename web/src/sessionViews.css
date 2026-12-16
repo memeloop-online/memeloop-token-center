@@ -2,7 +2,6 @@
  * embedded by either the operator console or a credential's self-service view. */
 .session-refresh-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
 .session-refresh-controls .session-live-state { margin: 0; flex: 1; }
-.panel.sessions-page { border: 0; box-shadow: none; padding: 0; background: transparent; }
 .sessions-page .session-controls > label { display: grid; gap: 4px; min-width: 0; }
 .sessions-page .session-controls .fui-Combobox { min-width: 0; width: 100%; }
 .sessions-page .session-controls [role='combobox'] { min-width: 0; width: 100%; }
