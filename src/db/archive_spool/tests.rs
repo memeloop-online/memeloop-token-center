@@ -1565,6 +1565,48 @@ fn archive_retry_reason_codes_preserve_timeout_without_accepting_untrusted_value
 }
 
 #[tokio::test]
+async fn retained_body_does_not_starve_later_empty_spools() {
+    let (_dir, db, retained) = fixture().await;
+    let empty = ArchiveSpoolIdentity {
+        request_id: Uuid::new_v4(),
+        ..retained
+    };
+    sqlx::query("INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, input_tokens, output_tokens, cost_micros, request_object, reservation_id) VALUES ($1, $2, $3, 1, 'responses', 'test', 0, 0, 0, 'gap://test/request', $4)")
+        .bind(empty.request_id.to_string()).bind(empty.tenant_id.to_string())
+        .bind(Uuid::new_v4().to_string()).bind(empty.reservation_id.to_string())
+        .execute(&db.pool).await.unwrap();
+    for (expiry, identity) in [retained, empty].into_iter().enumerate() {
+        assert!(db.begin_response_archive_spool(identity).await.unwrap());
+        if expiry == 0 {
+            assert!(
+                db.append_response_archive_spool(identity, 0, 3, "opaque")
+                    .await
+                    .unwrap()
+            );
+        }
+        db.fail_response_archive_spool(identity, "capture_failed")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE response_archive_spools SET expires_at = $1 WHERE request_id = $2")
+            .bind(expiry as i64)
+            .bind(identity.request_id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let before = budget(&db).await;
+    assert_eq!(db.cleanup_response_archive_spools(1).await.unwrap(), 1);
+    assert_eq!(budget(&db).await, before - SPOOL_OVERHEAD);
+    let remaining: String = sqlx::query_scalar(
+        "SELECT request_id FROM response_archive_spools WHERE cleaned_at IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, retained.request_id.to_string());
+}
+
+#[tokio::test]
 async fn cleanup_time_budget_stops_between_committed_batches() {
     let (_dir, db, first) = fixture().await;
     let second = ArchiveSpoolIdentity {

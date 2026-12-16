@@ -366,6 +366,41 @@ async fn delayed_sse_quota_body_after_headers_still_switches_to_complete_standby
 }
 
 #[tokio::test]
+async fn quota_with_tool_output_does_not_post_to_a_standby_account() {
+    let fixture = codex_route_fixture("quota-tool-output").await;
+    let upstream = MockServer::start().await;
+    add_codex_standby_route(&fixture, "codex-route-quota-tool-output", "account-456").await;
+    Mock::given(method("POST"))
+        .and(header_matcher("chatgpt-account-id", "account-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\"}}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n"
+            ),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(header_matcher("chatgpt-account-id", "account-456"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let response = send_codex_route(
+        &fixture,
+        &upstream,
+        "/v1/responses",
+        json!({"model":fixture.model,"input":"quota and tool output","stream":true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY).await;
+    upstream.verify().await;
+}
+
+#[tokio::test]
 async fn preoutput_sse_quota_and_rate_rejection_fail_over_with_one_complete_response() {
     for (label, rejection) in [
         (

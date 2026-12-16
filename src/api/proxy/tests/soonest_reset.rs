@@ -151,18 +151,31 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         "the real native resolver must prefer the lower-priority-number route before quota ordering"
     );
     fixture.state.plugins = quota_plugin(&fixture);
+    // The first real guest invocation builds the snapshot for the durable
+    // round trip. Give only this cold setup the full request budget; the
+    // deadline matrix and real ingress below still use the original config.
+    let mut setup = fixture.state.clone();
+    std::sync::Arc::make_mut(&mut setup.config).group_routing_preparation_timeout_millis = 5000;
+    let started = tokio::time::Instant::now();
     crate::group_routing::prepare(
-        &mut fixture.state,
+        &mut setup,
         group.tenant_id,
         Uuid::from_u128(7),
         Uuid::now_v7(),
-        tokio::time::Instant::now() + Duration::from_secs(5),
+        started + Duration::from_secs(5),
         &mut candidates,
         None,
     )
     .await
     .unwrap();
-    assert_eq!(candidates[0].account_id, fixture.accounts[1]);
+    assert_eq!(
+        candidates[0].account_id,
+        fixture.accounts[1],
+        "cold guest setup elapsed={:?}, snapshot={}",
+        started.elapsed(),
+        setup.group_routing.is_some()
+    );
+    fixture.state.group_routing = setup.group_routing;
     let snapshot = fixture.state.group_routing.as_ref().unwrap();
     for candidate in &candidates {
         assert!(

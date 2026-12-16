@@ -94,8 +94,10 @@ const postgresOpsInputs = new Set([
   'ops/postgres/history-partition-backfill.sql',
   'ops/postgres/history-partition-indexes.sql',
 ]);
-const postgresOpsPr = verifiedPr && paths.every(path => postgresOpsInputs.has(path));
-const memory = eventName === 'push' || fullCoverage || (!postgresOpsPr && paths.some((path) => !memorySafe.test(path)));
+// Docs has its own site build and Chromium preview. Keep release builds on push.
+const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
+const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
+const memory = eventName === 'push' || fullCoverage || (!staticPr && paths.some((path) => !memorySafe.test(path)));
 // Both sides of rename/copy records participate, so a move to or from any
 // executable path stays full. Documentation and the browser application have
 // no service-binary inputs; treating that combined presentation-only surface
@@ -107,7 +109,7 @@ const memory = eventName === 'push' || fullCoverage || (!postgresOpsPr && paths.
 const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
-const staticOnly = staticContractsOnly || postgresOpsPr;
+const staticOnly = staticContractsOnly || staticPr;
 const web = fullCoverage || !staticOnly;
 const rust = fullCoverage || !(staticOnly || presentationOnly);
 const migration = rust;

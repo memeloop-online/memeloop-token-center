@@ -106,9 +106,15 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       'src/db/history_immutable_outbox/event_capture.rs', 'src/db/tests/terminal_stats_write/exact_recovery.rs',
     ];
     const sql = 'ops/postgres/history-partition-indexes.sql';
+    const docs = '.github/workflows/docs.yml';
     const requestOnly = { ...full, browser_contracts: 'false' };
     const matrix: [string[], typeof full][] = [
       [requestPaths, requestOnly],
+      [[docs], staticContractsOnly],
+      [['docs/docs/guide.md'], staticContractsOnly],
+      [['docs/docs/guide.md', 'web/App.tsx'], webOnly],
+      [[docs, 'docs/docs/guide.md'], staticContractsOnly],
+      [[docs, leaf], fullPlugin],
       [['src/db/requests/stats.rs'], requestOnly],
       [[leaf, 'src/db/requests/conversations.rs'], full],
       [[sql, 'ops/postgres/README.md', 'ops/postgres/history-partition-backfill.sql'], staticContractsOnly],
@@ -136,7 +142,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = resolve(checkout, candidate).scopes;
       assert.deepEqual(result, expected, paths.join(', '));
       const changes = paths.map(path => ['M', path] as Change);
-      assert.deepEqual(scopes('pull_request', changes), paths.every(path => path.startsWith('ops/')) ? full : fullPlugin,
+      const unverified = paths.every(path => /^(docs|web)\//.test(path)) ? webOnly
+        : paths.every(path => path.startsWith('ops/') || path === docs || path.startsWith('docs/')) ? full : fullPlugin;
+      assert.deepEqual(scopes('pull_request', changes), unverified,
         'unverified file lists cannot authorize skips');
       assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
       assert.deepEqual(scopes('push', changes), fullPlugin);

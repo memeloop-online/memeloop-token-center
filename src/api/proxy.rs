@@ -1886,6 +1886,7 @@ fn dispatch_admitted_proxy_request<'a>(
             if result.is_ok() {
                 cancellation.response_headers_received();
             }
+            let mut stream_rejected = false;
             let (result, rate_limit) = match result {
                 Ok(mut result)
                     if result.response.status() == StatusCode::FORBIDDEN
@@ -1938,15 +1939,16 @@ fn dispatch_admitted_proxy_request<'a>(
                 }
                 Ok(mut result) if result.response.status().is_success() => {
                     let observed_at = unix_millis();
-                    let kind = result.preoutput_quota.take().map(|(kind, evidence)| {
+                    let kind = result.preoutput_quota.take().map(|quota| {
+                        stream_rejected = quota.rejected_before_execution;
                         publish_supplier_quota(
                             state,
                             &active_route.route,
                             request_id,
                             observed_at,
-                            evidence,
+                            quota.evidence,
                         );
-                        kind
+                        quota.kind
                     });
                     (Ok(result), kind)
                 }
@@ -2076,6 +2078,8 @@ fn dispatch_admitted_proxy_request<'a>(
                 routing::outcome::FailoverDisposition::Stop
             } else if model_rejected {
                 routing::outcome::FailoverDisposition::ModelRejected
+            } else if stream_rejected {
+                routing::outcome::quota_disposition(rate_limit)
             } else {
                 routing::failover_disposition(
                     result.as_ref().ok().map(|result| result.response.status()),
