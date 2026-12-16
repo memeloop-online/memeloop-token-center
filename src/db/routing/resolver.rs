@@ -17,6 +17,11 @@ struct SnapshotPolicy {
     allow_empty_fallback: bool,
 }
 
+type DispatchSnapshot = (
+    UpstreamTransportSnapshot,
+    Option<crate::db::AdmissionConnection>,
+);
+
 impl Database {
     #[cfg(test)]
     pub(crate) async fn reload_prepared_upstream_snapshot(
@@ -50,34 +55,56 @@ impl Database {
         expected_transport_revision: i64,
         expected_credential_generation: i64,
         key_material: &[u8],
-    ) -> Result<Option<(UpstreamTransportSnapshot, crate::db::AdmissionConnection)>, AppError> {
-        let mut connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
-        connection.query_phase(false);
-        let now = unix_millis();
-        let row = sqlx::query(
-            "SELECT account.updated_at AS transport_revision,
-                    account.credential_generation, account.driver,
-                    account.config_json, credential.credential_ciphertext
-             FROM upstream_accounts account
-             JOIN upstream_credentials credential
-               ON credential.upstream_account_id = account.id
-              AND credential.generation = account.credential_generation
-              AND credential.revoked_at IS NULL
-              AND (credential.expires_at IS NULL OR credential.expires_at > $4)
-             WHERE account.id = $1 AND account.status = 'active'
-               AND account.updated_at = $2
-               AND account.credential_generation = $3",
-        )
-        .bind(upstream_account_id.to_string())
-        .bind(expected_transport_revision)
-        .bind(expected_credential_generation)
-        .bind(now)
-        .fetch_optional(&mut *connection)
-        .await?;
-        let checkout = self.completed_read(connection);
+    ) -> Result<Option<DispatchSnapshot>, AppError> {
+        use crate::db::queued_reads::Read;
+
+        let key = (
+            upstream_account_id,
+            expected_transport_revision,
+            expected_credential_generation,
+        );
+        let (row, checkout) = match self.queued_read(&self.pool.dispatch_reads, key).await? {
+            Read::Shared(row) => (row, None),
+            Read::Query(mut connection, sender) => {
+                connection.query_phase(false);
+                let row = sqlx::query(
+                    "SELECT account.updated_at AS transport_revision,
+                            account.credential_generation, account.driver,
+                            account.config_json, credential.credential_ciphertext, credential.expires_at
+                     FROM upstream_accounts account
+                     JOIN upstream_credentials credential
+                       ON credential.upstream_account_id = account.id
+                      AND credential.generation = account.credential_generation
+                      AND credential.revoked_at IS NULL
+                      AND (credential.expires_at IS NULL OR credential.expires_at > $4)
+                     WHERE account.id = $1 AND account.status = 'active'
+                       AND account.updated_at = $2
+                       AND account.credential_generation = $3",
+                )
+                .bind(upstream_account_id.to_string())
+                .bind(expected_transport_revision)
+                .bind(expected_credential_generation)
+                .bind(unix_millis())
+                .fetch_optional(&mut *connection)
+                .await?
+                .map(std::sync::Arc::new);
+                let checkout = self.completed_read(connection);
+                // Only the encrypted row crosses requests. The reader retains
+                // the checkout and every caller uses its own key material.
+                let _ = sender.send(row.clone());
+                (row, Some(checkout))
+            }
+        };
         let Some(row) = row else {
             return Ok(None);
         };
+        let now = unix_millis();
+        if row
+            .try_get::<Option<i64>, _>("expires_at")?
+            .is_some_and(|expiry| expiry <= now)
+        {
+            return Ok(None);
+        }
         let config_json: String = row.try_get("config_json")?;
         let persisted_config: serde_json::Value = serde_json::from_str(&config_json)
             .map_err(|_| AppError::internal("resolver_reload_prepared_upstream_snapshot_1"))?;

@@ -12,6 +12,10 @@ use std::{
 
 type ProbeKey = (Uuid, i64);
 
+// Pool checkout and the write run off the request path. Give the diagnostic
+// the same bounded window as the terminal job, including a cold connection.
+const ROUTING_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[cfg(test)]
 fn transient_sample_for_outcome(
     outcome: crate::plugin::routing::GroupRoutingOutcome,
@@ -128,7 +132,7 @@ pub(super) fn record_preparation_failure(state: &AppState, failure: PreparationF
     let identity = gateway_failure_domain_identity().clone();
     state.routing_persistence.submit(4096, async move {
         tokio::time::timeout(
-            std::time::Duration::from_millis(250),
+            ROUTING_WRITE_TIMEOUT,
             database.record_upstream_transport_diagnostic(crate::db::UpstreamTransportDiagnostic {
                 request_id: failure.request_id,
                 route_id: failure.route_id,
@@ -143,7 +147,10 @@ pub(super) fn record_preparation_failure(state: &AppState, failure: PreparationF
             }),
         )
         .await
-        .map_err(|_| AppError::internal("probe_record_preparation_failure_1"))?
+        .map_err(|_| {
+            tracing::warn!(request_id = %failure.request_id, "preparation diagnostic write timed out");
+            AppError::internal("probe_record_preparation_failure_1")
+        })?
     });
 }
 
@@ -891,7 +898,7 @@ impl UpstreamAttemptGuard {
         // 落库晚几毫秒只影响熔断/配额收敛的速度，不应该反过来卡住请求本身。
         if let Some(completion) = self.take_completion(terminal, !mandatory) {
             queue.submit(4096, async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), completion).await;
+                let _ = tokio::time::timeout(ROUTING_WRITE_TIMEOUT, completion).await;
                 Ok(())
             });
         }
@@ -1000,7 +1007,7 @@ impl Drop for UpstreamAttemptGuard {
         if let Some(completion) = self.take_completion(UpstreamAttemptTerminal::Inconclusive, true)
         {
             queue.submit(4096, async move {
-                tokio::time::timeout(std::time::Duration::from_secs(2), completion)
+                tokio::time::timeout(ROUTING_WRITE_TIMEOUT, completion)
                     .await
                     .map_err(|_| AppError::internal("probe_drop_1"))?;
                 Ok(())
@@ -1158,7 +1165,7 @@ async fn record_terminal(record: UpstreamAttemptRecord, terminal: UpstreamAttemp
             };
             if mandatory_failure {
                 state.routing_persistence.submit(4096, async move {
-                    tokio::time::timeout(std::time::Duration::from_millis(250), diagnostic)
+                    tokio::time::timeout(ROUTING_WRITE_TIMEOUT, diagnostic)
                         .await
                         .map_err(|_| AppError::internal("probe_site_1"))?
                 });

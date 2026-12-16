@@ -1128,7 +1128,9 @@ fn build_request_list_query_with_partition(
     push_identity_eligibility(&mut query, scope, "r");
     query.push(") AS request_page");
 
-    if generation_branch_can_match(filter) {
+    // A native snapshot already has an authoritative source. Even branches
+    // guarded by AND 1 = 0 require PostgreSQL relation locks at plan time.
+    if identity.is_none_or(|id| id.source == "generation") && generation_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT g.id, g.created_at, g.completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, 'generation' AS protocol, g.public_model AS model, g.upstream_model, g.upstream_account_id, g.model_route_id AS route_id, CAST(NULL AS BIGINT) AS status_code, g.status AS generation_status, CASE WHEN g.completed_at IS NULL THEN NULL ELSE g.completed_at - g.created_at END AS duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, CAST(NULL AS BIGINT) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, CAST(NULL AS BIGINT) AS output_tokens, facts.billed_units, NULLIF(facts.billing_unit, '') AS billing_unit, facts.cost_micros, NULLIF(facts.currency, '') AS currency, CAST(1 AS BIGINT) AS billable, g.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN g.status IN ('preparing', 'queued') THEN 'pending' WHEN g.status IN ('submitting', 'running', 'cancelling') THEN 'uploading' WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, CAST(NULL AS TEXT) AS session_id, CAST(NULL AS TEXT) AS session_association, CAST(NULL AS BIGINT) AS compaction, CAST(NULL AS TEXT) AS session_name, CAST(NULL AS TEXT) AS task_kind, CAST(NULL AS TEXT) AS agent_id, CAST(NULL AS TEXT) AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
         push_identity_columns(&mut query, scope, "g");
         query.push(" FROM (SELECT g.* FROM generation_jobs g LEFT JOIN generation_stats_facts facts ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id");
@@ -1145,7 +1147,7 @@ fn build_request_list_query_with_partition(
         query.push(") AS generation_page");
     }
 
-    if archive_branch_can_match(filter) {
+    if identity.is_none_or(|id| id.source == "archive") && archive_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT u.archive_request_id AS id, u.source_started_at AS created_at, CAST(NULL AS BIGINT) AS completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, u.source_completed_at, u.protocol, u.model, CAST(NULL AS TEXT) AS upstream_model, CAST(NULL AS TEXT) AS upstream_account_id, CAST(NULL AS TEXT) AS route_id, u.status_code, CAST(NULL AS TEXT) AS generation_status, u.duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, NULLIF(u.input_tokens, 0) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, NULLIF(u.output_tokens, 0) AS output_tokens, CAST(NULL AS BIGINT) AS billed_units, CAST(NULL AS TEXT) AS billing_unit, CAST(NULL AS BIGINT) AS cost_micros, CAST(NULL AS TEXT) AS currency, CAST(0 AS BIGINT) AS billable, u.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN u.request_object IS NULL OR u.request_object LIKE 'gap://%' OR u.response_object IS NULL OR u.response_object LIKE 'gap://%' THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN u.request_object IS NULL OR u.request_object LIKE 'gap://%' OR u.response_object IS NULL OR u.response_object LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, u.conversation_cluster_id AS session_id, CASE WHEN u.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
         push_identity_columns(&mut query, scope, "u");
         query.push(" FROM (SELECT u.* FROM session_archive_unlinked_requests u");
@@ -1267,26 +1269,21 @@ fn push_identity_eligibility(
     // Product identities may be physically retired after their durable facts have
     // been retained. Tenant scope remains authoritative; missing key/principal rows
     // are enriched with stable tombstone labels after the bounded source page.
-    query.push(" AND EXISTS (SELECT 1 FROM tenants identity_tenant WHERE identity_tenant.id = ");
-    query.push(source_alias);
-    query.push(".tenant_id)");
     match source_alias {
         "r" | "g" => {
-            query.push(
-                " AND (EXISTS (SELECT 1 FROM key_records identity_key WHERE identity_key.id = ",
-            );
-            query.push(source_alias);
-            query.push(".key_id AND identity_key.tenant_id = ");
-            query.push(source_alias);
-            query.push(".tenant_id) OR EXISTS (SELECT 1 FROM usage_reservations identity_reservation JOIN credit_accounts identity_account ON identity_account.id = identity_reservation.account_id WHERE identity_reservation.id = ");
+            // These pages already join the tenant and tenant-scoped key. For a
+            // retired key, keep the reservation lookup correlated to its PK:
+            // an OR EXISTS can instead hash the entire reservation history.
+            query.push(" AND (k.id IS NOT NULL OR (SELECT 1 FROM usage_reservations identity_reservation JOIN credit_accounts identity_account ON identity_account.id = identity_reservation.account_id WHERE identity_reservation.id = ");
             query.push(source_alias);
             query.push(".reservation_id AND identity_reservation.key_id = ");
             query.push(source_alias);
             query.push(".key_id AND identity_account.tenant_id = ");
             query.push(source_alias);
-            query.push(".tenant_id))");
+            query.push(".tenant_id) = 1)");
         }
         "u" => {
+            query.push(" AND EXISTS (SELECT 1 FROM tenants identity_tenant WHERE identity_tenant.id = u.tenant_id)");
             query.push(" AND (EXISTS (SELECT 1 FROM key_records identity_key WHERE identity_key.id = u.key_id AND identity_key.tenant_id = u.tenant_id) OR EXISTS (SELECT 1 FROM session_archive_correlations identity_correlation WHERE identity_correlation.tenant_id = u.tenant_id AND identity_correlation.source = u.source AND identity_correlation.external_request_id = u.external_request_id AND identity_correlation.disposition = 'unlinked'))");
         }
         _ => unreachable!("identity eligibility is only used by request list sources"),
@@ -3049,6 +3046,35 @@ mod history_point_contract_tests {
             true,
         );
         assert!(!pg.persistent);
+        for point in [&pg, &query] {
+            assert!(
+                point
+                    .statement
+                    .contains("k.id IS NOT NULL OR (SELECT 1 FROM usage_reservations")
+            );
+            assert!(
+                point
+                    .statement
+                    .contains("identity_reservation.id = r.reservation_id")
+            );
+            assert!(
+                point
+                    .statement
+                    .contains("identity_reservation.key_id = r.key_id")
+            );
+            assert!(
+                point
+                    .statement
+                    .contains("identity_account.tenant_id = r.tenant_id")
+            );
+            assert!(!point.statement.contains("generation_jobs"));
+            assert!(
+                !point
+                    .statement
+                    .contains("session_archive_unlinked_requests")
+            );
+            assert!(!point.statement.contains("UNION ALL"));
+        }
         assert!(
             pg.statement
                 .split("OFFSET 0) r")
@@ -3084,6 +3110,8 @@ mod history_point_contract_tests {
             &RequestListFilter::default(),
             None,
         );
+        assert!(list.statement.contains("generation_jobs"));
+        assert!(list.statement.contains("session_archive_unlinked_requests"));
         assert!(
             !list.statement.contains("AND r.created_at ="),
             "ordinary list pagination is unchanged"

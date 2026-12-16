@@ -1994,19 +1994,29 @@ mod tests {
     }
 
     async fn assert_preparation_failure_has_one_terminal_writer(drain_before_terminal: bool) {
-        let (state, _directory) = crate::api::tests::test_state().await;
+        let (mut state, _directory) = crate::api::tests::test_state().await;
         let request_id = Uuid::now_v7();
-        // Exercise diagnostic/terminal ordering with the independent writer ready.
-        // Its first lazy connection is otherwise included in the diagnostic's
-        // production deadline, which is a separate cold-start contract.
-        assert!(
-            state
-                .routing_persistence_db
-                .request_upstream_transport_diagnostics(request_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        // Keep the immediate case cold. For the delayed case, block only the
+        // background writer until after the route has returned for failover.
+        let held = if drain_before_terminal {
+            state.routing_persistence_db = state
+                .db
+                .clone()
+                .with_auxiliary_pool_max_connections(1)
+                .independent_persistence_pool_for("routing-persistence");
+            Some(
+                state
+                    .routing_persistence_db
+                    .acquire_readiness_connection(
+                        &crate::db::DatabaseReadinessProgress::new(),
+                        crate::db::DatabaseReadinessStage::Ping,
+                    )
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
         let account_id = Uuid::now_v7();
         let route = PreparedProxyRoute {
             request_workspace: None,
@@ -2070,20 +2080,6 @@ mod tests {
             admission,
             None,
         );
-        // Keep the two queue jobs independent of SQLite connection startup.
-        let sidecar = &state.routing_persistence_db;
-        let progress = crate::db::DatabaseReadinessProgress::new();
-        let mut first = sidecar
-            .acquire_readiness_connection(&progress, crate::db::DatabaseReadinessStage::Ping)
-            .await
-            .unwrap();
-        let mut second = sidecar
-            .acquire_readiness_connection(&progress, crate::db::DatabaseReadinessStage::Ping)
-            .await
-            .unwrap();
-        first.return_to_pool().await;
-        second.return_to_pool().await;
-        assert!(progress.snapshot(sidecar).pool_idle >= 2);
         let result = send_reqwest_proxy_route_with_preparation(
             &state,
             &HeaderMap::new(),
@@ -2100,7 +2096,17 @@ mod tests {
             failover_disposition(None, result.as_ref().err(), None),
             super::super::outcome::FailoverDisposition::CandidateNotDispatched
         );
-        if drain_before_terminal {
+        if let Some(mut held) = held {
+            // Advance past the former 250 ms deadline without timing SQLite I/O.
+            tokio::time::pause();
+            let drained = tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                state.routing_persistence.drain(),
+            )
+            .await;
+            tokio::time::resume();
+            assert!(drained.is_err(), "diagnostic must still be pending");
+            held.return_to_pool().await;
             state.routing_persistence.drain_for_test().await;
             let queue = state.routing_persistence.render_routing();
             assert_eq!(
@@ -2123,6 +2129,7 @@ mod tests {
             .await
             .unwrap();
         let queue = state.routing_persistence.render_routing();
+        assert!(queue.contains("outcome=\"failed\"} 0\n"), "{queue}");
         assert_eq!(diagnostics.len(), 1, "{queue}");
         let diagnostic = &diagnostics[0];
         assert_eq!(diagnostic.route_id, route.route.route_id);

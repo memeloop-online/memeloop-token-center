@@ -17,7 +17,7 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'signed-release-http', 'web', 'web-browser', 'web-e2e'];
+  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
@@ -85,16 +85,16 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   }
 });
 
-test('both signed fixture lanes verify the installer and preserve one signature policy', () => {
+test('the signed host and release HTTP checks share the verified installer and gateway input', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  for (const key of ['signed-host-contracts', 'signed-release-http']) {
-    const job = jobs[key]!;
-    assert.match(job.env!.MTC_FIXTURE_INSTALLER!, /@sha256:[0-9a-f]{64}$/);
-    assert.match(job.env!.MTC_FIXTURE_INSTALLER_REVISION!, /^[0-9a-f]{40}$/);
-    const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
-    const install = job.steps!.findIndex(step => step.uses === './.github/actions/install-signed-host-fixture');
-    assert.ok(setup >= 0 && install > setup);
-  }
+  const job = jobs['signed-host-contracts']!;
+  assert.deepEqual(job.needs, ['changes', 'memory-binary']);
+  assert.match(job.env!.MTC_FIXTURE_INSTALLER!, /@sha256:[0-9a-f]{64}$/);
+  assert.match(job.env!.MTC_FIXTURE_INSTALLER_REVISION!, /^[0-9a-f]{40}$/);
+  const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
+  const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
+  const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
+  assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
   const prepare = read('.github/actions/prepare-signed-host/action.yml');
   assert.match(prepare, /sha256sum --check --strict[\s\S]*crane config[\s\S]*org\.opencontainers\.image\.revision[\s\S]*crane export[\s\S]*--mtc-cosign-runtime-check/);
   const install = read('.github/actions/install-signed-host-fixture/action.yml');
@@ -260,7 +260,7 @@ test('release contains only runtime images and no retired migration delivery sur
     memory: '${{ steps.memory-scope.outputs.memory }}',
     gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
   });
-  const httpSteps = parsed.jobs?.['signed-release-http']?.steps ?? [];
+  const httpSteps = parsed.jobs?.['signed-host-contracts']?.steps ?? [];
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   assert.equal(gateway?.with?.path, '${{ runner.temp }}/memory-binary/memeloop-token-center');
   assert.equal(httpSteps.find(step => step.uses?.startsWith('actions/download-artifact@'))?.with?.name, gateway?.with?.name);
@@ -371,7 +371,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
   const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
+  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
@@ -415,7 +415,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
-  for (const name of ['web', 'rust', 'signed-host-contracts', 'signed-release-http', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
+  for (const name of ['web', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
