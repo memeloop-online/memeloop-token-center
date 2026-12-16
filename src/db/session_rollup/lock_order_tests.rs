@@ -146,10 +146,15 @@ async fn seed_fallback(db: &Database) {
 
 async fn execute_fallback(db: &Database) -> Result<(), AppError> {
     let mut tx = db.begin_write_transaction().await?;
+    lock_request_stats_rebuild_in_transaction(&mut tx).await?;
     sqlx::query("UPDATE request_stats_facts SET session_id='new-session' WHERE request_id='first'")
         .execute(&mut *tx)
         .await?;
-    remove_request_fact_from_session_rollup_in_transaction(&mut tx, &first_delta()).await?;
+    assert!(matches!(
+        remove_request_fact_from_session_rollup_in_transaction(&mut tx, &first_delta(), true)
+            .await?,
+        SessionProjection::Complete
+    ));
     add_request_fact_to_session_rollup_in_transaction(&mut tx, "first", 1).await?;
     tx.commit().await?;
     Ok(())
@@ -423,9 +428,12 @@ async fn mixed_unlinked_delta_preserves_generation_without_replacement(db: &Data
     let mut delta = first_delta();
     delta.previous_session_id = "unlinked:key".into();
     delta.created_at = 3000;
-    remove_request_fact_from_session_rollup_in_transaction(&mut tx, &delta)
-        .await
-        .unwrap();
+    assert!(matches!(
+        remove_request_fact_from_session_rollup_in_transaction(&mut tx, &delta, true)
+            .await
+            .unwrap(),
+        SessionProjection::Complete
+    ));
     add_request_fact_to_session_rollup_in_transaction(&mut tx, "first", 1)
         .await
         .unwrap();
