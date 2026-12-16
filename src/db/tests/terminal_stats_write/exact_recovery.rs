@@ -555,10 +555,15 @@ async fn exact_contract(db: &Database) {
     ).bind(neighbor_key.account_id.to_string()).bind(neighbor_key.key_id.to_string())
         .fetch_one(&db.pool).await.unwrap();
     assert_eq!(totals, (10, 1, 1));
-    mixed_recovery_window(db).await;
 }
 
 async fn mixed_recovery_window(db: &Database) {
+    let historical = db
+        .clone()
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
+        .unwrap();
+    let db = &historical;
     let start = unix_millis();
     let first = deferred_success(db).await;
     let (_, _, missing) = deferred_success(db).await;
@@ -635,6 +640,7 @@ async fn sqlite_exact_terminal_recovery_preserves_identity_lease_and_once() {
     .unwrap();
     db.migrate().await.unwrap();
     exact_contract(&db).await;
+    mixed_recovery_window(&db).await;
 }
 #[tokio::test]
 async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
@@ -736,6 +742,9 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
     .await
     .unwrap();
     assert_eq!(frozen, 1);
+    // The mixed fixture deliberately leaves unfinished obligations. Only
+    // introduce them after capture activation has verified a drained queue.
+    mixed_recovery_window(&db).await;
     db.pool.close().await;
     isolated.cleanup().await;
 }
