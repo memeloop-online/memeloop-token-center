@@ -318,16 +318,25 @@ impl ArchiveReaper {
         };
 
         let key = failure_lease.attempt.key;
+        // Historical readback includes ClickHouse, archive reads and a fresh
+        // database reference proof. Give deletion its own operation window.
+        if proof.historical_locator.is_some() {
+            let readback = tokio::time::timeout(
+                Duration::from_millis(ARCHIVE_STAGING_CLEANUP_HEARTBEAT_MILLIS as u64),
+                self.database.reviewed_staging_root_is_readable(&proof),
+            )
+            .await;
+            if !matches!(readback, Ok(Ok(true))) {
+                self.persist_failure(
+                    &failure_lease,
+                    ArchiveStagingCleanupErrorCode::VerificationFailed,
+                )
+                .await;
+                return CleanupClaimResult::Failed;
+            }
+        }
         let store_result = tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, async {
             if let Some(locator) = proof.historical_locator.as_deref() {
-                if !matches!(
-                    self.database
-                        .reviewed_staging_root_is_readable(&proof)
-                        .await,
-                    Ok(true)
-                ) {
-                    return Err(ArchiveStagingCleanupErrorCode::VerificationFailed);
-                }
                 return match self
                     .archive
                     .delete_and_verify_archive_staging_object(key, locator)
@@ -414,5 +423,6 @@ enum CleanupClaimResult {
 const _: () = assert!(
     ARCHIVE_REAPER_OPERATION_TIMEOUT.as_millis() < ARCHIVE_STAGING_CLEANUP_HEARTBEAT_MILLIS as u128
         && ARCHIVE_REAPER_OPERATION_TIMEOUT.as_millis()
+            + (ARCHIVE_STAGING_CLEANUP_HEARTBEAT_MILLIS as u128)
             < ARCHIVE_STAGING_CLEANUP_LEASE_MILLIS as u128
 );
