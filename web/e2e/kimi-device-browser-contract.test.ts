@@ -51,6 +51,8 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { flow_kind: 'kimi_device' } };
       const writes: Record<string, unknown>[] = [];
       const staleAccount = { ...account };
+      let staleRefreshes = 0;
+      let privateReadsAfterRename = 0;
       const errors: string[] = [];
       page.on('pageerror', error => errors.push(error.message));
       let failNextSave = true;
@@ -78,7 +80,14 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
           return route.fulfill({ json: { id: updated.id, name: updated.name, updated_at: updated.updated_at, tenant_id: updated.tenant_id, tenant_external_id: updated.tenant_external_id } });
         }
         if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [provider] });
-        if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: url.searchParams.get('tenant_external_id') === 'fixture-b' ? [] : [writes.length >= 2 ? staleAccount : account] });
+        if (url.pathname === '/internal/v1/upstreams') {
+          if (url.searchParams.get('tenant_external_id') === 'fixture-b') return route.fulfill({ json: [] });
+          if (writes.length === 2 && staleRefreshes === 0) {
+            staleRefreshes++;
+            return route.fulfill({ json: [staleAccount] });
+          }
+          return route.fulfill({ json: [account] });
+        }
         if (url.pathname.endsWith('/models')) {
           assert.equal(url.pathname, `/internal/v1/upstreams/${account.id}/models`);
           assert.equal(url.searchParams.get('tenant_external_id'), account.tenant_external_id);
@@ -86,12 +95,17 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
           assert.ok(isUpstreamModelCatalog(snapshot), 'the fixture uses the actual catalog response contract');
           return route.fulfill({ json: snapshot });
         }
-        if (url.pathname === `/internal/v1/upstreams/${account.id}/transport-proxy`) return route.fulfill({ json: { account_id: account.id, proxy_url: 'socks5h://10.0.0.15:1080', supported: true, updated_at: account.updated_at, credential_generation: account.credential_generation, selection: credentialProxySelection(account) } });
+        if (url.pathname === `/internal/v1/upstreams/${account.id}/transport-proxy`) {
+          if (account.updated_at > staleAccount.updated_at) privateReadsAfterRename++;
+          return route.fulfill({ json: { account_id: account.id, proxy_url: 'socks5h://10.0.0.15:1080', supported: true, updated_at: account.updated_at, credential_generation: account.credential_generation, selection: credentialProxySelection(account) } });
+        }
         return route.fulfill({ json: [] });
       });
       await page.goto(`${origin}/e2e/fixtures/authorization-code.html?full-page&scope-controls&app-shell`);
       await page.locator('.app-context-bar').waitFor();
       const accountWorkspace = await manageProviderAccount(page, account.id);
+      const configureProxy = accountWorkspace.getByRole('button', { name: chinese ? '配置网络代理' : 'Configure network proxy', exact: true });
+      await configureProxy.waitFor();
       await accountWorkspace.getByRole('button', { name: copy[locale].reauthorize, exact: true }).click();
       const reauthorization = page.locator('.provider-reauthorization-workspace');
       await reauthorization.getByText('My Kimi', { exact: true }).waitFor();
@@ -158,7 +172,9 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       assert.equal(await name.inputValue(), 'Kimi OAuth 0142', 'a failed save retains the draft');
       const screenshots = fileURLToPath(new URL('../e2e-artifacts/ui-system/account-workspace', import.meta.url));
       await page.screenshot({ path: `${screenshots}/kimi-save-conflict-${locale}.png`, fullPage: true });
+      const staleList = page.waitForResponse(response => new URL(response.url()).pathname === '/internal/v1/upstreams' && response.request().method() === 'GET');
       await save.click();
+      await staleList;
       const details = page.locator('.provider-detail-workspace');
       await details.getByRole('heading', { name: 'Kimi OAuth 0142', exact: true }).waitFor();
       assert.equal(await details.getByRole('heading', { name: 'My Kimi', exact: true }).count(), 0, 'a stale list refresh cannot replace the confirmed rename heading');
@@ -169,7 +185,9 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       ]);
       await details.getByText(text.kimiIdentityUnavailable, { exact: true }).waitFor();
       assert.equal(await details.locator('.provider-account-identity time').getAttribute('datetime'), new Date(account.credential_expires_at).toISOString());
-      await details.getByRole('button', { name: chinese ? '配置网络代理' : 'Configure network proxy', exact: true }).waitFor();
+      assert.equal(staleRefreshes, 1);
+      assert.equal(await configureProxy.count(), 0, 'an older directory revision cannot grant private proxy access after a rename');
+      assert.equal(privateReadsAfterRename, 0);
       assert.equal(await details.getByText(chinese ? '访问令牌已过期' : 'Access token expired', { exact: true }).count(), 1, 'renaming preserves the expired access-token status');
       const edit = details.getByRole('button', { name: chinese ? '编辑' : 'Edit', exact: true });
       assert.equal(await edit.evaluate(button => document.activeElement === button), true, 'successful save returns focus to account editing');
@@ -180,6 +198,13 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       await editor.getByRole('heading', { name: new RegExp('Kimi OAuth 0142') }).waitFor();
       assert.equal(await name.inputValue(), 'Kimi OAuth 0142', 'reauthorization and settings reuse the confirmed account name');
       await page.screenshot({ path: `${screenshots}/kimi-reopened-heading-${locale}.png`, fullPage: true });
+      await page.reload();
+      await manageProviderAccount(page, account.id);
+      await configureProxy.waitFor();
+      await details.locator('.provider-proxy-value input').waitFor();
+      assert.ok(privateReadsAfterRename > 0, 'the current account revision restores authorized proxy reads');
+      await details.getByRole('button', { name: chinese ? '编辑' : 'Edit', exact: true }).click();
+      await editor.getByRole('heading', { name: new RegExp('Kimi OAuth 0142') }).waitFor();
       await name.fill('Late old-scope name');
       holdNextSave = true;
       const started = page.waitForRequest(request => request.method() === 'PUT');
