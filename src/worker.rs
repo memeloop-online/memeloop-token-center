@@ -30,10 +30,10 @@ const ARCHIVE_QUEUE_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GENERATION_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
 const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
-const CODEX_MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
+const MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
 
 fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
     let default = if dedicated { 4 } else { 32 };
@@ -350,6 +350,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     let oauth_blocking = blocking_tasks.clone();
     let service_data_blocking = blocking_tasks.clone();
     let background_action_blocking = blocking_tasks.clone();
+    let catalog_blocking = blocking_tasks.clone();
     let worker_id = format!("worker-{}", Uuid::now_v7());
     let metered_owner = Uuid::now_v7();
     let reaper_owner = ArchiveStagingLeaseOwner::new(format!("archive-reaper-{}", Uuid::now_v7()))
@@ -741,14 +742,22 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     periodic!(
-        "codex_model_catalog",
-        CODEX_MODEL_CATALOG_INTERVAL,
+        "model_catalog",
+        MODEL_CATALOG_INTERVAL,
         async |state: &AppState, shutdown: &watch::Receiver<bool>| {
+            let pinned = match state.clone().pin_application_plugins().await {
+                Ok(pinned) => pinned,
+                Err(error) => {
+                    tracing::warn!(%error, "worker could not pin catalog refresh providers");
+                    return;
+                }
+            };
             let now = crate::db::unix_millis();
-            match state
+            match pinned
                 .db
-                .list_codex_model_catalog_refresh_candidates(
-                    now.saturating_sub(CODEX_MODEL_CATALOG_RETRY_MILLIS),
+                .list_model_catalog_refresh_candidates(
+                    pinned.providers.catalog_refresh_drivers(),
+                    now.saturating_sub(MODEL_CATALOG_RETRY_MILLIS),
                     now,
                     20,
                 )
@@ -759,11 +768,12 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                         if *shutdown.borrow() {
                             break;
                         }
-                        api::sync_upstream_models_after_refresh(state, account_id, None).await;
+                        api::sync_scheduled_account_models(&pinned, account_id, &catalog_blocking)
+                            .await;
                     }
                 }
                 Err(error) => {
-                    tracing::error!(%error, "worker failed to list Codex model catalog refresh candidates");
+                    tracing::error!(%error, "worker failed to list model catalog refresh candidates");
                 }
             }
         }

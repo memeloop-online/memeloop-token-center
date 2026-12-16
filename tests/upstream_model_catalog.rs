@@ -90,6 +90,19 @@ async fn discovered_custom_routes_follow_catalog_churn_without_changing_enabled(
         )
         .await
         .unwrap();
+    assert_eq!(
+        state
+            .db
+            .list_model_catalog_refresh_candidates(
+                &["http-json".to_owned()].into(),
+                unix_millis() - 3_600_000,
+                unix_millis(),
+                1,
+            )
+            .await
+            .unwrap(),
+        vec![account.id]
+    );
     let mut routes = Vec::new();
     for model in ["advertised", "manual-disabled", "private-custom"] {
         routes.push(
@@ -695,10 +708,30 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
         )
         .await
         .unwrap();
+    let drivers = ["openai-codex".to_owned()].into();
+    for excluded in [
+        std::collections::BTreeSet::new(),
+        ["other-provider".to_owned()].into(),
+    ] {
+        assert!(
+            state
+                .db
+                .list_model_catalog_refresh_candidates(
+                    &excluded,
+                    unix_millis() - 3_600_000,
+                    unix_millis(),
+                    20,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert!(
         state
             .db
-            .list_codex_model_catalog_refresh_candidates(
+            .list_model_catalog_refresh_candidates(
+                &drivers,
                 unix_millis() - 60 * 60 * 1_000,
                 unix_millis(),
                 20,
@@ -737,7 +770,8 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
     assert!(
         !state
             .db
-            .list_codex_model_catalog_refresh_candidates(
+            .list_model_catalog_refresh_candidates(
+                &drivers,
                 unix_millis() - 60 * 60 * 1_000,
                 unix_millis(),
                 20,
@@ -750,7 +784,8 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
     assert!(
         state
             .db
-            .list_codex_model_catalog_refresh_candidates(
+            .list_model_catalog_refresh_candidates(
+                &drivers,
                 next_refresh - 60 * 60 * 1_000,
                 next_refresh,
                 20,

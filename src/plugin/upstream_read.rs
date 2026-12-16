@@ -2,6 +2,19 @@ use super::*;
 
 pub(crate) const CONFIG_KEY: &str = "model_catalog_binding";
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogRefresh {
+    pub(crate) provider_id: String,
+    api_version: CatalogRefreshVersion,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum CatalogRefreshVersion {
+    #[serde(rename = "model-catalog-refresh-v1")]
+    V1,
+}
+
 mod bindings {
     wasmtime::component::bindgen!({
         world: "upstream-read-plugin",
@@ -25,6 +38,30 @@ pub enum Operation {
 }
 
 pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
+    let contributions = &manifest.contributions;
+    if let Some(refresh) = &contributions.model_catalog_refresh {
+        let driver = &refresh.provider_id;
+        let native = contributions
+            .provider_forward
+            .as_ref()
+            .is_some_and(|forward| {
+                &forward.provider_id == driver
+                    && contributions
+                        .managed_oauth_refresh
+                        .iter()
+                        .any(|recipe| &recipe.provider_id == driver)
+            });
+        let component = manifest.wasm.is_some()
+            && contributions
+                .providers
+                .iter()
+                .any(|provider| &provider.id == driver && provider.component_adapter.is_some());
+        if !native && !component {
+            return Err(AppError::BadRequest(
+                "catalog refresh requires a matching managed or component provider".into(),
+            ));
+        }
+    }
     let Some(contribution) = &manifest.contributions.upstream_read else {
         return Ok(());
     };
