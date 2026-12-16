@@ -278,6 +278,9 @@ export async function assertUsageTotalTokens(page: Page, response: Response) {
   const totalMetric = metric(page, '总词元');
   await assertExactText(totalMetric, display.text);
   await assertAttribute(totalMetric.locator('.metric-exact'), 'title', display.title ?? display.text);
+  // The overview starts its output_rate read only after rendering the totals.
+  // Changing tabs or filters while the TPS card is loading aborts that read.
+  await assertVisible(metric(page, '平均 TPS').locator('.metric-exact'));
 }
 
 export async function assertVisible(locator: Locator): Promise<void> {

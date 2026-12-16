@@ -440,6 +440,7 @@ Then('趋势下钻使用 UTC 毫秒完整闭区间', async function (this: Dogfo
   assert.equal(to - from, 3_600_000 - 1, 'hour drilldown must include the complete final millisecond');
 
   await page.getByRole('tab', { name: '总览', exact: true }).click();
+  await assertUsageTotalTokens(page, response);
 });
 
 Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', async function (this: DogfoodWorld) {
@@ -457,6 +458,7 @@ Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', as
   const costs = page.locator('.usage-cost-lines');
   await assertContains(costs, '¥2.5');
   await assertContains(costs, 'US$1.25');
+  await assertVisible(metric(page, '平均 TPS').locator('.metric-exact'));
 
   await page.getByRole('tab', { name: '趋势分析', exact: true }).click();
   await assertCount(page.locator('.usage-chart-card .usage-echart canvas'), 3);
