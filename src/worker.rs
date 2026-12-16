@@ -351,6 +351,8 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     let service_data_blocking = blocking_tasks.clone();
     let background_action_blocking = blocking_tasks.clone();
     let catalog_blocking = blocking_tasks.clone();
+    // Rotate even past pre-lease failures, which have no last_attempt_at.
+    let catalog_after = Mutex::new(None);
     let worker_id = format!("worker-{}", Uuid::now_v7());
     let metered_owner = Uuid::now_v7();
     let reaper_owner = ArchiveStagingLeaseOwner::new(format!("archive-reaper-{}", Uuid::now_v7()))
@@ -753,10 +755,23 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                 }
             };
             let now = crate::db::unix_millis();
+            if !pinned
+                .config
+                .required_model_catalog_drivers
+                .is_subset(pinned.providers.catalog_refresh_drivers())
+            {
+                tracing::error!("required model catalog refresh grant is missing");
+            } else if pinned.providers.catalog_refresh_drivers().is_empty() {
+                tracing::warn!(
+                    "scheduled model catalog refresh is inactive: no verified provider grant"
+                );
+            }
+            let after = *catalog_after.lock().unwrap_or_else(|e| e.into_inner());
             match pinned
                 .db
                 .list_model_catalog_refresh_candidates(
                     pinned.providers.catalog_refresh_drivers(),
+                    after,
                     now.saturating_sub(MODEL_CATALOG_RETRY_MILLIS),
                     now,
                     20,
@@ -764,6 +779,8 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                 .await
             {
                 Ok(accounts) => {
+                    *catalog_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                        accounts.last().copied();
                     for account_id in accounts {
                         if *shutdown.borrow() {
                             break;

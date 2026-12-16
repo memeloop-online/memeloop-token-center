@@ -36,6 +36,20 @@ async fn state(label: &str) -> (AppState, tempfile::TempDir) {
     )
 }
 
+#[tokio::test]
+async fn worker_requires_declared_catalog_grants_before_rollout() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("catalog-guard.db").display()
+    ));
+    config.required_model_catalog_drivers = ["fixture-provider".to_owned()].into();
+    assert!(matches!(
+        AppState::initialize_for_role(config, RuntimeRole::Worker).await,
+        Err(memeloop_token_center::InitializationError::Plugin)
+    ));
+}
+
 async fn request(state: &AppState, method_name: &str, uri: &str) -> (StatusCode, Value) {
     request_as(state, method_name, uri, &state.config.service_token).await
 }
@@ -95,6 +109,7 @@ async fn discovered_custom_routes_follow_catalog_churn_without_changing_enabled(
             .db
             .list_model_catalog_refresh_candidates(
                 &["http-json".to_owned()].into(),
+                None,
                 unix_millis() - 3_600_000,
                 unix_millis(),
                 1,
@@ -377,6 +392,28 @@ async fn aggregate_distinguishes_terminal_unsupported_from_unknown_network_and_a
         .iter()
         .map(|account| account.id)
         .collect::<Vec<_>>();
+    // Simulate pre-lease failures: no rows acquire an attempt timestamp.
+    // The next page must still reach the other drivers and eventually wrap.
+    let drivers = accounts
+        .iter()
+        .map(|account| account.driver.clone())
+        .collect();
+    let now = unix_millis();
+    let mut after = None;
+    let mut scanned = Vec::new();
+    for _ in 0..3 {
+        let page = state
+            .db
+            .list_model_catalog_refresh_candidates(&drivers, after, now - 3_600_000, now, 2)
+            .await
+            .unwrap();
+        after = page.last().copied();
+        scanned.extend(page);
+    }
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(scanned[..4], expected);
+    assert_eq!(scanned[4..], expected[..2]);
     let read = format!(
         "/internal/v1/upstream-models?tenant_external_id={tenant}&account_ids={}",
         ids.iter()
@@ -718,6 +755,7 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
                 .db
                 .list_model_catalog_refresh_candidates(
                     &excluded,
+                    None,
                     unix_millis() - 3_600_000,
                     unix_millis(),
                     20,
@@ -732,6 +770,7 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
             .db
             .list_model_catalog_refresh_candidates(
                 &drivers,
+                None,
                 unix_millis() - 60 * 60 * 1_000,
                 unix_millis(),
                 20,
@@ -772,6 +811,7 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
             .db
             .list_model_catalog_refresh_candidates(
                 &drivers,
+                None,
                 unix_millis() - 60 * 60 * 1_000,
                 unix_millis(),
                 20,
@@ -786,6 +826,7 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
             .db
             .list_model_catalog_refresh_candidates(
                 &drivers,
+                None,
                 next_refresh - 60 * 60 * 1_000,
                 next_refresh,
                 20,

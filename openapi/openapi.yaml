@@ -10531,6 +10531,10 @@ components:
         package_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
         package_digest: { type: string, pattern: '^sha256:[0-9a-f]{64}$' }
         recipe_id: { type: string, pattern: '^[a-z0-9-]{1,64}$' }
+        migrate_from_digest:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+          description: Migrate the existing refresh recipe and any same-package forwarding binding atomically from this digest. Already migrated pins are accepted with current revisions.
         expected_credential_generation: { type: integer, format: int64, minimum: 1 }
     OAuthRefreshBindingReceipt:
       type: object

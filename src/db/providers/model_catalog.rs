@@ -76,6 +76,7 @@ impl Database {
     pub async fn list_model_catalog_refresh_candidates(
         &self,
         drivers: &std::collections::BTreeSet<String>,
+        after: Option<Uuid>,
         retry_before: i64,
         now: i64,
         limit: i64,
@@ -83,29 +84,34 @@ impl Database {
         if drivers.is_empty() {
             return Ok(Vec::new());
         }
-        let driver_query = match self.backend {
-            DatabaseBackend::PostgreSql => "SELECT jsonb_array_elements_text(CAST($1 AS jsonb))",
-            DatabaseBackend::Sqlite => "SELECT value FROM json_each($1)",
-        };
-        let sql = format!(
+        macro_rules! candidates {
+            ($driver_query:literal) => {concat!(
             "SELECT account.id FROM upstream_accounts account \
              LEFT JOIN upstream_model_catalog_state catalog ON catalog.upstream_account_id = account.id \
-             WHERE account.driver IN ({driver_query}) AND account.status = 'active' \
+             WHERE account.driver IN (", $driver_query, ") AND account.status = 'active' \
                AND (catalog.upstream_account_id IS NULL OR catalog.credential_generation <> account.credential_generation \
                     OR catalog.expires_at IS NULL OR catalog.expires_at <= $2 \
                     OR catalog.last_success_at IS NULL OR catalog.last_success_at <= $3 \
                     OR catalog.status IN ('stale', 'error')) \
                AND (catalog.last_attempt_at IS NULL OR catalog.last_attempt_at <= $3) \
                AND (catalog.sync_lease_expires_at IS NULL OR catalog.sync_lease_expires_at <= $2) \
-             ORDER BY catalog.last_attempt_at ASC NULLS FIRST, account.id ASC LIMIT $4",
-        );
-        let rows: Vec<String> = sqlx::query_scalar(&sql)
+             ORDER BY CASE WHEN account.id > $4 THEN 0 ELSE 1 END, account.id ASC LIMIT $5",
+            )};
+        }
+        let sql = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                candidates!("SELECT jsonb_array_elements_text(CAST($1 AS jsonb))")
+            }
+            DatabaseBackend::Sqlite => candidates!("SELECT value FROM json_each($1)"),
+        };
+        let rows: Vec<String> = sqlx::query_scalar(sql)
             .bind(
                 serde_json::to_string(drivers)
                     .map_err(|_| AppError::internal("catalog_refresh_drivers"))?,
             )
             .bind(now)
             .bind(retry_before)
+            .bind(after.map(|id| id.to_string()).unwrap_or_default())
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;

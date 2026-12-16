@@ -2055,6 +2055,7 @@ mod tests {
                         .db
                         .list_model_catalog_refresh_candidates(
                             &[account.driver.clone()].into(),
+                            None,
                             now - 3_600_000,
                             now,
                             20
@@ -2069,6 +2070,7 @@ mod tests {
                         .db
                         .list_model_catalog_refresh_candidates(
                             &[account.driver.clone()].into(),
+                            None,
                             retry_at - 3_600_000,
                             retry_at,
                             20,

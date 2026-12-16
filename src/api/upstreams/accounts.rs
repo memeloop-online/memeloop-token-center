@@ -665,6 +665,23 @@ struct RefreshBindingUpdate {
     package_digest: String,
     recipe_id: String,
     expected_credential_generation: i64,
+    #[serde(default, deserialize_with = "deserialize_migration_digest")]
+    migrate_from_digest: Option<String>,
+}
+
+fn deserialize_migration_digest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let digest = String::deserialize(deserializer)?;
+    if !digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    }) {
+        return Err(serde::de::Error::custom("invalid previous package digest"));
+    }
+    Ok(Some(digest))
 }
 
 #[derive(serde::Serialize)]
@@ -923,6 +940,39 @@ async fn configure_refresh_binding(
         recipe_id: requested.recipe_id,
         account_id,
     };
+    let mut config = current.config;
+    if let Some(previous_digest) = requested.migrate_from_digest {
+        let previous = refresh_recipe::binding(snapshot.credential.adapter_state())?
+            .ok_or_else(|| AppError::Conflict("no refresh binding to migrate".into()))?;
+        if previous.package_id != pin.package_id
+            || previous.recipe_id != pin.recipe_id
+            || previous.account_id != account_id
+            || (previous.package_digest != previous_digest
+                && previous.package_digest != pin.package_digest)
+        {
+            return Err(AppError::Conflict(
+                "refresh binding changed before migration".into(),
+            ));
+        }
+        // Never create a forwarding grant or transfer one from another package.
+        let key = crate::plugin::provider_forward::CONFIG_KEY;
+        if let Some(forward) =
+            crate::plugin::provider_forward::ForwardBinding::from_config(&config)?
+            && forward.package_id == pin.package_id
+        {
+            if forward.package_digest != previous_digest
+                && forward.package_digest != pin.package_digest
+            {
+                return Err(AppError::Conflict(
+                    "forwarding binding changed before migration".into(),
+                ));
+            }
+            config[key]["package_digest"] = Value::String(pin.package_digest.clone());
+            state
+                .providers
+                .bound_forward_plan(&current.driver, &config)?;
+        }
+    }
     let credential = refresh_recipe::with_verified_binding(
         &state.providers,
         profile,
@@ -939,7 +989,7 @@ async fn configure_refresh_binding(
             &body.tenant_external_id,
             UpdateUpstreamAccountInput {
                 name: current.name,
-                config: current.config,
+                config,
                 expected_updated_at: body.expected_updated_at,
                 expected_credential_generation: Some(requested.expected_credential_generation),
                 credential,
@@ -1345,7 +1395,13 @@ mod tests {
                     }
                 })
             } else {
-                json!({"managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()]})
+                json!({
+                    "managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()],
+                    "provider_forward": {
+                        "provider_id": codex_device::PROVIDER_DRIVER, "api_version": "provider-forward-v1",
+                        "method": "post", "decision": "forward", "path": "host", "headers": {}
+                    }
+                })
             };
             let manifest = json!({
                 "id": id, "version": "1.0.0", "wit_version": "0.2.0", "wasm": null,
@@ -1457,6 +1513,7 @@ mod tests {
             async move { database.create_upstream_account(input, key).await.unwrap() }
         };
         let original = create("codex attach fixture", codex_device::TOKEN_ENDPOINT, true).await;
+        let migration = create("codex upgrade fixture", codex_device::TOKEN_ENDPOINT, true).await;
         let wrong_audience = create(
             "codex wrong audience",
             "https://example.invalid/refresh",
@@ -1810,6 +1867,88 @@ mod tests {
             rebound.credential_generation,
             bound.credential_generation + 1
         );
+        let old_digest = digest('d');
+        let mut config = migration.config.clone();
+        config["provider_forward"] =
+            json!({"package_id": package_id, "package_digest": old_digest});
+        let (_, mut old_credential) = state
+            .db
+            .upstream_account_with_credential(migration.id, key)
+            .await
+            .unwrap();
+        let UpstreamCredential::OAuth {
+            adapter_state: Some(adapter_state),
+            ..
+        } = &mut old_credential
+        else {
+            panic!("expected OAuth")
+        };
+        adapter_state["refresh_binding"] = json!({
+            "account_id": migration.id, "package_id": package_id, "package_digest": old_digest,
+            "recipe_id": "codex-refresh-v1"
+        });
+        let old = state
+            .db
+            .update_upstream_account(
+                migration.id,
+                tenant,
+                UpdateUpstreamAccountInput {
+                    name: migration.name,
+                    config,
+                    expected_updated_at: migration.updated_at,
+                    expected_credential_generation: Some(migration.credential_generation),
+                    credential: Some(old_credential),
+                },
+                key,
+            )
+            .await
+            .unwrap();
+        let mut upgrade = body(&old, package_id, &package_digest);
+        upgrade["oauth_refresh_binding"]["migrate_from_digest"] = json!(next_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, upgrade.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        upgrade["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, upgrade)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let (new, credential) = state
+            .db
+            .upstream_account_with_credential(old.id, key)
+            .await
+            .unwrap();
+        assert_eq!(
+            new.config["provider_forward"]["package_digest"],
+            package_digest
+        );
+        assert_eq!(
+            refresh_recipe::binding(credential.adapter_state())
+                .unwrap()
+                .unwrap()
+                .package_digest,
+            package_digest
+        );
+        assert_eq!(new.credential_generation, old.credential_generation + 1);
+        let mut repeat = body(&new, package_id, &package_digest);
+        repeat["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, repeat)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let (repeated, _) = state
+            .db
+            .upstream_account_with_credential(old.id, key)
+            .await
+            .unwrap();
+        assert_eq!(repeated.credential_generation, new.credential_generation);
         let rename = json!({
             "tenant_external_id": tenant, "name": "renamed",
             "expected_updated_at": rebound.updated_at
