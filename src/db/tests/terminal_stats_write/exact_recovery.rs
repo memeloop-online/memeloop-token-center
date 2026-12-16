@@ -555,6 +555,73 @@ async fn exact_contract(db: &Database) {
     ).bind(neighbor_key.account_id.to_string()).bind(neighbor_key.key_id.to_string())
         .fetch_one(&db.pool).await.unwrap();
     assert_eq!(totals, (10, 1, 1));
+    mixed_recovery_window(db).await;
+}
+
+async fn mixed_recovery_window(db: &Database) {
+    let start = unix_millis();
+    let first = deferred_success(db).await;
+    let (_, _, missing) = deferred_success(db).await;
+    let (_, _, busy) = deferred_success(db).await;
+    let last = deferred_success(db).await;
+    sqlx::query("DELETE FROM proxy_operational_terminals WHERE request_id=$1")
+        .bind(missing.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let owner = Uuid::now_v7().to_string();
+    sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$2,lease_expires_at=$3 WHERE request_id=$1")
+        .bind(busy.to_string()).bind(&owner).bind(unix_millis()+60_000).execute(&db.pool).await.unwrap();
+    let mut batch = TerminalRecoveryBatch {
+        from_created_at: start,
+        to_created_at: unix_millis() + 1,
+        after: None,
+        limit: 16,
+        events_only: false,
+        apply: false,
+    };
+    let preview = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (
+            preview.examined,
+            preview.eligible,
+            preview.conflicts,
+            preview.applied
+        ),
+        (4, 2, 1, 0)
+    );
+    assert_eq!(preview.next.unwrap().1, last.2);
+    batch.apply = true;
+    let saved = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (
+            saved.examined,
+            saved.eligible,
+            saved.conflicts,
+            saved.applied,
+            saved.events_pending
+        ),
+        (4, 2, 1, 2, 2)
+    );
+    assert_eq!(saved.next, preview.next);
+    let replay = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (replay.examined, replay.conflicts, replay.applied),
+        (2, 1, 0)
+    );
+    let pending: (i64, String) = sqlx::query_as(
+        "SELECT (SELECT CAST(SUM(attempts) AS BIGINT) FROM terminal_projection_outbox WHERE request_id IN ($1,$2)),lease_owner FROM terminal_projection_outbox WHERE request_id=$2"
+    ).bind(missing.to_string()).bind(busy.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(pending, (0, owner));
+    for (key, reservation, request_id) in [first, last] {
+        let counts: (i64,i64,i64,i64) = sqlx::query_as(
+            "SELECT (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=$1),
+                    (SELECT COUNT(*) FROM ledger_entries WHERE account_id=$1 AND source=$2 AND kind='usage'),
+                    (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=$3),
+                    (SELECT requests FROM request_daily_aggregates WHERE key_id=$4)"
+        ).bind(key.account_id.to_string()).bind(reservation.id.to_string()).bind(request_id.to_string()).bind(key.key_id.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(counts, (10, 1, 1, 1));
+    }
 }
 
 #[tokio::test]

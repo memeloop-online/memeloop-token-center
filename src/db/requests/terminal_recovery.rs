@@ -63,16 +63,79 @@ pub struct TerminalRecoveryBatchReport {
     pub next: Option<(i64, Uuid)>,
 }
 
+// Bound the size of each VALUES relation and the interval between a write and
+// its verification. This is not a claim size: only one item is ever leased.
+const INSPECTION_WINDOW: usize = 32;
+
+enum RecoveryAttempt {
+    Observed(TerminalRecoveryReport),
+    Verify { applied: bool },
+}
+
+impl TerminalRecoveryBatchReport {
+    fn record(
+        &mut self,
+        result: Result<TerminalRecoveryReport, AppError>,
+        events_only: bool,
+    ) -> Result<(), AppError> {
+        match result {
+            Ok(result) => {
+                let target = if events_only {
+                    "event_pending"
+                } else {
+                    "eligible"
+                };
+                self.eligible += usize::from(result.applied || result.state == target);
+                self.applied += usize::from(result.applied);
+                self.events_pending += usize::from(result.state == "event_pending");
+            }
+            Err(AppError::Conflict(_)) => self.conflicts += 1,
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+}
+
 impl Database {
     /// One atomic, read-only inspection. A missing identity is never widened.
     pub async fn inspect_terminal_recovery(
         &self,
         identity: TerminalRecoveryIdentity,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        // A generic plan with a bound timestamp can lock every historical leaf
-        // before execution-time pruning. This literal is a decoded i64.
-        let created_at = identity.created_at;
-        let statement = format!("SELECT t.account_projected_at,t.projected_at,t.statistics_outcome,t.lease_owner,t.lease_expires_at,t.cost_micros,
+        self.inspect_terminal_with_owner(identity)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    async fn inspect_terminal_with_owner(
+        &self,
+        identity: TerminalRecoveryIdentity,
+    ) -> Result<(TerminalRecoveryReport, Option<String>), AppError> {
+        let mut rows = self.terminal_inspection_rows(&[identity]).await?;
+        Self::decode_terminal_inspection(rows.pop().as_ref())
+    }
+
+    async fn terminal_inspection_rows(
+        &self,
+        identities: &[TerminalRecoveryIdentity],
+    ) -> Result<Vec<AnyRow>, AppError> {
+        if identities.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Literal decoded i64 timestamps enable plan-time partition pruning
+        // even under force_generic_plan. Bind all five UUID dimensions.
+        let mut values = Vec::with_capacity(identities.len());
+        let mut times = Vec::with_capacity(identities.len());
+        for (i, identity) in identities.iter().enumerate() {
+            let [request, tenant, key, account, reservation] = [1, 2, 3, 4, 5].map(|n| i * 5 + n);
+            let time = identity.created_at;
+            values.push(format!("(CAST(${request} AS TEXT),CAST(${tenant} AS TEXT),CAST(${key} AS TEXT),CAST(${account} AS TEXT),CAST(${reservation} AS TEXT),CAST({time} AS BIGINT))"));
+            times.push(time.to_string());
+        }
+        let values = values.join(",");
+        let times = times.join(",");
+        let statement = format!("WITH wanted(request_id,tenant_id,key_id,account_id,reservation_id,created_at) AS (VALUES {values})
+          SELECT t.request_id,t.account_projected_at,t.projected_at,t.statistics_outcome,t.lease_owner,t.lease_expires_at,t.cost_micros,
             CAST(CASE WHEN t.usage_basis='provider_reported' AND t.status_code BETWEEN 200 AND 399
               AND t.error_code='' AND r.status_code=t.status_code AND r.input_tokens=t.input_tokens
               AND r.output_tokens=t.output_tokens AND r.cost_micros=t.cost_micros AND r.usage_basis=t.usage_basis
@@ -89,20 +152,27 @@ impl Database {
             (SELECT COUNT(*) FROM request_stats_facts f WHERE {SUCCESS_FACT_MATCH}) AS matching_facts,
             (SELECT COUNT(*) FROM metered_usage_projection_outbox m WHERE m.reservation_id=t.reservation_id AND m.account_id=t.account_id AND m.key_id=t.key_id AND m.actual_micros=t.cost_micros AND m.projected_at IS NULL AND m.lease_owner='terminal-v118') AS receipts,
             (SELECT COUNT(*) FROM observability_prune_boundaries b WHERE b.scope='global' AND b.before_day > t.created_at / 86400000) AS pruned
-          FROM terminal_projection_outbox t
-          JOIN request_records r ON r.id=t.request_id AND r.created_at={created_at} AND r.created_at=t.created_at AND r.tenant_id=t.tenant_id AND r.key_id=t.key_id AND r.reservation_id=t.reservation_id
+          FROM wanted w JOIN terminal_projection_outbox t
+            ON t.request_id=w.request_id AND t.tenant_id=w.tenant_id AND t.key_id=w.key_id AND t.account_id=w.account_id AND t.reservation_id=w.reservation_id AND t.created_at=w.created_at
+          JOIN request_records r ON r.id=t.request_id AND r.created_at IN ({times}) AND r.created_at=t.created_at AND r.tenant_id=t.tenant_id AND r.key_id=t.key_id AND r.reservation_id=t.reservation_id
           JOIN usage_reservations u ON u.id=t.reservation_id AND u.account_id=t.account_id AND u.key_id=t.key_id
           JOIN proxy_operational_terminals o ON o.request_id=t.request_id AND o.request_created_at=t.created_at AND o.tenant_id=t.tenant_id AND o.key_id=t.key_id AND o.account_id=t.account_id AND o.reservation_id=t.reservation_id
-          WHERE t.request_id=$1 AND t.tenant_id=$2 AND t.key_id=$3 AND t.account_id=$4 AND t.reservation_id=$5 AND t.created_at={created_at}");
-        let row = sqlx::query(sqlx::AssertSqlSafe(statement))
-            .persistent(false)
-            .bind(identity.request_id.to_string())
-            .bind(identity.tenant_id.to_string())
-            .bind(identity.key_id.to_string())
-            .bind(identity.account_id.to_string())
-            .bind(identity.reservation_id.to_string())
-            .fetch_optional(&self.pool)
-            .await?;
+          ");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).persistent(false);
+        for identity in identities {
+            query = query
+                .bind(identity.request_id.to_string())
+                .bind(identity.tenant_id.to_string())
+                .bind(identity.key_id.to_string())
+                .bind(identity.account_id.to_string())
+                .bind(identity.reservation_id.to_string());
+        }
+        Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    fn decode_terminal_inspection(
+        row: Option<&AnyRow>,
+    ) -> Result<(TerminalRecoveryReport, Option<String>), AppError> {
         let Some(row) = row else {
             return Err(AppError::Conflict(
                 "terminal recovery identity or source is missing".into(),
@@ -137,7 +207,8 @@ impl Database {
         }
         let fact_exists = fact_count == 1;
         let pruned = row.try_get::<i64, _>("pruned")? != 0;
-        let busy = row.try_get::<Option<String>, _>("lease_owner")?.is_some()
+        let owner = row.try_get::<Option<String>, _>("lease_owner")?;
+        let busy = owner.is_some()
             && row
                 .try_get::<Option<i64>, _>("lease_expires_at")?
                 .is_some_and(|until| until > unix_millis());
@@ -167,14 +238,17 @@ impl Database {
                 "terminal recovery acknowledgements conflict".into(),
             ));
         }
-        Ok(TerminalRecoveryReport {
-            state,
-            account_acknowledged,
-            statistics_acknowledged,
-            fact_exists,
-            applied: false,
-            replay_applied: false,
-        })
+        Ok((
+            TerminalRecoveryReport {
+                state,
+                account_acknowledged,
+                statistics_acknowledged,
+                fact_exists,
+                applied: false,
+                replay_applied: false,
+            },
+            owner,
+        ))
     }
 
     pub async fn recover_one_terminal_stats_write(
@@ -182,8 +256,28 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        self.recover_terminal_task(identity, apply, TerminalWriteMode::Exact(identity))
-            .await
+        let before = self.inspect_terminal_recovery(identity).await?;
+        match self
+            .recover_terminal_task(identity, apply, TerminalWriteMode::Exact(identity), before)
+            .await?
+        {
+            RecoveryAttempt::Observed(report) => Ok(report),
+            RecoveryAttempt::Verify { applied } => {
+                let mut after = self.inspect_terminal_recovery(identity).await?;
+                after.applied = applied;
+                Ok(after)
+            }
+        }
+    }
+
+    async fn inspect_terminal_window(
+        &self,
+        identities: &[TerminalRecoveryIdentity],
+    ) -> Result<std::collections::HashMap<Uuid, AnyRow>, AppError> {
+        let rows = self.terminal_inspection_rows(identities).await?;
+        rows.into_iter()
+            .map(|row| Ok((parse_uuid(row.try_get("request_id")?)?, row)))
+            .collect()
     }
 
     /// Walk successful, settled request candidates in a half-open creation window.
@@ -232,41 +326,62 @@ impl Database {
             .fetch_all(&self.pool)
             .await?;
         let mut report = TerminalRecoveryBatchReport::default();
-        for row in rows {
-            let identity = TerminalRecoveryIdentity {
-                request_id: parse_uuid(row.try_get("request_id")?)?,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
-                key_id: parse_uuid(row.try_get("key_id")?)?,
-                account_id: parse_uuid(row.try_get("account_id")?)?,
-                reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
-                created_at: row.try_get("created_at")?,
-            };
-            report.next = Some((identity.created_at, identity.request_id));
-            report.examined += 1;
-            let mode = if batch.events_only {
-                TerminalWriteMode::Worker
-            } else {
-                TerminalWriteMode::HistoricalStats
-            };
-            let result = match self
-                .recover_terminal_task(identity, batch.apply, mode)
-                .await
-            {
-                Ok(result) => result,
-                Err(AppError::Conflict(_)) => {
-                    report.conflicts += 1;
-                    continue;
+        let mode = if batch.events_only {
+            TerminalWriteMode::Worker
+        } else {
+            TerminalWriteMode::HistoricalStats
+        };
+        for window in rows.chunks(INSPECTION_WINDOW) {
+            let identities = window
+                .iter()
+                .map(|row| {
+                    Ok(TerminalRecoveryIdentity {
+                        request_id: parse_uuid(row.try_get("request_id")?)?,
+                        tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                        key_id: parse_uuid(row.try_get("key_id")?)?,
+                        account_id: parse_uuid(row.try_get("account_id")?)?,
+                        reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
+                        created_at: row.try_get("created_at")?,
+                    })
+                })
+                .collect::<Result<Vec<_>, AppError>>()?;
+            let before = self.inspect_terminal_window(&identities).await?;
+            let mut verify = Vec::new();
+            let mut outcomes = Vec::new();
+            for identity in identities {
+                report.next = Some((identity.created_at, identity.request_id));
+                report.examined += 1;
+                let result =
+                    match Self::decode_terminal_inspection(before.get(&identity.request_id)) {
+                        Ok((before, _)) => {
+                            self.recover_terminal_task(identity, batch.apply, mode, before)
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                match result {
+                    Ok(RecoveryAttempt::Verify { applied }) => {
+                        verify.push(identity);
+                        outcomes.push(applied);
+                    }
+                    Ok(RecoveryAttempt::Observed(current)) => {
+                        report.record(Ok(current), batch.events_only)?
+                    }
+                    Err(error) => report.record(Err(error), batch.events_only)?,
                 }
-                Err(error) => return Err(error),
-            };
-            let target = if batch.events_only {
-                "event_pending"
-            } else {
-                "eligible"
-            };
-            report.eligible += usize::from(result.applied || result.state == target);
-            report.applied += usize::from(result.applied);
-            report.events_pending += usize::from(result.state == "event_pending");
+            }
+            // The writer's return value, not a later observation of a receipt
+            // possibly published by another worker, determines applied count.
+            let after = self.inspect_terminal_window(&verify).await?;
+            for (identity, applied) in verify.into_iter().zip(outcomes) {
+                let result = Self::decode_terminal_inspection(after.get(&identity.request_id)).map(
+                    |(mut current, _)| {
+                        current.applied = applied;
+                        current
+                    },
+                );
+                report.record(result, batch.events_only)?;
+            }
         }
         Ok(report)
     }
@@ -276,19 +391,18 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
         mode: TerminalWriteMode,
-    ) -> Result<TerminalRecoveryReport, AppError> {
-        let before = self.inspect_terminal_recovery(identity).await?;
+        before: TerminalRecoveryReport,
+    ) -> Result<RecoveryAttempt, AppError> {
         let eligible = match mode {
             TerminalWriteMode::Exact(_) => matches!(before.state, "eligible" | "event_pending"),
             TerminalWriteMode::HistoricalStats => before.state == "eligible",
             TerminalWriteMode::Worker => before.state == "event_pending",
         };
         if !apply || !eligible {
-            return Ok(before);
+            return Ok(RecoveryAttempt::Observed(before));
         }
         let owner = Uuid::now_v7();
         let now = unix_millis();
-        let mut tx = self.begin_write_transaction().await?;
         let suffix = match self.backend {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
@@ -309,7 +423,7 @@ impl Database {
         let statement = format!(
             "UPDATE terminal_projection_outbox SET lease_owner=$7,lease_expires_at=$8,attempts=attempts+1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND account_id=$4 AND reservation_id=$5 AND created_at=$6 AND {stage} AND {eligibility}{suffix}) RETURNING request_id"
         );
-        let claimed = sqlx::query(sqlx::AssertSqlSafe(statement))
+        let claim = sqlx::query(sqlx::AssertSqlSafe(statement))
             .bind(identity.request_id.to_string())
             .bind(identity.tenant_id.to_string())
             .bind(identity.key_id.to_string())
@@ -318,30 +432,35 @@ impl Database {
             .bind(identity.created_at)
             .bind(owner.to_string())
             .bind(now.saturating_add(TERMINAL_CLAIM_TTL_MILLIS))
-            .bind(now)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
-        tx.commit().await?;
+            .bind(now);
+        // A single PostgreSQL UPDATE ... SKIP LOCKED is already atomic. Keep
+        // SQLite's immediate writer transaction and exact recovery unchanged.
+        let claimed = if matches!(self.backend, DatabaseBackend::PostgreSql)
+            && !matches!(mode, TerminalWriteMode::Exact(_))
+        {
+            !claim.fetch_all(&self.pool).await?.is_empty()
+        } else {
+            let mut tx = self.begin_write_transaction().await?;
+            let claimed = claim.fetch_optional(&mut *tx).await?.is_some();
+            tx.commit().await?;
+            claimed
+        };
         if !claimed {
             let mut current = self.inspect_terminal_recovery(identity).await?;
             if current.state == "eligible" {
                 current.state = "not_claimed";
             }
-            return Ok(current);
+            return Ok(RecoveryAttempt::Observed(current));
         }
         // Recheck current authoritative source after claiming, before the
         // original writer performs any account update.
-        let current = self.inspect_terminal_recovery(identity).await?;
+        let (current, claimed_owner) = self.inspect_terminal_with_owner(identity).await?;
         // A changed/pruned source is read-only. The original writer still
         // independently validates ownership and expiry in its transaction.
-        let owned = sqlx::query("SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 AND lease_owner=$2 AND lease_expires_at>$3 AND projected_at IS NULL")
-            .bind(identity.request_id.to_string()).bind(owner.to_string()).bind(unix_millis())
-            .fetch_optional(&self.pool).await?.is_some();
-        if current.state != "busy" || !owned {
+        if current.state != "busy" || claimed_owner != Some(owner.to_string()) {
             // No manual ACK or lease rewrite: the claimed lease expires after
             // the shared five-minute TTL if the source changed after claim.
-            return Ok(current);
+            return Ok(RecoveryAttempt::Observed(current));
         }
         let applied = self
             .write_terminal_stats_with_recovery(owner, identity.request_id, mode)
@@ -354,14 +473,11 @@ impl Database {
             && self
                 .write_claimed_terminal_stats_task(owner, identity.request_id)
                 .await?;
-        let mut after = self.inspect_terminal_recovery(identity).await?;
-        after.applied = applied;
-        after.replay_applied = replay_applied;
         if replay_applied {
             return Err(AppError::Conflict(
                 "terminal recovery replay applied twice".into(),
             ));
         }
-        Ok(after)
+        Ok(RecoveryAttempt::Verify { applied })
     }
 }
