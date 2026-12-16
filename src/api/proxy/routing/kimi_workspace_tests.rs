@@ -80,7 +80,6 @@ async fn native_kimi_chat_uses_its_prepaid_workspace_under_budget_contention() {
     let shape = native_chat_candidate_shape(Protocol::OpenAiChat, &mut request, &candidates)
         .unwrap()
         .unwrap();
-    let request = std::sync::Arc::new(request);
     assert_eq!(request["model"], "k3.1-pro");
     assert!(request.get("stream_options").is_none());
     assert_eq!(state.proxy_memory_budget.snapshot(), before);
@@ -113,6 +112,7 @@ async fn native_kimi_chat_uses_its_prepaid_workspace_under_budget_contention() {
     )
     .await
     .unwrap();
+    let request = std::sync::Arc::new(request);
     assert_eq!(request["model"], "k3.1-pro");
     assert!(request.get("stream_options").is_none());
     for model in ["k3.1-pro", "k3.1-pro(long \"escaped model\")"] {

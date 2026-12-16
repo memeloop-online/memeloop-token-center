@@ -802,6 +802,7 @@ mod tests {
                 ]}]
             }),
         ] {
+            let request = std::sync::Arc::new(request);
             let forwarded = forward_native_request(&route("openai-codex"), &request);
 
             assert_eq!(forwarded["input"], request["input"]);
