@@ -5485,6 +5485,43 @@ async fn exact_request_archive_case(
                 .unwrap();
             assert!(!db.project_exact_request_copy(&stale).await.unwrap());
         }
+        // Legacy workers could retire the bare object before projecting its
+        // conversation. Only the verified CAS copy remains at first empty.
+        let first_empty = if !services {
+            exact.expected_history_target = Some(crate::request_history::HistoryTargetIdentity {
+                database: "fixture".into(),
+                table: "request_history_v1".into(),
+                authority: Uuid::now_v7().to_string(),
+                schema_hash: "cd".repeat(32),
+            });
+            let target = crate::db::semantic_archive_binding::RequestCopyAuthority::Pinned {
+                activation_epoch: 1,
+            };
+            let marker = exact.receipt(Some((1, &"ab".repeat(32), &target))).unwrap();
+            archive
+                .delete_archive_staging_object(staging, &old)
+                .await
+                .unwrap();
+            assert!(!archive.source_object_exists(&old).await.unwrap());
+            let observed = unix_millis();
+            sqlx::query(
+                "UPDATE archive_staging_attempts SET historical_retirement=$1,
+                empty_observed_at=$2,next_cleanup_at=$3 WHERE attempt_id=$4",
+            )
+            .bind(&marker)
+            .bind(observed)
+            .bind(observed + 60000)
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let mut wrong_target = exact.clone();
+            wrong_target.expected_history_target = None;
+            assert!(!db.project_exact_request_copy(&wrong_target).await.unwrap());
+            Some((marker, observed, observed + 60000))
+        } else {
+            None
+        };
         if !services && matches!(db.backend, DatabaseBackend::PostgreSql) {
             let hints = ConversationHints {
                 session_id: Some("reviewed-first-attachment".into()),
@@ -5613,7 +5650,20 @@ async fn exact_request_archive_case(
                 .unwrap()
                 .is_none()
         );
-        assert!(archive.source_object_exists(&old).await.unwrap());
+        if let Some(expected) = first_empty {
+            let current: (String, i64, i64) = sqlx::query_as(
+                "SELECT historical_retirement,empty_observed_at,next_cleanup_at
+                 FROM archive_staging_attempts WHERE attempt_id=$1 AND state='cleanup_pending'",
+            )
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(current, expected);
+            assert!(!archive.source_object_exists(&old).await.unwrap());
+        } else {
+            assert!(archive.source_object_exists(&old).await.unwrap());
+        }
     }
     if services {
         let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();

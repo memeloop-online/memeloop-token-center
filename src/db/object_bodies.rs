@@ -819,6 +819,12 @@ impl Database {
         serde_json::from_str::<HistoricalStagingHold>(marker.strip_prefix("verified:")?)
             .ok()?
             .request_copy_v1
+            .filter(|ack| {
+                ack.revision > 0
+                    && ack.hash.len() == 64
+                    && ack.hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && ack.exact.expected_history_target.is_some()
+            })
     }
 
     /// Only the independently read native head authorizes a request-only hold.
@@ -897,10 +903,7 @@ impl Database {
             let Some(ack) = Self::request_copy_marker_ack(&previous) else {
                 return Ok(None);
             };
-            if ack.revision <= 0
-                || ack.revision >= revision
-                || ack.hash.len() != 64
-                || !ack.hash.bytes().all(|b| b.is_ascii_hexdigit())
+            if ack.revision >= revision
                 || ack.target != target
                 || previous != exact.receipt(Some((ack.revision, &ack.hash, &target)))?
             {
