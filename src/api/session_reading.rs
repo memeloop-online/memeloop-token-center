@@ -605,6 +605,7 @@ fn project_node(
     };
     let text_complete = text.is_some() && text == raw_text;
     let text_cursor = if SessionContextNode::readable(&node.role, &node.kind)
+        && node.content_chars.is_some()
         && (node.content.is_none() || raw_text.is_some())
     {
         Some(encode_cursor(
@@ -927,6 +928,10 @@ mod tests {
                 project_node(turn(role, Some(body.clone())), &original, true, b"pepper").unwrap();
             assert!(mismatch.text.is_none() && mismatch.text_cursor.is_none());
         }
+        let mut legacy = turn("assistant", None);
+        legacy.content_chars = None;
+        let unavailable = project_node(legacy, &original, true, b"pepper").unwrap();
+        assert!(unavailable.text.is_none() && unavailable.text_cursor.is_none());
         let large = project_node(turn("assistant", None), &original, true, b"pepper").unwrap();
         let token = large.text_cursor.unwrap();
         assert!(matches!(

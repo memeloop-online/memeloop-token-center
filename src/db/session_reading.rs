@@ -154,9 +154,19 @@ impl Database {
                 .ok_or_else(context_gap)?;
             let readable = SessionContextNode::readable(&role, &kind);
             let content_chars = if readable {
-                Some(super::object_bodies::body_reference_chars(
+                match super::object_bodies::body_reference_chars(
                     encoded.as_deref().ok_or_else(context_gap)?,
-                )?)
+                ) {
+                    Ok(chars) => Some(chars),
+                    // Older prefixes can share unconverted turns with a newly
+                    // archived request. Keep the node visible without exposing
+                    // legacy JSON or failing all other messages in this page.
+                    Err(AppError::Storage {
+                        code: "conversation_object_migration_required",
+                        ..
+                    }) if kind == "turn" => None,
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             };
@@ -470,6 +480,29 @@ mod tests {
             recovered.push_str(&chunk);
         }
         assert_eq!(recovered, expected);
+        sqlx::query(
+            "UPDATE semantic_atoms SET content_json=$1 WHERE tenant_id=$2 AND content_hash=$3",
+        )
+        .bind(canonical.to_string())
+        .bind(scope.tenant_id.to_string())
+        .bind(&node.atom)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        let legacy = database
+            .session_context_page(&scope, scope.leaf.as_deref())
+            .await
+            .unwrap();
+        assert!(legacy.nodes[0].content_chars.is_none() && legacy.nodes[0].content.is_none());
+        assert!(matches!(
+            database
+                .session_context_text(&scope, &node.hash, &node.atom, 0)
+                .await,
+            Err(AppError::Storage {
+                code: "conversation_object_migration_required",
+                ..
+            })
+        ));
         let foreign = SessionContextScope {
             tenant_id: Uuid::now_v7(),
             ..scope
