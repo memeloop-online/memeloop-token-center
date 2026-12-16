@@ -23,6 +23,17 @@ use super::{
     DatabaseReadinessStage,
 };
 
+pub(super) const ARCHIVE_SHAPE: &str = "SELECT attempt_id, owner_kind, purpose, state, lease_token, next_cleanup_at, backend_identity FROM archive_staging_attempts LIMIT 0";
+
+pub(super) fn require_archive_marker(applied: bool) -> Result<(), sqlx::Error> {
+    if !applied {
+        return Err(sqlx::Error::Protocol(
+            "archive staging schema migration v35 is not applied".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Database {
     #[cfg(test)]
     pub(crate) async fn prepare_staged_session_body_archive(
@@ -800,22 +811,16 @@ impl Database {
                 .fetch_optional(&mut *connection)
                 .await?
         };
-        if migration != Some(35) {
-            return Err(sqlx::Error::Protocol(
-                "archive staging schema migration v35 is not applied".into(),
-            ));
-        }
+        require_archive_marker(migration == Some(35))?;
         progress
             .enter(
                 DatabaseReadinessStage::ArchiveShape,
                 DatabaseReadinessPhase::Query,
             )
             .await;
-        sqlx::query(
-            "SELECT attempt_id, owner_kind, purpose, state, lease_token, next_cleanup_at, backend_identity FROM archive_staging_attempts LIMIT 0",
-        )
-        .fetch_optional(&mut *connection)
-        .await?;
+        sqlx::query(ARCHIVE_SHAPE)
+            .fetch_optional(&mut *connection)
+            .await?;
         Ok(())
     }
 }

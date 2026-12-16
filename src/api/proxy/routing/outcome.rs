@@ -60,24 +60,21 @@ pub(in crate::api::proxy) fn failover_disposition(
             FailoverDisposition::ConnectionNotDelivered
         }
         (Some(StatusCode::TOO_MANY_REQUESTS), None) => FailoverDisposition::RateLimitRejected,
-        (Some(status), None) if status.is_success() => match quota_failure {
-            Some(UpstreamFailureKind::RateLimitedUntil {
-                exhausted: true, ..
-            }) => FailoverDisposition::QuotaRejected,
-            Some(
-                UpstreamFailureKind::RateLimited | UpstreamFailureKind::RateLimitedUntil { .. },
-            ) => FailoverDisposition::RateLimitRejected,
-            _ => FailoverDisposition::Stop,
-        },
-        (Some(StatusCode::FORBIDDEN), None) => match quota_failure {
-            Some(UpstreamFailureKind::RateLimitedUntil {
-                exhausted: true, ..
-            }) => FailoverDisposition::QuotaRejected,
-            Some(
-                UpstreamFailureKind::RateLimited | UpstreamFailureKind::RateLimitedUntil { .. },
-            ) => FailoverDisposition::RateLimitRejected,
-            _ => FailoverDisposition::Stop,
-        },
+        (Some(StatusCode::FORBIDDEN), None) => quota_disposition(quota_failure),
+        _ => FailoverDisposition::Stop,
+    }
+}
+
+pub(in crate::api::proxy) fn quota_disposition(
+    quota_failure: Option<UpstreamFailureKind>,
+) -> FailoverDisposition {
+    match quota_failure {
+        Some(UpstreamFailureKind::RateLimitedUntil {
+            exhausted: true, ..
+        }) => FailoverDisposition::QuotaRejected,
+        Some(UpstreamFailureKind::RateLimited | UpstreamFailureKind::RateLimitedUntil { .. }) => {
+            FailoverDisposition::RateLimitRejected
+        }
         _ => FailoverDisposition::Stop,
     }
 }
@@ -188,8 +185,9 @@ mod tests {
         ] {
             assert_eq!(
                 failover_disposition(Some(StatusCode::OK), None, kind),
-                expected
+                FailoverDisposition::Stop
             );
+            assert_eq!(quota_disposition(kind), expected);
         }
     }
 

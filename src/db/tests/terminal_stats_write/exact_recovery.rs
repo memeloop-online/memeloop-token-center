@@ -589,6 +589,86 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
     assert!(db.can_drain_deferred_terminal_events());
     assert!(!db.should_defer_terminal_events());
     exact_contract(&db).await;
+    db.history_bootstrap_capture().await.unwrap();
+    db.history_activate_capture().await.unwrap();
+    let db = db
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
+        .unwrap();
+    let (key, _, request_id) = deferred_success(&db).await;
+    let created_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1")
+            .bind(request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    // Inspect the real backend at the end of native capture. The fact may be
+    // locked, but no other request should be queued behind our rollup writes.
+    sqlx::raw_sql(
+        "CREATE FUNCTION check_native_capture_locks() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+                      AND mode='RowExclusiveLock' AND granted
+                      AND relation IN ('usage_daily_aggregates'::regclass,
+                                       'request_daily_aggregates'::regclass,
+                                       'session_usage_totals'::regclass)) THEN
+             RAISE EXCEPTION 'rollups locked during native capture';
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER check_native_capture_locks BEFORE INSERT ON request_history_immutable_outbox
+         FOR EACH ROW WHEN (NEW.source='native') EXECUTE FUNCTION check_native_capture_locks()",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE session_archive_unlinked_requests IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // Isolate the point read: source journal triggers still intentionally
+    // inspect all namespaces for collisions during writes.
+    let mut reader = db.pool.begin().await.unwrap();
+    let identity = crate::request_history::HistoryIdentity {
+        source: "native".into(),
+        request_id,
+        tenant_id: key.tenant_id,
+        key_id: key.key_id,
+        created_at,
+    };
+    let view = tokio::time::timeout(
+        Duration::from_secs(5),
+        Database::history_original_view_in_transaction(&mut reader, &identity),
+    )
+    .await
+    .expect("native point read must not wait for unrelated archive tables")
+    .unwrap();
+    assert!(view.is_some());
+    reader.rollback().await.unwrap();
+    gate.rollback().await.unwrap();
+    let saved = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            from_created_at: created_at,
+            to_created_at: created_at + 1,
+            after: None,
+            limit: 1,
+            events_only: false,
+            apply: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.applied, 1);
+    let frozen: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_history_immutable_outbox o
+         JOIN request_history_export x ON x.revision=o.revision AND x.source=o.source AND x.request_id=o.request_id
+         WHERE o.source='native' AND o.request_id=$1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(frozen, 1);
     db.pool.close().await;
     isolated.cleanup().await;
 }

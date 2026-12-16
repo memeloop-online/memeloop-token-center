@@ -661,7 +661,7 @@ pub(super) async fn send_proxy_route(
                 result
                     .preoutput_quota
                     .as_ref()
-                    .and_then(|(_, evidence)| evidence.reset_at),
+                    .and_then(|quota| quota.evidence.reset_at),
             )
         } else {
             let (response, kind, evidence, rejected_before_execution) = if direct_admission {
