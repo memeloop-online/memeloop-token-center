@@ -162,7 +162,7 @@ async fn operator_api_enforces_authority_cas_redaction_and_explicit_unbind() {
         .create_service_token(
             CreateServiceTokenInput {
                 name: "operator".into(),
-                scopes: vec!["providers:write".into()],
+                scopes: vec!["providers:read".into(), "providers:write".into()],
                 tenant_external_id: None,
             },
             key,
@@ -174,13 +174,29 @@ async fn operator_api_enforces_authority_cas_redaction_and_explicit_unbind() {
         .create_service_token(
             CreateServiceTokenInput {
                 name: "scoped".into(),
-                scopes: vec!["providers:write".into()],
+                scopes: vec!["providers:read".into(), "providers:write".into()],
                 tenant_external_id: Some("managed-api".into()),
             },
             key,
         )
         .await
         .unwrap();
+    for (token, allowed) in [(&operator.token, true), (&scoped.token, false)] {
+        let response = api::router_for_role(state.clone(), RuntimeRole::Control)
+            .oneshot(
+                Request::get("/internal/v1/upstreams?tenant_external_id=managed-api")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed: Vec<Value> =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(listed[0]["can_bind_transport_group"], allowed);
+    }
     let collection = "/internal/v1/transport-proxy-groups";
     let input = json!({"tenant_external_id":"managed-api","name":"egress","members":[{"label":"primary","proxy_url":"socks5h://fixture-user:fixture-password@10.20.30.40:1080"}]});
     assert_eq!(

@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { Locator, Page } from 'playwright';
 import { liveRuntime } from '../support/runtime.js';
 import type { LiveWorld } from '../support/world.js';
-import { appPreferenceControls, openAppRoute, openUsageDimension } from '../../step_definitions/app-route.support.js';
+import { setAppPreference, openAppRoute, openUsageDimension } from '../../step_definitions/app-route.support.js';
 
 When('只读验收以中文暗色主题连接操作台', async function (this: LiveWorld) {
   const page = this.requirePage();
@@ -51,8 +51,8 @@ Then('中文请求数按万或亿显示并保留精确值', async function (this
 
 When('只读验收切换为英文亮色主题', async function (this: LiveWorld) {
   const page = this.requirePage();
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to light theme', exact: true }).click();
+  await setAppPreference(page, 'en');
+  await setAppPreference(page, 'light');
 });
 
 Then('英文请求数使用三位分隔且主题色正确', async function (this: LiveWorld) {

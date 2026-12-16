@@ -641,8 +641,10 @@ pub(super) async fn send_proxy_route(
         let direct_429 = status == StatusCode::TOO_MANY_REQUESTS
             && (replayable_codex
                 || result.admission_authority == Some(SupplierAdmissionAuthority::DirectDeepSeek));
+        let direct_admission =
+            direct_429 || (replayable_codex && codex::quota::capacity_status(status));
         let preoutput = replayable_codex && result.preoutput_replay_proven;
-        if !kimi && !direct_429 && !preoutput {
+        if !kimi && !direct_admission && !preoutput {
             return Ok(result);
         }
         let retry_at =
@@ -659,10 +661,10 @@ pub(super) async fn send_proxy_route(
                 result
                     .preoutput_quota
                     .as_ref()
-                    .and_then(|(_, evidence)| evidence.reset_at),
+                    .and_then(|quota| quota.evidence.reset_at),
             )
         } else {
-            let (response, kind, evidence, rejected_before_execution) = if direct_429 {
+            let (response, kind, evidence, rejected_before_execution) = if direct_admission {
                 codex::quota::inspect_direct_admission(result.response, replayable_codex).await
             } else {
                 let policy = concurrency_policy_for_account(state, &route.route);
@@ -671,7 +673,9 @@ pub(super) async fn send_proxy_route(
             };
             result.response = response;
             let reset_at = evidence.reset_at;
-            result.rejection_quota = Some((kind, evidence));
+            if kimi || direct_429 {
+                result.rejection_quota = Some((kind, evidence));
+            }
             if !rejected_before_execution {
                 return Ok(result);
             }

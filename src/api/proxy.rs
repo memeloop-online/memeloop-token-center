@@ -875,39 +875,29 @@ async fn execute_component_primary(
     .await
 }
 
-pub(super) async fn proxy(
+pub(super) fn proxy(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
     protocol: Protocol,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
-) -> Result<Response, AppError> {
-    let key = authenticate_downstream(&headers, &state).await?;
-    proxy_with_identity_and_conversation_spool(
-        state, headers, body, protocol, key, None, None, memory, None,
-    )
-    .await
+) -> impl std::future::Future<Output = Result<Response, AppError>> {
+    proxy_gateway_request(state, headers, body, memory, None, protocol)
 }
 
-pub(super) async fn proxy_spooled_responses(
+pub(super) async fn proxy_gateway_request(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
-    spool: std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>,
+    spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
     protocol: Protocol,
 ) -> Result<Response, AppError> {
-    let key = authenticate_downstream(&headers, &state).await?;
+    // Revalidate after upload, but do not keep the SQLx authentication
+    // frame in every handler waiting for policy, routing or delivery.
+    let key = Box::pin(authenticate_downstream(&headers, &state)).await?;
     proxy_with_identity_and_conversation_spool(
-        state,
-        headers,
-        body,
-        protocol,
-        key,
-        None,
-        None,
-        memory,
-        Some(spool),
+        state, headers, body, protocol, key, None, None, memory, spool,
     )
     .await
 }
@@ -1269,14 +1259,14 @@ async fn route_parsed_request(
             crate::gateway_body::memory::CAPTURE_MEMORY_WEIGHT,
         );
         body = Bytes::new();
-        request_json = request_source::parse_normalized(
+        request_json = Box::pin(request_source::parse_normalized(
             std::mem::take(&mut request_json),
             &state,
             request_id,
             memory.clone(),
             required_bytes,
             required_nodes,
-        )
+        ))
         .await?;
     }
     let mut strategy_candidates =
@@ -1314,7 +1304,7 @@ async fn route_parsed_request(
     if let Some(mut candidates) = strategy_candidates {
         let strategy =
             proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
-        crate::group_routing::prepare(
+        Box::pin(crate::group_routing::prepare(
             &mut state,
             key.tenant_id,
             selection_seed,
@@ -1329,7 +1319,7 @@ async fn route_parsed_request(
                     protocol: protocol.name(),
                 }
             }),
-        )
+        ))
         .await?;
         strategy.finish("completed", None, None);
         if state.group_routing.is_some() {
@@ -1565,7 +1555,7 @@ async fn route_parsed_request(
         state
             .metrics
             .record_proxy_memory_rejection(crate::metrics::ProxyMemoryRejectionStage::Retained);
-        let mut response = finish_buffered_request(
+        let mut response = Box::pin(finish_buffered_request(
             &buffered_request,
             StatusCode::SERVICE_UNAVAILABLE,
             Bytes::from_static(
@@ -1577,7 +1567,7 @@ async fn route_parsed_request(
                 crate::model::RequestUsageBasis::NotObserved,
             ),
             Some("proxy_memory_capacity".to_owned()),
-        )
+        ))
         .await?;
         response
             .headers_mut()
@@ -1606,7 +1596,7 @@ async fn route_parsed_request(
     } = route_plan;
     if primary.is_component() {
         drop(request_json);
-        return execute_component_primary(
+        return Box::pin(execute_component_primary(
             buffered_request,
             cancellation,
             &key,
@@ -1614,7 +1604,7 @@ async fn route_parsed_request(
             primary,
             request_body_length,
             recovery_wait_deadline,
-        )
+        ))
         .await;
     }
     dispatch_admitted_proxy_request(
@@ -1699,6 +1689,7 @@ fn dispatch_admitted_proxy_request<'a>(
         let (
             mut active_route,
             upstream,
+            deferred_replay,
             upstream_activity,
             mut codex_retry,
             sse_framing_limits,
@@ -1892,6 +1883,7 @@ fn dispatch_admitted_proxy_request<'a>(
             if result.is_ok() {
                 cancellation.response_headers_received();
             }
+            let mut stream_rejected = false;
             let (result, rate_limit) = match result {
                 Ok(mut result)
                     if result.response.status() == StatusCode::FORBIDDEN
@@ -1944,15 +1936,16 @@ fn dispatch_admitted_proxy_request<'a>(
                 }
                 Ok(mut result) if result.response.status().is_success() => {
                     let observed_at = unix_millis();
-                    let kind = result.preoutput_quota.take().map(|(kind, evidence)| {
+                    let kind = result.preoutput_quota.take().map(|quota| {
+                        stream_rejected = quota.rejected_before_execution;
                         publish_supplier_quota(
                             state,
                             &active_route.route,
                             request_id,
                             observed_at,
-                            evidence,
+                            quota.evidence,
                         );
-                        kind
+                        quota.kind
                     });
                     (Ok(result), kind)
                 }
@@ -2082,6 +2075,8 @@ fn dispatch_admitted_proxy_request<'a>(
                 routing::outcome::FailoverDisposition::Stop
             } else if model_rejected {
                 routing::outcome::FailoverDisposition::ModelRejected
+            } else if stream_rejected {
+                routing::outcome::quota_disposition(rate_limit)
             } else {
                 routing::failover_disposition(
                     result.as_ref().ok().map(|result| result.response.status()),
@@ -2155,14 +2150,17 @@ fn dispatch_admitted_proxy_request<'a>(
                 continue;
             }
             match result {
-                Ok(result) => {
-                    if let Some(selection) = &result.egress_selection {
+                Ok(mut result) => {
+                    if let Some(replay) = &mut result.deferred_replay {
+                        replay.hold_selection(result.egress_selection.take());
+                    } else if let Some(selection) = &result.egress_selection {
                         selection.select();
                     }
                     note_in_flight_stage(&buffered_request, "upstream_response_body");
                     break (
                         active_route,
                         result.response,
+                        result.deferred_replay,
                         result.upstream_activity,
                         result.codex_retry,
                         result.sse_framing_limits,
@@ -2525,6 +2523,7 @@ fn dispatch_admitted_proxy_request<'a>(
         streaming::stream_response(streaming::StreamingResponse {
             state,
             upstream,
+            deferred_replay: deferred_replay.map(|replay| (replay, preexecution_recovery)),
             status,
             content_type,
             is_sse,

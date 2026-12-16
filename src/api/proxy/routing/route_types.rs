@@ -179,6 +179,7 @@ pub(in crate::api::proxy) enum ProxySendError {
 }
 
 pub(in crate::api::proxy) struct ProxyRouteResponse {
+    pub(in crate::api::proxy) deferred_replay: Option<Box<super::codex::DeferredReplay>>,
     pub(in crate::api::proxy) admission_authority:
         Option<super::capacity::SupplierAdmissionAuthority>,
     pub(in crate::api::proxy) codex_transient_bad_request: bool,
@@ -188,10 +189,7 @@ pub(in crate::api::proxy) struct ProxyRouteResponse {
         crate::db::UpstreamFailureKind,
         crate::db::SupplierQuotaEvidence,
     )>,
-    pub(in crate::api::proxy) preoutput_quota: Option<(
-        crate::db::UpstreamFailureKind,
-        crate::db::SupplierQuotaEvidence,
-    )>,
+    pub(in crate::api::proxy) preoutput_quota: Option<super::codex::quota::StreamQuota>,
     pub(in crate::api::proxy) egress_selection: Option<super::codex::egress::FinalSelection>,
     pub(in crate::api::proxy) response: UpstreamResponse,
     pub(in crate::api::proxy) upstream_activity: crate::metrics::ActivityGuard,

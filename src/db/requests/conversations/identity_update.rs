@@ -37,7 +37,7 @@ impl Database {
             )
             .await?
             {
-                return Err(ConversationContentError::StatsWriterBusy);
+                return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
             }
             let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 " FOR UPDATE"
@@ -410,6 +410,7 @@ impl Database {
             },
             None,
             Some(prepared_paths),
+            false,
         )
         .await?;
         Ok(())

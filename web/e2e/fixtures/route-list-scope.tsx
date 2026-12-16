@@ -8,6 +8,8 @@ import { RoutesPage } from '../../src/operator/pages/ManagementPages';
 import '../../src/styles.css';
 import '../../src/theme.css';
 import '../../src/operator/operator.css';
+import '../../src/styles/request-table.css';
+import '../../src/styles/request-surfaces.css';
 
 declare global { interface Window {
   routeListWrites: number;

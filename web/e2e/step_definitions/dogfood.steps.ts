@@ -5,7 +5,7 @@ import type { Locator, Page } from 'playwright';
 import { baseURL, eventually, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
 
-import { appPreferenceControls, openAppRoute, openUsageDimension } from './app-route.support.js';
+import { setAppPreference, openAppRoute, openUsageDimension } from './app-route.support.js';
 import { openScopedSettings, signOutOperator } from './dogfood.support.js';
 import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
 
@@ -18,11 +18,11 @@ When('管理员和下游用户验证凭据记忆与手动清空', async function
   const seed = runtime.requireSeed();
   await connectOperator(this, 'dark');
   await assertNoCount(page.locator('form.operator-credential'));
-  await assertVisible(page.getByRole('button', { name: '退出登录', exact: true }));
+  await page.locator('.app-sidebar .app-account').waitFor({ state: 'attached' });
   this.expectSessionReadCancellation();
   await page.reload();
   await assertNoCount(page.locator('form.operator-credential'));
-  await assertVisible(page.getByRole('button', { name: '退出登录', exact: true }));
+  await page.locator('.app-sidebar .app-account').waitFor({ state: 'attached' });
   await assertOperatorTenantScope(page, tenant, 'hidden');
 
   await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 375, height: 812 } });
@@ -96,9 +96,17 @@ Then('管理员可以重命名凭据并查看当前限制状态', async function
   const resource = page.locator('.managed-resource').filter({ has: page.locator(`b[title*="${seed.clientKeyId}"]`) });
   await assertContains(resource, 'Browser E2E credential');
 
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
-  const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+  const openCredentialEditor = async () => {
+    await resource.getByRole('button', { name: '更多操作', exact: true }).click();
+    await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+    const editor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+    // Saving an alias disables the editor and cancels any pending credential read.
+    const original = editor.getByRole('textbox', { name: '凭据原值', exact: true, disabled: false });
+    await assertVisible(original);
+    assert.ok((await original.inputValue()) === seed.clientCredential, 'credential editor loaded the seeded value');
+    return editor;
+  };
+  const editor = await openCredentialEditor();
   await editor.getByRole('textbox', { name: '凭据别名', exact: true }).fill('Browser E2E renamed credential');
   const renameResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/alias`) &&
@@ -127,9 +135,7 @@ Then('管理员可以重命名凭据并查看当前限制状态', async function
   await assertContains(page.locator('.credential-active-editor'), '每日额度');
 
   await page.locator('.create-journey [data-workspace-toggle]').click();
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
-  const restoreEditor = page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
+  const restoreEditor = await openCredentialEditor();
   await restoreEditor.getByRole('textbox', { name: '凭据别名', exact: true }).fill('Browser E2E credential');
   const restoreResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/alias`) &&
@@ -160,10 +166,10 @@ Then('插件配置由 Schema 渲染并可保存租户覆盖', async function (th
 
 When('管理员切换为亮色英文界面和手机视口', async function (this: DogfoodWorld) {
   const page = this.requirePage();
-  await appPreferenceControls(page).getByRole('button', { name: '切换到亮色主题' }).click();
+  await setAppPreference(page, 'light');
   await assertAttribute(page.locator('html'), 'data-theme', 'light');
   await assertAttribute(page.locator('meta[name="theme-color"]'), 'content', '#f4f7f5');
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await page.setViewportSize({ width: 375, height: 812 });
 });
@@ -400,14 +406,14 @@ Then('真实上游 UUID 和清除过滤保持可用且中英文亮暗主题无�
   await assertContains(upstreamPanel, seed.upstreamName);
   await assertContains(upstreamPanel, '未分配上游');
 
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await openUsageDimension(page, 'Upstream accounts');
   await assertVisible(page.locator('.usage-filter-link').filter({ hasText: 'Unassigned' }));
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to light theme' }).click();
+  await setAppPreference(page, 'light');
   await assertAttribute(page.locator('html'), 'data-theme', 'light');
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to dark theme' }).click();
+  await setAppPreference(page, 'dark');
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
   await assertNoHorizontalOverflow(page);
   this.assertNoBrowserFailures();
@@ -434,6 +440,7 @@ Then('趋势下钻使用 UTC 毫秒完整闭区间', async function (this: Dogfo
   assert.equal(to - from, 3_600_000 - 1, 'hour drilldown must include the complete final millisecond');
 
   await page.getByRole('tab', { name: '总览', exact: true }).click();
+  await assertUsageTotalTokens(page, response);
 });
 
 Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', async function (this: DogfoodWorld) {
@@ -441,13 +448,16 @@ Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', as
   await page.route('**/internal/v1/usage-analysis?**', async (route) => {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(localizationUsageFixture()) });
   });
+  const overview = page.waitForResponse(response => response.url().includes('/internal/v1/usage-analysis?')
+    && new URL(response.url()).searchParams.get('projection') === 'overview');
   await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await assertUsageTotalTokens(page, await overview);
   const exactMetric = (label: string) => metric(page, label).locator('.metric-exact');
   await assertExactText(metric(page, '总词元'), '1万亿');
-  await assertAttribute(exactMetric('总词元'), 'title', '1,000,100,111,227');
+  await assertAttribute(exactMetric('总词元'), 'title', '1,000,100,111,300');
   await assertExactText(metric(page, '生成计费单位'), '1.23万');
   await assertAttribute(exactMetric('生成计费单位'), 'title', '12,345');
-  await assertExactText(metric(page, '缓存词元'), '0');
+  await assertExactText(metric(page, '缓存词元'), '73');
   const costs = page.locator('.usage-cost-lines');
   await assertContains(costs, '¥2.5');
   await assertContains(costs, 'US$1.25');
@@ -466,7 +476,7 @@ Then('中文指标显示万、亿、万亿、USD 与 CNY 并保留精确值', as
 
 When('管理员将请求统计切换为英文', async function (this: DogfoodWorld) {
   const page = this.requirePage();
-  await appPreferenceControls(page).getByRole('button', { name: 'English', exact: true }).click();
+  await setAppPreference(page, 'en');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await assertVisible(page.locator('.app-navigation a[href="/usage"]'));
   await page.getByRole('tab', { name: 'Overview', exact: true }).click();
@@ -476,15 +486,15 @@ Then('英文大数使用紧凑 K、M、B 或 T 且 tooltip 保留精确值并可
   const page = this.requirePage();
   const exactMetric = (label: string) => metric(page, label).locator('.metric-exact');
   await assertExactText(metric(page, 'Total tokens'), '1T');
-  await assertAttribute(exactMetric('Total tokens'), 'title', '1,000,100,111,227');
+  await assertAttribute(exactMetric('Total tokens'), 'title', '1,000,100,111,300');
   await assertExactText(metric(page, 'Generation billing units'), '12.35K');
   await assertAttribute(exactMetric('Generation billing units'), 'title', '12,345');
-  await assertExactText(metric(page, 'Cached tokens'), '0');
+  await assertExactText(metric(page, 'Cached tokens'), '73');
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to light theme' }).click();
+  await setAppPreference(page, 'light');
   await assertAttribute(page.locator('html'), 'data-theme', 'light');
   await assertAttribute(page.locator('meta[name="theme-color"]'), 'content', '#f4f7f5');
-  await appPreferenceControls(page).getByRole('button', { name: 'Switch to dark theme' }).click();
+  await setAppPreference(page, 'dark');
   await assertAttribute(page.locator('html'), 'data-theme', 'dark');
   await assertAttribute(page.locator('meta[name="theme-color"]'), 'content', '#071014');
 });

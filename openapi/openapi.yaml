@@ -10638,6 +10638,7 @@ components:
         proxy_label: { type: [string, 'null'], description: Server-generated generic label without host, port, username, or password. }
         proxy_fingerprint: { type: [string, 'null'], pattern: '^proxy_[0-9a-f]{16}$', description: Pepper-keyed non-reversible comparison fingerprint. }
         can_update_transport_proxy: { type: boolean, description: True only for a global operator viewing a current OAuth or proxied API-key credential supported by the explicit transport operation. }
+        can_bind_transport_group: { type: boolean, description: Listed accounts only. True when the global operator has providers:write and the current credential and provider support managed transport groups. }
         import_source_identity_hash: { type: [string, 'null'], pattern: '^[0-9a-f]{64}$', description: Opaque operator-HMAC provenance for a native OAuth import; null for other accounts. }
         import_source_document_sha256: { type: [string, 'null'], pattern: '^[0-9a-f]{64}$', description: Canonical source-document digest for a native OAuth import; null for other accounts. }
         can_refresh: { type: boolean, description: Managed OAuth refresh is available for the active generation. }

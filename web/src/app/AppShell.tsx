@@ -66,6 +66,7 @@ function navigation(surface: AppSurface, locale: Locale, pluginNavigation: Plugi
   if (surface === 'portal') return [
     { id: 'workspace', label: label(locale, 'workspace'), items: [item('overview'), item('requests'), item('sessions'), item('usage')] },
     { id: 'creation', label: label(locale, 'creation'), items: [item('generations'), item('generate', 'generate', true)] },
+    { id: 'system', label: label(locale, 'system'), items: [item('system-settings', 'settings')] },
   ];
   const identity: NavigationItem = { ...item('tenants'), route: identityEntry(allowedRoutes) };
   const sections: NavigationSection[] = [
@@ -127,11 +128,10 @@ export function AppShell(props: AppShellProps) {
 }
 
 function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes, account }: AppShellProps) {
-  const { locale, setLocale, t } = useI18n();
+  const { locale, t, theme } = useI18n();
   const guardedNavigation = useGuardedNavigation();
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('mtc-sidebar-collapsed') === 'true');
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
   const navigationSections = navigation(surface, locale, pluginNavigation, allowedRoutes);
   const navigationItems = navigationSections.flatMap((section) => section.items);
   const navRefs = useRef<Array<HTMLAnchorElement | null>>([]);
@@ -142,7 +142,7 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   const previousRoute = useRef(route);
   const navigationRoute = surface === 'operator' && route === 'service-credentials'
     ? identityEntry(allowedRoutes) : surface === 'operator' && route === 'generations' ? 'requests' : route;
-  const activeLabel = navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
+  const activeLabel = route === 'identity' ? identityCopy(locale).title : navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
   const routeErrorCopy: RouteErrorCopy = {
     eyebrow: label(locale, 'errorEyebrow'),
     title: label(locale, 'errorTitle'),
@@ -153,7 +153,6 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem('mtc-theme', theme);
     document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#f4f7f5' : '#071014');
   }, [theme]);
   useEffect(() => {
@@ -221,8 +220,6 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     localStorage.setItem('mtc-sidebar-collapsed', String(!current));
     return !current;
   });
-  const changeTheme = () => setTheme((current) => current === 'dark' ? 'light' : 'dark');
-  const changeLocale = () => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN');
   const navigate = (nextRoute: AppRouteKey) => {
     if (nextRoute === route) { setMobileOpen(false); return; }
     void guardedNavigation(() => {
@@ -286,21 +283,18 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
           <span>{docsLabel}</span>
         </a>
       </nav>
-      <div className="app-sidebar-footer" aria-label={label(locale, 'appearance')}>
-        <button type="button" onClick={changeTheme} aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')} title={theme === 'dark' ? t('theme.light') : t('theme.dark')}><span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span><b>{theme === 'dark' ? t('theme.light') : t('theme.dark')}</b></button>
-        <button type="button" onClick={changeLocale} aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')} title={locale === 'zh-CN' ? t('language.en') : t('language.zh')}><span aria-hidden="true">{locale === 'zh-CN' ? 'EN' : '中'}</span><b>{locale === 'zh-CN' ? t('language.en') : t('language.zh')}</b></button>
-        <button className="app-sidebar-collapse" type="button" aria-expanded={!collapsed} onClick={changeCollapsed} aria-label={collapsed ? label(locale, 'expand') : label(locale, 'collapse')} title={collapsed ? label(locale, 'expand') : label(locale, 'collapse')}><span aria-hidden="true">{collapsed ? '›' : '‹'}</span><b>{collapsed ? label(locale, 'expand') : label(locale, 'collapse')}</b></button>
-      </div>
-      {account}
+      {account && <a className="app-account" href={appHref(surface, 'identity')} aria-current={route === 'identity' ? 'page' : undefined}
+        onClick={event => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          navigate('identity');
+        }}>{account}</a>}
     </aside>
     <div className="app-stage">
       <header className="app-context-bar">
+        <button className="app-sidebar-collapse" type="button" aria-expanded={!collapsed} onClick={changeCollapsed} aria-label={collapsed ? label(locale, 'expand') : label(locale, 'collapse')} title={collapsed ? label(locale, 'expand') : label(locale, 'collapse')}><span aria-hidden="true">{collapsed ? '›' : '‹'}</span></button>
         <button className="app-mobile-menu" ref={mobileMenuRef} type="button" aria-controls="app-sidebar" aria-expanded={mobileOpen} aria-label={mobileOpen ? label(locale, 'close') : label(locale, 'menu')} onClick={() => setMobileOpen((current) => !current)}><span aria-hidden="true">{mobileOpen ? '×' : '☰'}</span></button>
         <div className="app-breadcrumb"><small>{label(locale, surface)}</small><strong>{activeLabel}</strong></div>
-        <div className="app-mobile-preferences">
-          <button type="button" onClick={changeTheme} aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')}>{theme === 'dark' ? '☀' : '☾'}</button>
-          <button type="button" onClick={changeLocale} aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')}>{locale === 'zh-CN' ? 'EN' : '中'}</button>
-        </div>
       </header>
       <p className="app-route-announcement" aria-live="polite" aria-atomic="true">{activeLabel}</p>
       <main className="app-main-content" id="app-main-content" tabIndex={-1} data-surface={surface} data-route={route}>

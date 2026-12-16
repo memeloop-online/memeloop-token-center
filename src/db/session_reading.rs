@@ -31,6 +31,47 @@ pub(crate) struct SessionContextPage {
     pub next_head: Option<String>,
 }
 
+impl SessionContextNode {
+    pub(crate) fn readable(role: &str, kind: &str) -> bool {
+        matches!(role, "user" | "assistant") && matches!(kind, "turn" | "message" | "agent_message")
+    }
+
+    /// Canonical turns and legacy messages have different part discriminators.
+    /// Never interpret tool, reasoning or media payloads as visible text.
+    pub(crate) fn message_text(role: &str, kind: &str, value: &Value) -> Option<String> {
+        if !Self::readable(role, kind) {
+            return None;
+        }
+        let parts = if kind == "turn" {
+            if value.get("role")?.as_str()? != role {
+                return None;
+            }
+            value.get("parts")?.as_array()?
+        } else {
+            let content = value.get("content")?;
+            if let Some(text) = content.as_str() {
+                return Some(text.to_owned());
+            }
+            content.as_array()?
+        };
+        let mut text = None::<String>;
+        for part in parts {
+            let visible = if kind == "turn" {
+                part.get("kind").and_then(Value::as_str) == Some("text")
+            } else {
+                matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                )
+            };
+            if visible && let Some(value) = part.get("text").and_then(Value::as_str) {
+                text.get_or_insert_default().push_str(value);
+            }
+        }
+        text
+    }
+}
+
 impl Database {
     /// Authorize using retained tenant-scoped observations, including those
     /// whose credential has since been retired. Caller authentication is still
@@ -111,12 +152,21 @@ impl Database {
             let kind: String = row
                 .try_get::<Option<String>, _>("kind")?
                 .ok_or_else(context_gap)?;
-            let readable = matches!(role.as_str(), "user" | "assistant")
-                && matches!(kind.as_str(), "message" | "agent_message");
+            let readable = SessionContextNode::readable(&role, &kind);
             let content_chars = if readable {
-                Some(super::object_bodies::body_reference_chars(
+                match super::object_bodies::body_reference_chars(
                     encoded.as_deref().ok_or_else(context_gap)?,
-                )?)
+                ) {
+                    Ok(chars) => Some(chars),
+                    // Older prefixes can share unconverted turns with a newly
+                    // archived request. Keep the node visible without exposing
+                    // legacy JSON or failing all other messages in this page.
+                    Err(AppError::Storage {
+                        code: "conversation_object_migration_required",
+                        ..
+                    }) if kind == "turn" => None,
+                    Err(error) => return Err(error),
+                }
             } else {
                 None
             };
@@ -201,11 +251,11 @@ impl Database {
             return Err(AppError::BadRequest("invalid context text offset".into()));
         }
         let row = sqlx::query(
-            "SELECT a.content_json \
+            "SELECT a.content_json, a.role, a.kind \
              FROM context_nodes n JOIN semantic_atoms a \
              ON a.tenant_id = n.tenant_id AND a.content_hash = n.atom_hash \
              WHERE n.tenant_id = $1 AND n.node_hash = $2 AND n.atom_hash = $3 \
-               AND a.role IN ('user', 'assistant') AND a.kind IN ('message', 'agent_message')",
+               AND a.role IN ('user', 'assistant') AND a.kind IN ('message', 'agent_message', 'turn')",
         )
         .bind(scope.tenant_id.to_string())
         .bind(node)
@@ -216,20 +266,9 @@ impl Database {
         let encoded: String = row.try_get("content_json")?;
         let body = self.read_body_reference(scope.tenant_id, &encoded).await?;
         let document: Value = serde_json::from_str(&body).map_err(|_| context_gap())?;
-        let text = match document.get("content") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Array(parts)) => parts
-                .iter()
-                .filter(|part| {
-                    matches!(
-                        part.get("type").and_then(Value::as_str),
-                        Some("text" | "input_text" | "output_text")
-                    )
-                })
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<String>(),
-            _ => String::new(),
-        };
+        let role: String = row.try_get("role")?;
+        let kind: String = row.try_get("kind")?;
+        let text = SessionContextNode::message_text(&role, &kind, &document).unwrap_or_default();
         super::object_bodies::text_slice(&text, offset, CONTEXT_CONTENT_CHARS)
     }
 }
@@ -409,6 +448,68 @@ mod tests {
         assert!(
             database
                 .session_context_text(&scope, &node.hash, "wrong-atom", 0)
+                .await
+                .is_err()
+        );
+
+        let canonical = json!({"role":"user","parts":[
+            {"kind":"text","text":text},
+            {"kind":"tool_call","text":"hidden-tool"},
+            {"kind":"text","text":"最后一段"}
+        ]});
+        let reference = database
+            .store_body_reference(scope.tenant_id, canonical.to_string())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE semantic_atoms SET kind='turn', content_json=$1 WHERE tenant_id=$2 AND content_hash=$3")
+            .bind(reference).bind(scope.tenant_id.to_string()).bind(&node.atom)
+            .execute(&database.pool).await.unwrap();
+        let page = database
+            .session_context_page(&scope, scope.leaf.as_deref())
+            .await
+            .unwrap();
+        assert!(page.nodes[0].content.is_none());
+        assert!(page.nodes[0].content_chars.unwrap() > CONTEXT_INLINE_CHARS);
+        let mut recovered = String::new();
+        for offset in (0..expected.chars().count()).step_by(CONTEXT_CONTENT_CHARS as usize) {
+            let (chunk, total) = database
+                .session_context_text(&scope, &node.hash, &node.atom, offset as i64)
+                .await
+                .unwrap();
+            assert_eq!(total, expected.chars().count() as i64);
+            recovered.push_str(&chunk);
+        }
+        assert_eq!(recovered, expected);
+        sqlx::query(
+            "UPDATE semantic_atoms SET content_json=$1 WHERE tenant_id=$2 AND content_hash=$3",
+        )
+        .bind(canonical.to_string())
+        .bind(scope.tenant_id.to_string())
+        .bind(&node.atom)
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        let legacy = database
+            .session_context_page(&scope, scope.leaf.as_deref())
+            .await
+            .unwrap();
+        assert!(legacy.nodes[0].content_chars.is_none() && legacy.nodes[0].content.is_none());
+        assert!(matches!(
+            database
+                .session_context_text(&scope, &node.hash, &node.atom, 0)
+                .await,
+            Err(AppError::Storage {
+                code: "conversation_object_migration_required",
+                ..
+            })
+        ));
+        let foreign = SessionContextScope {
+            tenant_id: Uuid::now_v7(),
+            ..scope
+        };
+        assert!(
+            database
+                .session_context_text(&foreign, &node.hash, &node.atom, 0)
                 .await
                 .is_err()
         );

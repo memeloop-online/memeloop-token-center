@@ -9,6 +9,7 @@ const labels: Record<SelfPortalRoute, string> = {
   usage: 'usage.title',
   generations: 'self.generations',
   generate: 'self.createGeneration',
+  'system-settings': 'nav.settings',
 };
 
 export function SelfPortalNavigation({ activeRoute, onNavigate }: {

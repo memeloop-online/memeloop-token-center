@@ -1,6 +1,6 @@
 ARG NODE_IMAGE=node:24.18.0-bookworm-slim@sha256:6f7b03f7c2c8e2e784dcf9295400527b9b1270fd37b7e9a7285cf83b6951452d
 ARG RUST_IMAGE=rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
-ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
+ARG GO_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 ARG RUNTIME_IMAGE=gcr.io/distroless/base-nossl-debian13:nonroot
 
 FROM ${GO_IMAGE} AS cosign-builder
@@ -8,25 +8,24 @@ FROM ${GO_IMAGE} AS cosign-builder
 # against the public Go checksum database before compiling the reviewed graph.
 ADD --checksum=sha256:04215e967f12c2388c9179b0f18097626a4f1d370cf315f404bebe16218f4cb1 \
     https://api.github.com/repos/sigstore/cosign/tarball/0e48502cf5ef34e2e60bbd3617aa19945712f705 /tmp/cosign.tar.gz
-RUN mkdir -p /build/cosign /tmp/module-auth \
+RUN mkdir -p /build/cosign \
     && tar -xzf /tmp/cosign.tar.gz -C /build/cosign --strip-components=1
 COPY packaging/cosign/v3.1.4-xnet-security.patch /tmp/cosign-security.patch
 WORKDIR /build/cosign
 RUN git apply --unidiff-zero --check /tmp/cosign-security.patch \
     && git apply --unidiff-zero /tmp/cosign-security.patch \
-    && cd /tmp/module-auth \
-    && GOWORK=off GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go mod download -json golang.org/x/net@v0.62.0 \
-    && cd /build/cosign \
     && go mod edit -require=github.com/klauspost/compress@v1.20.2 \
     && GOWORK=off GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go mod download github.com/klauspost/compress \
+      golang.org/x/crypto golang.org/x/mod golang.org/x/net golang.org/x/sync \
+      golang.org/x/sys golang.org/x/term golang.org/x/text golang.org/x/tools \
     && CGO_ENABLED=0 go build -mod=readonly -trimpath -tags=netgo,osusergo \
-      -ldflags '-buildid= -X sigs.k8s.io/release-utils/version.gitVersion=v3.1.4-mtc.2 -X sigs.k8s.io/release-utils/version.gitCommit=0e48502cf5ef34e2e60bbd3617aa19945712f705 -X sigs.k8s.io/release-utils/version.gitTreeState=modified' \
+      -ldflags '-buildid= -X sigs.k8s.io/release-utils/version.gitVersion=v3.1.4-mtc.3 -X sigs.k8s.io/release-utils/version.gitCommit=0e48502cf5ef34e2e60bbd3617aa19945712f705 -X sigs.k8s.io/release-utils/version.gitTreeState=modified' \
       -o /tmp/cosign ./cmd/cosign \
-    && go version -m /tmp/cosign | grep -Eq 'go1\.27\.4$' \
-    && go version -m /tmp/cosign | grep -Eq '[[:space:]]dep[[:space:]]+golang.org/x/net[[:space:]]+v0\.62\.0[[:space:]]' \
+    && go version -m /tmp/cosign | grep -Eq 'go1\.27\.5$' \
+    && go version -m /tmp/cosign | grep -Eq '[[:space:]]dep[[:space:]]+golang.org/x/net[[:space:]]+v0\.64\.0[[:space:]]' \
     && go version -m /tmp/cosign | grep -Eq '[[:space:]]dep[[:space:]]+github.com/klauspost/compress[[:space:]]+v1\.20\.2[[:space:]]' \
     && /tmp/cosign version --json \
-      | grep -Eq '"gitVersion"[[:space:]]*:[[:space:]]*"v3\.1\.4-mtc\.2"'
+      | grep -Eq '"gitVersion"[[:space:]]*:[[:space:]]*"v3\.1\.4-mtc\.3"'
 WORKDIR /
 
 FROM ${NODE_IMAGE} AS web-builder
@@ -88,7 +87,6 @@ COPY vendor/object_store/LICENSE.txt /release-input/third-party-licenses/object_
 COPY vendor/object_store/NOTICE.txt /release-input/third-party-licenses/object_store-NOTICE
 COPY vendor/duration-compat/LICENSE-APACHE /release-input/third-party-licenses/humantime-duration-LICENSE-APACHE
 COPY vendor/duration-compat/LICENSE-MIT /release-input/third-party-licenses/humantime-duration-LICENSE-MIT
-COPY vendor/wreq-util/LICENSE /release-input/third-party-licenses/wreq-util-LICENSE
 
 FROM ${RUNTIME_IMAGE} AS release-input-smoke
 # SQLite copies every bound archive ciphertext through libc. Keep those

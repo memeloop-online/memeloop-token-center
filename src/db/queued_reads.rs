@@ -1,11 +1,25 @@
 use std::{collections::HashMap, hash::Hash, sync::Mutex};
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use super::{Database, request_connection::RequestConnection};
 
 pub(super) type Reads<K, V> = Mutex<HashMap<K, watch::Sender<V>>>;
 pub(super) type PriceReads = Reads<(String, String), Option<super::ModelPrice>>;
 pub(super) type GrantReads = Reads<(uuid::Uuid, uuid::Uuid, String, String), bool>;
+pub(super) type DispatchReads = Reads<(Uuid, i64, i64), Option<std::sync::Arc<sqlx::any::AnyRow>>>;
+
+type BindingKey = (Uuid, Vec<(Uuid, Uuid, i64)>);
+type Binding = (Uuid, Uuid, super::group_routing::CandidateGroupStrategy);
+type SignalKey = Vec<(Uuid, i64, String)>;
+type QuotaKey = (Uuid, Vec<(Uuid, i64, i64)>);
+
+#[derive(Default)]
+pub(super) struct GroupReads {
+    pub bindings: Reads<BindingKey, Vec<Binding>>,
+    pub signals: Reads<SignalKey, Vec<super::group_routing::ScopedTransientHealthSignal>>,
+    pub quota: Reads<QuotaKey, super::quota_observations::QuotaBatch>,
+}
 
 pub(super) enum Read<V> {
     Query(RequestConnection, watch::Sender<V>),

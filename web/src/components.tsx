@@ -1,4 +1,5 @@
 import { WindowedTableBody } from './tables/WindowedTableBody';
+import { requestColumnFilter, requestColumnHint } from './requestTablePresentation';
 import { siteIconUrl, siteName } from './siteBrand';
 import { TableColumnHeader } from './tables/TableColumnHeader';
 import { useTableRows, type TableColumn } from './tables/useTableRows';
@@ -17,39 +18,15 @@ import { requestCompletedAt, requestErrorCopy, requestFailureCause, requestStatu
 import { credentialDisplayName, principalDisplayName } from './identityPresentation.js';
 
 export function Shell({ children, operator = false }: { children: ReactNode; operator?: boolean }) {
-  const { locale, setLocale, t } = useI18n();
-  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
-  );
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('mtc-theme', theme);
-    document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#f4f7f5' : '#071014');
-  }, [theme]);
+  const { t } = useI18n();
   return (
     <div className="app-shell">
       <aside className="rail">
         <div className="brand-mark"><img src={siteIconUrl} alt={siteName} /></div>
         <div className="rail-line" />
-        <button
-          className="theme-toggle"
-          type="button"
-          aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')}
-          title={theme === 'dark' ? t('theme.light') : t('theme.dark')}
-          onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}
-        >
-          {theme === 'dark' ? '☀' : '☾'}
-        </button>
-        <button className="language-toggle" type="button" aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')} onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')} title={locale === 'zh-CN' ? t('language.en') : t('language.zh')}>
-          {locale === 'zh-CN' ? 'EN' : '中'}
-        </button>
         <div className="rail-label">{t(operator ? 'shell.operator' : 'shell.selfService')}</div>
       </aside>
       <main className="main">
-        <div className="mobile-controls">
-          <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? t('theme.light') : t('theme.dark')} onClick={() => setTheme((current) => current === 'dark' ? 'light' : 'dark')}>{theme === 'dark' ? '☀' : '☾'}</button>
-          <button className="language-toggle" type="button" aria-label={locale === 'zh-CN' ? t('language.en') : t('language.zh')} onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}>{locale === 'zh-CN' ? 'EN' : '中'}</button>
-        </div>
         {children}
       </main>
     </div>
@@ -333,6 +310,7 @@ export function RequestTable({
     { id: 'tps', label: 'TPS', value: request => generationRequestOutputTps(request) },
   ], [t, locale, credentialAlias, showsSession]);
   const table = useTableRows(requests, columns, requestTableKey, locale);
+  const filterHintId = useId();
   if (!requests.length) return <div className="empty">{t('common.noRequests')}</div>;
 
   const copy = {
@@ -340,9 +318,13 @@ export function RequestTable({
     pendingUsage: t('request.pendingUsage'),
   };
   return (
-    <div className="table-scroll request-table-scroll windowed-table-scroll" role="region" aria-label={t('request.table')} tabIndex={0}>
+    <>
+    <p id={filterHintId} className="request-column-hint">{requestColumnHint(locale)}</p>
+    <div className="table-scroll request-table-scroll" role="region" aria-label={t('request.table')} tabIndex={0}>
       <table className="request-table">
-        <thead><tr>{columns.map(column => <TableColumnHeader key={column.id} column={column} table={table} hint={column.id === 'tps' ? copy.tpsHint : undefined} />)}{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
+        <thead><tr>{columns.map(column => <TableColumnHeader key={column.id} column={column} table={table}
+          filterLabel={requestColumnFilter(column.id, column.label, locale)} filterHintId={filterHintId}
+          hint={column.id === 'tps' ? copy.tpsHint : undefined} />)}{onSelect && <th><span className="visually-hidden">{t('request.actions')}</span></th>}</tr></thead>
         <WindowedTableBody rows={table.values} rowKey={requestTableKey} columnCount={columns.length + Number(Boolean(onSelect))}>
           {(request) => {
             const context = request.session_context;
@@ -400,6 +382,7 @@ export function RequestTable({
       </table>
       {!table.values.length && <div className="empty" role="status">{t('common.noRequests')}</div>}
     </div>
+    </>
   );
 }
 

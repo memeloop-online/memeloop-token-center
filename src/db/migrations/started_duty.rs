@@ -38,21 +38,8 @@ fn rejected() -> sqlx::Error {
     sqlx::Error::Protocol("started duty replacement catalog or receipt differs".into())
 }
 
-async fn exists(c: &mut AnyConnection, name: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
-        .bind(name)
-        .fetch_one(c)
-        .await
-}
-
 pub(in crate::db) async fn install(c: &mut AnyConnection) -> Result<(), sqlx::Error> {
-    let duties = exists(c, "request_started_event_duties").await?;
-    let receipt = exists(c, "request_started_duty_receipt").await?;
-    let scan = exists(c, "request_started_duty_scan").await?;
-    if duties || receipt || scan {
-        if !verified(c).await? {
-            return Err(rejected());
-        }
+    if verified(c).await? {
         return Ok(());
     }
     // Never ALTER or enumerate the partition tree here. Existing marker columns
@@ -84,18 +71,35 @@ pub(in crate::db) async fn install(c: &mut AnyConnection) -> Result<(), sqlx::Er
 /// Absence is the original linear track. Partial/foreign installation is an
 /// error, so a missing 164 receipt can only be accepted with this exact proof.
 pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx::Error> {
-    let duties = exists(c, "request_started_event_duties").await?;
-    let receipt = exists(c, "request_started_duty_receipt").await?;
-    let scan = exists(c, "request_started_duty_scan").await?;
-    if !duties && !receipt && !scan {
-        return Ok(false);
+    let rows = sqlx::raw_sql(CATALOG).fetch_all(&mut *c).await?;
+    let installed = check_catalog(&rows)?;
+    if installed {
+        check_receipt(c, false).await?;
     }
-    if !duties || !receipt || !scan {
-        return Err(rejected());
-    }
-    for (table, expected) in [
+    Ok(installed)
+}
+
+// Resolve all names through the same search_path as the subsequent reads.
+// Keep one row per target, including missing or non-table relations. A separate
+// statement is necessary: PostgreSQL resolves FROM names even in dead branches.
+const CATALOG: &str = "
+    SELECT t.name, t.rel IS NOT NULL AS present,
+        (SELECT json_agg(json_build_array(a.attname, format_type(a.atttypid,a.atttypmod),
+                    a.attnotnull, a.attidentity, a.attgenerated) ORDER BY a.attnum)::text
+         FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+         WHERE a.attrelid=t.rel AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped) AS columns,
+        (SELECT json_agg(pg_get_constraintdef(oid) ORDER BY pg_get_constraintdef(oid))::text
+         FROM pg_constraint WHERE conrelid=t.rel) AS keys
+    FROM (SELECT name, to_regclass(name) AS rel FROM (VALUES
+        ('request_started_duty_scan'), ('request_started_event_duties'),
+        ('request_started_duty_receipt')) AS targets(name)) t";
+
+fn check_catalog(rows: &[sqlx::any::AnyRow]) -> Result<bool, sqlx::Error> {
+    let singleton_keys = ["CHECK ((singleton = 1))", "PRIMARY KEY (singleton)"];
+    let expected = [
         (
             "request_started_duty_scan",
+            singleton_keys,
             &[
                 ("singleton", "bigint"),
                 ("leaf_oid", "bigint"),
@@ -105,6 +109,10 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
         ),
         (
             "request_started_event_duties",
+            [
+                "PRIMARY KEY (created_at, request_id)",
+                "UNIQUE (request_id)",
+            ],
             &[
                 ("request_id", "text"),
                 ("created_at", "bigint"),
@@ -120,6 +128,7 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
         ),
         (
             "request_started_duty_receipt",
+            singleton_keys,
             &[
                 ("singleton", "bigint"),
                 ("contract", "text"),
@@ -129,55 +138,102 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
                 ("legacy_sweep_complete", "boolean"),
             ][..],
         ),
-    ] {
-        let rows = sqlx::query("SELECT a.attname::text AS name,format_type(a.atttypid,a.atttypmod) AS kind,a.attnotnull AS required,a.attidentity::text AS identity,a.attgenerated::text AS generated FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attrelid=to_regclass($1) AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum")
-            .bind(table).fetch_all(&mut *c).await?;
-        if rows.len() != expected.len() {
+    ];
+    let mut present = 0;
+    for (table, keys, columns) in expected {
+        let row = rows
+            .iter()
+            .find(|row| row.try_get::<&str, _>("name").ok() == Some(table))
+            .ok_or_else(rejected)?;
+        if !row.try_get::<bool, _>("present")? {
+            continue;
+        }
+        present += 1;
+        let actual_keys: Vec<String> =
+            serde_json::from_str(row.try_get("keys")?).map_err(|_| rejected())?;
+        let actual_columns: Vec<(String, String, bool, String, String)> =
+            serde_json::from_str(row.try_get("columns")?).map_err(|_| rejected())?;
+        if actual_keys != keys || actual_columns.len() != columns.len() {
             return Err(rejected());
         }
-        for (row, (name, kind)) in rows.iter().zip(expected) {
-            if row.try_get::<String, _>("name")? != *name
-                || row.try_get::<String, _>("kind")? != *kind
-                || !row.try_get::<bool, _>("required")?
-                || !row.try_get::<String, _>("identity")?.is_empty()
-                || !row.try_get::<String, _>("generated")?.is_empty()
+        for ((name, kind, required, identity, generated), &(expected_name, expected_kind)) in
+            actual_columns.into_iter().zip(columns)
+        {
+            if name != expected_name
+                || kind != expected_kind
+                || !required
+                || !identity.is_empty()
+                || !generated.is_empty()
             {
                 return Err(rejected());
             }
         }
     }
-    let keys: Vec<String> = sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('request_started_event_duties') ORDER BY pg_get_constraintdef(oid)")
-        .fetch_all(&mut *c).await?;
-    if keys
-        != [
-            "PRIMARY KEY (created_at, request_id)",
-            "UNIQUE (request_id)",
-        ]
-    {
-        return Err(rejected());
+    match present {
+        0 => Ok(false),
+        n if n == expected.len() => Ok(true),
+        _ => Err(rejected()),
     }
-    let receipt_keys: Vec<String> = sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('request_started_duty_receipt') ORDER BY pg_get_constraintdef(oid)")
-        .fetch_all(&mut *c).await?;
-    if receipt_keys != ["CHECK ((singleton = 1))", "PRIMARY KEY (singleton)"] {
-        return Err(rejected());
+}
+
+/// The ledger aggregate always contributes one row, even on an empty database.
+/// Both batches contain only static SQL and are fully drained (including any
+/// error from the zero-row archive projection).
+pub(super) async fn readiness(
+    c: &mut AnyConnection,
+    progress: &crate::db::DatabaseReadinessProgress,
+) -> Result<crate::db::DatabaseSchemaStatus, sqlx::Error> {
+    use crate::db::{
+        DatabaseReadinessPhase, DatabaseReadinessStage, archive_staging::ARCHIVE_SHAPE,
+    };
+
+    let rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SELECT COALESCE(json_agg(version ORDER BY version)::text, '[]') AS versions FROM schema_migrations; {CATALOG}"
+    ))).fetch_all(&mut *c).await?;
+    let (ledger, catalog) = rows.split_first().ok_or_else(rejected)?;
+    let versions: Vec<i64> =
+        serde_json::from_str(ledger.try_get("versions")?).map_err(|_| rejected())?;
+    let installed = check_catalog(catalog)?;
+    let status = super::migration_status(super::POSTGRES_MIGRATIONS, &versions, installed);
+    if status.is_ready() {
+        progress
+            .enter(
+                DatabaseReadinessStage::ArchiveMarker,
+                DatabaseReadinessPhase::Query,
+            )
+            .await;
+        crate::db::archive_staging::require_archive_marker(versions.binary_search(&35).is_ok())?;
+        progress
+            .enter(
+                DatabaseReadinessStage::ArchiveShape,
+                DatabaseReadinessPhase::Query,
+            )
+            .await;
     }
-    let scan_keys:Vec<String>=sqlx::query_scalar("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=to_regclass('request_started_duty_scan') ORDER BY pg_get_constraintdef(oid)").fetch_all(&mut *c).await?;
-    if scan_keys != ["CHECK ((singleton = 1))", "PRIMARY KEY (singleton)"] {
-        return Err(rejected());
+    if installed {
+        check_receipt(c, status.is_ready()).await?;
+    } else if status.is_ready() {
+        sqlx::raw_sql(ARCHIVE_SHAPE).execute(c).await?;
     }
-    let scan_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM request_started_duty_scan WHERE singleton=1 AND leaf_oid>=0",
-    )
-    .fetch_one(&mut *c)
-    .await?;
-    if scan_rows != 1 {
-        return Err(rejected());
-    }
-    let rows =
-        sqlx::query("SELECT singleton,contract,source_digest,legacy_column,legacy_writers_active,legacy_sweep_complete FROM request_started_duty_receipt")
-            .fetch_all(c)
-            .await?;
+    Ok(status)
+}
+
+async fn check_receipt(c: &mut AnyConnection, archive: bool) -> Result<(), sqlx::Error> {
+    const RECEIPT: &str = "SELECT singleton,contract,source_digest,legacy_column,legacy_writers_active,legacy_sweep_complete,
+        (SELECT COUNT(*) FROM request_started_duty_scan WHERE singleton=1 AND leaf_oid>=0) AS scan_rows
+        FROM request_started_duty_receipt";
+    let rows = if archive {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "{RECEIPT}; {}",
+            crate::db::archive_staging::ARCHIVE_SHAPE
+        )))
+        .fetch_all(c)
+        .await?
+    } else {
+        sqlx::raw_sql(RECEIPT).fetch_all(c).await?
+    };
     if rows.len() != 1
+        || rows[0].try_get::<i64, _>("scan_rows")? != 1
         || rows[0].try_get::<i64, _>("singleton")? != 1
         || rows[0].try_get::<String, _>("contract")? != CONTRACT
         || rows[0].try_get::<String, _>("source_digest")? != source_digest()
@@ -189,7 +245,7 @@ pub(in crate::db) async fn verified(c: &mut AnyConnection) -> Result<bool, sqlx:
     {
         return Err(rejected());
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(in crate::db) fn source_digest() -> String {
@@ -198,6 +254,55 @@ pub(in crate::db) fn source_digest() -> String {
         digest.update(ddl.as_bytes());
     }
     digest.finalize().to_hex().to_string()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_archive() {
+    use crate::db::{Database, DatabaseReadinessProgress, test_support::PostgresTestDatabase};
+
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 2).await.unwrap();
+    db.migrate().await.unwrap();
+    let progress = DatabaseReadinessProgress::new();
+    let mut c = db.pool.acquire().await.unwrap();
+    assert!(readiness(&mut c, &progress).await.unwrap().is_ready());
+    drop(c);
+    for mutation in [
+        "DROP TABLE request_started_duty_scan",
+        "ALTER TABLE request_started_event_duties ALTER COLUMN model DROP NOT NULL",
+        "ALTER TABLE request_started_duty_scan DROP CONSTRAINT request_started_duty_scan_pkey",
+        "UPDATE request_started_duty_receipt SET source_digest='invalid'",
+        "DELETE FROM request_started_duty_scan",
+        "ALTER TABLE archive_staging_attempts RENAME COLUMN backend_identity TO renamed",
+    ] {
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(mutation))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(readiness(&mut tx, &progress).await.is_err(), "{mutation}");
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::raw_sql("DROP TABLE request_started_duty_receipt, request_started_event_duties, request_started_duty_scan")
+        .execute(&mut *tx).await.unwrap();
+    assert_eq!(
+        readiness(&mut tx, &progress)
+            .await
+            .unwrap()
+            .missing_migration_count,
+        1
+    );
+    sqlx::query("INSERT INTO schema_migrations(version,name,applied_at) VALUES(164,'linear',0)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert!(readiness(&mut tx, &progress).await.unwrap().is_ready());
+    tx.rollback().await.unwrap();
+    db.close().await;
+    isolated.cleanup().await;
 }
 
 impl crate::db::Database {

@@ -119,10 +119,17 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
     Ok(())
 }
 
+#[must_use]
+pub(crate) enum SessionProjection {
+    Complete,
+    RequiresRebuild,
+}
+
 pub(crate) async fn reclassify_request_session_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
-) -> Result<bool, AppError> {
+    allow_rebuild: bool,
+) -> Result<SessionProjection, AppError> {
     lock_request_stats_writer_in_transaction(tx).await?;
     let request_id = request_id.to_string();
     let row = sqlx::query(
@@ -148,7 +155,7 @@ pub(crate) async fn reclassify_request_session_in_transaction(
     let Some(row) = row else {
         // Observation-before-finish is normal. The fact insert will use the
         // authoritative request_records cluster later in the same transaction.
-        return Ok(false);
+        return Ok(SessionProjection::Complete);
     };
     let delta = RequestSessionDelta {
         tenant_id: row.try_get("tenant_id")?,
@@ -177,7 +184,7 @@ pub(crate) async fn reclassify_request_session_in_transaction(
         cost_micros: row.try_get("cost_micros")?,
     };
     if delta.previous_session_id == delta.authoritative_session_id {
-        return Ok(false);
+        return Ok(SessionProjection::Complete);
     }
 
     // The conditional update is the membership CAS. PostgreSQL waits on the
@@ -192,13 +199,17 @@ pub(crate) async fn reclassify_request_session_in_transaction(
     .execute(&mut **tx)
     .await?;
     if moved.rows_affected() == 0 {
-        return Ok(false);
+        return Ok(SessionProjection::Complete);
     }
-    if !delta.previous_session_id.is_empty() {
-        remove_request_fact_from_session_rollup_in_transaction(tx, &delta).await?;
+    if !delta.previous_session_id.is_empty()
+        && let SessionProjection::RequiresRebuild =
+            remove_request_fact_from_session_rollup_in_transaction(tx, &delta, allow_rebuild)
+                .await?
+    {
+        return Ok(SessionProjection::RequiresRebuild);
     }
     add_request_fact_to_session_rollup_in_transaction(tx, &request_id, 1).await?;
-    Ok(true)
+    Ok(SessionProjection::Complete)
 }
 
 pub(crate) async fn merge_request_session_rollup_in_transaction(
@@ -234,7 +245,8 @@ pub(crate) async fn merge_request_session_rollup_in_transaction(
 async fn remove_request_fact_from_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     delta: &RequestSessionDelta,
-) -> Result<(), AppError> {
+    allow_rebuild: bool,
+) -> Result<SessionProjection, AppError> {
     // Unlinked sessions contain request and generation contributions. Subtract only
     // this request's CAS-owned delta; generation rows and buckets remain unchanged.
     sqlx::query("SAVEPOINT session_usage_delta")
@@ -274,7 +286,7 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
     .execute(&mut **tx)
     .await?;
     if totals.rows_affected() != 1 {
-        return rollback_session_delta_and_rebuild(tx, delta).await;
+        return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
     }
     {
         let deleted = sqlx::query(
@@ -307,7 +319,7 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
                 .fetch_one(&mut **tx)
                 .await?;
                 let Some(next_activity) = next_activity else {
-                    return rollback_session_delta_and_rebuild(tx, delta).await;
+                    return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
                 };
                 sqlx::query(
                     "UPDATE session_usage_totals SET last_activity_at = $1 WHERE tenant_id = $2 AND key_id = $3 AND session_id = $4 AND currency = $5",
@@ -370,7 +382,7 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
             .execute(&mut **tx)
             .await?;
         if updated.rows_affected() != 1 {
-            return rollback_session_delta_and_rebuild(tx, delta).await;
+            return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
         }
         let delete = format!(
             "DELETE FROM {table} WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3 AND {bucket_column} = $4 AND model = $5 AND protocol = $6 AND status_class = $7 AND error_code = $8 AND upstream_account_id = $9 AND model_route_id = $10 AND currency = $11 AND requests = 0"
@@ -393,18 +405,24 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
     sqlx::query("RELEASE SAVEPOINT session_usage_delta")
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(SessionProjection::Complete)
 }
 
 async fn rollback_session_delta_and_rebuild(
     tx: &mut Transaction<'_, Any>,
     delta: &RequestSessionDelta,
-) -> Result<(), AppError> {
+    allow_rebuild: bool,
+) -> Result<SessionProjection, AppError> {
     // Keep the earlier membership CAS, but release every aggregate lock and
     // partial subtraction before restarting at totals.
     sqlx::query("ROLLBACK TO SAVEPOINT session_usage_delta")
         .execute(&mut **tx)
         .await?;
+    if !allow_rebuild {
+        // Never promote a shared writer. The owner rolls back the entire
+        // transaction, including the membership CAS, before retrying.
+        return Ok(SessionProjection::RequiresRebuild);
+    }
     rebuild_request_session_rollup_in_transaction(
         tx,
         &delta.tenant_id,
@@ -415,7 +433,7 @@ async fn rollback_session_delta_and_rebuild(
     sqlx::query("RELEASE SAVEPOINT session_usage_delta")
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(SessionProjection::Complete)
 }
 
 fn canonical_session_protocol(protocol: &str) -> &str {

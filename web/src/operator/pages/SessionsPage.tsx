@@ -5,6 +5,7 @@ import { Notice, Button, Disclosure, LoadingState, PageLoadingRegion } from '../
 import { useI18n } from '../../i18n.js';
 import type { RequestDetail, RequestView, UpstreamAccount } from '../../types.js';
 import { RequestEgressDetails } from '../RequestEgressDetails';
+import { RequestWorkspaceTabs } from '../RequestWorkspaceTabs';
 import { useOperatorResource } from '../hooks/useOperatorResource';
 import { LatestRequestGate, SessionMonitor, type SessionFocus } from '../SessionMonitor.js';
 import { messageOf, queryForTenant } from '../scope/operatorShared.js';
@@ -19,7 +20,7 @@ import type { SessionStreamState } from '../SessionMonitor.js';
 import type { SessionEventChannel } from '../sessionEventChannel.js';
 import type { SessionRequestOrigin } from '../sessionNavigation.js';
 
-export function SessionsPage({ token, tenant, focus, sessionEvents, streamState, streamError, onOpenRequests, onOpenUnlinkedRequests, onReturnOrigin, requestRefresh }: {
+export function SessionsPage({ token, tenant, focus, sessionEvents, streamState, streamError, onOpenRequests, onOpenGenerations, onOpenUnlinkedRequests, onReturnOrigin, requestRefresh }: {
   token: string;
   tenant: string;
   focus?: SessionFocus;
@@ -27,6 +28,7 @@ export function SessionsPage({ token, tenant, focus, sessionEvents, streamState,
   streamState: SessionStreamState;
   streamError: string;
   onOpenRequests: () => void;
+  onOpenGenerations: () => void;
   onOpenUnlinkedRequests?: (sessionId: string, keyId?: string) => void;
   onReturnOrigin: (origin: SessionRequestOrigin) => void;
   requestRefresh?: { intervalMs: number; paused: boolean; onIntervalChange: (value: number) => void };
@@ -85,9 +87,12 @@ export function SessionsPage({ token, tenant, focus, sessionEvents, streamState,
   };
 
   return <PageLoadingRegion scopeKey={`${scopeKey}\0sessions`} label={t('common.loading')}>
-    {streamError && <Notice>{streamError}</Notice>}
-    <article className="panel sessions-page">
-      <div className="panel-title traffic-heading"><div><h2>{t('sessions.recent')}</h2><span>{t('sessions.monitorHint')}</span></div><div className="segmented" role="group" aria-label={t('sessions.monitorMode')}><button type="button" aria-pressed="false" onClick={onOpenRequests}>{t('sessions.requestsMode')}</button><button type="button" className="active" aria-pressed="true">{t('sessions.sessionsMode')}</button></div></div>
+    {streamError && <Notice>{t('request.streamSource')}: {streamError}</Notice>}
+    <article className="panel request-page-surface sessions-page">
+      <div className="panel-title traffic-heading">
+        <div><h2>{t('sessions.recent')}</h2><span>{t('sessions.monitorHint')}</span></div>
+        <RequestWorkspaceTabs selected="sessions" onRequests={onOpenRequests} onGenerations={onOpenGenerations} onSessions={() => undefined} />
+      </div>
       <SessionMonitor
         token={token}
         tenant={tenant}

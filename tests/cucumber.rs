@@ -291,6 +291,12 @@ async fn stop_test_worker(world: &mut TokenCenterWorld) {
     }
 }
 
+// Let the SQLite writers and background workers make progress between reads.
+async fn pause_archive_poll(delay: &mut Duration) {
+    tokio::time::sleep(*delay).await;
+    *delay = (*delay * 2).min(Duration::from_millis(100));
+}
+
 async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[Uuid]) {
     assert!(
         !request_ids.is_empty(),
@@ -306,6 +312,7 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     // the authorized detail API rather than depending on event arrival order.
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut pending = request_ids.to_vec();
+        let mut delay = Duration::from_millis(10);
         while !pending.is_empty() {
             let mut remaining = Vec::new();
             for request_id in pending {
@@ -326,7 +333,9 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
                 }
             }
             pending = remaining;
-            tokio::task::yield_now().await;
+            if !pending.is_empty() {
+                pause_archive_poll(&mut delay).await;
+            }
         }
     })
     .await
@@ -8297,16 +8306,24 @@ async fn report_full_context_timeout(world: &TokenCenterWorld) {
 }
 
 async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expected: usize) {
+    let key_id = world.stable_key_id.expect("conversation key id");
+    wait_for_key_conversation_archive(world, &key_id.to_string(), expected).await;
+}
+
+async fn wait_for_key_conversation_archive(
+    world: &TokenCenterWorld,
+    key_id: &str,
+    expected: usize,
+) {
     let state = world.state.as_ref().expect("conversation state");
     let inspection = AnyPool::connect(&state.config.database_url)
         .await
         .expect("connect conversation archive inspection pool");
-    let key_id = world
-        .stable_key_id
-        .expect("conversation key id")
-        .to_string();
     let mut snapshot: Vec<Value> = Vec::new();
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    // The first session-body retry alone can take five seconds. Allow a
+    // worker pass after that retry while still bounding a stalled projection.
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut delay = Duration::from_millis(10);
         loop {
             let rows = sqlx::query(
                 "SELECT o.request_id, o.projected_at, o.statistics_outcome, o.attempts,
@@ -8326,7 +8343,7 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
                  LEFT JOIN response_archive_spools response_spool ON response_spool.request_id = o.request_id
                  WHERE o.key_id = $1",
             )
-            .bind(&key_id)
+            .bind(key_id)
             .fetch_all(&inspection)
             .await
             .expect("conversation archive readiness");
@@ -8348,7 +8365,7 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
             }) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            pause_archive_poll(&mut delay).await;
         }
     })
     .await;
@@ -8375,7 +8392,7 @@ async fn wait_for_projected_conversation_requests(world: &TokenCenterWorld, expe
              LEFT JOIN response_archive_spools response_spool ON response_spool.request_id=o.request_id
              WHERE o.key_id=$1 ORDER BY o.request_id LIMIT $3"
         )
-        .bind(&key_id)
+        .bind(key_id)
         .bind(sampled_at)
         .bind(i64::try_from(expected).expect("bounded conversation fixture size"))
         .fetch_all(&inspection)

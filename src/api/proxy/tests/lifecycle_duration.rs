@@ -94,6 +94,7 @@ async fn stream_fixture(
         is_codex_route: false,
         is_kimi_route: false,
         codex_retry: CodexRetryTerminalGuard::inactive(),
+        deferred_replay: None,
         codex_chat_model: None,
         codex_chat_include_usage: false,
         upstream_attempt: UpstreamAttemptGuard::new(

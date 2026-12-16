@@ -9,7 +9,7 @@ use super::upstream_response::UpstreamResponse;
 use crate::{model::RequestTerminalCause, supplier_error::SafeReason};
 
 pub(super) const MAX_ERROR_BYTES: usize = 16 * 1024;
-const MAX_ERROR_WAIT: Duration = Duration::from_secs(5);
+pub(super) const MAX_ERROR_WAIT: Duration = Duration::from_secs(5);
 
 pub(in crate::api) struct Rejection {
     pub(in crate::api) body: Bytes,

@@ -3,6 +3,7 @@ import { api } from '../api';
 import { CopyButton } from '../CopyButton.js';
 import { Shell } from '../components';
 import { PublicLanding } from '../app/PublicLanding';
+import { AppearanceSettings } from '../app/AppearanceSettings';
 import { Notice, Button, Field, Input, LoadingState, PageLoadingRegion } from '../design-system';
 import { clearRememberedCredential, readRememberedCredential, rememberCredential } from '../credentialStorage';
 import { useI18n } from '../i18n';
@@ -163,6 +164,9 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
   let page: ReactNode = null;
   const pageProps = { credential, credentialView, onError: setError };
   switch (activeRoute) {
+    case 'system-settings':
+      page = <AppearanceSettings />;
+      break;
     case 'overview':
       page = <OverviewPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
       break;

@@ -29,6 +29,10 @@ test('quota reset appears only for a supported, implemented capability', { timeo
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`${base}/e2e/fixtures/quota-discovery.html`);
     await page.locator('[data-state="snapshot"]').getByRole('region', { name: 'Quota reset', exact: true }).waitFor();
+    const noExpiry = page.locator('[data-state="no-expiry"]');
+    assert.equal(await noExpiry.getByRole('region', { name: 'Quota reset', exact: true }).count(), 1, 'reset support is independent of expiry disclosure');
+    assert.equal(await noExpiry.locator('[data-reset-credit-expiry]').count(), 0, 'a provider name cannot imply expiry support');
+    assert.equal(await page.locator('[data-state="declared-expiry"] [data-reset-credit-expiry="unknown"]').count(), 1, 'declared expiry support preserves unknown values for other providers');
     for (const state of ['pending', 'failed', 'snapshot']) {
       const section = page.locator(`[data-state="${state}"]`);
       assert.equal(await section.getByRole('region', { name: 'Quota reset', exact: true }).count(), state === 'snapshot' ? 1 : 0);

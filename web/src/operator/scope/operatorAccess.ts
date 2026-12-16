@@ -21,6 +21,7 @@ const requiredReads: Record<OperatorRouteKey, readonly string[]> = {
   'service-credentials': ['service_tokens:read'],
   plugins: ['plugins:read'],
   'system-settings': ['requests:read', 'routes:read', 'providers:read', 'keys:read'],
+  identity: [],
 };
 
 function needsTenant(route: OperatorRouteKey, access: OperatorAccess | undefined) {
@@ -37,6 +38,8 @@ export function pricingAccessFor(access: OperatorAccess | undefined) {
 }
 
 function granted(access: OperatorAccess | undefined, route: OperatorRouteKey) {
+  // The personal page is local to the signed-in session, never a resource grant.
+  if (route === 'identity') return false;
   if (!access?.scopes) return false;
   if (route === 'pricing') {
     const { models, generations } = pricingAccessFor(access);

@@ -28,6 +28,43 @@ async function settleRenderedRefresh(page: import('playwright').Page, expectedLi
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 }
 
+test('initial session failures expose diagnostics and retry without reporting empty results', { timeout: 45_000 }, async context => {
+  if (!hasDefaultChromium(context)) return;
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    const renderErrors: string[] = [];
+    page.on('pageerror', error => renderErrors.push(error.message));
+    for (const scenario of ['invalid-page', 'invalid-title']) {
+      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?${scenario}`);
+      await page.waitForFunction(() => window.sessionListReads === 1);
+      await page.evaluate(() => window.resolveSessionList(true));
+      await page.getByText('Unexpected session data. Please retry.').waitFor();
+      assert.equal(await page.evaluate(() => window.sessionDetailReads), 0);
+      assert.deepEqual(renderErrors, []);
+    }
+    const retry = page.getByRole('button', { name: 'Retry loading sessions', exact: true });
+    await retry.click();
+    await page.waitForFunction(() => window.sessionListReads === 2);
+    await page.evaluate(() => window.resolveSessionList(400));
+    await page.getByText(/Fixture list unavailable.*HTTP 400.*019f4b00-1111-7111-8111-111111111111/).waitFor();
+    assert.equal(await page.locator('.session-result-count, .session-workspace').count(), 0);
+    await retry.click();
+    await page.waitForFunction(() => window.sessionListReads === 3);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.getByText('Retained session', { exact: true }).first().waitFor();
+    assert.equal(await retry.count(), 0);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
 test('session reads retry a transient failure inside one deadline and remain cancellable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });

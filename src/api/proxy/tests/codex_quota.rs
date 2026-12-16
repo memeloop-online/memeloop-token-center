@@ -111,14 +111,15 @@ async fn codex_sse_quota_after_output_keeps_unknown_consumption_without_replay()
 async fn codex_retries_explicit_http_and_inspected_stream_rejections_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for streamed_rejection in [false, true] {
-        let label = if streamed_rejection {
-            "inspected-stream-temporary"
-        } else {
-            "one-candidate-http-temporary"
-        };
+    for (label, status, code) in [
+        ("inspected-stream-temporary", 200, "rate_limit_exceeded"),
+        ("one-candidate-http-temporary", 429, "rate_limit_exceeded"),
+        ("one-candidate-overload", 200, "server_is_overloaded"),
+        ("one-candidate-overload-http", 503, "server_overloaded"),
+        ("one-candidate-overload-429", 429, "slow_down"),
+    ] {
         let fixture = codex_route_fixture(label).await;
-        if streamed_rejection {
+        if label == "inspected-stream-temporary" {
             add_codex_standby_route(&fixture, &format!("codex-route-{label}"), "account-456").await;
         }
         let upstream = MockServer::start().await;
@@ -128,17 +129,22 @@ async fn codex_retries_explicit_http_and_inspected_stream_rejections_once() {
             .and(header_matcher("chatgpt-account-id", "account-123"))
             .respond_with(move |_: &wiremock::Request| {
                 if calls.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
-                    if streamed_rejection {
+                    let error = if code == "rate_limit_exceeded" {
+                        json!({"code":code,"message":"Rate limit exceeded"})
+                    } else {
+                        json!({"code":code,"type":"server_error","message":"at capacity"})
+                    };
+                    if status == 200 {
                         ResponseTemplate::new(200)
                             .insert_header("retry-after", "0")
                             .set_body_raw(
-                                "data: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit exceeded\"}}\n\n",
+                                format!("data: {}\n\n", json!({"type":"error","error":error})),
                                 "text/event-stream",
                             )
                     } else {
-                        ResponseTemplate::new(429)
+                        ResponseTemplate::new(status)
                             .insert_header("retry-after", "0")
-                            .set_body_json(json!({"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}))
+                            .set_body_json(json!({"error":error}))
                     }
                 } else {
                     ResponseTemplate::new(200).set_body_raw(
@@ -186,5 +192,74 @@ async fn codex_retries_explicit_http_and_inspected_stream_rejections_once() {
         .unwrap();
         assert_eq!((ledger_debits, distinct_reservations), (2, 2));
         pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn codex_single_route_delayed_capacity_respects_live_delivery_owner() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    for cancel in [false, true] {
+        let fixture = codex_route_fixture("delayed-capacity").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (release, mut ready) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let accepted = tokio::time::timeout(
+                    Duration::from_secs(if cancel && index == 1 { 2 } else { 10 }),
+                    listener.accept(),
+                )
+                .await;
+                if cancel && index == 1 {
+                    assert!(accepted.is_err(), "archive drain must not replay");
+                    return;
+                }
+                let (mut socket, _) = accepted.unwrap().unwrap();
+                let mut request = [0_u8; 4096];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                let body = if index == 0 {
+                    format!(
+                        "event: response.failed\ndata: {}\n\n",
+                        json!({"type":"response.failed","response":{"id":"first-overload","status":"failed","error":{"code":"server_is_overloaded","message":"at capacity"}}})
+                    )
+                } else {
+                    completed_codex_sse("recovered after headers")
+                };
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                if index == 0 {
+                    (&mut ready).await.unwrap();
+                }
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+        });
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_codex_route_to_endpoint(
+                &fixture,
+                endpoint,
+                "/v1/responses",
+                json!({"model":fixture.model,"input":"fixture","stream":true}),
+            ),
+        )
+        .await
+        .expect("headers must not wait for body");
+        assert_eq!(response.status(), StatusCode::OK);
+        if cancel {
+            drop(response);
+            release.send(()).unwrap();
+        } else {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            release.send(()).unwrap();
+            let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("recovered after headers"));
+            assert!(!String::from_utf8_lossy(&body).contains("server_is_overloaded"));
+        }
+        server.await.unwrap();
     }
 }

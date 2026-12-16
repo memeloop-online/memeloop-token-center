@@ -1,11 +1,13 @@
 use super::*;
 use crate::metrics::{CodexBadRequestRetry, CodexEgressFailureStage, CodexEgressPath};
 
+mod deferred;
 #[path = "codex/egress.rs"]
 pub(in crate::api::proxy) mod egress;
 pub(super) mod quota;
 #[path = "codex/retry.rs"]
 mod retry;
+pub(in crate::api::proxy) use deferred::DeferredReplay;
 #[path = "codex/send_diagnostics.rs"]
 pub(in crate::api::proxy) mod send_diagnostics;
 #[cfg(test)]
@@ -292,6 +294,7 @@ pub(super) async fn send_proxy_route(
                 rejection_quota: None,
                 admission_authority: None,
                 preoutput_quota: None,
+                deferred_replay: None,
                 preoutput_replay_proven: false,
                 codex_transient_bad_request,
                 egress_selection,
@@ -317,18 +320,41 @@ pub(super) async fn send_proxy_route(
                 // Only the existing candidate inspection path may await a
                 // body event. A single route must deliver declared SSE headers
                 // before the downstream starts polling its body.
-                let (response, preoutput_quota, preoutput_replay_proven) =
-                    if route.inspect_stream_rejection {
-                        quota::classify_stream_quota_with_replay(
-                            response,
-                            transport_policy.sse_framing_limits,
-                            &state.proxy_memory_budget,
-                        )
-                        .await
-                    } else {
-                        (response, None, false)
-                    };
+                let eligible = declared_event_stream
+                    && plan.store_disabled
+                    && recovery.can_claim(within_attempt_budget);
+                let inspect = route.inspect_stream_rejection
+                    || (eligible
+                        && (!plan.downstream_stream
+                            || crate::api::responses_ws::current().is_some()));
+                let (response, preoutput_quota, preoutput_replay_proven) = if inspect {
+                    quota::classify_stream_quota_with_replay(
+                        response,
+                        transport_policy.sse_framing_limits,
+                        &state.proxy_memory_budget,
+                    )
+                    .await
+                } else {
+                    (response, None, false)
+                };
                 return Ok(ProxyRouteResponse {
+                    deferred_replay: if eligible && !inspect {
+                        DeferredReplay::new(
+                            state,
+                            headers,
+                            route,
+                            target_url,
+                            CodexAttemptContext {
+                                request_id,
+                                candidate_rank,
+                                outbound_attempt,
+                                transport_policy,
+                                deadline,
+                            },
+                        )
+                    } else {
+                        None
+                    },
                     rejection_quota: None,
                     admission_authority: None,
                     preoutput_quota,

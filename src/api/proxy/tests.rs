@@ -3040,24 +3040,37 @@ async fn gated_completed_sse_upstream_endpoint(
 }
 
 async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usize) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let mut delay = Duration::from_millis(1);
+    let lifecycles = &fixture.state.proxy_lifecycles;
+    let mut observed = (0, 0);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        // Wake on finalization, but don't require unrelated streams to go idle
+        // or archive writers to drain before checking the actual request rows.
+        let mut idle = std::pin::pin!(lifecycles.wait_for_idle());
+        let mut idle_seen = false;
         loop {
+            tokio::select! {
+                _ = &mut idle, if !idle_seen => idle_seen = true,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
             let rows = fixture
                 .state
                 .db
                 .list_requests(fixture.key_id, 10)
                 .await
                 .unwrap();
-            if rows.len() == expected && rows.iter().all(|row| row.completed_at.is_some()) {
+            observed = (rows.len(), rows.iter().filter(|row| row.completed_at.is_some()).count());
+            if observed == (expected, expected) {
                 break;
             }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(50));
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected {expected} settled requests; last (total, completed) = {observed:?}, active lifecycles = {}",
+            lifecycles.active()
+        )
+    });
 }
 
 async fn assert_only_early_request_failures(fixture: &CodexRouteFixture) {

@@ -199,14 +199,14 @@ enum ReviewedSource<'a> {
         objects: &'a [crate::archive::CasArchiveObject; 2],
         staging: &'a [crate::db::object_bodies::VerifiedLegacyStaging],
     },
-    Request(&'a crate::db::ExactRequestArchiveCopy),
+    Request(&'a crate::db::ExactRequestArchiveCopy, &'a str),
 }
 
 impl ReviewedSource<'_> {
     fn identity(&self) -> (Uuid, Uuid) {
         match self {
             Self::Pair { claim, .. } => (claim.tenant_id, claim.request_id),
-            Self::Request(copy) => (copy.tenant_id, copy.request_id),
+            Self::Request(copy, _) => (copy.tenant_id, copy.request_id),
         }
     }
 }
@@ -1234,6 +1234,49 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
+        Ok(self.extend_archive_lease(lease_owner, request_id).await?)
+    }
+
+    /// Only the periodic heartbeat may defer a contended renewal. The final
+    /// archive transaction locks this very row; cancelling it on a lock timeout
+    /// would roll back the work that the heartbeat is meant to protect.
+    pub(crate) async fn heartbeat_session_body_archive(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        interval: std::time::Duration,
+    ) -> Result<bool, AppError> {
+        match self.extend_archive_lease(lease_owner, request_id).await {
+            Ok(renewed) => return Ok(renewed),
+            Err(sqlx::Error::Database(error))
+                if matches!(self.backend, DatabaseBackend::PostgreSql)
+                    && error.code().as_deref() == Some("55P03") => {}
+            Err(error) => return Err(error.into()),
+        }
+        // A nonlocking snapshot is not a renewal. Continue only if the same
+        // committed owner already has enough time for the next heartbeat.
+        let expiry: Option<i64> = sqlx::query_scalar(
+            "SELECT CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END
+             FROM conversation_projection_outbox WHERE request_id=$1
+             AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner)=$2
+             AND CASE WHEN terminal_lease_owner IS NOT NULL THEN terminal_lease_expires_at ELSE lease_expires_at END IS NOT NULL",
+        )
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let next =
+            unix_millis().saturating_add(i64::try_from(interval.as_millis()).unwrap_or(i64::MAX));
+        let valid = expiry.is_some_and(|until| until > next);
+        tracing::warn!(%request_id, valid, stage="archive_heartbeat_contended", "archive heartbeat could not extend the lease");
+        Ok(valid)
+    }
+
+    async fn extend_archive_lease(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+    ) -> Result<bool, sqlx::Error> {
         let now = unix_millis();
         let updated = sqlx::query(
             "UPDATE conversation_projection_outbox SET terminal_lease_expires_at = CASE WHEN terminal_lease_owner IS NOT NULL THEN $1 ELSE terminal_lease_expires_at END, lease_expires_at = CASE WHEN terminal_lease_owner IS NULL THEN $1 ELSE lease_expires_at END WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3 AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $4",
@@ -1541,14 +1584,22 @@ impl Database {
         .bind(leaf_node_hash)
         .fetch_all(&self.pool)
         .await?;
-        let mut turns = Vec::new();
+        use futures_util::{StreamExt, TryStreamExt};
+        use std::collections::HashMap;
+        // One shared page of in-flight dialogue reads across callers; the
+        // object store keeps its existing connection pool and routing.
+        const WIDTH: usize = crate::db::session_reading::CONTEXT_PAGE_NODES as usize;
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(WIDTH);
+        let mut positions = Vec::with_capacity(rows.len());
+        let mut last_position = Vec::new();
+        let mut unique = HashMap::<String, usize>::new();
         let mut previous = None;
         // Release the SQL query and its connection before opening body objects.
         for row in rows {
             let parent: Option<String> = row.try_get("parent_hash")?;
             let depth: i64 = row.try_get("depth")?;
             if depth
-                != i64::try_from(turns.len())
+                != i64::try_from(positions.len())
                     .unwrap_or(i64::MAX)
                     .saturating_add(1)
                 || parent != previous
@@ -1556,23 +1607,48 @@ impl Database {
                 return Err(AppError::storage("conversation_prefix_incomplete"));
             }
             let reference: Option<String> = row.try_get("content_json")?;
-            let content = self
-                .read_body_reference(
-                    tenant_id,
-                    reference
-                        .as_deref()
-                        .ok_or_else(|| AppError::storage("conversation_body_missing"))?,
-                )
-                .await?;
-            let value = serde_json::from_str(&content)
-                .map_err(|_| AppError::internal("conversations_export_training_dialogue_1"))?;
-            turns.push(value);
+            let reference =
+                reference.ok_or_else(|| AppError::storage("conversation_body_missing"))?;
+            let next = unique.len();
+            let index = *unique.entry(reference).or_insert(next);
+            if index == next {
+                last_position.push(positions.len());
+            } else {
+                last_position[index] = positions.len();
+            }
+            positions.push(index);
             previous = Some(row.try_get::<String, _>("node_hash")?);
         }
         if previous.as_deref() != Some(leaf_node_hash) {
             return Err(AppError::storage("conversation_prefix_incomplete"));
         }
-        Ok(crate::conversation::training_dialogue(&turns))
+        let mut turns = vec![None; unique.len()];
+        let mut reads = futures_util::stream::iter(unique)
+            .map(|(reference, index)| async move {
+                let _permit = READS.acquire().await.map_err(|_| AppError::Overloaded)?;
+                let content = self.read_body_reference(tenant_id, &reference).await?;
+                let value = serde_json::from_str(&content)
+                    .map_err(|_| AppError::internal("conversations_export_training_dialogue_1"))?;
+                Ok::<_, AppError>((
+                    index,
+                    crate::conversation::training_dialogue(&[value]).pop(),
+                ))
+            })
+            .buffer_unordered(WIDTH);
+        while let Some((index, turn)) = reads.try_next().await? {
+            turns[index] = turn;
+        }
+        Ok(positions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(position, index)| {
+                if position == last_position[index] {
+                    turns[index].take()
+                } else {
+                    turns[index].clone()
+                }
+            })
+            .collect())
     }
 
     /// Processes one task claimed by `lease_owner`. The observation writes,
@@ -1798,9 +1874,9 @@ impl Database {
             )
             .await?;
             read.commit().await?;
-            let independent = exact.is_none()
-                && matches!(self.backend, DatabaseBackend::PostgreSql)
-                && snapshot.as_ref().is_some_and(|s| s.leaf.is_some())
+            let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
+                && leaf.is_some()
+                && (rebuilt_snapshot.is_some() || snapshot.is_some())
                 && hints
                     .session_id
                     .as_deref()
@@ -1817,22 +1893,13 @@ impl Database {
         let mut retries = 0_u64;
         let (transaction, result) = loop {
             let mut transaction = self.begin_write_transaction().await?;
-            if independent {
-                match independent_body::try_lock(&mut transaction, request_id, lease_owner).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        // A merge or membership change needs the original exclusive
-                        // transaction. Never upgrade a shared gate in place.
-                        transaction.rollback().await?;
-                        independent = false;
-                        continue;
-                    }
-                    Err(error) => break (transaction, Err(error)),
-                }
-            }
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
-        if !independent && !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
-            return Err(ConversationContentError::StatsWriterBusy);
+        if independent {
+            if !independent_body::try_lock(&mut transaction, request_id, lease_owner).await? {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
+        } else if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+            return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
         }
         let now = unix_millis();
         let terminal = sqlx::query(
@@ -1989,7 +2056,7 @@ impl Database {
         .bind(request_id.to_string())
         .fetch_one(&mut *transaction)
         .await? != 0;
-        let rewrote_existing = if (independent || !identity_pending) && let Some(snapshot) = snapshot.as_ref() {
+        let rewrote_existing = if !identity_pending && let Some(snapshot) = snapshot.as_ref() {
             let tenant = tenant_id.to_string();
             let request = request_id.to_string();
             rewrite_session_body_observation_in_transaction(
@@ -2004,9 +2071,6 @@ impl Database {
             false
         };
         if !rewrote_existing {
-            if independent {
-                return Err(ConversationContentError::CandidatesChanged);
-            }
             self.record_conversation_observation_with_prepared_paths_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {
@@ -2022,6 +2086,7 @@ impl Database {
                 },
                 snapshot.as_ref(),
                 Some(&prepared_paths),
+                independent,
             )
             .await?;
         }
@@ -2085,7 +2150,14 @@ impl Database {
         .await?)
         }.await;
             let contention = match &result {
-                Err(ConversationContentError::StatsWriterBusy) => "stats_writer_busy",
+                Err(ConversationContentError::RequiresRebuild) if independent => {
+                    // Release the shared gate, source rows and any partial delta
+                    // before retrying the entire operation under exclusive mode.
+                    transaction.rollback().await?;
+                    independent = false;
+                    continue;
+                }
+                Err(ConversationContentError::WriterBusy(reason)) => *reason,
                 Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
                 _ => break (transaction, result),
             };
@@ -2130,7 +2202,8 @@ impl Database {
                 let rollback_confirmed = transaction.rollback().await.is_ok();
                 let failure_kind = match &error {
                     ConversationContentError::CandidatesChanged => "candidates_changed",
-                    ConversationContentError::StatsWriterBusy => "stats_writer_busy",
+                    ConversationContentError::WriterBusy(reason) => *reason,
+                    ConversationContentError::RequiresRebuild => "requires_rebuild",
                     ConversationContentError::Database(_) => "database",
                     ConversationContentError::Application(_) => "application",
                 };
@@ -2219,6 +2292,7 @@ impl Database {
             input,
             None,
             None,
+            false,
         )
         .await
         .map_err(Into::into)
@@ -2236,6 +2310,7 @@ impl Database {
             input,
             snapshot,
             None,
+            false,
         )
         .await
     }
@@ -2246,6 +2321,7 @@ impl Database {
         input: ConversationObservationInput<'_>,
         snapshot: Option<&ConversationSemanticSnapshot>,
         prepared_paths: Option<&prefix_storage::PreparedCandidatePaths>,
+        independent: bool,
     ) -> Result<Uuid, ConversationContentError> {
         let ConversationObservationInput {
             key,
@@ -2258,9 +2334,8 @@ impl Database {
             attach_request_record,
             content_stored,
         } = input;
-        // The owning transaction takes the exclusive archive write gate before source locks:
-        // identity publication can reclassify or merge sessions and replace their aggregates.
-        // Re-entering shared mode here never upgrades a writer that already holds source locks.
+        // The owner already holds the gate. Independent archives can apply
+        // deltas but must restart under exclusive mode for any replacement.
         lock_request_stats_writer_in_transaction(transaction).await?;
         let atoms = extract_atoms(request_json);
         let nodes = build_prefix(&atoms);
@@ -2432,6 +2507,18 @@ impl Database {
         let mut candidate_selection: Option<ConversationSelection> = None;
         for row in candidates {
             let candidate_session: Option<String> = row.try_get("explicit_session_id")?;
+            if independent {
+                if candidate_session.is_none() {
+                    return Err(ConversationContentError::RequiresRebuild);
+                }
+                if candidate_session == hints.session_id
+                    && let Some(existing) = &existing_identity
+                    && existing.try_get::<String, _>("cluster_id")?
+                        != row.try_get::<String, _>("cluster_id")?
+                {
+                    return Err(ConversationContentError::RequiresRebuild);
+                }
+            }
             let candidate_turn: Option<String> = row.try_get("turn_id")?;
             let candidate_response: Option<String> = row.try_get("upstream_response_id")?;
             let candidate_branch: Option<String> = row.try_get("branch_id")?;
@@ -2741,7 +2828,9 @@ impl Database {
             enqueue_initial_session_title(transaction, key.tenant_id, key.key_id, cluster_id)
                 .await?;
         }
-        if let Some(request_created_at) = request_created_at {
+        if let Some(request_created_at) = request_created_at
+            && !(independent && enriching_identity)
+        {
             let attached = sqlx::query(
                 "UPDATE request_records SET conversation_cluster_id = $1 WHERE id = $2 AND created_at = $3",
             )
@@ -2755,12 +2844,16 @@ impl Database {
             if attached.rows_affected() != 1 && snapshot.rows_affected() != 1 {
                 return Err(AppError::internal("conversations_site_1").into());
             }
-            if request_fact_exists {
-                reclassify_request_session_in_transaction(
-                    transaction,
-                    parse_uuid(request_id.clone())?,
-                )
-                .await?;
+            if request_fact_exists
+                && let super::super::session_rollup::SessionProjection::RequiresRebuild =
+                    reclassify_request_session_in_transaction(
+                        transaction,
+                        parse_uuid(request_id.clone())?,
+                        !independent,
+                    )
+                    .await?
+            {
+                return Err(ConversationContentError::RequiresRebuild);
             }
         }
         if let Some(turn_id) = hints.turn_id.as_deref() {

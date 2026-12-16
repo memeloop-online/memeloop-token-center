@@ -86,7 +86,18 @@ if (eventName === 'pull_request' && !forceFull && changes.length === 0) {
 // this allowlist, so an unknown path still builds the same-run binary.
 const memorySafe = /^(?:docs\/|web\/|charts\/|openapi\/|tests\/(?!load(?:\/|$))|README\.md$|LICENSE$|\.gitignore$|compose\.yaml$)/;
 const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
-const memory = eventName === 'push' || fullCoverage || paths.some((path) => !memorySafe.test(path));
+const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0;
+// Online operator SQL is not embedded in the binary or replayed by migration
+// smoke. Its low-lock and index contracts run in the mandatory packaging job.
+const postgresOpsInputs = new Set([
+  'ops/postgres/README.md',
+  'ops/postgres/history-partition-backfill.sql',
+  'ops/postgres/history-partition-indexes.sql',
+]);
+// Docs has its own site build and Chromium preview. Keep release builds on push.
+const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
+const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
+const memory = eventName === 'push' || fullCoverage || (!staticPr && paths.some((path) => !memorySafe.test(path)));
 // Both sides of rename/copy records participate, so a move to or from any
 // executable path stays full. Documentation and the browser application have
 // no service-binary inputs; treating that combined presentation-only surface
@@ -98,24 +109,16 @@ const memory = eventName === 'push' || fullCoverage || paths.some((path) => !mem
 const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
-const rust = fullCoverage || !(presentationOnly || staticContractsOnly);
-const web = fullCoverage || !staticContractsOnly;
-// These reviewed implementation leaves do not supply browser fixtures or API
-// shapes. Keep the Web job and real-service Cucumber coverage; only unchanged
-// presentation contracts may be omitted for a verified PR merge.
-const browserIndependentLeaves = new Set([
-  'src/api/proxy/lifecycle/cancellation.rs',
-  'src/db/requests/lifecycle/admission_lock_tests.rs',
-  'src/db/requests/pending_settlement.rs',
-]);
-// The standalone installer never handles inference requests. These modules
-// still run the service build, Rust suites and real-service Web E2E.
-const requestOnlyPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0
-  && paths.every(path => /^src\/(?:gateway_body|api\/proxy)(?:\.rs|\/.+\.rs)$/.test(path));
-const browserIndependentPr = eventName === 'pull_request' && merge !== undefined && changes.length > 0
-  && changes.every(({ paths }) => paths.every((path) => browserIndependentLeaves.has(path)));
-const browserContracts = web && !browserIndependentPr && !requestOnlyPr;
-const migration = fullCoverage || !(presentationOnly || staticContractsOnly);
+const staticOnly = staticContractsOnly || staticPr;
+const web = fullCoverage || !staticOnly;
+const rust = fullCoverage || !(staticOnly || presentationOnly);
+const migration = rust;
+// Request execution and persistence are outside the standalone installer.
+// Keep real-service Web E2E, authorization, Rust, migration and memory coverage.
+const requestModule = /^src\/(?:gateway_body|api\/proxy|proxy_lifecycle|db\/(?:requests|request_pool|request_history|gateway_persistence|history_immutable_outbox|tests\/terminal_stats_write))(?:\/\w+)*\.rs$/;
+const requestOnlyPr = verifiedPr && paths.every(path => requestModule.test(path));
+// The session-detail browser contract reads this Rust source directly.
+const browserContracts = web && (!requestOnlyPr || paths.includes('src/db/requests/conversations.rs'));
 const pluginInstaller = fullCoverage || (!requestOnlyPr && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
 
 appendFileSync(
