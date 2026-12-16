@@ -24,7 +24,7 @@ on:
       - src/response_archive_spool/**
       - .github/workflows/conversation-objects.yml
       - .github/actions/local-postgres/**
-      - scripts/ci/archive-rustfs.sh
+      - .github/actions/archive-rustfs/**
   workflow_dispatch:
 
 permissions:
@@ -61,11 +61,15 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Start isolated RustFS TEST fixture
-        env:
+        uses: ./.github/actions/archive-rustfs
+        with:
+          operation: start
+        env: &rustfs-server
           RUSTFS_ACCESS_KEY: rustfs-test-fixture
           RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
+      - name: Create RustFS test buckets
+        env: *rustfs-server
         run: |
-          bash scripts/ci/archive-rustfs.sh start
           for attempt in $(seq 1 60); do
             if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
               --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" \
@@ -84,7 +88,7 @@ jobs:
       - run: cargo test --locked --lib api::proxy::buffered_upstream
       - run: cargo test --locked --lib api::proxy::tests::memory_metrics
       - name: Verify paid carrier PUT under RustFS workspace pressure
-        env:
+        env: &rustfs-client
           MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
           MTC_RUSTFS_TEST_BUCKET: conversation-contract-test
           MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
@@ -126,18 +130,20 @@ jobs:
       - run: cargo test --locked --lib -- response_archive_spool::tests response_archive_spool::producer::workspace_fairness_contracts response_archive_spool::producer::tests
       - run: cargo test --locked --lib buffered_archive_waits_off_frontend
       - run: cargo test --locked --lib object_capture_recovers_a_completed_request
-      - name: Verify RustFS multipart CAS and restart restoration
-        env:
-          MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
-          MTC_RUSTFS_TEST_BUCKET: conversation-contract-test
-          MTC_RUSTFS_TEST_ACCESS_KEY: rustfs-test-fixture
-          MTC_RUSTFS_TEST_SECRET_KEY: synthetic-test-only-secret-707
+      - name: Verify RustFS multipart CAS
+        env: *rustfs-client
         run: |
           cargo test --locked --lib training_cas_real_s3_configuration_and_reader -- --ignored
           MTC_RUSTFS_TEST_CANONICAL_BUCKET=conversation-canonical-test cargo test --locked --lib rustfs_archive_writes_canonical_cas_and_preserves_old_sources -- --ignored
           cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
-          RUSTFS_ACCESS_KEY="$MTC_RUSTFS_TEST_ACCESS_KEY" RUSTFS_SECRET_KEY="$MTC_RUSTFS_TEST_SECRET_KEY" \
-            bash scripts/ci/archive-rustfs.sh restart
+      - name: Restart RustFS with existing data
+        uses: ./.github/actions/archive-rustfs
+        with:
+          operation: restart
+        env: *rustfs-server
+      - name: Verify RustFS restoration after restart
+        env: *rustfs-client
+        run: |
           ready=false
           for attempt in $(seq 1 60); do
             if curl --fail --silent --aws-sigv4 'aws:amz:us-east-1:s3' \
@@ -173,5 +179,7 @@ jobs:
       - run: cargo test --locked --lib api::proxy::tests::kimi
       - run: cargo test --locked --lib saturated_request_archive_does_not_change_sse_or_exactly_once_settlement
       - name: RustFS fixture diagnostics
-        if: always() && hashFiles('scripts/ci/archive-rustfs.sh') != ''
-        run: bash scripts/ci/archive-rustfs.sh diagnostics
+        if: always() && hashFiles('.github/actions/archive-rustfs/action.yml') != ''
+        uses: ./.github/actions/archive-rustfs
+        with:
+          operation: diagnostics
