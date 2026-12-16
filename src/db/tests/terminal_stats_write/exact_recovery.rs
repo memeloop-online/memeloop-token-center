@@ -595,7 +595,13 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
         .with_terminal_stats_write_enabled(true)
         .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
         .unwrap();
-    let (_, _, request_id) = deferred_success(&db).await;
+    let (key, _, request_id) = deferred_success(&db).await;
+    let created_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1")
+            .bind(request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
     // Inspect the real backend at the end of native capture. The fact may be
     // locked, but no other request should be queued behind our rollup writes.
     sqlx::raw_sql(
@@ -621,21 +627,37 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
         .execute(&mut *gate)
         .await
         .unwrap();
-    let saved = tokio::time::timeout(
+    // Isolate the point read: source journal triggers still intentionally
+    // inspect all namespaces for collisions during writes.
+    let mut reader = db.pool.begin().await.unwrap();
+    let identity = crate::request_history::HistoryIdentity {
+        source: "native".into(),
+        request_id,
+        tenant_id: key.tenant_id,
+        key_id: key.key_id,
+        created_at,
+    };
+    let view = tokio::time::timeout(
         Duration::from_secs(5),
-        db.recover_terminal_stats_batch(TerminalRecoveryBatch {
-            from_created_at: 0,
-            to_created_at: unix_millis() + 1,
+        Database::history_original_view_in_transaction(&mut reader, &identity),
+    )
+    .await
+    .expect("native point read must not wait for unrelated archive tables")
+    .unwrap();
+    assert!(view.is_some());
+    reader.rollback().await.unwrap();
+    gate.rollback().await.unwrap();
+    let saved = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            from_created_at: created_at,
+            to_created_at: created_at + 1,
             after: None,
             limit: 1,
             events_only: false,
             apply: true,
-        }),
-    )
-    .await
-    .expect("native capture must not wait for unrelated archive tables")
-    .unwrap();
-    gate.rollback().await.unwrap();
+        })
+        .await
+        .unwrap();
     assert_eq!(saved.applied, 1);
     let frozen: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM request_history_immutable_outbox o
