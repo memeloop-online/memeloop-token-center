@@ -258,8 +258,7 @@ async fn prepare_authorized_proxy_routes(
     candidate_preparation.finish("completed", None, None);
     let (input_token_ceiling, output_token_ceiling, output_token_limit) =
         candidate_reservation_bounds(&primary, original_body_length, output_choice_count)?;
-    // Group selection can replace this plan. Keep one live plan outside
-    // the routing future rather than reserving space for both variants.
+    // The group selection queue needs a pointer, not the full provider plan.
     Ok(Box::new(AuthorizedProxyRoutes {
         refreshed_candidates,
         primary,
@@ -1596,7 +1595,7 @@ async fn route_parsed_request(
         output_token_ceiling: _,
         output_token_limit: _,
         output_choice_count,
-    } = *route_plan;
+    } = *{ route_plan };
     if primary.is_component() {
         drop(request_json);
         return Box::pin(execute_component_primary(
