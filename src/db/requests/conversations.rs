@@ -1548,6 +1548,7 @@ impl Database {
         const WIDTH: usize = crate::db::session_reading::CONTEXT_PAGE_NODES as usize;
         static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(WIDTH);
         let mut positions = Vec::with_capacity(rows.len());
+        let mut last_position = Vec::new();
         let mut unique = HashMap::<String, usize>::new();
         let mut previous = None;
         // Release the SQL query and its connection before opening body objects.
@@ -1566,7 +1567,13 @@ impl Database {
             let reference =
                 reference.ok_or_else(|| AppError::storage("conversation_body_missing"))?;
             let next = unique.len();
-            positions.push(*unique.entry(reference).or_insert(next));
+            let index = *unique.entry(reference).or_insert(next);
+            if index == next {
+                last_position.push(positions.len());
+            } else {
+                last_position[index] = positions.len();
+            }
+            positions.push(index);
             previous = Some(row.try_get::<String, _>("node_hash")?);
         }
         if previous.as_deref() != Some(leaf_node_hash) {
@@ -1590,7 +1597,14 @@ impl Database {
         }
         Ok(positions
             .into_iter()
-            .filter_map(|index| turns[index].clone())
+            .enumerate()
+            .filter_map(|(position, index)| {
+                if position == last_position[index] {
+                    turns[index].take()
+                } else {
+                    turns[index].clone()
+                }
+            })
             .collect())
     }
 

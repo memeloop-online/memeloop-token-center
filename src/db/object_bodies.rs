@@ -1358,7 +1358,11 @@ mod tests {
             "sqlite://{}?mode=rwc",
             directory.path().join("long-training.db").display()
         );
-        let database = Database::connect(&database_url).await.unwrap();
+        let (archive, take_gets) = ArchiveStore::counting_body_reads_for_test();
+        let database = Database::connect(&database_url)
+            .await
+            .unwrap()
+            .with_archive(archive);
         database.migrate().await.unwrap();
         let tenant = Uuid::now_v7();
         let tenant_string = tenant.to_string();
@@ -1385,11 +1389,13 @@ mod tests {
             insert.build().execute(&database.pool).await.unwrap();
         }
         let leaf = format!("node-{TURNS}");
+        take_gets();
         let turns = database
             .export_training_dialogue(tenant, &leaf)
             .await
             .unwrap();
         assert_eq!(turns.len(), TURNS);
+        assert_eq!(take_gets(), 1);
         assert!(turns.iter().all(|turn| turn.parts[0]["text"] == "完整对话"));
         let second = database
             .store_body_reference(
@@ -1402,11 +1408,13 @@ mod tests {
             .bind(&tenant_string).bind(second).execute(&database.pool).await.unwrap();
         sqlx::query("UPDATE context_nodes SET atom_hash='second' WHERE tenant_id=$1 AND depth IN (2,33,4099)")
             .bind(&tenant_string).execute(&database.pool).await.unwrap();
+        take_gets();
         let mixed = database
             .export_training_dialogue(tenant, &leaf)
             .await
             .unwrap();
         assert_eq!(mixed.len(), TURNS);
+        assert_eq!(take_gets(), 2);
         for (index, turn) in mixed.iter().enumerate() {
             let expected = if [1, 32, 4098].contains(&index) {
                 "answer"

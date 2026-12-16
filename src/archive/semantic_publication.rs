@@ -389,6 +389,16 @@ mod exact_read_tests {
         miss_once: AtomicBool,
         fail_once: AtomicBool,
     }
+    impl ArchiveStore {
+        pub(crate) fn counting_body_reads_for_test() -> (Self, impl Fn() -> usize) {
+            let store = Arc::new(ObservedStore::default());
+            let mut archive = super::super::tests::memory_store();
+            archive.inner = store.clone();
+            (archive, move || {
+                std::mem::take(&mut *store.gets.lock().unwrap()).len()
+            })
+        }
+    }
     impl std::fmt::Display for ObservedStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("exact-publication-synthetic-store")
