@@ -1,5 +1,13 @@
 # PostgreSQL history partition backfill
 
+For session body rebuilds, run `psql -v ON_ERROR_STOP=1 -f ops/postgres/session-rebuild-queue.sql`
+against the worker database in autocommit mode. This indexes pending work by
+lease owner so each queue count avoids scanning unrelated requests.
+
+For gateways using key-pair health signals, run `psql -v ON_ERROR_STOP=1 -f ops/postgres/latest-route-signal.sql`
+in autocommit mode. Check `EXPLAIN (ANALYZE, BUFFERS)` on the candidate lookup:
+the signal branch should read the newest eligible row without a separate sort.
+
 `backfill-postgres-history-partitions.ts` repairs historical rows that landed in
 `request_records_default` or `request_events_default` before their UTC daily
 partitions existed. It is PostgreSQL-only; SQLite migrations and test storage
