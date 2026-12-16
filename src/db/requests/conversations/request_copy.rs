@@ -99,8 +99,16 @@ impl Database {
         // match or a snapshot containing additional receipt fields.
         use sha2::{Digest, Sha256};
         let claimed_hash = format!("{:x}", Sha256::digest(previous.as_bytes()));
-        if claimed_hash != review.semantic_snapshot_sha256
-            && serde_json::from_str::<serde_json::Value>(&previous).ok()
+        let empty = serde_json::to_string(&archived_session_snapshot(&[], &[]))
+            .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
+        let manifest_hash = review.semantic_snapshot_sha256;
+        if previous == empty || previous == "{}" {
+            if claimed_hash != manifest_hash {
+                return Ok(false);
+            }
+        } else if (claimed_hash != manifest_hash
+            && format!("{:x}", Sha256::digest(empty.as_bytes())) != manifest_hash)
+            || serde_json::from_str::<serde_json::Value>(&previous).ok()
                 != Some(
                     serde_json::to_value(&snapshot)
                         .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?,

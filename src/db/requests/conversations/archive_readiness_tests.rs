@@ -4889,15 +4889,21 @@ async fn exact_request_archive_case(
             .unwrap();
     sqlx::query("UPDATE request_records SET request_object=$1,response_object=$2,completed_at=$3,status_code=200,error_code=NULL WHERE id=$4 AND created_at=$3")
             .bind(&old).bind(&gap).bind(created_at).bind(&id).execute(&db.pool).await.unwrap();
-    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL,terminal_lease_owner=$1,terminal_lease_expires_at=$2,lease_owner='terminal-v118',lease_expires_at=$2,semantic_snapshot_json='{}',attempts=7 WHERE request_id=$3")
-            .bind(owner.to_string()).bind(i64::MAX).bind(&id).execute(&db.pool).await.unwrap();
+    let initial = if project && !services {
+        r#"{"leaf":null,"atom_hashes":[]}"#
+    } else {
+        "{}"
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=NULL,terminal_lease_owner=$1,terminal_lease_expires_at=$2,lease_owner='terminal-v118',lease_expires_at=$2,semantic_snapshot_json=$4,attempts=7 WHERE request_id=$3")
+            .bind(owner.to_string()).bind(i64::MAX).bind(&id).bind(initial).execute(&db.pool).await.unwrap();
     let mut exact = crate::db::ExactRequestArchiveCopy {
         tenant_id: tenant,
         key_id: fixture.key.key_id,
         request_id: rid,
         created_at,
         lease_owner: (!terminal).then_some(owner),
-        semantic_snapshot_sha256: terminal.then(|| format!("{:x}", Sha256::digest(b"{}"))),
+        semantic_snapshot_sha256: terminal
+            .then(|| format!("{:x}", Sha256::digest(initial.as_bytes()))),
         expected_history_target: None,
         old_locator: old.clone(),
         response_gap: Some(gap.clone()),
@@ -5077,6 +5083,7 @@ async fn exact_request_archive_case(
                 .execute(&db.pool)
                 .await
                 .unwrap();
+            assert!(!db.project_exact_request_copy(&stale).await.unwrap());
         }
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
         assert!(db.project_exact_request_copy(&exact).await.unwrap());
