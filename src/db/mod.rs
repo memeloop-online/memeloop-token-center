@@ -615,20 +615,13 @@ impl Database {
             .await
             .map_err(AppError::from)?;
         let result = async {
-            sqlx::query("SELECT 1")
-                .execute(&mut *connection)
-                .await
-                .map_err(AppError::from)?;
             let schema = self
-                .schema_status(&mut connection, progress)
+                .readiness_schema_and_archive(&mut connection, progress)
                 .await
                 .map_err(AppError::from)?;
             if !schema.is_ready() {
                 return Err(DatabaseReadinessError::SchemaOutdated(schema));
             }
-            self.archive_staging_readiness_check(&mut connection, progress)
-                .await
-                .map_err(AppError::from)?;
             Ok(())
         }
         .await;

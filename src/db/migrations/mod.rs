@@ -1895,17 +1895,44 @@ pub(super) async fn validate_started_capability(
     online164::verify(connection).await
 }
 
+fn migration_status(
+    migrations: &[Migration],
+    applied_versions: &[i64],
+    replacement: bool,
+) -> DatabaseSchemaStatus {
+    let missing_migration_count = migrations
+        .iter()
+        .filter(|migration| !(replacement && migration.version == 164))
+        .filter(|migration| applied_versions.binary_search(&migration.version).is_err())
+        .count();
+    DatabaseSchemaStatus {
+        required_version: migrations
+            .last()
+            .map(|migration| migration.version)
+            .unwrap_or_default(),
+        latest_applied_version: applied_versions.last().copied(),
+        missing_migration_count,
+    }
+}
+
 impl Database {
-    pub(super) async fn schema_status(
+    pub(super) async fn readiness_schema_and_archive(
         &self,
         connection: &mut AnyConnection,
         progress: &DatabaseReadinessProgress,
     ) -> Result<DatabaseSchemaStatus, sqlx::Error> {
-        let migrations = match self.backend {
-            DatabaseBackend::PostgreSql => POSTGRES_MIGRATIONS,
-            DatabaseBackend::Sqlite => SQLITE_MIGRATIONS,
-        };
-        if matches!(self.backend, DatabaseBackend::PostgreSql) && self.legacy163_mode()? {
+        if matches!(self.backend, DatabaseBackend::PostgreSql) && !self.legacy163_mode()? {
+            // The ledger query itself proves connectivity on the acquired connection.
+            progress
+                .enter(
+                    DatabaseReadinessStage::Schema,
+                    DatabaseReadinessPhase::Query,
+                )
+                .await;
+            return started_duty::readiness(connection, progress).await;
+        }
+        sqlx::query("SELECT 1").execute(&mut *connection).await?;
+        let status = if matches!(self.backend, DatabaseBackend::PostgreSql) {
             let mut snapshot = connection.begin().await?;
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                 .execute(&mut *snapshot)
@@ -1916,43 +1943,35 @@ impl Database {
             )
             .await?;
             snapshot.commit().await?;
-            if report.is_some_and(|r| r.track.linear_generation() == 163) {
-                return Ok(DatabaseSchemaStatus {
-                    required_version: 163,
-                    latest_applied_version: Some(163),
-                    missing_migration_count: 0,
-                });
+            if !report.is_some_and(|r| r.track.linear_generation() == 163) {
+                return Err(sqlx::Error::Protocol(
+                    "capability track changed; restart validation required".into(),
+                ));
             }
-            return Err(sqlx::Error::Protocol(
-                "capability track changed; restart validation required".into(),
-            ));
-        }
-        let required_version = migrations
-            .last()
-            .map(|migration| migration.version)
-            .unwrap_or_default();
-        progress
-            .enter(
-                DatabaseReadinessStage::Schema,
-                DatabaseReadinessPhase::Query,
+            DatabaseSchemaStatus {
+                required_version: 163,
+                latest_applied_version: Some(163),
+                missing_migration_count: 0,
+            }
+        } else {
+            progress
+                .enter(
+                    DatabaseReadinessStage::Schema,
+                    DatabaseReadinessPhase::Query,
+                )
+                .await;
+            let applied_versions = sqlx::query_scalar::<_, i64>(
+                "SELECT version FROM schema_migrations ORDER BY version",
             )
-            .await;
-        let applied_versions =
-            sqlx::query_scalar::<_, i64>("SELECT version FROM schema_migrations ORDER BY version")
-                .fetch_all(&mut *connection)
+            .fetch_all(&mut *connection)
+            .await?;
+            migration_status(SQLITE_MIGRATIONS, &applied_versions, false)
+        };
+        if status.is_ready() {
+            self.archive_staging_readiness_check(connection, progress)
                 .await?;
-        let replacement = matches!(self.backend, DatabaseBackend::PostgreSql)
-            && started_duty::verified(connection).await?;
-        let missing_migration_count = migrations
-            .iter()
-            .filter(|migration| !(replacement && migration.version == 164))
-            .filter(|migration| applied_versions.binary_search(&migration.version).is_err())
-            .count();
-        Ok(DatabaseSchemaStatus {
-            required_version,
-            latest_applied_version: applied_versions.last().copied(),
-            missing_migration_count,
-        })
+        }
+        Ok(status)
     }
 
     pub async fn migrate(&self) -> Result<(), sqlx::Error> {
