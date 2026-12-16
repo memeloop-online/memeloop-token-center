@@ -408,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn wreq_classification_covers_disjoint_pre_header_failures() {
+    fn transport_stage_covers_disjoint_pre_header_failures() {
         for (flags, expected) in [
             ([true, false, false, false, false], "proxy_connect"),
             ([false, true, false, false, false], "dns"),
