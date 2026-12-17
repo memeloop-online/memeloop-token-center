@@ -85,7 +85,7 @@ test('filter-assistant choice exposes configuration availability without probing
 
 test('probe settings expose a per-upstream opt-in and independent billing', async () => {
   const component = await readFile(new URL('../src/operator/HealthProbeSettings.tsx', import.meta.url), 'utf8');
-  assert.match(component, /type="checkbox" checked=\{value\.enabled\}/);
+  assert.match(component, /<Checkbox[^>]*checked=\{value\.enabled\}/);
   assert.match(component, /health-probe-settings/);
   assert.match(component, /billing_key_id/);
   assert.match(component, /interval_seconds/);

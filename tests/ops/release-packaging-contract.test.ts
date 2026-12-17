@@ -5,19 +5,20 @@ import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
-type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
+type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; shell?: string; with?: Record<string, unknown>; env?: Record<string, unknown>; 'timeout-minutes'?: number; 'continue-on-error'?: boolean; 'working-directory'?: string };
 type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
+  env?: Record<string, string>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
   jobs?: Record<string, WorkflowJob>;
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 
-test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
+test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web', 'web-browser', 'web-e2e'];
+  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
@@ -62,12 +63,7 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(runner('push', 'refs/tags/v1.0.0'), 'ubuntu-latest');
   assert.equal(runner('workflow_dispatch', 'refs/heads/other'), 'ubuntu-latest');
   assert.equal(runner('push', master, repo, 'User', 'external/fork'), 'ubuntu-latest');
-  const aggregate = (cancelled: boolean, enabled: boolean) => runInNewContext(jobs.web?.if ?? '', {
-    always: () => true, cancelled: () => cancelled, needs: { changes: { outputs: { web: String(enabled) } } },
-  });
-  assert.equal(aggregate(false, true), true);
-  assert.equal(aggregate(true, true), false);
-  assert.equal(aggregate(false, false), false);
+  assert.equal(jobs.web, undefined, 'Web results must not require a separate runner');
   const browser = jobs['web-browser']!;
   assert.equal(browser.strategy?.matrix, undefined);
   assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-contracts-${{ github.sha }}');
@@ -77,11 +73,62 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(uploads[0]?.with?.path, 'web/e2e-artifacts/');
   assert.equal(uploads[0]?.with?.['retention-days'], 14);
   assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
-  for (const step of jobs.web!.steps!) {
-    assert.equal(step.uses, undefined, 'Web gate must not download or re-upload browser evidence');
-    assert.equal(runInNewContext(step.if!.slice(3, -2), {
-      cancelled: () => true,
-    }), false, `${step.name} must stop on cancellation`);
+});
+
+test('both web checks reuse only the locked Playwright Chromium installation on isolated runners', async () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  for (const [job, profile] of [['web-e2e', 'browser-oidc'], ['web-browser', 'browser']] as const) {
+    const steps = jobs[job]!.steps!;
+    const preparation = steps.filter(step => step.uses === './.github/actions/prepare-chromium');
+    assert.equal(preparation.length, 1);
+    assert.equal(preparation[0]!['timeout-minutes'], 15);
+    const tools = steps[steps.indexOf(preparation[0]!) - 1]!;
+    assert.equal(tools.uses, './.github/actions/local-debian-tools');
+    assert.equal(tools.if, "runner.environment == 'self-hosted'");
+    assert.equal(tools.with?.profile, profile);
+    assert.ok(!steps.some(step => step.run?.includes('playwright install')));
+  }
+  const { runs } = parse(read('.github/actions/prepare-chromium/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  const [locate, restore, install, save] = runs.steps;
+  assert.equal(runs.steps.length, 4);
+  for (const step of [locate, install]) {
+    assert.equal(step?.['working-directory'], 'web');
+    assert.equal(step?.shell, 'node {0}');
+  }
+  assert.equal(locate?.if, "runner.environment == 'self-hosted'");
+  assert.equal(locate?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.locate())");
+  assert.equal(install?.if, undefined);
+  assert.equal(install?.env?.RUNNER_KIND, '${{ runner.environment }}');
+  assert.equal(install?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))");
+  assert.equal(install?.['continue-on-error'], undefined);
+  assert.equal(restore?.if, "runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'");
+  assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true'`);
+  for (const [step, operation] of [[restore, 'restore'], [save, 'save']] as const) {
+    assert.equal(step?.uses, `actions/cache/${operation}@0057852bfaa89a56745cba8c7296529d2fc39830`);
+    assert.equal(step?.['continue-on-error'], true);
+    assert.deepEqual(step?.with, {
+      key: 'playwright-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.browsers.outputs.version }}',
+      path: '${{ steps.browsers.outputs.paths }}',
+    });
+  }
+  type Revision = { name: string; revision: string };
+  const chromium: {
+    browserCache(executable: string, browsers: Revision[], exists: (file: string) => boolean): { paths: string[]; complete: boolean };
+    install(runner: string, execute: (command: string, args: string[], options: object) => void): void;
+  } = await import(new URL('../../web/scripts/ci-chromium.mjs', import.meta.url).href);
+  for (const runner of ['self-hosted', 'github-hosted']) {
+    const calls: unknown[] = [];
+    chromium.install(runner, (...args) => { calls.push(args); });
+    const flags = runner === 'self-hosted' ? [] : ['--with-deps'];
+    assert.deepEqual(calls, [['npx', ['--no-install', 'playwright', 'install', ...flags, 'chromium'], { stdio: 'inherit' }]]);
+  }
+  const root = '/custom cache/playwright';
+  const paths = ['chromium-42', 'chromium_headless_shell-43', 'ffmpeg-44'].map(name => `${root}/${name}`);
+  const browsers = ['chromium', 'chromium-headless-shell', 'ffmpeg', 'firefox'].map((name, i) => ({ name, revision: String(42 + i) }));
+  for (const missing of [undefined, ...paths]) {
+    const cache = chromium.browserCache(`${paths[0]}/chrome-linux64/chrome`, browsers,
+      file => paths.some(path => path !== missing && file === `${path}/INSTALLATION_COMPLETE`));
+    assert.deepEqual(cache, { paths, complete: missing === undefined });
   }
 });
 
@@ -124,6 +171,180 @@ test('real object storage runs once and partitioned tests keep their full proxy 
   assert.match(run, /cargo test --locked --all-features --test archive_s3/);
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
   assert.match(run, /cargo nextest run --locked --all-targets --all-features/);
+});
+
+test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  assert.deepEqual(env?.CI_SOURCE_PATHS?.trim().split('\n'), [
+    '/*', '!/vendor/oci-client/tests/fixtures/blob.tar.gz', '!/docs/screenshots/', '!/docs/public/images/',
+  ]);
+  const checkout = (job: string) => {
+    const step = jobs[job]?.steps?.find(candidate => candidate.uses?.startsWith('actions/checkout@'));
+    assert.ok(step?.with, `${job} must check out the repository`);
+    assert.equal(step.with['persist-credentials'], false);
+    return step.with;
+  };
+  for (const name of ['signed-host-contracts', 'rust-suite', 'web-e2e', 'web-browser', 'migration-smoke']) {
+    const inputs = checkout(name);
+    assert.equal(inputs['sparse-checkout-cone-mode'], false, name);
+    assert.equal(inputs['sparse-checkout'], '${{ env.CI_SOURCE_PATHS }}', name);
+  }
+  assert.ok(jobs['signed-host-contracts']?.steps?.some(step => step.run?.includes('git rev-parse HEAD')));
+  const api = checkout('api-contract');
+  assert.equal(api['sparse-checkout-cone-mode'], false);
+  assert.deepEqual(String(api['sparse-checkout']).trim().split('\n'), [
+    '/package.json', '/package-lock.json', '/openapi/', '/src/', '/tests/ops/',
+  ]);
+  for (const name of ['repository-security', 'dependency-security', 'packaging']) {
+    assert.equal(checkout(name)['sparse-checkout'], undefined, name);
+  }
+});
+
+test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
+  const optional = (step: SnapshotStep) => {
+    assert.equal(step['continue-on-error'], true);
+    assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
+  };
+  const [checkout, pack, advisories, shareAdvisories, upload] = jobs['memory-binary']!.steps!;
+  assert.equal(advisories?.id, 'rustsec');
+  assert.equal(shareAdvisories?.with?.name, 'rustsec-${{ github.sha }}');
+  assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
+  assert.equal(checkout?.with?.['fetch-depth'], 0);
+  assert.equal(checkout?.with?.['persist-credentials'], false);
+  assert.equal(pack?.id, 'source-pack');
+  optional(pack!);
+  assert.ok(pack!.run!.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
+  assert.match(pack!.run!, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
+  assert.ok(pack!.run!.includes('git rev-parse "$revision" "$revision^{tree}"'));
+  assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
+  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
+  assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
+  optional(upload!);
+  assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
+  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[0-9a-f]{40}$/);
+  assert.equal(upload?.with?.name, 'ci-source-${{ github.sha }}');
+  assert.equal(upload?.with?.path, '${{ runner.temp }}/source.pack');
+  assert.equal(upload?.with?.overwrite, true);
+  assert.equal(upload?.with?.['retention-days'], 1);
+  const restoreScript = env!.RESTORE_CI_SOURCE!;
+  assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
+  assert.match(restoreScript, /git index-pack --stdin --fsck-objects < "\$RUNNER_TEMP\/ci-source\/source\.pack"[\s\S]+git cat-file -p "\$GITHUB_SHA"/);
+  assert.ok(restoreScript.includes(`git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow`));
+  assert.ok(restoreScript.includes('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then test "${#parents[@]}" -eq 2; fi'));
+  assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
+  assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
+  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
+  const scopeSteps = jobs.changes!.steps!;
+  const hosted = scopeSteps.find(step => step.uses?.startsWith('actions/checkout@') && step.if === "runner.environment != 'self-hosted'");
+  assert.equal(hosted?.with?.['fetch-depth'], 0);
+  const fetchBase = scopeSteps.find(step => step.env?.BEFORE === '${{ github.event.before }}');
+  assert.equal(fetchBase?.if, "runner.environment == 'self-hosted' && github.event_name == 'push'");
+  assert.equal(fetchBase?.env?.BASE_REMOTE, "${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}");
+  assert.ok(fetchBase?.run?.includes('--depth=1 "$BASE_REMOTE" "$BEFORE"'));
+  const consumers = ['changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract'];
+  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
+  for (const name of consumers) {
+    const steps = jobs[name]!.steps! as SnapshotStep[];
+    const start = steps.findIndex(step => step.id === 'source-download');
+    const [download, restore, fallback] = steps.slice(start, start + 3);
+    optional(download!);
+    assert.equal(download?.if, "runner.environment == 'self-hosted'");
+    assert.match(download?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
+    assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/ci-source' });
+    optional(restore!);
+    assert.equal(restore?.id, 'source-restore');
+    assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
+    if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
+    assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
+    assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
+    if (name === 'changes') {
+      assert.equal(fallback?.if, "runner.environment == 'self-hosted' && steps.source-restore.outcome != 'success'");
+      assert.equal(fallback?.with?.['fetch-depth'], 2);
+      assert.ok(fallback?.with?.['sparse-checkout']);
+    } else {
+      assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
+    }
+    assert.equal(fallback?.['continue-on-error'], undefined);
+    assert.equal(fallback?.with?.['persist-credentials'], false);
+  }
+});
+
+function inOrder(script: string, commands: string[]) {
+  let offset = 0;
+  for (const command of commands) {
+    const index = script.indexOf(command, offset);
+    assert.ok(index >= 0, `missing or out-of-order command: ${command}`);
+    offset = index + command.length;
+  }
+}
+
+test('runner tools verify cached and downloaded archives before extraction', () => {
+  inOrder(read('.github/actions/runner-tool.ts'), [
+    "createHash('sha256').update(bytes).digest('hex') === sha",
+    'readFileSync(cached)', 'if (matches(bytes))', 'writeFileSync(destination, bytes',
+    'process.exit(0)', "execFileSync('curl'", "'--output', destination", 'if (!matches(readFileSync(destination)))',
+  ]);
+  const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const deny = jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
+  inOrder(deny, [
+    'node .github/actions/runner-tool.ts cargo-deny',
+    '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz"',
+    'tar -xzf "$dir/deny.tar.gz"', '"$dir/cargo-deny" --all-features check advisories bans licenses sources',
+  ]);
+  const nextest = jobs?.['rust-suite']?.steps?.find(step => step.name === 'Install pinned cargo-nextest')?.run ?? '';
+  inOrder(nextest, [
+    'node .github/actions/runner-tool.ts cargo-nextest',
+    'bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz"',
+    'tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz"',
+  ]);
+});
+
+test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
+  const { jobs, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  assert.equal(env?.SIGNED_HOST_CRANE_URL, 'https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz');
+  assert.equal(env?.SIGNED_HOST_CRANE_SHA256, '5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e');
+  type ToolStep = WorkflowStep & { 'continue-on-error'?: boolean };
+  const tools = jobs!['memory-binary']!.steps!.slice(-3) as ToolStep[];
+  assert.deepEqual(tools.map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
+  const [cache, verify, upload] = tools;
+  assert.ok(tools.every(step => step['continue-on-error'] === true));
+  const rustScope = "steps.memory-scope.outputs.rust == 'true'";
+  assert.equal(cache?.if, rustScope);
+  assert.equal(verify?.if, rustScope);
+  assert.equal(upload?.if, `${rustScope} && steps.crane-verify.outcome == 'success'`);
+  assert.equal(cache?.uses, 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830');
+  assert.deepEqual(cache?.with, {
+    path: '${{ runner.temp }}/signed-host-tool/crane.tar.gz',
+    key: 'signed-host-crane-linux-x64-${{ env.SIGNED_HOST_CRANE_SHA256 }}',
+  });
+  const checksum = 'echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict';
+  inOrder(verify?.run ?? '', [
+    'set -euo pipefail', `! ${checksum}; then`, 'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output "$archive"',
+    'echo "$SIGNED_HOST_CRANE_SHA256  $archive" | sha256sum --check --strict', 'mv -T "$archive" crane.tar.gz',
+  ]);
+  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[a-f0-9]{40}$/);
+  assert.equal(upload?.with?.name, 'signed-host-crane-${{ github.sha }}');
+  assert.equal(upload?.with?.path, cache?.with?.path);
+  assert.equal(upload?.with?.overwrite, true);
+  const { runs } = parse(read('.github/actions/prepare-signed-host/action.yml')) as { runs: { steps: ToolStep[] } };
+  const [local, download, prepare] = runs.steps;
+  assert.equal(local?.id, 'runner-crane');
+  assert.equal(local?.if, "runner.environment == 'self-hosted'");
+  inOrder(local?.run ?? '', ['runner-tool.ts" crane "$SIGNED_HOST_CRANE_SHA256"', "echo 'hit=true'"]);
+  assert.equal(download?.if, "runner.environment == 'self-hosted' && steps.runner-crane.outputs.hit != 'true'");
+  assert.equal(download?.['continue-on-error'], true);
+  assert.match(download?.uses ?? '', /^actions\/download-artifact@[a-f0-9]{40}$/);
+  assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/signed-host-tool' });
+  assert.equal(prepare?.['continue-on-error'], undefined);
+  inOrder(prepare?.run ?? '', [
+    'set -euo pipefail', 'docker pull', 'exit 0', 'install -m600 "$archive" crane.tar.gz', `! ${checksum}; then`,
+    'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
+    'tar -xzf crane.tar.gz crane', './crane config --platform linux/amd64 "$installer"',
+    './crane export --platform linux/amd64 "$installer"',
+  ]);
+  assert.ok(prepare?.run?.includes('installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"'));
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
@@ -263,13 +484,15 @@ test('release contains only runtime images and no retired migration delivery sur
   const httpSteps = parsed.jobs?.['signed-host-contracts']?.steps ?? [];
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   assert.equal(gateway?.with?.path, '${{ runner.temp }}/memory-binary/memeloop-token-center');
-  assert.equal(httpSteps.find(step => step.uses?.startsWith('actions/download-artifact@'))?.with?.name, gateway?.with?.name);
+  assert.ok(httpSteps.some(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === gateway?.with?.name));
   const verifyGateway = httpSteps.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
-  for (const step of memoryBinary?.steps?.slice((memoryBinary?.steps?.indexOf(memoryScope!) ?? -1) + 1) ?? []) {
+  const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
+  assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
+  for (const step of scopedSteps.slice(0, -3)) {
     assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
   }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
@@ -316,8 +539,6 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(parsed.jobs?.[jobName]?.needs, 'changes');
     assert.equal(parsed.jobs?.[jobName]?.if, '${{ !cancelled() }}', `${jobName} must run even if scope detection fails`);
   }
-  const deny = parsed.jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
-  assert.match(deny, /sha256sum --check --strict[\s\S]*"\$dir\/cargo-deny" --all-features check advisories bans licenses sources/);
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
@@ -370,8 +591,8 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
-  const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
+  const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
+  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
@@ -383,7 +604,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
       github, needs, steps, always: () => true, cancelled: () => cancelled, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
-  for (const name of ['web', 'api-contract', 'repository-security', 'dependency-security']) {
+  for (const name of ['publish-ghcr', 'api-contract', 'repository-security', 'dependency-security']) {
     assert.equal(admits(jobs[name]?.if, true), false, `${name}: a cancelled dispatch does not schedule new work`);
     assert.equal(admits(jobs[name]?.if), true);
   }
@@ -415,7 +636,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
-  for (const name of ['web', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
+  for (const name of ['web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
@@ -434,6 +655,28 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   github.ref_protected = false;
   needs['release-input-assembly']!.result = 'skipped';
   assert.equal(admits(jobs['publish-ghcr']?.if), true, 'existing master push behavior');
+  for (const [web, browser_contracts, e2e, browser, allowed] of [
+    ['false', 'false', 'skipped', 'skipped', true],
+    ['true', 'false', 'success', 'skipped', true],
+    ['true', 'true', 'success', 'success', true],
+    ['false', 'false', 'success', 'skipped', false],
+    ['false', 'false', 'skipped', 'success', false],
+    ['false', 'true', 'skipped', 'success', false],
+    ['false', 'true', 'skipped', 'skipped', false],
+    ['false', '', 'skipped', 'skipped', false],
+    ['', 'false', 'skipped', 'skipped', false],
+    ['true', '', 'success', 'skipped', false],
+    ['true', 'false', 'success', 'success', false],
+    ['true', 'false', 'skipped', 'skipped', false],
+    ['true', 'true', 'success', 'skipped', false],
+  ] as const) {
+    Object.assign(needs.changes!.outputs, { web, browser_contracts });
+    needs['web-e2e']!.result = e2e;
+    needs['web-browser']!.result = browser;
+    assert.equal(admits(jobs['publish-ghcr']?.if), allowed, `Web scopes ${web}/${browser_contracts}, results ${e2e}/${browser}`);
+  }
+  Object.assign(needs.changes!.outputs, { web: 'true', browser_contracts: 'true' });
+  needs['web-e2e']!.result = needs['web-browser']!.result = 'success';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), true);
   github.ref = 'refs/tags/v0.1.3';
   assert.equal(admits(jobs['publish-ghcr']?.if), true, 'existing validated version-tag push behavior');

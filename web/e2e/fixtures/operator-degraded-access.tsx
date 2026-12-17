@@ -77,7 +77,8 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       window.degradedOidc.deferSession = false;
       status = await new Promise<number>(resolve => { releaseSession = resolve; });
     }
-    return status === 200 ? Response.json({ ...operatorFixtureSession, session_epoch: epoch }) : new Response(null, { status });
+    const display_name = parameters.get('displayName') ?? operatorFixtureSession.display_name;
+    return status === 200 ? Response.json({ ...operatorFixtureSession, display_name, session_epoch: epoch }) : new Response(null, { status });
   }
   if (url.pathname === '/operator/auth/logout') {
     window.degradedOidc.logoutRequests.push({ method, credentials: init?.credentials, cache: init?.cache, redirect: init?.redirect, authorization: new Headers(init?.headers).has('Authorization') });

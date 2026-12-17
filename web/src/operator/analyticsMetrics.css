@@ -16,6 +16,11 @@
 .operator-overview-dashboard .analytics-metric .metric-value,
 .usage-page .usage-metrics .analytics-metric .metric-value { font-size: clamp(1.125rem, 8cqw, 1.85rem); line-height: 1.25; }
 .metrics .analytics-metric .metric-label { text-transform: none; letter-spacing: 0; font-size: 13px; line-height: 1.5; color: var(--mtc-data-muted, #a6bac0); }
+.metrics .analytics-metric[data-compact] { padding: 5px 10px; }
+.metrics .analytics-metric[data-compact] > .metric-value {
+  margin-top: 1px; font-size: clamp(16px, 9cqw, 20px); line-height: 1.2;
+  white-space: normal; overflow-wrap: anywhere;
+}
 .analytics-metric-note { display: block; color: #81949c; font-size: 11px; margin-top: 7px; }
 .analytics-metric-trend { position: absolute; inset: auto 0 0; width: 100%; height: 56%; fill: var(--mtc-data-primary, #72c7ba); opacity: .15; z-index: 0; }
 .analytics-metric[role='slider'] { cursor: crosshair; touch-action: pan-y; }

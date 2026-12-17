@@ -11,8 +11,47 @@ permissions:
   contents: read
 
 env:
+  # ARC ships the pinned toolchain; rustup selects it without fetching channel metadata.
+  RUSTUP_TOOLCHAIN: 1.95.0
+  CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
+  SIGNED_HOST_CRANE_URL: https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz
+  SIGNED_HOST_CRANE_SHA256: 5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e
+  # Product builds do not run the vendored OCI client's own tests or render the docs site.
+  CI_SOURCE_PATHS: |
+    /*
+    !/vendor/oci-client/tests/fixtures/blob.tar.gz
+    !/docs/screenshots/
+    !/docs/public/images/
+  # Only publish a verified checkout into an empty workspace, on the same filesystem.
+  # The staging repo has no remote, hooks, saved credentials or history beyond HEAD's parents.
+  RESTORE_CI_SOURCE: |
+    set -euo pipefail
+    shopt -s nullglob dotglob
+    entries=("$GITHUB_WORKSPACE"/*)
+    test "${#entries[@]}" -eq 0
+    stage=$(mktemp -d "$RUNNER_TEMP/ci-source.XXXXXXXX")
+    test "$(stat -c %d "$stage")" = "$(stat -c %d "$GITHUB_WORKSPACE")"
+    cd "$stage"
+    git init --quiet --template=
+    if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+      objects="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/tools/mtc-git/$CI_SOURCE_BASE/objects"
+      if [[ -d "$objects" ]]; then
+        printf '%s\n' "$objects" > .git/objects/info/alternates
+      fi
+    fi
+    git index-pack --stdin --fsck-objects < "$RUNNER_TEMP/ci-source/source.pack"
+    # Derive the depth-two boundary from the expected commit, never artifact metadata.
+    git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow
+    mapfile -t parents < .git/shallow
+    if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then test "${#parents[@]}" -eq 2; fi
+    for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done
+    git checkout --quiet --detach "$GITHUB_SHA"
+    test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+    git rev-parse 'HEAD^@' | cmp - .git/shallow
+    git fsck --connectivity-only --no-dangling
+    mv -T "$stage" "$GITHUB_WORKSPACE"
   PREPARE_LIGHTWEIGHT_WORKSPACE: |
     set -euo pipefail
     test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
@@ -55,8 +94,21 @@ jobs:
         id: scratch
         if: ${{ !cancelled() }}
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
-      - name: Check out scope files on the isolated runner
+      - id: source-download
         if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
+      - name: Check out scope files on the isolated runner
+        if: runner.environment == 'self-hosted' && steps.source-restore.outcome != 'success'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # A PR's merge commit must expose both parents to the scope detector.
@@ -83,12 +135,13 @@ jobs:
         if: runner.environment == 'self-hosted' && github.event_name == 'push'
         env:
           BEFORE: ${{ github.event.before }}
+          BASE_REMOTE: ${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}
         run: |
           if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" != 0000000000000000000000000000000000000000 ]] &&
              ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             # Shallow checkout normally already has the first parent. Fetch only
             # the exact event base for batched pushes. The scope check fails closed.
-            if ! timeout 120s git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --filter=blob:none --depth=1 origin "$BEFORE"; then
+            if ! timeout 120s git -c protocol.version=2 fetch --no-tags --no-recurse-submodules --filter=blob:none --depth=1 "$BASE_REMOTE" "$BEFORE"; then
               echo "::warning::Could not fetch the exact pre-push commit; scope detection will use full coverage if it cannot verify the range."
             fi
           fi
@@ -123,15 +176,44 @@ jobs:
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Prefer the pinned Trivy binary on self-hosted runners
+        id: trivy-cache
+        if: runner.environment == 'self-hosted'
+        run: |
+          cached="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/tools/trivy"
+          if [[ -f "$cached" && -r "$cached" ]]; then
+            dir=$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXXXX")
+            if install -m 500 "$cached" "$dir/trivy" &&
+              echo "379d59f24a4a828c55de5f0b91b6805cc35d13580180b658820e648611256166  $dir/trivy" | sha256sum --check --strict; then
+              echo "$dir" >> "$GITHUB_PATH"
+              echo "hit=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Use the official database unless the runner provides a mirror
+        run: echo "TRIVY_DB_REPOSITORY=${TRIVY_DB_REPOSITORY:-ghcr.io/aquasecurity/trivy-db:2}" >> "$GITHUB_ENV"
       - name: Reject secrets, high-risk dependency vulnerabilities and infrastructure misconfiguration
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
         with:
+          version: v0.70.0
+          skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
@@ -147,7 +229,21 @@ jobs:
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -157,23 +253,54 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run typecheck
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Restore the exact pinned RustSec scanner
         id: cargo-audit-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-0.22.2-rust-1.95.0
+      - name: Download this run's upstream advisory database
+        id: rustsec-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustsec-${{ github.sha }}
+          path: ${{ runner.temp }}/rustsec
+      - name: Use the same RustSec commit for both scanners
+        if: steps.rustsec-download.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rustsec"
+          sha=$(cat revision)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet --bare --template= --initial-branch=main db.git
+          git -C db.git index-pack --stdin --fsck-objects < advisory.pack
+          echo "$sha" > db.git/shallow
+          git -C db.git update-ref refs/heads/main "$sha"
+          git -C db.git fsck --strict
+          n=${GIT_CONFIG_COUNT:-0}
+          {
+            # cargo-audit includes .git; cargo-deny uses the suffixless URL.
+            for suffix in .git ''; do
+              echo "GIT_CONFIG_KEY_$n=url.file://$PWD/db.git.insteadOf"
+              echo "GIT_CONFIG_VALUE_$n=https://github.com/RustSec/advisory-db$suffix"
+              n=$((n+1))
+            done
+            echo "GIT_CONFIG_COUNT=$n"
+          } >> "$GITHUB_ENV"
       - name: Enforce license, source, duplicate, ban, and advisory policy
         run: |
           set -euo pipefail
           # Same release as cargo-deny-action v2.1.1, without a Docker daemon.
           dir=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz \
-            -o "$dir/deny.tar.gz"
-          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $dir/deny.tar.gz" | sha256sum --check --strict
+          node .github/actions/runner-tool.ts cargo-deny \
+            9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
           "$dir/cargo-deny" --all-features check advisories bans licenses sources
       - name: Install the pinned RustSec scanner with its audited lockfile
@@ -216,17 +343,35 @@ jobs:
       run:
         working-directory: web
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -245,8 +390,7 @@ jobs:
           profile: browser-oidc
       - name: Install the Chromium driver used by Cucumber.js steps
         timeout-minutes: 15
-        run: |
-          npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
+        uses: ./.github/actions/prepare-chromium
       - name: Build the browser-test service before Cucumber.js starts it
         run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
       - run: npm run test:e2e
@@ -265,9 +409,26 @@ jobs:
       run:
         working-directory: web
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: .
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -278,7 +439,8 @@ jobs:
         if: runner.environment == 'self-hosted'
         with:
           profile: browser
-      - run: npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
+      - uses: ./.github/actions/prepare-chromium
+        timeout-minutes: 15
       - name: Run browser-backed web contracts
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
       - name: Retain browser evidence
@@ -289,27 +451,6 @@ jobs:
           path: web/e2e-artifacts/
           if-no-files-found: warn
           retention-days: 14
-
-  web:
-    needs: [changes, web-e2e, web-browser]
-    if: always() && needs.changes.outputs.web == 'true' && !cancelled()
-    # The browser job retains its own evidence. This gate only needs outcomes.
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    steps:
-      - name: Verify runner isolation and allocate a job-local directory
-        id: scratch
-        if: ${{ !cancelled() }}
-        run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
-      - name: Require all enabled Web checks
-        if: ${{ !cancelled() }}
-        env:
-          E2E: ${{ needs.web-e2e.result }}
-          BROWSER: ${{ needs.web-browser.result }}
-          BROWSER_ENABLED: ${{ needs.changes.outputs.browser_contracts }}
-        run: |
-          test "$E2E" = success
-          if [ "$BROWSER_ENABLED" = true ]; then test "$BROWSER" = success; else test "$BROWSER" = skipped; fi
 
   rust:
     needs: changes
@@ -340,8 +481,9 @@ jobs:
         with:
           node-version: 24.18.0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -484,19 +626,38 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/prepare-signed-host
+        env:
+          MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
         with:
@@ -655,15 +816,32 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -761,10 +939,9 @@ jobs:
       - name: Install pinned cargo-nextest
         if: matrix.name != 'cucumber'
         run: |
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            --output "$RUNNER_TEMP/cargo-nextest.tar.gz" \
+          node .github/actions/runner-tool.ts cargo-nextest \
+            bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz" \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.87/cargo-nextest-0.9.87-x86_64-unknown-linux-gnu.tar.gz
-          echo "bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e  $RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
@@ -809,15 +986,32 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -1015,9 +1209,30 @@ jobs:
         id: scratch
         if: ${{ !cancelled() }}
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.source-restore.outcome != 'success'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /package-lock.json
+            /openapi/
+            /src/
+            /tests/ops/
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -1069,6 +1284,64 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Pack the checked-out commit, direct parents and their trees before running repository code
+        id: source-pack
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Share immutable trees and blobs only; always ship the exact event commits.
+          export LC_ALL=C
+          base="$RUNNER_TEMP/base-objects"
+          : > "$base"
+          if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$CI_SOURCE_BASE^{commit}"; then
+            {
+              git rev-parse "$CI_SOURCE_BASE^{tree}"
+              git ls-tree -r -t --format='%(objectname)' "$CI_SOURCE_BASE"
+            } | sort -u > "$base"
+          fi
+          revisions=$(git rev-list -1 --parents HEAD)
+          for revision in $revisions; do
+            git rev-parse "$revision" "$revision^{tree}"
+            git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
+              awk '$1 == "160000" { exit 1 } { print $2 }'
+          done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+      - name: Fetch the latest RustSec main commit before running repository code
+        id: rustsec
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --no-tags --depth=1 --branch main --bare https://github.com/RustSec/advisory-db db.git
+          mkdir rustsec
+          git -C db.git rev-parse HEAD > rustsec/revision
+          git -C db.git rev-list --objects --no-object-names HEAD |
+            git -C db.git pack-objects --stdout > rustsec/advisory.pack
+      - name: Share the current advisory database with the dependency job
+        if: steps.rustsec.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: rustsec-${{ github.sha }}
+          path: ${{ runner.temp }}/rustsec
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
+      - name: Share the same-run Git snapshot with isolated checks
+        if: steps.source-pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/source.pack
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -1158,6 +1431,46 @@ jobs:
           path: ${{ runner.temp }}/memory-binary/
           if-no-files-found: error
           retention-days: 1
+      # Stage the signed-host tool separately; the release input never contains it.
+      - name: Cache the pinned signed-host Crane archive
+        id: crane-cache
+        if: steps.memory-scope.outputs.rust == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/signed-host-tool/crane.tar.gz
+          key: signed-host-crane-linux-x64-${{ env.SIGNED_HOST_CRANE_SHA256 }}
+      - name: Verify or fetch the signed-host Crane archive
+        id: crane-verify
+        if: steps.memory-scope.outputs.rust == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/signed-host-tool"
+          cd "$RUNNER_TEMP/signed-host-tool"
+          if [[ ! -f crane.tar.gz || -L crane.tar.gz ]] ||
+             ! echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict; then
+            archive=$(mktemp ./crane.XXXXXXXX)
+            curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
+              "$SIGNED_HOST_CRANE_URL" --output "$archive"
+            echo "$SIGNED_HOST_CRANE_SHA256  $archive" | sha256sum --check --strict
+            mv -T "$archive" crane.tar.gz
+          fi
+      - name: Share the verified signed-host Crane archive
+        id: crane-upload
+        if: steps.memory-scope.outputs.rust == 'true' && steps.crane-verify.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: signed-host-crane-${{ github.sha }}
+          path: ${{ runner.temp }}/signed-host-tool/crane.tar.gz
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
 
   release-input-assembly:
     if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.memory-binary.outputs.memory == 'true'
@@ -1222,11 +1535,14 @@ jobs:
       ((github.event_name == 'push' && (github.ref == 'refs/heads/master' || needs.changes.outputs.is_version_tag == 'true')) ||
        (github.event_name == 'workflow_dispatch' && github.repository == 'memeloop-online/memeloop-token-center' &&
         github.ref == 'refs/heads/master' && github.ref_protected == true)) &&
-      needs.changes.result == 'success' && needs.repository-security.result == 'success' &&
+      !cancelled() && needs.changes.result == 'success' && needs.repository-security.result == 'success' &&
       needs.dependency-security.result == 'success' && needs.api-contract.result == 'success' &&
       needs.packaging.result == 'success' && needs.memory-binary.result == 'success' &&
       (github.event_name != 'workflow_dispatch' || needs.release-input-assembly.result == 'success') &&
-      (needs.web.result == 'success' || (needs.changes.outputs.web == 'false' && needs.web.result == 'skipped')) &&
+      ((needs.changes.outputs.web == 'true' && needs.web-e2e.result == 'success') ||
+       (needs.changes.outputs.web == 'false' && needs.web-e2e.result == 'skipped')) &&
+      ((needs.changes.outputs.web == 'true' && needs.changes.outputs.browser_contracts == 'true' && needs.web-browser.result == 'success') ||
+       (needs.changes.outputs.browser_contracts == 'false' && needs.web-browser.result == 'skipped')) &&
       (needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')) &&
       (needs.signed-host-contracts.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-host-contracts.result == 'skipped')) &&
       (needs.rust-suite.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust-suite.result == 'skipped')) &&
@@ -1235,7 +1551,8 @@ jobs:
       - changes
       - repository-security
       - dependency-security
-      - web
+      - web-e2e
+      - web-browser
       - rust
       - signed-host-contracts
       - rust-suite

@@ -1,10 +1,11 @@
 .request-page-surface.panel,
 :root[data-theme] .request-page-surface.panel { padding: 0; border: 0; box-shadow: none; background: transparent; }
-.request-page-surface .traffic-heading { margin-bottom: 24px; }
-.request-page-surface .request-traffic-metrics { margin: 20px 0; }
-.request-page-surface .request-traffic-metrics .metric { border: 0; padding: 14px; box-shadow: none; }
-.request-page-surface .request-traffic-metrics .metric-value { font-family: inherit; font-size: clamp(20px, 3vw, 28px); font-weight: 600; }
-.request-metrics-scope { margin: -8px 0 20px; font-size: 12px; line-height: 1.6; color: var(--mtc-data-muted, #a6bac0); }
+.request-page-surface .traffic-heading { margin-bottom: 6px; }
+.request-page-surface .request-refresh-row { gap: 6px 12px; }
+.request-page-surface :is(.request-refresh-control, .request-refresh-pause, .typed-filter-builder) { margin: 0; min-width: 0; }
+.request-page-surface .request-traffic-metrics { margin: 8px 0 4px; gap: 8px; }
+.request-page-surface .usage-cost-lines { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+.request-metrics-scope { margin: 0 0 6px; font-size: 12px; line-height: 1.6; color: var(--mtc-data-muted, #a6bac0); }
 .request-table :is(th, td) { font-size: 13px; line-height: 1.55; }
 .request-table :is(small, .request-token-pending, .request-tps-value, .request-token-total, .request-upstream-name) { font-size: 12px; }
 .request-table .request-outcome { display: inline-flex; align-items: center; gap: 6px; white-space: normal; }

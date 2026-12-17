@@ -17,6 +17,7 @@ import { useOperatorDirectory } from './hooks/useOperatorDirectory';
 import { useOperatorScope } from './hooks/useOperatorScope';
 import { useOperatorRequestStream } from './hooks/useOperatorRequestStream';
 import { useRequestRefreshPreference } from './hooks/useRequestRefreshPreference';
+import { defaultSessionRefreshInterval, sessionRefreshPreferenceKey } from './sessionRefresh.js';
 import { isOperatorRouteKey, type OperatorRouteKey } from './scope/operatorRoutes';
 import { isPluginRouteKey } from '../app/routes';
 import { useGuardedNavigation } from '../app/NavigationGuard';
@@ -26,7 +27,7 @@ import { identityCopy } from './identityCopy';
 import { transportProxyGroupCopy } from './transportProxyGroupCopy';
 import { operatorLoginHref } from '../app/routes';
 import type { ProxyGroupNavigationContext } from '../app/proxyGroupNavigation';
-import { Notice, Button, Input, LoadingState, PageLoadingRegion } from '../design-system';
+import { Notice, Button, Field, Input, LoadingState, PageLoadingRegion, Select } from '../design-system';
 import {
   PluginContributionPage,
   PluginModelRouteActions,
@@ -174,7 +175,9 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     setPluginNavigationContext(current => current?.route === activeRoute ? current : undefined);
   }, [activeRoute]);
   const pageScopeKey = `${sessionScope.current.generation}:${scope.tenant}:${activeRoute === 'service-credentials' ? 'tenants' : activeRoute}`;
-  const requestRefresh = useRequestRefreshPreference();
+  const trafficRefresh = useRequestRefreshPreference();
+  const sessionRefresh = useRequestRefreshPreference(sessionRefreshPreferenceKey, defaultSessionRefreshInterval);
+  const requestRefresh = activeRoute === 'sessions' ? sessionRefresh : trafficRefresh;
   const stream = useOperatorRequestStream({
     token: scope.activeSessionKey,
     tenant: scope.tenant,
@@ -385,7 +388,8 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     }
   }
 
-  const accountName = sessionDisplay?.displayName ?? identityCopy(locale).sessionTitle;
+  // Keep the complete grant label in Identity management, not in the sidebar.
+  const accountName = sessionDisplay?.displayName.trim().replace(/\s+\(authentik console\)$/i, '') ?? identityCopy(locale).sessionTitle;
   const account = <span className="operator-session-display" title={accountName}>
     <span className="app-avatar" aria-hidden="true">{Array.from(accountName)[0]?.toLocaleUpperCase(locale)}</span>
     <b>{accountName}</b>
@@ -403,13 +407,13 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       if (!tenant || tenant === scope.tenant) return;
       void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.selectKnownTenant(tenant); });
     }}>
-      <label className="tenant-picker"><span>{t('tenants.name')}</span><Input name="tenant" required defaultValue={scope.tenant} /></label>
+      <Field className="tenant-picker" label={t('tenants.name')}><Input name="tenant" required defaultValue={scope.tenant} /></Field>
       <Button type="submit" appearance="primary">{locale.startsWith('zh') ? '使用此租户' : 'Use tenant'}</Button>
     </form>}
-    {!scope.canSelectKnownTenant && scope.activeSessionKey && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><label className="tenant-picker"><span>{t('operator.tenant')}</span><select value={scope.tenant} onChange={(event) => {
+    {!scope.canSelectKnownTenant && scope.activeSessionKey && (scope.tenants.length > 1 || activeRoute === 'credentials') && <div className="tenant-scope-switcher"><Field className="tenant-picker" label={t('operator.tenant')}><Select value={scope.tenant} onChange={(event) => {
       const tenant = event.target.value;
       void guardedNavigation(() => { clearRequestFilterReload(); reloadPending.current = false; setProxyContext({}); scope.setTenant(tenant); });
-    }}>{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</select></label></div>}
+    }}>{scope.tenants.map((value) => <option key={value.external_id} value={value.external_id}>{tenantDisplayName(value.external_id, locale)}</option>)}</Select></Field></div>}
     </>}
     {showNavigation && visibleNavigation.length > 0 && <nav className="tabs" role="tablist" aria-label={t('operator.sections')}>{visibleNavigation.map((item) => {
       const selected = activeRoute === item.route || activeRoute === 'service-credentials' && item.route === 'tenants' || activeRoute === 'generations' && item.route === 'requests';

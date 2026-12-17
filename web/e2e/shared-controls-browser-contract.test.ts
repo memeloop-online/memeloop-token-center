@@ -180,6 +180,16 @@ test('shared page action contexts retain Fluent geometry, labels, keyboard focus
         await page.keyboard.press('Enter');
         assert.equal(await surface.locator('output').textContent(), '1', `${label}/${name}: keyboard activates the original action`);
       }
+      for (const selector of ['.fui-Input', '.fui-Input__input']) {
+        const expected = await geometry(baseline.locator(`[data-controls="fields"] ${selector}`));
+        for (const surface of await page.locator('[data-entry-surface]').all()) {
+          const measured = await geometry(surface.locator(selector));
+          const name = await surface.getAttribute('data-entry-surface');
+          for (const key of ['height', 'font', 'paddingBlock', 'paddingInline', 'background', 'border', 'color'] as const) {
+            assert.deepEqual(measured[key], expected[key], `${label}/${name}/${selector}: shared ${key}`);
+          }
+        }
+      }
       for (const selector of ['.fui-Input__input', '.fui-Select__select', '.fui-Textarea__textarea', '.fui-Combobox__input', '.fui-Dropdown__button', '.fui-Checkbox__input', '.fui-Switch__input']) {
         const measured = await geometry(page.locator(`[data-controls="fields"] ${selector}`));
         const expected = await geometry(baseline.locator(`[data-controls="fields"] ${selector}`));

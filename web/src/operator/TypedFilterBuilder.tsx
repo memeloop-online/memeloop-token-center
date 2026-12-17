@@ -309,15 +309,25 @@ export function TypedFilterBuilder({ ast, onApply, onClear, scope, token, tenant
     return <Input value={value.value} disabled={disabled} onChange={(_, data) => setValue(index, side, { type: value.type, value: data.value } as TypedFilterValue)} placeholder={value.type === 'uuid' ? '019f…' : undefined} />;
   };
 
-  return <div className="typed-filter-builder" style={scope === 'usage' ? { minWidth: 0 } : undefined}>
-    <div className="typed-filter-chips" style={scope === 'usage' ? { minWidth: 0 } : undefined} aria-label={t('filter.applied')}>
+  const appliedCount = ast.conditions.length + externalChips.length;
+  const chips = <div className="typed-filter-chips" style={scope === 'usage' ? { minWidth: 0 } : undefined} aria-label={t('filter.applied')}>
       {ast.conditions.filter((condition) => scope !== 'usage' || condition.field !== 'created_at' || usageSelection?.preset !== '24h').map((condition, index) => <span className="filter-chip" key={`${condition.field}-${index}`}>{conditionLabel(condition, t)}</span>)}
       {externalChips.map((chip) => <span className="filter-chip" key={chip.id}>{chip.label}</span>)}
       {!hasActiveFilters && <span className="muted">{t('filter.noneApplied')}</span>}
+    </div>;
+  return <div className="typed-filter-builder" style={scope === 'usage' ? { minWidth: 0 } : undefined}>
+    {scope === 'usage' && chips}
+    <div className="typed-filter-actions">
+      <Button ref={anchor} type="button" appearance="secondary" disabled={disabled} aria-haspopup="dialog" aria-expanded={open} aria-controls={popoverId}
+        aria-label={t('filter.open')} aria-description={scope === 'requests' ? `${t('filter.applied')}: ${appliedCount}` : undefined}
+        onClick={() => open ? setOpen(false) : openEditor()}>
+        {t('filter.open')}{scope === 'requests' && hasActiveFilters && ` (${appliedCount})`}
+      </Button>
+      {hasActiveFilters && <Button type="button" appearance="secondary" disabled={disabled} onClick={onClear}>{t('filter.clear')}</Button>}
     </div>
-    <div className="typed-filter-actions"><Button ref={anchor} type="button" appearance="secondary" disabled={disabled} aria-haspopup="dialog" aria-expanded={open} aria-controls={popoverId} onClick={() => open ? setOpen(false) : openEditor()}>{t('filter.open')}</Button>{hasActiveFilters && <Button type="button" appearance="secondary" disabled={disabled} onClick={onClear}>{t('filter.clear')}</Button>}</div>
     {open && <section ref={panel} id={popoverId} popover="auto" style={position} className="typed-filter-dialog" role="dialog" aria-label={t('filter.title')} onKeyDown={(event) => { const target = event.target; const comboboxOpen = target instanceof HTMLElement && target.getAttribute('role') === 'combobox' && target.getAttribute('aria-expanded') === 'true'; if (event.key === 'Escape' && !comboboxOpen) { event.preventDefault(); event.stopPropagation(); setOpen(false); anchor.current?.focus(); } }} onToggle={(event) => { if (event.target === event.currentTarget && event.newState === 'closed') setOpen(false); }}>
       <div className="panel-title"><div><h2>{t('filter.title')}</h2><p className="muted">{t('filter.description')}</p></div><Button autoFocus type="button" appearance="secondary" onClick={() => { setOpen(false); anchor.current?.focus(); }}>{t('common.close')}</Button></div>
+      {scope === 'requests' && hasActiveFilters && chips}
       {error && <Notice>{error}</Notice>}
       <FilterTimeRangeControls allowAllTime={scope === 'requests'} disabled={disabled} granularity={scope === 'usage' ? draftUsage.granularity : undefined} onGranularityChange={scope === 'usage' ? (granularity) => setDraftUsage((current) => ({ ...current, granularity })) : undefined} onSelectPreset={selectPreset} preset={activePreset} />
       <div className="typed-filter-rows">{draft.conditions.map((condition, index) => {

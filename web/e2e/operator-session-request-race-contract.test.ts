@@ -47,6 +47,7 @@ test('scope-stamped updates hide A immediately while B loads', () => {
   assert.match(monitorSource, /const scopeKey = `\$\{tenant\}\\0\$\{token\}`/);
   assert.match(monitorSource, /const visibleSessions = listScope === scopeKey \? sessions : \[\]/);
   assert.match(monitorSource, /const visibleDetail = detailScope === scopeKey \? detail : undefined/);
-  assert.match(monitorSource, /const visibleError = errorScope === scopeKey \? error : ''/);
+  assert.match(monitorSource, /const visibleListError = listError\?\.scope === scopeKey \? listError\.message : ''/);
+  assert.match(monitorSource, /const visibleDetailError = detailError\?\.scope === scopeKey \? detailError\.message : ''/);
   assert.match(monitorSource, /if \(!latest\) return page/);
 });

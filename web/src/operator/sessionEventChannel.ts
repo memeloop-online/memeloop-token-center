@@ -1,5 +1,5 @@
 import type { RequestEvent } from '../types.js';
-import { enqueueSessionEventIdentity, sessionRefreshDelayMs } from './sessionRefresh.js';
+import { defaultSessionRefreshInterval, enqueueSessionEventIdentity, sessionRefreshDelayMs } from './sessionRefresh.js';
 
 const SESSION_EVENT_QUEUE_LIMIT = 2_000;
 
@@ -14,7 +14,7 @@ export class SessionEventChannel {
   readonly overflowed = { current: false };
   private listeners = new Set<() => void>();
   private revision = 0;
-  private intervalMs = 5_000;
+  private intervalMs = defaultSessionRefreshInterval;
   private paused = false;
   private timer?: number;
   constructor(private clock: SessionEventClock = {
@@ -23,6 +23,7 @@ export class SessionEventChannel {
   }) {}
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
+    this.schedule();
     return () => {
       this.listeners.delete(listener);
       if (this.listeners.size === 0) this.clear();
@@ -37,12 +38,15 @@ export class SessionEventChannel {
     this.schedule();
   }
   private schedule() {
-    if (this.paused || this.timer !== undefined || this.listeners.size === 0 || this.eventKeyIds.current.size === 0) return;
+    if (this.paused || this.timer !== undefined || this.listeners.size === 0
+      || (this.intervalMs === 0 && this.eventKeyIds.current.size === 0)) return;
     this.timer = this.clock.schedule(() => {
       this.timer = undefined;
-      if (this.paused || this.listeners.size === 0 || this.eventKeyIds.current.size === 0) return;
+      if (this.paused || this.listeners.size === 0) return;
+      if (this.intervalMs === 0 && this.eventKeyIds.current.size === 0) return;
       this.revision += 1;
       for (const listener of this.listeners) listener();
+      if (this.intervalMs > 0) this.schedule();
     }, sessionRefreshDelayMs(this.intervalMs));
   }
   publish(event: RequestEvent) {
@@ -63,5 +67,6 @@ export class SessionEventChannel {
     this.timer = undefined;
     this.eventKeyIds.current.clear();
     this.overflowed.current = false;
+    this.schedule();
   }
 }

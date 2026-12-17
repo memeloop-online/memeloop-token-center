@@ -27,6 +27,26 @@ function fakeClock() {
   };
 }
 
+test('sessions refresh every five minutes even without SSE and stop when paused or unmounted', () => {
+  const time = fakeClock();
+  const channel = new SessionEventChannel(time);
+  const unsubscribe = channel.subscribe(() => {});
+  time.advance(299_999);
+  assert.equal(channel.snapshot(), 0);
+  time.advance(1);
+  time.advance(300_000);
+  assert.equal(channel.snapshot(), 2);
+  channel.setCadence(300_000, true);
+  time.advance(300_000);
+  assert.equal(channel.snapshot(), 2);
+  channel.setCadence(5_000, false);
+  time.advance(5_000);
+  assert.equal(channel.snapshot(), 3);
+  unsubscribe();
+  time.advance(5_000);
+  assert.equal(channel.snapshot(), 3);
+});
+
 test('session event channel drops unobserved SSE and isolates request-route rendering', () => {
   const time = fakeClock();
   const channel = new SessionEventChannel(time);

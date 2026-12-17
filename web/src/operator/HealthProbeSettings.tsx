@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button } from '@fluentui/react-components';
+import { Button, Checkbox, Field, Input, Select, Textarea } from '../design-system';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 
@@ -56,11 +56,11 @@ export function HealthProbeSettings({ token, tenant, accountId, disabled }: { to
     <p>{zh ? '定时发送短请求，使用独立凭据计费。间隔至少为一小时；手动检查不受此间隔限制。' : 'Send a short scheduled request with a separate billing credential. The minimum interval is one hour; manual checks are independent.'}</p>
     {error && <p role="alert">{error}</p>}{saved && <p role="status">{zh ? '已保存' : 'Saved'}</p>}
     {value && <fieldset disabled={disabled || saving}>
-      <label><input type="checkbox" checked={value.enabled} onChange={e => setValue({ ...value, enabled: e.target.checked })} /> {zh ? '启用定时探测' : 'Enable scheduled probes'}</label>
-      <label>{zh ? '独立计费凭据' : 'Separate billing credential'}<select value={value.billing_key_id ?? ''} onChange={e => setValue({ ...value, billing_key_id: e.target.value || null })}><option value="">{zh ? '请选择' : 'Select'}</option>{keys.map(key => <option key={key.key_id} value={key.key_id}>{key.alias}</option>)}</select></label>
-      <label>{zh ? '探测间隔（小时）' : 'Interval (hours)'}<input type="number" min="1" max="720" step="1" value={value.interval_seconds / 3600} onChange={e => setValue({ ...value, interval_seconds: Number(e.target.value) * 3600 })} /></label>
-      <label>{zh ? '模型（留空自动选择低成本模型）' : 'Model (leave empty to choose a low-cost model)'}<input value={value.model ?? ''} maxLength={200} onChange={e => setValue({ ...value, model: e.target.value || null })} /></label>
-      <label>{zh ? '探测提示词' : 'Probe prompt'}<textarea value={value.prompt} maxLength={1024} onChange={e => setValue({ ...value, prompt: e.target.value })} /></label>
+      <Checkbox label={zh ? '启用定时探测' : 'Enable scheduled probes'} checked={value.enabled} onChange={e => setValue({ ...value, enabled: e.target.checked })} />
+      <Field label={zh ? '独立计费凭据' : 'Separate billing credential'}><Select value={value.billing_key_id ?? ''} onChange={e => setValue({ ...value, billing_key_id: e.target.value || null })}><option value="">{zh ? '请选择' : 'Select'}</option>{keys.map(key => <option key={key.key_id} value={key.key_id}>{key.alias}</option>)}</Select></Field>
+      <Field label={zh ? '探测间隔（小时）' : 'Interval (hours)'}><Input type="number" min="1" max="720" step="1" value={String(value.interval_seconds / 3600)} onChange={e => setValue({ ...value, interval_seconds: Number(e.target.value) * 3600 })} /></Field>
+      <Field label={zh ? '模型（留空自动选择低成本模型）' : 'Model (leave empty to choose a low-cost model)'}><Input value={value.model ?? ''} maxLength={200} onChange={e => setValue({ ...value, model: e.target.value || null })} /></Field>
+      <Field label={zh ? '探测提示词' : 'Probe prompt'}><Textarea value={value.prompt} maxLength={1024} onChange={e => setValue({ ...value, prompt: e.target.value })} /></Field>
       <Button appearance="primary" type="button" style={{ minHeight: 44, maxWidth: "100%" }} onClick={() => void save()}>{zh ? '保存探测设置' : 'Save probe settings'}</Button>
     </fieldset>}
   </section>;

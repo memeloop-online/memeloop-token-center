@@ -19,8 +19,6 @@
 .provider-edit-workspace .form-panel .upstream-form-sections,
 .provider-edit-workspace .form-panel .upstream-form-sections fieldset { background: transparent; border: 0; padding: 0; }
 :root[data-theme] .provider-edit-workspace .inline-editor { background: transparent; border: 0; padding: 0; }
-.provider-edit-workspace .form-panel .fui-Input:focus-within { outline: 2px solid var(--form-focus); outline-offset: 2px; }
-.provider-edit-workspace .form-panel .fui-Input input:focus-visible { outline: 0; }
 .provider-edit-workspace .fui-Button { min-height: 40px; font-size: 14px; font-family: inherit; }
 .provider-edit-workspace .copy-control button { min-height: 40px; font-size: 14px; font-family: inherit; }
 .provider-edit-workspace .rjsf > .fui-Button { margin-top: 24px; }
@@ -30,7 +28,7 @@
 .provider-edit-workspace .mtc-form-fields > p { margin: 0; }
 .provider-edit-workspace .mtc-form-fields > .fui-Button { justify-self: start; }
 .provider-edit-workspace .form-panel button { margin-top: 0; }
-.provider-edit-workspace .form-panel label { margin-block: 0 8px; }
+.provider-edit-workspace .form-panel label:not([class*="fui-"]) { margin-block: 0 8px; }
 .provider-edit-workspace .create-resource-body { display: grid; gap: 24px; padding-inline: 0; }
 .provider-edit-workspace .form-panel > .operator-form-section { border: 0; border-top: 1px solid var(--picker-border); border-radius: 0; background: transparent; padding: 24px 0 0; }
 .provider-edit-workspace .form-panel > .operator-form-section > legend { padding: 0; font-size: 16px; font-weight: 600; }

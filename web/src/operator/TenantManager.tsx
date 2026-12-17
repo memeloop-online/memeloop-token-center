@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { DrawerFrame } from '../components';
-import { Notice, LoadingProgress, LoadingState } from '../design-system';
+import { Field, Input, Notice, LoadingProgress, LoadingState } from '../design-system';
 import { useI18n } from '../i18n';
 import { tenantDisplayName } from '../tenantDisplayName';
 import type { TenantManagementView } from '../types';
@@ -193,7 +193,7 @@ export function TenantManager({ token, onChanged }: Props) {
       {!dialog && error && <Notice>{error}</Notice>}
       {message && <div className="notice success" role="status">{message}</div>}
       <form className="tenant-create-row" onSubmit={(event) => { event.preventDefault(); void create(); }}>
-        <label htmlFor="tenant-external-id">{t('tenants.name')}<input id="tenant-external-id" name="tenant_external_id" autoComplete="off" value={name} maxLength={200} onChange={(event) => setName(event.target.value)} /></label>
+        <Field label={{ children: t('tenants.name'), htmlFor: 'tenant-external-id' }}><Input id="tenant-external-id" name="tenant_external_id" autoComplete="off" value={name} maxLength={200} onChange={(event) => setName(event.target.value)} /></Field>
         <button type="submit" disabled={loading || busy === 'create' || !name.trim()}>{t('tenants.create')}</button>
       </form>
       {!values ? loading ? <LoadingState label={t('common.loading')} level="page" className="tenant-list-state" /> : <div className="empty tenant-list-state"><button type="button" className="secondary" onClick={() => void load(true)}>{t('common.retry')}</button></div> : <div className="account-list tenant-list">
@@ -215,7 +215,7 @@ export function TenantManager({ token, onChanged }: Props) {
     {dialog && <DrawerFrame title={dialogTitle} eyebrow={t('tenants.title')} onClose={closeDialog}>
       <p className="tenant-dialog-object"><code>{tenantDisplayName(dialog.tenant.external_id, locale)}</code></p>
       <p className="tenant-dialog-impact">{dialogImpact}</p>
-      {dialog.kind === 'rename' && <label className="tenant-dialog-input">{t('tenants.name')}<input autoFocus value={renameDraft} maxLength={200} onChange={(event) => setRenameDraft(event.target.value)} /></label>}
+      {dialog.kind === 'rename' && <Field className="tenant-dialog-input" label={t('tenants.name')}><Input autoFocus value={renameDraft} maxLength={200} onChange={(event) => setRenameDraft(event.target.value)} /></Field>}
       {error && <Notice>{error}</Notice>}
       <div className="button-row tenant-dialog-actions"><button type="button" className="secondary" disabled={Boolean(busy)} onClick={closeDialog}>{t('common.cancel')}</button><button type="button" className={dialog.kind === 'delete' ? 'danger' : ''} disabled={Boolean(busy) || (dialog.kind === 'rename' && !renameDraft.trim())} onClick={submitDialog}>{busy ? t('common.loading') : dialogAction}</button></div>
     </DrawerFrame>}

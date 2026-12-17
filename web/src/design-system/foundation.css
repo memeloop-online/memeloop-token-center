@@ -57,8 +57,21 @@
   outline: 2px solid var(--colorStrokeFocus2);
   outline-offset: 2px;
 }
+/* Fluent Select only paints a thin underline on focus. Keyboard users get a
+   full ring on the control root, where the inner select box cannot clip it. */
+.mtc-fluent-root .fui-Select:has(> .fui-Select__select:focus-visible) {
+  outline: var(--strokeWidthThick, 2px) solid var(--colorStrokeFocus2);
+  outline-offset: 2px;
+}
 @media (width <= 768px) {
   .mtc-fluent-root { --mtc-space-section: 16px; --mtc-touch-target: 44px; }
+  /* Keep form entry readable without browser zoom or a second inner frame. */
+  :is(.form-panel, .operator-form-section, .rjsf, .fui-Field) :is(.fui-Input, .fui-Select__select) {
+    min-height: var(--mtc-touch-target, 44px);
+  }
+  :is(.form-panel, .operator-form-section, .rjsf, .fui-Field) :is(.fui-Input__input, .fui-Select__select, .fui-Textarea__textarea) {
+    font-size: 16px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .mtc-fluent-root, .mtc-fluent-root *, .mtc-fluent-root *::before, .mtc-fluent-root *::after {
@@ -71,4 +84,5 @@
 @media (forced-colors: active) {
   .mtc-data-surface { background: Canvas; color: CanvasText; outline: 1px solid CanvasText; box-shadow: none; }
   .mtc-fluent-root .mtc-detail-trigger:focus-visible { outline-color: Highlight; }
+  .mtc-fluent-root .fui-Select:has(> .fui-Select__select:focus-visible) { outline-color: Highlight; }
 }

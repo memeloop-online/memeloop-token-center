@@ -62,13 +62,6 @@
   max-width: 52rem;
 }
 
-.plugin-runtime-install-form label {
-  color: var(--colorNeutralForeground2);
-  display: grid;
-  font-size: 12px;
-  gap: var(--spacingVerticalXS);
-}
-
 .plugin-runtime-install-form button {
   justify-self: start;
 }

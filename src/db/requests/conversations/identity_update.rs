@@ -30,49 +30,16 @@ impl Database {
         let Some(paths) = paths else {
             return Ok(());
         };
-        let mut transaction = self.begin_write_transaction().await?;
-        let result: Result<(), ConversationContentError> = async {
-            if !super::super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(
-                &mut transaction,
-            )
-            .await?
-            {
-                return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
-            }
-            let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
-                " FOR UPDATE"
-            } else {
-                ""
-            };
-            let row = sqlx::query(sqlx::AssertSqlSafe(format!("{sql}{lock}")))
-                .bind(request_id.to_string())
-                .bind(lease_owner.to_string())
-                .bind(unix_millis())
-                .fetch_optional(&mut *transaction)
-                .await?;
-            if let Some(row) = row {
-                self.update_conversation_identity_row_in_transaction(
-                    &mut transaction,
-                    request_id,
-                    row,
-                    &paths,
-                )
-                .await?;
-            }
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                transaction.commit().await?;
-                Ok(())
-            }
+        match self
+            .publish_identity(request_id, Some(lease_owner), sql, &paths)
+            .await
+        {
+            Ok(_) => Ok(()),
             Err(error) => {
-                let rolled_back = transaction.rollback().await.is_ok();
-                if rolled_back && error.is_stats_writer_busy() {
+                if error.is_stats_writer_busy() {
                     self.defer_busy_session_body_archive(lease_owner, request_id)
                         .await?;
-                } else if rolled_back && error.retry_after_confirmed_rollback() {
+                } else if error.retry_after_confirmed_rollback() {
                     self.try_schedule_rolled_back_conversation_retry(
                         request_id,
                         lease_owner,
@@ -81,6 +48,88 @@ impl Database {
                     .await;
                 }
                 Err(error.into())
+            }
+        }
+    }
+
+    /// Claim and page readers share the same publication boundary. A delta
+    /// and its immutable history receipt commit together. A merge or a
+    /// replacement aggregate restarts from the locked eligibility check,
+    /// never by upgrading the shared gate or retrying a failed commit.
+    async fn publish_identity(
+        &self,
+        request_id: Uuid,
+        owner: Option<Uuid>,
+        sql: &str,
+        paths: &prefix_storage::PreparedCandidatePaths,
+    ) -> Result<bool, ConversationContentError> {
+        use crate::db::stats_lock::{
+            try_lock_request_stats_rebuild_in_transaction,
+            try_lock_request_stats_writer_in_transaction,
+        };
+        let mut independent = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let lock = match (self.backend, owner) {
+            (DatabaseBackend::PostgreSql, Some(_)) => " FOR UPDATE",
+            (DatabaseBackend::PostgreSql, None) => " FOR UPDATE OF c SKIP LOCKED",
+            _ => "",
+        };
+        loop {
+            let mut transaction = self.begin_write_transaction().await?;
+            let result: Result<bool, ConversationContentError> = async {
+                tracing::debug!(target: "mtc_identity_update", stage = "stats_lock_start",
+                    %request_id, independent, "conversation identity progress");
+                let acquired = if independent {
+                    try_lock_request_stats_writer_in_transaction(&mut transaction).await?
+                } else {
+                    try_lock_request_stats_rebuild_in_transaction(&mut transaction).await?
+                };
+                if !acquired {
+                    return Err(ConversationContentError::WriterBusy(if independent {
+                        "stats_shared_busy"
+                    } else {
+                        "stats_exclusive_busy"
+                    }));
+                }
+                tracing::debug!(target: "mtc_identity_update", stage = "row_lock_start",
+                    %request_id, independent, "conversation identity progress");
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("{sql}{lock}")))
+                    .bind(request_id.to_string());
+                if let Some(owner) = owner {
+                    query = query.bind(owner.to_string()).bind(unix_millis());
+                }
+                let Some(row) = query.fetch_optional(&mut *transaction).await? else {
+                    return Ok(false);
+                };
+                tracing::debug!(target: "mtc_identity_update", stage = "archive_start",
+                    %request_id, independent, "conversation identity progress");
+                self.update_conversation_identity_row_in_transaction(
+                    &mut transaction,
+                    request_id,
+                    row,
+                    paths,
+                    independent,
+                )
+                .await?;
+                Ok(true)
+            }
+            .await;
+            match result {
+                Ok(true) => {
+                    tracing::debug!(target: "mtc_identity_update", stage = "commit_start",
+                        %request_id, independent, "conversation identity progress");
+                    transaction.commit().await.map_err(AppError::from)?;
+                    return Ok(true);
+                }
+                other => {
+                    transaction.rollback().await.map_err(AppError::from)?;
+                    if independent
+                        && matches!(other, Err(ConversationContentError::RequiresRebuild))
+                    {
+                        independent = false;
+                        continue;
+                    }
+                    return other;
+                }
             }
         }
     }
@@ -108,6 +157,7 @@ impl Database {
             &row.try_get::<String, _>("principal_id")?,
             &row.try_get::<String, _>("key_id")?,
             &hints,
+            false,
             row.try_get("observed_at")?,
             &request_id.to_string(),
         )
@@ -253,56 +303,16 @@ impl Database {
                 };
                 tracing::debug!(target: "mtc_identity_update", stage = "transaction_start",
                     %request_id, "conversation identity progress");
-                let mut transaction = self.begin_write_transaction().await?;
-                tracing::debug!(target: "mtc_identity_update", stage = "stats_lock_start",
-                    %request_id, "conversation identity progress");
-                if !super::super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(
-                    &mut transaction,
-                )
-                .await?
+                match self
+                    .publish_identity(request_id, None, &row_sql, &paths)
+                    .await
                 {
-                    transaction.rollback().await?;
-                    return Ok("stats_writer_busy");
-                }
-                tracing::debug!(target: "mtc_identity_update", stage = "row_lock_start",
-                    %request_id, "conversation identity progress");
-                let lock = match self.backend {
-                    DatabaseBackend::PostgreSql => " FOR UPDATE OF c SKIP LOCKED",
-                    DatabaseBackend::Sqlite => "",
-                };
-                // Preflight grants no authority: recheck eligibility under the
-                // original stats/prune -> outbox locking order before publishing.
-                let row = sqlx::query(sqlx::AssertSqlSafe(format!("{row_sql}{lock}")))
-                    .bind(&id)
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-                let Some(row) = row else {
-                    transaction.rollback().await?;
-                    return Ok("stats_writer_busy");
-                };
-                let outcome = "identity_checked";
-                {
-                    tracing::debug!(target: "mtc_identity_update", stage = "archive_start",
-                        %request_id, "conversation identity progress");
-                    if let Err(error) = self
-                        .update_conversation_identity_row_in_transaction(
-                            &mut transaction,
-                            request_id,
-                            row,
-                            &paths,
-                        )
-                        .await
-                    {
-                        transaction.rollback().await?;
-                        return Err(error);
+                    Ok(true) => Ok("identity_checked"),
+                    Ok(false) | Err(ConversationContentError::WriterBusy(_)) => {
+                        Ok("stats_writer_busy")
                     }
-                    // The helper can legitimately skip after its final fences.
-                    // Report a checked archive, not an unverified publication.
+                    Err(error) => Err(error),
                 }
-                tracing::debug!(target: "mtc_identity_update", stage = "commit_start",
-                    %request_id, "conversation identity progress");
-                transaction.commit().await?;
-                Ok::<&'static str, ConversationContentError>(outcome)
             }
             .await;
             if matches!(result, Ok("stats_writer_busy")) {
@@ -336,6 +346,7 @@ impl Database {
         request_id: Uuid,
         row: sqlx::any::AnyRow,
         prepared_paths: &prefix_storage::PreparedCandidatePaths,
+        independent: bool,
     ) -> Result<(), ConversationContentError> {
         if let Some(terminal) = sqlx::query(
             "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
@@ -395,6 +406,11 @@ impl Database {
         };
         let client_name: Option<String> = row.try_get("client_name")?;
         let response_id: Option<String> = row.try_get("upstream_response_id")?;
+        if independent
+            && !independent_body::try_lock_membership(transaction, request_id, None).await?
+        {
+            return Err(ConversationContentError::RequiresRebuild);
+        }
         self.record_conversation_observation_with_prepared_paths_in_transaction(
             transaction,
             ConversationObservationInput {
@@ -410,7 +426,7 @@ impl Database {
             },
             None,
             Some(prepared_paths),
-            false,
+            independent,
         )
         .await?;
         Ok(())

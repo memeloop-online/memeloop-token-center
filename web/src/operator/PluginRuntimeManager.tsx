@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
-import { Notice, Button, Checkbox, Disclosure } from '../design-system';
+import { Notice, Button, Checkbox, Disclosure, Field, Input, Select, Textarea } from '../design-system';
 import { useI18n } from '../i18n';
 import type { PluginManifest } from '../types';
 import { useConfirmDialog } from '../useConfirmDialog';
@@ -289,33 +289,33 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
       {!history && !historyError && <p role="status">{text.loading}</p>}
       {history && (!history.installation_enabled ? <p className="notice">{text.disabled}</p> : canManage && <CreateJourney title={text.add} description={text.addHint} open={installOpen} onOpenChange={setInstallOpen} busy={busy}>
         <form className="plugin-runtime-install-form" onSubmit={(event) => { event.preventDefault(); void resolveRelease(); }}>
-          <label>{text.releaseUrl}<input type="url" required value={releaseUrl} disabled={busy} placeholder="https://github.com/owner/repo/releases/download/v1/plugin.json" onChange={(event) => { setReleaseUrl(event.target.value); setResolution(undefined); setTrusted(false); resolveKey.current = crypto.randomUUID(); }} /></label>
+          <Field label={text.releaseUrl}><Input type="url" required value={releaseUrl} disabled={busy} placeholder="https://github.com/owner/repo/releases/download/v1/plugin.json" onChange={(event) => { setReleaseUrl(event.target.value); setResolution(undefined); setTrusted(false); resolveKey.current = crypto.randomUUID(); }} /></Field>
           <p className="muted">{text.network}: {network.mode === 'default' ? text.defaultNetwork : network.mode === 'direct' ? text.direct : network.mode === 'group' ? text.group : text.custom}</p>
           {!networkValid && <p className="notice">{text.chooseNetwork}</p>}
           <Disclosure title={text.network}>
             <div className="plugin-runtime-install-form">
               <p className="muted">{text.networkHint}</p>
               {networkError && <Notice>{networkError}</Notice>}
-              <label>{text.network}<select value={network.mode} disabled={busy} onChange={(event) => {
+              <Field label={text.network}><Select value={network.mode} disabled={busy} onChange={(event) => {
                 setPassword(''); setClearPassword(false);
                 const mode = event.target.value;
                 editNetwork(mode === 'custom' ? { mode, url: '', username: '' } : mode === 'group' ? { mode, tenant_external_id: tenant, group_id: '', group_version: 0, member_id: '' } : { mode: mode === 'direct' ? 'direct' : 'default' });
-              }}><option value="default">{text.defaultNetwork}</option><option value="direct">{text.direct}</option><option value="group">{text.group}</option><option value="custom">{text.custom}</option></select></label>
+              }}><option value="default">{text.defaultNetwork}</option><option value="direct">{text.direct}</option><option value="group">{text.group}</option><option value="custom">{text.custom}</option></Select></Field>
               {network.mode === 'group' && <>
                 {!tenant && <p className="notice">{text.needTenant}</p>}
                 {groupsError && <Notice>{groupsError}</Notice>}
                 {groupsLoading && <p role="status">{text.loading}</p>}
                 {tenant && !groupsLoading && !groupsError && groups.length === 0 && <p className="muted">{text.noGroups}</p>}
-                <label>{text.groupLabel}<select disabled={busy || !tenant} value={selectedGroup?.id ?? ''} onChange={(event) => {
+                <Field label={text.groupLabel}><Select disabled={busy || !tenant} value={selectedGroup?.id ?? ''} onChange={(event) => {
                   const group = groups.find((item) => item.id === event.target.value);
                   editNetwork({ mode: 'group', tenant_external_id: tenant, group_id: group?.id ?? '', group_version: group?.version ?? 0, member_id: group?.members[0]?.id ?? '' });
-                }}><option value="">{text.select}</option>{groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select></label>
-                <label>{text.member}<select disabled={busy || !selectedGroup} value={selectedGroup ? network.member_id : ''} onChange={(event) => editNetwork({ ...network, member_id: event.target.value })}><option value="">{text.select}</option>{selectedGroup?.members.map((member) => <option key={member.id} value={member.id}>{member.label || `${member.scheme}://${member.host}:${member.port}`}</option>)}</select></label>
+                }}><option value="">{text.select}</option>{groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</Select></Field>
+                <Field label={text.member}><Select disabled={busy || !selectedGroup} value={selectedGroup ? network.member_id : ''} onChange={(event) => editNetwork({ ...network, member_id: event.target.value })}><option value="">{text.select}</option>{selectedGroup?.members.map((member) => <option key={member.id} value={member.id}>{member.label || `${member.scheme}://${member.host}:${member.port}`}</option>)}</Select></Field>
               </>}
               {network.mode === 'custom' && <>
-                <label>{text.proxyUrl}<input type="url" disabled={busy} value={network.url} placeholder="http://proxy.example:8080" onChange={(event) => editNetwork({ ...network, url: event.target.value, has_password: false })} /></label><p className="muted">{text.proxyHint}</p>
-                <label>{text.username}<input autoComplete="off" disabled={busy} value={network.username ?? ''} onChange={(event) => editNetwork({ ...network, username: event.target.value, has_password: false })} /></label>
-                <label>{text.password}<input type="password" autoComplete="new-password" disabled={busy || clearPassword} value={password} onChange={(event) => { setPassword(event.target.value); editNetwork(network); }} /></label>
+                <Field label={text.proxyUrl}><Input type="url" disabled={busy} value={network.url} placeholder="http://proxy.example:8080" onChange={(event) => editNetwork({ ...network, url: event.target.value, has_password: false })} /></Field><p className="muted">{text.proxyHint}</p>
+                <Field label={text.username}><Input autoComplete="off" disabled={busy} value={network.username ?? ''} onChange={(event) => editNetwork({ ...network, username: event.target.value, has_password: false })} /></Field>
+                <Field label={text.password}><Input type="password" autoComplete="new-password" disabled={busy || clearPassword} value={password} onChange={(event) => { setPassword(event.target.value); editNetwork(network); }} /></Field>
                 {network.has_password && <p className="muted">{text.passwordKept}</p>}
                 <Checkbox label={text.clearPassword} disabled={busy} checked={clearPassword} onChange={(_, data) => { setClearPassword(data.checked === true); setPassword(''); editNetwork(network); }} />
               </>}
@@ -332,8 +332,8 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
           <Button appearance="primary" disabled={busy || !trusted} onClick={() => void mutate('/internal/v1/plugin-runtime/installations', { release_resolution_id: resolution.id, release_descriptor_sha256: resolution.descriptor_sha256, packages: [] })}>{text.install}</Button>
         </section>}
         <Disclosure title={text.advanced}><p className="muted">{text.advancedHint}</p><form className="plugin-runtime-install-form" onSubmit={(event) => { event.preventDefault(); void installOci(); }}>
-          <label>{text.inventory}<input required pattern="[A-Za-z0-9_-]{1,64}" value={inventory} onChange={(event) => setInventory(event.target.value)} disabled={busy} /></label>
-          <label>{text.packages}<textarea required rows={3} value={packages} onChange={(event) => setPackages(event.target.value)} disabled={busy} placeholder="ghcr.io/example/plugin@sha256:…" /></label>
+          <Field label={text.inventory}><Input required pattern="[A-Za-z0-9_-]{1,64}" value={inventory} onChange={(event) => setInventory(event.target.value)} disabled={busy} /></Field>
+          <Field label={text.packages}><Textarea required rows={3} value={packages} onChange={(event) => setPackages(event.target.value)} disabled={busy} placeholder="ghcr.io/example/plugin@sha256:…" /></Field>
           <Button disabled={busy || !networkValid || (!networkReady && !networkDirty)} type="submit">{busy ? text.pending : text.install}</Button>
         </form></Disclosure>
       </CreateJourney>)}

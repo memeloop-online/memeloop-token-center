@@ -3,10 +3,29 @@ description: Immutable plugin fixtures for host acceptance
 runs:
   using: composite
   steps:
+    - id: fixtures
+      shell: bash --noprofile --norc -euo pipefail {0}
+      run: |
+        ref=21489f4fee6266de99fe7e258349468ce77af8bd
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+        cache="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/example-plugins/$ref"
+        [[ -f "$cache/SHA256SUMS" && ! -e "$GITHUB_WORKSPACE/.plugin-examples" ]] || exit 0
+        stage=$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXXXX")
+        cd "$stage"
+        cp "$cache/SHA256SUMS" . || exit 0
+        echo 'd781d261ba9916f0a1c1c84f439044b1aeb5d4e4974d122acfea6009e5429718  SHA256SUMS' | sha256sum --check --strict || exit 0
+        while read -r _ file; do
+          install -Dm644 "$cache/$file" "$file" || exit 0
+        done < SHA256SUMS
+        sha256sum --check --strict SHA256SUMS || exit 0
+        rm SHA256SUMS
+        mv -T "$stage" "$GITHUB_WORKSPACE/.plugin-examples"
+        echo 'hit=true' >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      if: steps.fixtures.outputs.hit != 'true'
       with:
         repository: memeloop-online/memeloop-token-center-example-plugins
-        ref: 21489f4fee6266de99fe7e258349468ce77af8bd
+        ref: ${{ steps.fixtures.outputs.ref }}
         path: .plugin-examples
         sparse-checkout: |
           /examples/plugins/policy-rewrite/plugin.json

@@ -21,6 +21,8 @@ test('live metrics retain only actionable aggregate cards across themes and widt
     const cards = page.locator('.request-traffic-metrics .analytics-metric');
     await cards.first().waitFor();
     assert.equal(await cards.count(), 4);
+    assert.equal(await page.locator('.request-refresh-row .typed-filter-actions button').count(), 1);
+    assert.equal(await page.locator('.typed-filter-chips').count(), 0);
     assert.deepEqual(await cards.first().locator('.metric-label').evaluate(node => { const style = getComputedStyle(node); return { transform: style.textTransform, size: style.fontSize }; }), { transform: 'none', size: '13px' });
     assert.deepEqual(await cards.locator('.metric-label').allTextContents(), ['Total tokens', 'Local settlement ⓘ', 'Cache rate', 'Average latency']);
     assert.deepEqual(await cards.locator('.metric-value').allTextContents(), ['300', '€0.25$1.50', '40%', '25 s']);
@@ -51,6 +53,16 @@ test('live metrics retain only actionable aggregate cards across themes and widt
         await page.setViewportSize({ width, height: 1000 });
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))));
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        const layout = await cards.evaluateAll(nodes => nodes.map(node => ({
+          height: node.getBoundingClientRect().height,
+          clipped: node.scrollWidth > node.clientWidth || node.scrollHeight > node.clientHeight,
+        })));
+        assert.ok(layout.every(card => !card.clipped), JSON.stringify(layout));
+        if (width === 1440) {
+          assert.ok(layout.every(card => card.height >= 56 && card.height <= 64), JSON.stringify(layout));
+          const gap = await page.locator('.request-traffic-metrics').evaluate(node => parseFloat(getComputedStyle(node).marginTop));
+          assert.ok(gap <= 8, `summary top margin: ${gap}`);
+        }
         assert.notEqual(await cards.first().evaluate(node => getComputedStyle(node).backgroundColor), 'rgba(0, 0, 0, 0)');
         await page.screenshot({ path: `${artifacts}/shared-request-metrics-${theme}-${width}.png` });
       }

@@ -1,0 +1,35 @@
+name: Prepare Playwright Chromium
+description: Reuse only the locked Chromium, headless shell and FFmpeg directories on isolated runners.
+runs:
+  using: composite
+  steps:
+    - name: Locate the browser revisions selected by the installed Playwright
+      if: runner.environment == 'self-hosted'
+      id: browsers
+      shell: node {0}
+      working-directory: web
+      run: import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.locate())
+
+    - name: Restore the exact Chromium installation
+      if: runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'
+      id: restore
+      continue-on-error: true
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        key: playwright-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.browsers.outputs.version }}
+        path: ${{ steps.browsers.outputs.paths }}
+
+    - name: Let Playwright check and complete the installation
+      shell: node {0}
+      working-directory: web
+      env:
+        RUNNER_KIND: ${{ runner.environment }}
+      run: import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))
+
+    - name: Save the completed installation before running tests
+      if: runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false' && steps.restore.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        key: playwright-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.browsers.outputs.version }}
+        path: ${{ steps.browsers.outputs.paths }}

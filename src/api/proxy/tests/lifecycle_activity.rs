@@ -129,6 +129,25 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     )
     .await
     .expect("all 65 stream owners must exit");
+    // No new streams can arrive. Bound stalls in this batch, not the sum of
+    // 65 independent handoffs. Keep one drain future registered throughout;
+    // only a lower count can earn another interval, never writer churn.
+    let persistence = &fixture.state.persistence;
+    let drain = persistence.drain();
+    tokio::pin!(drain);
+    let mut remaining = persistence.pending_archives_for_test();
+    while tokio::time::timeout(Duration::from_secs(5), &mut drain)
+        .await
+        .is_err()
+    {
+        let pending = persistence.pending_archives_for_test();
+        assert!(
+            pending < remaining,
+            "archive handoff stalled: previous={remaining}, pending={pending}"
+        );
+        remaining = pending;
+    }
+    // Also fence gateway metadata and stream permits after the writers exit.
     drain_archive_capture(&fixture).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     // Drive the worker's two queues in batches. Bound stalls, not the sum
