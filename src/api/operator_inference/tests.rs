@@ -618,6 +618,16 @@ async fn assert_inference_archive(
     response: &Value,
     expected_sse: Option<&[u8]>,
 ) {
+    // The raw root is readable before its SQL handoff. The writer can even
+    // release its gateway permit while backing off, so join the upload owner
+    // before draining permits or claiming a body with a still-pending source.
+    let first_retry = crate::gateway_body::request_spool::source_retry_delay(request_id, &mut 0);
+    tokio::time::timeout(
+        first_retry + std::time::Duration::from_secs(5),
+        state.responses_request_spool.drain_uploads(),
+    )
+    .await
+    .expect("operator request source must finish the metadata handoff");
     state.db.drain_gateway_persistence_for_test().await;
     state.persistence.drain_for_test().await;
     let writers = tokio::time::timeout(
@@ -680,14 +690,28 @@ async fn assert_inference_archive(
     .await
     .expect("operator inference request and response archives");
 
-    let owner = Uuid::now_v7();
     let pool = sqlx::AnyPool::connect(&state.config.database_url)
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
+            // This fixture has no worker. Publish delayed source/terminal
+            // events before statistics and only then claim the body.
+            state.db.publish_pending_proxy_started_events().await.unwrap();
+            let owner = Uuid::now_v7();
             for pending_id in state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap() {
                 state.db.write_claimed_terminal_stats_task(owner, pending_id).await.unwrap();
+            }
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id=$1 AND projected_at IS NULL",
+            )
+            .bind(request_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if pending != 0 {
+                tokio::task::yield_now().await;
+                continue;
             }
             for task in state.db.claim_conversation_archive_tasks(owner, 32).await.unwrap() {
                 // Match the production worker: durable terminal receipts carry
