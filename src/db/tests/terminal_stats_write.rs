@@ -1171,19 +1171,10 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
-    let schema = format!("terminal_stats_write_{}", Uuid::now_v7().simple());
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
-        .execute(&admin)
-        .await
-        .unwrap();
-    let mut isolated = url::Url::parse(&database_url).unwrap();
-    isolated
-        .query_pairs_mut()
-        .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(isolated.as_str(), 8)
-        .await
-        .unwrap();
+    // Stats and cursor advisory locks are database-scoped. A separate schema
+    // still lets unrelated fixtures contend with the archive replay below.
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     for metered in [false, true] {
         for lock in [
@@ -1229,11 +1220,8 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
         }
     }
     replay_after_source_deletion(&database, true, false).await;
-    database.pool.close().await;
-    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&admin)
-        .await
-        .unwrap();
+    database.close().await;
+    isolated.cleanup().await;
 }
 
 fn prune_sql() -> String {
