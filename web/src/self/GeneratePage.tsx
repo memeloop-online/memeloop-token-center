@@ -3,7 +3,7 @@ import type { RJSFSchema } from '@rjsf/utils';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { ModelPicker } from '../ModelPicker';
-import { LoadingState } from '../design-system';
+import { Field, Input, LoadingState, Select, Textarea } from '../design-system';
 import { localizeSchema, useI18n } from '../i18n';
 import { schemaFormTemplates } from '../SchemaTemplates';
 import { safeValidator as validator } from '../safeValidator';
@@ -132,11 +132,11 @@ export function GeneratePage({ credential, onError }: { credential: string; onEr
     <article className="panel form-panel generation-create">
       <div className="panel-title"><h2>{t('self.createGeneration')}</h2></div>
       {message && <div className="notice success" role="status">{message}</div>}
-      <label>{t('self.generationKind')}<select value={kind} disabled={!catalogAvailable} onChange={(event) => { setKind(event.target.value as 'image' | 'video'); setModel(''); setParameters({}); }}><option value="image" disabled={catalogAvailable && !models.some((item) => item.modalities?.includes('image'))}>{t('self.image')}</option><option value="video" disabled={catalogAvailable && !models.some((item) => item.modalities?.includes('video'))}>{t('self.video')}</option></select></label>
+      <Field label={t('self.generationKind')}><Select value={kind} disabled={!catalogAvailable} onChange={(event) => { setKind(event.target.value as 'image' | 'video'); setModel(''); setParameters({}); }}><option value="image" disabled={catalogAvailable && !models.some((item) => item.modalities?.includes('image'))}>{t('self.image')}</option><option value="video" disabled={catalogAvailable && !models.some((item) => item.modalities?.includes('video'))}>{t('self.video')}</option></Select></Field>
       {loading ? <LoadingState label={t('common.loading')} level="page" variant="detail" /> : !catalogAvailable ? <div className="notice warning" role="status">{catalogError || t('common.requestFailed')} <button type="button" className="secondary" onClick={() => void loadCatalog()}>{t('common.retry')}</button></div> : generationModels.length === 0 ? <div className="notice warning" role="status">{t('self.noModelsForModality', { modality: t(`self.${kind}`) })}</div> : <form onSubmit={submit}>
         <ModelPicker label={t('self.generationModel')} value={model} onChange={(value) => { setModel(value); setParameters({}); }} options={generationModels.map((allowedModel) => ({ key: allowedModel.id, value: allowedModel.id, label: allowedModel.id, provider: allowedModel.owned_by || t('modelPicker.unknown'), upstream: t('modelPicker.unknown'), description: allowedModel.modalities?.join(' · ') }))} />
-        <label>{t('self.generationPrompt')}<textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} /></label>
-        {generationNeedsDuration(kind, selectedModel) && <label>{t('self.generationDuration')}<input type="number" min="1" max="60" step="1" value={duration} onChange={(event) => setDuration(event.target.value)} /></label>}
+        <Field label={t('self.generationPrompt')}><Textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} /></Field>
+        {generationNeedsDuration(kind, selectedModel) && <Field label={t('self.generationDuration')}><Input type="number" min="1" max="60" step="1" value={duration} onChange={(event) => setDuration(event.target.value)} /></Field>}
         {visibleSchema && <div className="generation-parameters"><h3>{t('self.workflowParameters')}</h3><RjsfForm key={`${kind}-${model}-${locale}`} schema={localizeSchema(visibleSchema, locale)} formData={parameters} validator={validator} templates={schemaFormTemplates} tagName="div" noHtml5Validate onChange={({ formData }) => setParameters((formData ?? {}) as Record<string, unknown>)}><></></RjsfForm></div>}
         <button type="submit" disabled={!catalogAvailable || loading || submitting || !selectedModel || !prompt.trim() || parameterErrors.length > 0}>{submitting ? t('common.loading') : t('self.submitGeneration')}</button>
       </form>}

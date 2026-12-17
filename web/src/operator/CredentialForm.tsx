@@ -1,4 +1,5 @@
 import type { FieldProps, RJSFSchema, UiSchema } from '@rjsf/utils';
+import { Select } from '../design-system';
 import { useI18n } from '../i18n';
 import './operatorFormSurfaces.css';
 
@@ -15,14 +16,14 @@ function EnforcementModeField({ formData, onChange, fieldPathId, disabled, reado
   const hintId = `${fieldPathId.$id}__hint`;
   return <div className="credential-enforcement-field">
     <label htmlFor={fieldPathId.$id}>{t('credentials.enforcementMode')}{required ? ' *' : ''}</label>
-    <select id={fieldPathId.$id} value={supported ? value : ''} disabled={disabled || readonly} required={required} autoFocus={autofocus}
+    <Select id={fieldPathId.$id} value={supported ? value : ''} disabled={disabled || readonly} required={required} autoFocus={autofocus}
       aria-describedby={hintId} aria-invalid={Boolean(rawErrors?.length) || !supported}
       onBlur={() => onBlur(fieldPathId.$id, value)} onFocus={() => onFocus(fieldPathId.$id, value)}
       onChange={(event) => { if (isEnforcementMode(event.target.value)) onChange(event.target.value, fieldPathId.path, undefined, fieldPathId.$id); }}>
       {!supported && <option value="" disabled>{t('credentials.chooseEnforcementMode')}</option>}
       <option value="prepaid">{t('enforcementMode.prepaid')}</option>
       <option value="metered_unlimited">{t('enforcementMode.metered_unlimited')}</option>
-    </select>
+    </Select>
     <p className="field-description" id={hintId}>{t('credentials.enforcementHint')}</p>
   </div>;
 }

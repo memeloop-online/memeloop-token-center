@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
-import { Button, Input } from '../design-system';
+import { Button, Field, Input } from '../design-system';
 import { CopyButton } from '../CopyButton';
 import { useI18n } from '../i18n';
 import type { KeyView } from '../types';
@@ -85,7 +85,7 @@ export function ClientCredentialValueEditor({ value, token, tenant, disabled, on
   const visible = loadedScope === scope;
   return <section className="credential-edit-section" aria-label={t('credentials.valueTitle')}>
     <h4>{t('credentials.valueTitle')}</h4>
-    <label>{t('credentials.revealedValue')}<Input type="text" autoComplete="off" spellCheck={false} value={visible ? draft : ''} disabled={!available || busy || !visible} onChange={event => { setDraft(event.target.value); setSaved(false); }} /></label>
+    <Field label={t('credentials.revealedValue')}><Input type="text" autoComplete="off" spellCheck={false} value={visible ? draft : ''} disabled={!available || busy || !visible} onChange={event => { setDraft(event.target.value); setSaved(false); }} /></Field>
     {busy && <p role="status">{t('common.loading')}</p>}
     {error && <div role="alert">{error}<Button type="button" appearance="secondary" disabled={busy || !available} onClick={() => setRetry(value => value + 1)}>{t('common.retry')}</Button></div>}
     {saved && <p role="status">{t('credentials.valueSaved')}</p>}

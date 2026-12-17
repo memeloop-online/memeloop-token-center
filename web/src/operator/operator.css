@@ -378,8 +378,7 @@
 .tenant-dialog-object { margin: 0 0 10px; }
 .tenant-dialog-object code { color: #8bd7cc; overflow-wrap: anywhere; }
 .tenant-dialog-impact { color: #9aafb5; line-height: 1.55; }
-.tenant-dialog-input { display: block; margin-top: 18px; color: #9aafb5; font-size: 12px; }
-.tenant-dialog-input input { margin-top: 6px; }
+.tenant-dialog-input { margin-top: 18px; }
 .tenant-dialog-actions { margin-top: 22px; }
 
 .tenant-create-row {
@@ -389,7 +388,7 @@
   gap: 12px;
 }
 
-.tenant-create-row label { flex: 1 1 260px; }
+.tenant-create-row > .fui-Field { flex: 1 1 260px; min-width: 0; }
 .tenant-list { margin-top: 16px; }
 
 .provider-layout {
@@ -737,22 +736,6 @@
   margin: 14px 0;
 }
 
-.group-create label,
-.group-rename label,
-.credential-group-filter,
-.credential-list-controls label {
-  color: #81949c;
-  font-size: var(--fontSizeBase200, 12px);
-}
-
-.group-create input,
-.group-rename input,
-.credential-group-filter select,
-.credential-list-controls input,
-.credential-list-controls select {
-  margin-top: 5px;
-}
-
 .group-editor-layout {
   display: grid;
   gap: 14px;
@@ -1085,12 +1068,6 @@
   margin-top: 10px;
 }
 
-.credential-group-filter {
-  display: block;
-  margin: 12px 0;
-  max-width: 260px;
-}
-
 .credential-list-controls {
   align-items: end;
   display: grid;
@@ -1099,11 +1076,7 @@
   margin: 14px 0 8px;
 }
 
-.credential-list-controls label {
-  display: grid;
-  gap: 6px;
-  min-width: 0;
-}
+.credential-list-controls > .fui-Field { min-width: 0; }
 .credential-list-controls :is(.fui-Input, .fui-Select) { width: 100%; min-width: 0; }
 
 .credential-list-summary {
@@ -1456,7 +1429,7 @@
   font-size: var(--fontSizeBase200, 12px);
 }
 
-.pricing-heading-actions select {
+.pricing-heading-actions .fui-Select {
   margin-top: 5px;
   min-width: 110px;
 }
@@ -1953,7 +1926,7 @@
   .tenant-scope-switcher { align-items: stretch; }
 
   .tenant-create-row { align-items: stretch; flex-direction: column; }
-  .tenant-create-row > label { flex: none; }
+  .tenant-create-row > .fui-Field { flex: none; }
 
   .operator-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));

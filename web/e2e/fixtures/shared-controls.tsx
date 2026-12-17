@@ -7,6 +7,9 @@ import sharedStyles from '../../src/styles.css?inline';
 import themeStyles from '../../src/theme.css?inline';
 import operatorStyles from '../../src/operator/operator.css?inline';
 import managementStyles from '../../src/operator/managementSurfaces.css?inline';
+import formStyles from '../../src/operator/operatorFormSurfaces.css?inline';
+import journeyStyles from '../../src/operator/formJourney.css?inline';
+import providerStyles from '../../src/operator/providerEditLayout.css?inline';
 
 const parameters = new URLSearchParams(location.search);
 const locale = parameters.get('locale') === 'zh-CN' ? 'zh-CN' : 'en';
@@ -15,7 +18,7 @@ const labels = locale === 'zh-CN'
   : { refresh: 'Refresh', save: 'Save', compact: 'View', remove: 'Remove', long: 'Refresh the selected account and reload all available models and the latest quota status' };
 document.documentElement.dataset.theme = parameters.get('theme') === 'light' ? 'light' : 'dark';
 const stylesheet = document.createElement('style');
-stylesheet.textContent = parameters.has('baseline') ? themeStyles : [sharedStyles, themeStyles, operatorStyles, managementStyles].join('\n');
+stylesheet.textContent = parameters.has('baseline') ? themeStyles : [sharedStyles, themeStyles, operatorStyles, managementStyles, formStyles, journeyStyles, providerStyles].join('\n');
 document.head.append(stylesheet);
 
 const surfaces = [
@@ -97,6 +100,10 @@ function Preview() {
         </div>
       </div>)}
     </section>
+    {['create-journey', 'create-journey provider-edit-workspace', 'credential-active-editor'].map(surface =>
+      <section key={surface} className={surface} data-entry-surface={surface}>
+        <div className="form-panel"><Input aria-label="Credential alias" defaultValue="Research" /></div>
+      </section>)}
     <section data-controls="fields" className="form-panel" style={{ display: 'grid', gap: 16 }}>
       <Input aria-label="Account name" defaultValue="Example account" />
       <Select aria-label="Account status" defaultValue="active"><option value="active">Active</option></Select>
