@@ -242,10 +242,9 @@ jobs:
           set -euo pipefail
           # Same release as cargo-deny-action v2.1.1, without a Docker daemon.
           dir=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz \
-            -o "$dir/deny.tar.gz"
-          echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $dir/deny.tar.gz" | sha256sum --check --strict
+          bash .github/actions/runner-tool.sh cargo-deny \
+            9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz" \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
           "$dir/cargo-deny" --all-features check advisories bans licenses sources
       - name: Install the pinned RustSec scanner with its audited lockfile
@@ -899,10 +898,9 @@ jobs:
       - name: Install pinned cargo-nextest
         if: matrix.name != 'cucumber'
         run: |
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            --output "$RUNNER_TEMP/cargo-nextest.tar.gz" \
+          bash .github/actions/runner-tool.sh cargo-nextest \
+            bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz" \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.87/cargo-nextest-0.9.87-x86_64-unknown-linux-gnu.tar.gz
-          echo "bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e  $RUNNER_TEMP/cargo-nextest.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/nextest"
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "$RUNNER_TEMP/nextest"
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
