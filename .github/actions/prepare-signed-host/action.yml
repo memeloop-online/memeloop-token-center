@@ -19,6 +19,8 @@ runs:
         name: signed-host-crane-${{ github.sha }}
         path: ${{ runner.temp }}/signed-host-tool
     - shell: bash
+      env:
+        MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
       run: |
         set -euo pipefail
         mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
@@ -33,6 +35,9 @@ runs:
         grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
         grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
         [[ "$MTC_FIXTURE_INSTALLER" =~ ^ghcr\.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:[a-f0-9]{64}$ ]]
+        # Keep the pinned repository and digest for both registry operations.
+        installer="${MTC_GHCR_MIRROR:-ghcr.io}"
+        installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"
         dir=$(mktemp -d "$RUNNER_TEMP/verified-installer.XXXXXXXX")
         cd "$dir"
         archive="$RUNNER_TEMP/signed-host-tool/crane.tar.gz"
@@ -44,12 +49,13 @@ runs:
         fi
         echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict
         tar -xzf crane.tar.gz crane
-        ./crane config --platform linux/amd64 "$MTC_FIXTURE_INSTALLER" |
+        ./crane config --platform linux/amd64 "$installer" |
           jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision'
         # An interrupted layer can leave a partial tar. Start each attempt
         # with a fresh output and keep the same pinned installer digest.
         for attempt in 1 2 3; do
-          if timeout 300 ./crane export --platform linux/amd64 "$MTC_FIXTURE_INSTALLER" "installer-$attempt.tar"; then
+          echo "Exporting pinned installer (attempt $attempt)"
+          if timeout 300 ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar"; then
             mv "installer-$attempt.tar" installer.tar
             break
           fi
