@@ -50,7 +50,8 @@ struct SessionAccumulator {
     archived_only_duration_sum_ms: i64,
 }
 
-// Materialize once, before joining page identities or testing model matches.
+// Resolve leases before testing status so an index over all unfinished
+// sessions cannot displace the much narrower live-owner expiry lookup.
 // A statement-stable clock makes the live-owner index range searchable, even
 // on partitions containing many unfinished but abandoned requests.
 pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> String {
@@ -65,13 +66,17 @@ pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> Stri
         DatabaseBackend::Sqlite => SQLITE_RECENT_ACTIVITY,
     };
     format!(
-        r#"WITH live_requests AS MATERIALIZED (
-            SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model
+        r#"WITH leased_requests AS MATERIALIZED (
+            SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model,
+                   r.id, r.reservation_id, r.status_code
               FROM request_records r
              WHERE r.tenant_id = $1
                AND r.completed_at IS NULL
                AND r.proxy_owner_expires_at > {now}
-               AND r.status_code IS NULL
+        ), live_requests AS MATERIALIZED (
+            SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model
+              FROM leased_requests r
+             WHERE r.status_code IS NULL
                AND NOT EXISTS (
                    SELECT 1 FROM proxy_operational_terminals operational
                     WHERE operational.request_id = r.id
@@ -219,12 +224,14 @@ const POSTGRES_RECENT_ACTIVITY: &str = r#"recent_activity AS (
           (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
              FROM request_records r
             WHERE recent.session_id <> 'unlinked:' || recent.key_id
+              AND r.tenant_id = recent.tenant_id
               AND r.key_id = recent.key_id AND r.conversation_cluster_id = recent.session_id
             ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
           UNION ALL
           (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
              FROM request_records r
             WHERE recent.session_id = 'unlinked:' || recent.key_id
+              AND r.tenant_id = recent.tenant_id
               AND r.key_id >= recent.key_id AND r.key_id <= recent.key_id
               AND r.conversation_cluster_id IS NULL
             ORDER BY r.key_id, r.created_at DESC, r.id DESC LIMIT 1)
@@ -232,12 +239,14 @@ const POSTGRES_RECENT_ACTIVITY: &str = r#"recent_activity AS (
           (SELECT a.model, NULL::text, a.protocol, a.status_code, a.source_started_at, a.archive_request_id
              FROM session_archive_unlinked_requests a
             WHERE recent.session_id <> 'unlinked:' || recent.key_id
+              AND a.tenant_id = recent.tenant_id
               AND a.key_id = recent.key_id AND a.conversation_cluster_id = recent.session_id
             ORDER BY a.source_started_at DESC, a.archive_request_id DESC LIMIT 1)
           UNION ALL
           (SELECT a.model, NULL::text, a.protocol, a.status_code, a.source_started_at, a.archive_request_id
              FROM session_archive_unlinked_requests a
             WHERE recent.session_id = 'unlinked:' || recent.key_id
+              AND a.tenant_id = recent.tenant_id
               AND a.key_id = recent.key_id AND a.conversation_cluster_id IS NULL
             ORDER BY a.source_started_at DESC, a.archive_request_id DESC LIMIT 1)
       ) latest
