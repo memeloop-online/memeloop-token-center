@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
-type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown> };
+type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; shell?: string; with?: Record<string, unknown>; env?: Record<string, unknown>; 'timeout-minutes'?: number; 'continue-on-error'?: boolean; 'working-directory'?: string };
 type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
@@ -14,10 +14,10 @@ type Workflow = {
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 
-test('only trusted checks use the isolated runner and cancellation skips evidence aggregation', () => {
+test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web', 'web-browser', 'web-e2e'];
+  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
@@ -62,12 +62,7 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(runner('push', 'refs/tags/v1.0.0'), 'ubuntu-latest');
   assert.equal(runner('workflow_dispatch', 'refs/heads/other'), 'ubuntu-latest');
   assert.equal(runner('push', master, repo, 'User', 'external/fork'), 'ubuntu-latest');
-  const aggregate = (cancelled: boolean, enabled: boolean) => runInNewContext(jobs.web?.if ?? '', {
-    always: () => true, cancelled: () => cancelled, needs: { changes: { outputs: { web: String(enabled) } } },
-  });
-  assert.equal(aggregate(false, true), true);
-  assert.equal(aggregate(true, true), false);
-  assert.equal(aggregate(false, false), false);
+  assert.equal(jobs.web, undefined, 'Web results must not require a separate runner');
   const browser = jobs['web-browser']!;
   assert.equal(browser.strategy?.matrix, undefined);
   assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-contracts-${{ github.sha }}');
@@ -77,11 +72,62 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(uploads[0]?.with?.path, 'web/e2e-artifacts/');
   assert.equal(uploads[0]?.with?.['retention-days'], 14);
   assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
-  for (const step of jobs.web!.steps!) {
-    assert.equal(step.uses, undefined, 'Web gate must not download or re-upload browser evidence');
-    assert.equal(runInNewContext(step.if!.slice(3, -2), {
-      cancelled: () => true,
-    }), false, `${step.name} must stop on cancellation`);
+});
+
+test('both web checks reuse only the locked Playwright Chromium installation on isolated runners', async () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  for (const [job, profile] of [['web-e2e', 'browser-oidc'], ['web-browser', 'browser']] as const) {
+    const steps = jobs[job]!.steps!;
+    const preparation = steps.filter(step => step.uses === './.github/actions/prepare-chromium');
+    assert.equal(preparation.length, 1);
+    assert.equal(preparation[0]!['timeout-minutes'], 15);
+    const tools = steps[steps.indexOf(preparation[0]!) - 1]!;
+    assert.equal(tools.uses, './.github/actions/local-debian-tools');
+    assert.equal(tools.if, "runner.environment == 'self-hosted'");
+    assert.equal(tools.with?.profile, profile);
+    assert.ok(!steps.some(step => step.run?.includes('playwright install')));
+  }
+  const { runs } = parse(read('.github/actions/prepare-chromium/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  const [locate, restore, install, save] = runs.steps;
+  assert.equal(runs.steps.length, 4);
+  for (const step of [locate, install]) {
+    assert.equal(step?.['working-directory'], 'web');
+    assert.equal(step?.shell, 'node {0}');
+  }
+  assert.equal(locate?.if, "runner.environment == 'self-hosted'");
+  assert.equal(locate?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.locate())");
+  assert.equal(install?.if, undefined);
+  assert.equal(install?.env?.RUNNER_KIND, '${{ runner.environment }}');
+  assert.equal(install?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))");
+  assert.equal(install?.['continue-on-error'], undefined);
+  assert.equal(restore?.if, "runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'");
+  assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true'`);
+  for (const [step, operation] of [[restore, 'restore'], [save, 'save']] as const) {
+    assert.equal(step?.uses, `actions/cache/${operation}@0057852bfaa89a56745cba8c7296529d2fc39830`);
+    assert.equal(step?.['continue-on-error'], true);
+    assert.deepEqual(step?.with, {
+      key: 'playwright-chromium-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.browsers.outputs.version }}',
+      path: '${{ steps.browsers.outputs.paths }}',
+    });
+  }
+  type Revision = { name: string; revision: string };
+  const chromium: {
+    browserCache(executable: string, browsers: Revision[], exists: (file: string) => boolean): { paths: string[]; complete: boolean };
+    install(runner: string, execute: (command: string, args: string[], options: object) => void): void;
+  } = await import(new URL('../../web/scripts/ci-chromium.mjs', import.meta.url).href);
+  for (const runner of ['self-hosted', 'github-hosted']) {
+    const calls: unknown[] = [];
+    chromium.install(runner, (...args) => { calls.push(args); });
+    const flags = runner === 'self-hosted' ? [] : ['--with-deps'];
+    assert.deepEqual(calls, [['npx', ['--no-install', 'playwright', 'install', ...flags, 'chromium'], { stdio: 'inherit' }]]);
+  }
+  const root = '/custom cache/playwright';
+  const paths = ['chromium-42', 'chromium_headless_shell-43', 'ffmpeg-44'].map(name => `${root}/${name}`);
+  const browsers = ['chromium', 'chromium-headless-shell', 'ffmpeg', 'firefox'].map((name, i) => ({ name, revision: String(42 + i) }));
+  for (const missing of [undefined, ...paths]) {
+    const cache = chromium.browserCache(`${paths[0]}/chrome-linux64/chrome`, browsers,
+      file => paths.some(path => path !== missing && file === `${path}/INSTALLATION_COMPLETE`));
+    assert.deepEqual(cache, { paths, complete: missing === undefined });
   }
 });
 
@@ -370,8 +416,8 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
-  const outputs = { rust: 'true', web: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
+  const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
+  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
@@ -383,7 +429,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
       github, needs, steps, always: () => true, cancelled: () => cancelled, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
-  for (const name of ['web', 'api-contract', 'repository-security', 'dependency-security']) {
+  for (const name of ['publish-ghcr', 'api-contract', 'repository-security', 'dependency-security']) {
     assert.equal(admits(jobs[name]?.if, true), false, `${name}: a cancelled dispatch does not schedule new work`);
     assert.equal(admits(jobs[name]?.if), true);
   }
@@ -415,7 +461,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   needs['publish-ghcr']!.result = 'skipped';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), false);
   needs['publish-ghcr']!.result = 'success';
-  for (const name of ['web', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
+  for (const name of ['web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly']) {
     assert.equal(admits(jobs[name]?.if), true, `${name} must execute on dispatch`);
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
@@ -434,6 +480,28 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   github.ref_protected = false;
   needs['release-input-assembly']!.result = 'skipped';
   assert.equal(admits(jobs['publish-ghcr']?.if), true, 'existing master push behavior');
+  for (const [web, browser_contracts, e2e, browser, allowed] of [
+    ['false', 'false', 'skipped', 'skipped', true],
+    ['true', 'false', 'success', 'skipped', true],
+    ['true', 'true', 'success', 'success', true],
+    ['false', 'false', 'success', 'skipped', false],
+    ['false', 'false', 'skipped', 'success', false],
+    ['false', 'true', 'skipped', 'success', false],
+    ['false', 'true', 'skipped', 'skipped', false],
+    ['false', '', 'skipped', 'skipped', false],
+    ['', 'false', 'skipped', 'skipped', false],
+    ['true', '', 'success', 'skipped', false],
+    ['true', 'false', 'success', 'success', false],
+    ['true', 'false', 'skipped', 'skipped', false],
+    ['true', 'true', 'success', 'skipped', false],
+  ] as const) {
+    Object.assign(needs.changes!.outputs, { web, browser_contracts });
+    needs['web-e2e']!.result = e2e;
+    needs['web-browser']!.result = browser;
+    assert.equal(admits(jobs['publish-ghcr']?.if), allowed, `Web scopes ${web}/${browser_contracts}, results ${e2e}/${browser}`);
+  }
+  Object.assign(needs.changes!.outputs, { web: 'true', browser_contracts: 'true' });
+  needs['web-e2e']!.result = needs['web-browser']!.result = 'success';
   assert.equal(admits(jobs['verify-ghcr-release']?.if), true);
   github.ref = 'refs/tags/v0.1.3';
   assert.equal(admits(jobs['publish-ghcr']?.if), true, 'existing validated version-tag push behavior');
