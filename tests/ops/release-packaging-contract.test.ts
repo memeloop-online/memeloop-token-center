@@ -279,21 +279,21 @@ function inOrder(script: string, commands: string[]) {
 }
 
 test('runner tools verify cached and downloaded archives before extraction', () => {
-  inOrder(read('.github/actions/runner-tool.sh'), [
-    'set -euo pipefail', 'tool=$1 sha=$2 destination=$3',
-    'verify() { echo "$sha  $destination" | sha256sum --check --strict; }',
-    'install -m600 "$cached" "$destination" && verify; then', 'exit 0', 'curl --fail', '--output "$destination"\nverify',
+  inOrder(read('.github/actions/runner-tool.ts'), [
+    "createHash('sha256').update(bytes).digest('hex') === sha",
+    'readFileSync(cached)', 'if (matches(bytes))', 'writeFileSync(destination, bytes',
+    'process.exit(0)', "execFileSync('curl'", "'--output', destination", 'if (!matches(readFileSync(destination)))',
   ]);
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const deny = jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
   inOrder(deny, [
-    'bash .github/actions/runner-tool.sh cargo-deny',
+    'node .github/actions/runner-tool.ts cargo-deny',
     '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz"',
     'tar -xzf "$dir/deny.tar.gz"', '"$dir/cargo-deny" --all-features check advisories bans licenses sources',
   ]);
   const nextest = jobs?.['rust-suite']?.steps?.find(step => step.name === 'Install pinned cargo-nextest')?.run ?? '';
   inOrder(nextest, [
-    'bash .github/actions/runner-tool.sh cargo-nextest',
+    'node .github/actions/runner-tool.ts cargo-nextest',
     'bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz"',
     'tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz"',
   ]);
@@ -330,7 +330,7 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   const [local, download, prepare] = runs.steps;
   assert.equal(local?.id, 'runner-crane');
   assert.equal(local?.if, "runner.environment == 'self-hosted'");
-  inOrder(local?.run ?? '', ['runner-tool.sh" crane "$SIGNED_HOST_CRANE_SHA256"', "echo 'hit=true'"]);
+  inOrder(local?.run ?? '', ['runner-tool.ts" crane "$SIGNED_HOST_CRANE_SHA256"', "echo 'hit=true'"]);
   assert.equal(download?.if, "runner.environment == 'self-hosted' && steps.runner-crane.outputs.hit != 'true'");
   assert.equal(download?.['continue-on-error'], true);
   assert.match(download?.uses ?? '', /^actions\/download-artifact@[a-f0-9]{40}$/);
