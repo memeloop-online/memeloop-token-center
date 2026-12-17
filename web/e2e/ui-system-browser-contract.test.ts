@@ -233,14 +233,28 @@ test('shared surfaces contain long content and retain keyboard actions across lo
           assert.equal(await requestMetadata.locator('code').textContent(), requestId, `${label}: complete request ID remains available`);
           const requestCopy = requestMetadata.getByRole('button', { name: locale === 'en' ? 'Copy Request ID' : '复制 请求 ID', exact: true });
           if (width <= 390) {
-            // Fluent can expose the popover while its entrance transform still
-            // scales the button. Wait for a stable hit target without clicking it.
+            // Verify hit testing without activating the copy action.
             await requestCopy.click({ trial: true });
-            const target = await requestCopy.evaluate(element => {
+            // A visible Fluent surface can still be sliding into place. Include
+            // descendant and pseudo-element motion, but not looping decoration.
+            const measurement = await page.waitForFunction(async element => {
+              const surface = element.closest('.request-metadata-surface');
+              if (!surface) return false;
+              const moving = () => surface.getAnimations({ subtree: true }).some(animation =>
+                (animation.pending || animation.playState === 'running')
+                && Number.isFinite(animation.effect?.getComputedTiming().endTime));
+              if (moving()) return false;
+              const before = element.getBoundingClientRect();
+              await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+              if (!element.isConnected || moving()) return false;
               const { width, height } = element.getBoundingClientRect();
-              return { width, height, minHeight: getComputedStyle(element).minHeight };
-            });
-            assert.ok(target.height >= 44 && target.width >= 44, `${label}: request ID copy target ${JSON.stringify(target)}`);
+              if (width !== before.width || height !== before.height) return false;
+              const { minWidth, minHeight } = getComputedStyle(element);
+              return { width, height, minWidth, minHeight };
+            }, await requestCopy.elementHandle());
+            const target = await measurement.jsonValue();
+            await measurement.dispose();
+            assert.ok(target && target.width >= 44 && target.height >= 44, `${label}: request ID copy target ${JSON.stringify(target)}`);
           }
           await requestCopy.focus();
           await page.keyboard.press('Enter');
