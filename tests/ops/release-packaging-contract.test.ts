@@ -159,7 +159,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
   const optional = (step: SnapshotStep) => {
     assert.equal(step['continue-on-error'], true);
-    assert.equal(step['timeout-minutes'], 2);
+    assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
   };
   const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
   assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
