@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { tabToFormControl } from './support/form-focus.js';
 
 test('management surfaces stay flat across themes without removing controls, focus or excluded quota borders', { timeout: 60_000 }, async () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
@@ -22,9 +23,9 @@ test('management surfaces stay flat across themes without removing controls, foc
         assert.deepEqual(frame, { shadow: 'none', border: '0px' }, `${view}/${theme}/${width} has no redundant outer frame`);
         assert.equal(await page.getByTestId('excluded-quota').evaluate(el => getComputedStyle(el).borderTopWidth), '0px');
         assert.equal(await page.getByTestId('excluded-overview').evaluate(el => getComputedStyle(el).borderTopWidth), '1px');
-        const input = page.getByLabel('连接名称', { exact: true }); await input.focus();
-        assert.equal(await input.evaluate(el => document.activeElement === el), true);
-        assert.notEqual(await input.evaluate(el => getComputedStyle(el).outlineWidth), '0px', 'keyboard focus outline remains');
+        const input = page.getByLabel('连接名称', { exact: true });
+        await page.locator('summary').focus();
+        await tabToFormControl(page, input);
         assert.notEqual(await input.locator('..').evaluate(el => getComputedStyle(el).borderBottomWidth), '0px', 'Fluent input border remains');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         if (width === 390 && theme === 'dark') await page.screenshot({ path: `${artifacts}/${view}-${theme}-${width}.png`, fullPage: true });

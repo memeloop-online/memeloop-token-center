@@ -1,4 +1,4 @@
-import { Notice } from '../design-system';
+import { Field, Input, Notice } from '../design-system';
 import { useConfirmDialog } from '../useConfirmDialog';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
@@ -149,11 +149,11 @@ export function GroupManager({ kind, token, tenant, groups, resources, accounts 
         const created = await api<GroupView>(`/internal/v1/${paths[kind]}`, token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, name }) });
         return () => { drafts.current = { id: created.id, membersDirty: false, nameDirty: false }; rememberSaved(created); setNewName(''); setSelectedId(created.id); setRenameDraft(created.name); setMemberDraft([]); };
       }, t('groups.created', { name }));
-    }}><label>{t('groups.name')}<input maxLength={100} value={newName} onChange={(event) => setNewName(event.target.value)} /></label><button type="submit" disabled={!tenant || busy || !newName.trim()}>{t('groups.create')}</button></form>
+    }}><Field label={t('groups.name')}><Input maxLength={100} value={newName} onChange={(event) => setNewName(event.target.value)} /></Field><button type="submit" disabled={!tenant || busy || !newName.trim()}>{t('groups.create')}</button></form>
     {visibleGroups.length === 0 ? <div className="empty">{t(`groups.${kind}.empty`)}</div> : <div className="group-editor-layout">
       <div className="group-list" role="list" aria-label={t(`groups.${kind}.title`)}>{visibleGroups.map((group) => <button type="button" role="listitem" disabled={busy} className={group.id === selectedId ? 'active' : ''} key={group.id} onClick={() => selectGroup(group.id)}><span>{group.name}</span><small>{t('groups.memberCount', { count: formatNumber(group.member_count, locale) })}</small></button>)}</div>
       {selected && <div className="group-editor">
-        <div className="group-rename"><label>{t('groups.name')}<input maxLength={100} disabled={busy} value={renameDraft} onChange={(event) => { drafts.current.nameDirty = true; setRenameDraft(event.target.value); }} /></label><button type="button" className="secondary" disabled={busy || !renameDraft.trim() || renameDraft.trim() === selected.name} onClick={() => void perform(async () => {
+        <div className="group-rename"><Field label={t('groups.name')}><Input maxLength={100} disabled={busy} value={renameDraft} onChange={(event) => { drafts.current.nameDirty = true; setRenameDraft(event.target.value); }} /></Field><button type="button" className="secondary" disabled={busy || !renameDraft.trim() || renameDraft.trim() === selected.name} onClick={() => void perform(async () => {
           const saved = await api<GroupView>(`/internal/v1/${paths[kind]}/${selected.id}`, token, { method: 'PUT', body: JSON.stringify({ tenant_external_id: tenant, name: renameDraft.trim(), expected_updated_at: selected.updated_at }) });
           return () => { drafts.current.nameDirty = false; rememberSaved(saved); };
         }, t('groups.renamed', { name: renameDraft.trim() }))}>{t('common.save')}</button></div>

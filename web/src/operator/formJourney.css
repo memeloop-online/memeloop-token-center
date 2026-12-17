@@ -20,11 +20,7 @@
 .create-journey-description { font-size: 14px; line-height: 1.6; }
 .create-journey .mtc-form-section, .create-journey .form-journey > .mtc-form-section { border: 0; border-radius: 0; background: transparent; padding: 0; }
 .create-journey .form-panel fieldset { border: 0; border-radius: 0; background: transparent; padding: 0; }
-.create-journey .form-panel label { color: var(--picker-text); font-size: 14px; }
-.create-journey .form-panel .fui-Input, .create-journey .form-panel .fui-Select { width: 100%; box-sizing: border-box; }
-.create-journey .form-panel .fui-Input input { border: 0; background: transparent; box-shadow: none; border-radius: 0; min-height: 0; padding-block: 8px; }
-.create-journey .form-panel .fui-Input input, .create-journey .form-panel .fui-Select select { color: var(--colorNeutralForeground1); }
-.create-journey .form-panel .fui-Select select { background: var(--colorNeutralBackground1); }
+.create-journey .form-panel label:not([class*="fui-"]) { color: var(--picker-text); font-size: 14px; }
 .create-journey .form-panel .fui-Button { font-family: inherit; font-size: 14px; min-height: 40px; }
 .create-journey .credential-active-editor .inline-editor { margin: 0; padding: 0; border: 0; background: transparent; }
 .create-journey, .create-journey :is(h2, h3, h4, legend) { font-family: var(--fontFamilyBase, sans-serif); }

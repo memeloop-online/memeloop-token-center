@@ -1,4 +1,4 @@
-import { Notice } from '../design-system';
+import { Field, Input, Notice, Select } from '../design-system';
 import RjsfForm from '@rjsf/core/lib/components/Form.js';
 import type { RJSFSchema } from '@rjsf/utils';
 import { useEffect, useRef, useState } from 'react';
@@ -134,14 +134,14 @@ export function GroupStrategyEditor({ kind, token, tenant, group, accounts = [],
       catch { if (mounted.current) setError(t('groups.strategyRefreshFailed')); }
       finally { if (mounted.current) setSaving(false); }
     }}>{t('common.retry')}</button>}
-    <label>{t('groups.strategy')}<select disabled={saving || loading || Boolean(catalogError)} value={pluginId} onChange={event => { setPluginId(event.target.value); setConfig(catalog.find(value => value.id === event.target.value)?.default ?? {}); setMessage(''); }}>
+    <Field label={t('groups.strategy')}><Select disabled={saving || loading || Boolean(catalogError)} value={pluginId} onChange={event => { setPluginId(event.target.value); setConfig(catalog.find(value => value.id === event.target.value)?.default ?? {}); setMessage(''); }}>
       <option value="">{t('groups.strategyNative')}</option>
       {pluginId && !option && <option value={pluginId} disabled>{t('groups.strategyUnavailable')}</option>}
       {catalog.map((value, index) => <option key={value.id} value={value.id}>{localizeSchema(value.schema, locale).title || t('groups.strategyUnnamed', { number: index + 1 })}</option>)}
-    </select></label>
+    </Select></Field>
     {pluginId && !option && !loading && <p role="alert">{t('groups.strategyUnavailable')}</p>}
     {option && schema.description && !choice && <p className="field-hint">{schema.description}</p>}
-    <label>{t('groups.strategyPriority')}<input type="number" step="1" min={-2147483648} max={2147483647} value={priority} disabled={saving} onChange={event => { setPriority(event.target.value); setMessage(''); }} /></label>
+    <Field label={t('groups.strategyPriority')}><Input type="number" step="1" min={-2147483648} max={2147483647} value={priority} disabled={saving} onChange={event => { setPriority(event.target.value); setMessage(''); }} /></Field>
     <p className="muted">{t('groups.strategyPriorityHelp')}</p>
     {dirty && <button type="button" className="secondary" disabled={saving} onClick={restore}>{t('groups.strategyRestore')}</button>}
     {pluginId ? <RjsfForm key={pluginId} idPrefix={`group-strategy-${group.id}`} schema={{ ...schema, title: undefined, description: undefined }} uiSchema={uiSchema}

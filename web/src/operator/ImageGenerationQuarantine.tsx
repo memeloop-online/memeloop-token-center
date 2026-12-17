@@ -1,4 +1,4 @@
-import { Notice } from '../design-system';
+import { Checkbox, Field, Input, Notice, Select } from '../design-system';
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
 import { useI18n } from '../i18n';
@@ -108,11 +108,11 @@ function ScopedQuarantine({ token, tenant, writeTenant }: Props) {
     {more && <button type="button" disabled={busy} onClick={() => void load(items.at(-1)?.request_id)}>{t('quarantine.more')}</button>}
     {detail && <section aria-label={t('quarantine.details')}><h3>{t('quarantine.details')}</h3><p className="break-anywhere">{detail.request_id} · {tenant} · {detail.model}</p><p>{t('quarantine.reason')}</p><p>{t('quarantine.startedAt')}: {time(detail.submission_started_at)} · {t('quarantine.uncertainAt')}: {time(detail.submission_uncertain_at)}</p><p>{t('quarantine.reserved')}: {decimalMicros(detail.reserved_micros) ?? t('quarantine.unsafeAmount')} {detail.currency}</p>
       {detail.resolution && <section aria-label={t('quarantine.receipt')}><h4>{t('quarantine.receipt')}</h4><p>{t('quarantine.' + detail.resolution.action)} · {decimalMicros(detail.resolution.confirmed_cost_micros) ?? t('quarantine.unsafeAmount')} {detail.resolution.currency}</p><p className="break-anywhere">{t('quarantine.actor')}: {detail.resolution.resolved_by_service_id}</p><p>{time(detail.resolution.created_at)}</p><p className="break-anywhere">{t('quarantine.receiptId')}: {detail.resolution.resolution_id}</p><p className="break-anywhere">{t('quarantine.evidence')}: {detail.resolution.evidence_digest}</p><p>{t('request.status')}: {detail.resolution.resulting_status}</p></section>}
-      <fieldset disabled={busy || !writable || detail.status !== 'awaiting_confirmation'}><label>{t('quarantine.action')}<select value={action} onChange={event => { setAction(event.target.value); setVerified(false); }}><option value="not_delivered">{t('quarantine.not_delivered')}</option><option value="settle_confirmed">{t('quarantine.settle_confirmed')}</option></select></label>
-      <label>{t('quarantine.amount')} ({detail.currency})<input inputMode="decimal" maxLength={32} value={action === 'not_delivered' ? '0' : amount} readOnly={action === 'not_delivered'} onChange={event => { setAmount(event.target.value); setVerified(false); }} /></label>
+      <fieldset disabled={busy || !writable || detail.status !== 'awaiting_confirmation'}><Field label={t('quarantine.action')}><Select value={action} onChange={event => { setAction(event.target.value); setVerified(false); }}><option value="not_delivered">{t('quarantine.not_delivered')}</option><option value="settle_confirmed">{t('quarantine.settle_confirmed')}</option></Select></Field>
+      <Field label={<>{t('quarantine.amount')} ({detail.currency})</>}><Input inputMode="decimal" maxLength={32} value={action === 'not_delivered' ? '0' : amount} readOnly={action === 'not_delivered'} onChange={event => { setAmount(event.target.value); setVerified(false); }} /></Field>
       {micros === undefined && <p role="alert">{t('quarantine.invalidAmount')}</p>}
-      <label>{t('quarantine.evidence')}<input value={evidence} maxLength={64} pattern="[a-f0-9]{64}" onChange={event => { setEvidence(event.target.value); setVerified(false); }} /></label><p className="muted">{t('quarantine.evidenceHint')}</p>
-      <label><input type="checkbox" checked={verified} onChange={event => setVerified(event.target.checked)} />{t('quarantine.verified')}</label>
+      <Field label={t('quarantine.evidence')}><Input value={evidence} maxLength={64} pattern="[a-f0-9]{64}" onChange={event => { setEvidence(event.target.value); setVerified(false); }} /></Field><p className="muted">{t('quarantine.evidenceHint')}</p>
+      <Checkbox label={t('quarantine.verified')} checked={verified} onChange={event => setVerified(event.target.checked)} />
       <button type="button" className="danger" disabled={!valid || !detail.revision} onClick={() => void resolve()}>{t('quarantine.resolve')}</button></fieldset>
     </section>}
   </article>;

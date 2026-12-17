@@ -4,7 +4,7 @@
 
 /* Shared links and keyboard rings must remain distinct on pale surfaces. */
 :root[data-theme='light'] .table-link { color: #08796e; }
-:root[data-theme='light'] :is(button, .button, input, select, textarea, summary):focus-visible {
+:root[data-theme='light'] :is(button, .button, input, select, textarea, summary):not([class*="fui-"]):focus-visible {
   outline-color: #08796e;
 }
 
@@ -90,9 +90,7 @@
   color: #62767b;
 }
 
-:root[data-theme='light'] input,
-:root[data-theme='light'] select,
-:root[data-theme='light'] textarea,
+:root[data-theme='light'] :is(input, select, textarea):not([class*="fui-"]),
 :root[data-theme='light'] .metric,
 :root[data-theme='light'] .policy-grid span,
 :root[data-theme='light'] .conversation {

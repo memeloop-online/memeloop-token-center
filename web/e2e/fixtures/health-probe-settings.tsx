@@ -4,6 +4,9 @@ import { createRoot } from 'react-dom/client';
 import { I18nProvider } from '../../src/i18n';
 import { MtcFluentProvider } from '../../src/design-system/MtcFluentProvider';
 import { HealthProbeSettings } from '../../src/operator/HealthProbeSettings';
+import '../../src/styles.css';
+import '../../src/operator/operatorFormSurfaces.css';
+import '../../src/theme.css';
 
 const control = {
   writes: [] as { path: string; body: { prompt: string }; release: (fail?: boolean) => void }[],
