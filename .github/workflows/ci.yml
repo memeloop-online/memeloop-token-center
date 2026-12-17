@@ -11,6 +11,8 @@ permissions:
   contents: read
 
 env:
+  # ARC ships the pinned toolchain; rustup selects it without fetching channel metadata.
+  RUSTUP_TOOLCHAIN: 1.95.0
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
   SIGNED_HOST_CRANE_URL: https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz
@@ -244,8 +246,9 @@ jobs:
       - run: npm ci --ignore-scripts --no-audit
       - run: npm run typecheck
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - name: Restore the exact pinned RustSec scanner
         id: cargo-audit-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -257,7 +260,7 @@ jobs:
           set -euo pipefail
           # Same release as cargo-deny-action v2.1.1, without a Docker daemon.
           dir=$(mktemp -d "$RUNNER_TEMP/deny.XXXXXXXX")
-          bash .github/actions/runner-tool.sh cargo-deny \
+          node .github/actions/runner-tool.ts cargo-deny \
             9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz" \
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
@@ -328,8 +331,9 @@ jobs:
           cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -439,8 +443,9 @@ jobs:
         with:
           node-version: 24.18.0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -604,8 +609,9 @@ jobs:
           sparse-checkout: ${{ env.CI_SOURCE_PATHS }}
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -793,8 +799,9 @@ jobs:
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
@@ -892,7 +899,7 @@ jobs:
       - name: Install pinned cargo-nextest
         if: matrix.name != 'cucumber'
         run: |
-          bash .github/actions/runner-tool.sh cargo-nextest \
+          node .github/actions/runner-tool.ts cargo-nextest \
             bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz" \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.87/cargo-nextest-0.9.87-x86_64-unknown-linux-gnu.tar.gz
           mkdir -p "$RUNNER_TEMP/nextest"
@@ -962,8 +969,9 @@ jobs:
         with:
           node-version: 24.18.0
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        if: runner.environment != 'self-hosted'
         with:
-          toolchain: 1.95.0
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}

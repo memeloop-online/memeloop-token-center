@@ -5,10 +5,10 @@ runs:
   steps:
     - id: runner-crane
       if: runner.environment == 'self-hosted'
-      shell: bash
+      shell: bash --noprofile --norc -euo pipefail {0}
       run: |
         mkdir -p "$RUNNER_TEMP/signed-host-tool"
-        if bash "$GITHUB_ACTION_PATH/../runner-tool.sh" crane "$SIGNED_HOST_CRANE_SHA256" "$RUNNER_TEMP/signed-host-tool/crane.tar.gz"; then
+        if node "$GITHUB_ACTION_PATH/../runner-tool.ts" crane "$SIGNED_HOST_CRANE_SHA256" "$RUNNER_TEMP/signed-host-tool/crane.tar.gz"; then
           echo 'hit=true' >> "$GITHUB_OUTPUT"
         fi
     - name: Retrieve the same-run Crane archive when available

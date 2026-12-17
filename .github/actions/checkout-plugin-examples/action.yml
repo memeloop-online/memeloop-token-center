@@ -4,9 +4,8 @@ runs:
   using: composite
   steps:
     - id: fixtures
-      shell: bash
+      shell: bash --noprofile --norc -euo pipefail {0}
       run: |
-        set -euo pipefail
         ref=21489f4fee6266de99fe7e258349468ce77af8bd
         echo "ref=$ref" >> "$GITHUB_OUTPUT"
         cache="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/example-plugins/$ref"
