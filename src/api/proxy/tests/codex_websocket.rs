@@ -9,6 +9,77 @@ use tokio_tungstenite::{
 struct CheckAccount;
 
 #[tokio::test]
+async fn websocket_native_http_responses_preserves_tool_history_and_model_alias() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
+        "websocket-http-responses",
+        upstream.uri(),
+        0,
+        None,
+        "http-json",
+        "deepseek-v4.1-flash",
+        json!({}),
+    )
+    .await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    for update in [
+        "UPDATE model_routes SET upstream_model = $1 WHERE id = $2",
+        "UPDATE model_route_upstream_accounts SET upstream_model = $1 WHERE model_route_id = $2",
+    ] {
+        sqlx::query(update)
+            .bind("deepseek-flash")
+            .bind(fixture.route_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    fixture
+        .state
+        .db
+        .upsert_model_price("deepseek-flash", "USD", Decimal::ONE, Decimal::ONE)
+        .await
+        .unwrap();
+    for index in 0..2 {
+        let mut response = completed_response_with_usage(5, 3);
+        response["id"] = format!("resp-http-{index}").into();
+        if index == 0 {
+            response["output"] = json!([{"type":"function_call","id":"fc-shell",
+                "call_id":"call-shell","name":"shell","arguments":"{}","status":"completed"}]);
+        } else {
+            response["output"][0]["content"][0]["text"] = "hello".into();
+        }
+        let wire = format!(
+            "event: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"type":"response.completed","response":response})
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(header_matcher("accept", "text/event-stream"))
+            .and(body_partial_json(
+                json!({"model":"deepseek-flash","stream":true}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+    }
+    websocket_tool_roundtrip(&fixture, &upstream).await;
+    let received = upstream.received_requests().await.unwrap();
+    let retry: Value = received[1].body_json().unwrap();
+    assert_eq!(retry["input"][0]["content"], "next");
+    assert_eq!(retry["input"][1]["call_id"], "call-shell");
+    assert_eq!(retry["input"][2]["call_id"], "call-shell");
+    assert_eq!(retry["input"][2]["output"], "hello");
+    assert_eq!(retry["reasoning"]["effort"], "high");
+    assert_eq!(retry["text"]["verbosity"], "low");
+    assert_eq!(retry["prompt_cache_key"], "thread-test");
+    assert_eq!(retry["client_metadata"]["thread_id"], "thread-test");
+    assert!(retry.get("messages").is_none());
+}
+
+#[tokio::test]
 async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
     let upstream = MockServer::start().await;
     let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
@@ -55,6 +126,21 @@ async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
             .mount(&upstream)
             .await;
     }
+    websocket_tool_roundtrip(&fixture, &upstream).await;
+    let received = upstream.received_requests().await.unwrap();
+    let forwarded: Value = received[0].body_json().unwrap();
+    assert!(forwarded.get("prompt_cache_key").is_none());
+    assert!(forwarded.get("client_metadata").is_none());
+    assert_eq!(forwarded["reasoning_effort"], "high");
+    assert_eq!(forwarded["verbosity"], "low");
+    assert_eq!(forwarded["messages"][0]["role"], "user");
+    let retry: Value = received[1].body_json().unwrap();
+    assert_eq!(retry["messages"][1]["tool_calls"][0]["id"], "call-shell");
+    assert_eq!(retry["messages"][2]["tool_call_id"], "call-shell");
+    assert_eq!(retry["messages"][2]["content"], "hello");
+}
+
+async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockServer) {
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
@@ -125,19 +211,13 @@ async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
     }
     upstream.verify().await;
     let received = upstream.received_requests().await.unwrap();
-    let forwarded: Value = received[0].body_json().unwrap();
-    assert!(forwarded.get("previous_response_id").is_none());
-    assert!(forwarded.get("generate").is_none());
-    assert!(forwarded.get("prompt_cache_key").is_none());
-    assert!(forwarded.get("client_metadata").is_none());
-    assert_eq!(forwarded["reasoning_effort"], "high");
-    assert_eq!(forwarded["verbosity"], "low");
-    assert_eq!(forwarded["messages"][0]["role"], "user");
-    let retry: Value = received[1].body_json().unwrap();
-    assert_eq!(retry["messages"][1]["tool_calls"][0]["id"], "call-shell");
-    assert_eq!(retry["messages"][2]["tool_call_id"], "call-shell");
-    assert_eq!(retry["messages"][2]["content"], "hello");
-    wait_for_request_settlement(&fixture, 2).await;
+    for request in received {
+        let forwarded: Value = request.body_json().unwrap();
+        assert!(forwarded.get("previous_response_id").is_none());
+        assert!(forwarded.get("generate").is_none());
+        assert!(forwarded.get("type").is_none());
+    }
+    wait_for_request_settlement(fixture, 2).await;
     let rows = fixture
         .state
         .db
