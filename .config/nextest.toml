@@ -4,6 +4,12 @@
 filter = 'test(allocation_two_gateways_retry_share_history_and_restart)'
 threads-required = 4
 
+# DROP TRIGGER locks the shared request_records partitions. Keep that DDL
+# out of unrelated admission tests while preserving the fixture's own race.
+[[profile.default.overrides]]
+filter = 'binary(=proxy_atomic_postgres) and test(=postgres_proxy_terminal_owner_is_exactly_once)'
+threads-required = 4
+
 # These fixtures drive background SQLite writers under short real-time
 # settlement deadlines. Limit competing fixtures, not their internal traffic.
 [[profile.default.overrides]]

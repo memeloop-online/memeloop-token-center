@@ -73,36 +73,52 @@ pub enum ReplaceModelCatalogResult {
 }
 
 impl Database {
-    pub async fn list_codex_model_catalog_refresh_candidates(
+    pub async fn list_model_catalog_refresh_candidates(
         &self,
+        drivers: &std::collections::BTreeSet<String>,
+        after: Option<Uuid>,
         retry_before: i64,
         now: i64,
         limit: i64,
     ) -> Result<Vec<Uuid>, AppError> {
-        let rows: Vec<String> = sqlx::query_scalar(
+        if drivers.is_empty() {
+            return Ok(Vec::new());
+        }
+        macro_rules! candidates {
+            ($driver_query:literal) => {concat!(
             "SELECT account.id FROM upstream_accounts account \
              LEFT JOIN upstream_model_catalog_state catalog ON catalog.upstream_account_id = account.id \
-             WHERE account.driver = 'openai-codex' AND account.status = 'active' \
+             WHERE account.driver IN (", $driver_query, ") AND account.status = 'active' \
                AND (catalog.upstream_account_id IS NULL OR catalog.credential_generation <> account.credential_generation \
-                    OR catalog.expires_at IS NULL OR catalog.expires_at <= $1 \
-                    OR catalog.last_success_at IS NULL OR catalog.last_success_at <= $2 \
+                    OR catalog.expires_at IS NULL OR catalog.expires_at <= $2 \
+                    OR catalog.last_success_at IS NULL OR catalog.last_success_at <= $3 \
                     OR catalog.status IN ('stale', 'error')) \
-               AND (catalog.last_attempt_at IS NULL OR catalog.last_attempt_at <= $2) \
-               AND (catalog.sync_lease_expires_at IS NULL OR catalog.sync_lease_expires_at <= $1) \
-             ORDER BY catalog.last_attempt_at ASC, account.id ASC LIMIT $3",
-        )
-        .bind(now)
-        .bind(retry_before)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
+               AND (catalog.last_attempt_at IS NULL OR catalog.last_attempt_at <= $3) \
+               AND (catalog.sync_lease_expires_at IS NULL OR catalog.sync_lease_expires_at <= $2) \
+             ORDER BY CASE WHEN account.id > $4 THEN 0 ELSE 1 END, account.id ASC LIMIT $5",
+            )};
+        }
+        let sql = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                candidates!("SELECT jsonb_array_elements_text(CAST($1 AS jsonb))")
+            }
+            DatabaseBackend::Sqlite => candidates!("SELECT value FROM json_each($1)"),
+        };
+        let rows: Vec<String> = sqlx::query_scalar(sql)
+            .bind(
+                serde_json::to_string(drivers)
+                    .map_err(|_| AppError::internal("catalog_refresh_drivers"))?,
+            )
+            .bind(now)
+            .bind(retry_before)
+            .bind(after.map(|id| id.to_string()).unwrap_or_default())
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
         rows.into_iter()
             .map(|id| {
-                id.parse().map_err(|_| {
-                    AppError::internal(
-                        "model_catalog_list_codex_model_catalog_refresh_candidates_1",
-                    )
-                })
+                id.parse()
+                    .map_err(|_| AppError::internal("model_catalog_list_refresh_candidates_1"))
             })
             .collect()
     }
@@ -175,16 +191,36 @@ impl Database {
         lease_id: Uuid,
         request_timeout_millis: u64,
     ) -> Result<bool, AppError> {
+        self.claim_upstream_model_catalog_sync_with_policy(
+            account_id,
+            tenant_external_id,
+            credential_generation,
+            lease_id,
+            request_timeout_millis,
+            None,
+        )
+        .await
+    }
+
+    pub async fn claim_upstream_model_catalog_sync_with_policy(
+        &self,
+        account_id: Uuid,
+        tenant_external_id: &str,
+        credential_generation: i64,
+        lease_id: Uuid,
+        request_timeout_millis: u64,
+        scheduled_retry_before: Option<i64>,
+    ) -> Result<bool, AppError> {
         if !(1..=1_260_000).contains(&request_timeout_millis) {
             return Err(AppError::BadRequest("invalid model catalog timeout".into()));
         }
         let mut transaction = self.begin_write_transaction().await?;
         let account_sql = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT a.tenant_id, a.credential_generation FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2 FOR UPDATE OF a"
+                "SELECT a.tenant_id, a.credential_generation, a.status FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2 FOR UPDATE OF a"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT a.tenant_id, a.credential_generation FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2"
+                "SELECT a.tenant_id, a.credential_generation, a.status FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2"
             }
         };
         let account = sqlx::query(account_sql)
@@ -195,13 +231,16 @@ impl Database {
             .ok_or(AppError::NotFound)?;
         let tenant_id: String = account.try_get("tenant_id")?;
         let current_generation: i64 = account.try_get("credential_generation")?;
-        if current_generation != credential_generation {
+        if current_generation != credential_generation
+            || (scheduled_retry_before.is_some()
+                && account.try_get::<String, _>("status")? != "active")
+        {
             transaction.rollback().await?;
             return Ok(false);
         }
         let now = unix_millis();
         let lease = sqlx::query(
-            "SELECT credential_generation, sync_lease_expires_at FROM upstream_model_catalog_state WHERE upstream_account_id = $1",
+            "SELECT credential_generation, sync_lease_expires_at, last_attempt_at FROM upstream_model_catalog_state WHERE upstream_account_id = $1",
         )
         .bind(account_id.to_string())
         .fetch_optional(&mut *transaction)
@@ -209,8 +248,12 @@ impl Database {
         if let Some(lease) = lease {
             let lease_generation: i64 = lease.try_get("credential_generation")?;
             let lease_expires_at: Option<i64> = lease.try_get("sync_lease_expires_at")?;
-            if lease_generation == credential_generation
-                && lease_expires_at.is_some_and(|expires_at| expires_at > now)
+            // A peer may have finished and released its lease since the batch scan.
+            let last_attempt: Option<i64> = lease.try_get("last_attempt_at")?;
+            if (lease_generation == credential_generation
+                && lease_expires_at.is_some_and(|expires_at| expires_at > now))
+                || scheduled_retry_before
+                    .is_some_and(|cutoff| last_attempt.is_some_and(|at| at > cutoff))
             {
                 transaction.rollback().await?;
                 return Ok(false);
@@ -819,33 +862,6 @@ impl Database {
             unsupported_account_count,
             stale_account_count,
         })
-    }
-
-    pub async fn validate_managed_codex_route_catalog(
-        &self,
-        tenant_external_id: &str,
-        account_ids: &[Uuid],
-        upstream_model: &str,
-    ) -> Result<(), AppError> {
-        for account_id in account_ids {
-            let row = sqlx::query(
-                "SELECT a.driver, CASE WHEN EXISTS (SELECT 1 FROM upstream_model_catalog_state s JOIN upstream_model_catalog_snapshots snapshot ON snapshot.id = s.current_snapshot_id AND snapshot.upstream_account_id = s.upstream_account_id AND snapshot.credential_generation = a.credential_generation JOIN upstream_models m ON m.snapshot_id = snapshot.id WHERE s.upstream_account_id = a.id AND s.credential_generation = a.credential_generation AND m.model_id = $1) THEN 1 ELSE 0 END AS catalogued FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $2 AND t.external_id = $3",
-            )
-            .bind(upstream_model)
-            .bind(account_id.to_string())
-            .bind(tenant_external_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(AppError::NotFound)?;
-            let driver: String = row.try_get("driver")?;
-            let catalogued = row.try_get::<i64, _>("catalogued")? != 0;
-            if driver == "openai-codex" && !catalogued {
-                return Err(AppError::BadRequest(
-                    "managed Codex routes require a synchronized model catalog entry".into(),
-                ));
-            }
-        }
-        Ok(())
     }
 
     pub async fn filter_accounts_supporting_upstream_model(

@@ -139,13 +139,6 @@ async fn hidden_exact_selection_bootstraps_route_creation_and_candidate_admissio
     assert!(
         state
             .db
-            .validate_managed_codex_route_catalog("exact-tenant", &[account], SELECTED)
-            .await
-            .is_err()
-    );
-    assert!(
-        state
-            .db
             .filter_accounts_supporting_upstream_model("exact-tenant", &[account], SELECTED)
             .await
             .unwrap()
@@ -180,11 +173,6 @@ async fn hidden_exact_selection_bootstraps_route_creation_and_candidate_admissio
             .unwrap()
             .is_empty()
     );
-    state
-        .db
-        .validate_managed_codex_route_catalog("exact-tenant", &[account], SELECTED)
-        .await
-        .unwrap();
     assert_eq!(
         state
             .db
@@ -310,11 +298,6 @@ async fn absent_or_invalid_metadata_cannot_bootstrap_an_alias() {
     .await
     .unwrap();
     assert_eq!(retained_snapshot, working_snapshot);
-    state
-        .db
-        .validate_managed_codex_route_catalog("exact-tenant", &[account], "gpt-6-sol")
-        .await
-        .unwrap();
     assert_eq!(
         state
             .db
@@ -326,9 +309,10 @@ async fn absent_or_invalid_metadata_cannot_bootstrap_an_alias() {
     assert!(
         state
             .db
-            .validate_managed_codex_route_catalog("exact-tenant", &[account], SELECTED)
+            .filter_accounts_supporting_upstream_model("exact-tenant", &[account], SELECTED)
             .await
-            .is_err()
+            .unwrap()
+            .is_empty()
     );
 
     for body in [

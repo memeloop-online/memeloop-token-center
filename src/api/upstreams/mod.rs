@@ -40,7 +40,7 @@ pub(in crate::api) use health::{
     get_health_probe_settings, probe_upstream_health, put_health_probe_settings,
     read_upstream_service_probe,
 };
-pub(crate) use models::sync_upstream_models_after_refresh;
+pub(crate) use models::sync_scheduled_account_models;
 pub(crate) use models::trigger_upstream_model_sync;
 pub(in crate::api) use models::{
     aggregate_upstream_models, discover_upstream_model, list_upstream_models, sync_upstream_models,

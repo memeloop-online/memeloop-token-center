@@ -282,6 +282,9 @@ pub struct Config {
     /// Host-provisioned JSON inventory; never accepted from plugin/tenant input.
     #[serde(default)]
     pub plugin_inventory_file: Option<String>,
+    /// Alerting only. This list never grants discovery rights or blocks startup.
+    #[serde(default)]
+    pub required_model_catalog_drivers: std::collections::BTreeSet<String>,
     #[serde(default)]
     pub plugin_install_policy_file: Option<String>,
     pub allow_oauth_loopback: bool,
@@ -385,6 +388,10 @@ impl std::fmt::Debug for Config {
             .field("pricing_openrouter_url", &"[configured public HTTPS URL]")
             .field("plugin_dir", &self.plugin_dir)
             .field("plugin_inventory_file", &self.plugin_inventory_file)
+            .field(
+                "required_model_catalog_drivers",
+                &self.required_model_catalog_drivers,
+            )
             .field(
                 "plugin_install_policy_file",
                 &self
@@ -664,6 +671,17 @@ impl Config {
             plugin_advice_tenant: env::var("MTC_PLUGIN_ADVICE_TENANT").ok(),
             plugin_advice_read_token: env::var("MTC_PLUGIN_ADVICE_READ_TOKEN").ok(),
             plugin_inventory_file: env::var("MTC_PLUGIN_INVENTORY_FILE").ok(),
+            required_model_catalog_drivers: env::var("MTC_REQUIRED_MODEL_CATALOG_DRIVERS")
+                .ok()
+                .map(|value| {
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
             plugin_install_policy_file: env::var("MTC_PLUGIN_INSTALL_POLICY_FILE").ok(),
             allow_oauth_loopback,
             codex_test_loopback: false,
@@ -761,6 +779,7 @@ impl Config {
             plugin_advice_tenant: None,
             plugin_advice_read_token: None,
             plugin_inventory_file: None,
+            required_model_catalog_drivers: Default::default(),
             plugin_install_policy_file: None,
             allow_oauth_loopback: true,
             codex_test_loopback: true,

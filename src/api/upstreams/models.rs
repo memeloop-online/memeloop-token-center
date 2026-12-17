@@ -363,8 +363,14 @@ pub(in crate::api) async fn sync_upstream_models(
     let state = state.pin_application_plugins().await?;
     let tenant = account_tenant(&state, &service, account_id, query.tenant_external_id).await?;
     Ok(Json(
-        sync_account_models_selected(&state, account_id, &tenant, None, query.model.as_deref())
-            .await?,
+        sync_account_models_selected(
+            &state,
+            account_id,
+            CatalogScope::Tenant(&tenant),
+            None,
+            query.model.as_deref(),
+        )
+        .await?,
     ))
 }
 
@@ -544,13 +550,44 @@ async fn sync_account_models(
     tenant_external_id: &str,
     blocking: Option<&crate::worker::BlockingTasks>,
 ) -> Result<CatalogSyncResult, AppError> {
-    sync_account_models_selected(state, account_id, tenant_external_id, blocking, None).await
+    sync_account_models_selected(
+        state,
+        account_id,
+        CatalogScope::Tenant(tenant_external_id),
+        blocking,
+        None,
+    )
+    .await
+}
+
+enum CatalogScope<'a> {
+    Tenant(&'a str),
+    Scheduled { retry_before: i64 },
+}
+
+pub(crate) async fn sync_scheduled_account_models(
+    state: &AppState,
+    account_id: Uuid,
+    retry_before: i64,
+    blocking: &crate::worker::BlockingTasks,
+) {
+    if let Err(error) = sync_account_models_selected(
+        state,
+        account_id,
+        CatalogScope::Scheduled { retry_before },
+        Some(blocking),
+        None,
+    )
+    .await
+    {
+        tracing::warn!(%account_id, error_category = error.diagnostic_category(), "scheduled catalog refresh failed");
+    }
 }
 
 async fn sync_account_models_selected(
     state: &AppState,
     account_id: Uuid,
-    tenant_external_id: &str,
+    scope: CatalogScope<'_>,
     blocking: Option<&crate::worker::BlockingTasks>,
     selected_model: Option<&str>,
 ) -> Result<CatalogSyncResult, AppError> {
@@ -560,9 +597,26 @@ async fn sync_account_models_selected(
         .db
         .upstream_account_with_credential(account_id, state.config.key_pepper.as_bytes())
         .await?;
-    if account.tenant_external_id.as_deref() != Some(tenant_external_id) {
-        return Err(AppError::NotFound);
-    }
+    let tenant_external_id = account
+        .tenant_external_id
+        .as_deref()
+        .ok_or(AppError::NotFound)?;
+    let scheduled_retry_before = match scope {
+        CatalogScope::Tenant(expected) if expected != tenant_external_id => {
+            return Err(AppError::NotFound);
+        }
+        CatalogScope::Tenant(_) => None,
+        CatalogScope::Scheduled { retry_before } => {
+            if !state
+                .providers
+                .catalog_refresh_drivers()
+                .contains(&account.driver)
+            {
+                return Err(AppError::NotFound);
+            }
+            Some(retry_before)
+        }
+    };
     if account.driver == "http-json" && account.status != "active" {
         return Err(AppError::Conflict(
             "enable this upstream before synchronizing models".into(),
@@ -588,12 +642,13 @@ async fn sync_account_models_selected(
     let lease_id = Uuid::now_v7();
     if !state
         .db
-        .claim_upstream_model_catalog_sync_with_timeout(
+        .claim_upstream_model_catalog_sync_with_policy(
             account_id,
             tenant_external_id,
             generation,
             lease_id,
             catalog_timeout.as_millis() as u64,
+            scheduled_retry_before,
         )
         .await?
     {
@@ -2000,7 +2055,13 @@ mod tests {
                 assert!(
                     state
                         .db
-                        .list_codex_model_catalog_refresh_candidates(now - 3_600_000, now, 20)
+                        .list_model_catalog_refresh_candidates(
+                            &[account.driver.clone()].into(),
+                            None,
+                            now - 3_600_000,
+                            now,
+                            20
+                        )
                         .await
                         .unwrap()
                         .is_empty()
@@ -2009,7 +2070,9 @@ mod tests {
                 assert_eq!(
                     state
                         .db
-                        .list_codex_model_catalog_refresh_candidates(
+                        .list_model_catalog_refresh_candidates(
+                            &[account.driver.clone()].into(),
+                            None,
                             retry_at - 3_600_000,
                             retry_at,
                             20,
