@@ -193,6 +193,14 @@ struct ExactSecondaryWrite<'a> {
     encoded: &'a str,
 }
 
+/// Scoped to one worker invocation. Never share cached graph nodes between
+/// tenants or substitute them for the durable lease and snapshot checks.
+pub(crate) struct StoredBodyPrefix {
+    tenant_id: String,
+    snapshot: ConversationSemanticSnapshot,
+    paths: prefix_storage::PrefixPaths,
+}
+
 enum ReviewedSource<'a> {
     Pair {
         claim: &'a ExactSecondaryBodyClaim,
@@ -1330,6 +1338,21 @@ impl Database {
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
     ) -> Result<bool, AppError> {
+        Ok(self
+            .prepare_archived_body(lease_owner, request_id, archived_atoms, nodes, media, false)
+            .await?
+            .is_some())
+    }
+
+    pub(crate) async fn prepare_archived_body(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        archived_atoms: Vec<SemanticAtom>,
+        nodes: &[PrefixNode],
+        media: &[crate::conversation::SessionMediaLocator],
+        retain_prefix: bool,
+    ) -> Result<Option<StoredBodyPrefix>, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let prepared = self
             .prepare_session_body_archive_in_transaction(
@@ -1339,16 +1362,18 @@ impl Database {
                 archived_atoms,
                 nodes,
                 media,
+                retain_prefix,
             )
             .await?;
-        if !prepared {
+        if prepared.is_none() {
             transaction.rollback().await?;
-            return Ok(false);
+            return Ok(None);
         }
         transaction.commit().await?;
         Ok(prepared)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::db) async fn prepare_session_body_archive_in_transaction(
         &self,
         transaction: &mut Transaction<'_, Any>,
@@ -1357,7 +1382,8 @@ impl Database {
         atoms: Vec<SemanticAtom>,
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
-    ) -> Result<bool, AppError> {
+        retain_prefix: bool,
+    ) -> Result<Option<StoredBodyPrefix>, AppError> {
         let now = unix_millis();
         let row = sqlx::query(
             "SELECT tenant_id, observed_at FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
@@ -1368,11 +1394,12 @@ impl Database {
         .fetch_optional(&mut **transaction)
         .await?;
         let Some(row) = row else {
-            return Ok(false);
+            return Ok(None);
         };
         let tenant_id: String = row.try_get("tenant_id")?;
         let observed_at: i64 = row.try_get("observed_at")?;
         let snapshot = archived_session_snapshot(&atoms, nodes);
+        let mut paths = prefix_storage::PrefixPaths::for_worker();
         Self::store_archived_session_body_in_transaction(
             transaction,
             &tenant_id,
@@ -1380,7 +1407,8 @@ impl Database {
             atoms,
             nodes,
             media,
-            None,
+            (retain_prefix && matches!(self.backend, DatabaseBackend::PostgreSql))
+                .then_some(&mut paths),
         )
         .await?;
         let encoded = serde_json::to_string(&snapshot)
@@ -1394,9 +1422,13 @@ impl Database {
         .execute(&mut **transaction)
         .await?;
         if updated.rows_affected() != 1 {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(true)
+        Ok(Some(StoredBodyPrefix {
+            tenant_id,
+            snapshot,
+            paths,
+        }))
     }
 
     async fn store_archived_session_body_in_transaction(
@@ -1536,6 +1568,7 @@ impl Database {
                 snapshot,
                 encoded,
             }),
+            None,
         )
         .await
     }
@@ -1659,7 +1692,17 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
-        self.archive_claimed_conversation(lease_owner, request_id, None)
+        self.archive_claimed_conversation(lease_owner, request_id, None, None)
+            .await
+    }
+
+    pub(crate) async fn archive_prepared_conversation(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        prefix: StoredBodyPrefix,
+    ) -> Result<bool, AppError> {
+        self.archive_claimed_conversation(lease_owner, request_id, None, Some(prefix))
             .await
     }
 
@@ -1668,6 +1711,7 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
         mut exact: Option<ExactSecondaryWrite<'_>>,
+        prepared_prefix: Option<StoredBodyPrefix>,
     ) -> Result<bool, AppError> {
         // Store immutable, tenant-scoped content in its own transaction
         // before taking the explicit-session lock below. A stale lease is
@@ -1862,6 +1906,13 @@ impl Database {
                     ));
                 }
                 std::mem::take(&mut exact.stored_prefix)
+            } else if let Some(prepared) = prepared_prefix {
+                if tenant != prepared.tenant_id || snapshot.as_ref() != Some(&prepared.snapshot) {
+                    return Err(AppError::Conflict(
+                        "conversation prefix source changed after preparation".into(),
+                    ));
+                }
+                prepared.paths
             } else {
                 prefix_storage::PrefixPaths::default()
             };

@@ -230,6 +230,29 @@ async fn contract(url: &str) {
     .await
     .unwrap();
     assert_eq!(shared.nodes.len(), MAX_CONVERSATION_FINGERPRINT_ATOMS);
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        let preloaded = PreparedCandidatePaths::load(
+            &mut transaction,
+            first.tenant_id.to_string(),
+            &candidates,
+            None,
+            PrefixPaths::default(),
+        )
+        .await
+        .unwrap();
+        let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
+        assert!(
+            preloaded
+                .paths
+                .page_sizes
+                .iter()
+                .all(|count| *count <= budget)
+        );
+        assert_eq!(
+            preloaded.paths.page_sizes.iter().sum::<usize>(),
+            shared.nodes.len()
+        );
+    }
     transaction.rollback().await.unwrap();
     // Write directly so the existing all-targets GHA logs retain the measured
     // evidence even when libtest captures println! output from passing tests.
@@ -470,18 +493,60 @@ async fn contract(url: &str) {
     );
     let atoms = extract_atoms(&base_body);
     let nodes = build_prefix(&atoms);
-    assert!(
-        database
-            .prepare_session_body_archive(owner, projected, atoms, &nodes, &[])
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        // The durable prefix is already present. The ordinary worker must
+        // reread conflicts by key after commit, not recursively from the leaf.
+        let archived = database
+            .archive_atom_bodies(first.tenant_id, atoms)
+            .await
+            .unwrap();
+        let mut prefix = database
+            .prepare_archived_body(owner, projected, archived, &nodes, &[], true)
             .await
             .unwrap()
-    );
-    assert!(
-        database
-            .archive_claimed_conversation_task(owner, projected)
-            .await
-            .unwrap()
-    );
+            .unwrap();
+        assert!(prefix.paths.nodes.is_empty());
+        assert_eq!(prefix.paths.deferred_keys.as_ref().unwrap().len(), PREFIX);
+        let mut read = database.pool.begin().await.unwrap();
+        let prepared = PreparedCandidatePaths::load(
+            &mut read,
+            prefix.tenant_id.clone(),
+            &candidates,
+            prefix.snapshot.leaf.as_deref(),
+            prefix.paths,
+        )
+        .await
+        .unwrap();
+        read.commit().await.unwrap();
+        assert!(prepared.paths.page_sizes.is_empty());
+        assert_eq!(
+            prepared
+                .paths
+                .hashes(prefix.snapshot.leaf.as_deref(), None)
+                .unwrap(),
+            all_hashes
+        );
+        prefix.paths = prepared.paths;
+        assert!(
+            database
+                .archive_prepared_conversation(owner, projected, prefix)
+                .await
+                .unwrap()
+        );
+    } else {
+        assert!(
+            database
+                .prepare_session_body_archive(owner, projected, atoms, &nodes, &[])
+                .await
+                .unwrap()
+        );
+        assert!(
+            database
+                .archive_claimed_conversation_task(owner, projected)
+                .await
+                .unwrap()
+        );
+    }
     assert!(
         !database
             .archive_claimed_conversation_task(owner, projected)

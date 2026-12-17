@@ -136,7 +136,7 @@ impl Database {
         let atoms = self
             .archive_atom_bodies(super::parse_uuid(tenant_id)?, &atoms)
             .await?;
-        if !self
+        if self
             .prepare_session_body_archive_in_transaction(
                 &mut transaction,
                 lease_owner,
@@ -144,8 +144,10 @@ impl Database {
                 atoms,
                 &nodes,
                 &media,
+                false,
             )
             .await?
+            .is_none()
         {
             return Ok(false);
         }

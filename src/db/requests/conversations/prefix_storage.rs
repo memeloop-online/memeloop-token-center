@@ -41,6 +41,9 @@ pub(crate) struct StoredNode {
 #[derive(Default)]
 pub(crate) struct PrefixPaths {
     pub(crate) nodes: HashMap<String, StoredNode>,
+    // Ordinary workers commit immutable inserts before reading pre-existing
+    // nodes. Keep only the conflicting keys, never unverified node content.
+    deferred_keys: Option<Vec<String>>,
     #[cfg(test)]
     pub(super) page_sizes: Vec<usize>,
 }
@@ -50,6 +53,13 @@ fn invalid_path() -> AppError {
 }
 
 impl PrefixPaths {
+    pub(super) fn for_worker() -> Self {
+        Self {
+            deferred_keys: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn extend_rows(&mut self, rows: Vec<AnyRow>) -> Result<(), sqlx::Error> {
         for row in rows {
             self.nodes.insert(
@@ -64,8 +74,8 @@ impl PrefixPaths {
         Ok(())
     }
 
-    /// RETURNING covers new nodes only. Read conflicts by their known keys
-    /// in the same bounded batch, never substituting input for stored content.
+    /// RETURNING covers new nodes only. Read conflicts by known keys, never
+    /// substituting input for stored content.
     pub(super) async fn load_conflicts(
         &mut self,
         transaction: &mut Transaction<'_, Any>,
@@ -74,15 +84,28 @@ impl PrefixPaths {
     ) -> Result<(), ConversationContentError> {
         let missing: Vec<_> = batch
             .iter()
-            .map(|n| &n.node_hash)
+            .map(|n| n.node_hash.as_str())
             .filter(|hash| !self.nodes.contains_key(*hash))
             .collect();
+        if let Some(deferred) = &mut self.deferred_keys {
+            deferred.extend(missing.into_iter().map(str::to_owned));
+            return Ok(());
+        }
+        self.read_keys(transaction, tenant_id, &missing).await
+    }
+
+    async fn read_keys(
+        &mut self,
+        transaction: &mut Transaction<'_, Any>,
+        tenant_id: &str,
+        missing: &[&str],
+    ) -> Result<(), ConversationContentError> {
         if missing.is_empty() {
             return Ok(());
         }
         let mut query =
             sqlx::query(sqlx::AssertSqlSafe(select_nodes(missing.len()))).bind(tenant_id);
-        for hash in &missing {
+        for hash in missing {
             query = query.bind(*hash);
         }
         self.extend_rows(query.fetch_all(&mut **transaction).await?)?;
@@ -170,7 +193,14 @@ impl PreparedCandidatePaths {
         mut paths: PrefixPaths,
     ) -> Result<Self, ConversationContentError> {
         let roots = candidate_roots(candidates, leaf)?;
-        load_missing_paths(transaction, &tenant_id, &roots, &mut paths).await?;
+        if let Some(keys) = paths.deferred_keys.take() {
+            let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
+            for batch in keys.chunks(budget) {
+                let missing: Vec<_> = batch.iter().map(String::as_str).collect();
+                paths.read_keys(transaction, &tenant_id, &missing).await?;
+            }
+        }
+        load_missing_paths(transaction, &tenant_id, &roots, &mut paths, true).await?;
         Ok(Self {
             tenant_id,
             roots,
@@ -226,7 +256,7 @@ pub(crate) async fn load_candidate_paths(
 ) -> Result<PrefixPaths, ConversationContentError> {
     let roots = candidate_roots(candidates, current_leaf)?;
     let mut paths = PrefixPaths::default();
-    load_missing_paths(transaction, tenant_id, &roots, &mut paths).await?;
+    load_missing_paths(transaction, tenant_id, &roots, &mut paths, false).await?;
     Ok(paths)
 }
 
@@ -237,7 +267,7 @@ pub(crate) async fn load_paths(
 ) -> Result<PrefixPaths, ConversationContentError> {
     let roots = roots.into_iter().map(|hash| (hash, 0)).collect();
     let mut paths = PrefixPaths::default();
-    load_missing_paths(transaction, tenant_id, &roots, &mut paths).await?;
+    load_missing_paths(transaction, tenant_id, &roots, &mut paths, false).await?;
     Ok(paths)
 }
 
@@ -256,18 +286,23 @@ async fn load_missing_paths(
     tenant_id: &str,
     roots: &BTreeMap<String, usize>,
     paths: &mut PrefixPaths,
+    preloading: bool,
 ) -> Result<(), ConversationContentError> {
     let mut missing: BTreeMap<_, _> = roots
         .iter()
         .filter(|(hash, _)| !paths.nodes.contains_key(*hash))
         .map(|(hash, depth)| (hash.clone(), *depth))
         .collect();
-    let paged = !paths.nodes.is_empty() && transaction.as_mut().backend_name() == "PostgreSQL";
-    // Only exact replay starts with a stored chain. Unresolved roots
-    // must then be bounded candidate fingerprints, never the full leaf.
-    if paged && missing.values().any(|depth| *depth == 0) {
+    let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+    let missing_leaf = missing.values().any(|depth| *depth == 0);
+    // A prepared body must already contain its entire leaf. Identity-only
+    // readers have no leaf, but their fingerprints have the same known bounds.
+    if postgres && !paths.nodes.is_empty() && missing_leaf {
         return Err(invalid_path().into());
     }
+    // Synchronous callers can already hold source locks: never add more
+    // round trips there. Only the separate preload uses depth bands.
+    let paged = preloading && postgres && !missing_leaf;
     let mut known = BTreeMap::new();
     if paged && !missing.is_empty() {
         for (hash, node) in &paths.nodes {
