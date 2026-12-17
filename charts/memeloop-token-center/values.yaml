@@ -181,9 +181,9 @@ config:
   # Shared across all group snapshots and plans, capped by the native request
   # deadline. Omit for the runtime default (250 ms); zero keeps native order.
   # groupRoutingPreparationTimeoutMillis: 500
-  # Maximum proactive OAuth lead time (default: one hour). Zero waits for
-  # expiry; rejected credential generations remain eligible immediately.
-  # oauthRefreshAheadSeconds: 1800
+  # Refresh after this percentage of the current OAuth credential lifetime
+  # has elapsed (1–100, default 50). Rejected generations bypass the threshold.
+  # oauthRefreshAtPercent: 75
   # Weighted text-body/JSON/ciphertext admission. Keep pod memory at least
   # this budget + 256Mi. The budget is not a multiple of the maximum body.
   proxyMemoryBudgetBytes: 2147483648

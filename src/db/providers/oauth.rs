@@ -1661,7 +1661,7 @@ impl Database {
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
         self.oauth_refresh_candidates_for_catalog(
             refresh_before,
-            0,
+            100,
             limit,
             &crate::provider::ProviderCatalog::builtins(),
         )
@@ -1671,7 +1671,7 @@ impl Database {
     pub(crate) async fn oauth_refresh_candidates_for_catalog(
         &self,
         now: i64,
-        ahead_millis: i64,
+        refresh_at_percent: i64,
         limit: i64,
         catalog: &crate::provider::ProviderCatalog,
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
@@ -1684,11 +1684,12 @@ impl Database {
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let before = drivers.len() + 1;
-        let current = before + 1;
-        let count = current + 1;
-        // The proactive window is at most the final fifth of this generation's
-        // lifetime. Expiry and rejection remain independent of its issue time.
+        let current = drivers.len() + 1;
+        let percent = current + 1;
+        let count = percent + 1;
+        // Compare elapsed milliseconds to ceil(lifetime * percent / 100).
+        // Split before multiplying so even i64::MAX expiry fits in BIGINT.
+        // A scan after downtime still matches every elapsed threshold.
         let sql = format!(
             "SELECT a.id, a.credential_generation
              FROM upstream_accounts a
@@ -1699,8 +1700,10 @@ impl Database {
              WHERE a.status = 'active' AND a.auth_kind = 'oauth'
                AND a.oauth_session_id IS NOT NULL AND a.oauth_refresh_url IS NOT NULL
                AND a.driver IN ({ids})
-               AND ((c.expires_at <= ${before} AND (c.expires_at <= ${current}
-                     OR c.expires_at - ${current} <= (c.expires_at - c.created_at) / 5))
+               AND (c.expires_at <= ${current}
+                    OR (${current} - c.created_at >=
+                        ((c.expires_at - c.created_at) / 100) * ${percent}
+                        + (((c.expires_at - c.created_at) % 100) * ${percent} + 99) / 100)
                     OR r.upstream_account_id IS NOT NULL)
                AND NOT EXISTS (SELECT 1 FROM upstream_oauth_refresh_leases l
                    WHERE l.account_id = a.id AND l.credential_generation = a.credential_generation
@@ -1713,8 +1716,8 @@ impl Database {
             query = query.bind(driver);
         }
         let rows = query
-            .bind(now.saturating_add(ahead_millis))
             .bind(now)
+            .bind(refresh_at_percent)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;

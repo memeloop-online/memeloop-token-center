@@ -137,30 +137,38 @@ async fn oauth_proactive_refresh_respects_generation_lifetime_and_rejection() {
     let f = Box::pin(Fixture::new()).await;
     let now = crate::db::unix_millis();
     let hour = 3_600_000;
-    for (lifetime, remaining, due) in [
-        (24 * hour, hour + 1, false),
-        (24 * hour, hour, true),
-        (hour, hour / 5 + 1, false),
-        (hour, hour / 5, true),
-        (60_000, 60_000, false),
-        (60_000, 12_000, true),
-        (0, 0, true),
+    for (lifetime, elapsed, percent, due) in [
+        (24 * hour, 12 * hour - 1, 50, false),
+        (24 * hour, 12 * hour, 50, true),
+        (24 * hour, 23 * hour, 50, true),
+        (1_001, 500, 50, false),
+        (1_001, 501, 50, true),
+        (1_000, 9, 1, false),
+        (1_000, 10, 1, true),
+        (hour, hour - 1, 100, false),
+        (hour, hour, 100, true),
+        (hour, hour + 1, 100, true),
+        (i64::MAX - now, 0, 50, false),
     ] {
-        let expires = now + remaining;
-        f.lifetime(expires - lifetime, Some(expires)).await;
+        let created = now - elapsed;
+        f.lifetime(created, Some(created + lifetime)).await;
         let candidates = f
             .state
             .db
-            .oauth_refresh_candidates_for_catalog(now, hour, 1, &f.state.providers)
+            .oauth_refresh_candidates_for_catalog(now, percent, 1, &f.state.providers)
             .await
             .unwrap();
-        assert_eq!(!candidates.is_empty(), due, "{lifetime} / {remaining}");
+        assert_eq!(
+            !candidates.is_empty(),
+            due,
+            "{elapsed}/{lifetime} at {percent}%"
+        );
     }
     f.lifetime(now, None).await;
     assert!(
         f.state
             .db
-            .oauth_refresh_candidates_for_catalog(now, hour, 1, &f.state.providers,)
+            .oauth_refresh_candidates_for_catalog(now, 50, 1, &f.state.providers)
             .await
             .unwrap()
             .is_empty()
@@ -173,7 +181,7 @@ async fn oauth_proactive_refresh_respects_generation_lifetime_and_rejection() {
     assert_eq!(
         f.state
             .db
-            .oauth_refresh_candidates_for_catalog(now, 0, 1, &f.state.providers,)
+            .oauth_refresh_candidates_for_catalog(now, 100, 1, &f.state.providers)
             .await
             .unwrap(),
         vec![(f.account, 1)]
@@ -181,34 +189,36 @@ async fn oauth_proactive_refresh_respects_generation_lifetime_and_rejection() {
 }
 
 #[tokio::test]
-async fn oauth_worker_applies_live_override_and_restores_inherited_lead_time() {
-    for helm in [None, Some(900)] {
+async fn oauth_worker_applies_live_override_and_restores_inherited_percent() {
+    for helm in [None, Some(75)] {
         let mut f = Box::pin(Fixture::new()).await;
         f.supplier().await;
-        if let Some(seconds) = helm {
-            Arc::make_mut(&mut f.state.config).oauth_refresh_ahead_seconds = seconds;
+        if let Some(percent) = helm {
+            Arc::make_mut(&mut f.state.config).oauth_refresh_at_percent = percent;
         }
         let now = crate::db::unix_millis();
-        f.lifetime(now - 86_400_000, Some(now + 1_800_000)).await;
-        let publish = |revision, seconds: Option<u64>| {
+        // 60% elapsed, four hours left: the exchange must not wait for expiry.
+        let hour = 3_600_000;
+        f.lifetime(now - 6 * hour, Some(now + 4 * hour)).await;
+        let publish = |revision, percent: Option<u64>| {
             f.state
                 .runtime_settings
                 .publish(crate::runtime_settings::Document {
                     revision,
-                    settings: seconds
+                    settings: percent
                         .into_iter()
-                        .map(|n| ("oauth_refresh_ahead_seconds".into(), n))
+                        .map(|n| ("oauth_refresh_at_percent".into(), n))
                         .collect(),
                 });
         };
-        publish(1, Some(0));
+        publish(1, Some(100));
         Box::pin(run_oauth_batch_for_test(&f.state)).await;
         assert_eq!(f.exchanges().await, 0);
         publish(2, None);
         Box::pin(run_oauth_batch_for_test(&f.state)).await;
         if helm.is_some() {
             assert_eq!(f.exchanges().await, 0);
-            publish(3, Some(2400));
+            publish(3, Some(55));
             Box::pin(run_oauth_batch_for_test(&f.state)).await;
         }
         assert_eq!(f.exchanges().await, 1);

@@ -66,13 +66,15 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await batch.fill('0');
     assert.ok(await save.isDisabled());
     await batch.fill('77');
-    const oauthRow = runtime.locator('.request-config-row').filter({ hasText: 'OAuth 提前续期时间（秒）' });
-    await oauthRow.getByText(/最多提前令牌有效期的 20%/).waitFor();
-    await oauthRow.getByRole('textbox').fill('1800');
+    const oauthRow = runtime.locator('.request-config-row').filter({ hasText: 'OAuth 续期时已用有效期（%）' });
+    await oauthRow.getByText(/50 表示有效期过半时续期/).waitFor();
+    await oauthRow.getByRole('textbox').fill('101');
+    assert.ok(await save.isDisabled());
+    await oauthRow.getByRole('textbox').fill('75');
     await runtime.locator('#runtime-group_routing_preparation_timeout_millis').fill('0');
     await save.click();
     await runtime.getByText('设置版本：9').waitFor();
-    await oauthRow.getByText('生效值：1800').waitFor();
+    await oauthRow.getByText('生效值：75').waitFor();
     await backupRow.getByText('当前已开启').waitFor();
     await backupRow.getByText('界面设置').waitFor();
     await runtime.getByText('Helm 配置', { exact: true }).waitFor();
@@ -96,7 +98,7 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await backupRow.getByText('当前已开启').waitFor();
     await save.click();
     await runtime.getByText('设置版本：10').waitFor();
-    await oauthRow.getByText('生效值：3600').waitFor();
+    await oauthRow.getByText('生效值：50').waitFor();
     await backupRow.getByText('Helm 配置').waitFor();
     await backupRow.getByText('当前已关闭').waitFor();
     await backup.click();

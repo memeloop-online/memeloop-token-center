@@ -152,15 +152,15 @@ async fn refresh_oauth_batch(
 ) -> Result<(), AppError> {
     tracing::info!(stage = "oauth_scan_start", "OAuth renewal phase");
     let pinned = state.clone().pin_application_plugins().await?;
-    let ahead_seconds = state.runtime_settings.resolve(
-        crate::runtime_settings::RuntimeSettings::OAUTH_REFRESH_AHEAD_SECONDS,
-        state.config.oauth_refresh_ahead_seconds.into(),
+    let refresh_at_percent = state.runtime_settings.resolve(
+        crate::runtime_settings::RuntimeSettings::OAUTH_REFRESH_AT_PERCENT,
+        state.config.oauth_refresh_at_percent.into(),
     );
     let accounts = state
         .routing_persistence_db
         .oauth_refresh_candidates_for_catalog(
             crate::db::unix_millis(),
-            ahead_seconds as i64 * 1_000,
+            refresh_at_percent as i64,
             20,
             &pinned.providers,
         )

@@ -74,9 +74,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS
   value: {{ printf "%d" (int64 .Values.config.groupRoutingPreparationTimeoutMillis) | quote }}
 {{- end }}
-{{- if hasKey .Values.config "oauthRefreshAheadSeconds" }}
-- name: MTC_OAUTH_REFRESH_AHEAD_SECONDS
-  value: {{ printf "%d" (int64 .Values.config.oauthRefreshAheadSeconds) | quote }}
+{{- if hasKey .Values.config "oauthRefreshAtPercent" }}
+- name: MTC_OAUTH_REFRESH_AT_PERCENT
+  value: {{ printf "%d" (int64 .Values.config.oauthRefreshAtPercent) | quote }}
 {{- end }}
 {{- if hasKey .Values.config "maxHttp2ConcurrentStreams" }}
 - name: MTC_MAX_HTTP2_CONCURRENT_STREAMS
