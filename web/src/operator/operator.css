@@ -349,15 +349,12 @@
 
 .tenant-picker {
   min-width: 176px;
+  max-width: 100%;
 }
 
-.tenant-picker span {
-  color: #72878e;
-  display: block;
-  font-size: var(--fontSizeBase200, 12px);
-  letter-spacing: .08em;
-  margin-bottom: 5px;
-  text-transform: uppercase;
+.tenant-picker :is(.fui-Select, .fui-Select__select) {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tenant-scope-switcher {
