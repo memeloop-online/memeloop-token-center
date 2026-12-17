@@ -14,9 +14,8 @@ import { isUnlinkedSession, type SessionRequestOrigin } from './sessionNavigatio
 import { credentialDisplayName } from '../identityPresentation.js';
 import { unnamedSessionName } from '../sessionTitles.js';
 import { RequestRefreshControl } from './traffic/RequestRefreshControl.js';
-import { defaultRequestRefreshInterval } from './traffic/requestRefresh.js';
 import {
-  drainSessionEventIdentities, mergeIncrementalSessionSummaries, mergeSessionPage,
+  defaultSessionRefreshInterval, drainSessionEventIdentities, mergeIncrementalSessionSummaries, mergeSessionPage,
   sessionEventsRequireDetailRefresh, sessionEventTargetsSelection, sessionIdentityKey,
   sessionRefreshDelayMs, planSessionListRefresh, readSessionListRefresh,
 } from './sessionRefresh.js';
@@ -129,6 +128,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   function messageOf(reason: unknown, fallback: string) {
     if (reason instanceof InvalidSessionPage) return t('sessions.invalidResponse');
     if (reason instanceof Error && reason.name === 'TimeoutError') return t('sessions.readTimeout');
+    if (reason instanceof TypeError) return t('sessions.networkFailed');
     if (!(reason instanceof ApiError)) return fallback;
     return apiDiagnosticMessage(reason, fallback, {
       requestId: t('request.correlationId'), streamInterrupted: t('request.streamInterrupted'),
@@ -159,13 +159,16 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   const [detailLoading, setDetailLoading] = useState(false);
   const [nextCursor, setNextCursor] = useState<LogicalSessionCursor | null>(null);
   const [generatedAt, setGeneratedAt] = useState(0);
-  const [error, setError] = useState('');
-  const [errorTarget, setErrorTarget] = useState<'list' | 'detail'>('list');
-  const [errorScope, setErrorScope] = useState('');
-  const [draft, setDraft] = useState<SessionFilters>(emptySessionFilters);
-  const [filters, setFilters] = useState<SessionFilters>(emptySessionFilters);
+  const [listError, setListError] = useState<{ scope: string; message: string }>();
+  const [detailError, setDetailError] = useState<{ scope: string; message: string }>();
+  const hasSnapshot = useRef(false);
+  const focusedFilters = useMemo<SessionFilters>(() => focus && !isUnlinkedSession(focus.sessionId)
+    ? { ...emptySessionFilters, q: focus.sessionId, keyId: focus.keyId ?? '' }
+    : emptySessionFilters, [focus?.revision, focus?.sessionId, focus?.keyId]);
+  const [draft, setDraft] = useState<SessionFilters>(focusedFilters);
+  const [filters, setFilters] = useState<SessionFilters>(focusedFilters);
   const [refreshing, setRefreshing] = useState(false);
-  const [localRefreshInterval, setLocalRefreshInterval] = useState(defaultRequestRefreshInterval);
+  const [localRefreshInterval, setLocalRefreshInterval] = useState(defaultSessionRefreshInterval);
   const [namingBatch, setNamingBatch] = useState<{ scope: string; submitted: number; failed: boolean; done: boolean }>();
   const [manualPaused, setManualPaused] = useState(false);
   const refreshInterval = refreshCadence?.intervalMs ?? localRefreshInterval;
@@ -238,7 +241,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     if (!background) setLoading(true);
     else setRefreshing(true);
     listInFlight.current = true;
-    setError('');
+    setListError(undefined);
     try {
       // A list read is idempotent. Retry early transient failures inside the
       // existing 15-second user-visible budget; scope/filter cancellation still
@@ -279,6 +282,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         sessionsRef.current = merged.sessions;
         return merged.sessions;
       });
+      hasSnapshot.current = true;
       setListScope(requestScope);
       if (!background || !loadedOlderList.current || resetActiveTail) {
         nextCursorRef.current = response.next_cursor;
@@ -300,9 +304,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       return true;
     } catch (reason) {
       if (!request.isCurrent() || sequence !== listSequence.current) return false;
-      setError(messageOf(reason, t('sessions.loadFailed')));
-      setErrorTarget('list');
-      setErrorScope(requestScope);
+      setListError({ scope: requestScope, message: messageOf(reason, t('sessions.loadFailed')) });
       // A failed live refresh is not an empty result set. Keep the current
       // scoped page (including older pages) and report the refresh failure.
       // Keep an already rendered page while a same-scope manual retry fails.
@@ -324,7 +326,6 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     const requestScope = scopeKey;
     listInFlight.current = true;
     setRefreshing(true);
-    setError('');
     try {
       const response = await api<LogicalSessionSummaryBatchResponse>('/internal/v1/sessions/summaries', token.trim(), {
         method: 'POST',
@@ -333,13 +334,11 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       });
       if (!request.isCurrent() || sequence !== listSequence.current) return undefined;
       validateSessionPage(response);
-      setListScope(requestScope);
+      setListError(undefined);
       return response;
     } catch (reason) {
       if (!request.isCurrent() || sequence !== listSequence.current) return undefined;
-      setError(messageOf(reason, t('sessions.loadFailed')));
-      setErrorTarget('list');
-      setErrorScope(requestScope);
+      setListError({ scope: requestScope, message: messageOf(reason, t('sessions.loadFailed')) });
       return undefined;
     } finally {
       if (request.isCurrent() && sequence === listSequence.current) {
@@ -360,7 +359,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     selectedRef.current = session;
     const requestScope = scopeKey;
     loadedOlderDetail.current = false;
-    setSelected(session); setDetail(undefined); setDetailScope(''); setDetailLoading(true); setError(''); setErrorScope('');
+    setSelected(session); setDetail(undefined); setDetailScope(''); setDetailLoading(true); setDetailError(undefined);
     try {
       const next = await apiRead<LogicalSessionDetail>(detailPath(tenant, session), token.trim(), {
         attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
@@ -371,9 +370,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       }
     } catch (reason) {
       if (request.isCurrent()) {
-        setError(messageOf(reason, t('sessions.detailFailed')));
-        setErrorTarget('detail');
-        setErrorScope(requestScope);
+        setDetailError({ scope: requestScope, message: messageOf(reason, t('sessions.detailFailed')) });
       }
     } finally {
       if (request.isCurrent()) { detailInFlight.current = false; setDetailLoading(false); if (detailRefreshDirty.current) scheduleRefresh(); }
@@ -409,12 +406,11 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         };
       });
       setDetailScope(requestScope);
+      setDetailError(undefined);
       return true;
     } catch (reason) {
       if (request.isCurrent()) {
-        setError(messageOf(reason, t('sessions.detailFailed')));
-        setErrorTarget('detail');
-        setErrorScope(requestScope);
+        setDetailError({ scope: requestScope, message: messageOf(reason, t('sessions.detailFailed')) });
       }
       return false;
     } finally {
@@ -429,7 +425,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     const request = detailRequests.current.begin();
     detailInFlight.current = true;
     const requestScope = scopeKey;
-    setDetailLoading(true); setError('');
+    setDetailLoading(true); setDetailError(undefined);
     try {
       const page = await apiRead<LogicalSessionDetail>(detailPath(tenant, session, current.next_cursor), token.trim(), {
         attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
@@ -450,9 +446,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       setDetailScope(requestScope);
     } catch (reason) {
       if (request.isCurrent()) {
-        setError(messageOf(reason, t('sessions.detailFailed')));
-        setErrorTarget('detail');
-        setErrorScope(requestScope);
+        setDetailError({ scope: requestScope, message: messageOf(reason, t('sessions.detailFailed')) });
       }
     } finally {
       if (request.isCurrent()) { detailInFlight.current = false; setDetailLoading(false); if (detailRefreshDirty.current) scheduleRefresh(); }
@@ -476,7 +470,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       const selectedAtBatchStart = selectedRef.current;
       const selectedIdentity = selectedAtBatchStart ? sessionIdentityKey(selectedAtBatchStart) : undefined;
       const forceSelectedDetail = forceDetailRefresh.current;
-      const forceFullList = forceListRefresh.current;
+      const forceFullList = !hasSnapshot.current || forceListRefresh.current;
       forceListRefresh.current = false;
       const restoreBatch = () => {
         refreshDirty.current = true;
@@ -491,7 +485,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
           firstPageSize: firstPageSize.current, firstPageLimit: sessionPageLimit, forceFullList,
         });
         const listLoaded = await readSessionListRefresh(plan, {
-          list: () => loadSessions(false, filtersRef.current, true),
+          list: () => loadSessions(false, filtersRef.current, hasSnapshot.current),
           summaries: loadSessionSummaries,
           applySummaries: response => {
             const merged = mergeIncrementalSessionSummaries({
@@ -565,10 +559,9 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       onOpenUnlinkedRequests?.(focus.sessionId, focus.keyId);
       return;
     }
-    const focusedFilters: SessionFilters = { q: focus.sessionId, keyId: focus.keyId ?? '', model: '', state: '' };
     setDraft(focusedFilters);
     setFilters(focusedFilters);
-  }, [focus?.revision]);
+  }, [focus?.revision, focusedFilters]);
 
   useEffect(() => {
     pendingListReturn.current = undefined; setReturnTailHeight(0);
@@ -601,7 +594,8 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     loadedOlderDetail.current = false;
     handledFocus.current = 0;
     setSessions([]); setListScope(''); setDetail(undefined); setDetailScope(''); setSelected(undefined); setNextCursor(null); setGeneratedAt(0);
-    setLoading(false); setDetailLoading(false); setRefreshing(false); setError(''); setErrorScope('');
+    hasSnapshot.current = false;
+    setLoading(false); setDetailLoading(false); setRefreshing(false); setListError(undefined); setDetailError(undefined);
     setNamingBatch(undefined);
     if (!token.trim()) {
       setDraft(emptySessionFilters);
@@ -641,10 +635,16 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     return eventIdentities.size;
   }
 
+  const seenRevision = useRef(revision);
   useEffect(() => {
-    if (!token.trim() || revision === 0 || !autoRefreshRef.current) return;
+    if (revision === seenRevision.current) return;
+    seenRevision.current = revision;
+    if (!token.trim() || !autoRefreshRef.current) return;
     refreshCancelled.current = false;
-    queuePendingSessionEvents();
+    if (queuePendingSessionEvents() === 0 && refreshIntervalRef.current > 0) {
+      forceListRefresh.current = true;
+      forceDetailRefresh.current = Boolean(selectedRef.current);
+    }
     refreshDirty.current = true;
     scheduleRefresh();
   }, [revision, eventKeyIds]);
@@ -789,8 +789,9 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   const status = !hasScope ? 'idle' : refreshing ? 'refreshing' : streamState;
   const visibleSessions = listScope === scopeKey ? sessions : [];
   const visibleDetail = detailScope === scopeKey ? detail : undefined;
-  const visibleError = errorScope === scopeKey ? error : '';
-  const listUnavailable = visibleError && errorTarget === 'list' && listScope !== scopeKey;
+  const visibleListError = listError?.scope === scopeKey ? listError.message : '';
+  const visibleDetailError = detailError?.scope === scopeKey ? detailError.message : '';
+  const listUnavailable = visibleListError && listScope !== scopeKey;
   const visibleNamingBatch = namingBatch?.scope === scopeKey ? namingBatch : undefined;
   const openSessionIdentity = (target: SessionIdentity) => {
     const next: SessionFilters = { q: target.session_id, keyId: target.key_id, model: '', state: '' };
@@ -801,6 +802,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     detailRequests.current.invalidate();
     detailInFlight.current = false;
     setDetailLoading(false);
+    setDetailError(undefined);
     setDetail(undefined);
     setDetailScope('');
     setSelected(undefined);
@@ -819,7 +821,8 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     selected && visibleDetail && !visibleDetail.unlinked && sessionIdentityUuid.test(visibleDetail.session_id) ? visibleDetail.session_id : null,
     (session) => session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credentialDisplayName(session.key_alias, t), true));
   return <>
-    {visibleError && <Notice action={<Button appearance="secondary" disabled={loading || detailLoading} onClick={() => errorTarget === 'detail' && selected ? void selectSession(selected) : void loadSessions(false, filters, visibleSessions.length > 0)}>{t('sessions.retryLoad')}</Button>}>{visibleError}</Notice>}
+    {visibleListError && <Notice action={<Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(false, filters, listScope === scopeKey)}>{t('sessions.retryLoad')}</Button>}>{visibleListError}</Notice>}
+    {visibleDetailError && selected && <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void selectSession(selected)}>{t('sessions.retryLoad')}</Button>}>{visibleDetailError}</Notice>}
     <RequestRefreshControl
       intervalMs={refreshInterval}
       onIntervalChange={refreshCadence?.onIntervalChange ?? setLocalRefreshInterval}
@@ -850,18 +853,18 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     </form>
     {!listUnavailable && <>
     <p className="muted session-result-count">{loading && !visibleSessions.length ? t('common.loading') : t('sessions.serverFiltered', { count: visibleSessions.length })}{listScope === scopeKey && generatedAt > 0 && <> · {t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}</>}</p>
-    <div className="session-workspace">
-      <section className="session-browser" aria-label={t('sessions.recent')}>
-        <SessionList values={visibleSessions} loading={loading} showCredential selected={selected} layout="sidebar" onSelect={(session) => {
+    <div className="session-workspace session-table-workspace">
+      <div>
+        <SessionList values={visibleSessions} loading={loading} showCredential selected={selected} layout="table" onSelect={(session) => {
           if (document.activeElement instanceof HTMLElement) listReturn.current = { element: document.activeElement, scrollY: window.scrollY };
           setReturnOrigin(undefined);
           void selectSession(session);
         }} />
         {listScope === scopeKey && nextCursor && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={() => void loadSessions(true, filters)}>{loading ? t('common.loading') : t('sessions.loadOlder')}</Button></div>}
-      </section>
+      </div>
       <div className="session-detail-region">
         {!visibleDetail && detailLoading && <div className="session-detail-skeleton" role="status" aria-label={t('common.loading')}><i /><i /><i /><i /></div>}
-        {!visibleDetail && !detailLoading && !visibleError && <div className="empty">{t('sessions.selectHint')}</div>}
+        {!visibleDetail && !detailLoading && !visibleDetailError && visibleSessions.length > 0 && <div className="empty">{t('sessions.selectHint')}</div>}
         {visibleDetail && <SessionDetailSurface detail={visibleDetail} summary={selected} showDiagnosticIds loading={detailLoading} onLoadOlder={() => void loadEarlier()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader}
           backNav={<p className="session-origin-nav"><Button appearance="transparent" className="table-link" onClick={returnFromDetail}><span aria-hidden="true">←</span> {t(returnOrigin ? 'sessions.backToRequest' : 'sessions.backToList')}</Button></p>}
           parentNav={selectedParent ? <p className="session-parent-nav"><Button appearance="transparent" className="table-link"

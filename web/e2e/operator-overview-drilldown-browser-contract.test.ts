@@ -276,7 +276,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?initial-sessions=1`);
     await page.setViewportSize({ width: 390, height: 844 });
     await readyDetail();
-    const listOrigin = page.locator('.session-sidebar-item').filter({ hasText: 'Named Codex conversation' });
+    const listOrigin = page.locator('.session-open').filter({ hasText: 'Named Codex conversation' });
     await listOrigin.scrollIntoViewIfNeeded();
     const listScroll = await page.evaluate(() => window.scrollY);
     await listOrigin.click();
@@ -284,7 +284,7 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await page.getByRole('button', { name: 'Back to session list', exact: true }).click();
     await page.locator('.session-detail').waitFor({ state: 'detached' });
-    await page.waitForFunction(() => document.activeElement?.classList.contains('session-sidebar-item')
+    await page.waitForFunction(() => document.activeElement?.classList.contains('session-open')
       && document.activeElement.textContent?.includes('Named Codex conversation'));
     await page.screenshot({ path: join(evidence, 'session-list-return-mobile.png'), fullPage: true });
     const returnedListPosition = await page.evaluate(() => ({ scrollY: window.scrollY, height: document.documentElement.scrollHeight, viewport: innerHeight,

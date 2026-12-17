@@ -191,11 +191,36 @@ export function SessionList({ values, loading, showCredential, onSelect, selecte
   showCredential: boolean;
   onSelect: (session: LogicalSessionSummary) => void;
   selected?: Pick<LogicalSessionSummary, 'key_id' | 'session_id'>;
-  layout?: 'cards' | 'sidebar';
+  layout?: 'cards' | 'sidebar' | 'table';
 }) {
   const { locale, t } = useI18n();
   if (!values.length && loading) return <LoadingState className="session-list-skeleton" label={t('common.loading')} />;
   if (!values.length) return <div className="empty">{t('sessions.empty')}</div>;
+  if (layout === 'table') return <div className="table-scroll session-table-scroll" role="region" aria-label={t('sessions.recent')} tabIndex={0}>
+    <table className="session-table">
+      <thead><tr>
+        <th scope="col">{t('request.session')}</th>
+        <th scope="col">{t('request.status')}</th>
+        {showCredential && <th scope="col">{t('sessions.credential')}</th>}
+        <th scope="col">{t('request.model')}</th>
+        <th scope="col">{t('sessions.requests')}</th>
+        <th scope="col">{t('sessions.lastActivity')}</th>
+      </tr></thead>
+      <tbody>{values.map(session => {
+        const credential = credentialDisplayName(session.key_alias, t);
+        const title = session.unlinked ? t('sessions.unlinkedRequests') : session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credential, true);
+        const isSelected = selected?.session_id === session.session_id && selected?.key_id === session.key_id;
+        return <tr key={`${session.key_id}:${session.session_id}`} data-session-association={session.unlinked ? 'unlinked' : 'confirmed'} className={isSelected ? 'selected' : undefined}>
+          <td><Button appearance="transparent" className="table-link session-open" aria-pressed={isSelected} aria-label={t('sessions.open', { name: title })} onClick={() => onSelect(session)}>{title}</Button></td>
+          <td><span className={`status ${statusTone(session.last_status)}`}>{t(`sessions.status.${session.last_status}`)}</span></td>
+          {showCredential && <td title={session.key_id}>{credential}</td>}
+          <td>{session.model || t('common.none')}</td>
+          <td><SessionMetricNumber value={session.requests} /></td>
+          <td>{new Date(session.last_activity_at).toLocaleString(locale)}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
   if (layout === 'sidebar') return <div className="session-list session-list-sidebar" aria-label={t('sessions.recent')}>
     {values.map((session) => {
       const credential = credentialDisplayName(session.key_alias, t);

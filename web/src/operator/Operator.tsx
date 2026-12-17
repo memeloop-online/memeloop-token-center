@@ -17,6 +17,7 @@ import { useOperatorDirectory } from './hooks/useOperatorDirectory';
 import { useOperatorScope } from './hooks/useOperatorScope';
 import { useOperatorRequestStream } from './hooks/useOperatorRequestStream';
 import { useRequestRefreshPreference } from './hooks/useRequestRefreshPreference';
+import { defaultSessionRefreshInterval, sessionRefreshPreferenceKey } from './sessionRefresh.js';
 import { isOperatorRouteKey, type OperatorRouteKey } from './scope/operatorRoutes';
 import { isPluginRouteKey } from '../app/routes';
 import { useGuardedNavigation } from '../app/NavigationGuard';
@@ -174,7 +175,9 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     setPluginNavigationContext(current => current?.route === activeRoute ? current : undefined);
   }, [activeRoute]);
   const pageScopeKey = `${sessionScope.current.generation}:${scope.tenant}:${activeRoute === 'service-credentials' ? 'tenants' : activeRoute}`;
-  const requestRefresh = useRequestRefreshPreference();
+  const trafficRefresh = useRequestRefreshPreference();
+  const sessionRefresh = useRequestRefreshPreference(sessionRefreshPreferenceKey, defaultSessionRefreshInterval);
+  const requestRefresh = activeRoute === 'sessions' ? sessionRefresh : trafficRefresh;
   const stream = useOperatorRequestStream({
     token: scope.activeSessionKey,
     tenant: scope.tenant,

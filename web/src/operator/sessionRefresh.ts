@@ -3,6 +3,8 @@ import type { RequestArchiveState, RequestEventKind, RequestSessionContext } fro
 // The realtime cadence still yields briefly so a burst of lifecycle events
 // becomes one authoritative list/detail read instead of one read per event.
 export const sessionEventRefreshDelayMs = 500;
+export const defaultSessionRefreshInterval = 300_000;
+export const sessionRefreshPreferenceKey = 'mtc.operator.session-refresh-ms.v1';
 export const maxSessionSummaryIdentities = 100;
 
 export function sessionRefreshDelayMs(intervalMs: number) {

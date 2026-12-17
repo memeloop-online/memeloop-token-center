@@ -54,10 +54,12 @@ test('initial session failures expose diagnostics and retry without reporting em
     await page.evaluate(() => window.resolveSessionList(400));
     await page.getByText(/Fixture list unavailable.*HTTP 400.*019f4b00-1111-7111-8111-111111111111/).waitFor();
     assert.equal(await page.locator('.session-result-count, .session-workspace').count(), 0);
-    await retry.click();
+    await page.getByRole('button', { name: 'Simulate other session event', exact: true }).click();
     await page.waitForFunction(() => window.sessionListReads === 3);
+    assert.equal(await page.evaluate(() => window.sessionReadTrace.at(-1)?.kind), 'list', 'no summary may replace a missing first page');
     await page.evaluate(() => window.resolveSessionList(true));
-    await page.getByText('Retained session', { exact: true }).first().waitFor();
+    await page.locator('.session-table').getByText('Retained session', { exact: true }).waitFor();
+    assert.equal(await page.locator('.session-card').count(), 0);
     assert.equal(await retry.count(), 0);
   } finally {
     await browser.close();
@@ -120,8 +122,8 @@ test('session reads retry a transient failure inside one deadline and remain can
     await page.waitForFunction(() => window.sessionListReads === 1);
     await page.evaluate(() => window.resolveSessionList(true));
     await page.getByRole('heading', { name: 'Current context name', exact: true }).waitFor();
-    assert.match(await page.locator('.session-sidebar-item[aria-pressed="true"]').getAttribute('aria-label') ?? '', /Fixture key/);
-    assert.doesNotMatch(await page.locator('.session-sidebar-item[aria-pressed="true"]').getAttribute('aria-label') ?? '', /fixture-session/);
+    assert.match(await page.locator('.session-open[aria-pressed="true"]').getAttribute('aria-label') ?? '', /Fixture key/);
+    assert.doesNotMatch(await page.locator('.session-open[aria-pressed="true"]').getAttribute('aria-label') ?? '', /fixture-session/);
   } finally { await browser.close(); await server.close(); }
 });
 
