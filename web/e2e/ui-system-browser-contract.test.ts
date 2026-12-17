@@ -233,7 +233,14 @@ test('shared surfaces contain long content and retain keyboard actions across lo
           assert.equal(await requestMetadata.locator('code').textContent(), requestId, `${label}: complete request ID remains available`);
           const requestCopy = requestMetadata.getByRole('button', { name: locale === 'en' ? 'Copy Request ID' : '复制 请求 ID', exact: true });
           if (width <= 390) {
-            assert.ok(await requestCopy.evaluate(element => element.getBoundingClientRect().height >= 44), `${label}: request ID copy target`);
+            // Fluent can expose the popover while its entrance transform still
+            // scales the button. Wait for a stable hit target without clicking it.
+            await requestCopy.click({ trial: true });
+            const target = await requestCopy.evaluate(element => {
+              const { width, height } = element.getBoundingClientRect();
+              return { width, height, minHeight: getComputedStyle(element).minHeight };
+            });
+            assert.ok(target.height >= 44 && target.width >= 44, `${label}: request ID copy target ${JSON.stringify(target)}`);
           }
           await requestCopy.focus();
           await page.keyboard.press('Enter');
