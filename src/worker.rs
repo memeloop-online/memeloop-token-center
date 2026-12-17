@@ -1975,6 +1975,7 @@ async fn archive_session_body_with_result(
         ..
     } = prepared;
     tracing::debug!(%request_id, %lease_owner, stage = "semantic_archive_start", "conversation archive stage");
+    let coverage_head = nodes.last().map(|node| node.node_hash.clone());
     let result = if let Some(exact) = exact {
         let objects = exact_raw_objects
             .ok_or_else(|| AppError::storage("exact_session_body_coverage_incomplete"))?;
@@ -1989,12 +1990,14 @@ async fn archive_session_body_with_result(
         )
         .await
     } else {
-        if !db
-            .prepare_archived_session_body_archive(lease_owner, request_id, atoms, &nodes, &media)
+        let Some(prefix) = db
+            .prepare_archived_body(lease_owner, request_id, atoms, &nodes, &media, true)
             .await?
-        {
+        else {
             return Ok(false);
-        }
+        };
+        drop(nodes);
+        drop(media);
         if coverage_complete
             && !db
                 .retain_semantic_coverage_obligation(lease_owner, request_id, &publication)
@@ -2002,7 +2005,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        db.archive_claimed_conversation_task(lease_owner, request_id)
+        db.archive_prepared_conversation(lease_owner, request_id, prefix)
             .await
     };
     tracing::debug!(%request_id, %lease_owner, succeeded = result.is_ok(), projected = result.as_ref().ok().copied(), stage = "semantic_archive_done", "conversation archive stage");
@@ -2015,10 +2018,10 @@ async fn archive_session_body_with_result(
     }
     if projected
         && coverage_complete
-        && let Some(head) = nodes.last()
+        && let Some(head) = coverage_head
     {
         let binding = db
-            .semantic_archive_binding(tenant_id, request_id, &head.node_hash)
+            .semantic_archive_binding(tenant_id, request_id, &head)
             .await?
             .ok_or_else(|| AppError::storage("semantic_sql_binding_not_committed"))?;
         archive
