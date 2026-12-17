@@ -37,7 +37,7 @@ runs:
         cd "$dir"
         archive="$RUNNER_TEMP/signed-host-tool/crane.tar.gz"
         if [[ ! -f "$archive" || -L "$archive" ]] ||
-           ! cp "$archive" crane.tar.gz ||
+           ! install -m600 "$archive" crane.tar.gz ||
            ! echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict; then
           curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
             "$SIGNED_HOST_CRANE_URL" --output crane.tar.gz

@@ -223,6 +223,36 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   }
 });
 
+function inOrder(script: string, commands: string[]) {
+  let offset = 0;
+  for (const command of commands) {
+    const index = script.indexOf(command, offset);
+    assert.ok(index >= 0, `missing or out-of-order command: ${command}`);
+    offset = index + command.length;
+  }
+}
+
+test('runner tools verify cached and downloaded archives before extraction', () => {
+  inOrder(read('.github/actions/runner-tool.sh'), [
+    'set -euo pipefail', 'tool=$1 sha=$2 destination=$3',
+    'verify() { echo "$sha  $destination" | sha256sum --check --strict; }',
+    'install -m600 "$cached" "$destination" && verify; then', 'exit 0', 'curl --fail', '--output "$destination"\nverify',
+  ]);
+  const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const deny = jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
+  inOrder(deny, [
+    'bash .github/actions/runner-tool.sh cargo-deny',
+    '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz"',
+    'tar -xzf "$dir/deny.tar.gz"', '"$dir/cargo-deny" --all-features check advisories bans licenses sources',
+  ]);
+  const nextest = jobs?.['rust-suite']?.steps?.find(step => step.name === 'Install pinned cargo-nextest')?.run ?? '';
+  inOrder(nextest, [
+    'bash .github/actions/runner-tool.sh cargo-nextest',
+    'bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz"',
+    'tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz"',
+  ]);
+});
+
 test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
   const { jobs, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.equal(env?.SIGNED_HOST_CRANE_URL, 'https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz');
@@ -241,14 +271,6 @@ test('the optional signed-host Crane handoff verifies both cache and download be
     path: '${{ runner.temp }}/signed-host-tool/crane.tar.gz',
     key: 'signed-host-crane-linux-x64-${{ env.SIGNED_HOST_CRANE_SHA256 }}',
   });
-  const inOrder = (script: string, commands: string[]) => {
-    let offset = 0;
-    for (const command of commands) {
-      const index = script.indexOf(command, offset);
-      assert.ok(index >= 0, `missing or out-of-order command: ${command}`);
-      offset = index + command.length;
-    }
-  };
   const checksum = 'echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict';
   inOrder(verify?.run ?? '', [
     'set -euo pipefail', `! ${checksum}; then`, 'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output "$archive"',
@@ -269,7 +291,7 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/signed-host-tool' });
   assert.equal(prepare?.['continue-on-error'], undefined);
   inOrder(prepare?.run ?? '', [
-    'set -euo pipefail', 'docker pull', 'exit 0', 'cp "$archive" crane.tar.gz', `! ${checksum}; then`,
+    'set -euo pipefail', 'docker pull', 'exit 0', 'install -m600 "$archive" crane.tar.gz', `! ${checksum}; then`,
     'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
     'tar -xzf crane.tar.gz crane', './crane config',
   ]);
@@ -467,8 +489,6 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(parsed.jobs?.[jobName]?.needs, 'changes');
     assert.equal(parsed.jobs?.[jobName]?.if, '${{ !cancelled() }}', `${jobName} must run even if scope detection fails`);
   }
-  const deny = parsed.jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
-  assert.match(deny, /sha256sum --check --strict[\s\S]*"\$dir\/cargo-deny" --all-features check advisories bans licenses sources/);
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
