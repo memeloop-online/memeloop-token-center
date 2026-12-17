@@ -567,8 +567,13 @@ async fn prepare_inner(
     };
     // These reads depend only on authorized bindings, not on one another.
     // Keep preference failures local to allocation-enabled buckets.
-    let (scoped_signals, quota_observations, preference) =
-        tokio::join!(read_signals, read_quota, initial_preference);
+    // A queued binding read must not also hold all three SQL futures, or
+    // the later allocation transaction. Native groups never need either.
+    let (scoped_signals, quota_observations, preference) = tokio::join!(
+        Box::pin(read_signals),
+        Box::pin(read_quota),
+        Box::pin(initial_preference)
+    );
     let scoped_signals = scoped_signals?
         .into_iter()
         .map(|entry| {
@@ -815,7 +820,7 @@ async fn prepare_inner(
             }
             Err(AppError::internal("allocation_contention"))
         };
-        let result = tokio::time::timeout_at(hook_deadline, result)
+        let result = tokio::time::timeout_at(hook_deadline, Box::pin(result))
             .await
             .map_err(|_| AppError::internal("group_routing_site_1"))
             .and_then(|result| result);

@@ -10,6 +10,7 @@ import { SecretInput } from '../SecretInput';
 import { CopyButton } from '../CopyButton';
 import { providerConnectionCopy } from './providerConnectionCopy';
 import { NetworkProxyPolicyWorkspace } from './NetworkProxyManager';
+import { canBindTransportGroup } from './providerAccountState';
 import './pages/identityWorkspace.css';
 
 interface ProxyConnection {
@@ -58,7 +59,7 @@ function EndpointSummary({ account, embedded = false }: { account: UpstreamAccou
 
 export function UpstreamConnection(props: UpstreamConnectionProps) {
   const closeRequest = useRef<(() => Promise<boolean>) | null>(null);
-  if (props.account.driver === 'openai-codex' && props.account.auth_kind === 'oauth' && props.account.can_update_transport_proxy === true) {
+  if (canBindTransportGroup(props.account, props.tenant)) {
     return <section className="upstream-connection unified-account-proxy">
       <dl><EndpointSummary account={props.account} embedded={props.embedded} /></dl>
       <NetworkProxyPolicyWorkspace key={`${props.token}\0${props.tenant}\0${props.account.id}\0${props.account.credential_generation}`}
@@ -66,20 +67,17 @@ export function UpstreamConnection(props: UpstreamConnectionProps) {
         onChanged={props.onChanged} closeRequest={closeRequest} embedded disabled={props.disabled} onEditingChange={props.onEditingChange}
         onPolicySaved={saved => {
           if (saved.account_id !== props.account.id || saved.tenant_external_id !== props.tenant) return;
-          props.onSaved?.({ ...props.account, updated_at: saved.account_updated_at, credential_generation: saved.credential_generation });
+          props.onSaved?.({
+            ...props.account, updated_at: saved.account_updated_at, credential_generation: saved.credential_generation,
+            can_bind_transport_group: false, can_update_transport_proxy: false,
+          });
         }} />
     </section>;
   }
   return <LegacyUpstreamConnection {...props} />;
 }
 
-function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged, onEditingChange, onSaved, embedded = false, readOnOpen = false }: {
-  account: UpstreamAccount; token: string; tenant: string; disabled: boolean; onChanged: () => Promise<void>;
-  onEditingChange?: (editing: boolean) => void;
-  onSaved?: (account: UpstreamAccount) => void;
-  embedded?: boolean;
-  readOnOpen?: boolean;
-}) {
+function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged, onEditingChange, onSaved, embedded = false, readOnOpen = false }: UpstreamConnectionProps) {
   const { t, locale } = useI18n();
   const copy = providerConnectionCopy(locale);
   const [editing, setEditing] = useState(false);
@@ -89,9 +87,10 @@ function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged,
   const [saved, setSaved] = useState(false);
   const [connection, setConnection] = useState<ProxyConnection>();
   const [readError, setReadError] = useState(false);
-  // The list capability already reflects the current service authority. Do
-  // not automatically issue a privileged read for a tenant-only editor.
-  const [requested, setRequested] = useState((embedded || readOnOpen) && account.can_update_transport_proxy === true);
+  // A new credential can mount before its list permission arrives. Keep the
+  // read intent independent of authority; the effect checks the live grant.
+  const [manualRead, setManualRead] = useState(false);
+  const requested = embedded || readOnOpen || manualRead;
   const scope = `${token}\0${tenant}\0${account.id}\0${account.credential_generation}`;
   const owner = useRef(scope);
   owner.current = scope;
@@ -164,7 +163,7 @@ function LegacyUpstreamConnection({ account, token, tenant, disabled, onChanged,
       <ProxyValue value={connection.proxy_url} actions={editProxyAction} />
     </div>}
     {readError && <p role="status">{copy.readFailed}</p>}
-    {!requested && !disabled && canEditProxy && <Button type="button" appearance="secondary" onClick={() => setRequested(true)}>{copy.viewProxy}</Button>}
+    {!requested && !disabled && canEditProxy && <Button type="button" appearance="secondary" onClick={() => setManualRead(true)}>{copy.viewProxy}</Button>}
     {canEditProxy && <>{!readableProxy && editProxyAction}
       {editing && <div className="upstream-proxy-editor" onKeyDown={(event) => { if (event.key === 'Enter' && event.target instanceof HTMLInputElement) { event.preventDefault(); void save(); } }}>
         <ProxyInput value={proxy} onChange={setProxy} disabled={busy} generic={!strictOAuthProxy} plaintext required hint={strictOAuthProxy && !codex ? (locale.startsWith('zh') ? '使用私网或 Tailnet IP 的 socks5h:// 代理，用于登录及该账号后续请求。' : 'Use a private or Tailnet IP socks5h:// proxy for login and subsequent account requests.') : undefined} />

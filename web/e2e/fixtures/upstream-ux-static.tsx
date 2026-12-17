@@ -40,7 +40,7 @@ const snapshot: UpstreamQuotaSnapshot = {
   ],
   reset_capability: { provider_supported: true, implementation_available: true, prepare_available: true, confirmation_required: true, retryable: false, available_credits: 2, applicable_credits: 1, reason: 'explicit_confirmation_required', credit_error_code: null, evidence: 'server_driver_contract' }, error_code: null,
 };
-const account = { id: 'mock-account', driver: 'openai-codex', auth_kind: 'oauth', config: { base_url: 'https://chatgpt.com/backend-api/codex' }, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true, proxy_fingerprint: 'proxy_mock_redacted', can_update_transport_proxy: true, credential_generation: 1, updated_at: 1 } as UpstreamAccount;
+const account = { id: 'mock-account', driver: 'openai-codex', auth_kind: 'oauth', config: { base_url: 'https://chatgpt.com/backend-api/codex' }, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true, proxy_fingerprint: 'proxy_mock_redacted', can_update_transport_proxy: true, can_bind_transport_group: true, credential_generation: 1, updated_at: 1 } as UpstreamAccount;
 const config = connectionSchema({ type: 'object', properties: { base_url: { type: 'string', const: account.config.base_url }, transport_policy: { type: 'object', properties: { connect_attempts: { type: 'integer', minimum: 1, maximum: 4, default: 2 } } } } }, 'Fixed API endpoint; proxy is configured separately.');
 function Preview() {
   const { t } = useI18n();

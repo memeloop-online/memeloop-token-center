@@ -14,7 +14,8 @@ pub(super) async fn try_lock(
     let request = request_id.to_string();
     let row = sqlx::query(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
-                  p.upstream_response_id,o.explicit_session_id,t.session_id,t.created_at
+                  p.upstream_response_id,o.explicit_session_id,o.turn_id,o.parent_turn_id,
+                  t.session_id,t.created_at
            FROM conversation_projection_outbox p
            LEFT JOIN conversation_observations o ON o.request_id=p.request_id
            LEFT JOIN conversation_clusters c ON c.id=o.cluster_id AND c.tenant_id=p.tenant_id
@@ -27,7 +28,8 @@ pub(super) async fn try_lock(
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
            WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
              AND COALESCE(p.terminal_lease_owner,p.lease_owner)=$2
-             AND o.turn_id IS NULL AND o.parent_turn_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM conversation_unresolved_explicit_parents u
+                             WHERE u.child_observation_id=o.id)
              AND ((o.id IS NULL AND r.conversation_cluster_id IS NULL
                    AND t.session_id='unlinked:' || p.key_id)
                OR (o.key_id=p.key_id AND k.cluster_id=t.session_id AND r.conversation_cluster_id=c.id))
@@ -44,9 +46,10 @@ pub(super) async fn try_lock(
         return Ok(false);
     };
     let attached = row.try_get::<Option<String>, _>("explicit_session_id")?;
-    if attached.as_deref().is_some_and(|id| id != session)
-        || hints.turn_id.is_some()
-        || hints.parent_turn_id.is_some()
+    if let Some(attached) = attached.as_deref()
+        && (attached != session
+            || row.try_get::<Option<String>, _>("turn_id")? != hints.turn_id
+            || row.try_get::<Option<String>, _>("parent_turn_id")? != hints.parent_turn_id)
     {
         return Ok(false);
     }
@@ -78,14 +81,37 @@ pub(super) async fn try_lock(
             "explicit_session_busy",
         ));
     }
-    if let Some(response) = row.try_get::<Option<String>, _>("upstream_response_id")? {
-        let response = validated_response_id(&response)?;
-        if sqlx::query("SELECT 1 FROM conversation_unresolved_explicit_parents WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND parent_reference=$4 LIMIT 1")
-            .bind(&tenant).bind(&principal).bind(&key).bind(response)
-            .fetch_optional(&mut **tx).await?.is_some()
+    let response = row.try_get::<Option<String>, _>("upstream_response_id")?;
+    let response = response.as_deref().map(validated_response_id).transpose()?;
+    // Use the same scoped, ordered reference locks as reconciliation, also
+    // for body rewrites that skip candidate selection. Never queue behind a
+    // different session while holding the shared statistics gate.
+    for reference in ordered_references(&[
+        hints.parent_turn_id.as_deref(),
+        hints.turn_id.as_deref(),
+        response,
+    ]) {
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))",
+        )
+        .bind(format!("{tenant}:{principal}:{key}:{reference}"))
+        .bind(CONVERSATION_REFERENCE_LOCK_SEED)
+        .fetch_one(&mut **tx)
+        .await?
         {
-            return Ok(false);
+            return Err(ConversationContentError::WriterBusy(
+                "conversation_reference_busy",
+            ));
         }
+    }
+    // No new unresolved reference is admitted under the shared gate. A
+    // waiting child requires a fresh exclusive transaction for cluster merge.
+    if (hints.turn_id.is_some() || response.is_some())
+        && sqlx::query("SELECT 1 FROM conversation_unresolved_explicit_parents WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND parent_reference IN ($4,$5) LIMIT 1")
+            .bind(&tenant).bind(&principal).bind(&key).bind(hints.turn_id.as_deref()).bind(response)
+            .fetch_optional(&mut **tx).await?.is_some()
+    {
+        return Ok(false);
     }
     Ok(true)
 }

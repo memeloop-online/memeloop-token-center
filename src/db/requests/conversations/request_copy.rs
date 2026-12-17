@@ -254,7 +254,8 @@ impl Database {
         } else {
             ""
         };
-        let select = format!("SELECT o.semantic_snapshot_json,a.historical_retirement FROM conversation_projection_outbox o
+        let select = format!("SELECT o.semantic_snapshot_json,a.historical_retirement,a.empty_observed_at
+            FROM conversation_projection_outbox o
             JOIN request_records r ON r.id=o.request_id AND r.key_id=o.key_id AND r.tenant_id=o.tenant_id
             JOIN archive_staging_attempts a ON a.owner_id=r.id AND a.attempt_id=r.id
             WHERE r.id=$1 AND r.tenant_id=$2 AND r.key_id=$3 AND r.created_at=$4
@@ -266,13 +267,13 @@ impl Database {
               AND a.owner_kind='proxy_request' AND a.purpose='request' AND a.backend_identity IS NULL
               AND a.state='cleanup_pending' AND a.historical_retirement IS NOT NULL AND a.lease_owner IS NULL
               AND a.lease_token IS NULL AND a.bound_locator IS NULL AND a.lease_expires_at IS NULL
-              AND a.empty_observed_at IS NULL
+              AND (a.empty_observed_at IS NULL OR a.historical_retirement LIKE 'verified:%')
               AND NOT EXISTS (SELECT 1 FROM response_archive_spools s WHERE s.request_id=r.id
                 AND s.state IN ('capturing','pending','uploading'))
               AND EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=r.id AND l.key_id=r.key_id
                 AND l.tenant_id=r.tenant_id AND l.created_at=r.created_at){lock}");
-        let Some((original, marker)) =
-            sqlx::query_as::<_, (Option<String>, String)>(sqlx::AssertSqlSafe(select))
+        let Some((original, marker, first_empty)) =
+            sqlx::query_as::<_, (Option<String>, String, Option<i64>)>(sqlx::AssertSqlSafe(select))
                 .bind(&id)
                 .bind(copy.tenant_id.to_string())
                 .bind(copy.key_id.to_string())
@@ -292,9 +293,11 @@ impl Database {
         if original.is_none_or(|s| format!("{:x}", Sha256::digest(s.as_bytes())) != claimed_hash) {
             return Ok(false);
         }
-        // An older worker may already have acknowledged history before this
-        // projection. Re-arm the hold; only the new native head can release it.
-        if marker.starts_with("verified:")
+        // After the first empty the verified marker is also the only alias
+        // from frozen history to the migrated CAS root. Preserve it and the
+        // grace window. The reaper still fences the current native head.
+        if first_empty.is_none()
+            && marker.starts_with("verified:")
             && sqlx::query(
                 "UPDATE archive_staging_attempts
             SET historical_retirement=$1 WHERE owner_kind='proxy_request' AND owner_id=$2

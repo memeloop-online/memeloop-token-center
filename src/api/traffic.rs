@@ -289,10 +289,10 @@ impl Protocol {
 
 pub(super) fn inject_controlled_output_ceiling(
     protocol: Protocol,
-    request: &mut Value,
+    request: &mut std::sync::Arc<Value>,
 ) -> Result<Option<i64>, AppError> {
     let object = request
-        .as_object_mut()
+        .as_object()
         .ok_or_else(|| AppError::BadRequest("request body must be a JSON object".to_owned()))?;
     let (accepted_fields, injected_field, default) = match protocol {
         Protocol::OpenAiChat => (&["max_completion_tokens", "max_tokens"][..], None, None),
@@ -325,7 +325,7 @@ pub(super) fn inject_controlled_output_ceiling(
         }
     }
     if let (Some(field), Some(default)) = (injected_field, default) {
-        object.insert(field.to_owned(), Value::from(default));
+        std::sync::Arc::make_mut(request)[field] = Value::from(default);
     }
     Ok(default)
 }

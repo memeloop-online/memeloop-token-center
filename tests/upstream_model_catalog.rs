@@ -36,6 +36,19 @@ async fn state(label: &str) -> (AppState, tempfile::TempDir) {
     )
 }
 
+#[tokio::test]
+async fn missing_catalog_grants_do_not_block_other_roles() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("catalog-guard.db").display()
+    ));
+    config.required_model_catalog_drivers = ["fixture-provider".to_owned()].into();
+    AppState::initialize_for_role(config, RuntimeRole::All)
+        .await
+        .unwrap();
+}
+
 async fn request(state: &AppState, method_name: &str, uri: &str) -> (StatusCode, Value) {
     request_as(state, method_name, uri, &state.config.service_token).await
 }
@@ -90,6 +103,20 @@ async fn discovered_custom_routes_follow_catalog_churn_without_changing_enabled(
         )
         .await
         .unwrap();
+    assert_eq!(
+        state
+            .db
+            .list_model_catalog_refresh_candidates(
+                &["http-json".to_owned()].into(),
+                None,
+                unix_millis() - 3_600_000,
+                unix_millis(),
+                1,
+            )
+            .await
+            .unwrap(),
+        vec![account.id]
+    );
     let mut routes = Vec::new();
     for model in ["advertised", "manual-disabled", "private-custom"] {
         routes.push(
@@ -364,6 +391,28 @@ async fn aggregate_distinguishes_terminal_unsupported_from_unknown_network_and_a
         .iter()
         .map(|account| account.id)
         .collect::<Vec<_>>();
+    // Simulate pre-lease failures: no rows acquire an attempt timestamp.
+    // The next page must still reach the other drivers and eventually wrap.
+    let drivers = accounts
+        .iter()
+        .map(|account| account.driver.clone())
+        .collect();
+    let now = unix_millis();
+    let mut after = None;
+    let mut scanned = Vec::new();
+    for _ in 0..3 {
+        let page = state
+            .db
+            .list_model_catalog_refresh_candidates(&drivers, after, now - 3_600_000, now, 2)
+            .await
+            .unwrap();
+        after = page.last().copied();
+        scanned.extend(page);
+    }
+    let mut expected = ids.clone();
+    expected.sort();
+    assert_eq!(scanned[..4], expected);
+    assert_eq!(scanned[4..], expected[..2]);
     let read = format!(
         "/internal/v1/upstream-models?tenant_external_id={tenant}&account_ids={}",
         ids.iter()
@@ -695,10 +744,32 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
         )
         .await
         .unwrap();
+    let drivers = ["openai-codex".to_owned()].into();
+    for excluded in [
+        std::collections::BTreeSet::new(),
+        ["other-provider".to_owned()].into(),
+    ] {
+        assert!(
+            state
+                .db
+                .list_model_catalog_refresh_candidates(
+                    &excluded,
+                    None,
+                    unix_millis() - 3_600_000,
+                    unix_millis(),
+                    20,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     assert!(
         state
             .db
-            .list_codex_model_catalog_refresh_candidates(
+            .list_model_catalog_refresh_candidates(
+                &drivers,
+                None,
                 unix_millis() - 60 * 60 * 1_000,
                 unix_millis(),
                 20,
@@ -737,7 +808,9 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
     assert!(
         !state
             .db
-            .list_codex_model_catalog_refresh_candidates(
+            .list_model_catalog_refresh_candidates(
+                &drivers,
+                None,
                 unix_millis() - 60 * 60 * 1_000,
                 unix_millis(),
                 20,
@@ -750,7 +823,9 @@ async fn codex_catalog_uses_native_contract_and_persists_context_window_reservat
     assert!(
         state
             .db
-            .list_codex_model_catalog_refresh_candidates(
+            .list_model_catalog_refresh_candidates(
+                &drivers,
+                None,
                 next_refresh - 60 * 60 * 1_000,
                 next_refresh,
                 20,
@@ -1400,6 +1475,7 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
         .await
         .unwrap();
     let first_lease = Uuid::now_v7();
+    let retry_before = unix_millis() - 3_600_000;
     assert!(
         state
             .db
@@ -1416,12 +1492,13 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
     assert!(
         state
             .db
-            .claim_upstream_model_catalog_sync_with_timeout(
+            .claim_upstream_model_catalog_sync_with_policy(
                 account.id,
                 "cas-tenant",
                 1,
                 first_lease,
-                60_000
+                60_000,
+                Some(retry_before),
             )
             .await
             .unwrap()
@@ -1463,6 +1540,44 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
         .unwrap();
     assert_eq!(result, ReplaceModelCatalogResult::Replaced);
 
+    // A second worker retained the same batch while the first finished.
+    assert!(
+        !state
+            .db
+            .claim_upstream_model_catalog_sync_with_policy(
+                account.id,
+                "cas-tenant",
+                1,
+                Uuid::now_v7(),
+                60_000,
+                Some(retry_before),
+            )
+            .await
+            .unwrap()
+    );
+    let manual_lease = Uuid::now_v7();
+    assert!(
+        state
+            .db
+            .claim_upstream_model_catalog_sync(account.id, "cas-tenant", 1, manual_lease)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        state
+            .db
+            .record_upstream_model_catalog_failure(
+                account.id,
+                "cas-tenant",
+                1,
+                manual_lease,
+                "connection_failed",
+            )
+            .await
+            .unwrap(),
+        ReplaceModelCatalogResult::Replaced
+    );
+
     let rotated = state
         .db
         .rotate_upstream_credential(
@@ -1492,6 +1607,24 @@ async fn catalog_generation_cas_lease_and_account_deletion_are_safe() {
         .set_upstream_account_status(account.id, "cas-tenant", "disabled", rotated.updated_at)
         .await
         .unwrap();
+    assert_eq!(
+        disabled.credential_generation,
+        rotated.credential_generation
+    );
+    assert!(
+        !state
+            .db
+            .claim_upstream_model_catalog_sync_with_policy(
+                account.id,
+                "cas-tenant",
+                rotated.credential_generation,
+                Uuid::now_v7(),
+                60_000,
+                Some(unix_millis()),
+            )
+            .await
+            .unwrap()
+    );
     state
         .db
         .delete_upstream_account(account.id, "cas-tenant", disabled.updated_at)

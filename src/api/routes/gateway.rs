@@ -85,7 +85,7 @@ pub(in crate::api) fn gateway_router(state: AppState) -> Router<AppState> {
             post(proxy_anthropic_count_tokens),
         )
         .route_layer(middleware::from_fn_with_state(
-            state,
+            std::sync::Arc::new(state),
             authenticate_gateway_before_body,
         ));
     Router::new()

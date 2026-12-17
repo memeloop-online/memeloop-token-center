@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::UpstreamFailureKind;
+use std::sync::Arc;
 
 mod admission;
 mod anthropic;
@@ -95,10 +96,13 @@ fn route_temporary_memory(
     })
 }
 
-fn forward_native_request(route: &ResolvedUpstream, request: &Value) -> Value {
-    let mut forwarded = request.clone();
-    if let Some(model) = forwarded.get_mut("model") {
-        *model = Value::String(route.upstream_model.clone());
+fn forward_native_request(route: &ResolvedUpstream, request: &Arc<Value>) -> Arc<Value> {
+    let mut forwarded = Arc::clone(request);
+    if request
+        .get("model")
+        .is_some_and(|model| model.as_str() != Some(route.upstream_model.as_str()))
+    {
+        Arc::make_mut(&mut forwarded)["model"] = Value::String(route.upstream_model.clone());
     }
     forwarded
 }
@@ -148,8 +152,9 @@ pub(super) fn plan_proxy_route(
         multi_agent_responses && compatibility.allows_codex_multi_agent_v2(&route.config);
     let responses_via_anthropic =
         responses_protocol && compatibility.supports_responses_via_anthropic_messages_v1();
-    // Direct HTTP and clone-only native Kimi Chat use the third tree already
-    // prepaid by admission. Histories requiring copied tool/reasoning repair,
+    // Direct HTTP can share the normalized tree. Model rewrites and clone-only
+    // native Kimi Chat use the third tree already prepaid by admission.
+    // Histories requiring copied tool/reasoning repair,
     // dialect/component/compact transforms retain their separate workspace.
     let is_kimi = route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER;
     let native_kimi_chat = is_kimi && kimi::reuses_chat_workspace(protocol, request_json);
@@ -175,7 +180,7 @@ pub(super) fn plan_proxy_route(
     let (mut forwarded_json, responses_chat, responses_anthropic) = if responses_via_anthropic {
         let (forwarded, context) =
             anthropic::prepare_forwarded_request(&route, request_json, bridge_multi_agent)?;
-        (forwarded, None, Some(context))
+        (Arc::new(forwarded), None, Some(context))
     } else if responses_protocol && (is_kimi || responses_via_chat_dialect.is_some()) {
         let (forwarded, context) =
             crate::api::kimi_transport::responses_request::with_input_rejection_diagnostics(
@@ -193,11 +198,11 @@ pub(super) fn plan_proxy_route(
                     )
                 },
             )?;
-        (forwarded, context, None)
+        (Arc::new(forwarded), context, None)
     } else if is_kimi {
         let (forwarded, _) =
             kimi::prepare_with_rules(&route, protocol, request_json, false, None, rules)?;
-        (forwarded, None, None)
+        (Arc::new(forwarded), None, None)
     } else {
         (forward_native_request(&route, request_json), None, None)
     };
@@ -215,7 +220,7 @@ pub(super) fn plan_proxy_route(
     };
     let codex_plan = if is_codex {
         Some(codex_transport::prepare_with_rules(
-            &mut forwarded_json,
+            Arc::make_mut(&mut forwarded_json),
             &route.upstream_model,
             &route.config,
             request_id,
@@ -394,7 +399,7 @@ fn prepare_compact_bridge(
     protocol: Protocol,
     request_json: &Value,
     passthrough_responses: bool,
-    forwarded_json: &mut Value,
+    forwarded_json: &mut Arc<Value>,
 ) -> Result<(bool, bool), AppError> {
     let compact_v2_bridge = matches!(protocol, Protocol::OpenAiResponses)
         && crate::api::new_api_transport::has_compaction_trigger(request_json)
@@ -410,10 +415,10 @@ fn prepare_compact_bridge(
     if passthrough_responses
         && (compact_v2_bridge || matches!(protocol, Protocol::OpenAiResponsesCompact))
     {
-        *forwarded_json = crate::api::new_api_transport::prepare_compact_request(
+        *forwarded_json = Arc::new(crate::api::new_api_transport::prepare_compact_request(
             forwarded_json,
             &route.upstream_model,
-        )?;
+        )?);
     }
     Ok((compact_v2_bridge, wrap_compact_as_sse))
 }
@@ -449,8 +454,8 @@ pub(super) async fn load_proxy_route(
         // copying. A plain HTTP route does not allocate a second encoded body.
         encoded_length
     };
-    // The original request tree has been dropped before loading.
-    // Serializing the forwarded tree occupies its prepaid third copy instead.
+    // The plan may retain the normalized tree itself. Keep the same prepaid
+    // workspace for serialization regardless of whether a rewrite was needed.
     let borrowed_serialization = planned.component_context.is_none()
         && planned.wire_shim_context.is_none()
         && planned
@@ -473,7 +478,7 @@ pub(super) async fn load_proxy_route(
             &planned.route.driver,
             context.clone(),
             planned.route.config.clone(),
-            planned.forwarded_json,
+            Arc::unwrap_or_clone(planned.forwarded_json),
             _temporary_memory
                 .as_ref()
                 .expect("component workspace reserved independently")
@@ -486,7 +491,7 @@ pub(super) async fn load_proxy_route(
         (Some((prepared, context)), Vec::new())
     } else {
         let mut forwarded_body = Vec::with_capacity(encoded_length);
-        serde_json::to_writer(&mut forwarded_body, &planned.forwarded_json)
+        serde_json::to_writer(&mut forwarded_body, planned.forwarded_json.as_ref())
             .map_err(|_| AppError::internal("routing_load_proxy_route_1"))?;
         if let Some(context) = planned.wire_shim_context {
             let plugins = wire_shim_runtime(state);
@@ -838,6 +843,7 @@ mod compact_bridge_tests {
                 {"type": "compaction_trigger"}
             ]
         });
+        let request = Arc::new(request);
         for (driver, config, expected_bridge) in [
             ("http-json", json!({}), false),
             (
@@ -879,9 +885,9 @@ mod compact_bridge_tests {
                 assert_eq!(forwarded["input"].as_array().unwrap().len(), 1);
                 assert!(forwarded.get("tools").is_none());
             } else {
-                let mut original = request.clone();
+                let mut original = (*request).clone();
                 original["model"] = json!("upstream-model");
-                assert_eq!(forwarded, original, "{driver}: unchanged request body");
+                assert_eq!(*forwarded, original, "{driver}: unchanged request body");
             }
         }
     }
@@ -889,7 +895,7 @@ mod compact_bridge_tests {
     #[test]
     fn explicit_compact_protocol_keeps_its_existing_path() {
         let route = route("http-json", json!({}));
-        let mut forwarded = json!({"model": "upstream-model", "input": "history"});
+        let mut forwarded = Arc::new(json!({"model": "upstream-model", "input": "history"}));
         let (bridge, wrap_sse) = prepare_compact_bridge(
             &route,
             Protocol::OpenAiResponsesCompact,

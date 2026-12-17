@@ -173,6 +173,8 @@ pub struct PluginContributions {
     pub managed_oauth_refresh: Vec<crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_forward: Option<provider_forward::ProviderForwardContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_catalog_refresh: Option<upstream_read::CatalogRefresh>,
     /// Operator tabs and cards. `typed_data_v1` uses a core fields;
     /// `component_v1` loads a digest-addressed module captured from the active
     /// installed plugin package through the versioned UI SDK.

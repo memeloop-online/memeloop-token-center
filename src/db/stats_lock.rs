@@ -48,7 +48,7 @@ const REQUEST_STATS_REBUILD_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hasht
 /// replacement transaction. SQLite already serializes these writers with `BEGIN IMMEDIATE`.
 pub(crate) async fn lock_request_stats_writer_in_transaction(
     transaction: &mut Transaction<'_, Any>,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     if transaction.as_mut().backend_name() == "PostgreSQL" {
         // Keep this identity aligned with scripts/maintenance/reconcile-observability-day.sql.
         sqlx::query(REQUEST_STATS_WRITER_LOCK_SQL)

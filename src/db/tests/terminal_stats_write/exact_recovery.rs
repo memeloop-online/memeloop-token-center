@@ -557,6 +557,78 @@ async fn exact_contract(db: &Database) {
     assert_eq!(totals, (10, 1, 1));
 }
 
+async fn mixed_recovery_window(db: &Database) {
+    let historical = db
+        .clone()
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
+        .unwrap();
+    let db = &historical;
+    let start = unix_millis();
+    let first = deferred_success(db).await;
+    let (_, _, missing) = deferred_success(db).await;
+    let (_, _, busy) = deferred_success(db).await;
+    let last = deferred_success(db).await;
+    sqlx::query("DELETE FROM proxy_operational_terminals WHERE request_id=$1")
+        .bind(missing.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let owner = Uuid::now_v7().to_string();
+    sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$2,lease_expires_at=$3 WHERE request_id=$1")
+        .bind(busy.to_string()).bind(&owner).bind(unix_millis()+60_000).execute(&db.pool).await.unwrap();
+    let mut batch = TerminalRecoveryBatch {
+        from_created_at: start,
+        to_created_at: unix_millis() + 1,
+        after: None,
+        limit: 16,
+        events_only: false,
+        apply: false,
+    };
+    let preview = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (
+            preview.examined,
+            preview.eligible,
+            preview.conflicts,
+            preview.applied
+        ),
+        (4, 2, 1, 0)
+    );
+    assert_eq!(preview.next.unwrap().1, last.2);
+    batch.apply = true;
+    let saved = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (
+            saved.examined,
+            saved.eligible,
+            saved.conflicts,
+            saved.applied,
+            saved.events_pending
+        ),
+        (4, 2, 1, 2, 2)
+    );
+    assert_eq!(saved.next, preview.next);
+    let replay = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (replay.examined, replay.conflicts, replay.applied),
+        (2, 1, 0)
+    );
+    let pending: (i64, String) = sqlx::query_as(
+        "SELECT (SELECT CAST(SUM(attempts) AS BIGINT) FROM terminal_projection_outbox WHERE request_id IN ($1,$2)),lease_owner FROM terminal_projection_outbox WHERE request_id=$2"
+    ).bind(missing.to_string()).bind(busy.to_string()).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(pending, (0, owner));
+    for (key, reservation, request_id) in [first, last] {
+        let counts: (i64,i64,i64,i64) = sqlx::query_as(
+            "SELECT (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=$1),
+                    (SELECT COUNT(*) FROM ledger_entries WHERE account_id=$1 AND source=$2 AND kind='usage'),
+                    (SELECT COUNT(*) FROM request_stats_facts WHERE request_id=$3),
+                    (SELECT requests FROM request_daily_aggregates WHERE key_id=$4)"
+        ).bind(key.account_id.to_string()).bind(reservation.id.to_string()).bind(request_id.to_string()).bind(key.key_id.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(counts, (10, 1, 1, 1));
+    }
+}
+
 #[tokio::test]
 async fn sqlite_exact_terminal_recovery_preserves_identity_lease_and_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -568,6 +640,7 @@ async fn sqlite_exact_terminal_recovery_preserves_identity_lease_and_once() {
     .unwrap();
     db.migrate().await.unwrap();
     exact_contract(&db).await;
+    mixed_recovery_window(&db).await;
 }
 #[tokio::test]
 async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
@@ -669,6 +742,34 @@ async fn postgres_exact_terminal_recovery_preserves_identity_lease_and_once() {
     .await
     .unwrap();
     assert_eq!(frozen, 1);
+    // The same capture trigger must also see an unlocked rollup path for
+    // synchronous prepaid settlement, including the finished event draft.
+    let sync = db
+        .clone()
+        .with_terminal_stats_write_enabled(false)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Off)
+        .unwrap();
+    let (key, reservation, id) = admitted(&sync, false).await;
+    sync.finish_proxy_request(finish(&key, &reservation, id))
+        .await
+        .unwrap();
+    let settled: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT requests FROM usage_daily_aggregates WHERE key_id=$1),
+                (SELECT requests FROM request_daily_aggregates WHERE key_id=$1),
+                (SELECT COUNT(*) FROM request_events WHERE request_id=$2 AND event_kind='finished'),
+                (SELECT COUNT(*) FROM request_history_immutable_outbox o
+                 JOIN request_history_export x ON x.revision=o.revision AND x.source=o.source AND x.request_id=o.request_id
+                 WHERE o.source='native' AND o.request_id=$2)",
+    )
+    .bind(key.key_id.to_string())
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(settled, (1, 1, 1, 1));
+    // The mixed fixture deliberately leaves unfinished obligations. Only
+    // introduce them after capture activation has verified a drained queue.
+    mixed_recovery_window(&db).await;
     db.pool.close().await;
     isolated.cleanup().await;
 }

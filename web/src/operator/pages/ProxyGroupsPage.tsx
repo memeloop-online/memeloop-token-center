@@ -10,6 +10,7 @@ import { NetworkProxyPolicyWorkspace, NetworkProxyWorkspace } from '../NetworkPr
 import { networkProxyCopy } from '../NetworkProxyCopy';
 import { RequestEgressSummaryPanel } from '../RequestEgressSummaryPanel';
 import { transportProxyGroupCopy } from '../transportProxyGroupCopy';
+import { canBindTransportGroup } from '../providerAccountState';
 import { transportProxyGroupsPath, transportProxyRequest } from '../transportProxyGroups';
 import './identityWorkspace.css';
 
@@ -42,9 +43,7 @@ export function ProxyGroupsPage({ token, tenant, initialAccountId, onBack }: {
     } catch { throw new Error(copy.accountsFailed); }
   }, copy.accountsFailed);
   const accountsValue = allowed && accounts.state.kind === 'ready' ? accounts.state.value : [];
-  const requestedAccount = accountsValue.find(account => account.id === initialAccountId
-    && account.driver === 'openai-codex' && account.auth_kind === 'oauth' && account.can_update_transport_proxy === true
-    && (!account.tenant_external_id || account.tenant_external_id === tenant));
+  const requestedAccount = accountsValue.find(account => account.id === initialAccountId && canBindTransportGroup(account, tenant));
   const accessError = access.state.kind === 'failed' ? copy.unavailable
     : access.state.kind === 'ready' ? access.state.refreshError ? copy.unavailable : !allowed ? copy.denied : '' : '';
   async function selectTab(next: 'proxies' | 'groups' | 'policies') {

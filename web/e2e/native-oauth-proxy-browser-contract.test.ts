@@ -50,7 +50,7 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
       await page.getByRole('button', { name: '重新授权', exact: true }).click();
     } else {
       await page.locator('.create-journey [data-workspace-toggle]').click();
-      await page.getByRole('button', { name: '账户授权', exact: true }).click();
+      await page.locator('.authorization-form').waitFor();
       await choose(page, profile.display_name);
     }
     return { page, posts };

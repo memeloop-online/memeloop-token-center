@@ -176,7 +176,7 @@ impl AuthorizedProxyRoutes {
 
 async fn prepare_authorized_proxy_routes(
     input: AuthorizedProxyRoutesInput<'_>,
-) -> Result<AuthorizedProxyRoutes, AppError> {
+) -> Result<Box<AuthorizedProxyRoutes>, AppError> {
     let AuthorizedProxyRoutesInput {
         request,
         original_body_length,
@@ -215,17 +215,14 @@ async fn prepare_authorized_proxy_routes(
     // never combine an old route plan with a new credential generation.
     if primary.is_none() && !*snapshot_refresh_used && !summary.stale_pairs.is_empty() {
         *snapshot_refresh_used = true;
-        let mut refreshed = request
-            .state
-            .db
-            .refresh_authorized_dispatch_candidates(
-                request.key.key_id,
-                request.key.tenant_id,
-                request.model,
-                request.protocol.name(),
-                selection,
-            )
-            .await?;
+        let mut refreshed = Box::pin(request.state.db.refresh_authorized_dispatch_candidates(
+            request.key.key_id,
+            request.key.tenant_id,
+            request.model,
+            request.protocol.name(),
+            selection,
+        ))
+        .await?;
         // Preserve request pins and group-policy narrowing from the first pass.
         refreshed.retain(|candidate| {
             summary
@@ -261,7 +258,8 @@ async fn prepare_authorized_proxy_routes(
     candidate_preparation.finish("completed", None, None);
     let (input_token_ceiling, output_token_ceiling, output_token_limit) =
         candidate_reservation_bounds(&primary, original_body_length, output_choice_count)?;
-    Ok(AuthorizedProxyRoutes {
+    // The group selection queue needs a pointer, not the full provider plan.
+    Ok(Box::new(AuthorizedProxyRoutes {
         refreshed_candidates,
         primary,
         remaining_candidates,
@@ -269,7 +267,7 @@ async fn prepare_authorized_proxy_routes(
         output_token_ceiling,
         output_token_limit,
         output_choice_count,
-    })
+    }))
 }
 
 struct SelectedProxyRoute {
@@ -1052,7 +1050,7 @@ async fn proxy_with_cancellation_guard(
         .memory_usage(crate::metrics::MemoryComponent::RequestBuffer, body.len());
     let plugin_snapshot =
         proxy_diagnostics::Phase::new(diagnostic_context, "application_plugin_snapshot");
-    let state = state.pin_application_plugins().await?;
+    let mut state = state.pin_application_plugins().await?;
     plugin_snapshot.finish("completed", None, None);
     let proxy_lifecycle_permit = state.proxy_lifecycles.start();
     if !streamed_source
@@ -1167,7 +1165,7 @@ async fn proxy_with_cancellation_guard(
     // Allocate the admission and settlement future only once both policy
     // and candidate lookups have returned. Neither queue needs that state.
     Box::pin(route_parsed_request(
-        state,
+        &mut state,
         headers,
         body,
         protocol,
@@ -1193,7 +1191,7 @@ async fn proxy_with_cancellation_guard(
 
 #[allow(clippy::too_many_arguments)]
 async fn route_parsed_request(
-    mut state: AppState,
+    state: &mut AppState,
     headers: HeaderMap,
     mut body: Bytes,
     protocol: Protocol,
@@ -1227,7 +1225,7 @@ async fn route_parsed_request(
         candidate_count = candidates.len(),
         "authorized candidate query completed"
     );
-    retain_pinned_text_candidates(&state, pinned_route, &mut candidates)?;
+    retain_pinned_text_candidates(state, pinned_route, &mut candidates)?;
     if let Some(turn) = super::responses_ws::current() {
         candidates.retain(|candidate| {
             codex_transport::is_driver(&candidate.driver)
@@ -1248,7 +1246,7 @@ async fn route_parsed_request(
         // normalized replay. No provider-specific rewrite becomes its source.
         if conversation_spool.is_none() {
             conversation_spool =
-                Some(Box::pin(capture_missing_source(&state, &body, &memory, request_id)).await?);
+                Some(Box::pin(capture_missing_source(state, &body, &memory, request_id)).await?);
         }
         conversation_spool
             .as_ref()
@@ -1261,7 +1259,7 @@ async fn route_parsed_request(
         body = Bytes::new();
         request_json = Box::pin(request_source::parse_normalized(
             std::mem::take(&mut request_json),
-            &state,
+            state,
             request_id,
             memory.clone(),
             required_bytes,
@@ -1269,10 +1267,12 @@ async fn route_parsed_request(
         ))
         .await?;
     }
+    // Native plans can share the normalized tree while waiting for admission.
+    let request_json = std::sync::Arc::new(request_json);
     let mut strategy_candidates =
-        crate::group_routing::candidate_snapshot_if_enabled(&state, &candidates);
+        crate::group_routing::candidate_snapshot_if_enabled(state, &candidates);
     let request_context = ProxyRequestContext {
-        state: &state,
+        state,
         key: &key,
         model: &model,
         protocol,
@@ -1282,13 +1282,15 @@ async fn route_parsed_request(
         codex_multi_agent_v2_request,
     };
     let mut snapshot_refresh_used = false;
-    let mut route_plan = prepare_authorized_proxy_routes(AuthorizedProxyRoutesInput {
-        request: request_context,
-        original_body_length: request_body_length,
-        candidates,
-        selection: route_selection,
-        snapshot_refresh_used: &mut snapshot_refresh_used,
-    })
+    let mut route_plan = Box::pin(prepare_authorized_proxy_routes(
+        AuthorizedProxyRoutesInput {
+            request: request_context,
+            original_body_length: request_body_length,
+            candidates,
+            selection: route_selection,
+            snapshot_refresh_used: &mut snapshot_refresh_used,
+        },
+    ))
     .await?;
     if strategy_candidates.is_some()
         && let Some(refreshed) = route_plan.refreshed_candidates.take()
@@ -1305,7 +1307,7 @@ async fn route_parsed_request(
         let strategy =
             proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
         Box::pin(crate::group_routing::prepare(
-            &mut state,
+            state,
             key.tenant_id,
             selection_seed,
             request_id,
@@ -1325,22 +1327,24 @@ async fn route_parsed_request(
         if state.group_routing.is_some() {
             // Release the previous plan before building its replacement.
             drop(route_plan);
-            route_plan = prepare_authorized_proxy_routes(AuthorizedProxyRoutesInput {
-                request: ProxyRequestContext {
-                    state: &state,
-                    key: &key,
-                    model: &model,
-                    protocol,
-                    request_id,
-                    request_json: &request_json,
-                    request_memory: Some(&memory),
-                    codex_multi_agent_v2_request,
+            route_plan = Box::pin(prepare_authorized_proxy_routes(
+                AuthorizedProxyRoutesInput {
+                    request: ProxyRequestContext {
+                        state,
+                        key: &key,
+                        model: &model,
+                        protocol,
+                        request_id,
+                        request_json: &request_json,
+                        request_memory: Some(&memory),
+                        codex_multi_agent_v2_request,
+                    },
+                    original_body_length: request_body_length,
+                    candidates,
+                    selection: route_selection,
+                    snapshot_refresh_used: &mut snapshot_refresh_used,
                 },
-                original_body_length: request_body_length,
-                candidates,
-                selection: route_selection,
-                snapshot_refresh_used: &mut snapshot_refresh_used,
-            })
+            ))
             .await?;
         }
     }
@@ -1385,10 +1389,12 @@ async fn route_parsed_request(
     // Capturing a missing source may wait for memory or storage. Only hand off
     // the price checkout when the next database operation is admission.
     let source_backed = conversation_spool.is_some();
-    let (price, checkout) = state
-        .db
-        .model_price_for_admission(&primary.upstream_model, &key.currency, source_backed)
-        .await?;
+    let (price, checkout) = Box::pin(state.db.model_price_for_admission(
+        &primary.upstream_model,
+        &key.currency,
+        source_backed,
+    ))
+    .await?;
     price_lookup.finish("completed", None, None);
     let input_token_ceiling = route_plan.input_token_ceiling;
     let output_token_ceiling = route_plan.output_token_ceiling;
@@ -1405,7 +1411,7 @@ async fn route_parsed_request(
     let source = match conversation_spool {
         Some(source) => Some(source),
         None if !backup => None,
-        None => Some(Box::pin(capture_missing_source(&state, &body, &memory, request_id)).await?),
+        None => Some(Box::pin(capture_missing_source(state, &body, &memory, request_id)).await?),
     };
     let archival_source = source.as_ref().filter(|_| backup);
     let admitted_request_object = match archival_source {
@@ -1436,27 +1442,25 @@ async fn route_parsed_request(
         upstream_account_id,
         model_route_id,
     };
+    // Neither the candidate nor the group snapshot queues need storage for
+    // a billing transaction. Allocate only the selected admission at handoff.
     let started = if let Some(source) = archival_source {
-        state
-            .db
-            .start_proxy_request_with_source(
-                input,
-                source,
-                Some(&primary.upstream_model),
-                output_token_limit,
-                checkout,
-            )
-            .await
+        Box::pin(state.db.start_proxy_request_with_source(
+            input,
+            source,
+            Some(&primary.upstream_model),
+            output_token_limit,
+            checkout,
+        ))
+        .await
     } else {
-        state
-            .db
-            .start_proxy_forwarding_admission(
-                input,
-                Some(&primary.upstream_model),
-                output_token_limit,
-                crate::db::AdmissionOwner::Initialize(checkout),
-            )
-            .await
+        Box::pin(state.db.start_proxy_forwarding_admission(
+            input,
+            Some(&primary.upstream_model),
+            output_token_limit,
+            crate::db::AdmissionOwner::Initialize(checkout),
+        ))
+        .await
     };
     // Providers own any replay handles they still need. Do not retain a
     // second spool owner through response delivery for routing alone.
@@ -1520,7 +1524,7 @@ async fn route_parsed_request(
                 protocol.name(),
             ))
         }),
-        state: &state,
+        state,
         reservation,
         request_id,
         memory_admission_wait: Duration::from_millis(memory_wait),
@@ -1593,7 +1597,7 @@ async fn route_parsed_request(
         output_token_ceiling: _,
         output_token_limit: _,
         output_choice_count,
-    } = route_plan;
+    } = *{ route_plan };
     if primary.is_component() {
         drop(request_json);
         return Box::pin(execute_component_primary(
@@ -1608,7 +1612,7 @@ async fn route_parsed_request(
         .await;
     }
     dispatch_admitted_proxy_request(
-        &state,
+        state,
         &headers,
         &key,
         &model,
@@ -1647,7 +1651,7 @@ fn dispatch_admitted_proxy_request<'a>(
     protocol: Protocol,
     request_id: Uuid,
     diagnostic_context: proxy_diagnostics::Context,
-    request_json: Value,
+    request_json: std::sync::Arc<Value>,
     codex_multi_agent_v2_request: bool,
     mut buffered_request: BufferedRequest<'a>,
     cancellation: &'a mut lifecycle::CancellationGuard,
