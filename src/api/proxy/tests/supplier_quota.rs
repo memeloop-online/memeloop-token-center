@@ -88,8 +88,15 @@ async fn mtc_admission429_is_not_supplier_quota_evidence() {
         .await;
     let fixture = resilient_route_fixture("mtc429", &[(upstream.uri(), 0)]).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    let first = send_resilient_chat(&fixture, None, false).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let _ = to_bytes(first.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+
+    // Reject the next reservation on its own, even if the minute rolled over.
     let policy = KeyPolicy {
-        requests_per_minute: Some(1),
+        tokens_per_minute: Some(1),
         allowed_models: vec![fixture.model.clone()],
         ..KeyPolicy::default()
     };
@@ -99,16 +106,13 @@ async fn mtc_admission429_is_not_supplier_quota_evidence() {
         .execute(&pool)
         .await
         .unwrap();
-    let first = send_resilient_chat(&fixture, None, false).await;
-    assert_eq!(first.status(), StatusCode::OK);
-    let _ = to_bytes(first.into_body(), MAX_PROXY_RESPONSE_BODY)
-        .await
-        .unwrap();
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+    let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
         .await
         .unwrap();
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(error["error"]["reason"], "tpm_exhausted");
     fixture.state.routing_persistence.drain_for_test().await;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstream_supplier_availability")
         .fetch_one(&pool)
