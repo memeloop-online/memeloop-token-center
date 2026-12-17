@@ -379,8 +379,9 @@ revisionHistoryLimit: 5
 # implements the current admission contract.
 deploymentStrategy: RollingUpdate
 
-# Startup and liveness prove the process is responsive. Readiness additionally
-# checks PostgreSQL and archive bucket access before receiving traffic.
+# Web and API Services share each role's Pod readiness. If a database outage
+# makes every replica of a role unready, its pages and assets are unavailable
+# through the Services even though the process can still serve the static shell.
 probes:
   startup:
     path: /healthz
