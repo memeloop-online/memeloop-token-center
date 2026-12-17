@@ -416,6 +416,27 @@ impl Snapshot {
     }
 }
 
+// One gate per journal entry, never shared across receipts or recoveries.
+// Failed and cancelled initializers leave the write retryable.
+#[derive(Default)]
+struct ReceiptWrites {
+    operational: tokio::sync::OnceCell<()>,
+    unknown: tokio::sync::OnceCell<()>,
+}
+
+impl ReceiptWrites {
+    async fn mark_unknown(
+        &self,
+        database: &Database,
+        claim: &crate::db::PendingProxySettlementClaim,
+    ) -> Result<(), crate::error::AppError> {
+        self.unknown
+            .get_or_try_init(|| database.mark_pending_proxy_settlement_unknown(claim))
+            .await
+            .copied()
+    }
+}
+
 struct Pending {
     snapshot: Arc<Snapshot>,
     activity: Option<ProxyLifecycleActivity>,
@@ -426,8 +447,8 @@ struct Pending {
     applied: bool,
     reconcile: bool,
     operational_running: bool,
-    operational_acknowledged: bool,
-    unknown_annotated: bool,
+    operational_attempted: bool,
+    writes: Arc<ReceiptWrites>,
     conversation_enqueued: bool,
     operational_reconcile: bool,
     preparation: Option<Preparation>,
@@ -630,9 +651,9 @@ impl Journal {
                         && !entry.operational_running
                         && !entry.conversation_pending
                         && (entry.snapshot.claim.is_none()
-                            || entry.operational_acknowledged
+                            || entry.writes.operational.initialized()
                             || entry.operational_reconcile)
-                        && (!entry.unknown_annotated || entry.conversation_enqueued)
+                        && (!entry.writes.unknown.initialized() || entry.conversation_enqueued)
                 })
                 && self
                     .claims
@@ -687,6 +708,7 @@ impl Journal {
                             .unwrap_or_else(|error| error.into_inner());
                         if let Some(entry) = pending.get_mut(&receipt_id) {
                             entry.operational_running = false;
+                            entry.operational_attempted = true;
                             entry.snapshot.request_id
                         } else {
                             continue;
@@ -748,7 +770,7 @@ impl Journal {
             // without bound under quota-rejection traffic, and a restart
             // already recovers from the conversation-less disk receipt, so
             // nothing after enqueue may depend on the in-memory value.
-            let keep_unknown_conversation = entry.unknown_annotated
+            let keep_unknown_conversation = entry.writes.unknown.initialized()
                 && entry.snapshot.claim.is_some()
                 && entry.snapshot.usage_basis
                     != Some(crate::model::RequestUsageBasis::ProviderReported)
@@ -823,8 +845,8 @@ impl Journal {
                 applied: false,
                 reconcile: false,
                 operational_running: false,
-                operational_acknowledged: false,
-                unknown_annotated: false,
+                operational_attempted: false,
+                writes: Arc::default(),
                 conversation_enqueued: false,
                 operational_reconcile: false,
                 preparation: Some(Box::pin(preparation)),
@@ -870,7 +892,7 @@ impl Journal {
         database: &Database,
         receipt_id: Uuid,
     ) -> Result<(), crate::error::AppError> {
-        let snapshot = {
+        let (snapshot, writes) = {
             let pending = self
                 .pending
                 .lock()
@@ -878,11 +900,19 @@ impl Journal {
             let Some(entry) = pending.get(&receipt_id) else {
                 return Ok(());
             };
-            if entry.operational_acknowledged {
-                return Ok(());
-            }
-            entry.snapshot.clone()
+            (entry.snapshot.clone(), entry.writes.clone())
         };
+        writes
+            .operational
+            .get_or_try_init(|| Self::write_operational(database, &snapshot))
+            .await
+            .copied()
+    }
+
+    async fn write_operational(
+        database: &Database,
+        snapshot: &Snapshot,
+    ) -> Result<(), crate::error::AppError> {
         let request_id = snapshot.request_id;
         if snapshot.claim.is_none() {
             // Legacy claimless finish owns both the financial transaction and
@@ -896,13 +926,9 @@ impl Journal {
             .ok_or(crate::error::AppError::internal(
                 "pending_terminal_record_operational_observation_1",
             ))?;
-        let terminal =
-            snapshot
-                .operational_terminal
-                .as_ref()
-                .ok_or(crate::error::AppError::internal(
-                    "pending_terminal_record_operational_observation_2",
-                ))?;
+        let terminal = snapshot.operational_terminal.as_ref().ok_or_else(|| {
+            crate::error::AppError::Conflict("operational observation unavailable".into())
+        })?;
         let expected_digest = snapshot.operational_digest()?;
         let ack = database
             .record_pending_proxy_operational_terminal(
@@ -922,15 +948,7 @@ impl Journal {
                 "operational acknowledgement mismatch".into(),
             ));
         }
-        if let Some(entry) = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get_mut(&receipt_id)
-        {
-            entry.operational_acknowledged = true;
-        }
-        tracing::info!(%request_id, %receipt_id, operational_state = "acknowledged", "runtime terminal recorded before the client response returned");
+        tracing::info!(%request_id, %receipt_id, operational_state = "acknowledged", "runtime terminal recorded independently of financial settlement");
         Ok(())
     }
 
@@ -1103,7 +1121,7 @@ impl Journal {
         let Some(entry) = pending.values_mut().find(|entry| {
             entry.snapshot.request_id == request_id
                 && !entry.reconcile
-                && !(entry.operational_acknowledged
+                && !(entry.writes.operational.initialized()
                     && entry.snapshot.usage_basis
                         != Some(crate::model::RequestUsageBasis::ProviderReported))
         }) else {
@@ -1358,15 +1376,16 @@ impl Journal {
             entry.snapshot.claim.is_some()
                 && !entry.operational_running
                 && !entry.operational_reconcile
-                && (!entry.operational_acknowledged
+                && (!entry.writes.operational.initialized()
                     || (entry.snapshot.financial_evidence_unavailable()
-                        && !entry.unknown_annotated))
+                        && !entry.writes.unknown.initialized()))
         }) {
             entry.operational_running = true;
             let journal = self.clone();
             let database = database.clone();
             let snapshot = entry.snapshot.clone();
-            let operational_acknowledged = entry.operational_acknowledged;
+            let writes = entry.writes.clone();
+            let first_attempt = !entry.operational_attempted;
             let receipt_id = snapshot.receipt_id;
             let task = tokio::spawn(async move {
                 let request_id = snapshot.request_id;
@@ -1374,48 +1393,15 @@ impl Journal {
                     let claim = snapshot
                         .claim
                         .as_ref()
-                        .ok_or(crate::error::AppError::internal("pending_terminal_start_operational_1"))?;
-                    if !operational_acknowledged {
-                        let terminal = snapshot.operational_terminal.as_ref().ok_or_else(|| {
-                            crate::error::AppError::Conflict(
-                                "operational observation unavailable".into(),
-                            )
-                        })?;
-                        let expected_digest = snapshot.operational_digest()?;
-                        let ack = database
-                            .record_pending_proxy_operational_terminal(
-                                claim,
-                                receipt_id,
-                                terminal,
-                                snapshot.attribution(),
-                            )
-                            .await?;
-                        if ack.request_id != request_id
-                            || ack.reservation_id != claim.reservation_id
-                            || ack.fence != claim.fence
-                            || ack.receipt_id != receipt_id
-                            || ack.operational_digest != expected_digest
-                        {
-                            return Err(crate::error::AppError::Conflict(
-                                "operational acknowledgement mismatch".into(),
-                            ));
-                        }
-                        if let Some(entry) = journal.pending.lock()
-                            .unwrap_or_else(|error| error.into_inner()).get_mut(&receipt_id)
-                        {
-                            entry.operational_acknowledged = true;
-                        }
-                        tracing::info!(%request_id, %receipt_id, operational_state = "acknowledged", "runtime terminal recorded independently of financial settlement");
-                    }
+                        .ok_or(crate::error::AppError::internal(
+                            "pending_terminal_start_operational_1",
+                        ))?;
+                    writes
+                        .operational
+                        .get_or_try_init(|| Self::write_operational(&database, &snapshot))
+                        .await?;
                     if snapshot.financial_evidence_unavailable() {
-                        database
-                            .mark_pending_proxy_settlement_unknown(claim)
-                            .await?;
-                        if let Some(entry) = journal.pending.lock()
-                            .unwrap_or_else(|error| error.into_inner()).get_mut(&receipt_id)
-                        {
-                            entry.unknown_annotated = true;
-                        }
+                        writes.mark_unknown(&database, claim).await?;
                     }
                     Ok(())
                 }
@@ -1427,6 +1413,7 @@ impl Journal {
                     .unwrap_or_else(|error| error.into_inner());
                 if let Some(entry) = pending.get_mut(&receipt_id) {
                     entry.operational_running = false;
+                    entry.operational_attempted = true;
                     match result {
                         Ok(()) => {
                             if snapshot.financial_evidence_unavailable() {
@@ -1435,14 +1422,14 @@ impl Journal {
                         }
                         Err(crate::error::AppError::Conflict(_)) => {
                             entry.operational_reconcile = true;
-                            tracing::error!(%request_id, %receipt_id, operational_acknowledged = entry.operational_acknowledged, financial_state = "unknown", "terminal observation authority conflict; receipt retained for arbitration");
+                            tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), financial_state = "unknown", "terminal observation authority conflict; receipt retained for arbitration");
                         }
                         Err(error) => {
-                            tracing::error!(%request_id, %receipt_id, operational_acknowledged = entry.operational_acknowledged, error_category = error.diagnostic_category(), "runtime terminal or unknown annotation requires supervised retry");
+                            tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), error_category = error.diagnostic_category(), "runtime terminal or unknown annotation requires supervised retry");
                         }
                     }
                 }
-                if acknowledged {
+                if acknowledged || first_attempt {
                     journal.wake.notify_one();
                 }
             });
@@ -1502,6 +1489,12 @@ impl Journal {
         for entry in pending.values_mut().filter(|entry| {
             !entry.running
                 && !entry.recovered
+                // Give the runtime receipt first use of the owner row, but
+                // do not require a successful runtime ACK to settle finance.
+                && (entry.snapshot.claim.is_none()
+                    || entry.writes.operational.initialized()
+                    || entry.operational_attempted
+                    || tokio::time::Instant::now() >= entry.retry_after + RETRY_INTERVAL)
                 && (entry.snapshot.claim.is_some() || !entry.conversation_pending)
                 && tokio::time::Instant::now() >= entry.retry_after
         }) {
@@ -1510,9 +1503,10 @@ impl Journal {
             let database = database.clone();
             let snapshot = entry.snapshot.clone();
             let applied = entry.applied;
+            let writes = entry.writes.clone();
             let receipt_id = snapshot.receipt_id;
             let task = tokio::spawn(async move {
-                journal.attempt(database, snapshot, applied).await;
+                journal.attempt(database, snapshot, applied, writes).await;
             });
             self.tasks
                 .lock()
@@ -1747,6 +1741,7 @@ impl Journal {
                     && !ack.receipt_digest.is_empty()
             })
         });
+        let writes = Arc::<ReceiptWrites>::default();
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(receipt_id) else {
@@ -1762,8 +1757,8 @@ impl Journal {
                 applied,
                 reconcile: false,
                 operational_running: true,
-                operational_acknowledged: false,
-                unknown_annotated: false,
+                operational_attempted: false,
+                writes: writes.clone(),
                 conversation_enqueued: snapshot.conversation_state == ConversationState::Enqueued,
                 operational_reconcile: false,
                 preparation: None,
@@ -1784,7 +1779,9 @@ impl Journal {
             tracing::warn!(request_id = %snapshot.request_id, error_category = error.diagnostic_category(),
                 "recovered terminal observation remains pending");
         }
-        let financial_applied = self.attempt(database.clone(), snapshot, applied).await;
+        let financial_applied = self
+            .attempt(database.clone(), snapshot, applied, writes)
+            .await;
         // No process-owned body/future belongs to a recovered item. Its durable
         // receipt survives a failed or unknown attempt and will be revisited.
         let completed = self
@@ -1811,6 +1808,7 @@ impl Journal {
         database: Database,
         snapshot: Arc<Snapshot>,
         mut applied: bool,
+        writes: Arc<ReceiptWrites>,
     ) -> bool {
         let request_id = snapshot.request_id;
         let receipt_id = snapshot.receipt_id;
@@ -1869,7 +1867,7 @@ impl Journal {
                                     }
                                 })
                         } else {
-                            match database.mark_pending_proxy_settlement_unknown(claim).await {
+                            match writes.mark_unknown(&database, claim).await {
                                 Ok(()) => {
                                     reconcile = true;
                                     if let Some(entry) = self
@@ -1878,7 +1876,6 @@ impl Journal {
                                         .unwrap_or_else(|error| error.into_inner())
                                         .get_mut(&receipt_id)
                                     {
-                                        entry.unknown_annotated = true;
                                         entry.reconcile = true;
                                         entry.activity = None;
                                     }
@@ -2036,13 +2033,7 @@ impl Journal {
                 false
             }
         };
-        let operational_acknowledged = snapshot.claim.is_none()
-            || self
-                .pending
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&receipt_id)
-                .is_some_and(|entry| entry.operational_acknowledged);
+        let operational_acknowledged = snapshot.claim.is_none() || writes.operational.initialized();
         #[cfg(test)]
         if applied && operational_acknowledged {
             let _retirement = self.retirement_gate.acquire().await.unwrap();
@@ -2120,7 +2111,7 @@ impl Journal {
                 && conversation_complete
                 && pending.get(&receipt_id).is_some_and(|entry| {
                     entry.recovered
-                        && entry.unknown_annotated
+                        && entry.writes.unknown.initialized()
                         && entry.snapshot.claim.is_some()
                         && entry.snapshot.financial_ack.is_none()
                         && entry.snapshot.financial_evidence_unavailable()

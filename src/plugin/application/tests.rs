@@ -10,6 +10,18 @@ use wit_parser::Resolve;
 
 const PROVIDER: &str = "example-oauth-http";
 
+#[test]
+fn published_snapshot_does_not_embed_the_revision_loader() {
+    fn frame<'a, F: std::future::Future>(
+        _: impl FnOnce(&'a Arc<ApplicationPlugins>) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let warm = frame(ApplicationPlugins::request_snapshot);
+    let cold = frame(ApplicationPlugins::cold_request_snapshot);
+    assert!(warm < cold, "snapshot: {warm} bytes; loader: {cold}");
+}
+
 pub(super) fn write_inventory(root: &std::path::Path, second: bool) {
     let package = root.join("example-policy-rewrite");
     std::fs::create_dir_all(&package).unwrap();
@@ -1344,8 +1356,20 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
     let manifest = json!({
         "id": "codex-refresh-fixture", "version": "1.0.0", "wit_version": "0.2.0",
         "wasm": null,
-        "contributions": {"managed_oauth_refresh": [ManagedOAuthRefreshRecipe::legacy_codex()]}
+        "contributions": {
+            "managed_oauth_refresh": [ManagedOAuthRefreshRecipe::legacy_codex()],
+            "provider_forward": {
+                "provider_id": PROVIDER_DRIVER, "api_version": "provider-forward-v1",
+                "method": "post", "decision": "forward", "path": "host", "headers": {}
+            },
+            "model_catalog_refresh": {
+                "provider_id": PROVIDER_DRIVER, "api_version": "model-catalog-refresh-v1"
+            }
+        }
     });
+    let mut invalid = manifest.clone();
+    invalid["contributions"]["model_catalog_refresh"]["provider_id"] = json!("other-driver");
+    assert!(crate::plugin::parse_plugin_manifest(&serde_json::to_vec(&invalid).unwrap()).is_err());
     std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let provenance_path = package.join(".mtc-oci-install.json");
     let package_digest = format!("sha256:{}", "a".repeat(64));
@@ -1379,8 +1403,13 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
         .request_snapshot()
         .await
         .unwrap()
-        .expect("cold pin must load a published refresh-only package");
+        .expect("cold pin must load a published provider package");
     let native_catalog = ProviderCatalog::builtins();
+    assert!(native_catalog.catalog_refresh_drivers().is_empty());
+    assert_eq!(
+        snapshot.providers.catalog_refresh_drivers(),
+        &[PROVIDER_DRIVER.to_owned()].into()
+    );
     assert_eq!(
         snapshot.providers.get(PROVIDER_DRIVER).unwrap().source,
         "builtin"

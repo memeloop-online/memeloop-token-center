@@ -3239,16 +3239,6 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
                 .await?;
             return Ok(true);
         };
-        if project_aggregates {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO usage_daily_aggregates (key_id, day_bucket, model, status_class, error_code, requests, input_tokens, output_tokens, cost_micros) SELECT key_id, created_at / 86400000, model, CASE WHEN status_code >= 200 AND status_code < 400 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END FROM request_records WHERE id = $1 AND created_at = $2{partition} ON CONFLICT(key_id, day_bucket, model, status_class, error_code) DO UPDATE SET requests = usage_daily_aggregates.requests + 1, input_tokens = usage_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = usage_daily_aggregates.output_tokens + excluded.output_tokens, cost_micros = usage_daily_aggregates.cost_micros + excluded.cost_micros",
-        )))
-        .persistent(!postgres)
-        .bind(&request_id)
-        .bind(created_at)
-        .execute(&mut **tx)
-        .await?;
-        }
         let fact_inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model, protocol, status_class, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, cost_micros, session_id) SELECT id, tenant_id, key_id, created_at, model, protocol, CASE WHEN status_code BETWEEN 200 AND 399 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), COALESCE(upstream_account_id, ''), COALESCE(model_route_id, ''), COALESCE(duration_ms, 0), input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, billed_units, billing_unit, service_tier, currency, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END, COALESCE(conversation_cluster_id, 'unlinked:' || key_id) FROM request_records WHERE id = $1 AND created_at = $2{partition} AND completed_at IS NOT NULL AND status_code IS NOT NULL ON CONFLICT(request_id) DO NOTHING",
     )))
@@ -3259,6 +3249,45 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
     .await?
     .rows_affected()
         == 1;
+        // As in the deferred writer, history needs the private fact but not
+        // the shared rollups. Finish all egress and event reads before taking
+        // hot daily/session row locks. Publication still follows the rollups.
+        let pending_started =
+            prepare_pending_started_in_transaction(tx, &request_id, started_marker).await?;
+        super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
+            .await?;
+        let draft_cursor = crate::db::RequestEventCursor {
+            event_id: Uuid::nil().to_string(),
+            event_at: completed_at,
+        };
+        let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $3 AND created_at = $4{partition}"#,
+    )))
+    .persistent(!postgres)
+    .bind(&draft_cursor.event_id)
+    .bind(draft_cursor.event_at)
+    .bind(&request_id)
+    .bind(created_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+        let prepared = match draft_row.as_ref() {
+            Some(row) => Some(
+                crate::db::history_immutable_outbox::EventDraft::from_row(row)?
+                    .prepare(tx)
+                    .await?,
+            ),
+            None => None,
+        };
+        if project_aggregates {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO usage_daily_aggregates (key_id, day_bucket, model, status_class, error_code, requests, input_tokens, output_tokens, cost_micros) SELECT key_id, created_at / 86400000, model, CASE WHEN status_code >= 200 AND status_code < 400 AND COALESCE(error_code, '') = '' THEN 'success' ELSE 'failure' END, COALESCE(error_code, ''), 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, CASE WHEN ((status_code < 200 OR status_code >= 400) OR COALESCE(error_code, '') <> '') AND COALESCE(usage_basis, '') <> 'provider_reported' THEN 0 ELSE cost_micros END FROM request_records WHERE id = $1 AND created_at = $2{partition} ON CONFLICT(key_id, day_bucket, model, status_class, error_code) DO UPDATE SET requests = usage_daily_aggregates.requests + 1, input_tokens = usage_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = usage_daily_aggregates.output_tokens + excluded.output_tokens, cost_micros = usage_daily_aggregates.cost_micros + excluded.cost_micros",
+        )))
+        .persistent(!postgres)
+        .bind(&request_id)
+        .bind(created_at)
+        .execute(&mut **tx)
+        .await?;
+        }
         if fact_inserted && project_aggregates {
             sqlx::query(
             "INSERT INTO request_daily_aggregates (tenant_id, key_id, day_bucket, model, protocol, status_class, error_code, upstream_account_id, model_route_id, service_tier, currency, requests, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, cache_eligible_requests, cache_unknown_requests, cache_reported_read_tokens, cache_reported_requests, duration_count, duration_sum_ms, cost_micros) SELECT tenant_id, key_id, created_at / 86400000, model, protocol, status_class, error_code, upstream_account_id, model_route_id, service_tier, currency, 1, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE input_tokens END, CASE WHEN protocol = 'audio-transcription' THEN 0 ELSE output_tokens END, cached_input_tokens, cache_write_tokens, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN cache_known_read_tokens ELSE 0 END, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN cache_known_input_tokens ELSE 0 END, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN 1 ELSE 0 END, CASE WHEN cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL THEN 0 ELSE 1 END, COALESCE(cache_known_read_tokens, 0), CASE WHEN cache_known_read_tokens IS NOT NULL THEN 1 ELSE 0 END, 1, duration_ms, cost_micros FROM request_stats_facts WHERE request_id = $1 ON CONFLICT(tenant_id, key_id, day_bucket, model, protocol, status_class, error_code, upstream_account_id, model_route_id, service_tier, currency) DO UPDATE SET requests = request_daily_aggregates.requests + 1, input_tokens = request_daily_aggregates.input_tokens + excluded.input_tokens, output_tokens = request_daily_aggregates.output_tokens + excluded.output_tokens, cached_input_tokens = request_daily_aggregates.cached_input_tokens + excluded.cached_input_tokens, cache_write_tokens = request_daily_aggregates.cache_write_tokens + excluded.cache_write_tokens, cache_known_read_tokens = request_daily_aggregates.cache_known_read_tokens + excluded.cache_known_read_tokens, cache_known_input_tokens = request_daily_aggregates.cache_known_input_tokens + excluded.cache_known_input_tokens, cache_eligible_requests = request_daily_aggregates.cache_eligible_requests + excluded.cache_eligible_requests, cache_unknown_requests = COALESCE(request_daily_aggregates.cache_unknown_requests, request_daily_aggregates.requests) + excluded.cache_unknown_requests, cache_reported_read_tokens = request_daily_aggregates.cache_reported_read_tokens + excluded.cache_reported_read_tokens, cache_reported_requests = request_daily_aggregates.cache_reported_requests + excluded.cache_reported_requests, duration_count = request_daily_aggregates.duration_count + excluded.duration_count, duration_sum_ms = request_daily_aggregates.duration_sum_ms + excluded.duration_sum_ms, cost_micros = request_daily_aggregates.cost_micros + excluded.cost_micros",
@@ -3307,32 +3336,6 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
                     .await?;
             }
         }
-        let pending_started =
-            prepare_pending_started_in_transaction(tx, &request_id, started_marker).await?;
-        super::super::history_immutable_outbox::capture_native_in_transaction(tx, &request_id)
-            .await?;
-        let draft_cursor = crate::db::RequestEventCursor {
-            event_id: Uuid::nil().to_string(),
-            event_at: completed_at,
-        };
-        let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $3 AND created_at = $4{partition}"#,
-    )))
-    .persistent(!postgres)
-    .bind(&draft_cursor.event_id)
-    .bind(draft_cursor.event_at)
-    .bind(&request_id)
-    .bind(created_at)
-    .fetch_optional(&mut **tx)
-    .await?;
-        let prepared = match draft_row.as_ref() {
-            Some(row) => Some(
-                crate::db::history_immutable_outbox::EventDraft::from_row(row)?
-                    .prepare(tx)
-                    .await?,
-            ),
-            None => None,
-        };
         if defer_finished_event {
             use crate::db::history_immutable_outbox::{
                 FrozenOperationalEvents, TerminalEventAuthority,

@@ -1,5 +1,68 @@
 use super::*;
 
+#[tokio::test]
+async fn routing_queue_does_not_embed_the_billing_transaction() {
+    fn billing_frame<'a, F: std::future::Future>(
+        _: impl FnOnce(&'a crate::db::Database, StartProxyRequest<'a>) -> F,
+    ) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let billing = billing_frame(|db, input| {
+        db.start_proxy_forwarding_admission(
+            input,
+            None,
+            None,
+            crate::db::AdmissionOwner::Initialize(None),
+        )
+    });
+    let (mut state, _directory) = crate::api::tests::test_state().await;
+    let context = proxy_diagnostics::Context::new();
+    let mut cancellation = lifecycle::CancellationGuard::default();
+    let memory = state.proxy_memory_budget.reservation();
+    let permit = state.proxy_lifecycles.start();
+    let routing = route_parsed_request(
+        &mut state,
+        HeaderMap::new(),
+        Bytes::new(),
+        Protocol::OpenAiResponses,
+        AuthenticatedKey {
+            key_id: Uuid::nil(),
+            tenant_id: Uuid::nil(),
+            principal_id: Uuid::nil(),
+            account_id: Uuid::nil(),
+            alias: "test".into(),
+            currency: "USD".into(),
+            credential_generation: 0,
+            policy: KeyPolicy::default(),
+        },
+        None,
+        None,
+        memory,
+        None,
+        &mut cancellation,
+        permit,
+        Value::Null,
+        0,
+        proxy_diagnostics::Phase::new(context, "route_preparation"),
+        context,
+        Default::default(),
+        "test".into(),
+        false,
+        RouteSelectionOptions {
+            request_endpoint: None,
+            upstream_account_hint: None,
+            avoid_route_account: None,
+            selection_seed: context.request_id,
+        },
+        Vec::new(),
+    );
+    let queued = std::mem::size_of_val(&routing);
+    assert!(
+        queued < billing,
+        "routing: {queued} bytes; billing: {billing}"
+    );
+}
+
 #[test]
 fn large_unpinned_traffic_input_moves_while_pinned_envelopes_stay_independent() {
     let request = json!({"model":"test","input":"x".repeat(8 * 1024 * 1024)});

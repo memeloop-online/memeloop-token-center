@@ -211,6 +211,16 @@
             }
           }
         },
+        "model_catalog_refresh": {
+          "description": "Schedule host-owned catalog discovery for all active accounts of the package's declared provider.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["provider_id", "api_version"],
+          "properties": {
+            "provider_id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9-]+$" },
+            "api_version": { "const": "model-catalog-refresh-v1" }
+          }
+        },
         "provider_forward": {
           "description": "Host forwarding metadata for an explicitly bound account. The package receives no credentials or body.",
           "type": "object",

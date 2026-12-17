@@ -46,8 +46,10 @@ test('real ProvidersPage propagates saved-account read failure without conflatin
     });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?full-page`);
     await page.locator('.create-journey [data-workspace-toggle]').click();
-    await page.getByRole('button', { name: '账户授权', exact: true }).click();
-    await page.getByRole('button', { name: '开始登录', exact: true }).click();
+    const startLogin = page.locator('.create-journey').getByRole('button', { name: '开始登录', exact: true });
+    await startLogin.waitFor();
+    assert.equal(await page.getByRole('button', { name: '账户授权', exact: true }).count(), 0, 'an OAuth-only catalog opens its only method directly');
+    await startLogin.click();
     await page.getByLabel('完整回调地址', { exact: true }).fill('http://localhost/cb?code=fixture&state=fixture');
     await page.getByRole('button', { name: '完成授权', exact: true }).click();
     const readFailure = page.getByText('账号已保存。重新读取账号列表即可查看。', { exact: true });

@@ -149,7 +149,7 @@ fn classified_body_rejection(rejection: crate::gateway_body::GatewayBodyRejectio
 }
 
 pub(super) async fn authenticate_gateway_before_body(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Result<Response, AppError> {

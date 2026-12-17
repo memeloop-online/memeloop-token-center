@@ -22,7 +22,7 @@ pub(in crate::api::proxy) struct PreparedProxyRoute {
 pub(in crate::api::proxy) struct PlannedProxyRoute {
     pub(super) request_workspace: Option<crate::gateway_body::memory::RequestRouteWorkspace>,
     pub(in crate::api::proxy) route: ResolvedUpstream,
-    pub(super) forwarded_json: Value,
+    pub(super) forwarded_json: std::sync::Arc<Value>,
     pub(in crate::api::proxy) output_token_ceiling: i64,
     pub(in crate::api::proxy) output_token_limit: Option<i64>,
     pub(super) upstream_stream: bool,
@@ -87,7 +87,7 @@ pub(in crate::api::proxy) struct ProxyRequestContext<'a> {
     pub(in crate::api::proxy) model: &'a str,
     pub(in crate::api::proxy) protocol: Protocol,
     pub(in crate::api::proxy) request_id: Uuid,
-    pub(in crate::api::proxy) request_json: &'a Value,
+    pub(in crate::api::proxy) request_json: &'a std::sync::Arc<Value>,
     pub(in crate::api::proxy) request_memory:
         Option<&'a std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
     /// Computed once after policy rewriting: official Codex client plus an

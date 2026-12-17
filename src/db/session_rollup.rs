@@ -29,7 +29,7 @@ pub(crate) async fn add_request_fact_to_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
     direction: i64,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     lock_request_stats_writer_in_transaction(tx).await?;
     add_request_fact_to_session_rollup_with_stats_gate_held(tx, request_id, direction).await
 }
@@ -39,7 +39,7 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
     direction: i64,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         r#"INSERT INTO session_usage_totals (
                tenant_id, key_id, session_id, currency, last_activity_at,
@@ -125,11 +125,13 @@ pub(crate) enum SessionProjection {
     RequiresRebuild,
 }
 
+// Preserve SQLSTATE through the entire delta (including savepoint recovery).
+// Only the transaction owner can confirm rollback and authorize a retry.
 pub(crate) async fn reclassify_request_session_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
     allow_rebuild: bool,
-) -> Result<SessionProjection, AppError> {
+) -> Result<SessionProjection, sqlx::Error> {
     lock_request_stats_writer_in_transaction(tx).await?;
     let request_id = request_id.to_string();
     let row = sqlx::query(
@@ -246,7 +248,7 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     delta: &RequestSessionDelta,
     allow_rebuild: bool,
-) -> Result<SessionProjection, AppError> {
+) -> Result<SessionProjection, sqlx::Error> {
     // Unlinked sessions contain request and generation contributions. Subtract only
     // this request's CAS-owned delta; generation rows and buckets remain unchanged.
     sqlx::query("SAVEPOINT session_usage_delta")
@@ -412,7 +414,7 @@ async fn rollback_session_delta_and_rebuild(
     tx: &mut Transaction<'_, Any>,
     delta: &RequestSessionDelta,
     allow_rebuild: bool,
-) -> Result<SessionProjection, AppError> {
+) -> Result<SessionProjection, sqlx::Error> {
     // Keep the earlier membership CAS, but release every aggregate lock and
     // partial subtraction before restarting at totals.
     sqlx::query("ROLLBACK TO SAVEPOINT session_usage_delta")
@@ -453,7 +455,7 @@ pub(crate) async fn rebuild_request_session_rollup_in_transaction(
     tenant_id: &str,
     key_id: &str,
     session_id: &str,
-) -> Result<(), AppError> {
+) -> Result<(), sqlx::Error> {
     lock_request_stats_writer_in_transaction(tx).await?;
     // Finish each aggregate table before acquiring locks in the next one.
     // Deleting all tables first inverts this order when totals are reinserted.

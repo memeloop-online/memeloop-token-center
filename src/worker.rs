@@ -30,10 +30,10 @@ const ARCHIVE_QUEUE_CLEANUP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const GENERATION_INTERVAL: Duration = Duration::from_millis(500);
 pub(crate) const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
-const CODEX_MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
 const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
-const CODEX_MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
+const MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
 
 fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
     let default = if dedicated { 4 } else { 32 };
@@ -350,6 +350,9 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     let oauth_blocking = blocking_tasks.clone();
     let service_data_blocking = blocking_tasks.clone();
     let background_action_blocking = blocking_tasks.clone();
+    let catalog_blocking = blocking_tasks.clone();
+    // Rotate even past pre-lease failures, which have no last_attempt_at.
+    let catalog_after = Mutex::new(None);
     let worker_id = format!("worker-{}", Uuid::now_v7());
     let metered_owner = Uuid::now_v7();
     let reaper_owner = ArchiveStagingLeaseOwner::new(format!("archive-reaper-{}", Uuid::now_v7()))
@@ -741,29 +744,59 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     periodic!(
-        "codex_model_catalog",
-        CODEX_MODEL_CATALOG_INTERVAL,
+        "model_catalog",
+        MODEL_CATALOG_INTERVAL,
         async |state: &AppState, shutdown: &watch::Receiver<bool>| {
+            let pinned = match state.clone().pin_application_plugins().await {
+                Ok(pinned) => pinned,
+                Err(error) => {
+                    tracing::warn!(%error, "worker could not pin catalog refresh providers");
+                    return;
+                }
+            };
             let now = crate::db::unix_millis();
-            match state
+            if !pinned
+                .config
+                .required_model_catalog_drivers
+                .is_subset(pinned.providers.catalog_refresh_drivers())
+            {
+                tracing::error!("required model catalog refresh grant is missing");
+            } else if pinned.providers.catalog_refresh_drivers().is_empty() {
+                tracing::warn!(
+                    "scheduled model catalog refresh is inactive: no verified provider grant"
+                );
+            }
+            let after = *catalog_after.lock().unwrap_or_else(|e| e.into_inner());
+            let retry_before = now.saturating_sub(MODEL_CATALOG_RETRY_MILLIS);
+            match pinned
                 .db
-                .list_codex_model_catalog_refresh_candidates(
-                    now.saturating_sub(CODEX_MODEL_CATALOG_RETRY_MILLIS),
+                .list_model_catalog_refresh_candidates(
+                    pinned.providers.catalog_refresh_drivers(),
+                    after,
+                    retry_before,
                     now,
                     20,
                 )
                 .await
             {
                 Ok(accounts) => {
+                    *catalog_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                        accounts.last().copied();
                     for account_id in accounts {
                         if *shutdown.borrow() {
                             break;
                         }
-                        api::sync_upstream_models_after_refresh(state, account_id, None).await;
+                        api::sync_scheduled_account_models(
+                            &pinned,
+                            account_id,
+                            retry_before,
+                            &catalog_blocking,
+                        )
+                        .await;
                     }
                 }
                 Err(error) => {
-                    tracing::error!(%error, "worker failed to list Codex model catalog refresh candidates");
+                    tracing::error!(%error, "worker failed to list model catalog refresh candidates");
                 }
             }
         }

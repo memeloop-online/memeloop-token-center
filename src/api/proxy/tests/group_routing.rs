@@ -926,7 +926,9 @@ async fn stale_refresh_enters_group_policy_with_current_snapshot_and_one_budget(
         .execute(&pool)
         .await
         .unwrap();
-    let request = json!({"model": fixture.model, "messages":[{"role":"user","content":"group snapshot contract"}], "stream":false});
+    let request = std::sync::Arc::new(
+        json!({"model": fixture.model, "messages":[{"role":"user","content":"group snapshot contract"}], "stream":false}),
+    );
     let mut used = false;
     let mut plan = prepare_authorized_proxy_routes(AuthorizedProxyRoutesInput {
         request: ProxyRequestContext {

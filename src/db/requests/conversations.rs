@@ -1880,9 +1880,7 @@ impl Database {
                 && hints
                     .session_id
                     .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty())
-                && hints.turn_id.is_none()
-                && hints.parent_turn_id.is_none();
+                    .is_some_and(|id| !id.trim().is_empty());
             (snapshot, paths, independent)
         };
 
@@ -2158,6 +2156,10 @@ impl Database {
                     continue;
                 }
                 Err(ConversationContentError::WriterBusy(reason)) => *reason,
+                Err(error) => match error.retryable_sqlstate() {
+                    Some(sqlstate) => sqlstate,
+                    None => break (transaction, result),
+                },
                 Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
                 _ => break (transaction, result),
             };
@@ -2439,19 +2441,21 @@ impl Database {
 
         let principal_id = key.principal_id.to_string();
         let key_id = key.key_id.to_string();
-        lock_conversation_references_in_transaction(
-            transaction,
-            self.backend,
-            &tenant_id,
-            &principal_id,
-            &key_id,
-            &[
-                hints.parent_turn_id.as_deref(),
-                hints.turn_id.as_deref(),
-                upstream_response_id,
-            ],
-        )
-        .await?;
+        if !independent {
+            lock_conversation_references_in_transaction(
+                transaction,
+                self.backend,
+                &tenant_id,
+                &principal_id,
+                &key_id,
+                &[
+                    hints.parent_turn_id.as_deref(),
+                    hints.turn_id.as_deref(),
+                    upstream_response_id,
+                ],
+            )
+            .await?;
+        }
         let candidates = fetch_conversation_candidates(
             transaction,
             &tenant_id,
@@ -2553,6 +2557,11 @@ impl Database {
                 hints.turn_id.is_some() && hints.turn_id.as_deref() == candidate_turn.as_deref();
             let explicit_match = hints.session_id.is_some()
                 && hints.session_id.as_deref() == candidate_session.as_deref();
+            if independent && (direct_parent || same_turn) && !explicit_match {
+                // A reference can select a different explicit session. We
+                // only locked the incoming session, never the other one.
+                return Err(ConversationContentError::RequiresRebuild);
+            }
             // Settlement can finish after a later request has already settled.
             // Native session ancestry follows admission time, not that async
             // completion order. Imports retain their supplied observation time.
@@ -2678,6 +2687,11 @@ impl Database {
                 .as_ref()
                 .is_some_and(|selection| selection.direct_parent)
         });
+        if independent && unresolved_parent_reference.is_some() {
+            // Only an exclusive transaction may create a reconciliation duty.
+            // This also fences shared writers from racing a late parent.
+            return Err(ConversationContentError::RequiresRebuild);
+        }
         let cluster_id = if let Some(existing) = &existing_identity {
             parse_uuid(existing.try_get("cluster_id")?)?
         } else if let Some(selection) = &selected {
@@ -2856,7 +2870,7 @@ impl Database {
                 return Err(ConversationContentError::RequiresRebuild);
             }
         }
-        if let Some(turn_id) = hints.turn_id.as_deref() {
+        if !independent && let Some(turn_id) = hints.turn_id.as_deref() {
             reconcile_unresolved_explicit_parents_in_transaction(
                 transaction,
                 self.backend,
@@ -3308,6 +3322,13 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     Ok(ArchiveWriteOutcome::Projected)
 }
 
+fn ordered_references<'a>(references: &[Option<&'a str>]) -> Vec<&'a str> {
+    let mut references = references.iter().copied().flatten().collect::<Vec<_>>();
+    references.sort_unstable();
+    references.dedup();
+    references
+}
+
 async fn lock_conversation_references_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     backend: DatabaseBackend,
@@ -3317,13 +3338,7 @@ async fn lock_conversation_references_in_transaction(
     references: &[Option<&str>],
 ) -> Result<(), AppError> {
     if matches!(backend, DatabaseBackend::PostgreSql) {
-        let mut references = references
-            .iter()
-            .filter_map(|value| *value)
-            .collect::<Vec<_>>();
-        references.sort_unstable();
-        references.dedup();
-        for reference in references {
+        for reference in ordered_references(references) {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, $2))")
                 .bind(format!("{tenant_id}:{principal_id}:{key_id}:{reference}"))
                 .bind(CONVERSATION_REFERENCE_LOCK_SEED)
