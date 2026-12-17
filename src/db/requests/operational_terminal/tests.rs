@@ -786,6 +786,63 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
 }
 
 #[tokio::test]
+async fn concurrent_delivery_and_journal_share_one_operational_owner_acquisition() {
+    use crate::proxy_lifecycle::pending_terminal::{Journal, Snapshot};
+
+    let f = Fixture::sqlite().await;
+    let db = &f.database;
+    // SQLite implements the same owner CAS with a no-op UPDATE. Count that
+    // acquisition, not inserts: even duplicate transactions insert only once.
+    sqlx::raw_sql(
+        "CREATE TABLE owner_acquisitions (id TEXT NOT NULL);
+         CREATE TRIGGER count_owner_acquisitions AFTER UPDATE OF completed_at ON request_records
+         WHEN OLD.completed_at IS NULL AND NEW.completed_at IS NULL
+         BEGIN INSERT INTO owner_acquisitions VALUES (NEW.id); END;",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let journal = Journal::new(
+        f.directory.as_ref().unwrap().path().join("receipts"),
+        db.clone(),
+    );
+    let hold = journal.hold_writer_for_test().await;
+    journal.register_claim(f.claim.clone());
+    journal.submit_with_preparation(
+        Snapshot::capture(
+            f.financial(),
+            ProxyRequestUpstreamAttribution::KeepSelected,
+            None,
+            false,
+            "buffered_response_ready",
+        ),
+        (),
+        None,
+        async { None },
+    );
+    let id = f.claim.request_id;
+    tokio::try_join!(
+        journal.record_operational_observation(db, id),
+        journal.record_operational_observation(db, id),
+    )
+    .unwrap();
+    let acquisitions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM owner_acquisitions WHERE id=$1")
+            .bind(id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(acquisitions, 1);
+    f.assert_unsettled().await;
+    drop(hold);
+    tokio::time::timeout(std::time::Duration::from_secs(10), journal.drain())
+        .await
+        .expect("finance must proceed after the shared runtime ACK");
+    journal.stop_for_test().await;
+    f.close().await;
+}
+
+#[tokio::test]
 async fn sqlite_operational_cached_usage_is_unchanged_by_financial_fact_write() {
     for denominator in [Some(8), None] {
         operational_cached_usage_section_contract(Fixture::sqlite().await, denominator).await;

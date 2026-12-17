@@ -2818,8 +2818,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
         .is_err()
     );
     let mut fresh = Fixture::new(database_url, true).await;
-    // Both tasks use exactly the same backing objects, without delaying any
-    // reads belonging to the fresh request.
+    // Both tasks use exactly the same backing objects.
     fresh.state.archive = historical.state.archive.clone();
     fresh.state.db = fresh
         .state
@@ -2836,7 +2835,10 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     .execute(&fresh.state.db.pool)
     .await
     .unwrap();
+    let financial_events = fresh.projected_event_ids().await;
+    assert_eq!(financial_events.len(), 1);
     let gate = Database::gate_coverage_read_for_test(historical.request_id);
+    let fresh_gate = Database::gate_coverage_read_for_test(fresh.request_id);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(crate::worker::run_until_shutdown(
         fresh.state.clone(),
@@ -2847,19 +2849,87 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
         gate: gate.clone(),
         worker: worker.abort_handle(),
     };
+    let _fresh_cleanup = CoverageWorkerGuard {
+        request: fresh.request_id,
+        gate: fresh_gate.clone(),
+        worker: worker.abort_handle(),
+    };
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
         .await
         .expect("the real worker must enter historical manifest recovery");
+    tokio::time::timeout(std::time::Duration::from_secs(10), fresh_gate.0.notified())
+        .await
+        .expect("a fresh archive must start during historical recovery");
+    // Test exclusivity while the worker actually owns the raw read. A later
+    // rolled-back stats/cursor conflict can release this lease and allow a retry.
+    let live_claim = || async {
+        sqlx::query_as::<_, (String, i64)>(
+            "SELECT terminal_lease_owner, attempts FROM conversation_projection_outbox
+             WHERE request_id=$1 AND projected_at IS NULL AND terminal_lease_expires_at>$2",
+        )
+        .bind(fresh.request_id.to_string())
+        .bind(unix_millis())
+        .fetch_one(&fresh.state.db.pool)
+        .await
+        .unwrap()
+    };
+    let first = live_claim().await;
+    assert_eq!(first.1, 1, "one archive owner must claim the fresh body");
+    let competitor = fresh
+        .state
+        .db
+        .claim_conversation_archive_tasks(Uuid::now_v7(), 32)
+        .await
+        .unwrap();
+    assert!(
+        competitor
+            .iter()
+            .all(|task| task.request_id != fresh.request_id),
+        "a competing worker must not claim a live raw read"
+    );
+    assert_eq!(live_claim().await, first, "the live owner must not change");
+
+    // This body has no declared session, so its write needs the exclusive
+    // stats gate. Force a real rollback and observe the released lease before
+    // letting the next claim succeed, rather than inferring overlap from attempts.
+    let mut online = fresh.state.db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    fresh_gate.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            let projected: Option<i64> = sqlx::query_scalar(
-                "SELECT projected_at FROM conversation_projection_outbox WHERE request_id=$1",
+            let deferred: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM conversation_projection_outbox
+                 WHERE request_id=$1 AND projected_at IS NULL AND terminal_lease_owner IS NULL
+                   AND terminal_lease_expires_at>$2 AND lease_owner='terminal-v118'",
+            )
+            .bind(fresh.request_id.to_string())
+            .bind(unix_millis())
+            .fetch_one(&fresh.state.db.pool)
+            .await
+            .unwrap();
+            if deferred == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the busy stats gate must release ownership and schedule a retry");
+    assert_eq!(fresh.projected_event_ids().await, financial_events);
+    online.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (projected, attempts): (Option<i64>, i64) = sqlx::query_as(
+                "SELECT projected_at, attempts FROM conversation_projection_outbox WHERE request_id=$1",
             )
             .bind(fresh.request_id.to_string())
             .fetch_one(&fresh.state.db.pool)
             .await
             .unwrap();
             if projected.is_some() {
+                assert!(attempts > first.1, "the released owner cannot commit");
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2867,14 +2937,13 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     })
     .await
     .expect("eligible body must complete while historical GET is blocked");
-    let attempts: i64 = sqlx::query_scalar(
-        "SELECT attempts FROM conversation_projection_outbox WHERE request_id=$1",
-    )
-    .bind(fresh.request_id.to_string())
-    .fetch_one(&fresh.state.db.pool)
-    .await
-    .unwrap();
-    assert_eq!(attempts, 1, "one archive owner must claim the fresh body");
+    let completed_events = fresh.projected_event_ids().await;
+    assert!(completed_events.contains(&financial_events[0]));
+    assert_eq!(
+        completed_events.len(),
+        financial_events.len() + 1,
+        "only one semantic archive write may commit, including after a retry"
+    );
     gate.1.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
@@ -3799,6 +3868,11 @@ mod rebuild_partition_tests;
 
 #[tokio::test]
 async fn postgres_independent_body_completes_alongside_online_writers() {
+    independent_body_with_references(false).await;
+    independent_body_with_references(true).await;
+}
+
+async fn independent_body_with_references(with_parent: bool) {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;
     let fixture = Fixture::new(isolated.url().to_owned(), false).await;
@@ -3806,6 +3880,9 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     let request = fixture.request_id.to_string();
     let hints = ConversationHints {
         session_id: Some("independent-body".into()),
+        turn_id: with_parent.then(|| "current-turn".into()),
+        parent_turn_id: with_parent.then(|| "prior-turn".into()),
+        branch_id: with_parent.then(|| "current-branch".into()),
         ..Default::default()
     };
     sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='resp-independent' WHERE request_id=$2")
@@ -3837,6 +3914,13 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         .unwrap();
     assert!(body.nodes.len() > 1);
     let prefix = archived_session_snapshot(&body.atoms[..1], &body.nodes[..1]);
+    let prior_request = Uuid::now_v7();
+    let prior_hints = ConversationHints {
+        session_id: hints.session_id.clone(),
+        turn_id: hints.parent_turn_id.clone(),
+        branch_id: with_parent.then(|| "prior-branch".into()),
+        ..Default::default()
+    };
     let mut seed = db.pool.begin().await.unwrap();
     lock_request_stats_rebuild_in_transaction(&mut seed)
         .await
@@ -3854,9 +3938,9 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         &mut seed,
         ConversationObservationInput {
             key: &fixture.key,
-            request_id: Uuid::now_v7(),
+            request_id: prior_request,
             request_json: &serde_json::json!({}),
-            hints: &hints,
+            hints: &prior_hints,
             client_name: None,
             upstream_response_id: None,
             observed_at: 1,
@@ -3872,16 +3956,22 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
         .await
         .unwrap();
     let owner = fixture.claim().await;
-    let mut pending_parent = db.pool.begin().await.unwrap();
-    sqlx::query("INSERT INTO conversation_unresolved_explicit_parents (child_observation_id,tenant_id,principal_id,key_id,parent_reference,subagent,created_at) SELECT o.id,p.tenant_id,p.principal_id,p.key_id,'resp-independent',0,p.observed_at FROM conversation_projection_outbox p JOIN conversation_observations o USING(request_id) WHERE p.request_id=$1")
-        .bind(&request).execute(&mut *pending_parent).await.unwrap();
-    assert!(
-        !independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
-            .await
-            .unwrap(),
-        "resolving a parent must use the exclusive transaction"
-    );
-    pending_parent.rollback().await.unwrap();
+    for reference in [Some("resp-independent"), hints.turn_id.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let mut pending_parent = db.pool.begin().await.unwrap();
+        let inserted = sqlx::query("INSERT INTO conversation_unresolved_explicit_parents (child_observation_id,tenant_id,principal_id,key_id,parent_reference,subagent,created_at) SELECT o.id,p.tenant_id,p.principal_id,p.key_id,$3,0,p.observed_at FROM conversation_projection_outbox p JOIN conversation_observations o ON o.request_id=$2 AND o.key_id=p.key_id WHERE p.request_id=$1")
+            .bind(&request).bind(prior_request.to_string()).bind(reference).execute(&mut *pending_parent).await.unwrap();
+        assert_eq!(inserted.rows_affected(), 1);
+        assert!(
+            !independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
+                .await
+                .unwrap(),
+            "resolving {reference} must use the exclusive transaction"
+        );
+        pending_parent.rollback().await.unwrap();
+    }
     let mut online = db.pool.begin().await.unwrap();
     lock_request_stats_writer_in_transaction(&mut online)
         .await
@@ -3908,6 +3998,28 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
             .await
             .unwrap()
     );
+    for reference in [
+        hints.turn_id.as_deref(),
+        hints.parent_turn_id.as_deref(),
+        Some("resp-independent"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))"
+            )
+            .bind(format!(
+                "{}:{}:{key}:{reference}",
+                fixture.key.tenant_id, fixture.key.principal_id
+            ))
+            .bind(CONVERSATION_REFERENCE_LOCK_SEED)
+            .fetch_one(&mut *online)
+            .await
+            .unwrap()
+        );
+    }
     same_session.rollback().await.unwrap();
     fixture.assert_completed_by(owner, true).await;
     online.rollback().await.unwrap();
@@ -3921,6 +4033,21 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     let edges: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_edges e JOIN conversation_observations o ON o.id=e.to_observation_id WHERE o.request_id=$1")
         .bind(fixture.request_id.to_string()).fetch_one(&db.pool).await.unwrap();
     assert_eq!(edges, 1, "enrichment preserves the semantic prefix edge");
+    if with_parent {
+        let branch: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversation_edges e
+             JOIN conversation_observations parent ON parent.id=e.from_observation_id
+             JOIN conversation_observations child ON child.id=e.to_observation_id
+             WHERE child.request_id=$1 AND parent.request_id=$2 AND parent.cluster_id=child.cluster_id
+             AND child.parent_turn_id=parent.turn_id AND e.relation_kind='branch'",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(prior_request.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(branch, 1);
+    }
     db.pool.close().await;
     isolated.cleanup().await;
 }
@@ -5452,8 +5579,30 @@ async fn exact_request_archive_case(
                   (SELECT 1 FROM conversation_observations o WHERE o.request_id=f.request_id)")
                 .bind(&id).fetch_one(&db.pool).await.unwrap();
             assert!(before > 0);
+            // The sequence survives rollback. Only the first old-session
+            // subtraction encounters a real 55P03 inside session_usage_delta.
+            for statement in [
+                "CREATE TABLE rollup_lock_probe (id integer)",
+                "CREATE SEQUENCE rollup_subtractions",
+                "CREATE FUNCTION contend_on_first_subtraction() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF nextval('rollup_subtractions') = 1 THEN
+                         LOCK TABLE rollup_lock_probe IN ACCESS EXCLUSIVE MODE NOWAIT;
+                     END IF;
+                     RETURN NEW;
+                 END $$",
+                "CREATE TRIGGER contend_on_subtraction BEFORE UPDATE ON session_usage_totals
+                 FOR EACH ROW WHEN (NEW.requests < OLD.requests)
+                 EXECUTE FUNCTION contend_on_first_subtraction()",
+            ] {
+                sqlx::query(statement).execute(&db.pool).await.unwrap();
+            }
             let mut online = db.pool.begin().await.unwrap();
             lock_request_stats_writer_in_transaction(&mut online)
+                .await
+                .unwrap();
+            sqlx::query("LOCK TABLE rollup_lock_probe IN ACCESS SHARE MODE")
+                .execute(&mut *online)
                 .await
                 .unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -5463,6 +5612,15 @@ async fn exact_request_archive_case(
             .await
             .expect("first attachment and replay must coexist with online writers");
             online.rollback().await.unwrap();
+            let subtractions: i64 =
+                sqlx::query_scalar("SELECT last_value FROM rollup_subtractions")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                subtractions, 2,
+                "one rolled-back delta and one successful retry"
+            );
             let session: String = sqlx::query_scalar("SELECT o.cluster_id FROM conversation_observations o
                 JOIN request_stats_facts f USING(request_id) JOIN terminal_projection_outbox t USING(request_id)
                 JOIN request_records r ON r.id=f.request_id WHERE o.request_id=$1
