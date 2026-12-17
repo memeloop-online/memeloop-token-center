@@ -1025,7 +1025,8 @@ impl Database {
         lease_owner: Uuid,
         limit: i64,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
-        self.claim_conversation_archive_tasks_from_turn(lease_owner, limit, 0)
+        // Explicit callers may need to prepare a body before statistics commit.
+        self.claim_conversation_archive_batch(lease_owner, limit, 0, false)
             .await
     }
 
@@ -1035,6 +1036,27 @@ impl Database {
         limit: i64,
         turn: usize,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+        self.claim_conversation_archive_batch(lease_owner, limit, turn, true)
+            .await
+    }
+
+    async fn claim_conversation_archive_batch(
+        &self,
+        lease_owner: Uuid,
+        limit: i64,
+        turn: usize,
+        worker: bool,
+    ) -> Result<Vec<ConversationArchiveTask>, AppError> {
+        // A worker would only roll back at terminal_pending and immediately
+        // reclaim the same body. Filter before LIMIT in every lane, including
+        // overflow. Keep the commit-time check for concurrent terminal writes.
+        let ready = if worker {
+            "AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t
+                WHERE t.request_id = conversation_projection_outbox.request_id
+                  AND t.projected_at IS NULL)"
+        } else {
+            ""
+        };
         let now = unix_millis();
         let expires_at = now.saturating_add(CONVERSATION_ARCHIVE_LEASE_MILLIS);
         let mut transaction = self.begin_write_transaction().await?;
@@ -1075,7 +1097,7 @@ impl Database {
                     attempts = attempts + 1
                  WHERE request_id IN (
                     SELECT request_id FROM conversation_projection_outbox
-                    WHERE projected_at IS NULL AND ({lane})
+                    WHERE projected_at IS NULL AND ({lane}) {ready}
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
                       AND ({primary} OR ({LEGACY_TERMINAL_BODY}))
