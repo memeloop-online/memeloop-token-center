@@ -200,10 +200,10 @@ jobs:
               echo "hit=true" >> "$GITHUB_OUTPUT"
             fi
           fi
+      - name: Use the official database unless the runner provides a mirror
+        run: echo "TRIVY_DB_REPOSITORY=${TRIVY_DB_REPOSITORY:-ghcr.io/aquasecurity/trivy-db:2}" >> "$GITHUB_ENV"
       - name: Reject secrets, high-risk dependency vulnerabilities and infrastructure misconfiguration
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        env:
-          TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
         with:
           version: v0.70.0
           skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
