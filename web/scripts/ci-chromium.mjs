@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { appendFileSync, cpSync, existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export function browserCache(executable, browsers, exists) {
@@ -21,7 +21,18 @@ export async function locate() {
   const core = fileURLToPath(import.meta.resolve('playwright-core/package.json'));
   const { version } = JSON.parse(readFileSync(core, 'utf8'));
   const { browsers } = JSON.parse(readFileSync(join(dirname(core), 'browsers.json'), 'utf8'));
-  const { paths, complete } = browserCache(chromium.executablePath(), browsers, existsSync);
+  const { paths } = browserCache(chromium.executablePath(), browsers, existsSync);
+  const root = process.env.ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE || '/opt/runner-action-archives';
+  // OCI image volumes are read-only and may be mounted noexec.
+  const installed = path => existsSync(join(path, 'INSTALLATION_COMPLETE'));
+  for (const path of paths) {
+    const source = join(root, 'playwright', basename(path));
+    if (!installed(path) && installed(source)) {
+      cpSync(source, path, { recursive: true, verbatimSymlinks: true });
+      console.log(`Restored ${basename(path)} from the runner image`);
+    }
+  }
+  const complete = paths.every(installed);
   appendFileSync(process.env.GITHUB_OUTPUT,
     `version=${version}\ncomplete=${complete}\npaths<<EOF\n${paths.join('\n')}\nEOF\n`);
 }

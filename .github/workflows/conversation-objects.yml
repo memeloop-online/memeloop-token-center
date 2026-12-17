@@ -51,7 +51,18 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
     steps:
+      - name: Fetch the exact source tree for the archive tests
+        id: source
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        run: |
+          archive="$RUNNER_TEMP/source.tar.gz"
+          curl -fsSL --retry 2 --max-time 480 "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" -o "$archive"
+          gzip -d "$archive"
+          test "$(git get-tar-commit-id < "${archive%.gz}")" = "$GITHUB_SHA"
+          tar -xf "${archive%.gz}" --strip-components=1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.source.outcome != 'success'
         with:
           persist-credentials: false
       - uses: ./.github/actions/local-postgres
