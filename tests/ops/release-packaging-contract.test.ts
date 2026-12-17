@@ -154,6 +154,55 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   }
 });
 
+test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
+  const { jobs, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  assert.equal(env?.SIGNED_HOST_CRANE_URL, 'https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz');
+  assert.equal(env?.SIGNED_HOST_CRANE_SHA256, '5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e');
+  type ToolStep = WorkflowStep & { 'continue-on-error'?: boolean };
+  const tools = jobs!['memory-binary']!.steps!.slice(-3) as ToolStep[];
+  assert.deepEqual(tools.map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
+  const [cache, verify, upload] = tools;
+  assert.ok(tools.every(step => step['continue-on-error'] === true));
+  const rustScope = "steps.memory-scope.outputs.rust == 'true'";
+  assert.equal(cache?.if, rustScope);
+  assert.equal(verify?.if, rustScope);
+  assert.equal(upload?.if, `${rustScope} && steps.crane-verify.outcome == 'success'`);
+  assert.equal(cache?.uses, 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830');
+  assert.deepEqual(cache?.with, {
+    path: '${{ runner.temp }}/signed-host-tool/crane.tar.gz',
+    key: 'signed-host-crane-linux-x64-${{ env.SIGNED_HOST_CRANE_SHA256 }}',
+  });
+  const inOrder = (script: string, commands: string[]) => {
+    let offset = 0;
+    for (const command of commands) {
+      const index = script.indexOf(command, offset);
+      assert.ok(index >= 0, `missing or out-of-order command: ${command}`);
+      offset = index + command.length;
+    }
+  };
+  const checksum = 'echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict';
+  inOrder(verify?.run ?? '', [
+    'set -euo pipefail', `! ${checksum}; then`, 'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output "$archive"',
+    'echo "$SIGNED_HOST_CRANE_SHA256  $archive" | sha256sum --check --strict', 'mv -T "$archive" crane.tar.gz',
+  ]);
+  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[a-f0-9]{40}$/);
+  assert.equal(upload?.with?.name, 'signed-host-crane-${{ github.sha }}');
+  assert.equal(upload?.with?.path, cache?.with?.path);
+  assert.equal(upload?.with?.overwrite, true);
+  const { runs } = parse(read('.github/actions/prepare-signed-host/action.yml')) as { runs: { steps: ToolStep[] } };
+  const [download, prepare] = runs.steps;
+  assert.equal(download?.if, "runner.environment == 'self-hosted'");
+  assert.equal(download?.['continue-on-error'], true);
+  assert.match(download?.uses ?? '', /^actions\/download-artifact@[a-f0-9]{40}$/);
+  assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/signed-host-tool' });
+  assert.equal(prepare?.['continue-on-error'], undefined);
+  inOrder(prepare?.run ?? '', [
+    'set -euo pipefail', 'docker pull', 'exit 0', 'cp "$archive" crane.tar.gz', `! ${checksum}; then`,
+    'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
+    'tar -xzf crane.tar.gz crane', './crane config',
+  ]);
+});
+
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
   const action = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02';
   for (const value of [action, `${action} # v4`, './.github/actions/local']) {
@@ -297,7 +346,9 @@ test('release contains only runtime images and no retired migration delivery sur
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
-  for (const step of memoryBinary?.steps?.slice((memoryBinary?.steps?.indexOf(memoryScope!) ?? -1) + 1) ?? []) {
+  const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
+  assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
+  for (const step of scopedSteps.slice(0, -3)) {
     assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
   }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
