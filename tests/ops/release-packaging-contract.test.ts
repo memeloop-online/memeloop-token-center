@@ -154,6 +154,57 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   }
 });
 
+test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
+  const optional = (step: SnapshotStep) => {
+    assert.equal(step['continue-on-error'], true);
+    assert.equal(step['timeout-minutes'], 2);
+  };
+  const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
+  assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
+  assert.equal(checkout?.with?.['fetch-depth'], 0);
+  assert.equal(checkout?.with?.['persist-credentials'], false);
+  assert.equal(pack?.id, 'source-pack');
+  optional(pack!);
+  assert.ok(pack!.run!.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
+  assert.match(pack!.run!, /git ls-files --stage.*160000/);
+  assert.match(pack!.run!, /git rev-parse HEAD 'HEAD\^\{tree\}'\s+git ls-tree -r -t --format='%\(objectname\)' HEAD\s+\} \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
+  assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
+  optional(upload!);
+  assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
+  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[0-9a-f]{40}$/);
+  assert.equal(upload?.with?.name, 'ci-source-${{ github.sha }}');
+  assert.equal(upload?.with?.path, '${{ runner.temp }}/source.pack');
+  assert.equal(upload?.with?.overwrite, true);
+  assert.equal(upload?.with?.['retention-days'], 1);
+  const restoreScript = env!.RESTORE_CI_SOURCE!;
+  assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
+  assert.match(restoreScript, /echo "\$GITHUB_SHA" > \.git\/shallow\s+git index-pack --stdin --fsck-objects < "\$RUNNER_TEMP\/ci-source\/source\.pack"/);
+  assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
+  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
+  const consumers = ['repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract'];
+  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
+  for (const name of consumers) {
+    const steps = jobs[name]!.steps! as SnapshotStep[];
+    const start = steps.findIndex(step => step.id === 'source-download');
+    const [download, restore, fallback] = steps.slice(start, start + 3);
+    optional(download!);
+    assert.equal(download?.if, "runner.environment == 'self-hosted'");
+    assert.match(download?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
+    assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/ci-source' });
+    optional(restore!);
+    assert.equal(restore?.id, 'source-restore');
+    assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
+    if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
+    assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
+    assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
+    assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
+    assert.equal(fallback?.['continue-on-error'], undefined);
+    assert.equal(fallback?.with?.['persist-credentials'], false);
+  }
+});
+
 test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
   const { jobs, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.equal(env?.SIGNED_HOST_CRANE_URL, 'https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz');
@@ -340,7 +391,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const httpSteps = parsed.jobs?.['signed-host-contracts']?.steps ?? [];
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   assert.equal(gateway?.with?.path, '${{ runner.temp }}/memory-binary/memeloop-token-center');
-  assert.equal(httpSteps.find(step => step.uses?.startsWith('actions/download-artifact@'))?.with?.name, gateway?.with?.name);
+  assert.ok(httpSteps.some(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === gateway?.with?.name));
   const verifyGateway = httpSteps.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
