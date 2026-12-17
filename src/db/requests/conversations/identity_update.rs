@@ -108,6 +108,7 @@ impl Database {
             &row.try_get::<String, _>("principal_id")?,
             &row.try_get::<String, _>("key_id")?,
             &hints,
+            false,
             row.try_get("observed_at")?,
             &request_id.to_string(),
         )

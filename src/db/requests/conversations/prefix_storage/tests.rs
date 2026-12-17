@@ -110,9 +110,94 @@ pub(crate) async fn load(
     (encoded, fingerprint, full)
 }
 
+async fn fallback_branch_reads(database: &Database) {
+    let actor = key(database, "fallback-branches").await;
+    let now = unix_millis();
+    // The oldest anonymous observation must not re-enter the last 50
+    // when the 49 conflicting sessions are discarded.
+    for i in 0..=50 {
+        let hints = ConversationHints {
+            session_id: (i != 0 && i != 50).then(|| "other-session".to_owned()),
+            turn_id: Some(format!("branch-turn-{i}")),
+            ..Default::default()
+        };
+        observe(
+            database,
+            &actor,
+            &json!({"messages":[{"role":"user","content":format!("branch {i}")}]}),
+            &hints,
+            Uuid::now_v7(),
+            now + i,
+            true,
+        )
+        .await;
+    }
+    let tenant = actor.tenant_id.to_string();
+    let mut read = database.pool.begin().await.unwrap();
+    for (session, turn, has_leaf, expected, expected_turn) in [
+        (None, "new", true, 50, None),
+        (Some("new"), "new", true, 1, Some("branch-turn-50")),
+        (Some("new"), "new", false, 0, None),
+        (
+            Some("new"),
+            "branch-turn-2",
+            false,
+            1,
+            Some("branch-turn-2"),
+        ),
+        (
+            Some("other-session"),
+            "new",
+            false,
+            1,
+            Some("branch-turn-49"),
+        ),
+    ] {
+        let hints = ConversationHints {
+            session_id: session.map(str::to_owned),
+            turn_id: Some(turn.to_owned()),
+            ..Default::default()
+        };
+        let candidates = fetch_conversation_candidates(
+            &mut read,
+            &tenant,
+            &actor.principal_id.to_string(),
+            &actor.key_id.to_string(),
+            &hints,
+            has_leaf,
+            now + 51,
+            &Uuid::now_v7().to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidates.len(), expected);
+        if let Some(turn) = expected_turn {
+            assert_eq!(candidates[0].get::<String, _>("turn_id"), turn);
+        }
+        // Isolate the candidate contribution from the body's own path.
+        let paths = PreparedCandidatePaths::load(
+            &mut read,
+            tenant.clone(),
+            &candidates,
+            None,
+            PrefixPaths::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paths.roots.len(), expected);
+        assert_eq!(paths.paths.page_sizes.iter().sum::<usize>(), expected);
+        let sync = load_candidate_paths(&mut read, &tenant, &candidates, None)
+            .await
+            .unwrap();
+        assert_eq!(sync.page_sizes.iter().sum::<usize>(), expected);
+    }
+    read.rollback().await.unwrap();
+}
+
 async fn contract(url: &str) {
     let database = Database::connect_with_max(url, 8).await.unwrap();
     database.migrate().await.unwrap();
+    fallback_branch_reads(&database).await;
     let first = key(&database, "prefix-tenant-a").await;
     let other_key = key(&database, "prefix-tenant-a").await;
     let other_tenant = key(&database, "prefix-tenant-b").await;
@@ -678,6 +763,7 @@ async fn prepared_paths_contract(url: &str) {
         &actor.principal_id.to_string(),
         &actor.key_id.to_string(),
         &hints,
+        true,
         now + 1,
         &Uuid::now_v7().to_string(),
     )

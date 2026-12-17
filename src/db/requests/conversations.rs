@@ -1895,6 +1895,7 @@ impl Database {
                 &principal,
                 &key,
                 &hints,
+                leaf.is_some(),
                 prepare.try_get("observed_at")?,
                 &request_id.to_string(),
             )
@@ -2513,6 +2514,7 @@ impl Database {
             &principal_id,
             &key_id,
             hints,
+            leaf.is_some(),
             now,
             &request_id,
         )
@@ -2629,8 +2631,7 @@ impl Database {
             } else {
                 created_at <= now
             };
-            let conflicting_sessions =
-                hints.session_id.is_some() && candidate_session.is_some() && !explicit_match;
+            let conflicting_sessions = sessions_conflict(hints, candidate_session.as_deref());
             let exact_prefix = merkle_prefix
                 || (has_semantic_atoms && has_previous_semantic_atoms && confidence >= 700);
             let recent_candidate = now.saturating_sub(created_at) <= 30 * 60 * 1_000;
@@ -3137,12 +3138,18 @@ impl Database {
     }
 }
 
+fn sessions_conflict(hints: &ConversationHints, candidate: Option<&str>) -> bool {
+    matches!((hints.session_id.as_deref(), candidate), (Some(a), Some(b)) if a != b)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_conversation_candidates(
     transaction: &mut Transaction<'_, Any>,
     tenant_id: &str,
     principal_id: &str,
     key_id: &str,
     hints: &ConversationHints,
+    has_semantic_leaf: bool,
     observed_at: i64,
     excluded_request_id: &str,
 ) -> Result<Vec<AnyRow>, AppError> {
@@ -3164,7 +3171,7 @@ async fn fetch_conversation_candidates(
         // instead of attaching it to an unrelated semantic candidate.
         Vec::new()
     } else {
-        sqlx::query(
+        let recent = sqlx::query(
                 "SELECT o.id, o.cluster_id, o.atom_hashes_json, o.leaf_node_hash, o.explicit_session_id, o.turn_id, o.upstream_response_id, o.branch_id, o.client_name, o.created_at FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE c.tenant_id = $1 AND c.principal_id = $2 AND o.key_id = $3 AND o.created_at <= $4 AND o.request_id <> $5 ORDER BY o.created_at DESC LIMIT 50",
             )
             .bind(tenant_id)
@@ -3173,7 +3180,23 @@ async fn fetch_conversation_candidates(
             .bind(observed_at)
             .bind(excluded_request_id)
             .fetch_all(&mut **transaction)
-            .await?
+            .await?;
+        // Never push this predicate below LIMIT: an older observation must
+        // not enter the inference window. Without a leaf only a structured
+        // match can contribute, including one committed between the reads.
+        // Anonymous semantic candidates remain eligible across turns.
+        let mut eligible = Vec::with_capacity(recent.len());
+        for row in recent {
+            let session: Option<String> = row.try_get("explicit_session_id")?;
+            let turn: Option<String> = row.try_get("turn_id")?;
+            if (has_semantic_leaf && !sessions_conflict(hints, session.as_deref()))
+                || (hints.turn_id.is_some() && hints.turn_id == turn)
+                || (hints.session_id.is_some() && hints.session_id == session)
+            {
+                eligible.push(row);
+            }
+        }
+        eligible
     };
 
     Ok(candidates)
