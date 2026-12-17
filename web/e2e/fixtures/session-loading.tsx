@@ -35,6 +35,7 @@ const membershipMode = new URLSearchParams(location.search).has('membership');
 let membershipPhase: 'empty' | 'active' | 'terminal' = 'empty';
 const controlledDetail = new URLSearchParams(location.search).has('controlled-detail');
 const pagination = new URLSearchParams(location.search).has('pagination');
+const shiftBoundary = new URLSearchParams(location.search).has('shift-boundary');
 const session: LogicalSessionSummary = {
   session_id: 'fixture-session', session_name: 'Retained session', task_kind: null,
   cluster_id: null, unlinked: false, key_id: 'fixture-key', key_alias: 'Fixture key',
@@ -149,13 +150,19 @@ window.fetch = async (input, init) => {
         const summaries = identities
           ? identities.flatMap(identity => candidates.filter(candidate => candidate.key_id === identity.key_id && candidate.session_id === identity.session_id))
           : candidates;
+        const shifted = shiftBoundary && window.sessionListReads >= 3;
         const sessions = location.search === '?invalid-page' && window.sessionListReads === 1 ? null
           : location.search === '?invalid-title' && window.sessionListReads === 1 ? [{ ...session, session_name: 123 }]
+          : shifted && !selected.before_session_id
+            ? [{ ...session, session_id: 'new-session', session_name: 'Newest session', last_activity_at: 1100 }, session]
+          : shifted && selected.before_session_id === session.session_id && selected.before_key_id === session.key_id && selected.before_last_activity_at === '1000'
+            ? [unlinkedSession, { ...session, session_id: 'old-session', session_name: 'Earlier session', last_activity_at: 800 }]
           : pagination && selected.before_session_id === unlinkedSession.session_id && selected.before_key_id === session.key_id && selected.before_last_activity_at === '900'
             ? [{ ...session, session_id: 'old-session', session_name: 'Earlier session', last_activity_at: 800 }]
           : summaries;
+        const boundary = shifted ? session : unlinkedSession;
         const next_cursor = pagination && !selected.before_session_id
-          ? { before_session_id: unlinkedSession.session_id, before_key_id: session.key_id, before_last_activity_at: 900 } : null;
+          ? { before_session_id: boundary.session_id, before_key_id: boundary.key_id, before_last_activity_at: boundary.last_activity_at } : null;
         resolve(new Response(JSON.stringify(status >= 200 && status < 300
           ? { generated_at: Date.now(), sessions, ...(identities ? {} : { next_cursor }) }
           : { error: { message: 'Fixture list unavailable' } }), { status, headers: { 'x-mtc-request-id': '019f4b00-1111-7111-8111-111111111111' } }));
@@ -170,10 +177,15 @@ window.fetch = async (input, init) => {
     const status = typeof result === 'number' ? result : result ? 200 : 503;
     const earlier = pagination && requestUrl.searchParams.get('before_request_id') === 'archived-fixture-request'
       && requestUrl.searchParams.get('before_created_at') === '1000';
-    const next_cursor = pagination && !earlier ? { before_request_id: 'archived-fixture-request', before_created_at: 1000 } : null;
+    const shifted = shiftBoundary && window.sessionDetailReads >= 3;
+    const shiftedEarlier = shifted && requestUrl.searchParams.get('before_request_id') === 'newest-request'
+      && requestUrl.searchParams.get('before_created_at') === '1000';
+    const next_cursor = pagination && !earlier && !shiftedEarlier
+      ? { before_request_id: shifted ? 'newest-request' : 'archived-fixture-request', before_created_at: 1000 } : null;
     return new Response(JSON.stringify(status >= 200 && status < 300 ? {
     session_id: detailSession, cluster_id: null, unlinked: detailSession.startsWith('unlinked:'),
-    requests: earlier ? [{ ...sessionRequests[session.session_id]![0]!, request_id: 'older-request', created_at: 800 }]
+    requests: earlier ? [{ ...sessionRequests[session.session_id]![0]!, request_id: 'older-request', model: 'older-model', created_at: 800 }]
+      : shifted && !shiftedEarlier ? [{ ...sessionRequests[session.session_id]![0]!, request_id: 'newest-request', model: 'newest-model' }]
       : tenantMode ? (sessionRequests[detailSession] ?? []).map(request => ({ ...request,
       request_id: `${requestedTenant}-request`, model: `${requestedTenant}-model`,
     })) : sessionRequests[detailSession] ?? [], edges: [], has_more: Boolean(next_cursor), next_cursor, edges_truncated: false,

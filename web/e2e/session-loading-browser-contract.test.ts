@@ -102,7 +102,7 @@ test('a failed full refresh keeps its warning and rows across a successful incre
   } finally { await browser.close(); await server.close(); }
 });
 
-test('older session and request retries replay their own cursor without dropping rendered history', { timeout: 45_000 }, async context => {
+for (const shifted of [false, true]) test(`failed session and request pagination follows ${shifted ? 'shifted' : 'unchanged'} boundaries after timed refresh`, { timeout: 45_000 }, async context => {
   if (!hasDefaultChromium(context)) return;
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen();
@@ -112,7 +112,7 @@ test('older session and request retries replay their own cursor without dropping
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?controlled-detail&pagination`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?controlled-detail&pagination&timed${shifted ? '&shift-boundary' : ''}`);
     await page.waitForFunction(() => window.sessionListReads === 1);
     await page.evaluate(() => window.resolveSessionList(true));
     await page.waitForFunction(() => window.sessionDetailReads === 1);
@@ -125,17 +125,33 @@ test('older session and request retries replay their own cursor without dropping
     await click('Load earlier requests');
     await page.waitForFunction(() => window.sessionDetailReads === 2);
     await page.evaluate(() => window.resolveSessionDetail(400));
-    await click('Retry loading older sessions');
+    const retryOlder = page.getByRole('button', { name: 'Retry loading older sessions', exact: true });
+    const retryEarlier = page.getByRole('button', { name: 'Retry loading earlier requests', exact: true });
+    await retryOlder.waitFor();
+    await retryEarlier.waitFor();
+    await click('Simulate other credential event');
     await page.waitForFunction(() => window.sessionListReads === 3);
     await page.evaluate(() => window.resolveSessionList(true));
-    await page.locator('.session-table').getByText('Earlier session').waitFor();
-    assert.equal(await page.locator('.session-table tbody tr').count(), 3);
-    await click('Retry loading earlier requests');
     await page.waitForFunction(() => window.sessionDetailReads === 3);
+    await page.evaluate(() => window.resolveSessionDetail(true));
+    if (shifted) {
+      await retryOlder.waitFor({ state: 'detached' });
+      await retryEarlier.waitFor({ state: 'detached' });
+    }
+    await click(shifted ? 'Load older sessions' : 'Retry loading older sessions');
+    await page.waitForFunction(() => window.sessionListReads === 4);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.locator('.session-table').getByText('Earlier session').waitFor();
+    assert.equal(await page.locator('.session-table tbody tr').count(), shifted ? 4 : 3);
+    assert.equal(await page.locator('.session-table tr[data-session-association="unlinked"]').count(), 1);
+    await click(shifted ? 'Load earlier requests' : 'Retry loading earlier requests');
+    await page.waitForFunction(() => window.sessionDetailReads === 4);
     assert.equal(await page.locator('.session-event').count(), 1);
     await page.evaluate(() => window.resolveSessionDetail(true));
     await page.locator('.session-event').nth(1).waitFor();
     assert.equal(await page.locator('.session-event').count(), 2);
+    assert.deepEqual((await page.locator('.session-event-model').allTextContents()).sort(),
+      ['fixture-model', shifted ? 'newest-model' : 'older-model']);
     assert.equal(await page.getByRole('alert').count(), 0);
   } finally { await browser.close(); await server.close(); }
 });

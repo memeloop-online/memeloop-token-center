@@ -239,7 +239,18 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     requestArchivePath(tenant, requestId, side), token.trim(), offset, length, etag, AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
   ), [tenant, token]);
 
-  async function loadSessions(older = false, selectedFilters = filters, background = false, cursor = nextCursor) {
+  function updateListCursor(cursor: LogicalSessionCursor | null) {
+    nextCursorRef.current = cursor;
+    setNextCursor(cursor);
+    setOlderError(failure => failure && cursor
+      && failure.cursor.before_last_activity_at === cursor.before_last_activity_at
+      && failure.cursor.before_session_id === cursor.before_session_id
+      && failure.cursor.before_key_id === cursor.before_key_id ? failure : undefined);
+  }
+
+  async function loadSessions(older = false, selectedFilters = filters, background = false) {
+    const cursor = older ? nextCursorRef.current : null;
+    if (older && !cursor) return false;
     const sequence = ++listSequence.current;
     const request = listRequests.current.begin();
     const requestScope = scopeKey;
@@ -268,7 +279,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
             next_cursor: null,
           }
         : await apiRead<LogicalSessionListResponse>(
-            sessionsPath(tenant, selectedFilters, older ? cursor ?? undefined : undefined),
+            sessionsPath(tenant, selectedFilters, cursor ?? undefined),
             credential,
             { attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal },
           );
@@ -296,8 +307,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       hasSnapshot.current = true;
       setListScope(requestScope);
       if (!background || !loadedOlderList.current || resetActiveTail) {
-        nextCursorRef.current = response.next_cursor;
-        setNextCursor(response.next_cursor);
+        updateListCursor(response.next_cursor);
       }
       setGeneratedAt(response.generated_at);
       if (!older && !background) {
@@ -403,6 +413,12 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
       });
       if (!request.isCurrent()) return false;
+      if (!loadedOlderDetail.current) {
+        const cursor = page.next_cursor;
+        setEarlierError(failure => failure && cursor
+          && failure.cursor.before_created_at === cursor.before_created_at
+          && failure.cursor.before_request_id === cursor.before_request_id ? failure : undefined);
+      }
       setDetail((latest) => {
         if (!latest) return page;
         if (latest.session_id !== page.session_id) return latest;
@@ -433,8 +449,9 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     }
   }
 
-  async function loadEarlier(cursor = detail?.next_cursor) {
+  async function loadEarlier() {
     const current = detail;
+    const cursor = current?.next_cursor;
     const session = selected;
     if (!current || !cursor || !session || detailInFlight.current) return;
     const request = detailRequests.current.begin();
@@ -533,8 +550,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
                   before_session_id: boundary.session_id,
                   before_key_id: boundary.key_id,
                 };
-                nextCursorRef.current = cursor;
-                setNextCursor(cursor);
+                updateListCursor(cursor);
               }
             }
             return true;
@@ -883,7 +899,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
           void selectSession(session);
         }} />
         {olderError?.scope === scopeKey
-          ? <Notice action={<Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(true, filters, false, olderError.cursor)}>{t('sessions.retryOlder')}</Button>}>{olderError.message}</Notice>
+          ? <Notice action={<Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(true, filters)}>{t('sessions.retryOlder')}</Button>}>{olderError.message}</Notice>
           : listScope === scopeKey && nextCursor && <div className="load-more"><Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(true, filters)}>{loading ? t('common.loading') : t('sessions.loadOlder')}</Button></div>}
       </div>
       <div className="session-detail-region" ref={detailRegion} tabIndex={-1}>
@@ -891,7 +907,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         {!visibleDetail && detailLoading && <div className="session-detail-skeleton" role="status" aria-label={t('common.loading')}><i /><i /><i /><i /></div>}
         {!visibleDetail && !detailLoading && !visibleDetailError && visibleSessions.length > 0 && <div className="empty">{t('sessions.selectHint')}</div>}
         {visibleDetail && <SessionDetailSurface detail={visibleDetail} summary={selected} showDiagnosticIds loading={detailLoading} onLoadOlder={() => void loadEarlier()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader}
-          earlierFailure={earlierError?.scope === scopeKey ? <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void loadEarlier(earlierError.cursor)}>{t('sessions.retryEarlier')}</Button>}>{earlierError.message}</Notice> : undefined}
+          earlierFailure={earlierError?.scope === scopeKey ? <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void loadEarlier()}>{t('sessions.retryEarlier')}</Button>}>{earlierError.message}</Notice> : undefined}
           backNav={<p className="session-origin-nav"><Button appearance="transparent" className="table-link" onClick={returnFromDetail}><span aria-hidden="true">←</span> {t(returnOrigin ? 'sessions.backToRequest' : 'sessions.backToList')}</Button></p>}
           parentNav={selectedParent ? <p className="session-parent-nav"><Button appearance="transparent" className="table-link"
             onClick={() => openSessionIdentity(selectedParent.identity)}>{t('sessions.rel.backToParent', { name: selectedParent.label })}</Button></p> : undefined}
