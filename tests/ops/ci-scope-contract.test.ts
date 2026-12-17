@@ -213,7 +213,7 @@ test('the focused plugin UI workflow is manual because mandatory web CI already 
 
   assert.match(pluginWorkflow, /^  workflow_dispatch:/m);
   assert.doesNotMatch(pluginWorkflow, /^  pull_request:/m);
-  assert.match(ciWorkflow, /MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=1 --test-shard=/);
+  assert.match(ciWorkflow, /MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e\/\*-contract\.test\.ts e2e\/live\/\*-contract\.test\.ts/);
   const mandatoryContracts = webPackage.scripts?.['test:localization'] ?? '';
   assert.match(mandatoryContracts, /e2e\/\*-contract\.test\.ts/);
   for (const contract of [
@@ -301,8 +301,7 @@ test('browser scope controls only presentation contracts and their reports', () 
   assert.match(workflow, /browser_contracts: \$\{\{ steps\.scope\.outputs\.browser_contracts \}\}/);
   const web = workflow.slice(workflow.indexOf('\n  web-e2e:'), workflow.indexOf('\n  rust:'));
   assert.match(web, /if: needs\.changes\.outputs\.web == 'true'/);
-  assert.match(web, /shard: \[1, 2, 3\]/);
-  assert.match(web, /--test-concurrency=1 --test-shard=/);
+  assert.doesNotMatch(web, /--test-shard=/);
   assert.match(web, /needs: \[changes, web-e2e, web-browser\]/);
   assert.match(web, /if: always\(\) && needs\.changes\.outputs\.web == 'true'/);
   assert.match(web, /test "\$E2E" = success/);

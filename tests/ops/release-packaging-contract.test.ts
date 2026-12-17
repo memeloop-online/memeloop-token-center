@@ -69,7 +69,8 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(aggregate(true, true), false);
   assert.equal(aggregate(false, false), false);
   const browser = jobs['web-browser']!;
-  assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-shard-${{ matrix.shard }}-${{ github.sha }}');
+  assert.equal(browser.strategy?.matrix, undefined);
+  assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-contracts-${{ github.sha }}');
   const uploads = browser.steps!.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(uploads.length, 1);
   assert.equal(uploads[0]?.with?.name, '${{ env.BROWSER_EVIDENCE_ARTIFACT }}');
@@ -77,7 +78,7 @@ test('only trusted checks use the isolated runner and cancellation skips evidenc
   assert.equal(uploads[0]?.with?.['retention-days'], 14);
   assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
   for (const step of jobs.web!.steps!) {
-    assert.equal(step.uses, undefined, 'Web gate must not download or re-upload shard evidence');
+    assert.equal(step.uses, undefined, 'Web gate must not download or re-upload browser evidence');
     assert.equal(runInNewContext(step.if!.slice(3, -2), {
       cancelled: () => true,
     }), false, `${step.name} must stop on cancellation`);
@@ -106,9 +107,9 @@ test('real object storage runs once and partitioned tests keep their full proxy 
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const suite = jobs['rust-suite']!;
   const lanes = suite.strategy!.matrix!.include! as { name: string; args?: string }[];
-  assert.deepEqual(lanes.map(lane => lane.name), ['suite-1', 'suite-2', 'suite-3', 'suite-4', 'cucumber']);
-  for (const [index, lane] of lanes.slice(0, 4).entries()) {
-    assert.equal(lane.args, `--partition hash:${index + 1}/4 -E 'not (binary(=cucumber) or binary(=archive_s3))'`);
+  assert.deepEqual(lanes.map(lane => lane.name), ['suite-1', 'suite-2', 'cucumber']);
+  for (const [index, lane] of lanes.slice(0, 2).entries()) {
+    assert.equal(lane.args, `--partition hash:${index + 1}/2 -E 'not (binary(=cucumber) or binary(=archive_s3))'`);
   }
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);

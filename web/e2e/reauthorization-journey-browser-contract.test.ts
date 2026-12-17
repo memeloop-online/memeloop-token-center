@@ -158,7 +158,7 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
       await page.clock.install();
       await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
       await page.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
-      let account = { id: 'reauthorization-fixture', name: 'reauthorize@example.org', tenant_external_id: 'fixture-a', driver: 'openai-codex', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 2, credential_expires_at: null, created_at: 1, updated_at: 3, route_count: 0, config: { base_url: 'https://provider.example.invalid' }, can_reauthorize: true, can_update_transport_proxy: true, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true };
+      let account = { id: 'reauthorization-fixture', name: 'reauthorize@example.org', tenant_external_id: 'fixture-a', driver: 'openai-codex', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 2, credential_expires_at: null, created_at: 1, updated_at: 3, route_count: 0, config: { base_url: 'https://provider.example.invalid' }, can_reauthorize: true, can_update_transport_proxy: true, can_bind_transport_group: true, has_proxy: true, proxy_scheme: 'socks5h', proxy_remote_dns: true };
       let proxy = 'socks5h://10.0.0.8:1080';
       let selectionVersion = 0;
       let proxyId = 'exit-8';
@@ -193,7 +193,7 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
           assert.equal(url.pathname, '/internal/v1/upstreams/reauthorization-fixture/transport-proxy-selection');
           assert.deepEqual(body, { tenant_external_id: 'fixture-a', expected_selection_version: 0, expected_binding_version: 0, expected_credential_generation: 2, expected_updated_at: 3, mode: 'manual', proxy_id: 'exit-9', config: {} });
           proxy = 'socks5h://10.0.0.9:1080'; proxyId = 'exit-9'; selectionVersion++;
-          account = { ...account, credential_generation: 3, updated_at: 4 };
+          account = { ...account, credential_generation: 3, updated_at: 4, can_bind_transport_group: chinese, can_update_transport_proxy: chinese };
           return route.fulfill({ status: 202, json: selection() });
         }
         assert.equal(request.method(), 'POST');
@@ -209,8 +209,8 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
         if (expiredRecovery) return route.fulfill({ status: 400, json: { error: { message: 'OAuth login expired or failed' } } });
         if (failPoll) { failPoll = false; return route.fulfill({ status: 503, json: { error: { message: 'do-not-display-raw-provider-error' } } }); }
         if (pollCount === 2) return route.fulfill({ status: 202, json: { status: 'pending', retry_after_seconds: 10 } });
-        account = { ...account, credential_generation: 4, updated_at: 5 };
-        return route.fulfill({ json: account });
+        account = { ...account, credential_generation: 4, updated_at: 5, can_bind_transport_group: true, can_update_transport_proxy: true };
+        return route.fulfill({ json: { ...account, can_bind_transport_group: undefined } });
       });
       await page.goto(`${origin}/e2e/fixtures/authorization-code.html?full-page`);
       await editProviderAccount(page, 'reauthorization-fixture');
@@ -230,8 +230,13 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
       await workspace.getByText(chinese ? '正在编辑网络代理。请先保存或取消代理编辑，再开始登录。' : 'You are editing the network proxy. Save or cancel proxy editing before starting login.', { exact: true }).waitFor();
       await workspace.getByRole('button', { name: networkCopy.savePolicy, exact: true }).click();
       await start.click({ trial: true });
-      await proxyInput.waitFor();
-      assert.equal(await proxyInput.inputValue(), 'exit-9');
+      if (chinese) {
+        await proxyInput.waitFor();
+        assert.equal(await proxyInput.inputValue(), 'exit-9');
+      } else {
+        await workspace.locator('.network-proxy-policy-workspace').waitFor({ state: 'detached' });
+        assert.equal(await workspace.locator('.provider-proxy-value input').count(), 0, 'revocation also removes the private URL editor');
+      }
       assert.equal(await workspace.getByText(chinese ? '正在编辑网络代理。' : 'You are editing the network proxy.', { exact: false }).count(), 0, 'proxy editing hint clears once the proxy is saved');
       assert.equal(writes.filter(write => write.path.endsWith('/transport-proxy-selection')).length, 1, 'policy save is immediate and does not start login');
       await workspace.getByRole('button', { name: chinese ? '关闭' : 'Close', exact: true }).click();
@@ -288,6 +293,8 @@ test('reauthorization saves its proxy in place, copies device codes, polls autom
       await workspace.waitFor({ state: 'detached' });
       await page.getByText(chinese ? '已登录，账号授权已更新。' : 'Signed in. Account authorization updated.', { exact: true }).waitFor();
       await page.locator('.provider-detail-workspace').waitFor();
+      await page.locator('.provider-detail-workspace .network-proxy-policy-workspace').waitFor();
+      assert.equal(await page.locator('.provider-detail-workspace .provider-proxy-value').count(), 0, 'the same-version account listing restores policy access after a receipt without list permissions');
       assert.equal(await page.locator('.provider-directory-row').isVisible(), false);
       for (const width of [390, 1440]) {
         await page.setViewportSize({ width, height: 1000 });

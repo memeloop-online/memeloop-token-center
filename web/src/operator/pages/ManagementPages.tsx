@@ -36,7 +36,7 @@ import { inferManagedRouteProtocol, managedRouteProtocols, type CatalogRouteActi
 import { consumeRouteDraftPrefill, consumeRouteFocus, storeCatalogRouteAction } from '../routePrefill';
 import { providerDisplayName } from '../providerDisplayName';
 import { ProviderAccountStatus, providerAccountStatus } from '../providerAccountStatus';
-import { isPendingApiKey, readableQuotaProviders } from '../providerAccountState';
+import { accountDetailFromList, accountEditorFromList, isPendingApiKey, quotaCapabilityFor } from '../providerAccountState';
 import { useQuotaClock } from '../useQuotaClock';
 import '../routeFormScope.css';
 import {
@@ -186,7 +186,7 @@ function isPositiveDecimal(value: string) {
 
 class AccountListRefreshError extends Error {}
 
-function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = tenant, providers, values, availabilitySnapshot, availabilityWindow, availabilityError, availabilityLoading, onOpenRequest, onOpenPricing, onOpenProxyGroups, onReadFeedbackOwnerChange, onChanged: reloadAccounts }: { token: string; tenant: string; writeTenant?: string; providers: ProviderType[]; values: UpstreamAccount[]; renderResetSettings?: (account: UpstreamAccount, snapshot?: UpstreamQuotaSnapshot) => ReactNode; availabilitySnapshot?: OperatorMonitoringSnapshot; availabilityWindow?: UpstreamAvailabilityWindow; availabilityError?: string; availabilityLoading?: boolean; onOpenRequest?: (requestId: string) => void; onOpenPricing?: (tenant: string) => void; onOpenProxyGroups?: (accountId?: string) => void; onReadFeedbackOwnerChange: (caller: boolean) => void; onChanged: (saved?: boolean, caller?: boolean) => Promise<void> }) {
+function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = tenant, providers, values, listFailed, availabilitySnapshot, availabilityWindow, availabilityError, availabilityLoading, onOpenRequest, onOpenPricing, onOpenProxyGroups, onReadFeedbackOwnerChange, onChanged: reloadAccounts }: { token: string; tenant: string; writeTenant?: string; providers: ProviderType[]; values: UpstreamAccount[]; listFailed: boolean; renderResetSettings?: (account: UpstreamAccount, snapshot?: UpstreamQuotaSnapshot) => ReactNode; availabilitySnapshot?: OperatorMonitoringSnapshot; availabilityWindow?: UpstreamAvailabilityWindow; availabilityError?: string; availabilityLoading?: boolean; onOpenRequest?: (requestId: string) => void; onOpenPricing?: (tenant: string) => void; onOpenProxyGroups?: (accountId?: string) => void; onReadFeedbackOwnerChange: (caller: boolean) => void; onChanged: (saved?: boolean, caller?: boolean) => Promise<void> }) {
   const { locale, t } = useI18n();
   const onChanged = reloadAccounts;
   const accountStatusNow = useQuotaClock();
@@ -199,18 +199,24 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const renderGeneration = workspaceGeneration.current;
   const returnFocus = useRef<{ accountId: string; target: 'manage-account' | 'inline-edit' | 'reauthorization' | 'rotation'; trigger?: HTMLElement | null } | undefined>(undefined);
   const detailHeading = useRef<HTMLHeadingElement>(null);
-  const editing = workspace?.kind === 'settings' ? workspace.account : undefined;
+  const editorAccount = useMemo(() => workspace?.kind === 'settings' || workspace?.kind === 'reauthorization'
+    ? accountEditorFromList(workspace.account, listFailed ? [] : values, writeTenant) : undefined,
+  [workspace, listFailed, values, writeTenant]);
+  const editing = workspace?.kind === 'settings' ? editorAccount : undefined;
   const rotating = workspace?.kind === 'rotation' ? workspace.account : undefined;
-  const reauthorizing = workspace?.kind === 'reauthorization' ? workspace.account : undefined;
-  const detailAccount = workspace?.kind === 'account' ? values.find(account => account.id === workspace.account.id && account.updated_at > workspace.account.updated_at) ?? workspace.account : undefined;
+  const reauthorizing = workspace?.kind === 'reauthorization' ? editorAccount : undefined;
+  const detailAccount = workspace?.kind === 'account' ? accountDetailFromList(workspace.account, listFailed ? [] : values, writeTenant) : undefined;
   const providerWorkspaceOpen = workspace?.kind === 'create';
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
-  const [method, setMethod] = useState<'direct' | 'authorization'>('direct');
+  const [preferredMethod, setMethod] = useState<'direct' | 'authorization'>('direct');
+  const directProviders = providers.filter(supportsDirectConnection);
+  const hasLogin = providers.some(provider => provider.oauth_adapter);
+  const method = !hasLogin ? 'direct' : directProviders.length === 0 ? 'authorization' : preferredMethod;
   const workspaceAccountId = workspace && workspace.kind !== 'create' ? workspace.account.id : undefined;
   useEffect(() => { onReadFeedbackOwnerChange(false); }, [providerScopeKey, workspace?.kind, workspaceAccountId, method, onReadFeedbackOwnerChange]);
   const [driver, setDriver] = useState('');
-  const quotaProviders = useMemo(() => readableQuotaProviders(providers), [providers]);
-  const quotaAccounts = useMemo(() => values.filter(account => quotaProviders.has(account.driver) && !isPendingApiKey(account)), [values, quotaProviders]);
+  const quotaCapability = useMemo(() => quotaCapabilityFor(providers), [providers]);
+  const quotaAccounts = useMemo(() => values.filter(quotaCapability), [values, quotaCapability]);
   const quotaReads = useUpstreamQuotaReads(token, tenant, quotaAccounts);
   const quotaReadSignature = JSON.stringify(quotaAccounts.map(account => [account.id, account.credential_generation, account.tenant_external_id, account.status]));
   const quotaReadBusy = Boolean(quotaReads.progress?.busy) || Object.values(quotaReads.entries).some(entry => entry.busy || entry.queued);
@@ -289,7 +295,6 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     navigateWorkspace();
   }
   const providerGroups = useGroups('provider', token, writeTenant);
-  const directProviders = providers.filter(supportsDirectConnection);
   const provider = directProviders.find((value) => value.id === driver) ?? directProviders[0];
   const schema = useMemo<RJSFSchema | undefined>(() => {
     if (!provider) return undefined;
@@ -406,10 +411,12 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     recoveryScope.current = scope;
     const recovery = readDeviceLoginRecovery(writeTenant);
     if (!recovery) return;
-    const account = values.find(value => value.id === recovery.account_id && value.driver === 'openai-codex' && value.can_reauthorize);
+    const adapter = providers.find(provider => provider.oauth_adapter?.flow_kind === 'openai_device');
+    if (!adapter) return;
+    const account = values.find(value => value.id === recovery.account_id && canReauthorizeAccount(value, adapter));
     if (account) navigateWorkspace({ kind: 'reauthorization', account });
     else if (!recovery.account_id) { setMethod('authorization'); navigateWorkspace({ kind: 'create' }); }
-  }, [token, tenant, writeTenant, values]);
+  }, [token, tenant, writeTenant, values, providers]);
 
   const statusFilter = useResourceListStatusFilter('upstreams', tenant, values, (value) => value.status === 'active');
 
@@ -568,6 +575,16 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     setProviderEditDraft(undefined);
     action();
   }
+  function reauthorizationAction(account: UpstreamAccount, primary = false, blocked = false) {
+    const adapter = providers.find(provider => provider.id === account.driver);
+    if (!canReauthorizeAccount(account, adapter)) return null;
+    const open = () => openReauthorization(account);
+    return <Button data-reauthorization-trigger={account.id} appearance={primary ? 'primary' : 'secondary'} type="button"
+      disabled={blocked || !canManage(account) || Boolean(busy) || proxyEditorOpen}
+      onClick={() => editing ? void leaveProviderSettings(open) : open()}>
+      {isKimiDeviceProvider(adapter) ? connectionCopy.signInAgain : t('providers.reauthorize')}
+    </Button>;
+  }
   const providerFormContext = editing ? {
     providerEdit: true,
     providerIdentityTitle: connectionCopy.identity,
@@ -581,7 +598,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       <ProviderAccountStatus account={editing} credential />
       <span>{editProvider?.display_name ?? t('providerDirectory.other')} · {editing.auth_kind === 'oauth' ? t('providers.oauth') : enumLabel(t, 'auth', editing.connection_method)}</span>
       <div className="row-actions">
-        {canReauthorizeAccount(editing, providers.find(provider => provider.id === editing.driver)) && <Button data-reauthorization-trigger={editing.id} appearance="secondary" type="button" disabled={Boolean(busy) || proxyEditorOpen} onClick={() => void leaveProviderSettings(() => openReauthorization(editing))}>{editing.driver === 'kimi-oauth' ? connectionCopy.signInAgain : t('providers.reauthorize')}</Button>}
+        {reauthorizationAction(editing)}
         {editing.can_rotate && <Button data-rotation-trigger={editing.id} appearance="secondary" type="button" disabled={Boolean(busy) || proxyEditorOpen} onClick={() => void leaveProviderSettings(() => openRotation(editing))}>{t(isPendingApiKey(editing) ? 'providers.fillApiKey' : 'providers.rotateCredential')}</Button>}
       </div>
     </FormSection>,
@@ -641,11 +658,11 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             {!pendingApiKey && <ProviderModelCatalog key={`catalog-${value.id}-${generation}`} accountId={value.id} tenant={value.tenant_external_id ?? tenant} token={token} disabled={!manageable || !providerAvailable || value.status !== 'active' || Boolean(busy) || proxyEditorOpen} onRouteAction={(action) => openCatalogRouteAction(value, action)} routeActionDisabled={!manageable || !providerAvailable || value.status !== 'active' || Boolean(busy) || proxyEditorOpen} routeCacheRevision={routeCacheRevisions[value.id] ?? 0} />}
             <div className="account-main">
             <ProviderAccountStatus account={value} />
-            {needsReauthorization && canReauthorizeAccount(value, providers.find(provider => provider.id === value.driver)) && <Button data-reauthorization-trigger={value.id} appearance="primary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => openReauthorization(value)}>{value.driver === 'kimi-oauth' ? connectionCopy.signInAgain : t('providers.reauthorize')}</Button>}
+            {needsReauthorization && reauthorizationAction(value, true)}
             <ProviderAccountIdentity account={value} />
             <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
-            {quotaProviders.has(value.driver) && !pendingApiKey && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
+            {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
             {currentReadiness && <small className={`status ${currentReadiness.can_delete ? 'ok' : 'pending'}`}>{deletionBlockers.join(' · ')}</small>}
           </div>
           <div className="account-meta">
@@ -655,7 +672,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
                 <Button appearance="secondary" type="button" disabled={!manageable || pendingApiKey || Boolean(busy) || proxyEditorOpen} onClick={() => void checkHealth(value)}>{t('providers.runManualHealthCheck')}</Button>
                 {value.auth_kind === 'oauth' && <Button appearance="secondary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => void checkAuthorization(value)}>{connectionCopy.checkAuthorization}</Button>}
                 {oauthAction(value) && <Button appearance="secondary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => void refreshOAuth(value)}>{oauthAction(value) === 'resume_local' ? connectionCopy.resumeAuthorization : t('providers.refreshAuthorization')}</Button>}
-                {!needsReauthorization && canReauthorizeAccount(value, providers.find(provider => provider.id === value.driver)) && <Button data-reauthorization-trigger={value.id} appearance="secondary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => openReauthorization(value)}>{value.driver === 'kimi-oauth' ? connectionCopy.signInAgain : t('providers.reauthorize')}</Button>}
+                {!needsReauthorization && reauthorizationAction(value)}
                 {value.can_rotate && <Button data-rotation-trigger={value.id} appearance="secondary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => openRotation(value)}>{t(pendingApiKey ? 'providers.fillApiKey' : 'providers.rotateCredential')}</Button>}
               </>}
             </div></section>
@@ -676,6 +693,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       <div className="account-list provider-directory">{statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('status.active')} empty={t('providers.empty')} />}{statusFilter.values.map((value) => {
         const providerAvailable = providers.some((provider) => provider.id === value.driver);
         const manageable = canManage(value);
+        const capabilities = quotaCapability(value);
         const memberships = providerGroups.groups.filter((group) => group.member_ids.includes(value.id));
         const detailOpen = detailAccount?.id === value.id;
         const accountStatus = providerAccountStatus(value, accountStatusNow);
@@ -696,11 +714,11 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             </div>
             <div className="provider-directory-summary"><ProviderAccountStatus account={value} /><span>{t('providers.routes', { count: formatNumber(value.route_count, locale) })}</span></div>
             <div className="provider-directory-summary" aria-busy={Boolean(availabilityLoading && !facts)}><small>{t('providers.recentAvailability')}</small>{availabilityLoading && !facts ? <LoadingState label={t('common.loading')} variant="inline" /> : <span>{!facts ? t('providerDirectory.unavailable') : terminal > 0 ? t('providerDirectory.successful', { percent: formatPercent(facts.metrics.successful_requests / terminal, locale) }) : t('providerDirectory.noRequests')}</span>}</div>
-            {quotaProviders.has(value.driver) && !isPendingApiKey(value) && <div className="provider-directory-summary" aria-busy={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)}><small>{t('quota.title')}</small><span role="status">{cachedQuota && cachedQuota.generation === generation && cachedQuota.busy ? t('quota.refreshing') : cachedQuota && cachedQuota.generation === generation && cachedQuota.queued ? t('quota.queued') : <QuotaSummary snapshot={quota} refreshFailed={quotaRefreshFailed} showWindowReset showResetCreditExpiryInTooltip={quotaProviders.get(value.driver)?.reset_credit_expiry} />}</span></div>}
+            {capabilities && <div className="provider-directory-summary" aria-busy={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)}><small>{t('quota.title')}</small><span role="status">{cachedQuota && cachedQuota.generation === generation && cachedQuota.busy ? t('quota.refreshing') : cachedQuota && cachedQuota.generation === generation && cachedQuota.queued ? t('quota.queued') : <QuotaSummary snapshot={quota} refreshFailed={quotaRefreshFailed} showWindowReset showResetCreditExpiryInTooltip={capabilities.reset_credit_expiry} />}</span></div>}
             <div className="provider-directory-actions">
-              {quotaProviders.has(value.driver) && !isPendingApiKey(value) && <Button appearance="secondary" type="button" disabled={!token || !(value.tenant_external_id ?? tenant) || value.status !== 'active' || Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} onClick={() => void quotaReads.read(value)}>{t('quota.refreshAccount')}</Button>}
+              {capabilities && <Button appearance="secondary" type="button" disabled={!token || !(value.tenant_external_id ?? tenant) || value.status !== 'active' || Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} onClick={() => void quotaReads.read(value)}>{t('quota.refreshAccount')}</Button>}
               <Button data-manage-account-trigger={value.id} appearance="secondary" type="button" aria-expanded={detailOpen} aria-controls={`provider-details-${value.id}`} disabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onClick={() => detailOpen ? returnToAccountList(value) : openAccount(value)}>{t('providerDirectory.open')}</Button>
-              {accountStatus.needsReauthorization && canReauthorizeAccount(value, providers.find(provider => provider.id === value.driver)) && <Button data-reauthorization-trigger={value.id} appearance="primary" type="button" disabled={!manageable || Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onClick={() => openReauthorization(value)}>{value.driver === 'kimi-oauth' ? connectionCopy.signInAgain : t('providers.reauthorize')}</Button>}
+              {accountStatus.needsReauthorization && reauthorizationAction(value, true, providerWorkspaceActive)}
             </div>
             <div className="provider-sync-slot"><ManagedModelSync accountId={value.id} tenant={value.tenant_external_id ?? tenant} token={token} disabled={!manageable || !providerAvailable || value.status !== 'active' || Boolean(busy) || proxyEditorOpen} reviewModelsDisabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} reviewPricingDisabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onReviewModels={() => openAccount(value)} onReviewPricing={onOpenPricing ? () => onOpenPricing(value.tenant_external_id ?? tenant) : undefined} onReconciled={() => {
               setRouteCacheRevisions((current) => ({ ...current, [value.id]: (current[value.id] ?? 0) + 1 }));
@@ -724,7 +742,10 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       <AuthorizationConnection key={`${token}\0${writeTenant}\0reauthorize-${reauthorizing.id}`} token={token} tenant={writeTenant} providers={providers} existing={reauthorizing} onEditName={() => { if (!ownsWorkspace() || !canManage(reauthorizing) || busy || proxyEditorOpen) return; setProviderEditDraft(undefined); setError(''); setMessage(''); navigateWorkspace({ kind: 'settings', account: reauthorizing }); }} onConnectionChanged={onChanged} onAccountSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'reauthorization' && current.account.id === updated.id ? { ...current, account: updated } : current); }} onEditingChange={updateProxyEditing} onChanged={async updated => { if (!ownsWorkspace()) return; await reloadAccounts(Boolean(updated), true); if (!ownsWorkspace()) return; returnFromReauthorization(updated); setProviderEditDraft(undefined); setMessage(authorizationJourneyCopy(locale).saved); }} />
       <Button appearance="secondary" type="button" disabled={Boolean(busy) || proxyEditorOpen} onClick={() => returnFromReauthorization()}>{authorizationJourneyCopy(locale).back}</Button>
     </> : <>
-      <div className="segmented" role="group" aria-label={t('providers.method')}><Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'direct'} className={method === 'direct' ? 'active' : ''} onClick={() => setMethod('direct')}>{t('providers.direct')}</Button><Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'authorization'} className={method === 'authorization' ? 'active' : ''} onClick={() => setMethod('authorization')}>{t('providers.oauth')}</Button></div>
+      {hasLogin && directProviders.length > 0 && <div className="segmented" role="group" aria-label={t('providers.method')}>
+        <Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'direct'} className={method === 'direct' ? 'active' : ''} onClick={() => setMethod('direct')}>{t('providers.direct')}</Button>
+        <Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'authorization'} className={method === 'authorization' ? 'active' : ''} onClick={() => setMethod('authorization')}>{t('providers.oauth')}</Button>
+      </div>}
       {method === 'direct' ? <>
         <ModelPicker label={t('providers.provider')} disabled={Boolean(busy)} value={provider?.id ?? ''} onChange={setDriver} groupBy="none" popupLabel={t('providers.directory')} searchPlaceholder={t('providers.searchDirectory')} searchAriaLabel={t('providers.searchDirectory')} emptyText={t('providers.directoryEmpty')} options={directProviders.map(value => ({ key: value.id, value: value.id, label: value.display_name, provider: value.display_name, upstream: '', capabilities: value.protocols }))} />
         {schema ? <Form key={`${providerDraftKey}-${providerCreateGeneration}`} schema={schema} uiSchema={uiSchema} disabled={Boolean(busy)} formData={providerCreateDrafts[providerDraftKey] ?? createControlledDraft} onChange={({ formData }) => { if (providerCreateScope.current.key === providerCreateScopeKey && !providerCreateLock.current) setProviderCreateDrafts(drafts => ({ ...drafts, [providerDraftKey]: formData ?? {} })); }} formContext={{ providerCreate: true, fluentSecrets: true }} fields={schemaFormFields} validator={validator} widgets={fluentFormWidgets} templates={upstreamFormTemplates} onSubmit={({ formData }) => void createProvider(formData)}><Button appearance="primary" type="submit" disabled={!writeTenant || !token || Boolean(busy)}>{t(busy === 'create-provider' ? 'common.loading' : 'providers.create')}</Button></Form> : <div className="empty">{t('providers.schemaMissing')}</div>}
@@ -749,7 +770,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   useEffect(() => { onEditingChange?.(connectionEditing); }, [connectionEditing, onEditingChange]);
   const oauthProviders = providers.filter((provider) => provider.oauth_adapter);
   const existingOAuthProvider = oauthProviders.find((provider) => provider.id === existing?.driver);
-  const initialProvider = existingOAuthProvider ?? (readDeviceLoginRecovery(tenant) ? oauthProviders.find(provider => provider.id === 'openai-codex') : undefined) ?? oauthProviders[0];
+  const initialProvider = existing ? existingOAuthProvider : (readDeviceLoginRecovery(tenant) ? oauthProviders.find(provider => provider.oauth_adapter?.flow_kind === 'openai_device') : undefined) ?? oauthProviders[0];
   const [providerChoice, setProviderChoice] = useState(initialProvider?.id ?? '');
   const [nativeLocked, setNativeLocked] = useState(false);
   useEffect(() => { setNativeLocked(false); }, [token, tenant]);
@@ -804,7 +825,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
   useEffect(() => {
     reset();
     const recovery = readDeviceLoginRecovery(tenant);
-    if (selectedProvider?.id === 'openai-codex' && recovery && recovery.account_id === existing?.id) {
+    if (selectedProvider?.oauth_adapter?.flow_kind === 'openai_device' && recovery && recovery.account_id === existing?.id) {
       setSession({ session_id: recovery.session_id, expires_at: recovery.expires_at, resumed: true });
       setNextPollAt(Date.now());
     }
@@ -819,7 +840,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
         setNow(Date.now());
         setNextPollAt(Date.now() + Math.max(1, result.poll_after_seconds ?? 5) * 1000);
         setSession(result);
-        if (selectedProvider.id === 'openai-codex' && result.session_id && result.expires_at) {
+        if (selectedProvider.oauth_adapter?.flow_kind === 'openai_device' && result.session_id && result.expires_at) {
           saveDeviceLoginRecovery({ session_id: result.session_id, tenant, account_id: existing?.id, expires_at: result.expires_at });
         }
       }
@@ -2355,7 +2376,7 @@ export function ProvidersPage({ renderResetSettings, token, tenant, writeTenant,
     ? { ...resource.state, refreshError: callerReadFeedback ? undefined : t(savedRefresh.current ? 'providers.savedListUnavailable' : 'common.requestFailed') }
     : resource.state;
   return <ResourceBoundary resource={accountResource} scopeKey={`${token}\0${tenant}`} onRetry={() => void resource.reload()}>{({ providers, values }) =>
-    <UpstreamProviders renderResetSettings={renderResetSettings} token={token} tenant={tenant} writeTenant={writeTenant} providers={providers} values={values} {...availability} onOpenRequest={onOpenRequest} onOpenPricing={onOpenPricing} onOpenProxyGroups={onOpenProxyGroups} onReadFeedbackOwnerChange={setCallerReadFeedback} onChanged={async (saved = false, caller = false) => {
+    <UpstreamProviders renderResetSettings={renderResetSettings} token={token} tenant={tenant} writeTenant={writeTenant} providers={providers} values={values} listFailed={resource.state.kind !== 'ready' || Boolean(resource.state.refreshError)} {...availability} onOpenRequest={onOpenRequest} onOpenPricing={onOpenPricing} onOpenProxyGroups={onOpenProxyGroups} onReadFeedbackOwnerChange={setCallerReadFeedback} onChanged={async (saved = false, caller = false) => {
       savedRefresh.current = saved;
       setCallerReadFeedback(caller);
       void statistics.reload();

@@ -436,6 +436,7 @@ pub struct ProviderCatalog {
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
     signed_catalogs: Arc<std::collections::BTreeMap<String, SignedCatalog>>,
+    catalog_refresh_drivers: Arc<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Clone)]
@@ -1081,6 +1082,7 @@ impl ProviderCatalog {
             signed_refresh: Arc::default(),
             signed_forward: Arc::default(),
             signed_catalogs: Arc::default(),
+            catalog_refresh_drivers: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![
                 BuiltinManagedOAuthRegistration {
                     provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
@@ -1274,6 +1276,7 @@ impl ProviderCatalog {
             if manifest.contributions.managed_oauth_refresh.is_empty()
                 && manifest.contributions.provider_forward.is_none()
                 && manifest.contributions.upstream_read.is_none()
+                && manifest.contributions.model_catalog_refresh.is_none()
             {
                 continue;
             }
@@ -1281,6 +1284,9 @@ impl ProviderCatalog {
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
+            if let Some(refresh) = manifest.contributions.model_catalog_refresh {
+                Arc::make_mut(&mut self.catalog_refresh_drivers).insert(refresh.provider_id);
+            }
             if let Some(read) = manifest.contributions.upstream_read {
                 Arc::make_mut(&mut self.signed_catalogs).insert(
                     manifest.id.clone(),
@@ -1345,6 +1351,10 @@ impl ProviderCatalog {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn catalog_refresh_drivers(&self) -> &std::collections::BTreeSet<String> {
+        &self.catalog_refresh_drivers
     }
 
     pub(crate) fn bound_model_catalog<'a>(

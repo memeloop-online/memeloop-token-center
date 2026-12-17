@@ -207,6 +207,14 @@ test('independent proxy save updates concurrency metadata without dropping the p
       tenant_external_id: 'fixture', mode: 'manual', proxy_id: 'exit-40', config: {},
       expected_selection_version: 1, expected_binding_version: 1, expected_credential_generation: 2, expected_updated_at: 3,
     }, 'the next save uses the refreshed selection, binding, credential and account versions');
+    await name.fill('保留待保存草稿');
+    await proxyValue.selectOption('exit-20');
+    await page.evaluate(() => { window.failNextFormAccountRead = true; });
+    await workspace.getByRole('button', { name: '保存账号策略', exact: true }).click();
+    await page.waitForFunction(() => !window.failNextFormAccountRead);
+    await workspace.locator('.network-proxy-policy-workspace').waitFor({ state: 'detached' });
+    assert.equal(await workspace.locator('.provider-proxy-value input').count(), 0, 'failed list refresh cannot restore a private proxy editor');
+    assert.equal(await name.inputValue(), '保留待保存草稿');
     await page.goto(`${origin}/e2e/fixtures/form-journey.html?workflows&proxy-no-authority`);
     await editProviderAccount(page);
     assert.equal(await workspace.locator('.provider-proxy-value input').count(), 0);

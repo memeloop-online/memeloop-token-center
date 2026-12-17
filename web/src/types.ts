@@ -1121,6 +1121,7 @@ export interface PluginConfiguration {
 export interface UpstreamAccount {
   oauth_refresh?: import('./operator/providerAccountState.js').OAuthRefreshStatus | null;
   can_update_transport_proxy?: boolean;
+  can_bind_transport_group?: boolean;
   has_proxy?: boolean;
   proxy_scheme?: 'socks5' | 'socks5h' | null;
   proxy_remote_dns?: boolean;

@@ -26,7 +26,9 @@ fn restrict_transport_proxy_capability(
     service: &crate::model::AuthenticatedService,
     account: &mut crate::provider::UpstreamAccountView,
 ) {
-    account.can_update_transport_proxy &= service.tenant_external_id.is_none();
+    // Both private proxy reads and updates require a global providers:write service.
+    // This is the caller check only; single-proxy credentials need no group adapter.
+    account.can_update_transport_proxy &= super::transport_proxy_groups::can_manage_groups(service);
 }
 
 pub(in crate::api) use accounts::{
@@ -40,7 +42,7 @@ pub(in crate::api) use health::{
     get_health_probe_settings, probe_upstream_health, put_health_probe_settings,
     read_upstream_service_probe,
 };
-pub(crate) use models::sync_upstream_models_after_refresh;
+pub(crate) use models::sync_scheduled_account_models;
 pub(crate) use models::trigger_upstream_model_sync;
 pub(in crate::api) use models::{
     aggregate_upstream_models, discover_upstream_model, list_upstream_models, sync_upstream_models,

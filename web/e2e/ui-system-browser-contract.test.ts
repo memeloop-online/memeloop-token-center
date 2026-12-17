@@ -233,6 +233,8 @@ test('shared surfaces contain long content and retain keyboard actions across lo
           assert.equal(await requestMetadata.locator('code').textContent(), requestId, `${label}: complete request ID remains available`);
           const requestCopy = requestMetadata.getByRole('button', { name: locale === 'en' ? 'Copy Request ID' : '复制 请求 ID', exact: true });
           if (width <= 390) {
+            // Verify hit testing without activating the copy action.
+            await requestCopy.click({ trial: true });
             // A visible Fluent surface can still be sliding into place. Include
             // descendant and pseudo-element motion, but not looping decoration.
             const measurement = await page.waitForFunction(async element => {
