@@ -245,8 +245,7 @@ jobs:
           profile: browser-oidc
       - name: Install the Chromium driver used by Cucumber.js steps
         timeout-minutes: 15
-        run: |
-          npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
+        uses: ./.github/actions/prepare-chromium
       - name: Build the browser-test service before Cucumber.js starts it
         run: cargo build --locked --manifest-path ../Cargo.toml --features experimental-plugin-revisions --bin memeloop-token-center
       - run: npm run test:e2e
@@ -278,7 +277,8 @@ jobs:
         if: runner.environment == 'self-hosted'
         with:
           profile: browser
-      - run: npx --no-install playwright install ${{ runner.environment == 'self-hosted' && 'chromium' || '--with-deps chromium' }}
+      - uses: ./.github/actions/prepare-chromium
+        timeout-minutes: 15
       - name: Run browser-backed web contracts
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
       - name: Retain browser evidence
