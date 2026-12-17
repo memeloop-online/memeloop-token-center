@@ -491,25 +491,31 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let core_request_id =
         Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
+    let terminal = || async {
+        // Body EOF/drop and receipt persistence are separate handoffs. Join
+        // the producer first so an empty journal cannot overtake its receipt.
+        let budget = std::time::Duration::from_secs(3);
+        tokio::time::timeout(budget, state.proxy_lifecycles.wait_for_idle())
+            .await
+            .expect("operator response owner must hand off its terminal");
+        tokio::time::timeout(budget, state.pending_terminals.drain())
+            .await
+            .expect("operator terminal journal must finish its current responsibilities");
+        let mut rows = state.db.list_requests(key.key_id, 10).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = rows.pop().unwrap();
+        assert_eq!(row.request_id, core_request_id);
+        row
+    };
     if cancel {
         drop(response);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let rows = state.db.list_requests(key.key_id, 10).await.unwrap();
-                if rows.len() == 1 && rows[0].operational_terminal.is_some() {
-                    assert_eq!(rows[0].request_id, core_request_id);
-                    assert_eq!(rows[0].status_code, Some(499));
-                    assert_eq!(rows[0].error_code.as_deref(), Some("client_cancelled"));
-                    assert_eq!(rows[0].completed_at, None);
-                    assert!(rows[0].usage.tokens.is_none());
-                    assert_eq!(rows[0].billing.cost, None);
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("operator body drop settles through the gateway lifecycle");
+        let row = terminal().await;
+        assert!(row.operational_terminal.is_some());
+        assert_eq!(row.status_code, Some(499));
+        assert_eq!(row.error_code.as_deref(), Some("client_cancelled"));
+        assert_eq!(row.completed_at, None);
+        assert!(row.usage.tokens.is_none());
+        assert_eq!(row.billing.cost, None);
         let task = stalled_task.take().unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
@@ -551,24 +557,10 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
     for secret in [&key.key, &service.token] {
         assert!(!output.contains(secret));
     }
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let rows = state.db.list_requests(key.key_id, 10).await.unwrap();
-            if rows.len() == 1 && rows[0].completed_at.is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let rows = state.db.list_requests(key.key_id, 10).await.unwrap();
-    assert_eq!(rows[0].request_id, core_request_id);
-    assert_eq!(rows[0].status_code, Some(200));
-    assert_eq!(
-        (rows[0].input_tokens, rows[0].output_tokens),
-        (reported_input, 2)
-    );
+    let row = terminal().await;
+    assert!(row.completed_at.is_some());
+    assert_eq!(row.status_code, Some(200));
+    assert_eq!((row.input_tokens, row.output_tokens), (reported_input, 2));
     let settlements = state
         .db
         .list_account_settlements(key.account_id, 10, None, None)
@@ -602,7 +594,7 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
     assert_inference_archive(
         &state,
         key.key_id,
-        rows[0].request_id,
+        row.request_id,
         &provider_request,
         &completion,
         stream.then_some(bytes.as_ref()),
@@ -618,6 +610,16 @@ async fn assert_inference_archive(
     response: &Value,
     expected_sse: Option<&[u8]>,
 ) {
+    // The raw root is readable before its SQL handoff. The writer can even
+    // release its gateway permit while backing off, so join the upload owner
+    // before draining permits or claiming a body with a still-pending source.
+    let first_retry = crate::gateway_body::request_spool::source_retry_delay(request_id, &mut 0);
+    tokio::time::timeout(
+        first_retry + std::time::Duration::from_secs(5),
+        state.responses_request_spool.drain_uploads(),
+    )
+    .await
+    .expect("operator request source must finish the metadata handoff");
     state.db.drain_gateway_persistence_for_test().await;
     state.persistence.drain_for_test().await;
     let writers = tokio::time::timeout(
@@ -680,14 +682,28 @@ async fn assert_inference_archive(
     .await
     .expect("operator inference request and response archives");
 
-    let owner = Uuid::now_v7();
     let pool = sqlx::AnyPool::connect(&state.config.database_url)
         .await
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
+            // This fixture has no worker. Publish delayed source/terminal
+            // events before statistics and only then claim the body.
+            state.db.publish_pending_proxy_started_events().await.unwrap();
+            let owner = Uuid::now_v7();
             for pending_id in state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap() {
                 state.db.write_claimed_terminal_stats_task(owner, pending_id).await.unwrap();
+            }
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id=$1 AND projected_at IS NULL",
+            )
+            .bind(request_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if pending != 0 {
+                tokio::task::yield_now().await;
+                continue;
             }
             for task in state.db.claim_conversation_archive_tasks(owner, 32).await.unwrap() {
                 // Match the production worker: durable terminal receipts carry
