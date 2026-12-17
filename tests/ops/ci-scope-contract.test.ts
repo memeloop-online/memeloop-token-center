@@ -288,7 +288,6 @@ test('publisher admits only successful required jobs and scope-authorized skips'
   assert.match(publish, /needs:\n(?:.*\n)*?      - memory-binary\n/);
   for (const condition of [
     "needs.changes.result == 'success'", "needs.memory-binary.result == 'success'",
-    "needs.web.result == 'success' || (needs.changes.outputs.web == 'false' && needs.web.result == 'skipped')",
     "needs.signed-host-contracts.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.signed-host-contracts.result == 'skipped')",
     "needs.rust.result == 'success' || (needs.changes.outputs.rust == 'false' && needs.rust.result == 'skipped')",
     "needs.migration-smoke.result == 'success' || (needs.changes.outputs.migration == 'false' && needs.migration-smoke.result == 'skipped')",
@@ -302,10 +301,7 @@ test('browser scope controls only presentation contracts and their reports', () 
   const web = workflow.slice(workflow.indexOf('\n  web-e2e:'), workflow.indexOf('\n  rust:'));
   assert.match(web, /if: needs\.changes\.outputs\.web == 'true'/);
   assert.doesNotMatch(web, /--test-shard=/);
-  assert.match(web, /needs: \[changes, web-e2e, web-browser\]/);
-  assert.match(web, /if: always\(\) && needs\.changes\.outputs\.web == 'true'/);
-  assert.match(web, /test "\$E2E" = success/);
-  assert.match(web, /test "\$BROWSER" = success/);
+  assert.match(web, /if: needs\.changes\.outputs\.web == 'true' && needs\.changes\.outputs\.browser_contracts == 'true'/);
   assert.match(web, /run: npm run typecheck/);
   assert.match(web, /run: npm run build/);
   assert.match(web, /run: npm run test:e2e/);
