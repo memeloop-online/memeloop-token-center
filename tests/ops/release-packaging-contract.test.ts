@@ -207,7 +207,9 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     assert.equal(step['continue-on-error'], true);
     assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
   };
-  const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
+  const [checkout, pack, advisories, shareAdvisories, upload] = jobs['memory-binary']!.steps!;
+  assert.equal(advisories?.id, 'rustsec');
+  assert.equal(shareAdvisories?.with?.name, 'rustsec-${{ github.sha }}');
   assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
   assert.equal(checkout?.with?.['fetch-depth'], 0);
   assert.equal(checkout?.with?.['persist-credentials'], false);
@@ -297,6 +299,12 @@ test('runner tools verify cached and downloaded archives before extraction', () 
     'bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz"',
     'tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz"',
   ]);
+  const wasm = jobs?.['signed-host-contracts']?.steps?.find(step => step.run?.includes('wasm-tools.tar.gz'))?.run ?? '';
+  inOrder(wasm, [
+    'node .github/actions/runner-tool.ts wasm-tools',
+    '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d "$RUNNER_TEMP/wasm-tools.tar.gz"',
+    'tar -xzf "$RUNNER_TEMP/wasm-tools.tar.gz"',
+  ]);
 });
 
 test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
@@ -339,8 +347,10 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   inOrder(prepare?.run ?? '', [
     'set -euo pipefail', 'docker pull', 'exit 0', 'install -m600 "$archive" crane.tar.gz', `! ${checksum}; then`,
     'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
-    'tar -xzf crane.tar.gz crane', './crane config',
+    'tar -xzf crane.tar.gz crane', './crane config --platform linux/amd64 "$installer"',
+    './crane export --platform linux/amd64 "$installer"',
   ]);
+  assert.ok(prepare?.run?.includes('installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"'));
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {

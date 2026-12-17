@@ -262,6 +262,37 @@ jobs:
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-${{ runner.arch }}-0.22.2-rust-1.95.0
+      - name: Download this run's upstream advisory database
+        id: rustsec-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rustsec-${{ github.sha }}
+          path: ${{ runner.temp }}/rustsec
+      - name: Use the same RustSec commit for both scanners
+        if: steps.rustsec-download.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/rustsec"
+          sha=$(cat revision)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          git init --quiet --bare --template= --initial-branch=main db.git
+          git -C db.git index-pack --stdin --fsck-objects < advisory.pack
+          echo "$sha" > db.git/shallow
+          git -C db.git update-ref refs/heads/main "$sha"
+          git -C db.git fsck --strict
+          n=${GIT_CONFIG_COUNT:-0}
+          {
+            # cargo-audit includes .git; cargo-deny uses the suffixless URL.
+            for suffix in .git ''; do
+              echo "GIT_CONFIG_KEY_$n=url.file://$PWD/db.git.insteadOf"
+              echo "GIT_CONFIG_VALUE_$n=https://github.com/RustSec/advisory-db$suffix"
+              n=$((n+1))
+            done
+            echo "GIT_CONFIG_COUNT=$n"
+          } >> "$GITHUB_ENV"
       - name: Enforce license, source, duplicate, ban, and advisory policy
         run: |
           set -euo pipefail
@@ -271,15 +302,7 @@ jobs:
             9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz" \
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
-          scan() { "$dir/cargo-deny" --all-features check advisories bans licenses sources; }
-          if ! scan 2>&1 | tee "$dir/scan.log"; then
-            grep -Fq 'failed to fetch advisory database https://github.com/RustSec/advisory-db' "$dir/scan.log" || exit 1
-            grep -Eq 'GnuTLS|Connection reset|Operation too slow|timed out|early EOF' "$dir/scan.log" || exit 1
-            echo "::warning::Retrying an interrupted RustSec download over HTTP/1.1"
-            n=${GIT_CONFIG_COUNT:-0}
-            export "GIT_CONFIG_KEY_$n=http.version" "GIT_CONFIG_VALUE_$n=HTTP/1.1" GIT_CONFIG_COUNT=$((n+1))
-            scan
-          fi
+          "$dir/cargo-deny" --all-features check advisories bans licenses sources
       - name: Install the pinned RustSec scanner with its audited lockfile
         if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version 0.22.2 --locked
@@ -633,6 +656,8 @@ jobs:
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/prepare-signed-host
+        env:
+          MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
         with:
@@ -659,10 +684,9 @@ jobs:
           workflow: publish-examples.yml
       - name: Verify that the installed Codex planner has no imports and exports its planner interface
         run: |
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz \
-            --output "$RUNNER_TEMP/wasm-tools.tar.gz"
-          echo '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  '"$RUNNER_TEMP/wasm-tools.tar.gz" | sha256sum --check
+          node .github/actions/runner-tool.ts wasm-tools \
+            097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d "$RUNNER_TEMP/wasm-tools.tar.gz" \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz
           mkdir -p "$RUNNER_TEMP/component-tools"
           tar -xzf "$RUNNER_TEMP/wasm-tools.tar.gz" -C "$RUNNER_TEMP/component-tools" --strip-components=1
           planner="$RUNNER_TEMP/host-plugin-fixtures/mtc-codex-expiring-reset/plugin.wasm"
@@ -1282,6 +1306,29 @@ jobs:
             git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
               awk '$1 == "160000" { exit 1 } { print $2 }'
           done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+      - name: Fetch the latest RustSec main commit before running repository code
+        id: rustsec
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --no-tags --depth=1 --branch main --bare https://github.com/RustSec/advisory-db db.git
+          mkdir rustsec
+          git -C db.git rev-parse HEAD > rustsec/revision
+          git -C db.git rev-list --objects --no-object-names HEAD |
+            git -C db.git pack-objects --stdout > rustsec/advisory.pack
+      - name: Share the current advisory database with the dependency job
+        if: steps.rustsec.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: rustsec-${{ github.sha }}
+          path: ${{ runner.temp }}/rustsec
+          overwrite: true
+          compression-level: 0
+          retention-days: 1
       - name: Share the same-run Git snapshot with isolated checks
         if: steps.source-pack.outcome == 'success'
         continue-on-error: true
