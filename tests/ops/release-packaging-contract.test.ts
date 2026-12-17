@@ -217,7 +217,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.match(pack!.run!, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
   assert.ok(pack!.run!.includes('git rev-parse "$revision" "$revision^{tree}"'));
   assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
-  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| LC_ALL=C sort -u \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
+  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
   assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
   optional(upload!);
   assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
