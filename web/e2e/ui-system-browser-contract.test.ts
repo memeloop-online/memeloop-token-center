@@ -240,15 +240,22 @@ test('shared surfaces contain long content and retain keyboard actions across lo
             const measurement = await page.waitForFunction(async element => {
               const surface = element.closest('.request-metadata-surface');
               if (!surface) return false;
-              const moving = () => surface.getAnimations({ subtree: true }).some(animation =>
-                (animation.pending || animation.playState === 'running')
-                && Number.isFinite(animation.effect?.getComputedTiming().endTime));
-              if (moving()) return false;
-              const before = element.getBoundingClientRect();
-              await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-              if (!element.isConnected || moving()) return false;
-              const { width, height } = element.getBoundingClientRect();
-              if (width !== before.width || height !== before.height) return false;
+              // Sample finite motion and geometry inline across two frames. A
+              // named helper is wrapped by the tsx keepNames transform and is
+              // undefined once the predicate is serialized into the page.
+              let measured: { width: number; height: number } | undefined;
+              for (let frame = 0; frame < 2; frame += 1) {
+                if (!element.isConnected) return false;
+                if (surface.getAnimations({ subtree: true }).some(animation =>
+                  (animation.pending || animation.playState === 'running')
+                  && Number.isFinite(animation.effect?.getComputedTiming().endTime))) return false;
+                const { width, height } = element.getBoundingClientRect();
+                if (measured && (width !== measured.width || height !== measured.height)) return false;
+                measured = { width, height };
+                if (frame === 0) await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+              }
+              if (!measured) return false;
+              const { width, height } = measured;
               const { minWidth, minHeight } = getComputedStyle(element);
               return { width, height, minWidth, minHeight };
             }, await requestCopy.elementHandle());
