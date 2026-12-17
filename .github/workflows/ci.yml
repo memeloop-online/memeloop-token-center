@@ -185,11 +185,26 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Prefer the pinned Trivy binary on self-hosted runners
+        id: trivy-cache
+        if: runner.environment == 'self-hosted'
+        run: |
+          cached="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/tools/trivy"
+          if [[ -f "$cached" ]]; then
+            dir=$(mktemp -d "$RUNNER_TEMP/trivy.XXXXXXXX")
+            install -m 500 "$cached" "$dir/trivy"
+            if echo "379d59f24a4a828c55de5f0b91b6805cc35d13580180b658820e648611256166  $dir/trivy" | sha256sum --check --strict; then
+              echo "$dir" >> "$GITHUB_PATH"
+              echo "hit=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
       - name: Reject secrets, high-risk dependency vulnerabilities and infrastructure misconfiguration
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db:2
         with:
+          version: v0.70.0
+          skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
