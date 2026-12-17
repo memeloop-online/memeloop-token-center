@@ -750,6 +750,32 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         "owner SELECT must prune unrelated leaf/index families"
     );
 
+    // A shared receipt scan must move on while the original writer still
+    // holds the row. Neither operational nor financial replay can treat the
+    // skipped row as a missing owner.
+    for scope in [
+        super::TerminalLockScope::Any,
+        super::TerminalLockScope::Pending,
+    ] {
+        let mut tx = fixture.replica.begin_write_transaction().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            Database::replay_terminal_without_waiting(fixture.replica.lock_request_terminal_owner(
+                &mut tx,
+                owner.request_id,
+                owner.tenant_id,
+                owner.key_id,
+                owner.reservation_id,
+                (None, scope),
+            )),
+        )
+        .await
+        .expect("receipt replay must not wait for the live writer")
+        .unwrap_err();
+        assert!(Database::terminal_replay_busy(&error));
+        tx.rollback().await.unwrap();
+    }
+
     let replica = fixture.replica.clone();
     let waiting_owner = owner.clone();
     let waiting = tokio::spawn(async move {
@@ -787,6 +813,18 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
     );
     let after_update_revision = revision().await;
     let mut operational = fixture.database.begin_write_transaction().await.unwrap();
+    let replay =
+        Database::replay_terminal_without_waiting(fixture.database.lock_request_terminal_owner(
+            &mut operational,
+            owner.request_id,
+            owner.tenant_id,
+            owner.key_id,
+            owner.reservation_id,
+            (None, super::TerminalLockScope::Pending),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.0, 0, "completed owners must reach the receipt guard");
     assert_eq!(
         fixture
             .database
