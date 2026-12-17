@@ -684,10 +684,9 @@ jobs:
           workflow: publish-examples.yml
       - name: Verify that the installed Codex planner has no imports and exports its planner interface
         run: |
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz \
-            --output "$RUNNER_TEMP/wasm-tools.tar.gz"
-          echo '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d  '"$RUNNER_TEMP/wasm-tools.tar.gz" | sha256sum --check
+          node .github/actions/runner-tool.ts wasm-tools \
+            097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d "$RUNNER_TEMP/wasm-tools.tar.gz" \
+            https://github.com/bytecodealliance/wasm-tools/releases/download/v1.252.0/wasm-tools-1.252.0-x86_64-linux.tar.gz
           mkdir -p "$RUNNER_TEMP/component-tools"
           tar -xzf "$RUNNER_TEMP/wasm-tools.tar.gz" -C "$RUNNER_TEMP/component-tools" --strip-components=1
           planner="$RUNNER_TEMP/host-plugin-fixtures/mtc-codex-expiring-reset/plugin.wasm"
