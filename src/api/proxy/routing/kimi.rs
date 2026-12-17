@@ -169,6 +169,27 @@ pub(super) fn prepare_with_rules(
             .get(crate::provider::RESPONSES_VIA_CHAT_COMPACTION_CONFIG)
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        // Only the candidate-local Chat tree loses WS session metadata. Preserve
+        // the native Responses payload for other candidates and archive capture.
+        let mut controls = serde_json::Map::new();
+        if dialect == crate::provider::ResponsesViaChatDialect::OpenAiChatV1
+            && crate::api::responses_ws::current().is_some_and(|turn| turn.official_codex)
+            && let Some(object) = forwarded.as_object_mut()
+        {
+            object.remove("client_metadata");
+            object.remove("prompt_cache_key");
+            for (field, key, chat_key) in [
+                ("reasoning", "effort", "reasoning_effort"),
+                ("text", "verbosity", "verbosity"),
+            ] {
+                if let Some(options) = object.get_mut(field).and_then(Value::as_object_mut)
+                    && options.get(key).is_some_and(Value::is_string)
+                    && let Some(value) = options.remove(key)
+                {
+                    controls.insert(chat_key.to_owned(), value);
+                }
+            }
+        }
         let (mut forwarded, context) = crate::api::responses_via_chat::prepare_owned_with_dialect(
             &route.upstream_model,
             forwarded,
@@ -176,6 +197,9 @@ pub(super) fn prepare_with_rules(
             translate_compaction,
             rules,
         )?;
+        if let Some(object) = forwarded.as_object_mut() {
+            object.extend(controls);
+        }
         crate::api::kimi_transport::repair_responses_messages(dialect, &mut forwarded, rules);
         return Ok((forwarded, Some(context)));
     }

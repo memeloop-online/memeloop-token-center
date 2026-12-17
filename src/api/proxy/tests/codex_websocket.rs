@@ -21,29 +21,40 @@ async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
         json!({"responses_transport":"chat_completions"}),
     )
     .await;
-    let wire = [
-        json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+    for (index, delta, finish) in [
+        (
+            0,
+            json!({"tool_calls":[{"index":0,"id":"call-shell","type":"function",
+            "function":{"name":"shell","arguments":"{}"}}]}),
+            "tool_calls",
+        ),
+        (1, json!({"content":"hello"}), "stop"),
+    ] {
+        let mut wire = [
+        json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]}),
         json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}),
     ]
     .into_iter()
     .map(|mut chunk| {
-        chunk["id"] = "chat-bridge".into();
+        chunk["id"] = format!("chat-bridge-{index}").into();
         chunk["model"] = fixture.upstream_model.clone().into();
         chunk["object"] = "chat.completion.chunk".into();
         format!("data: {chunk}\n\n")
     })
-    .collect::<String>()
-        + "data: [DONE]\n\n";
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .and(body_partial_json(
-            json!({"stream":true,"model":fixture.upstream_model}),
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
-        .expect(1)
-        .mount(&upstream)
-        .await;
+    .collect::<String>();
+        wire.push_str("data: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(
+                json!({"stream":true,"model":fixture.upstream_model}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+    }
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
@@ -57,9 +68,14 @@ async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
         .headers_mut()
         .insert(header::USER_AGENT, "codex_exec/0.154.0".parse().unwrap());
     let (mut client, _) = connect_async(handshake).await.unwrap();
-    let mut frame =
-        json!({"type":"response.create","model":fixture.model,"generate":false,"input":[]});
-    for index in 0..3 {
+    let mut frame = json!({"type":"response.create","model":fixture.model,"generate":false,"input":[],
+        "tools":[{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}}],
+        "client_metadata":{"thread_id":"thread-test"},"prompt_cache_key":"thread-test",
+        "reasoning":{"effort":"high"},"text":{"verbosity":"low"}});
+    let user = json!({"role":"user","content":"next"});
+    let output = json!({"type":"function_call_output","call_id":"call-shell","output":"hello"});
+    let mut call = Value::Null;
+    for index in 0..4 {
         client
             .send(Message::Text(frame.to_string().into()))
             .await
@@ -81,35 +97,57 @@ async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
         if index == 2 {
             assert_eq!(terminal["status"], 400, "{terminal}");
             assert_eq!(terminal["error"]["code"], "previous_response_not_found");
-            break;
+            assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+            frame
+                .as_object_mut()
+                .unwrap()
+                .remove("previous_response_id");
+            frame["input"] = json!([user, call, output]);
+            continue;
         }
         assert_eq!(terminal["type"], "response.completed", "{terminal}");
         let response = &terminal["response"];
         if index == 0 {
             assert_eq!(response["usage"]["total_tokens"], 0);
             assert!(upstream.received_requests().await.unwrap().is_empty());
+            frame.as_object_mut().unwrap().remove("generate");
+            frame["input"] = json!([user]);
+        } else if index == 1 {
+            call = response["output"][0].clone();
+            assert_eq!(call["type"], "function_call");
+            assert_eq!(call["name"], "shell");
+            assert_eq!(call["call_id"], "call-shell");
+            frame["input"] = json!([output]);
         } else {
             assert_eq!(response["output"][0]["content"][0]["text"], "hello");
         }
-        frame = json!({"type":"response.create","model":fixture.model,
-            "previous_response_id":response["id"].as_str().unwrap(),
-            "input":[{"role":"user","content":"next"}]});
+        frame["previous_response_id"] = response["id"].clone();
     }
     upstream.verify().await;
     let received = upstream.received_requests().await.unwrap();
     let forwarded: Value = received[0].body_json().unwrap();
     assert!(forwarded.get("previous_response_id").is_none());
     assert!(forwarded.get("generate").is_none());
+    assert!(forwarded.get("prompt_cache_key").is_none());
+    assert!(forwarded.get("client_metadata").is_none());
+    assert_eq!(forwarded["reasoning_effort"], "high");
+    assert_eq!(forwarded["verbosity"], "low");
     assert_eq!(forwarded["messages"][0]["role"], "user");
-    wait_for_request_settlement(&fixture, 1).await;
+    let retry: Value = received[1].body_json().unwrap();
+    assert_eq!(retry["messages"][1]["tool_calls"][0]["id"], "call-shell");
+    assert_eq!(retry["messages"][2]["tool_call_id"], "call-shell");
+    assert_eq!(retry["messages"][2]["content"], "hello");
+    wait_for_request_settlement(&fixture, 2).await;
     let rows = fixture
         .state
         .db
         .list_requests(fixture.key_id, 10)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (5, 3));
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!((row.input_tokens, row.output_tokens), (5, 3));
+    }
     gateway.abort();
 }
 

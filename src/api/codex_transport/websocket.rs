@@ -55,6 +55,7 @@ pub(in crate::api) struct Turn {
     downstream: tokio::sync::watch::Receiver<()>,
     pin: Option<(Uuid, Uuid)>,
     warmup: bool,
+    pub(in crate::api) official_codex: bool,
 }
 
 const MISSING: &str = "previous_response_not_found";
@@ -84,6 +85,7 @@ impl Session {
         &self,
         request: &mut Value,
         downstream: tokio::sync::watch::Receiver<()>,
+        official_codex: bool,
     ) -> Result<Turn, &'static str> {
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
         if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
@@ -120,9 +122,6 @@ impl Session {
             None
         };
         object.insert("stream".into(), Value::Bool(true));
-        if object.get("prompt_cache_key").is_none_or(Value::is_null) {
-            object.insert("prompt_cache_key".into(), Value::String(self.key.clone()));
-        }
         Ok(Turn {
             session: self.clone(),
             previous,
@@ -131,6 +130,7 @@ impl Session {
             downstream,
             pin,
             warmup,
+            official_codex,
         })
     }
 }
@@ -156,6 +156,12 @@ impl Turn {
             ));
         }
         object.insert("type".into(), "response.create".into());
+        if object.get("prompt_cache_key").is_none_or(Value::is_null) {
+            object.insert(
+                "prompt_cache_key".into(),
+                Value::String(self.session.key.clone()),
+            );
+        }
         Ok(())
     }
 
