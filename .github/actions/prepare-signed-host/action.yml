@@ -19,8 +19,6 @@ runs:
         name: signed-host-crane-${{ github.sha }}
         path: ${{ runner.temp }}/signed-host-tool
     - shell: bash
-      env:
-        MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
       run: |
         set -euo pipefail
         mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
