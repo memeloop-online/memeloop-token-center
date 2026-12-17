@@ -61,7 +61,10 @@ test('request filters find older astra routes, accept historical names, and prev
       await apply.click();
       await page.locator('.typed-filter-dialog').waitFor({ state: 'detached' });
       assert.equal(JSON.parse(await page.locator('#applied-filter').innerText()).conditions[0].value.value, 'gpt-6-astra');
+      assert.match(await page.locator('.typed-filter-actions button').first().innerText(), /\(1\)/);
+      assert.equal(await page.locator('.typed-filter-builder .filter-chip').count(), 0);
       await open();
+      assert.match(await page.locator('.typed-filter-dialog > .typed-filter-chips').innerText(), /gpt-6-astra/);
       await model.fill('historical-model-outside-catalog');
       await model.press('Escape');
       await apply.click();
