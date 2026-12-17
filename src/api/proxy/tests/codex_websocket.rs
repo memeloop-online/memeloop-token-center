@@ -8,6 +8,229 @@ use tokio_tungstenite::{
 
 struct CheckAccount;
 
+#[tokio::test]
+async fn websocket_native_http_responses_preserves_tool_history_and_model_alias() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
+        "websocket-http-responses",
+        upstream.uri(),
+        0,
+        None,
+        "http-json",
+        "deepseek-v4.1-flash",
+        json!({}),
+    )
+    .await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    for update in [
+        "UPDATE model_routes SET upstream_model = $1 WHERE id = $2",
+        "UPDATE model_route_upstream_accounts SET upstream_model = $1 WHERE model_route_id = $2",
+    ] {
+        sqlx::query(update)
+            .bind("deepseek-flash")
+            .bind(fixture.route_id.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    pool.close().await;
+    fixture
+        .state
+        .db
+        .upsert_model_price("deepseek-flash", "USD", Decimal::ONE, Decimal::ONE)
+        .await
+        .unwrap();
+    for index in 0..2 {
+        let mut response = completed_response_with_usage(5, 3);
+        response["id"] = format!("resp-http-{index}").into();
+        if index == 0 {
+            response["output"] = json!([{"type":"function_call","id":"fc-shell",
+                "call_id":"call-shell","name":"shell","arguments":"{}","status":"completed"}]);
+        } else {
+            response["output"][0]["content"][0]["text"] = "hello".into();
+        }
+        let wire = format!(
+            "event: response.completed\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"type":"response.completed","response":response})
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .and(header_matcher("accept", "text/event-stream"))
+            .and(body_partial_json(
+                json!({"model":"deepseek-flash","stream":true}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+    }
+    websocket_tool_roundtrip(&fixture, &upstream).await;
+    let received = upstream.received_requests().await.unwrap();
+    let retry: Value = received[1].body_json().unwrap();
+    assert_eq!(retry["input"][0]["content"], "next");
+    assert_eq!(retry["input"][1]["call_id"], "call-shell");
+    assert_eq!(retry["input"][2]["call_id"], "call-shell");
+    assert_eq!(retry["input"][2]["output"], "hello");
+    assert_eq!(retry["reasoning"]["effort"], "high");
+    assert_eq!(retry["text"]["verbosity"], "low");
+    assert_eq!(retry["prompt_cache_key"], "thread-test");
+    assert_eq!(retry["client_metadata"]["thread_id"], "thread-test");
+    assert!(retry.get("messages").is_none());
+}
+
+#[tokio::test]
+async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
+        "websocket-chat-bridge",
+        upstream.uri(),
+        0,
+        Some("openai-chat-usage-only"),
+        "http-json",
+        "deepseek-compatible-model",
+        json!({"responses_transport":"chat_completions"}),
+    )
+    .await;
+    for (index, delta, finish) in [
+        (
+            0,
+            json!({"tool_calls":[{"index":0,"id":"call-shell","type":"function",
+            "function":{"name":"shell","arguments":"{}"}}]}),
+            "tool_calls",
+        ),
+        (1, json!({"content":"hello"}), "stop"),
+    ] {
+        let mut wire = [
+        json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}),
+    ]
+    .into_iter()
+    .map(|mut chunk| {
+        chunk["id"] = format!("chat-bridge-{index}").into();
+        chunk["model"] = fixture.upstream_model.clone().into();
+        chunk["object"] = "chat.completion.chunk".into();
+        format!("data: {chunk}\n\n")
+    })
+    .collect::<String>();
+        wire.push_str("data: [DONE]\n\n");
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(
+                json!({"stream":true,"model":fixture.upstream_model}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&upstream)
+            .await;
+    }
+    websocket_tool_roundtrip(&fixture, &upstream).await;
+    let received = upstream.received_requests().await.unwrap();
+    let forwarded: Value = received[0].body_json().unwrap();
+    assert!(forwarded.get("prompt_cache_key").is_none());
+    assert!(forwarded.get("client_metadata").is_none());
+    assert_eq!(forwarded["reasoning_effort"], "high");
+    assert_eq!(forwarded["verbosity"], "low");
+    assert_eq!(forwarded["messages"][0]["role"], "user");
+    let retry: Value = received[1].body_json().unwrap();
+    assert_eq!(retry["messages"][1]["tool_calls"][0]["id"], "call-shell");
+    assert_eq!(retry["messages"][2]["tool_call_id"], "call-shell");
+    assert_eq!(retry["messages"][2]["content"], "hello");
+}
+
+async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockServer) {
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    handshake
+        .headers_mut()
+        .insert(header::USER_AGENT, "codex_exec/0.154.0".parse().unwrap());
+    let (mut client, _) = connect_async(handshake).await.unwrap();
+    let mut frame = json!({"type":"response.create","model":fixture.model,"generate":false,"input":[],
+        "tools":[{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}}],
+        "client_metadata":{"thread_id":"thread-test"},"prompt_cache_key":"thread-test",
+        "reasoning":{"effort":"high"},"text":{"verbosity":"low"}});
+    let user = json!({"role":"user","content":"next"});
+    let output = json!({"type":"function_call_output","call_id":"call-shell","output":"hello"});
+    let mut call = Value::Null;
+    for index in 0..4 {
+        client
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let event: Value = serde_json::from_str(&message).unwrap();
+                if matches!(
+                    event["type"].as_str(),
+                    Some("response.completed" | "error" | "response.failed")
+                ) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if index == 2 {
+            assert_eq!(terminal["status"], 400, "{terminal}");
+            assert_eq!(terminal["error"]["code"], "previous_response_not_found");
+            assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+            frame
+                .as_object_mut()
+                .unwrap()
+                .remove("previous_response_id");
+            frame["input"] = json!([user, call, output]);
+            continue;
+        }
+        assert_eq!(terminal["type"], "response.completed", "{terminal}");
+        let response = &terminal["response"];
+        if index == 0 {
+            assert_eq!(response["usage"]["total_tokens"], 0);
+            assert!(upstream.received_requests().await.unwrap().is_empty());
+            frame.as_object_mut().unwrap().remove("generate");
+            frame["input"] = json!([user]);
+        } else if index == 1 {
+            call = response["output"][0].clone();
+            assert_eq!(call["type"], "function_call");
+            assert_eq!(call["name"], "shell");
+            assert_eq!(call["call_id"], "call-shell");
+            frame["input"] = json!([output]);
+        } else {
+            assert_eq!(response["output"][0]["content"][0]["text"], "hello");
+        }
+        frame["previous_response_id"] = response["id"].clone();
+    }
+    upstream.verify().await;
+    let received = upstream.received_requests().await.unwrap();
+    for request in received {
+        let forwarded: Value = request.body_json().unwrap();
+        assert!(forwarded.get("previous_response_id").is_none());
+        assert!(forwarded.get("generate").is_none());
+        assert!(forwarded.get("type").is_none());
+    }
+    wait_for_request_settlement(fixture, 2).await;
+    let rows = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!((row.input_tokens, row.output_tokens), (5, 3));
+    }
+    gateway.abort();
+}
+
 impl server::Callback for CheckAccount {
     fn on_request(
         self,

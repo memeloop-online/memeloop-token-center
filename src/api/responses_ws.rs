@@ -134,7 +134,11 @@ async fn dispatch(
         return error(writer, 400, "invalid_json").await;
     };
     let (_live, downstream) = tokio::sync::watch::channel(());
-    let turn = match session.prepare(&mut request, downstream) {
+    let turn = match session.prepare(
+        &mut request,
+        downstream,
+        super::request_normalization::is_official_codex_user_agent(headers),
+    ) {
         Ok(turn) => turn,
         Err(code) => return error(writer, 400, code).await,
     };

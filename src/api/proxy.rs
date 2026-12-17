@@ -1226,17 +1226,17 @@ async fn route_parsed_request(
         "authorized candidate query completed"
     );
     retain_pinned_text_candidates(state, pinned_route, &mut candidates)?;
-    if let Some(turn) = super::responses_ws::current() {
-        candidates.retain(|candidate| {
-            codex_transport::is_driver(&candidate.driver)
-                && turn.allows(candidate.account_id, candidate.route_id)
-        });
-    }
     if let Some(account_id) = pinned_account {
         candidates.retain(|candidate| candidate.account_id == account_id);
         if candidates.is_empty() {
             return Err(AppError::Forbidden);
         }
+    }
+    if let Some(turn) = super::responses_ws::current()
+        && let Some(response) = turn.route(&mut candidates, &request_json)?
+    {
+        route_preparation.finish("completed", None, None);
+        return Ok(response);
     }
     if let Some((required_bytes, required_nodes)) =
         routing::native_chat_candidate_shape(protocol, &mut request_json, &candidates)?

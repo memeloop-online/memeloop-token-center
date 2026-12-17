@@ -24,7 +24,12 @@ impl Default for Session {
     }
 }
 
-struct Idle {
+enum Idle {
+    Native(Box<Native>),
+    EmptyWarmup(String),
+}
+
+struct Native {
     socket: Socket,
     identity: Identity,
     response: String,
@@ -49,6 +54,8 @@ pub(in crate::api) struct Turn {
     failure: Arc<OnceLock<(u16, &'static str)>>,
     downstream: tokio::sync::watch::Receiver<()>,
     pin: Option<(Uuid, Uuid)>,
+    warmup: bool,
+    pub(in crate::api) official_codex: bool,
 }
 
 const MISSING: &str = "previous_response_not_found";
@@ -78,12 +85,13 @@ impl Session {
         &self,
         request: &mut Value,
         downstream: tokio::sync::watch::Receiver<()>,
+        official_codex: bool,
     ) -> Result<Turn, &'static str> {
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
         if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
             return Err("invalid_websocket_message");
         }
-        let previous = match object.get("previous_response_id") {
+        let mut previous = match object.get("previous_response_id") {
             None | Some(Value::Null) => None,
             Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
             _ => return Err("invalid_previous_response_id"),
@@ -91,20 +99,29 @@ impl Session {
         if object.get("generate").is_some_and(|v| !v.is_boolean()) {
             return Err("invalid_generate");
         }
+        let warmup = object.get("generate") == Some(&Value::Bool(false));
+        if !warmup {
+            // Generation is the default; HTTP Responses has no such wire field.
+            object.remove("generate");
+        }
         let pin = if let Some(id) = &previous {
             let guard = self.idle.lock().map_err(|_| MISSING)?;
-            let idle = guard
-                .as_ref()
-                .filter(|s| s.response == *id)
-                .ok_or(MISSING)?;
-            Some((idle.identity.account, idle.identity.route))
+            match guard.as_ref() {
+                Some(Idle::Native(idle)) if idle.response == *id => {
+                    Some((idle.identity.account, idle.identity.route))
+                }
+                Some(Idle::EmptyWarmup(response)) if response == id => {
+                    // An empty local prewarm contributed no history to this input.
+                    object.remove("previous_response_id");
+                    previous = None;
+                    None
+                }
+                _ => return Err(MISSING),
+            }
         } else {
             None
         };
         object.insert("stream".into(), Value::Bool(true));
-        if object.get("prompt_cache_key").is_none_or(Value::is_null) {
-            object.insert("prompt_cache_key".into(), Value::String(self.key.clone()));
-        }
         Ok(Turn {
             session: self.clone(),
             previous,
@@ -112,6 +129,8 @@ impl Session {
             failure: Arc::default(),
             downstream,
             pin,
+            warmup,
+            official_codex,
         })
     }
 }
@@ -137,6 +156,12 @@ impl Turn {
             ));
         }
         object.insert("type".into(), "response.create".into());
+        if object.get("prompt_cache_key").is_none_or(Value::is_null) {
+            object.insert(
+                "prompt_cache_key".into(),
+                Value::String(self.session.key.clone()),
+            );
+        }
         Ok(())
     }
 
@@ -148,8 +173,55 @@ impl Turn {
         }
     }
 
-    pub(in crate::api) fn allows(&self, account: Uuid, route: Uuid) -> bool {
-        self.pin.is_none_or(|pin| pin == (account, route))
+    pub(in crate::api) fn route(
+        &self,
+        candidates: &mut Vec<crate::provider::AuthorizedUpstreamCandidate>,
+        request: &Value,
+    ) -> Result<Option<axum::response::Response>, crate::error::AppError> {
+        use axum::response::IntoResponse;
+        if self.warmup != (request.get("generate") == Some(&Value::Bool(false)))
+            || request.get("previous_response_id").and_then(Value::as_str)
+                != self.previous.as_deref()
+        {
+            return Err(crate::error::AppError::BadRequest(
+                "WebSocket turn changed during routing".into(),
+            ));
+        }
+        if let Some(pin) = self.pin {
+            candidates.retain(|c| super::is_driver(&c.driver) && pin == (c.account_id, c.route_id));
+            if candidates.is_empty() {
+                self.send_failure(MISSING);
+                return Err(crate::error::AppError::BadRequest(MISSING.into()));
+            }
+        }
+        if !self.warmup || candidates.is_empty() {
+            return Ok(None);
+        }
+        if candidates.iter().any(|c| super::is_driver(&c.driver)) {
+            candidates.retain(|c| super::is_driver(&c.driver));
+            return Ok(None);
+        }
+        // HTTP adapters cannot honor generate:false. Acknowledge the authorized
+        // prewarm before admission, without dispatching a billable completion.
+        let id = format!("resp_{}", Uuid::now_v7().simple());
+        if request
+            .get("input")
+            .is_none_or(|input| input.as_array().is_some_and(Vec::is_empty))
+            && let Ok(mut pending) = self.pending.lock()
+        {
+            *pending = Some(Idle::EmptyWarmup(id.clone()));
+        }
+        let event = serde_json::json!({"type":"response.completed","response":{
+            "id":id,"object":"response","status":"completed","output":[],
+            "usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}
+        }});
+        Ok(Some(
+            (
+                [(http::header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {event}\n\n"),
+            )
+                .into_response(),
+        ))
     }
 
     pub(in crate::api) fn observe(&self, value: &Value) -> bool {
@@ -185,7 +257,7 @@ impl Turn {
         };
         let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
         let mut socket = match idle {
-            Some(idle)
+            Some(Idle::Native(idle))
                 if idle.identity == identity
                     && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
             {
@@ -241,11 +313,11 @@ impl Turn {
                             .filter(|id| !id.is_empty())
                         && let Ok(mut idle) = turn.pending.lock()
                     {
-                        *idle = Some(Idle {
+                        *idle = Some(Idle::Native(Box::new(Native {
                             socket,
                             identity,
                             response: id.to_owned(),
-                        });
+                        })));
                     }
                     None
                 } else {
