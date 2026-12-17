@@ -1322,8 +1322,10 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .fetch_one(&terminal.pool)
         .await
         .unwrap();
+    // Pause after the legacy worker locks the account but before it locks
+    // any usage row, so only the account lock can gate the terminal worker.
     let trigger = format!(
-        "CREATE FUNCTION mixed_account_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF pg_backend_pid() = {legacy_pid} THEN PERFORM pg_advisory_xact_lock(hashtextextended('{schema}', 0)); END IF; RETURN NEW; END $$; CREATE TRIGGER mixed_account_gate AFTER UPDATE ON credit_accounts FOR EACH ROW EXECUTE FUNCTION mixed_account_gate();"
+        "CREATE FUNCTION mixed_account_gate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF pg_backend_pid() = {legacy_pid} THEN PERFORM pg_advisory_xact_lock(hashtextextended('{schema}', 0)); END IF; RETURN NULL; END $$; CREATE TRIGGER mixed_account_gate BEFORE UPDATE ON account_usage_state FOR EACH STATEMENT EXECUTE FUNCTION mixed_account_gate();"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(trigger))
         .execute(&database.pool)
