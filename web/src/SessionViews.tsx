@@ -333,13 +333,14 @@ function SessionActivity({ detail, summary, currency, loading, onSelect }: {
   </div>;
 }
 
-export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader }: {
+export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader }: {
   detail: LogicalSessionDetail;
   summary?: LogicalSessionSummary;
   currency?: string;
   showDiagnosticIds?: boolean;
   loading: boolean;
   onLoadOlder: () => void;
+  earlierFailure?: ReactNode;
   onSelect: (request: RequestView) => void;
   onClose?: () => void;
   /** Optional owner-scoped archive reader; the shared view never receives a credential. */
@@ -385,7 +386,7 @@ export function SessionDetailSurface({ detail, summary, currency, showDiagnostic
       ? <DeferredSessionDetails label={t('sessionReplay.originalArchives')}><SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} /></DeferredSessionDetails>
       : <SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} />)}
     <Disclosure title={t('sessions.executionTimeline')} defaultOpen={detail.unlinked}><SessionActivity detail={detail} summary={summary} currency={currency} loading={loading} onSelect={onSelect} /></Disclosure>
-    {detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>}
+    {earlierFailure ?? (detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>)}
     {!detail.unlinked && <Disclosure title={t('sessions.semantic')}><SemanticExecutionPanel detail={detail} /></Disclosure>}
     <div className="session-relationships"><Disclosure title={t('sessions.relationships')}>{detail.edges_truncated && <div className="notice warning">{t('sessions.edgesTruncated')}</div>}<div className="edge-list">{confirmedEdges.map((edge) => <div className="edge" key={`${edge.from_request_id ?? 'root'}-${edge.to_request_id}-${edge.relation}`}>
       <span className="status ok">{t(`conversationRelation.${edge.relation}`)}</span>

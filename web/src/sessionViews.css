@@ -14,6 +14,7 @@
 }
 
 .session-workspace.session-table-workspace { grid-template-columns: minmax(0, 1fr); }
+.session-table-workspace .session-detail-region { scroll-margin-top: var(--spacingVerticalXXL, 24px); }
 .session-table-scroll { max-height: 42vh; }
 .session-table th { position: sticky; top: 0; z-index: 1; background: var(--colorNeutralBackground1); }
 .session-table tr.selected { background: var(--colorBrandBackground2); }

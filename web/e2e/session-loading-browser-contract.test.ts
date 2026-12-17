@@ -67,6 +67,79 @@ test('initial session failures expose diagnostics and retry without reporting em
   }
 });
 
+test('a failed full refresh keeps its warning and rows across a successful incremental read', { timeout: 45_000 }, async context => {
+  if (!hasDefaultChromium(context)) return;
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html`);
+    await page.waitForFunction(() => window.sessionListReads === 1);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.locator('.session-detail').waitFor();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await page.waitForFunction(() => window.sessionListReads === 2);
+    await page.evaluate(() => window.resolveSessionList(400));
+    const retry = page.getByRole('button', { name: 'Retry loading sessions', exact: true });
+    await retry.waitFor();
+    await page.getByRole('button', { name: 'Simulate session event', exact: true }).click();
+    await page.waitForFunction(() => window.sessionListReads === 3);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.waitForFunction(() => window.sessionDetailReads === 2);
+    assert.equal(await page.evaluate(() => window.sessionReadTrace.at(-1)?.kind), 'summary');
+    assert.ok(await retry.isVisible());
+    assert.ok(await page.getByText(/Some entries may be out of date/).isVisible());
+    assert.ok(await page.locator('.session-table').getByText('Retained session').isVisible());
+    await retry.click();
+    await page.waitForFunction(() => window.sessionListReads === 4);
+    assert.equal(await page.evaluate(() => window.sessionReadTrace.at(-1)?.kind), 'list');
+    await page.evaluate(() => window.resolveSessionList(true));
+    await retry.waitFor({ state: 'detached' });
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('older session and request retries replay their own cursor without dropping rendered history', { timeout: 45_000 }, async context => {
+  if (!hasDefaultChromium(context)) return;
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?controlled-detail&pagination`);
+    await page.waitForFunction(() => window.sessionListReads === 1);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.waitForFunction(() => window.sessionDetailReads === 1);
+    await page.evaluate(() => window.resolveSessionDetail(true));
+    const click = (name: string) => page.getByRole('button', { name, exact: true }).click();
+    await click('Agent and request timing');
+    await click('Load older sessions');
+    await page.waitForFunction(() => window.sessionListReads === 2);
+    await page.evaluate(() => window.resolveSessionList(400));
+    await click('Load earlier requests');
+    await page.waitForFunction(() => window.sessionDetailReads === 2);
+    await page.evaluate(() => window.resolveSessionDetail(400));
+    await click('Retry loading older sessions');
+    await page.waitForFunction(() => window.sessionListReads === 3);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.locator('.session-table').getByText('Earlier session').waitFor();
+    assert.equal(await page.locator('.session-table tbody tr').count(), 3);
+    await click('Retry loading earlier requests');
+    await page.waitForFunction(() => window.sessionDetailReads === 3);
+    assert.equal(await page.locator('.session-event').count(), 1);
+    await page.evaluate(() => window.resolveSessionDetail(true));
+    await page.locator('.session-event').nth(1).waitFor();
+    assert.equal(await page.locator('.session-event').count(), 2);
+    assert.equal(await page.getByRole('alert').count(), 0);
+  } finally { await browser.close(); await server.close(); }
+});
+
 test('session reads retry a transient failure inside one deadline and remain cancellable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -206,7 +279,7 @@ test('manual and background pauses resume with authoritative list and selected d
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/session-loading.html?timed`);
     await page.waitForFunction(() => window.sessionListReads === 1);
     await page.evaluate(() => window.resolveSessionList(true));
     await page.waitForFunction(() => window.sessionDetailReads === 1);
@@ -234,6 +307,11 @@ test('manual and background pauses resume with authoritative list and selected d
     await page.waitForFunction(() => window.sessionListReads === 4);
     await page.evaluate(() => window.resolveSessionList(true));
     await page.waitForFunction(() => window.sessionDetailReads === 4);
+    await page.getByRole('button', { name: 'Simulate other credential event', exact: true }).click();
+    await page.waitForFunction(() => window.sessionListReads === 5);
+    await page.evaluate(() => window.resolveSessionList(true));
+    await page.waitForFunction(() => window.sessionDetailReads === 5);
+    assert.deepEqual(await page.evaluate(() => window.sessionReadTrace.map(read => read.kind)), Array(5).fill('list'));
   } finally { await browser.close(); await server.close(); }
 });
 

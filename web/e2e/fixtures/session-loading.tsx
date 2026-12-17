@@ -34,6 +34,7 @@ const tenantMode = new URLSearchParams(location.search).has('tenant-scope');
 const membershipMode = new URLSearchParams(location.search).has('membership');
 let membershipPhase: 'empty' | 'active' | 'terminal' = 'empty';
 const controlledDetail = new URLSearchParams(location.search).has('controlled-detail');
+const pagination = new URLSearchParams(location.search).has('pagination');
 const session: LogicalSessionSummary = {
   session_id: 'fixture-session', session_name: 'Retained session', task_kind: null,
   cluster_id: null, unlinked: false, key_id: 'fixture-key', key_alias: 'Fixture key',
@@ -150,9 +151,13 @@ window.fetch = async (input, init) => {
           : candidates;
         const sessions = location.search === '?invalid-page' && window.sessionListReads === 1 ? null
           : location.search === '?invalid-title' && window.sessionListReads === 1 ? [{ ...session, session_name: 123 }]
+          : pagination && selected.before_session_id === unlinkedSession.session_id && selected.before_key_id === session.key_id && selected.before_last_activity_at === '900'
+            ? [{ ...session, session_id: 'old-session', session_name: 'Earlier session', last_activity_at: 800 }]
           : summaries;
+        const next_cursor = pagination && !selected.before_session_id
+          ? { before_session_id: unlinkedSession.session_id, before_key_id: session.key_id, before_last_activity_at: 900 } : null;
         resolve(new Response(JSON.stringify(status >= 200 && status < 300
-          ? { generated_at: Date.now(), sessions, ...(identities ? {} : { next_cursor: null }) }
+          ? { generated_at: Date.now(), sessions, ...(identities ? {} : { next_cursor }) }
           : { error: { message: 'Fixture list unavailable' } }), { status, headers: { 'x-mtc-request-id': '019f4b00-1111-7111-8111-111111111111' } }));
       };
     });
@@ -163,11 +168,15 @@ window.fetch = async (input, init) => {
   if (url.includes('/sessions/')) window.sessionDetailReads += 1;
   const detailResponse = (result: boolean | number) => {
     const status = typeof result === 'number' ? result : result ? 200 : 503;
+    const earlier = pagination && requestUrl.searchParams.get('before_request_id') === 'archived-fixture-request'
+      && requestUrl.searchParams.get('before_created_at') === '1000';
+    const next_cursor = pagination && !earlier ? { before_request_id: 'archived-fixture-request', before_created_at: 1000 } : null;
     return new Response(JSON.stringify(status >= 200 && status < 300 ? {
     session_id: detailSession, cluster_id: null, unlinked: detailSession.startsWith('unlinked:'),
-    requests: tenantMode ? (sessionRequests[detailSession] ?? []).map(request => ({ ...request,
+    requests: earlier ? [{ ...sessionRequests[session.session_id]![0]!, request_id: 'older-request', created_at: 800 }]
+      : tenantMode ? (sessionRequests[detailSession] ?? []).map(request => ({ ...request,
       request_id: `${requestedTenant}-request`, model: `${requestedTenant}-model`,
-    })) : sessionRequests[detailSession] ?? [], edges: [], has_more: false, next_cursor: null, edges_truncated: false,
+    })) : sessionRequests[detailSession] ?? [], edges: [], has_more: Boolean(next_cursor), next_cursor, edges_truncated: false,
     } : { error: { message: 'Fixture detail unavailable' } }), { status });
   };
   if (tenantMode && url.includes('/sessions/')) {
@@ -198,7 +207,7 @@ window.fetch = async (input, init) => {
 function Fixture() {
   const [revision, setRevision] = useState(0);
   const [tenant, setTenant] = useState(tenantMode ? 'tenant-a' : 'default');
-  const [refreshInterval, setRefreshInterval] = useState(0);
+  const [refreshInterval, setRefreshInterval] = useState(new URLSearchParams(location.search).has('timed') ? 300_000 : 0);
   const [backgroundPaused, setBackgroundPaused] = useState(false);
   const keys = useRef(new Set<string>());
   const overflowed = useRef(false);

@@ -159,8 +159,18 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   const [detailLoading, setDetailLoading] = useState(false);
   const [nextCursor, setNextCursor] = useState<LogicalSessionCursor | null>(null);
   const [generatedAt, setGeneratedAt] = useState(0);
-  const [listError, setListError] = useState<{ scope: string; message: string }>();
+  const [listError, setListError] = useState<{ scope: string; message: string; full: boolean }>();
   const [detailError, setDetailError] = useState<{ scope: string; message: string }>();
+  const [olderError, setOlderError] = useState<{ scope: string; message: string; cursor: LogicalSessionCursor }>();
+  const [earlierError, setEarlierError] = useState<{ scope: string; message: string; cursor: NonNullable<LogicalSessionDetail['next_cursor']> }>();
+  const detailRegion = useRef<HTMLDivElement>(null);
+  const focusDetail = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusDetail.current || !selected || (!detail && !detailError)) return;
+    focusDetail.current = false;
+    detailRegion.current?.focus({ preventScroll: true });
+    detailRegion.current?.scrollIntoView({ block: 'start' });
+  }, [selected, detail, detailError]);
   const hasSnapshot = useRef(false);
   const focusedFilters = useMemo<SessionFilters>(() => focus && !isUnlinkedSession(focus.sessionId)
     ? { ...emptySessionFilters, q: focus.sessionId, keyId: focus.keyId ?? '' }
@@ -229,7 +239,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     requestArchivePath(tenant, requestId, side), token.trim(), offset, length, etag, AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
   ), [tenant, token]);
 
-  async function loadSessions(older = false, selectedFilters = filters, background = false) {
+  async function loadSessions(older = false, selectedFilters = filters, background = false, cursor = nextCursor) {
     const sequence = ++listSequence.current;
     const request = listRequests.current.begin();
     const requestScope = scopeKey;
@@ -241,7 +251,6 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     if (!background) setLoading(true);
     else setRefreshing(true);
     listInFlight.current = true;
-    setListError(undefined);
     try {
       // A list read is idempotent. Retry early transient failures inside the
       // existing 15-second user-visible budget; scope/filter cancellation still
@@ -259,12 +268,14 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
             next_cursor: null,
           }
         : await apiRead<LogicalSessionListResponse>(
-            sessionsPath(tenant, selectedFilters, older ? nextCursor ?? undefined : undefined),
+            sessionsPath(tenant, selectedFilters, older ? cursor ?? undefined : undefined),
             credential,
             { attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal },
           );
       if (!request.isCurrent() || sequence !== listSequence.current) return false;
       validateSessionPage(response);
+      if (older) setOlderError(undefined);
+      else setListError(undefined);
       const page = response.sessions;
       const resetActiveTail = background && loadedOlderList.current && selectedFilters.state === 'active';
       setSessions((current) => {
@@ -304,7 +315,9 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       return true;
     } catch (reason) {
       if (!request.isCurrent() || sequence !== listSequence.current) return false;
-      setListError({ scope: requestScope, message: messageOf(reason, t('sessions.loadFailed')) });
+      const message = messageOf(reason, t('sessions.loadFailed'));
+      if (older && cursor) setOlderError({ scope: requestScope, message, cursor });
+      else setListError({ scope: requestScope, message, full: true });
       // A failed live refresh is not an empty result set. Keep the current
       // scoped page (including older pages) and report the refresh failure.
       // Keep an already rendered page while a same-scope manual retry fails.
@@ -334,11 +347,12 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       });
       if (!request.isCurrent() || sequence !== listSequence.current) return undefined;
       validateSessionPage(response);
-      setListError(undefined);
+      setListError(current => current?.full ? current : undefined);
       return response;
     } catch (reason) {
       if (!request.isCurrent() || sequence !== listSequence.current) return undefined;
-      setListError({ scope: requestScope, message: messageOf(reason, t('sessions.loadFailed')) });
+      const message = messageOf(reason, t('sessions.loadFailed'));
+      setListError(current => current?.full ? current : { scope: requestScope, message, full: false });
       return undefined;
     } finally {
       if (request.isCurrent() && sequence === listSequence.current) {
@@ -359,6 +373,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     selectedRef.current = session;
     const requestScope = scopeKey;
     loadedOlderDetail.current = false;
+    setEarlierError(undefined);
     setSelected(session); setDetail(undefined); setDetailScope(''); setDetailLoading(true); setDetailError(undefined);
     try {
       const next = await apiRead<LogicalSessionDetail>(detailPath(tenant, session), token.trim(), {
@@ -418,20 +433,21 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     }
   }
 
-  async function loadEarlier() {
+  async function loadEarlier(cursor = detail?.next_cursor) {
     const current = detail;
     const session = selected;
-    if (!current?.next_cursor || !session || detailInFlight.current) return;
+    if (!current || !cursor || !session || detailInFlight.current) return;
     const request = detailRequests.current.begin();
     detailInFlight.current = true;
     const requestScope = scopeKey;
-    setDetailLoading(true); setDetailError(undefined);
+    setDetailLoading(true);
     try {
-      const page = await apiRead<LogicalSessionDetail>(detailPath(tenant, session, current.next_cursor), token.trim(), {
+      const page = await apiRead<LogicalSessionDetail>(detailPath(tenant, session, cursor), token.trim(), {
         attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
       });
       if (!request.isCurrent()) return;
       loadedOlderDetail.current = true;
+      setEarlierError(undefined);
       setDetail((latest) => {
         if (!latest || latest.session_id !== page.session_id) return latest;
         const requestIds = new Set(page.requests.map((request) => request.request_id));
@@ -446,7 +462,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
       setDetailScope(requestScope);
     } catch (reason) {
       if (request.isCurrent()) {
-        setDetailError({ scope: requestScope, message: messageOf(reason, t('sessions.detailFailed')) });
+        setEarlierError({ scope: requestScope, cursor, message: messageOf(reason, t('sessions.detailFailed')) });
       }
     } finally {
       if (request.isCurrent()) { detailInFlight.current = false; setDetailLoading(false); if (detailRefreshDirty.current) scheduleRefresh(); }
@@ -595,6 +611,8 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     handledFocus.current = 0;
     setSessions([]); setListScope(''); setDetail(undefined); setDetailScope(''); setSelected(undefined); setNextCursor(null); setGeneratedAt(0);
     hasSnapshot.current = false;
+    focusDetail.current = false;
+    setOlderError(undefined); setEarlierError(undefined);
     setLoading(false); setDetailLoading(false); setRefreshing(false); setListError(undefined); setDetailError(undefined);
     setNamingBatch(undefined);
     if (!token.trim()) {
@@ -641,7 +659,8 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     seenRevision.current = revision;
     if (!token.trim() || !autoRefreshRef.current) return;
     refreshCancelled.current = false;
-    if (queuePendingSessionEvents() === 0 && refreshIntervalRef.current > 0) {
+    queuePendingSessionEvents();
+    if (refreshIntervalRef.current > 0) {
       forceListRefresh.current = true;
       forceDetailRefresh.current = Boolean(selectedRef.current);
     }
@@ -655,6 +674,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     if (enabled && !backgroundPaused) {
       refreshCancelled.current = false;
       queuePendingSessionEvents();
+      forceListRefresh.current = true;
       forceDetailRefresh.current = Boolean(selectedRef.current);
       refreshDirty.current = true;
       scheduleRefresh();
@@ -683,6 +703,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     refreshCancelled.current = false;
     if (resumedFromBackground) {
       queuePendingSessionEvents();
+      forceListRefresh.current = true;
       forceDetailRefresh.current = Boolean(selectedRef.current);
       refreshDirty.current = true;
     }
@@ -791,7 +812,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
   const visibleDetail = detailScope === scopeKey ? detail : undefined;
   const visibleListError = listError?.scope === scopeKey ? listError.message : '';
   const visibleDetailError = detailError?.scope === scopeKey ? detailError.message : '';
-  const listUnavailable = visibleListError && listScope !== scopeKey;
+  const listUnavailable = visibleListError && listScope !== scopeKey && !loading;
   const visibleNamingBatch = namingBatch?.scope === scopeKey ? namingBatch : undefined;
   const openSessionIdentity = (target: SessionIdentity) => {
     const next: SessionFilters = { q: target.session_id, keyId: target.key_id, model: '', state: '' };
@@ -803,6 +824,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     detailInFlight.current = false;
     setDetailLoading(false);
     setDetailError(undefined);
+    setEarlierError(undefined);
     setDetail(undefined);
     setDetailScope('');
     setSelected(undefined);
@@ -821,8 +843,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     selected && visibleDetail && !visibleDetail.unlinked && sessionIdentityUuid.test(visibleDetail.session_id) ? visibleDetail.session_id : null,
     (session) => session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credentialDisplayName(session.key_alias, t), true));
   return <>
-    {visibleListError && <Notice action={<Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(false, filters, listScope === scopeKey)}>{t('sessions.retryLoad')}</Button>}>{visibleListError}</Notice>}
-    {visibleDetailError && selected && <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void selectSession(selected)}>{t('sessions.retryLoad')}</Button>}>{visibleDetailError}</Notice>}
+    {visibleListError && <Notice action={<Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(false, filters, listScope === scopeKey)}>{t('sessions.retryLoad')}</Button>}>{listScope === scopeKey && listError?.full && `${t('sessions.staleList')} `}{visibleListError}</Notice>}
     <RequestRefreshControl
       intervalMs={refreshInterval}
       onIntervalChange={refreshCadence?.onIntervalChange ?? setLocalRefreshInterval}
@@ -856,16 +877,21 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     <div className="session-workspace session-table-workspace">
       <div>
         <SessionList values={visibleSessions} loading={loading} showCredential selected={selected} layout="table" onSelect={(session) => {
+          focusDetail.current = !isUnlinkedSession(session.session_id, session.unlinked);
           if (document.activeElement instanceof HTMLElement) listReturn.current = { element: document.activeElement, scrollY: window.scrollY };
           setReturnOrigin(undefined);
           void selectSession(session);
         }} />
-        {listScope === scopeKey && nextCursor && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={() => void loadSessions(true, filters)}>{loading ? t('common.loading') : t('sessions.loadOlder')}</Button></div>}
+        {olderError?.scope === scopeKey
+          ? <Notice action={<Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(true, filters, false, olderError.cursor)}>{t('sessions.retryOlder')}</Button>}>{olderError.message}</Notice>
+          : listScope === scopeKey && nextCursor && <div className="load-more"><Button appearance="secondary" disabled={loading || refreshing} onClick={() => void loadSessions(true, filters)}>{loading ? t('common.loading') : t('sessions.loadOlder')}</Button></div>}
       </div>
-      <div className="session-detail-region">
+      <div className="session-detail-region" ref={detailRegion} tabIndex={-1}>
+        {visibleDetailError && selected && <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => visibleDetail ? void refreshSelected(selected) : void selectSession(selected)}>{t('sessions.retryDetail')}</Button>}>{visibleDetailError}</Notice>}
         {!visibleDetail && detailLoading && <div className="session-detail-skeleton" role="status" aria-label={t('common.loading')}><i /><i /><i /><i /></div>}
         {!visibleDetail && !detailLoading && !visibleDetailError && visibleSessions.length > 0 && <div className="empty">{t('sessions.selectHint')}</div>}
         {visibleDetail && <SessionDetailSurface detail={visibleDetail} summary={selected} showDiagnosticIds loading={detailLoading} onLoadOlder={() => void loadEarlier()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader}
+          earlierFailure={earlierError?.scope === scopeKey ? <Notice action={<Button appearance="secondary" disabled={detailLoading} onClick={() => void loadEarlier(earlierError.cursor)}>{t('sessions.retryEarlier')}</Button>}>{earlierError.message}</Notice> : undefined}
           backNav={<p className="session-origin-nav"><Button appearance="transparent" className="table-link" onClick={returnFromDetail}><span aria-hidden="true">←</span> {t(returnOrigin ? 'sessions.backToRequest' : 'sessions.backToList')}</Button></p>}
           parentNav={selectedParent ? <p className="session-parent-nav"><Button appearance="transparent" className="table-link"
             onClick={() => openSessionIdentity(selectedParent.identity)}>{t('sessions.rel.backToParent', { name: selectedParent.label })}</Button></p> : undefined}

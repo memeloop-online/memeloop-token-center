@@ -281,6 +281,11 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     const listScroll = await page.evaluate(() => window.scrollY);
     await listOrigin.click();
     await readyDetail();
+    await page.waitForFunction(() => {
+      const region = document.querySelector('.session-detail-region');
+      const heading = region?.querySelector('h2')?.getBoundingClientRect();
+      return region === document.activeElement && heading && heading.top >= 0 && heading.bottom <= innerHeight;
+    });
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await page.getByRole('button', { name: 'Back to session list', exact: true }).click();
     await page.locator('.session-detail').waitFor({ state: 'detached' });
