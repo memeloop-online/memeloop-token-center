@@ -33603,6 +33603,11 @@
             "minimum": 0,
             "maximum": 4294967295
           },
+          "oauth_refresh_ahead_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 4294967295
+          },
           "database_max_connections": {
             "type": "integer",
             "minimum": 1,

@@ -112,6 +112,15 @@ impl Fixture {
             .filter(|request| request.url.path() == "/refresh")
             .count()
     }
+    async fn lifetime(&self, created_at: i64, expires_at: Option<i64>) {
+        sqlx::query("UPDATE upstream_credentials SET created_at=$1, expires_at=$2 WHERE upstream_account_id=$3 AND generation=1")
+            .bind(created_at)
+            .bind(expires_at)
+            .bind(self.account.to_string())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
     async fn supplier(&self) {
         Mock::given(method("POST"))
             .and(path("/refresh"))
@@ -120,6 +129,89 @@ impl Fixture {
             )
             .mount(&self.server)
             .await;
+    }
+}
+
+#[tokio::test]
+async fn oauth_proactive_refresh_respects_generation_lifetime_and_rejection() {
+    let f = Box::pin(Fixture::new()).await;
+    let now = crate::db::unix_millis();
+    let hour = 3_600_000;
+    for (lifetime, remaining, due) in [
+        (24 * hour, hour + 1, false),
+        (24 * hour, hour, true),
+        (hour, hour / 5 + 1, false),
+        (hour, hour / 5, true),
+        (60_000, 60_000, false),
+        (60_000, 12_000, true),
+        (0, 0, true),
+    ] {
+        let expires = now + remaining;
+        f.lifetime(expires - lifetime, Some(expires)).await;
+        let candidates = f
+            .state
+            .db
+            .oauth_refresh_candidates_for_catalog(now, hour, 1, &f.state.providers)
+            .await
+            .unwrap();
+        assert_eq!(!candidates.is_empty(), due, "{lifetime} / {remaining}");
+    }
+    f.lifetime(now, None).await;
+    assert!(
+        f.state
+            .db
+            .oauth_refresh_candidates_for_catalog(now, hour, 1, &f.state.providers,)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    f.state
+        .db
+        .observe_rejected_oauth_generation(f.account, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.state
+            .db
+            .oauth_refresh_candidates_for_catalog(now, 0, 1, &f.state.providers,)
+            .await
+            .unwrap(),
+        vec![(f.account, 1)]
+    );
+}
+
+#[tokio::test]
+async fn oauth_worker_applies_live_override_and_restores_inherited_lead_time() {
+    for helm in [None, Some(900)] {
+        let mut f = Box::pin(Fixture::new()).await;
+        f.supplier().await;
+        if let Some(seconds) = helm {
+            Arc::make_mut(&mut f.state.config).oauth_refresh_ahead_seconds = seconds;
+        }
+        let now = crate::db::unix_millis();
+        f.lifetime(now - 86_400_000, Some(now + 1_800_000)).await;
+        let publish = |revision, seconds: Option<u64>| {
+            f.state
+                .runtime_settings
+                .publish(crate::runtime_settings::Document {
+                    revision,
+                    settings: seconds
+                        .into_iter()
+                        .map(|n| ("oauth_refresh_ahead_seconds".into(), n))
+                        .collect(),
+                });
+        };
+        publish(1, Some(0));
+        Box::pin(run_oauth_batch_for_test(&f.state)).await;
+        assert_eq!(f.exchanges().await, 0);
+        publish(2, None);
+        Box::pin(run_oauth_batch_for_test(&f.state)).await;
+        if helm.is_some() {
+            assert_eq!(f.exchanges().await, 0);
+            publish(3, Some(2400));
+            Box::pin(run_oauth_batch_for_test(&f.state)).await;
+        }
+        assert_eq!(f.exchanges().await, 1);
     }
 }
 

@@ -1661,6 +1661,7 @@ impl Database {
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
         self.oauth_refresh_candidates_for_catalog(
             refresh_before,
+            0,
             limit,
             &crate::provider::ProviderCatalog::builtins(),
         )
@@ -1669,7 +1670,8 @@ impl Database {
 
     pub(crate) async fn oauth_refresh_candidates_for_catalog(
         &self,
-        refresh_before: i64,
+        now: i64,
+        ahead_millis: i64,
         limit: i64,
         catalog: &crate::provider::ProviderCatalog,
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
@@ -1683,16 +1685,36 @@ impl Database {
             .collect::<Vec<_>>()
             .join(",");
         let before = drivers.len() + 1;
-        let count = before + 1;
+        let current = before + 1;
+        let count = current + 1;
+        // The proactive window is at most the final fifth of this generation's
+        // lifetime. Expiry and rejection remain independent of its issue time.
         let sql = format!(
-            "SELECT a.id, a.credential_generation FROM upstream_accounts a JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL WHERE a.status = 'active' AND a.auth_kind = 'oauth' AND a.oauth_session_id IS NOT NULL AND a.oauth_refresh_url IS NOT NULL AND a.driver IN ({ids}) AND ((c.expires_at IS NOT NULL AND c.expires_at <= ${before}) OR EXISTS (SELECT 1 FROM upstream_oauth_rejected_generations r WHERE r.upstream_account_id = a.id AND r.credential_generation = a.credential_generation)) AND NOT EXISTS (SELECT 1 FROM upstream_oauth_refresh_leases l WHERE l.account_id = a.id AND l.credential_generation = a.credential_generation AND l.request_started_at IS NOT NULL AND l.pending_credential_ciphertext IS NULL) ORDER BY c.expires_at, a.id LIMIT ${count}",
+            "SELECT a.id, a.credential_generation
+             FROM upstream_accounts a
+             JOIN upstream_credentials c ON c.upstream_account_id = a.id
+                AND c.generation = a.credential_generation AND c.revoked_at IS NULL
+             LEFT JOIN upstream_oauth_rejected_generations r ON r.upstream_account_id = a.id
+                AND r.credential_generation = a.credential_generation
+             WHERE a.status = 'active' AND a.auth_kind = 'oauth'
+               AND a.oauth_session_id IS NOT NULL AND a.oauth_refresh_url IS NOT NULL
+               AND a.driver IN ({ids})
+               AND ((c.expires_at <= ${before} AND (c.expires_at <= ${current}
+                     OR c.expires_at - ${current} <= (c.expires_at - c.created_at) / 5))
+                    OR r.upstream_account_id IS NOT NULL)
+               AND NOT EXISTS (SELECT 1 FROM upstream_oauth_refresh_leases l
+                   WHERE l.account_id = a.id AND l.credential_generation = a.credential_generation
+                     AND l.request_started_at IS NOT NULL AND l.pending_credential_ciphertext IS NULL)
+             ORDER BY CASE WHEN r.upstream_account_id IS NOT NULL THEN 0 ELSE 1 END,
+                      c.expires_at, a.id LIMIT ${count}",
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for driver in drivers {
             query = query.bind(driver);
         }
         let rows = query
-            .bind(refresh_before)
+            .bind(now.saturating_add(ahead_millis))
+            .bind(now)
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;

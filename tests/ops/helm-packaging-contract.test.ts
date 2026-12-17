@@ -196,6 +196,7 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
         '--set', 'config.maxTcpConnectionsPerIp=2048',
         '--set', 'config.maxHttp2ConcurrentStreams=4294967295',
         '--set', 'config.groupRoutingPreparationTimeoutMillis=0',
+        '--set', 'config.oauthRefreshAheadSeconds=1800',
       ]),
       proxyMemory: render('proxy-memory', ['--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.gateway.resources.requests.memory=512Mi', '--set', 'roles.gateway.resources.limits.memory=768Mi']),
       fractionalMemory: render('fractional-memory', ['--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.gateway.resources.limits.memory=0.75Gi']),
@@ -308,6 +309,7 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['MTC_MAX_TCP_CONNECTIONS_PER_IP', '2048'],
       ['MTC_MAX_HTTP2_CONCURRENT_STREAMS', '4294967295'],
       ['MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS', '0'],
+      ['MTC_OAUTH_REFRESH_AHEAD_SECONDS', '1800'],
     ] as const) {
       lacks('default', `name: ${name}`);
       lacks('dev', `name: ${name}`);
@@ -459,6 +461,8 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['maxHttp2ConcurrentStreams', '4294967296'],
       ['groupRoutingPreparationTimeoutMillis', '-1'],
       ['groupRoutingPreparationTimeoutMillis', '4294967296'],
+      ['oauthRefreshAheadSeconds', '-1'],
+      ['oauthRefreshAheadSeconds', '4294967296'],
     ] as const) {
       const result = spawnSync(helm, ['template', 'invalid-transport-limit', chart, '--set', `config.${key}=${value}`], { cwd: repository, encoding: 'utf8', shell: false });
       assert.notEqual(result.status, 0, `chart accepted config.${key}=${value}`);

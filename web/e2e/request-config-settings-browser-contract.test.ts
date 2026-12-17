@@ -66,9 +66,13 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await batch.fill('0');
     assert.ok(await save.isDisabled());
     await batch.fill('77');
+    const oauthRow = runtime.locator('.request-config-row').filter({ hasText: 'OAuth 提前续期时间（秒）' });
+    await oauthRow.getByText(/最多提前令牌有效期的 20%/).waitFor();
+    await oauthRow.getByRole('textbox').fill('1800');
     await runtime.locator('#runtime-group_routing_preparation_timeout_millis').fill('0');
     await save.click();
     await runtime.getByText('设置版本：9').waitFor();
+    await oauthRow.getByText('生效值：1800').waitFor();
     await backupRow.getByText('当前已开启').waitFor();
     await backupRow.getByText('界面设置').waitFor();
     await runtime.getByText('Helm 配置', { exact: true }).waitFor();
@@ -86,11 +90,13 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await runtime.locator('#runtime-projection_batch_limit[value="77"]').waitFor();
     assert.equal(await batch.inputValue(), '77');
     await backupRow.getByRole('button', { name: '清除覆盖' }).click();
+    await oauthRow.getByRole('button', { name: '清除覆盖' }).click();
     assert.equal(await backup.isChecked(), false);
     await backupRow.getByText('保存后继承：关闭').waitFor();
     await backupRow.getByText('当前已开启').waitFor();
     await save.click();
     await runtime.getByText('设置版本：10').waitFor();
+    await oauthRow.getByText('生效值：3600').waitFor();
     await backupRow.getByText('Helm 配置').waitFor();
     await backupRow.getByText('当前已关闭').waitFor();
     await backup.click();

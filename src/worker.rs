@@ -32,7 +32,6 @@ pub(crate) const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
-const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
 const MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
 
 fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
@@ -152,11 +151,19 @@ async fn refresh_oauth_batch(
     blocking: &BlockingTasks,
 ) -> Result<(), AppError> {
     tracing::info!(stage = "oauth_scan_start", "OAuth renewal phase");
-    let refresh_before = crate::db::unix_millis().saturating_add(OAUTH_REFRESH_AHEAD_MILLIS);
     let pinned = state.clone().pin_application_plugins().await?;
+    let ahead_seconds = state.runtime_settings.resolve(
+        crate::runtime_settings::RuntimeSettings::OAUTH_REFRESH_AHEAD_SECONDS,
+        state.config.oauth_refresh_ahead_seconds.into(),
+    );
     let accounts = state
         .routing_persistence_db
-        .oauth_refresh_candidates_for_catalog(refresh_before, 20, &pinned.providers)
+        .oauth_refresh_candidates_for_catalog(
+            crate::db::unix_millis(),
+            ahead_seconds as i64 * 1_000,
+            20,
+            &pinned.providers,
+        )
         .await?;
     tracing::info!(
         stage = "oauth_scan_complete",

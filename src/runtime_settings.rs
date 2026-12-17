@@ -135,6 +135,12 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
         None,
     ),
     ("group_routing_preparation_timeout_millis", 0, 250, None),
+    (
+        RuntimeSettings::OAUTH_REFRESH_AHEAD_SECONDS,
+        0,
+        crate::config::default_oauth_refresh_ahead_seconds() as u64,
+        None,
+    ),
     ("database_max_connections", 1, 4, None),
     ("database_aux_pool_max_connections", 1, 2, None),
     ("projection_batch_limit", 1, 32, Some(4)),
@@ -142,6 +148,7 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
 ];
 
 impl RuntimeSettings {
+    pub(crate) const OAUTH_REFRESH_AHEAD_SECONDS: &'static str = "oauth_refresh_ahead_seconds";
     pub const RAW_BODY_BACKUP_ENABLED: &'static str = "raw_body_backup_enabled";
     pub const DEFAULT_RAW_BODY_BACKUP_ENABLED: bool = true;
 
