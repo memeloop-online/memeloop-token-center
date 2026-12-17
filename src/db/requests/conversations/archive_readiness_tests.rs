@@ -3952,10 +3952,58 @@ async fn independent_body_with_references(with_parent: bool) {
     .await
     .unwrap();
     seed.commit().await.unwrap();
+    let owner = fixture.claim().await;
+    let mut writer = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut writer)
+        .await
+        .unwrap();
+    if with_parent {
+        db.update_claimed_conversation_identity(owner, fixture.request_id)
+            .await
+            .unwrap();
+    } else {
+        db.update_declared_conversation_identities(None, 32)
+            .await
+            .unwrap();
+    }
+    let mapped = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM conversation_observations o
+         JOIN request_stats_facts f ON f.request_id=o.request_id AND f.session_id=o.cluster_id
+         JOIN conversation_projection_outbox p ON p.request_id=o.request_id
+         WHERE o.request_id=$1 AND o.leaf_node_hash IS NULL AND p.projected_at IS NULL
+           AND COALESCE(p.terminal_lease_owner,p.lease_owner)=$2",
+    )
+    .bind(&request)
+    .bind(owner.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(mapped, 1, "identity must commit alongside an online writer");
+    // Replay through the other entry point before the body is acknowledged.
+    db.update_claimed_conversation_identity(owner, fixture.request_id)
+        .await
+        .unwrap();
     db.update_declared_conversation_identities(None, 32)
         .await
         .unwrap();
-    let owner = fixture.claim().await;
+    for table in [
+        "session_usage_totals",
+        "session_usage_hourly",
+        "session_usage_daily",
+    ] {
+        let sql = format!(
+            "SELECT s.requests,s.cost_micros=f.cost_micros FROM {table} s
+            JOIN request_stats_facts f ON f.key_id=s.key_id AND f.session_id=s.session_id
+            WHERE f.request_id=$1"
+        );
+        let totals: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(&request)
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(totals, [(1, true)], "{table}");
+    }
+    writer.rollback().await.unwrap();
     for reference in [Some("resp-independent"), hints.turn_id.as_deref()]
         .into_iter()
         .flatten()
@@ -4106,14 +4154,16 @@ async fn postgres_concurrent_session_moves_conserve_one_unlinked_bucket() {
     };
     let a = Uuid::now_v7();
     let b = Uuid::now_v7();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(migrate(first, a), migrate(second, b));
-    })
-    .await
-    .expect("distinct moves from the same source must make progress");
+    for (first_target, second_target) in [(a, b), (b, a)] {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(migrate(first, first_target), migrate(second, second_target));
+        })
+        .await
+        .expect("shared-source and opposing moves must make progress");
+    }
     let mut expected = vec![
-        (a.to_string(), 1, second_cost - 7),
-        (b.to_string(), 1, second_cost),
+        (b.to_string(), 1, second_cost - 7),
+        (a.to_string(), 1, second_cost),
     ];
     expected.sort();
     for table in [
@@ -4167,6 +4217,13 @@ async fn postgres_incomplete_delta_restarts_only_under_exclusive_gate() {
     lock_request_stats_writer_in_transaction(&mut online)
         .await
         .unwrap();
+    assert_eq!(
+        db.update_declared_conversation_identities(None, 32)
+            .await
+            .unwrap(),
+        None,
+        "an incomplete identity delta must roll back and keep its page while rebuilding is blocked"
+    );
     let result =
         crate::worker::recover_claimed_session_body(&fixture.state, owner, fixture.request_id)
             .await;

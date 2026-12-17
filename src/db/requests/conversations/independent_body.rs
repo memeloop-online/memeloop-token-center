@@ -11,6 +11,16 @@ pub(super) async fn try_lock(
     if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(tx).await? {
         return Err(ConversationContentError::WriterBusy("stats_shared_busy"));
     }
+    try_lock_membership(tx, request_id, Some(owner)).await
+}
+
+/// Identity publication already holds the eligible outbox row under the
+/// shared gate. It may move an unlinked fact, never acknowledge a body lease.
+pub(super) async fn try_lock_membership(
+    tx: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+    body_owner: Option<Uuid>,
+) -> Result<bool, ConversationContentError> {
     let request = request_id.to_string();
     let row = sqlx::query(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
@@ -27,7 +37,7 @@ pub(super) async fn try_lock(
            JOIN request_records r ON r.id=p.request_id AND r.created_at=t.created_at
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
            WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
-             AND COALESCE(p.terminal_lease_owner,p.lease_owner)=$2
+             AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
              AND NOT EXISTS (SELECT 1 FROM conversation_unresolved_explicit_parents u
                              WHERE u.child_observation_id=o.id)
              AND ((o.id IS NULL AND r.conversation_cluster_id IS NULL
@@ -36,7 +46,7 @@ pub(super) async fn try_lock(
            FOR UPDATE OF p,r,t"#,
     )
     .bind(&request)
-    .bind(owner.to_string())
+    .bind(body_owner.map(|owner| owner.to_string()))
     .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else { return Ok(false) };
