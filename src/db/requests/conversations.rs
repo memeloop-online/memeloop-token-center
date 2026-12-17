@@ -2894,6 +2894,7 @@ impl Database {
             enqueue_initial_session_title(transaction, key.tenant_id, key.key_id, cluster_id)
                 .await?;
         }
+        let mut pending_delta = None;
         if let Some(request_created_at) = request_created_at
             && !(independent && enriching_identity)
         {
@@ -2910,12 +2911,22 @@ impl Database {
             if attached.rows_affected() != 1 && snapshot.rows_affected() != 1 {
                 return Err(AppError::internal("conversations_site_1").into());
             }
-            if request_fact_exists
+            if request_fact_exists && independent {
+                // Independent writes cannot reconcile parents or merge
+                // clusters. Freeze the updated fact in history before taking
+                // any hot session aggregate locks.
+                pending_delta =
+                    super::super::session_rollup::move_request_membership_in_transaction(
+                        transaction,
+                        parse_uuid(request_id.clone())?,
+                    )
+                    .await?;
+            } else if request_fact_exists
                 && let super::super::session_rollup::SessionProjection::RequiresRebuild =
                     reclassify_request_session_in_transaction(
                         transaction,
                         parse_uuid(request_id.clone())?,
-                        !independent,
+                        true,
                     )
                     .await?
             {
@@ -2936,6 +2947,17 @@ impl Database {
             &request_id,
         )
         .await?;
+        if let Some(delta) = pending_delta
+            && let super::super::session_rollup::SessionProjection::RequiresRebuild =
+                super::super::session_rollup::apply_session_delta_in_transaction(
+                    transaction,
+                    delta,
+                    false,
+                )
+                .await?
+        {
+            return Err(ConversationContentError::RequiresRebuild);
+        }
         Ok(cluster_id)
     }
 
