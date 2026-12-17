@@ -101,7 +101,13 @@ async fn postgres_oauth_auto_recovery_uses_existing_pool_while_primary_is_exhaus
     let worker_state = state.clone();
     let worker_shutdown = shutdown.clone();
     let batch = tokio::spawn(async move {
-        refresh_oauth_batch(&worker_state, &worker_shutdown, &BlockingTasks::new()).await
+        refresh_oauth_batch(
+            &worker_state,
+            &worker_shutdown,
+            &BlockingTasks::new(),
+            &Mutex::default(),
+        )
+        .await
     });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -173,7 +179,7 @@ async fn postgres_oauth_auto_recovery_uses_existing_pool_while_primary_is_exhaus
     );
     tokio::time::timeout(
         Duration::from_secs(5),
-        refresh_oauth_batch(&state, &shutdown, &BlockingTasks::new()),
+        refresh_oauth_batch(&state, &shutdown, &BlockingTasks::new(), &Mutex::default()),
     )
     .await
     .unwrap()
@@ -313,7 +319,7 @@ async fn assert_oauth_batch_uses_auxiliary_budget(budget: u32) {
     let worker = state.clone();
     let batch = tokio::spawn(Box::pin(async move {
         let (_stop, shutdown) = watch::channel(false);
-        refresh_oauth_batch(&worker, &shutdown, &BlockingTasks::new()).await
+        refresh_oauth_batch(&worker, &shutdown, &BlockingTasks::new(), &Mutex::default()).await
     }));
     tasks.0.push(batch.abort_handle());
     let mut releases = Vec::new();

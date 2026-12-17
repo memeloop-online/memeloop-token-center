@@ -37,6 +37,13 @@ pub enum ClaimUpstreamOAuthRefreshResult {
     Claimed(ClaimedUpstreamOAuthRefresh),
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OAuthScanCursor {
+    priority: i64,
+    expiry: i64,
+    account: Uuid,
+}
+
 fn oauth_refresh_lifecycle_from_row(row: &sqlx::any::AnyRow) -> Result<(String, String), AppError> {
     if let (Some(driver), Some(refresh_url)) = (
         row.try_get::<Option<String>, _>("oauth_driver")?,
@@ -1662,6 +1669,7 @@ impl Database {
         self.oauth_refresh_candidates_for_catalog(
             refresh_before,
             100,
+            &mut OAuthScanCursor::default(),
             limit,
             &crate::provider::ProviderCatalog::builtins(),
         )
@@ -1672,6 +1680,7 @@ impl Database {
         &self,
         now: i64,
         refresh_at_percent: i64,
+        after: &mut OAuthScanCursor,
         limit: i64,
         catalog: &crate::provider::ProviderCatalog,
     ) -> Result<Vec<(Uuid, i64)>, AppError> {
@@ -1686,30 +1695,42 @@ impl Database {
             .join(",");
         let current = drivers.len() + 1;
         let percent = current + 1;
-        let count = percent + 1;
+        let priority = percent + 1;
+        let expiry = priority + 1;
+        let account = expiry + 1;
+        let count = account + 1;
         // Compare elapsed milliseconds to ceil(lifetime * percent / 100).
         // Split before multiplying so even i64::MAX expiry fits in BIGINT.
         // A scan after downtime still matches every elapsed threshold.
         let sql = format!(
-            "SELECT a.id, a.credential_generation
+            "WITH due AS (
+             SELECT a.id, a.credential_generation,
+                    CAST(CASE WHEN l.pending_credential_ciphertext IS NOT NULL THEN 0
+                         WHEN r.upstream_account_id IS NOT NULL THEN 1 ELSE 2 END AS BIGINT) AS priority,
+                    COALESCE(c.expires_at, 0) AS expiry
              FROM upstream_accounts a
              JOIN upstream_credentials c ON c.upstream_account_id = a.id
                 AND c.generation = a.credential_generation AND c.revoked_at IS NULL
              LEFT JOIN upstream_oauth_rejected_generations r ON r.upstream_account_id = a.id
                 AND r.credential_generation = a.credential_generation
+             LEFT JOIN upstream_oauth_refresh_leases l ON l.account_id = a.id
+                AND l.credential_generation = a.credential_generation
              WHERE a.status = 'active' AND a.auth_kind = 'oauth'
                AND a.oauth_session_id IS NOT NULL AND a.oauth_refresh_url IS NOT NULL
                AND a.driver IN ({ids})
-               AND (c.expires_at <= ${current}
+               AND (l.pending_credential_ciphertext IS NOT NULL
+                    OR c.expires_at <= ${current}
                     OR (${current} - c.created_at >=
                         ((c.expires_at - c.created_at) / 100) * ${percent}
                         + (((c.expires_at - c.created_at) % 100) * ${percent} + 99) / 100)
                     OR r.upstream_account_id IS NOT NULL)
-               AND NOT EXISTS (SELECT 1 FROM upstream_oauth_refresh_leases l
-                   WHERE l.account_id = a.id AND l.credential_generation = a.credential_generation
-                     AND l.request_started_at IS NOT NULL AND l.pending_credential_ciphertext IS NULL)
-             ORDER BY CASE WHEN r.upstream_account_id IS NOT NULL THEN 0 ELSE 1 END,
-                      c.expires_at, a.id LIMIT ${count}",
+               AND (l.request_started_at IS NULL OR l.pending_credential_ciphertext IS NOT NULL)
+             )
+             SELECT id, credential_generation, priority, expiry FROM due
+             ORDER BY CASE WHEN priority = 0 AND ${priority} > 0 THEN 0
+                           WHEN (priority, expiry, id) > (${priority}, ${expiry}, ${account}) THEN 1
+                           ELSE 2 END,
+                      priority, expiry, id LIMIT ${count}",
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for driver in drivers {
@@ -1718,9 +1739,22 @@ impl Database {
         let rows = query
             .bind(now)
             .bind(refresh_at_percent)
+            .bind(after.priority)
+            .bind(after.expiry)
+            .bind(after.account.to_string())
             .bind(limit)
             .fetch_all(&self.pool)
             .await?;
+        // Only rotate full pages. A failed claim, including a failure before
+        // a lease exists, must not occupy the first page indefinitely.
+        *after = match rows.last() {
+            Some(row) if rows.len() as i64 == limit => OAuthScanCursor {
+                priority: row.try_get("priority")?,
+                expiry: row.try_get("expiry")?,
+                account: parse_uuid(row.try_get("id")?)?,
+            },
+            _ => OAuthScanCursor::default(),
+        };
         rows.into_iter()
             .map(|row| {
                 Ok((
