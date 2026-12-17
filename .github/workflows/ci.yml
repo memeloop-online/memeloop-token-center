@@ -285,9 +285,13 @@ jobs:
           git -C db.git fsck --strict
           n=${GIT_CONFIG_COUNT:-0}
           {
-            echo "GIT_CONFIG_KEY_$n=url.file://$PWD/db.git.insteadOf"
-            echo "GIT_CONFIG_VALUE_$n=https://github.com/RustSec/advisory-db"
-            echo "GIT_CONFIG_COUNT=$((n+1))"
+            # cargo-audit includes .git; cargo-deny uses the suffixless URL.
+            for suffix in .git ''; do
+              echo "GIT_CONFIG_KEY_$n=url.file://$PWD/db.git.insteadOf"
+              echo "GIT_CONFIG_VALUE_$n=https://github.com/RustSec/advisory-db$suffix"
+              n=$((n+1))
+            done
+            echo "GIT_CONFIG_COUNT=$n"
           } >> "$GITHUB_ENV"
       - name: Enforce license, source, duplicate, ban, and advisory policy
         run: |
