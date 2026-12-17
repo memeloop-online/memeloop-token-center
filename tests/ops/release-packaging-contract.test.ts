@@ -168,8 +168,10 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.equal(pack?.id, 'source-pack');
   optional(pack!);
   assert.ok(pack!.run!.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
-  assert.match(pack!.run!, /git ls-files --stage.*160000/);
-  assert.match(pack!.run!, /git rev-parse HEAD 'HEAD\^\{tree\}'\s+git ls-tree -r -t --format='%\(objectname\)' HEAD\s+\} \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
+  assert.match(pack!.run!, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
+  assert.ok(pack!.run!.includes('git rev-parse "$revision" "$revision^{tree}"'));
+  assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
+  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| LC_ALL=C sort -u \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
   assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
   optional(upload!);
   assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
@@ -180,10 +182,20 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.equal(upload?.with?.['retention-days'], 1);
   const restoreScript = env!.RESTORE_CI_SOURCE!;
   assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
-  assert.match(restoreScript, /echo "\$GITHUB_SHA" > \.git\/shallow\s+git index-pack --stdin --fsck-objects < "\$RUNNER_TEMP\/ci-source\/source\.pack"/);
-  assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
+  assert.match(restoreScript, /git index-pack --stdin --fsck-objects < "\$RUNNER_TEMP\/ci-source\/source\.pack"[\s\S]+git cat-file -p "\$GITHUB_SHA"/);
+  assert.ok(restoreScript.includes(`git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow`));
+  assert.ok(restoreScript.includes('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then test "${#parents[@]}" -eq 2; fi'));
+  assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
+  assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const consumers = ['repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract'];
+  const scopeSteps = jobs.changes!.steps!;
+  const hosted = scopeSteps.find(step => step.uses?.startsWith('actions/checkout@') && step.if === "runner.environment != 'self-hosted'");
+  assert.equal(hosted?.with?.['fetch-depth'], 0);
+  const fetchBase = scopeSteps.find(step => step.env?.BEFORE === '${{ github.event.before }}');
+  assert.equal(fetchBase?.if, "runner.environment == 'self-hosted' && github.event_name == 'push'");
+  assert.equal(fetchBase?.env?.BASE_REMOTE, "${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}");
+  assert.ok(fetchBase?.run?.includes('--depth=1 "$BASE_REMOTE" "$BEFORE"'));
+  const consumers = ['changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
@@ -199,7 +211,13 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
     assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
     assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
-    assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
+    if (name === 'changes') {
+      assert.equal(fallback?.if, "runner.environment == 'self-hosted' && steps.source-restore.outcome != 'success'");
+      assert.equal(fallback?.with?.['fetch-depth'], 2);
+      assert.ok(fallback?.with?.['sparse-checkout']);
+    } else {
+      assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
+    }
     assert.equal(fallback?.['continue-on-error'], undefined);
     assert.equal(fallback?.with?.['persist-credentials'], false);
   }
