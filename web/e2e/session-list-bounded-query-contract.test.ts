@@ -10,8 +10,9 @@ test('PostgreSQL returns the latest metadata directly from each indexed page loo
   assert.equal((history.match(/NOT EXISTS \(SELECT 1 FROM candidates\)/g) ?? []).length, 2);
   assert.equal((history.match(/r\.tenant_id = recent\.tenant_id/g) ?? []).length, 4);
   assert.equal((history.match(/a\.tenant_id = recent\.tenant_id/g) ?? []).length, 2);
-  assert.match(history, /r\.conversation_cluster_id = recent\.session_id\s+ORDER BY r\.created_at DESC, r\.id DESC LIMIT 1/);
-  assert.match(history, /r\.key_id >= recent\.key_id AND r\.key_id <= recent\.key_id\s+AND r\.conversation_cluster_id IS NULL/);
+  assert.equal((history.match(/r\.conversation_cluster_id >= recent\.session_id\s+AND r\.conversation_cluster_id <= recent\.session_id/g) ?? []).length, 2);
+  assert.equal((history.match(/r\.key_id >= recent\.key_id AND r\.key_id <= recent\.key_id\s+AND r\.conversation_cluster_id IS NULL/g) ?? []).length, 2);
+  assert.match(history, /ORDER BY r\.conversation_cluster_id, r\.created_at DESC, r\.id DESC LIMIT 1/);
   assert.doesNotMatch(history, /JOIN request_records|latest_ids/);
 });
 
