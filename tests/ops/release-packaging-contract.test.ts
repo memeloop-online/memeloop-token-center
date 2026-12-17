@@ -305,8 +305,11 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   assert.equal(upload?.with?.path, cache?.with?.path);
   assert.equal(upload?.with?.overwrite, true);
   const { runs } = parse(read('.github/actions/prepare-signed-host/action.yml')) as { runs: { steps: ToolStep[] } };
-  const [download, prepare] = runs.steps;
-  assert.equal(download?.if, "runner.environment == 'self-hosted'");
+  const [local, download, prepare] = runs.steps;
+  assert.equal(local?.id, 'runner-crane');
+  assert.equal(local?.if, "runner.environment == 'self-hosted'");
+  inOrder(local?.run ?? '', ['runner-tool.sh" crane "$SIGNED_HOST_CRANE_SHA256"', "echo 'hit=true'"]);
+  assert.equal(download?.if, "runner.environment == 'self-hosted' && steps.runner-crane.outputs.hit != 'true'");
   assert.equal(download?.['continue-on-error'], true);
   assert.match(download?.uses ?? '', /^actions\/download-artifact@[a-f0-9]{40}$/);
   assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/signed-host-tool' });
