@@ -686,40 +686,42 @@ mod tests {
             .fetch_one(&database.pool)
             .await
             .unwrap();
-        let mut short_writer = writers.pool.begin().await.unwrap();
+        let mut short_writer = writers.pool.acquire().await.unwrap();
         let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *short_writer)
             .await
             .unwrap();
-        // Prepare and exercise the exact PID probe before taking the short
-        // writer lock. Connection checkout and a full pg_stat_activity scan
-        // must not compete with the production 100 ms lock budget.
-        let mut observer = admin.acquire().await.unwrap();
-        let queued_behind_writer = || {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT $3 = ANY(pg_blocking_pids($1)) OR $3 = ANY(pg_blocking_pids($2))",
-            )
-            .bind(first_pid)
-            .bind(second_pid)
-            .bind(writer_pid)
-        };
-        assert!(
-            !queued_behind_writer()
-                .fetch_one(&mut *observer)
-                .await
-                .unwrap()
+        // The writer observes the queue and commits in one implicit PostgreSQL
+        // transaction. No client scheduling or network round trips are needed
+        // between observing the waiter and releasing the 100 ms barrier.
+        let writer_sql = format!(
+            r#"DO $writer$
+            DECLARE deadline timestamptz := clock_timestamp() + interval '3 seconds';
+            BEGIN
+                PERFORM id FROM request_history_state WHERE id=1 FOR SHARE;
+                PERFORM pg_advisory_xact_lock(pg_backend_pid(), 42);
+                WHILE NOT (pg_backend_pid() = ANY(pg_blocking_pids({first_pid}))
+                        OR pg_backend_pid() = ANY(pg_blocking_pids({second_pid}))) LOOP
+                    IF clock_timestamp() >= deadline THEN
+                        RAISE EXCEPTION 'one activation must queue behind the short writer';
+                    END IF;
+                    PERFORM pg_sleep(0.001);
+                END LOOP;
+                PERFORM 1;
+            END $writer$"#
         );
-        sqlx::query("SELECT id FROM request_history_state WHERE id=1 FOR SHARE")
-            .execute(&mut *short_writer)
-            .await
-            .unwrap();
-        let release_writer = async {
+        let mut observer = admin.acquire().await.unwrap();
+        let activate = async {
+            // The transaction-local marker is acquired only after FOR SHARE.
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    if queued_behind_writer()
-                        .fetch_one(&mut *observer)
-                        .await
-                        .unwrap()
+                    if sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND granted AND classid=pid::oid AND objid=42 AND objsubid=2)",
+                    )
+                    .bind(writer_pid)
+                    .fetch_one(&mut *observer)
+                    .await
+                    .unwrap()
                     {
                         break;
                     }
@@ -727,24 +729,33 @@ mod tests {
                 }
             })
             .await
-            .expect("one activation must queue behind the short writer");
-            // A failed maintenance attempt never aborts a source transaction.
-            sqlx::query("SELECT 1")
-                .execute(&mut *short_writer)
-                .await
-                .unwrap();
-            short_writer.commit().await.unwrap();
+            .expect("short writer must own the state barrier before activation");
+            tokio::join!(
+                resumed.history_activate_capture(),
+                database.history_activate_capture(),
+            )
         };
-        let (first_activation, second_activation, ()) = tokio::join!(
-            resumed.history_activate_capture(),
-            database.history_activate_capture(),
-            release_writer,
+        let (writer_result, (first_activation, second_activation)) = tokio::join!(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(writer_sql)).execute(&mut *short_writer),
+            activate,
         );
+        writer_result.unwrap();
+        drop(short_writer);
         drop(observer);
-        assert_ne!(
-            first_activation.is_ok(),
-            second_activation.is_ok(),
-            "exactly one concurrent activation owns the off-to-shadow transition"
+        assert!(
+            matches!(
+                (&first_activation, &second_activation),
+                (Ok(()), Err(HistoryError::Changed)) | (Err(HistoryError::Changed), Ok(()))
+            ),
+            "exactly one concurrent activation owns the off-to-shadow transition: first={:?}, second={:?}",
+            first_activation
+                .as_ref()
+                .err()
+                .map(HistoryError::safe_diagnostic),
+            second_activation
+                .as_ref()
+                .err()
+                .map(HistoryError::safe_diagnostic),
         );
         assert_eq!(resumed.history_mode().await.unwrap(), "shadow");
         let after_lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
