@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
-import { posix } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 import { contains, occurrences, read, repository, run } from './contract-helpers.ts';
 
-type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; with?: Record<string, unknown>; env?: Record<string, unknown>; 'timeout-minutes'?: number; 'continue-on-error'?: boolean; 'working-directory'?: string };
+type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; run?: string; shell?: string; with?: Record<string, unknown>; env?: Record<string, unknown>; 'timeout-minutes'?: number; 'continue-on-error'?: boolean; 'working-directory'?: string };
 type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
@@ -75,7 +74,7 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
 });
 
-test('both web checks reuse only the locked Playwright Chromium installation on isolated runners', () => {
+test('both web checks reuse only the locked Playwright Chromium installation on isolated runners', async () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   for (const [job, profile] of [['web-e2e', 'browser-oidc'], ['web-browser', 'browser']] as const) {
     const steps = jobs[job]!.steps!;
@@ -89,14 +88,17 @@ test('both web checks reuse only the locked Playwright Chromium installation on 
     assert.ok(!steps.some(step => step.run?.includes('playwright install')));
   }
   const { runs } = parse(read('.github/actions/prepare-chromium/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [hosted, locate, restore, install, save] = runs.steps;
-  assert.equal(runs.steps.length, 5);
-  for (const step of [hosted, locate, install]) assert.equal(step?.['working-directory'], 'web');
-  assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
-  assert.equal(hosted?.run, 'npx --no-install playwright install --with-deps chromium');
+  const [locate, restore, install, save] = runs.steps;
+  assert.equal(runs.steps.length, 4);
+  for (const step of [locate, install]) {
+    assert.equal(step?.['working-directory'], 'web');
+    assert.equal(step?.shell, 'node {0}');
+  }
   assert.equal(locate?.if, "runner.environment == 'self-hosted'");
-  assert.equal(install?.if, locate?.if);
-  assert.equal(install?.run, 'npx --no-install playwright install chromium');
+  assert.equal(locate?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.locate())");
+  assert.equal(install?.if, undefined);
+  assert.equal(install?.env?.RUNNER_KIND, '${{ runner.environment }}');
+  assert.equal(install?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))");
   assert.equal(install?.['continue-on-error'], undefined);
   assert.equal(restore?.if, "runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'");
   assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true'`);
@@ -108,26 +110,24 @@ test('both web checks reuse only the locked Playwright Chromium installation on 
       path: '${{ steps.browsers.outputs.paths }}',
     });
   }
-  const script = locate!.run!.match(/^node <<'NODE'\n([\s\S]+)\nNODE\s*$/)![1]!;
+  type Revision = { name: string; revision: string };
+  const chromium: {
+    browserCache(executable: string, browsers: Revision[], exists: (file: string) => boolean): { paths: string[]; complete: boolean };
+    install(runner: string, execute: (command: string, args: string[], options: object) => void): void;
+  } = await import(new URL('../../web/scripts/ci-chromium.mjs', import.meta.url).href);
+  for (const runner of ['self-hosted', 'github-hosted']) {
+    const calls: unknown[] = [];
+    chromium.install(runner, (...args) => { calls.push(args); });
+    const flags = runner === 'self-hosted' ? [] : ['--with-deps'];
+    assert.deepEqual(calls, [['npx', ['--no-install', 'playwright', 'install', ...flags, 'chromium'], { stdio: 'inherit' }]]);
+  }
   const root = '/custom cache/playwright';
   const paths = ['chromium-42', 'chromium_headless_shell-43', 'ffmpeg-44'].map(name => `${root}/${name}`);
+  const browsers = ['chromium', 'chromium-headless-shell', 'ffmpeg', 'firefox'].map((name, i) => ({ name, revision: String(42 + i) }));
   for (const missing of [undefined, ...paths]) {
-    let output = '';
-    const modules: Record<string, unknown> = {
-      'node:path': posix,
-      'node:fs': {
-        existsSync: (file: string) => paths.some(path => path !== missing && file === `${path}/INSTALLATION_COMPLETE`),
-        appendFileSync: (_file: string, value: string) => { output += value; },
-      },
-      playwright: { chromium: { executablePath: () => `${paths[0]}/chrome-linux64/chrome` } },
-      '/core/package.json': { version: '1.2.3' },
-      '/core/browsers.json': { browsers: ['chromium', 'chromium-headless-shell', 'ffmpeg', 'firefox'].map((name, i) => ({ name, revision: String(42 + i) })) },
-    };
-    runInNewContext(script, {
-      process: { env: { GITHUB_OUTPUT: 'output' } },
-      require: Object.assign((id: string) => modules[id], { resolve: (id: string) => id === 'playwright-core/package.json' ? '/core/package.json' : undefined }),
-    });
-    assert.equal(output, `version=1.2.3\ncomplete=${missing === undefined}\npaths<<EOF\n${paths.join('\n')}\nEOF\n`);
+    const cache = chromium.browserCache(`${paths[0]}/chrome-linux64/chrome`, browsers,
+      file => paths.some(path => path !== missing && file === `${path}/INSTALLATION_COMPLETE`));
+    assert.deepEqual(cache, { paths, complete: missing === undefined });
   }
 });
 

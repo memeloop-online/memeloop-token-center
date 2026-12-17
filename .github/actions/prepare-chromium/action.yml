@@ -3,38 +3,12 @@ description: Reuse only the locked Chromium, headless shell and FFmpeg directori
 runs:
   using: composite
   steps:
-    - name: Install Chromium and system dependencies on hosted runners
-      if: runner.environment != 'self-hosted'
-      shell: bash
-      working-directory: web
-      run: npx --no-install playwright install --with-deps chromium
-
     - name: Locate the browser revisions selected by the installed Playwright
       if: runner.environment == 'self-hosted'
       id: browsers
-      shell: bash
+      shell: node {0}
       working-directory: web
-      run: |
-        node <<'NODE'
-        const { appendFileSync, existsSync } = require('node:fs');
-        const { dirname, join, sep } = require('node:path');
-        const { chromium } = require('playwright');
-        const core = require.resolve('playwright-core/package.json');
-        const { browsers } = require(join(dirname(core), 'browsers.json'));
-        const directories = ['chromium', 'chromium-headless-shell', 'ffmpeg'].map(name => {
-          const revision = browsers.find(browser => browser.name === name)?.revision;
-          if (!/^\d+$/.test(revision)) throw new Error(`Missing Playwright revision for ${name}`);
-          return `${name.replaceAll('-', '_')}-${revision}`;
-        });
-        // Respect Playwright's selected registry root without caching its .links or other browsers.
-        const executable = chromium.executablePath();
-        const index = executable.lastIndexOf(`${sep}${directories[0]}${sep}`);
-        if (index < 0) throw new Error('Chromium executable does not match its locked revision');
-        const paths = directories.map(directory => join(executable.slice(0, index + 1), directory));
-        const complete = paths.every(path => existsSync(join(path, 'INSTALLATION_COMPLETE')));
-        appendFileSync(process.env.GITHUB_OUTPUT,
-          `version=${require(core).version}\ncomplete=${complete}\npaths<<EOF\n${paths.join('\n')}\nEOF\n`);
-        NODE
+      run: import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.locate())
 
     - name: Restore the exact Chromium installation
       if: runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'
@@ -46,10 +20,11 @@ runs:
         path: ${{ steps.browsers.outputs.paths }}
 
     - name: Let Playwright check and complete the installation
-      if: runner.environment == 'self-hosted'
-      shell: bash
+      shell: node {0}
       working-directory: web
-      run: npx --no-install playwright install chromium
+      env:
+        RUNNER_KIND: ${{ runner.environment }}
+      run: import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))
 
     - name: Save the completed installation before running tests
       if: runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false' && steps.restore.outputs.cache-hit != 'true'
