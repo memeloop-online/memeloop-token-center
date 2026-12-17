@@ -271,7 +271,15 @@ jobs:
             9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz" \
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
-          "$dir/cargo-deny" --all-features check advisories bans licenses sources
+          scan() { "$dir/cargo-deny" --all-features check advisories bans licenses sources; }
+          if ! scan 2>&1 | tee "$dir/scan.log"; then
+            grep -Fq 'failed to fetch advisory database https://github.com/RustSec/advisory-db' "$dir/scan.log" || exit 1
+            grep -Eq 'GnuTLS|Connection reset|Operation too slow|timed out|early EOF' "$dir/scan.log" || exit 1
+            echo "::warning::Retrying an interrupted RustSec download over HTTP/1.1"
+            n=${GIT_CONFIG_COUNT:-0}
+            export "GIT_CONFIG_KEY_$n=http.version" "GIT_CONFIG_VALUE_$n=HTTP/1.1" GIT_CONFIG_COUNT=$((n+1))
+            scan
+          fi
       - name: Install the pinned RustSec scanner with its audited lockfile
         if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-audit --version 0.22.2 --locked
