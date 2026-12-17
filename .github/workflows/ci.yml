@@ -13,6 +13,7 @@ permissions:
 env:
   # ARC ships the pinned toolchain; rustup selects it without fetching channel metadata.
   RUSTUP_TOOLCHAIN: 1.95.0
+  CI_SOURCE_BASE: ${{ vars.CI_SOURCE_BASE }}
   # PR merge refs can restore master caches, but their own uploads only benefit reruns.
   SAVE_RUST_CACHE: ${{ github.ref == 'refs/heads/master' }}
   SIGNED_HOST_CRANE_URL: https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz
@@ -34,6 +35,12 @@ env:
     test "$(stat -c %d "$stage")" = "$(stat -c %d "$GITHUB_WORKSPACE")"
     cd "$stage"
     git init --quiet --template=
+    if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+      objects="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/tools/mtc-git/$CI_SOURCE_BASE/objects"
+      if [[ -d "$objects" ]]; then
+        printf '%s\n' "$objects" > .git/objects/info/alternates
+      fi
+    fi
     git index-pack --stdin --fsck-objects < "$RUNNER_TEMP/ci-source/source.pack"
     # Derive the depth-two boundary from the expected commit, never artifact metadata.
     git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow
@@ -1251,12 +1258,22 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Share immutable trees and blobs only; always ship the exact event commits.
+          export LC_ALL=C
+          base="$RUNNER_TEMP/base-objects"
+          : > "$base"
+          if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$CI_SOURCE_BASE^{commit}"; then
+            {
+              git rev-parse "$CI_SOURCE_BASE^{tree}"
+              git ls-tree -r -t --format='%(objectname)' "$CI_SOURCE_BASE"
+            } | sort -u > "$base"
+          fi
           revisions=$(git rev-list -1 --parents HEAD)
           for revision in $revisions; do
             git rev-parse "$revision" "$revision^{tree}"
             git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
               awk '$1 == "160000" { exit 1 } { print $2 }'
-          done | LC_ALL=C sort -u | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+          done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
       - name: Share the same-run Git snapshot with isolated checks
         if: steps.source-pack.outcome == 'success'
         continue-on-error: true
