@@ -9,6 +9,7 @@ type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; ru
 type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
+  env?: Record<string, string>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
   jobs?: Record<string, WorkflowJob>;
 };
@@ -124,6 +125,33 @@ test('real object storage runs once and partitioned tests keep their full proxy 
   assert.match(run, /cargo test --locked --all-features --test archive_s3/);
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
   assert.match(run, /cargo nextest run --locked --all-targets --all-features/);
+});
+
+test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  assert.deepEqual(env?.CI_SOURCE_PATHS?.trim().split('\n'), [
+    '/*', '!/vendor/oci-client/tests/fixtures/blob.tar.gz', '!/docs/screenshots/', '!/docs/public/images/',
+  ]);
+  const checkout = (job: string) => {
+    const step = jobs[job]?.steps?.find(candidate => candidate.uses?.startsWith('actions/checkout@'));
+    assert.ok(step?.with, `${job} must check out the repository`);
+    assert.equal(step.with['persist-credentials'], false);
+    return step.with;
+  };
+  for (const name of ['signed-host-contracts', 'rust-suite', 'web-e2e', 'web-browser', 'migration-smoke']) {
+    const inputs = checkout(name);
+    assert.equal(inputs['sparse-checkout-cone-mode'], false, name);
+    assert.equal(inputs['sparse-checkout'], '${{ env.CI_SOURCE_PATHS }}', name);
+  }
+  assert.ok(jobs['signed-host-contracts']?.steps?.some(step => step.run?.includes('git rev-parse HEAD')));
+  const api = checkout('api-contract');
+  assert.equal(api['sparse-checkout-cone-mode'], false);
+  assert.deepEqual(String(api['sparse-checkout']).trim().split('\n'), [
+    '/package.json', '/package-lock.json', '/openapi/', '/src/', '/tests/ops/',
+  ]);
+  for (const name of ['repository-security', 'dependency-security', 'packaging']) {
+    assert.equal(checkout(name)['sparse-checkout'], undefined, name);
+  }
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
