@@ -385,7 +385,8 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
     }
   }
 
-  const accountName = sessionDisplay?.displayName ?? identityCopy(locale).sessionTitle;
+  // Keep the complete grant label in Identity management, not in the sidebar.
+  const accountName = sessionDisplay?.displayName.trim().replace(/\s+\(authentik console\)$/i, '') ?? identityCopy(locale).sessionTitle;
   const account = <span className="operator-session-display" title={accountName}>
     <span className="app-avatar" aria-hidden="true">{Array.from(accountName)[0]?.toLocaleUpperCase(locale)}</span>
     <b>{accountName}</b>

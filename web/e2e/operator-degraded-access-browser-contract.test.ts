@@ -298,7 +298,8 @@ test('failed sign-out keeps the validated page and draft and allows retry', { ti
     for (const failure of ['http', 'network'] as const) {
       const mobile = failure === 'network';
       if (mobile) await page.setViewportSize({ width: 375, height: 780 });
-      await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1${mobile ? '&sidebar=1' : ''}`);
+      const grantLabel = 'Synthetic browser operator (authentik console)';
+      await page.goto(`${fixtureUrl(port, 'tenants')}&unified=1${mobile ? `&sidebar=1&displayName=${encodeURIComponent(grantLabel)}` : ''}`);
       await page.locator('.tenant-list').waitFor();
       if (!mobile) await page.getByLabel('Tenant ID', { exact: true }).fill('retained-draft');
       await page.evaluate(mode => { window.degradedOidc.failLogout = mode === 'http'; window.degradedOidc.networkLogout = mode === 'network'; }, failure);
@@ -306,12 +307,14 @@ test('failed sign-out keeps the validated page and draft and allows retry', { ti
         await page.locator('.app-mobile-menu').click();
         const account = page.getByRole('dialog').locator('.app-account');
         await account.getByText('Synthetic browser operator', { exact: true }).waitFor();
+        assert.equal(await account.locator('.operator-session-display').getAttribute('title'), 'Synthetic browser operator');
         assert.equal(await account.getByText(/Access scope:/).count(), 0);
         assert.equal(await page.locator('.app-account').count(), 1);
         assert.equal(await account.getByRole('button', { name: 'Sign out', exact: true }).count(), 0);
         assert.equal(await page.locator('.app-sidebar').evaluate(node => node.scrollWidth <= node.clientWidth), true);
         await page.screenshot({ path: `${webRoot}/e2e-artifacts/account-mobile/sidebar-375.png`, animations: 'disabled' });
         await account.click();
+        await page.locator('.identity-session-details').getByText(grantLabel, { exact: true }).waitFor();
         await page.locator('.identity-session-details').getByText('Access scope: Global', { exact: true }).waitFor();
         await page.locator('.app-sidebar').waitFor({ state: 'hidden' });
       }
