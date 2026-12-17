@@ -162,6 +162,18 @@ async fn contract(fixture: Fixture) {
         .mark_pending_proxy_settlement_unknown(&fixture.claim)
         .await
         .unwrap();
+    // Completion-driven refills must not repeatedly prepare a body that
+    // cannot publish until the unknown-usage statistics transaction commits.
+    for turn in 0..4 {
+        assert!(
+            fixture
+                .database
+                .claim_conversation_archive_tasks_from_turn(owner, 1, turn)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     super::unknown_bridge::drain_terminal(&fixture).await;
     let statistics_event = projected_events(&fixture, request_id).await;
     assert_eq!(
@@ -188,7 +200,7 @@ async fn contract(fixture: Fixture) {
     assert_eq!(stats_outcome, "applied");
     let tasks = fixture
         .database
-        .claim_conversation_archive_tasks(owner, 1)
+        .claim_conversation_archive_tasks_from_turn(owner, 1, 0)
         .await
         .unwrap();
     assert_eq!(tasks.len(), 1);

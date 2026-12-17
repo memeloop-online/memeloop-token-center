@@ -31,14 +31,9 @@ impl Database {
         // This is a real PostgreSQL row lock and, together with BEGIN
         // IMMEDIATE, is the single lock that orders all adjustment namespaces
         // and ordinary account balance mutations.
-        let account_locked =
-            sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-                .bind(input.account_id.to_string())
-                .execute(&mut *tx)
-                .await?;
-        if account_locked.rows_affected() != 1 {
-            return Err(AppError::NotFound);
-        }
+        super::lock_credit_account(&mut tx, &input.account_id.to_string(), None)
+            .await?
+            .ok_or(AppError::NotFound)?;
 
         if let Some(existing) =
             find_idempotency(&mut tx, input.account_id, &input.idempotency_key).await?

@@ -656,6 +656,8 @@ jobs:
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - uses: ./.github/actions/prepare-signed-host
+        env:
+          MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
         with:

@@ -341,8 +341,10 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   inOrder(prepare?.run ?? '', [
     'set -euo pipefail', 'docker pull', 'exit 0', 'install -m600 "$archive" crane.tar.gz', `! ${checksum}; then`,
     'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
-    'tar -xzf crane.tar.gz crane', './crane config',
+    'tar -xzf crane.tar.gz crane', './crane config --platform linux/amd64 "$installer"',
+    './crane export --platform linux/amd64 "$installer"',
   ]);
+  assert.ok(prepare?.run?.includes('installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"'));
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {

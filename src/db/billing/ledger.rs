@@ -1,5 +1,30 @@
 use super::super::*;
 
+/// Serialize non-key account mutations without creating a new PostgreSQL tuple.
+/// Only read columns of the locked row here: related tables need a fresh
+/// statement snapshot after waiting for another writer. SQLite still needs a
+/// write to acquire the writer lock in deferred transactions.
+pub(crate) async fn lock_credit_account(
+    tx: &mut Transaction<'_, Any>,
+    account_id: &str,
+    tenant_id: Option<&str>,
+) -> Result<Option<AnyRow>, AppError> {
+    let statement = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT available_micros, currency FROM credit_accounts
+         WHERE id = $1 AND (CAST($2 AS TEXT) IS NULL OR tenant_id = $2)
+         FOR NO KEY UPDATE"
+    } else {
+        "UPDATE credit_accounts SET updated_at = updated_at
+         WHERE id = $1 AND ($2 IS NULL OR tenant_id = $2)
+         RETURNING available_micros, currency"
+    };
+    Ok(sqlx::query(statement)
+        .bind(account_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut **tx)
+        .await?)
+}
+
 async fn ensure_account_usage_state(
     transaction: &mut Transaction<'_, Any>,
     account_id: &str,
@@ -55,12 +80,10 @@ pub(crate) async fn apply_account_usage_in_transaction(
     actual_micros: i64,
     now: i64,
 ) -> Result<(), AppError> {
-    let account_lock =
-        sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-            .bind(account_id)
-            .execute(&mut **transaction)
-            .await?;
-    if account_lock.rows_affected() != 1 {
+    if lock_credit_account(transaction, account_id, None)
+        .await?
+        .is_none()
+    {
         return Err(AppError::Conflict(
             "metered usage update account no longer exists".into(),
         ));
@@ -73,17 +96,32 @@ pub(crate) async fn apply_account_usage_in_transaction(
     let maximum_existing_usage = i64::MAX.checked_sub(actual_micros).ok_or_else(|| {
         AppError::Conflict("metered usage update would overflow account lifetime usage".into())
     })?;
+    // The guarded update is also the existence check on the common path.
+    // Only a missing or overflowing rollup can reach the single repair retry.
+    let increment = || {
+        sqlx::query(
+            "UPDATE account_usage_state SET settled_lifetime_micros = settled_lifetime_micros + $1, updated_at = $2 WHERE account_id = $3 AND settled_lifetime_micros <= $4",
+        )
+        .bind(actual_micros)
+        .bind(now)
+        .bind(account_id)
+        .bind(maximum_existing_usage)
+    };
+    if increment()
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected()
+        == 1
+    {
+        return Ok(());
+    }
     ensure_account_usage_state(transaction, account_id, now).await?;
-    let updated = sqlx::query(
-        "UPDATE account_usage_state SET settled_lifetime_micros = settled_lifetime_micros + $1, updated_at = $2 WHERE account_id = $3 AND settled_lifetime_micros <= $4",
-    )
-    .bind(actual_micros)
-    .bind(now)
-    .bind(account_id)
-    .bind(maximum_existing_usage)
-    .execute(&mut **transaction)
-    .await?;
-    if updated.rows_affected() != 1 {
+    if increment()
+        .execute(&mut **transaction)
+        .await?
+        .rows_affected()
+        != 1
+    {
         return Err(AppError::Conflict(
             "metered usage update would overflow account lifetime usage".into(),
         ));
@@ -166,17 +204,7 @@ impl Database {
         }
         let now = unix_millis();
         let mut tx = self.pool.begin().await?;
-        let account_lock =
-            sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-                .bind(account_id.to_string())
-                .execute(&mut *tx)
-                .await?;
-        if account_lock.rows_affected() != 1 {
-            return Err(AppError::NotFound);
-        }
-        let row = sqlx::query("SELECT currency FROM credit_accounts WHERE id = $1")
-            .bind(account_id.to_string())
-            .fetch_optional(&mut *tx)
+        let row = lock_credit_account(&mut tx, &account_id.to_string(), None)
             .await?
             .ok_or(AppError::NotFound)?;
         let currency: String = row.try_get("currency")?;
@@ -243,14 +271,9 @@ impl Database {
 
         let now = unix_millis();
         let mut tx = self.pool.begin().await?;
-        let account_lock =
-            sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-                .bind(account_id.to_string())
-                .execute(&mut *tx)
-                .await?;
-        if account_lock.rows_affected() != 1 {
-            return Err(AppError::NotFound);
-        }
+        lock_credit_account(&mut tx, &account_id.to_string(), None)
+            .await?
+            .ok_or(AppError::NotFound)?;
         let original = sqlx::query(
             "SELECT id, amount_micros, currency, account_usage_micros_snapshot FROM ledger_entries WHERE account_id = $1 AND kind = 'grant' AND idempotency_key = $2",
         )
@@ -357,6 +380,72 @@ mod initialization_contracts {
             .unwrap();
         sqlx::query("CREATE TABLE account_usage_state (account_id TEXT PRIMARY KEY, settled_lifetime_micros BIGINT NOT NULL, updated_at BIGINT NOT NULL)").execute(&pool).await.unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn postgres_account_lock_preserves_tuple_version() {
+        let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("CREATE TEMP TABLE credit_accounts (id TEXT PRIMARY KEY, tenant_id TEXT, available_micros BIGINT, currency TEXT, updated_at BIGINT) ON COMMIT DROP")
+            .execute(&mut *tx).await.unwrap();
+        let before: String = sqlx::query_scalar("INSERT INTO credit_accounts VALUES ('account', 'tenant', 42, 'USD', 7) RETURNING ctid::text")
+            .fetch_one(&mut *tx).await.unwrap();
+        let account = lock_credit_account(&mut tx, "account", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(account.get::<i64, _>("available_micros"), 42);
+        let after: String = sqlx::query_scalar("SELECT ctid::text FROM credit_accounts")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn locked_account_scopes_tenants_and_guards_usage_without_history() {
+        let pool = pool().await;
+        sqlx::query("CREATE TABLE credit_accounts (id TEXT PRIMARY KEY, tenant_id TEXT, available_micros BIGINT, currency TEXT, updated_at BIGINT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO credit_accounts VALUES ('account', 'tenant', 42, 'USD', 7)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO account_usage_state VALUES ('account', 321, 7)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        assert!(
+            lock_credit_account(&mut tx, "account", Some("other"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let row = lock_credit_account(&mut tx, "account", Some("tenant"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get::<i64, _>("available_micros"), 42);
+        assert_eq!(row.get::<String, _>("currency"), "USD");
+        apply_account_usage_in_transaction(&mut tx, "account", 100, 8)
+            .await
+            .unwrap();
+        assert!(matches!(
+            apply_account_usage_in_transaction(&mut tx, "account", i64::MAX, 9).await,
+            Err(AppError::Conflict(_))
+        ));
+        let total: i64 = sqlx::query_scalar(
+            "SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = 'account'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(total, 421);
     }
 
     #[tokio::test]

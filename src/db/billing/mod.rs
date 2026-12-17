@@ -12,7 +12,7 @@ pub use entitlements::{
     CloudRoutingGrantSnapshot, EntitlementOperation, ReconcileEntitlementInput,
     ReplaceEntitlementInput,
 };
-pub(crate) use ledger::apply_account_usage_in_transaction;
+pub(crate) use ledger::{apply_account_usage_in_transaction, lock_credit_account};
 pub use settlement_adjustments::{
     ReconcileSettlementAdjustmentInput, SettlementAdjustmentReconcileResult,
 };

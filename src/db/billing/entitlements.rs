@@ -500,20 +500,9 @@ async fn lock_entitlement_account(
     tenant_id: &str,
     currency: Option<&str>,
 ) -> Result<String, AppError> {
-    let locked = sqlx::query(
-        "UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(account_id.to_string())
-    .bind(tenant_id)
-    .execute(&mut **tx)
-    .await?;
-    if locked.rows_affected() != 1 {
-        return Err(AppError::Forbidden);
-    }
-    let row = sqlx::query("SELECT currency FROM credit_accounts WHERE id = $1")
-        .bind(account_id.to_string())
-        .fetch_one(&mut **tx)
-        .await?;
+    let row = super::lock_credit_account(tx, &account_id.to_string(), Some(tenant_id))
+        .await?
+        .ok_or(AppError::Forbidden)?;
     let account_currency: String = row.try_get("currency")?;
     if currency.is_some_and(|value| !account_currency.eq_ignore_ascii_case(value)) {
         return Err(AppError::Conflict(

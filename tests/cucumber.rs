@@ -8553,12 +8553,15 @@ async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
         loop {
             let row = sqlx::query(
                 "SELECT COUNT(op.request_id) AS terminals, COUNT(f.unknown_reason) AS unknowns,
-                        COUNT(o.request_id) AS observations, MAX(c.attempts) AS attempts
+                        COUNT(o.request_id) AS observations, MAX(c.attempts) AS attempts,
+                        COUNT(t.request_id) AS stats_queued, COUNT(t.projected_at) AS stats_committed,
+                        MAX(t.attempts) AS stats_attempts, COUNT(c.projected_at) AS archive_committed
                  FROM request_records r
                  LEFT JOIN proxy_operational_terminals op ON op.request_id=r.id AND op.key_id=r.key_id
                  LEFT JOIN pending_proxy_settlements f ON f.request_id=r.id AND f.key_id=r.key_id
                  LEFT JOIN conversation_observations o ON o.request_id=r.id AND o.key_id=r.key_id
                  LEFT JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.key_id=r.key_id
+                 LEFT JOIN terminal_projection_outbox t ON t.request_id=r.id AND t.key_id=r.key_id
                  WHERE r.key_id=$1",
             )
             .bind(&key_id)
@@ -8570,7 +8573,11 @@ async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
             let observations = row.get::<i64, _>("observations");
             progress = json!({
                 "terminals": terminals, "unknowns": unknowns, "observations": observations,
-                "archive_attempts": row.get::<Option<i64>, _>("attempts")
+                "archive_attempts": row.get::<Option<i64>, _>("attempts"),
+                "archive_committed": row.get::<i64, _>("archive_committed"),
+                "stats_queued": row.get::<i64, _>("stats_queued"),
+                "stats_attempts": row.get::<Option<i64>, _>("stats_attempts"),
+                "stats_committed": row.get::<i64, _>("stats_committed")
             });
             if terminals > 0 && unknowns > 0 && observations > 0 {
                 break;

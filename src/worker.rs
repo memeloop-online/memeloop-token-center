@@ -611,11 +611,17 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             }
         }
     );
+    let archive_ready = Arc::new(tokio::sync::Notify::new());
+    let stats_ready = archive_ready.clone();
     periodic!(
         "terminal_stats_write",
         WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            process_terminal_stats_write_batch(state, Uuid::now_v7()).await;
+            if process_terminal_stats_write_batch(state, Uuid::now_v7()).await {
+                // Coalesce a committed batch into one local refill. Periodic
+                // scans still cover other processes and interrupted workers.
+                stats_ready.notify_one();
+            }
             if let Err(error) = state.db.publish_pending_proxy_started_events().await {
                 tracing::warn!(%error, "worker failed to publish pending request starts");
             }
@@ -691,7 +697,8 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "conversation_archive",
         WRITE_INTERVAL,
         async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            run_conversation_archive(state, shutdown.clone()).await;
+            run_conversation_archive_with_limits(state, shutdown.clone(), Some(&archive_ready))
+                .await;
         }
     );
     periodic!(
@@ -1326,7 +1333,7 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
         "conversation_projector_identity"
     });
     roles.spawn(async move {
-        run_conversation_archive_with_limits(&state, role_shutdown, true).await;
+        run_conversation_archive_with_limits(&state, role_shutdown, None).await;
         "conversation_archive"
     });
     supervise_roles_with_early_oauth_shutdown(
@@ -1345,20 +1352,20 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     .await;
 }
 
-async fn process_terminal_stats_write_batch(state: &AppState, lease_owner: Uuid) {
+async fn process_terminal_stats_write_batch(state: &AppState, lease_owner: Uuid) -> bool {
     process_terminal_stats_write_batch_with_limit(
         state,
         lease_owner,
         projection_batch_limit(state, false),
     )
-    .await;
+    .await
 }
 
 async fn process_terminal_stats_write_batch_with_limit(
     state: &AppState,
     lease_owner: Uuid,
     limit: i64,
-) {
+) -> bool {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
@@ -1374,7 +1381,7 @@ async fn process_terminal_stats_write_batch_with_limit(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 error_category = error.diagnostic_category(),
                 "worker failed to claim terminal statistics write");
-            return;
+            return false;
         }
     };
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
@@ -1408,6 +1415,7 @@ async fn process_terminal_stats_write_batch_with_limit(
             stage_failures = ?batch.stage_failures,
             "terminal statistics batch timing");
     }
+    batch.projected > 0
 }
 
 async fn process_metered_usage_write_batch(state: &AppState, lease_owner: Uuid) {
@@ -1469,15 +1477,12 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     );
 }
 
-async fn run_conversation_archive(state: &AppState, shutdown: watch::Receiver<bool>) {
-    run_conversation_archive_with_limits(state, shutdown, false).await;
-}
-
 async fn run_conversation_archive_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
-    dedicated: bool,
+    archive_ready: Option<&tokio::sync::Notify>,
 ) {
+    let dedicated = archive_ready.is_none();
     let mut running = JoinSet::new();
     let mut claim_turn = 0usize;
     let mut ticks = tokio::time::interval(WRITE_INTERVAL);
@@ -1496,6 +1501,7 @@ async fn run_conversation_archive_with_limits(
                 // keeps its existing completion-driven throughput.
                 if dedicated { continue; }
             }
+            _ = async { archive_ready.unwrap().notified().await }, if !dedicated => {}
             _ = ticks.tick() => {}
         }
         let available = conversation_projection_capacity(state, dedicated, running.len());
