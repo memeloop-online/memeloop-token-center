@@ -12,6 +12,7 @@ import { formatCurrency, formatCurrencyDisplay, formatDurationDisplay, formatMet
 import { useAnchoredPopover } from './useAnchoredPopover.js';
 import { DetailTooltip } from './design-system';
 import { RequestStatus } from './RequestStatus';
+import './styles/request-surfaces.css';
 import { unnamedSessionName } from './sessionTitles.js';
 import { averageRequestOutputTps, generationRequestOutputTps, nonCachedRequestInput, requestCostCopy, requestCredentialLabel, requestDisplayedCost, requestDurationTooltip, requestFailed, requestIsPending, requestSettlementPending, requestUsageCopy, requestUsageIsActual } from './requestTablePresentation';
 import { requestCompletedAt, requestErrorCopy, requestFailureCause, requestStatusCopy, requestProviderPayload } from './requestStatusPresentation';

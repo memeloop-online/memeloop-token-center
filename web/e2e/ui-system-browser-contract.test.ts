@@ -233,7 +233,18 @@ test('shared surfaces contain long content and retain keyboard actions across lo
           assert.equal(await requestMetadata.locator('code').textContent(), requestId, `${label}: complete request ID remains available`);
           const requestCopy = requestMetadata.getByRole('button', { name: locale === 'en' ? 'Copy Request ID' : '复制 请求 ID', exact: true });
           if (width <= 390) {
-            assert.ok(await requestCopy.evaluate(element => element.getBoundingClientRect().height >= 44), `${label}: request ID copy target`);
+            // Fluent slides the visible surface into place. Measure the final
+            // viewport bounds, not fractional coordinates during that motion.
+            await page.waitForFunction(
+              surface => surface.isConnected && surface.getAnimations().every(animation => !animation.pending && animation.playState !== 'running'),
+              await requestMetadata.elementHandle(),
+            );
+            const target = await requestCopy.evaluate(element => {
+              const { width, height } = element.getBoundingClientRect();
+              const { minWidth, minHeight } = getComputedStyle(element);
+              return { width, height, minWidth, minHeight };
+            });
+            assert.ok(target.width >= 44 && target.height >= 44, `${label}: request ID copy target ${JSON.stringify(target)}`);
           }
           await requestCopy.focus();
           await page.keyboard.press('Enter');
