@@ -94,6 +94,9 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
         .layer(TraceLayer::new_for_http().make_span_with(
             |request: &Request| tracing::info_span!("http_request", method = %request.method()),
         ))
-        .layer(middleware::from_fn_with_state(state.clone(), observe_http))
+        .layer(middleware::from_fn_with_state(
+            state.metrics.clone(),
+            observe_http,
+        ))
         .with_state(state)
 }

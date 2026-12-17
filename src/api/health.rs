@@ -252,11 +252,11 @@ pub(super) async fn version(
 }
 
 pub(super) async fn observe_http(
-    State(state): State<AppState>,
+    State(metrics): State<crate::metrics::Metrics>,
     request: Request,
     next: Next,
 ) -> Response {
-    let _active_request = state.metrics.active_http_request();
+    let _active_request = metrics.active_http_request();
     let method = request.method().clone();
     // `MatchedPath` is a route template, never a concrete URI containing a key,
     // tenant, request id or other user-controlled high-cardinality value.
@@ -328,9 +328,7 @@ pub(super) async fn observe_http(
     } else {
         next.run(request).await
     };
-    state
-        .metrics
-        .observe_http(&method, &route, response.status(), started.elapsed());
+    metrics.observe_http(&method, &route, response.status(), started.elapsed());
     response
 }
 

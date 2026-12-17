@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[test]
 fn optional_openai_output_limits_are_not_injected_and_explicit_values_are_preserved() {
@@ -9,27 +10,27 @@ fn optional_openai_output_limits_are_not_injected_and_explicit_values_are_preser
         ),
         (Protocol::OpenAiResponses, &["max_output_tokens"][..]),
     ] {
-        let original = json!({"model":"fixture-model"});
+        let original = Arc::new(json!({"model":"fixture-model"}));
         let mut request = original.clone();
         assert_eq!(
             inject_controlled_output_ceiling(protocol, &mut request).unwrap(),
             None
         );
-        assert_eq!(request, original);
+        assert!(Arc::ptr_eq(&request, &original));
         for field in fields {
             for limit in [0, 17, 65_536, MAX_REPORTED_TOKENS] {
                 let mut request = original.clone();
-                request[*field] = json!(limit);
+                Arc::make_mut(&mut request)[*field] = json!(limit);
                 let expected = request.clone();
                 assert_eq!(
                     inject_controlled_output_ceiling(protocol, &mut request).unwrap(),
                     Some(limit)
                 );
-                assert_eq!(request, expected);
+                assert!(Arc::ptr_eq(&request, &expected));
             }
             for invalid in [json!(-1), json!(1.5), json!("17"), Value::Null] {
                 let mut request = original.clone();
-                request[*field] = invalid;
+                Arc::make_mut(&mut request)[*field] = invalid;
                 assert!(inject_controlled_output_ceiling(protocol, &mut request).is_err());
             }
         }
@@ -37,7 +38,7 @@ fn optional_openai_output_limits_are_not_injected_and_explicit_values_are_preser
     assert!(
         inject_controlled_output_ceiling(
             Protocol::OpenAiChat,
-            &mut json!({"max_tokens":17,"max_completion_tokens":17}),
+            &mut Arc::new(json!({"max_tokens":17,"max_completion_tokens":17})),
         )
         .is_err()
     );
@@ -45,27 +46,29 @@ fn optional_openai_output_limits_are_not_injected_and_explicit_values_are_preser
 
 #[test]
 fn mandatory_anthropic_output_limit_keeps_its_existing_default_and_explicit_value() {
-    let mut request = json!({"model":"fixture-model"});
+    let original = Arc::new(json!({"model":"fixture-model"}));
+    let mut request = original.clone();
     assert_eq!(
         inject_controlled_output_ceiling(Protocol::AnthropicMessages, &mut request).unwrap(),
         Some(4096)
     );
     assert_eq!(request["max_tokens"], 4096);
-    request["max_tokens"] = json!(8192);
+    assert!(original.get("max_tokens").is_none());
+    Arc::make_mut(&mut request)["max_tokens"] = json!(8192);
     let expected = request.clone();
     assert_eq!(
         inject_controlled_output_ceiling(Protocol::AnthropicMessages, &mut request).unwrap(),
         Some(8192)
     );
-    assert_eq!(request, expected);
+    assert!(Arc::ptr_eq(&request, &expected));
     for protocol in [Protocol::OpenAiEmbeddings, Protocol::AnthropicCountTokens] {
-        let mut request = json!({"model":"fixture-model"});
+        let mut request = Arc::new(json!({"model":"fixture-model"}));
         let expected = request.clone();
         assert_eq!(
             inject_controlled_output_ceiling(protocol, &mut request).unwrap(),
             Some(0)
         );
-        assert_eq!(request, expected);
+        assert!(Arc::ptr_eq(&request, &expected));
     }
 }
 

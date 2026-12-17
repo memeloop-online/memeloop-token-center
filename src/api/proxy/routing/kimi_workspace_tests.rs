@@ -112,6 +112,7 @@ async fn native_kimi_chat_uses_its_prepaid_workspace_under_budget_contention() {
     )
     .await
     .unwrap();
+    let request = std::sync::Arc::new(request);
     assert_eq!(request["model"], "k3.1-pro");
     assert!(request.get("stream_options").is_none());
     for model in ["k3.1-pro", "k3.1-pro(long \"escaped model\")"] {
