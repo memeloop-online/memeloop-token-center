@@ -366,12 +366,13 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     count('default', 'maxUnavailable: 0', 1);
     count('default', 'maxSurge: 1', 1);
     count('default', /readinessProbe:\s+httpGet: \{ path: "?\/readyz"?, port: http \}/g, 3);
-    const services = parseAllDocuments(output.default!).map(document => document.toJSON()).filter(document => document?.kind === 'Service');
-    for (const role of ['gateway', 'control']) {
+    for (const role of ['gateway', 'control', 'all']) {
+      const manifest = role === 'all' ? output.runtimeAll! : output.default!;
+      const services = parseAllDocuments(manifest).map(document => document.toJSON()).filter(document => document?.kind === 'Service');
       const original = services.find(service => service.metadata.labels['app.kubernetes.io/component'] === role);
       const web = services.find(service => service.metadata.labels['app.kubernetes.io/component'] === `${role}-web`);
       assert.equal(original.spec.publishNotReadyAddresses, undefined, `${role}: APIs retain readiness withdrawal`);
-      assert.equal(web.spec.publishNotReadyAddresses, true, `${role}: static shell survives withdrawal`);
+      assert.equal(web.spec.publishNotReadyAddresses, undefined, `${role}: web traffic requires ready pods`);
       assert.equal(web.spec.type, 'ClusterIP');
       assert.deepEqual(web.spec.selector, original.spec.selector);
       assert.deepEqual(web.spec.ports, original.spec.ports);
