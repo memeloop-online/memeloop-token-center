@@ -5,9 +5,10 @@ import test from 'node:test';
 test('PostgreSQL returns the latest metadata directly from each indexed page lookup', async () => {
   const sql = await readFile(new URL('../../src/db/session_analytics.rs', import.meta.url), 'utf8');
   const history = sql.slice(sql.indexOf('const POSTGRES_RECENT_ACTIVITY:'), sql.indexOf('const SQLITE_RECENT_ACTIVITY:'));
-  assert.match(history, /FROM recent\s+CROSS JOIN LATERAL/);
-  assert.equal((history.match(/LIMIT 1\)/g) ?? []).length, 4);
-  assert.equal((history.match(/r\.tenant_id = recent\.tenant_id/g) ?? []).length, 2);
+  assert.match(history, /FROM seek_page recent\s+CROSS JOIN LATERAL/);
+  assert.equal((history.match(/r\.created_at >= recent\.seek_at/g) ?? []).length, 2);
+  assert.equal((history.match(/NOT EXISTS \(SELECT 1 FROM candidates\)/g) ?? []).length, 2);
+  assert.equal((history.match(/r\.tenant_id = recent\.tenant_id/g) ?? []).length, 4);
   assert.equal((history.match(/a\.tenant_id = recent\.tenant_id/g) ?? []).length, 2);
   assert.match(history, /r\.conversation_cluster_id = recent\.session_id\s+ORDER BY r\.created_at DESC, r\.id DESC LIMIT 1/);
   assert.match(history, /r\.key_id >= recent\.key_id AND r\.key_id <= recent\.key_id\s+AND r\.conversation_cluster_id IS NULL/);

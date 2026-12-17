@@ -209,21 +209,47 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"completed_candidates 
               AND archive.session_id = recent.session_id
        )"#;
 
-// PostgreSQL partitions requests by creation time. Keep each ordered lookup
-// inside the page-row correlation: selecting an ID then joining on it alone
-// would probe every partition again. Separate null and non-null predicates
-// let the planner use the matching latest-request index in each branch.
+// The last native activity is a seek hint, never a correctness boundary.
+// Materialize the page and matching tail before ordering it: PostgreSQL can
+// prune old partitions at execution time for Append, but not Merge Append.
+// A projection or generation may be newer than every native request. If the
+// tail is empty, fall back to the full indexed history for that identity.
 // For unlinked rows, equal key bounds retain the leading index sort key.
 // Linked rows instead need exact cluster equality: sorting by a cluster
 // range can make a LIMIT 1 incremental sort consume an entire conversation.
-const POSTGRES_RECENT_ACTIVITY: &str = r#"recent_activity AS (
+const POSTGRES_RECENT_ACTIVITY: &str = r#"seek_page AS MATERIALIZED (
+    SELECT recent.*,
+           COALESCE(GREATEST(active.last_activity_at, completed.last_activity_at),
+                    recent.last_activity_at) AS seek_at
+      FROM recent
+      LEFT JOIN completed USING (tenant_id, key_id, session_id)
+      LEFT JOIN active USING (tenant_id, key_id, session_id)
+), recent_activity AS (
     SELECT recent.key_id, recent.session_id, latest.*,
            observation.session_name, observation.task_kind
-      FROM recent
+      FROM seek_page recent
       CROSS JOIN LATERAL (
+          WITH candidates AS MATERIALIZED (
+              SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
+                FROM request_records r
+               WHERE r.tenant_id = recent.tenant_id AND r.key_id = recent.key_id
+                 AND r.conversation_cluster_id = recent.session_id
+                 AND recent.session_id <> 'unlinked:' || recent.key_id
+                 AND r.created_at >= recent.seek_at
+              UNION ALL
+              SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
+                FROM request_records r
+               WHERE r.tenant_id = recent.tenant_id AND r.key_id = recent.key_id
+                 AND r.conversation_cluster_id IS NULL
+                 AND recent.session_id = 'unlinked:' || recent.key_id
+                 AND r.created_at >= recent.seek_at
+          )
+          (SELECT * FROM candidates ORDER BY created_at DESC, id DESC LIMIT 1)
+          UNION ALL
           (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
              FROM request_records r
             WHERE recent.session_id <> 'unlinked:' || recent.key_id
+              AND NOT EXISTS (SELECT 1 FROM candidates)
               AND r.tenant_id = recent.tenant_id
               AND r.key_id = recent.key_id AND r.conversation_cluster_id = recent.session_id
             ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
@@ -231,6 +257,7 @@ const POSTGRES_RECENT_ACTIVITY: &str = r#"recent_activity AS (
           (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
              FROM request_records r
             WHERE recent.session_id = 'unlinked:' || recent.key_id
+              AND NOT EXISTS (SELECT 1 FROM candidates)
               AND r.tenant_id = recent.tenant_id
               AND r.key_id >= recent.key_id AND r.key_id <= recent.key_id
               AND r.conversation_cluster_id IS NULL

@@ -473,7 +473,8 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
     .bind(key.tenant_id.to_string())
     .bind(second_key.key_id.to_string())
     .bind(&unlinked_session)
-    .bind(base + 250)
+    // Generation usage can advance the bucket beyond its newest native row.
+    .bind(base + 251)
     .execute(&pool)
     .await
     .expect("completed unlinked session totals");
@@ -702,6 +703,7 @@ async fn postgres_candidate_first_sessions_match_reference_and_ignore_old_histor
         .expect("completed unlinked summary");
     assert!(unlinked.unlinked);
     assert_eq!(unlinked.cluster_id, None);
+    assert_eq!(unlinked.last_activity_at, base + 251);
     assert_eq!(unlinked.model, "gpt-unlinked");
     assert_eq!(unlinked.last_status, "unknown");
     assert_eq!(unlinked.requests, 1);
