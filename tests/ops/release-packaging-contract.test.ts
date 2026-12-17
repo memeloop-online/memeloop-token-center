@@ -299,6 +299,12 @@ test('runner tools verify cached and downloaded archives before extraction', () 
     'bde8d231e435099b068e654c591224defe686c784b4920682ee12784b6bfcf9e "$RUNNER_TEMP/cargo-nextest.tar.gz"',
     'tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz"',
   ]);
+  const wasm = jobs?.['signed-host-contracts']?.steps?.find(step => step.run?.includes('wasm-tools.tar.gz'))?.run ?? '';
+  inOrder(wasm, [
+    'node .github/actions/runner-tool.ts wasm-tools',
+    '097b1181d5b2bc3f2ebc44b4e72edf18308902023f1f1483a1a7dc1268ea988d "$RUNNER_TEMP/wasm-tools.tar.gz"',
+    'tar -xzf "$RUNNER_TEMP/wasm-tools.tar.gz"',
+  ]);
 });
 
 test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
