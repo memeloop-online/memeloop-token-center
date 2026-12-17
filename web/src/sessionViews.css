@@ -13,6 +13,13 @@
   margin-top: 16px;
 }
 
+.session-workspace.session-table-workspace { grid-template-columns: minmax(0, 1fr); }
+.session-table-workspace .session-detail-region { scroll-margin-top: var(--spacingVerticalXXL, 24px); }
+.session-table-scroll { max-height: 42vh; }
+.session-table th { position: sticky; top: 0; z-index: 1; background: var(--colorNeutralBackground1); }
+.session-table tr.selected { background: var(--colorBrandBackground2); }
+.session-table .session-open { justify-content: start; text-align: start; white-space: normal; overflow-wrap: anywhere; min-width: 12rem; max-width: 32rem; }
+
 .session-browser {
   position: sticky;
   top: 18px;

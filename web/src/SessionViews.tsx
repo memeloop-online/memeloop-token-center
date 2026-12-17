@@ -191,11 +191,36 @@ export function SessionList({ values, loading, showCredential, onSelect, selecte
   showCredential: boolean;
   onSelect: (session: LogicalSessionSummary) => void;
   selected?: Pick<LogicalSessionSummary, 'key_id' | 'session_id'>;
-  layout?: 'cards' | 'sidebar';
+  layout?: 'cards' | 'sidebar' | 'table';
 }) {
   const { locale, t } = useI18n();
   if (!values.length && loading) return <LoadingState className="session-list-skeleton" label={t('common.loading')} />;
   if (!values.length) return <div className="empty">{t('sessions.empty')}</div>;
+  if (layout === 'table') return <div className="table-scroll session-table-scroll" role="region" aria-label={t('sessions.recent')} tabIndex={0}>
+    <table className="session-table">
+      <thead><tr>
+        <th scope="col">{t('request.session')}</th>
+        <th scope="col">{t('request.status')}</th>
+        {showCredential && <th scope="col">{t('sessions.credential')}</th>}
+        <th scope="col">{t('request.model')}</th>
+        <th scope="col">{t('sessions.requests')}</th>
+        <th scope="col">{t('sessions.lastActivity')}</th>
+      </tr></thead>
+      <tbody>{values.map(session => {
+        const credential = credentialDisplayName(session.key_alias, t);
+        const title = session.unlinked ? t('sessions.unlinkedRequests') : session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credential, true);
+        const isSelected = selected?.session_id === session.session_id && selected?.key_id === session.key_id;
+        return <tr key={`${session.key_id}:${session.session_id}`} data-session-association={session.unlinked ? 'unlinked' : 'confirmed'} className={isSelected ? 'selected' : undefined}>
+          <td><Button appearance="transparent" className="table-link session-open" aria-pressed={isSelected} aria-label={t('sessions.open', { name: title })} onClick={() => onSelect(session)}>{title}</Button></td>
+          <td><span className={`status ${statusTone(session.last_status)}`}>{t(`sessions.status.${session.last_status}`)}</span></td>
+          {showCredential && <td title={session.key_id}>{credential}</td>}
+          <td>{session.model || t('common.none')}</td>
+          <td><SessionMetricNumber value={session.requests} /></td>
+          <td>{new Date(session.last_activity_at).toLocaleString(locale)}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+  </div>;
   if (layout === 'sidebar') return <div className="session-list session-list-sidebar" aria-label={t('sessions.recent')}>
     {values.map((session) => {
       const credential = credentialDisplayName(session.key_alias, t);
@@ -308,13 +333,14 @@ function SessionActivity({ detail, summary, currency, loading, onSelect }: {
   </div>;
 }
 
-export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader }: {
+export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader }: {
   detail: LogicalSessionDetail;
   summary?: LogicalSessionSummary;
   currency?: string;
   showDiagnosticIds?: boolean;
   loading: boolean;
   onLoadOlder: () => void;
+  earlierFailure?: ReactNode;
   onSelect: (request: RequestView) => void;
   onClose?: () => void;
   /** Optional owner-scoped archive reader; the shared view never receives a credential. */
@@ -360,7 +386,7 @@ export function SessionDetailSurface({ detail, summary, currency, showDiagnostic
       ? <DeferredSessionDetails label={t('sessionReplay.originalArchives')}><SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} /></DeferredSessionDetails>
       : <SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} />)}
     <Disclosure title={t('sessions.executionTimeline')} defaultOpen={detail.unlinked}><SessionActivity detail={detail} summary={summary} currency={currency} loading={loading} onSelect={onSelect} /></Disclosure>
-    {detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>}
+    {earlierFailure ?? (detail.has_more && <div className="load-more"><Button appearance="secondary" disabled={loading} onClick={onLoadOlder}>{loading ? t('common.loading') : t('sessions.loadEarlier')}</Button></div>)}
     {!detail.unlinked && <Disclosure title={t('sessions.semantic')}><SemanticExecutionPanel detail={detail} /></Disclosure>}
     <div className="session-relationships"><Disclosure title={t('sessions.relationships')}>{detail.edges_truncated && <div className="notice warning">{t('sessions.edgesTruncated')}</div>}<div className="edge-list">{confirmedEdges.map((edge) => <div className="edge" key={`${edge.from_request_id ?? 'root'}-${edge.to_request_id}-${edge.relation}`}>
       <span className="status ok">{t(`conversationRelation.${edge.relation}`)}</span>

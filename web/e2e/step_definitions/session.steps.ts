@@ -175,7 +175,7 @@ Then('同时间戳会话详情分页无重复遗漏且 USD 与 CNY 分行', asyn
       body: JSON.stringify(detailFixture(url.searchParams.has('before_request_id'))),
     });
   });
-  const firstCard = page.locator('.session-card[data-session-association="confirmed"]').first();
+  const firstCard = page.locator('.session-table tr[data-session-association="confirmed"]').first();
   await visible(firstCard);
   await firstCard.getByRole('button', { name: /^打开 / }).click();
   const drawer = page.locator('.session-detail-region .session-detail');
@@ -218,7 +218,7 @@ Then('六类可靠关系、候选关系、未关联请求和语义执行图被�
   assert.match(await candidate.textContent() ?? '', /不计入会话统计/);
   await drawer.getByRole('button', { name: '关闭', exact: true }).click();
   await setAppPreference(page, 'en');
-  await page.locator('.session-card[data-session-association="confirmed"]').first().getByRole('button', { name: /^Open / }).click();
+  await page.locator('.session-table tr[data-session-association="confirmed"]').first().getByRole('button', { name: /^Open / }).click();
   const englishDrawer = page.locator('.session-detail-region .session-detail');
   await visible(englishDrawer);
   const englishText = await englishDrawer.textContent() ?? '';
@@ -250,10 +250,10 @@ Then('六类可靠关系、候选关系、未关联请求和语义执行图被�
   const controls = page.locator('.session-controls');
   await controls.getByLabel('搜索').fill('unlinked:');
   await controls.getByRole('button', { name: '应用筛选', exact: true }).click();
-  const unlinked = page.locator('.session-card').filter({ hasText: '未关联请求' }).first();
+  const unlinked = page.locator('.session-table tbody tr').filter({ hasText: '未关联请求' }).first();
   await visible(unlinked);
   const unlinkedText = await unlinked.textContent() ?? '';
-  // The compact session sidebar intentionally names this aggregation after
+  // The session table intentionally names this aggregation after
   // the requests it contains. It must not be presented as an unnamed session.
   assert.match(unlinkedText, /未关联请求/);
   assert.doesNotMatch(unlinkedText, /未命名会话/);
@@ -331,7 +331,7 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   let activeSessionConfirmed = false;
   try {
     await waitForPendingSessionRequests(4);
-    const activeCard = page.locator('.session-card').filter({ hasText: '活跃' }).first();
+    const activeCard = page.locator('.session-table tbody tr').filter({ hasText: '活跃' }).first();
     await activeCard.waitFor({ state: 'visible', timeout: 8_000 });
     activeSessionConfirmed = true;
   } finally {
@@ -363,7 +363,7 @@ Then('Codex 上报的会话名称、代理层级和任务分类进入真实语�
   await controls.getByLabel('会话状态').selectOption('');
   await controls.getByLabel('搜索').fill('Codex release dogfood');
   await controls.getByRole('button', { name: '应用筛选', exact: true }).click();
-  const card = page.locator('.session-card').filter({ hasText: 'Codex release dogfood' }).first();
+  const card = page.locator('.session-table tbody tr').filter({ hasText: 'Codex release dogfood' }).first();
   await card.waitFor({ state: 'visible', timeout: 5_000 });
   await card.getByRole('button', { name: /^打开 / }).click();
   const drawer = page.locator('.session-detail-region .session-detail');
@@ -401,7 +401,7 @@ Then('连续事件期间会话计数有界前进且活跃筛选移除已完成�
     'all four live requests must be durable before the active session disappears',
   );
   await eventually(
-    async () => assert.equal(await page.locator('.session-card').count(), 0),
+    async () => assert.equal(await page.locator('.session-table tbody tr').count(), 0),
     defaultRequestRefreshInterval + 3_000,
     'completed session remained in the active filter',
   );

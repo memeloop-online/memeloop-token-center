@@ -6,9 +6,9 @@ export const defaultRequestRefreshInterval = 5_000;
 export const requestRefreshPreferenceKey = 'mtc.operator.request-refresh-ms.v1';
 export const selfRequestRefreshPreferenceKey = 'mtc.self.request-refresh-ms.v1';
 export const requestEventCacheCapacity = 2_000;
-export function requestRefreshPreference(value: string | null): number {
+export function requestRefreshPreference(value: string | null, fallback = defaultRequestRefreshInterval): number {
   const number = value === null || !value.trim() ? NaN : Number(value);
-  return requestRefreshIntervals.some(interval => interval === number) ? number : defaultRequestRefreshInterval;
+  return requestRefreshIntervals.some(interval => interval === number) ? number : fallback;
 }
 
 /** Automatic traffic never grows the rendered window; explicit history pages still do. */
