@@ -60,6 +60,10 @@ pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> Stri
         }
         DatabaseBackend::Sqlite => "CAST((julianday('now') - 2440587.5) * 86400000 AS BIGINT)",
     };
+    let activity = match backend {
+        DatabaseBackend::PostgreSql => POSTGRES_RECENT_ACTIVITY,
+        DatabaseBackend::Sqlite => SQLITE_RECENT_ACTIVITY,
+    };
     format!(
         r#"WITH live_requests AS MATERIALIZED (
             SELECT r.tenant_id, r.key_id, r.conversation_cluster_id, r.created_at, r.model
@@ -75,7 +79,7 @@ pub(super) fn session_activity_sql(backend: DatabaseBackend, body: &str) -> Stri
                       AND operational.tenant_id = r.tenant_id
                       AND operational.key_id = r.key_id
                       AND operational.reservation_id = r.reservation_id)
-        ), {body}"#
+        ), {body}, {activity}, {SESSION_SUMMARY}"#
     )
 }
 
@@ -198,7 +202,50 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"completed_candidates 
                ON archive.tenant_id = recent.tenant_id
               AND archive.key_id = recent.key_id
               AND archive.session_id = recent.session_id
-       ), latest_ids AS MATERIALIZED (
+       )"#;
+
+// PostgreSQL partitions requests by creation time. Keep each ordered lookup
+// inside the page-row correlation: selecting an ID then joining on it alone
+// would probe every partition again. Separate null and non-null predicates
+// let the planner use the matching latest-request index in each branch.
+// For unlinked rows, equal key bounds retain the leading index sort key.
+// Linked rows instead need exact cluster equality: sorting by a cluster
+// range can make a LIMIT 1 incremental sort consume an entire conversation.
+const POSTGRES_RECENT_ACTIVITY: &str = r#"recent_activity AS (
+    SELECT recent.key_id, recent.session_id, latest.*,
+           observation.session_name, observation.task_kind
+      FROM recent
+      CROSS JOIN LATERAL (
+          (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
+             FROM request_records r
+            WHERE recent.session_id <> 'unlinked:' || recent.key_id
+              AND r.key_id = recent.key_id AND r.conversation_cluster_id = recent.session_id
+            ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+          UNION ALL
+          (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
+             FROM request_records r
+            WHERE recent.session_id = 'unlinked:' || recent.key_id
+              AND r.key_id >= recent.key_id AND r.key_id <= recent.key_id
+              AND r.conversation_cluster_id IS NULL
+            ORDER BY r.key_id, r.created_at DESC, r.id DESC LIMIT 1)
+          UNION ALL
+          (SELECT a.model, NULL::text, a.protocol, a.status_code, a.source_started_at, a.archive_request_id
+             FROM session_archive_unlinked_requests a
+            WHERE recent.session_id <> 'unlinked:' || recent.key_id
+              AND a.key_id = recent.key_id AND a.conversation_cluster_id = recent.session_id
+            ORDER BY a.source_started_at DESC, a.archive_request_id DESC LIMIT 1)
+          UNION ALL
+          (SELECT a.model, NULL::text, a.protocol, a.status_code, a.source_started_at, a.archive_request_id
+             FROM session_archive_unlinked_requests a
+            WHERE recent.session_id = 'unlinked:' || recent.key_id
+              AND a.key_id = recent.key_id AND a.conversation_cluster_id IS NULL
+            ORDER BY a.source_started_at DESC, a.archive_request_id DESC LIMIT 1)
+      ) latest
+      LEFT JOIN conversation_observations observation
+        ON observation.request_id = latest.id AND observation.key_id = recent.key_id
+)"#;
+
+const SQLITE_RECENT_ACTIVITY: &str = r#"latest_ids AS MATERIALIZED (
            SELECT recent.key_id, recent.session_id,
                   (SELECT latest.id FROM request_records latest
                     WHERE latest.conversation_cluster_id IS NOT NULL
@@ -283,7 +330,9 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"completed_candidates 
              LEFT JOIN conversation_observations observation
                ON observation.request_id = archive.archive_request_id
               AND observation.key_id = archive.key_id
-       ), latest_activity AS (
+       )"#;
+
+const SESSION_SUMMARY: &str = r#"latest_activity AS (
            SELECT recent_activity.*,
                   ROW_NUMBER() OVER (
                       PARTITION BY key_id, session_id
@@ -711,155 +760,7 @@ impl Database {
                            OR (session_id = $5 AND key_id < $9)))
                     ORDER BY last_activity_at DESC, session_id DESC, key_id DESC
                     LIMIT $3
-               ), latest_ids AS MATERIALIZED (
-                   SELECT recent.key_id, recent.session_id,
-                          (SELECT latest.id FROM request_records latest
-                            WHERE latest.conversation_cluster_id IS NOT NULL
-                              AND latest.key_id = recent.key_id
-                              AND latest.conversation_cluster_id >= recent.session_id
-                              AND latest.conversation_cluster_id <= recent.session_id
-                            ORDER BY latest.key_id ASC,
-                                     latest.conversation_cluster_id ASC,
-                                     latest.created_at DESC, latest.id DESC LIMIT 1) AS request_id,
-                          (SELECT latest.archive_request_id FROM session_archive_unlinked_requests latest
-                            WHERE latest.key_id = recent.key_id
-                              AND latest.conversation_cluster_id = recent.session_id
-                            ORDER BY latest.source_started_at DESC, latest.archive_request_id DESC LIMIT 1) AS archive_id
-                     FROM recent
-                    WHERE recent.session_id <> 'unlinked:' || recent.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id,
-                          (SELECT latest.id FROM request_records latest
-                            WHERE latest.key_id >= recent.key_id
-                              AND latest.key_id <= recent.key_id
-                              AND latest.conversation_cluster_id IS NULL
-                            ORDER BY latest.key_id ASC,
-                                     latest.created_at DESC, latest.id DESC LIMIT 1),
-                          (SELECT latest.archive_request_id FROM session_archive_unlinked_requests latest
-                            WHERE latest.key_id = recent.key_id
-                              AND latest.conversation_cluster_id IS NULL
-                            ORDER BY latest.source_started_at DESC, latest.archive_request_id DESC LIMIT 1)
-                     FROM recent
-                    WHERE recent.session_id = 'unlinked:' || recent.key_id
-               ), recent_activity AS (
-                   SELECT recent.key_id, recent.session_id, request.model, request.upstream_model,
-                          request.protocol, request.status_code, request.created_at,
-                          request.id, 1 AS live, observation.session_name,
-                          observation.task_kind
-                     FROM latest_ids recent
-                     JOIN request_records request
-                       ON request.key_id = recent.key_id
-                      AND request.conversation_cluster_id IS NOT NULL
-                      AND request.conversation_cluster_id = recent.session_id
-                      AND request.id = recent.request_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = request.id
-                      AND observation.key_id = request.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id, request.model, request.upstream_model,
-                          request.protocol, request.status_code, request.created_at,
-                          request.id, 1, observation.session_name,
-                          observation.task_kind
-                     FROM latest_ids recent
-                     JOIN request_records request
-                       ON request.key_id = recent.key_id
-                      AND request.conversation_cluster_id IS NULL
-                      AND recent.session_id = 'unlinked:' || recent.key_id
-                      AND request.id = recent.request_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = request.id
-                      AND observation.key_id = request.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id, archive.model, CAST(NULL AS TEXT),
-                          archive.protocol, archive.status_code,
-                          archive.source_started_at, archive.archive_request_id, 0,
-                          observation.session_name, observation.task_kind
-                     FROM latest_ids recent
-                     JOIN session_archive_unlinked_requests archive
-                       ON archive.key_id = recent.key_id
-                      AND archive.conversation_cluster_id = recent.session_id
-                      AND archive.archive_request_id = recent.archive_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = archive.archive_request_id
-                      AND observation.key_id = archive.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id, archive.model, CAST(NULL AS TEXT),
-                          archive.protocol, archive.status_code,
-                          archive.source_started_at, archive.archive_request_id, 0,
-                          observation.session_name, observation.task_kind
-                     FROM latest_ids recent
-                     JOIN session_archive_unlinked_requests archive
-                       ON archive.key_id = recent.key_id
-                      AND archive.conversation_cluster_id IS NULL
-                      AND recent.session_id = 'unlinked:' || recent.key_id
-                      AND archive.archive_request_id = recent.archive_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = archive.archive_request_id
-                      AND observation.key_id = archive.key_id
-               ), latest_activity AS (
-                   SELECT recent_activity.*,
-                          ROW_NUMBER() OVER (
-                              PARTITION BY key_id, session_id
-                              ORDER BY created_at DESC, id DESC
-                          ) AS activity_rank
-                     FROM recent_activity
-               )
-               SELECT recent.*,
-                      COALESCE(key_record.alias, '__retired_credential__') AS key_alias,
-                      COALESCE(totals.currency, '') AS currency,
-                      COALESCE(totals.cost_micros, 0) AS cost_micros,
-                      COALESCE(completed.requests, 0) AS requests,
-                      COALESCE(completed.errors, 0) AS errors,
-                      COALESCE(completed.input_tokens, 0) AS input_tokens,
-                      COALESCE(completed.output_tokens, 0) AS output_tokens,
-                      COALESCE(completed.duration_count, 0) AS duration_count,
-                      COALESCE(completed.duration_sum_ms, 0) AS duration_sum_ms,
-                      COALESCE(archived.requests, 0) AS archived_only_requests,
-                      COALESCE(archived.errors, 0) AS archived_only_errors,
-                      COALESCE(archived.input_tokens, 0) AS archived_only_input_tokens,
-                      COALESCE(archived.output_tokens, 0) AS archived_only_output_tokens,
-                      COALESCE(archived.duration_count, 0) AS archived_only_duration_count,
-                      COALESCE(archived.duration_sum_ms, 0) AS archived_only_duration_sum_ms,
-                      COALESCE(active.active_requests, 0) AS active_requests,
-                      COALESCE(latest_activity.model, '') AS model,
-              latest_activity.upstream_model AS upstream_model,
-                      COALESCE(latest_activity.protocol, '') AS protocol,
-                      latest_activity.session_name,
-                      latest_activity.task_kind,
-                      CASE WHEN COALESCE(active.active_requests, 0) > 0 THEN 'active'
-                           WHEN latest_activity.status_code IS NULL THEN 'unknown'
-                           WHEN latest_activity.status_code BETWEEN 200 AND 399 THEN 'success'
-                           ELSE 'error' END AS last_status
-                 FROM recent
-                 LEFT JOIN key_records key_record
-                   ON key_record.id = recent.key_id
-                  AND key_record.tenant_id = recent.tenant_id
-                 LEFT JOIN completed
-                   ON completed.tenant_id = recent.tenant_id
-                  AND completed.key_id = recent.key_id
-                  AND completed.session_id = recent.session_id
-                 LEFT JOIN active
-                   ON active.tenant_id = recent.tenant_id
-                  AND active.key_id = recent.key_id
-                  AND active.session_id = recent.session_id
-                 LEFT JOIN projected
-                   ON projected.tenant_id = recent.tenant_id
-                  AND projected.key_id = recent.key_id
-                  AND projected.session_id = recent.session_id
-                 LEFT JOIN archived
-                   ON archived.tenant_id = recent.tenant_id
-                  AND archived.key_id = recent.key_id
-                  AND archived.session_id = recent.session_id
-                 LEFT JOIN session_usage_totals totals
-                   ON totals.tenant_id = recent.tenant_id
-                  AND totals.key_id = recent.key_id
-                  AND totals.session_id = recent.session_id
-                 LEFT JOIN latest_activity
-                   ON latest_activity.key_id = recent.key_id
-                  AND latest_activity.session_id = recent.session_id
-                  AND latest_activity.activity_rank = 1
-               ORDER BY recent.last_activity_at DESC, recent.session_id DESC,
-                         recent.key_id DESC, totals.currency ASC"#;
+               )"#;
         let session_query = if use_candidate_first_page {
             RECENT_SESSIONS_FIRST_PAGE_SQL
         } else {
@@ -1034,154 +935,7 @@ impl Database {
             r#"
                ), recent AS (
                    SELECT * FROM filterable
-               ), latest_ids AS MATERIALIZED (
-                   SELECT recent.key_id, recent.session_id,
-                          (SELECT latest.id FROM request_records latest
-                            WHERE latest.conversation_cluster_id IS NOT NULL
-                              AND latest.key_id = recent.key_id
-                              AND latest.conversation_cluster_id >= recent.session_id
-                              AND latest.conversation_cluster_id <= recent.session_id
-                            ORDER BY latest.key_id ASC,
-                                     latest.conversation_cluster_id ASC,
-                                     latest.created_at DESC, latest.id DESC LIMIT 1) AS request_id,
-                          (SELECT latest.archive_request_id FROM session_archive_unlinked_requests latest
-                            WHERE latest.key_id = recent.key_id
-                              AND latest.conversation_cluster_id = recent.session_id
-                            ORDER BY latest.source_started_at DESC, latest.archive_request_id DESC LIMIT 1) AS archive_id
-                     FROM recent
-                    WHERE recent.session_id <> 'unlinked:' || recent.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id,
-                          (SELECT latest.id FROM request_records latest
-                            WHERE latest.key_id >= recent.key_id
-                              AND latest.key_id <= recent.key_id
-                              AND latest.conversation_cluster_id IS NULL
-                            ORDER BY latest.key_id ASC,
-                                     latest.created_at DESC, latest.id DESC LIMIT 1),
-                          (SELECT latest.archive_request_id FROM session_archive_unlinked_requests latest
-                            WHERE latest.key_id = recent.key_id
-                              AND latest.conversation_cluster_id IS NULL
-                            ORDER BY latest.source_started_at DESC, latest.archive_request_id DESC LIMIT 1)
-                     FROM recent
-                    WHERE recent.session_id = 'unlinked:' || recent.key_id
-               ), recent_activity AS (
-                   SELECT recent.key_id, recent.session_id, request.model, request.upstream_model,
-                          request.protocol, request.status_code, request.created_at,
-                          request.id, 1 AS live, observation.session_name,
-                          observation.task_kind
-                     FROM latest_ids recent
-                     JOIN request_records request
-                       ON request.key_id = recent.key_id
-                      AND request.conversation_cluster_id IS NOT NULL
-                      AND request.conversation_cluster_id = recent.session_id
-                      AND request.id = recent.request_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = request.id
-                      AND observation.key_id = request.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id, request.model, request.upstream_model,
-                          request.protocol, request.status_code, request.created_at,
-                          request.id, 1, observation.session_name,
-                          observation.task_kind
-                     FROM latest_ids recent
-                     JOIN request_records request
-                       ON request.key_id = recent.key_id
-                      AND request.conversation_cluster_id IS NULL
-                      AND recent.session_id = 'unlinked:' || recent.key_id
-                      AND request.id = recent.request_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = request.id
-                      AND observation.key_id = request.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id, archive.model, CAST(NULL AS TEXT),
-                          archive.protocol, archive.status_code,
-                          archive.source_started_at, archive.archive_request_id, 0,
-                          observation.session_name, observation.task_kind
-                     FROM latest_ids recent
-                     JOIN session_archive_unlinked_requests archive
-                       ON archive.key_id = recent.key_id
-                      AND archive.conversation_cluster_id = recent.session_id
-                      AND archive.archive_request_id = recent.archive_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = archive.archive_request_id
-                      AND observation.key_id = archive.key_id
-                   UNION ALL
-                   SELECT recent.key_id, recent.session_id, archive.model, CAST(NULL AS TEXT),
-                          archive.protocol, archive.status_code,
-                          archive.source_started_at, archive.archive_request_id, 0,
-                          observation.session_name, observation.task_kind
-                     FROM latest_ids recent
-                     JOIN session_archive_unlinked_requests archive
-                       ON archive.key_id = recent.key_id
-                      AND archive.conversation_cluster_id IS NULL
-                      AND recent.session_id = 'unlinked:' || recent.key_id
-                      AND archive.archive_request_id = recent.archive_id
-                     LEFT JOIN conversation_observations observation
-                       ON observation.request_id = archive.archive_request_id
-                      AND observation.key_id = archive.key_id
-               ), latest_activity AS (
-                   SELECT recent_activity.*,
-                          ROW_NUMBER() OVER (
-                              PARTITION BY key_id, session_id
-                              ORDER BY created_at DESC, id DESC
-                          ) AS activity_rank
-                     FROM recent_activity
-               )
-               SELECT recent.*, COALESCE(key_record.alias, '__retired_credential__') AS key_alias,
-                      COALESCE(totals.currency, '') AS currency,
-                      COALESCE(totals.cost_micros, 0) AS cost_micros,
-                      COALESCE(completed.requests, 0) AS requests,
-                      COALESCE(completed.errors, 0) AS errors,
-                      COALESCE(completed.input_tokens, 0) AS input_tokens,
-                      COALESCE(completed.output_tokens, 0) AS output_tokens,
-                      COALESCE(completed.duration_count, 0) AS duration_count,
-                      COALESCE(completed.duration_sum_ms, 0) AS duration_sum_ms,
-                      COALESCE(archived.requests, 0) AS archived_only_requests,
-                      COALESCE(archived.errors, 0) AS archived_only_errors,
-                      COALESCE(archived.input_tokens, 0) AS archived_only_input_tokens,
-                      COALESCE(archived.output_tokens, 0) AS archived_only_output_tokens,
-                      COALESCE(archived.duration_count, 0) AS archived_only_duration_count,
-                      COALESCE(archived.duration_sum_ms, 0) AS archived_only_duration_sum_ms,
-                      COALESCE(active.active_requests, 0) AS active_requests,
-                      COALESCE(latest_activity.model, '') AS model,
-              latest_activity.upstream_model AS upstream_model,
-                      COALESCE(latest_activity.protocol, '') AS protocol,
-                      latest_activity.session_name,
-                      latest_activity.task_kind,
-                      CASE WHEN COALESCE(active.active_requests, 0) > 0 THEN 'active'
-                           WHEN latest_activity.status_code IS NULL THEN 'unknown'
-                           WHEN latest_activity.status_code BETWEEN 200 AND 399 THEN 'success'
-                           ELSE 'error' END AS last_status
-                 FROM recent
-                 LEFT JOIN key_records key_record
-                   ON key_record.id = recent.key_id
-                  AND key_record.tenant_id = recent.tenant_id
-                 LEFT JOIN completed
-                   ON completed.tenant_id = recent.tenant_id
-                  AND completed.key_id = recent.key_id
-                  AND completed.session_id = recent.session_id
-                 LEFT JOIN active
-                   ON active.tenant_id = recent.tenant_id
-                  AND active.key_id = recent.key_id
-                  AND active.session_id = recent.session_id
-                 LEFT JOIN projected
-                   ON projected.tenant_id = recent.tenant_id
-                  AND projected.key_id = recent.key_id
-                  AND projected.session_id = recent.session_id
-                 LEFT JOIN archived
-                   ON archived.tenant_id = recent.tenant_id
-                  AND archived.key_id = recent.key_id
-                  AND archived.session_id = recent.session_id
-                 LEFT JOIN session_usage_totals totals
-                   ON totals.tenant_id = recent.tenant_id
-                  AND totals.key_id = recent.key_id
-                  AND totals.session_id = recent.session_id
-                 LEFT JOIN latest_activity
-                   ON latest_activity.key_id = recent.key_id
-                  AND latest_activity.session_id = recent.session_id
-                  AND latest_activity.activity_rank = 1
-               ORDER BY recent.last_activity_at DESC, recent.session_id DESC,
-                        recent.key_id DESC, totals.currency ASC"#,
+               )"#,
         );
         let mut session_query = sqlx::query(sqlx::AssertSqlSafe(session_activity_sql(
             self.backend,
