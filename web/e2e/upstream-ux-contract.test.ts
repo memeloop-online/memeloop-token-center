@@ -2,6 +2,61 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { connectionSchema, isPrivateProxyUrl } from '../src/operator/upstreamConnectionPolicy.js';
+import { accountDetailFromList, accountEditorFromList, canBindTransportGroup, quotaCapabilityFor } from '../src/operator/providerAccountState.js';
+
+test('settings and reauthorization preserve their drafts but never inherit transport permissions', () => {
+  const draft = { id: 'a', tenant_id: 't', tenant_external_id: 'tenant', credential_generation: 2, updated_at: 20,
+    name: 'draft', config: { retries: 4 }, can_bind_transport_group: true, can_update_transport_proxy: true };
+  const listed = { ...draft, name: 'stored', config: { retries: 1 }, updated_at: 21 };
+  const denied = { ...draft, can_bind_transport_group: false, can_update_transport_proxy: false };
+  assert.deepEqual(accountEditorFromList(denied, [listed], 'tenant'), draft);
+  assert.deepEqual(accountEditorFromList(draft, [], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [denied], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [{ ...listed, credential_generation: 3 }], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [{ ...listed, credential_generation: 1 }], 'tenant'), denied);
+  assert.deepEqual(accountEditorFromList(draft, [{ ...listed, can_bind_transport_group: false }], 'tenant'),
+    { ...draft, can_bind_transport_group: false });
+});
+
+test('only the current scoped list may grant group access after an account write', () => {
+  const receipt = { id: 'a', tenant_id: 't', tenant_external_id: 'tenant', credential_generation: 3, updated_at: 10 };
+  const listed = { ...receipt, can_bind_transport_group: true };
+  assert.equal(accountDetailFromList(receipt, [listed], 'tenant'), listed);
+  const newer = { ...listed, updated_at: 11 };
+  assert.equal(accountDetailFromList(receipt, [newer], 'tenant'), newer);
+  const rotated = { ...newer, credential_generation: 4 };
+  assert.equal(accountDetailFromList(listed, [rotated], 'tenant'), rotated);
+  for (const rows of [[], [{ ...listed, id: 'other' }], [{ ...listed, tenant_id: 'other' }],
+    [{ ...listed, tenant_external_id: 'other' }], [{ ...listed, updated_at: 9 }],
+    [{ ...listed, credential_generation: 4 }], [{ ...newer, credential_generation: 2 }],
+    [{ ...listed, can_bind_transport_group: false }]]) {
+    assert.equal(accountDetailFromList(listed, rows, 'tenant').can_bind_transport_group, false);
+  }
+});
+
+test('quota discovery follows provider declarations and excludes pending keys', () => {
+  const capabilities = { read: true, reset_credit_expiry: false };
+  const lookup = quotaCapabilityFor([
+    { id: 'fixture-plugin', quota_capabilities: capabilities },
+    { id: 'http-json', quota_capabilities: capabilities },
+    { id: 'no-read', quota_capabilities: { read: false, reset_credit_expiry: true } },
+  ]);
+  const account = { driver: 'fixture-plugin', auth_kind: 'api_key', status: 'active', credential_generation: 1, credential_expires_at: null };
+  assert.equal(lookup(account), capabilities);
+  assert.equal(lookup({ ...account, driver: 'no-read' }), undefined);
+  assert.equal(lookup({ ...account, driver: 'unknown' }), undefined);
+  assert.equal(lookup({ ...account, driver: 'http-json', status: 'disabled', credential_generation: 0 }), undefined);
+});
+
+test('managed group eligibility follows scoped list authority, independently of single-proxy edits', () => {
+  const builtin = { driver: 'openai-codex', auth_kind: 'oauth', tenant_external_id: 'a', can_update_transport_proxy: true };
+  const plugin = { ...builtin, driver: 'fixture-pkce', can_update_transport_proxy: false, can_bind_transport_group: true };
+  assert.equal(canBindTransportGroup(plugin, 'a'), true);
+  assert.equal(canBindTransportGroup(plugin, 'b'), false);
+  assert.equal(canBindTransportGroup(plugin, ''), false);
+  assert.equal(canBindTransportGroup(builtin, 'a'), false);
+  assert.equal(canBindTransportGroup({ ...builtin, can_bind_transport_group: false }, 'a'), false);
+});
 
 test('versioned failover fields retain schema bounds and receive editor labels', () => {
   const fields = {

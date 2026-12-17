@@ -3,7 +3,7 @@ import { Button } from '@fluentui/react-components';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import type { OperatorMonitoringSnapshot, ProviderType, UpstreamAccount } from '../types';
-import { isPendingApiKey, readableQuotaProviders } from './providerAccountState';
+import { quotaCapabilityFor } from './providerAccountState';
 import { AnalyticsMetric } from './AnalyticsMetric';
 import { QuotaSummary } from './QuotaSummary';
 import { useOperatorResource } from './hooks/useOperatorResource';
@@ -22,8 +22,7 @@ export function OverviewUpstreamQuota({ token, tenant, snapshot }: {
       api<UpstreamAccount[]>(`/internal/v1/upstreams${queryForTenant(tenant)}`, token, { signal }),
       api<ProviderType[]>('/internal/v1/provider-types', token, { signal }),
     ]);
-    const supported = readableQuotaProviders(providers);
-    return accounts.filter(account => supported.has(account.driver) && !isPendingApiKey(account));
+    return accounts.filter(quotaCapabilityFor(providers));
   }, t('common.requestFailed'));
   const accounts = useMemo(() => resource.state.kind === 'ready' ? resource.state.value.filter(account => names.has(account.id)) : [], [resource.state, names]);
   const reads = useUpstreamQuotaReads(token, tenant, accounts);

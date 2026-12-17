@@ -1,7 +1,39 @@
 import type { ProviderType, UpstreamAccount } from '../types.js';
 
-export function readableQuotaProviders(providers: ProviderType[]) {
-  return new Map(providers.filter(p => p.quota_capabilities?.read).map(p => [p.id, p.quota_capabilities]));
+/** Only the account listing validates both the installed adapter and the caller's authority. */
+export function canBindTransportGroup(account: Pick<UpstreamAccount, 'can_bind_transport_group' | 'tenant_external_id'>, tenant: string) {
+  return account.can_bind_transport_group === true && Boolean(tenant)
+    && (!account.tenant_external_id || account.tenant_external_id === tenant);
+}
+
+type AccountVersion = Pick<UpstreamAccount, 'id' | 'tenant_id' | 'tenant_external_id' | 'credential_generation' | 'updated_at' | 'can_bind_transport_group' | 'can_update_transport_proxy'>;
+
+/** Writes omit list-only permissions. Never carry one over from a previous credential or a failed refresh. */
+export function accountDetailFromList<T extends AccountVersion>(receipt: T, accounts: readonly T[], tenant: string): T {
+  const current = accounts.find(row => row.id === receipt.id && row.tenant_id === receipt.tenant_id
+    && (row.tenant_external_id ?? tenant) === (receipt.tenant_external_id ?? tenant)
+    // A policy save can advance both revisions. Replace the entire account in that case;
+    // never combine permissions from one generation with data from another.
+    && ((row.updated_at >= receipt.updated_at && row.credential_generation === receipt.credential_generation)
+      || (row.updated_at > receipt.updated_at && row.credential_generation > receipt.credential_generation)));
+  return current ?? { ...receipt, can_bind_transport_group: false, can_update_transport_proxy: false };
+}
+
+/** Preserve the editor's draft and compare-and-set revision; refresh only its transport permissions. */
+export function accountEditorFromList<T extends AccountVersion>(editor: T, accounts: readonly T[], tenant: string): T {
+  const current = accountDetailFromList(editor, accounts, tenant);
+  const sameGeneration = current.credential_generation === editor.credential_generation;
+  return {
+    ...editor,
+    can_bind_transport_group: sameGeneration && current.can_bind_transport_group === true,
+    can_update_transport_proxy: sameGeneration && current.can_update_transport_proxy === true,
+  };
+}
+
+export function quotaCapabilityFor(providers: Pick<ProviderType, 'id' | 'quota_capabilities'>[]) {
+  const readable = new Map(providers.filter(p => p.quota_capabilities?.read === true).map(p => [p.id, p.quota_capabilities]));
+  return (account: AccountStatusInput & { driver: string }) =>
+    isPendingApiKey(account) ? undefined : readable.get(account.driver);
 }
 
 export interface OAuthRefreshStatus {

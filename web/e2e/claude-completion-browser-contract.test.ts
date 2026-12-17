@@ -87,9 +87,13 @@ async function fixture(context: TestContext, { locale = 'en', reauthorize = fals
     await page.getByRole('button', { name: chinese ? '重新授权' : 'Authorize again', exact: true }).click();
   } else {
     await add.click();
-    await page.getByRole('button', { name: chinese ? '账户授权' : 'Account authorization', exact: true }).click();
+    await page.locator('.authorization-form').waitFor();
   }
-  const workspace = page.locator('.create-journey:has(.authorization-form)');
+  // An OAuth-only directory also retains a separate, hidden creation form.
+  // Track the actual reauthorization journey, not the next creation draft.
+  const workspace = page.locator(reauthorize
+    ? '.provider-reauthorization-workspace:has(.authorization-form)'
+    : '.create-journey:has(.authorization-form)');
   const code = workspace.locator('.manual-authorization input');
   const complete = workspace.getByRole('button', { name: chinese ? '完成授权' : 'Complete authorization', exact: true });
   const start = workspace.getByRole('button', { name: chinese ? '开始登录' : 'Start login', exact: true });
@@ -168,6 +172,7 @@ for (const locale of ['zh-CN', 'en']) test(`Claude pending stays in the authoriz
   assert.equal(journey.reads(), reads);
   await journey.release(2, 200, journey.account);
   await journey.workspace.waitFor({ state: 'detached' });
+  assert.equal(await journey.page.locator('.manual-authorization input').count(), 0, 'the completed code is not retained in a hidden creation draft');
   const accountWorkspace = journey.page.locator(`[id="provider-details-${journey.account.id}"]`);
   await accountWorkspace.getByRole('heading', { name: journey.account.name, exact: true }).waitFor();
   assert.equal(await journey.page.locator('.provider-detail-workspace').count(), 1);
@@ -312,6 +317,7 @@ test('closing pending reauthorization preserves the original account and fences 
   await journey.checking();
   await journey.close.click();
   await journey.workspace.waitFor({ state: 'detached' });
+  assert.equal(await journey.page.locator('.manual-authorization input').count(), 0, 'closing removes the pending authorization code');
   const accountWorkspace = journey.page.locator(`[id="provider-details-${journey.account.id}"]`);
   const heading = accountWorkspace.getByRole('heading', { name: journey.account.name, exact: true });
   await heading.waitFor();
@@ -338,7 +344,6 @@ for (const control of ['Switch tenant', 'Switch credential']) test(`pending Clau
   await journey.add.waitFor();
   assert.equal((await journey.calls())[1].aborted, true);
   await journey.add.click();
-  await journey.page.getByRole('button', { name: 'Account authorization', exact: true }).click();
   await journey.start.waitFor();
   await journey.page.clock.runFor(100);
   const reads = journey.reads();

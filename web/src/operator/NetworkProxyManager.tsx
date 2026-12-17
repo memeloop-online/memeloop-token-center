@@ -15,6 +15,7 @@ import {
 } from './NetworkProxies';
 import { networkProxyCopy } from './NetworkProxyCopy';
 import { transportProxyFailureKind, transportProxyGroupsPath, transportProxyRequest, type TransportProxyGroup } from './transportProxyGroups';
+import { canBindTransportGroup } from './providerAccountState';
 import { useNavigationGuard } from '../app/NavigationGuard';
 import './requestEgress.css';
 
@@ -425,19 +426,20 @@ export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsS
 }) {
   const { locale, t } = useI18n();
   const copy = networkProxyCopy(locale);
-  const eligibleAccounts = accounts.filter(account => account.driver === 'openai-codex' && account.auth_kind === 'oauth'
-    && account.can_update_transport_proxy === true && (!account.tenant_external_id || account.tenant_external_id === tenant));
+  const eligibleAccounts = accounts.filter(account => canBindTransportGroup(account, tenant));
   const [failureKind, setFailureKind] = useState<ReturnType<typeof transportProxyFailureKind>>();
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, failureKind === 'denied']);
   const [proxies, setProxies] = useState<NetworkProxy[]>([]);
   const [groups, setGroups] = useState<TransportProxyGroup[]>([]);
   const [strategies, setStrategies] = useState<NetworkProxyStrategy[]>([]);
-  const [accountId, setAccountId] = useState(() => eligibleAccounts.find(account => account.id === initialAccountId)?.id ?? '');
+  const [selectedId, setAccountId] = useState(initialAccountId ?? '');
+  const accountId = eligibleAccounts.find(account => account.id === selectedId)?.id ?? '';
   const [snapshot, setSnapshot] = useState<
     { kind: 'read'; connection: AccountProxyConnection } | { kind: 'saved'; selection: NetworkProxySelection }
   >();
   const effective = snapshot?.kind === 'read' ? snapshot.connection : undefined;
-  const selection = snapshot?.kind === 'saved' ? snapshot.selection : effective?.selection;
+  const currentPolicy = snapshot?.kind === 'saved' ? snapshot.selection : effective?.selection;
+  const selection = currentPolicy?.account_id === accountId ? currentPolicy : undefined;
   const [draft, setDraft] = useState<PolicyDraft>(emptyPolicyDraft);
   const [dirty, setDirty] = useState(false);
   const [ready, setReady] = useState(false);
