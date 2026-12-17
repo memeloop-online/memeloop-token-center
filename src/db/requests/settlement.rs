@@ -1330,20 +1330,24 @@ pub(crate) async fn settle_confirmed_image_charge_in_transaction(
     lifetime.checked_add(confirmed).ok_or_else(overflow)?;
     let daily = key_budget_daily_settled(tx, reservation.key_id, now).await?;
     daily.checked_add(confirmed).ok_or_else(overflow)?;
-    sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-        .bind(reservation.account_id.to_string())
-        .execute(&mut **tx)
-        .await?;
-    let account = sqlx::query("SELECT a.available_micros, COALESCE(s.settled_lifetime_micros, 0) AS lifetime FROM credit_accounts a LEFT JOIN account_usage_state s ON s.account_id = a.id WHERE a.id = $1")
-        .bind(reservation.account_id.to_string()).fetch_one(&mut **tx).await?;
+    let account_id = reservation.account_id.to_string();
+    let account = billing::lock_credit_account(tx, &account_id, None)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
     // Include durable metered charges still awaiting stats write. SUM itself
     // fails on SQLite integer overflow; PostgreSQL's numeric SUM is explicitly
     // cast back to BIGINT, so neither backend can silently promote SQL addition.
-    let pending_metered: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(actual_micros), 0) AS BIGINT) FROM metered_usage_projection_outbox WHERE account_id = $1 AND projected_at IS NULL")
-        .bind(reservation.account_id.to_string()).fetch_one(&mut **tx).await?;
-    account
+    let totals = sqlx::query(
+        "SELECT COALESCE((SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id = $1), 0) AS lifetime,
+                CAST(COALESCE(SUM(actual_micros), 0) AS BIGINT) AS pending_metered
+         FROM metered_usage_projection_outbox WHERE account_id = $1 AND projected_at IS NULL",
+    )
+    .bind(&account_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    totals
         .try_get::<i64, _>("lifetime")?
-        .checked_add(pending_metered)
+        .checked_add(totals.try_get("pending_metered")?)
         .and_then(|value| value.checked_add(confirmed))
         .ok_or_else(overflow)?;
     if reservation.enforcement_mode.enforces_prepaid_limits() {
@@ -1472,18 +1476,17 @@ async fn settle_token_usage_with_explicit_charge(
     }
     let (settled_lifetime_micros, reserved_micros) =
         lock_key_budget_state(tx, reservation.key_id, now).await?;
-    sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-        .bind(reservation.account_id.to_string())
-        .execute(&mut **tx)
-        .await?;
-    let settlement_context =
-        sqlx::query("SELECT a.available_micros, k.policy_json FROM credit_accounts a JOIN key_records k ON k.id = $1 AND k.account_id = a.id WHERE a.id = $2")
+    let account_id = reservation.account_id.to_string();
+    let account = billing::lock_credit_account(tx, &account_id, None)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    let available_micros: i64 = account.try_get("available_micros")?;
+    let policy_json: String =
+        sqlx::query_scalar("SELECT policy_json FROM key_records WHERE id = $1 AND account_id = $2")
             .bind(reservation.key_id.to_string())
-            .bind(reservation.account_id.to_string())
+            .bind(&account_id)
             .fetch_one(&mut **tx)
             .await?;
-    let available_micros: i64 = settlement_context.try_get("available_micros")?;
-    let policy_json: String = settlement_context.try_get("policy_json")?;
     let policy: KeyPolicy = serde_json::from_str(&policy_json)
         .map_err(|_| AppError::internal("settlement_settle_token_usage_with_explicit_charge_1"))?;
     let mut maximum_charge = available_micros

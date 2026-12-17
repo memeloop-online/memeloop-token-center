@@ -407,13 +407,11 @@ async fn publish_settlement_row(
     let request_id: String = row.try_get("request_id")?;
     let request_kind: String = row.try_get("request_kind")?;
 
-    let locked = sqlx::query("UPDATE credit_accounts SET updated_at = updated_at WHERE id = $1")
-        .bind(&account_id)
-        .execute(&mut **tx)
-        .await?;
-    if locked.rows_affected() != 1 {
-        return Err(AppError::internal("settlements_publish_settlement_row_5"));
-    }
+    super::lock_credit_account(tx, &account_id, None)
+        .await?
+        .ok_or(AppError::internal("settlements_publish_settlement_row_5"))?;
+    // A publisher we waited for may just have committed this exact request.
+    // Check on a fresh snapshot before allocating a sequence number.
     let existing = sqlx::query(
         "SELECT settlement_id FROM account_settlement_feed WHERE request_kind = $1 AND request_id = $2",
     )
