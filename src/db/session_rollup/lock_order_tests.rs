@@ -107,6 +107,7 @@ async fn postgres_rebuild_and_live_add_use_the_same_table_order() {
 
 fn first_delta() -> RequestSessionDelta {
     RequestSessionDelta {
+        request_id: "first".into(),
         tenant_id: "tenant".into(),
         key_id: "key".into(),
         previous_session_id: "session".into(),
