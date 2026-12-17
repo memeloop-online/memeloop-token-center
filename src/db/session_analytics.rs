@@ -214,9 +214,10 @@ pub(super) const RECENT_SESSIONS_FIRST_PAGE_SQL: &str = r#"completed_candidates 
 // prune old partitions at execution time for Append, but not Merge Append.
 // A projection or generation may be newer than every native request. If the
 // tail is empty, fall back to the full indexed history for that identity.
-// For unlinked rows, equal key bounds retain the leading index sort key.
-// Linked rows instead need exact cluster equality: sorting by a cluster
-// range can make a LIMIT 1 incremental sort consume an entire conversation.
+// Express the last identity column as a closed singleton range. On a default
+// partition dominated by one session, a parameterized equality can otherwise
+// be costed as matching the entire partition, favoring a lossy time-only BRIN
+// scan. Keep the time predicate separate for runtime partition pruning.
 const POSTGRES_RECENT_ACTIVITY: &str = r#"seek_page AS MATERIALIZED (
     SELECT recent.*,
            COALESCE(GREATEST(active.last_activity_at, completed.last_activity_at),
@@ -233,13 +234,15 @@ const POSTGRES_RECENT_ACTIVITY: &str = r#"seek_page AS MATERIALIZED (
               SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
                 FROM request_records r
                WHERE r.tenant_id = recent.tenant_id AND r.key_id = recent.key_id
-                 AND r.conversation_cluster_id = recent.session_id
+                 AND r.conversation_cluster_id >= recent.session_id
+                 AND r.conversation_cluster_id <= recent.session_id
                  AND recent.session_id <> 'unlinked:' || recent.key_id
                  AND r.created_at >= recent.seek_at
               UNION ALL
               SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
                 FROM request_records r
-               WHERE r.tenant_id = recent.tenant_id AND r.key_id = recent.key_id
+               WHERE r.tenant_id = recent.tenant_id
+                 AND r.key_id >= recent.key_id AND r.key_id <= recent.key_id
                  AND r.conversation_cluster_id IS NULL
                  AND recent.session_id = 'unlinked:' || recent.key_id
                  AND r.created_at >= recent.seek_at
@@ -251,8 +254,10 @@ const POSTGRES_RECENT_ACTIVITY: &str = r#"seek_page AS MATERIALIZED (
             WHERE recent.session_id <> 'unlinked:' || recent.key_id
               AND NOT EXISTS (SELECT 1 FROM candidates)
               AND r.tenant_id = recent.tenant_id
-              AND r.key_id = recent.key_id AND r.conversation_cluster_id = recent.session_id
-            ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
+              AND r.key_id = recent.key_id
+              AND r.conversation_cluster_id >= recent.session_id
+              AND r.conversation_cluster_id <= recent.session_id
+            ORDER BY r.conversation_cluster_id, r.created_at DESC, r.id DESC LIMIT 1)
           UNION ALL
           (SELECT r.model, r.upstream_model, r.protocol, r.status_code, r.created_at, r.id
              FROM request_records r
