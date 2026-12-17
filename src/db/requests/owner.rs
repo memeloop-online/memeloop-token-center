@@ -29,7 +29,31 @@ pub(super) enum TerminalLockScope {
     Any,
 }
 
+tokio::task_local! {
+    // Only durable receipt scans can yield ownership to another replica.
+    // The scope follows this future, not a pooled connection or spawned task.
+    static RECEIPT_REPLAY: ();
+}
+
+const REPLAY_BUSY: &str = "terminal_replay_owner_busy";
+
 impl Database {
+    pub(crate) fn replay_terminal_without_waiting<F: std::future::Future>(
+        work: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        RECEIPT_REPLAY.scope((), work)
+    }
+
+    pub(crate) fn terminal_replay_busy(error: &AppError) -> bool {
+        matches!(
+            error,
+            AppError::Storage {
+                code: REPLAY_BUSY,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn batches_proxy_owners(&self) -> bool {
         matches!(self.backend, DatabaseBackend::PostgreSql)
     }
@@ -153,10 +177,21 @@ impl Database {
         };
         // Only the authoritative catalog integer is interpolated. An uncached
         // statement prunes the leaf even under force_generic_plan.
-        let sql = format!(
-            "SELECT 1 FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 AND created_at={created_at}{pending} FOR UPDATE"
+        let owner = format!(
+            "SELECT 1 FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 AND created_at={created_at}{pending}"
         );
-        let matched = sqlx::query(sqlx::AssertSqlSafe(sql))
+        // A skipped row must not be mistaken for a retired source, an applied
+        // receipt or an ownership mismatch. Check visibility in the same
+        // statement snapshot, only when the locking probe returned no row.
+        let sql = if RECEIPT_REPLAY.try_with(|_| ()).is_ok() {
+            format!(
+                "SELECT CASE WHEN EXISTS ({owner} FOR UPDATE SKIP LOCKED) THEN 1
+                             WHEN EXISTS ({owner}) THEN -1 ELSE 0 END"
+            )
+        } else {
+            format!("{owner} FOR UPDATE")
+        };
+        let matched = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(sql))
             .persistent(false)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
@@ -164,8 +199,11 @@ impl Database {
             .bind(reservation_id.to_string())
             .fetch_optional(&mut **tx)
             .await?
-            .is_some();
-        Ok((u64::from(matched), Some(created_at)))
+            .unwrap_or_default();
+        if matched < 0 {
+            return Err(AppError::storage(REPLAY_BUSY));
+        }
+        Ok((u64::from(matched == 1), Some(created_at)))
     }
 
     pub(crate) async fn proxy_request_owner_finished(

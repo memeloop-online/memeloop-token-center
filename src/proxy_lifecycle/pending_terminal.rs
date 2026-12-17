@@ -1775,13 +1775,19 @@ impl Journal {
                 retiring: false,
             });
         }
-        if let Err(error) = self.record_operational_receipt(database, receipt_id).await {
-            tracing::warn!(request_id = %snapshot.request_id, error_category = error.diagnostic_category(),
-                "recovered terminal observation remains pending");
-        }
-        let financial_applied = self
-            .attempt(database.clone(), snapshot, applied, writes)
-            .await;
+        let financial_applied = Database::replay_terminal_without_waiting(async {
+            if let Err(error) = self.record_operational_receipt(database, receipt_id).await {
+                // Another writer owns this request. Leave the durable receipt
+                // intact for the next scan instead of queuing a second writer.
+                if Database::terminal_replay_busy(&error) {
+                    return false;
+                }
+                tracing::warn!(request_id = %snapshot.request_id, error_category = error.diagnostic_category(),
+                    "recovered terminal observation remains pending");
+            }
+            self.attempt(database.clone(), snapshot, applied, writes).await
+        })
+        .await;
         // No process-owned body/future belongs to a recovered item. Its durable
         // receipt survives a failed or unknown attempt and will be revisited.
         let completed = self
@@ -1902,6 +1908,9 @@ impl Journal {
                     reconcile = true;
                     tracing::error!(%request_id, %receipt_id, financial_state = "unknown", "terminal already finished without receipt acknowledgement; durable evidence retained for arbitration");
                 }
+                // Ownership can change again between operational and financial
+                // transactions. A busy replay has no ACK or arbitration outcome.
+                Err(error) if Database::terminal_replay_busy(&error) => return false,
                 Err(crate::error::AppError::Conflict(_)) => {
                     reconcile = true;
                     tracing::error!(%request_id, %receipt_id, financial_state = "unknown", "pending terminal authority conflict; receipt retained without acknowledgement");
