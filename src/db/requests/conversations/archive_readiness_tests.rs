@@ -5559,6 +5559,43 @@ async fn exact_request_archive_case(
                 .unwrap();
             assert!(!db.project_exact_request_copy(&stale).await.unwrap());
         }
+        // Legacy workers could retire the bare object before projecting its
+        // conversation. Only the verified CAS copy remains at first empty.
+        let first_empty = if !services {
+            exact.expected_history_target = Some(crate::request_history::HistoryTargetIdentity {
+                database: "fixture".into(),
+                table: "request_history_v1".into(),
+                authority: Uuid::now_v7().to_string(),
+                schema_hash: "cd".repeat(32),
+            });
+            let target = crate::db::semantic_archive_binding::RequestCopyAuthority::Pinned {
+                activation_epoch: 1,
+            };
+            let marker = exact.receipt(Some((1, &"ab".repeat(32), &target))).unwrap();
+            archive
+                .delete_archive_staging_object(staging, &old)
+                .await
+                .unwrap();
+            assert!(!archive.source_object_exists(&old).await.unwrap());
+            let observed = unix_millis();
+            sqlx::query(
+                "UPDATE archive_staging_attempts SET historical_retirement=$1,
+                empty_observed_at=$2,next_cleanup_at=$3 WHERE attempt_id=$4",
+            )
+            .bind(&marker)
+            .bind(observed)
+            .bind(observed + 60000)
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            let mut wrong_target = exact.clone();
+            wrong_target.expected_history_target = None;
+            assert!(!db.project_exact_request_copy(&wrong_target).await.unwrap());
+            Some((marker, observed, observed + 60000))
+        } else {
+            None
+        };
         if !services && matches!(db.backend, DatabaseBackend::PostgreSql) {
             let hints = ConversationHints {
                 session_id: Some("reviewed-first-attachment".into()),
@@ -5687,7 +5724,20 @@ async fn exact_request_archive_case(
                 .unwrap()
                 .is_none()
         );
-        assert!(archive.source_object_exists(&old).await.unwrap());
+        if let Some(expected) = first_empty {
+            let current: (String, i64, i64) = sqlx::query_as(
+                "SELECT historical_retirement,empty_observed_at,next_cleanup_at
+                 FROM archive_staging_attempts WHERE attempt_id=$1 AND state='cleanup_pending'",
+            )
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(current, expected);
+            assert!(!archive.source_object_exists(&old).await.unwrap());
+        } else {
+            assert!(archive.source_object_exists(&old).await.unwrap());
+        }
     }
     if services {
         let endpoint = std::env::var("MTC_TEST_CLICKHOUSE_URL").unwrap();
@@ -5806,7 +5856,106 @@ async fn exact_request_archive_case(
             crate::archive_reaper::ReviewedStagingCleanup::FirstEmpty
         );
         assert!(!archive.source_object_exists(&old).await.unwrap());
+        let first = db.archive_staging_attempt(rid).await.unwrap().unwrap();
+        assert!(first.empty_observed_at.is_some());
+        let advance_statistics = || async {
+            let mut tx = db.begin_write_transaction().await.unwrap();
+            sqlx::query(
+                "UPDATE request_records SET input_tokens=COALESCE(input_tokens,0)+1
+                 WHERE id=$1 AND created_at=$2",
+            )
+            .bind(&id)
+            .bind(created_at)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            crate::db::history_immutable_outbox::capture_native_in_transaction(&mut tx, &id)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        };
+        advance_statistics().await;
+        assert!(
+            db.confirm_request_copy_readback(&exact, &reader)
+                .await
+                .unwrap()
+                .is_none(),
+            "an unacknowledged head cannot refresh the first observation"
+        );
+        let advanced =
+            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
+                .await
+                .unwrap();
+        assert!(advanced.revision > delivered.revision);
+        let read_marker = || async {
+            sqlx::query_scalar::<_, String>(
+                "SELECT historical_retirement FROM archive_staging_attempts WHERE attempt_id=$1",
+            )
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(read_marker().await, marker);
+        let hold: crate::db::archive_staging::HistoricalStagingHold =
+            serde_json::from_str(marker.strip_prefix("verified:").unwrap()).unwrap();
+        let old_ack = hold.request_copy_v1.unwrap();
+        let wrong_target = crate::db::semantic_archive_binding::RequestCopyAuthority::Pinned {
+            activation_epoch: i64::MAX,
+        };
+        let replace_marker =
+            "UPDATE archive_staging_attempts SET historical_retirement=$1 WHERE attempt_id=$2";
+        for rejected in [
+            exact.receipt(Some((
+                advanced.revision + 1,
+                &old_ack.hash,
+                &old_ack.target,
+            ))),
+            exact.receipt(Some((advanced.revision, &old_ack.hash, &old_ack.target))),
+            exact.receipt(Some((old_ack.revision, &old_ack.hash, &wrong_target))),
+        ] {
+            let rejected = rejected.unwrap();
+            sqlx::query(replace_marker)
+                .bind(&rejected)
+                .bind(&id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert!(
+                db.confirm_request_copy_readback(&exact, &reader)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(read_marker().await, rejected);
+        }
+        sqlx::query(replace_marker)
+            .bind(&marker)
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let (left, right) = tokio::join!(
+            db.confirm_request_copy_readback(&exact, &reader),
+            db.confirm_request_copy_readback(&exact, &reader),
+        );
+        let refreshed = read_marker().await;
+        assert_ne!(refreshed, marker);
+        assert_eq!(left.unwrap().or(right.unwrap()), Some(refreshed.clone()));
+        let current = db.archive_staging_attempt(rid).await.unwrap().unwrap();
+        assert_eq!(current.empty_observed_at, first.empty_observed_at);
+        assert_eq!(current.next_cleanup_at, first.next_cleanup_at);
         wait_for_retry().await;
+        assert!(
+            db.claim_reviewed_staging_cleanup(
+                ArchiveStagingLeaseOwner::new("stale-request-proof").unwrap(),
+                staging,
+                &marker,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         assert_eq!(
             reaper
                 .reap_reviewed_request_copy(&exact, rid)
@@ -5814,6 +5963,20 @@ async fn exact_request_archive_case(
                 .unwrap(),
             crate::archive_reaper::ReviewedStagingCleanup::Cleaned
         );
+        advance_statistics().await;
+        let later =
+            crate::request_history::exact_native::deliver(db, &writer, &reader, &identity, None)
+                .await
+                .unwrap();
+        assert!(later.revision > advanced.revision);
+        assert_eq!(
+            reaper
+                .reap_reviewed_request_copy(&exact, rid)
+                .await
+                .unwrap(),
+            crate::archive_reaper::ReviewedStagingCleanup::Cleaned
+        );
+        assert_eq!(read_marker().await, refreshed);
         let resolved = db
             .resolve_history_raw_archive_roots(tenant, exact.key_id, frozen.clone())
             .await

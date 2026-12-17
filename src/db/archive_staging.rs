@@ -1265,7 +1265,7 @@ fn archive_staging_key_from_row(row: &AnyRow) -> Result<ArchiveStagingKey, AppEr
     )
 }
 
-async fn archive_database_now(
+pub(super) async fn archive_database_now(
     transaction: &mut Transaction<'_, Any>,
     backend: DatabaseBackend,
 ) -> Result<i64, AppError> {
