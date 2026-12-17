@@ -4,8 +4,9 @@ import { useI18n } from '../i18n.js';
 import { formatNumber } from '../format.js';
 import { metricArea } from './analyticsPresentation.js';
 
-export function AnalyticsMetric({ label, labelContent, value, title, tone = '', trend, ratio, note, timestamps, timeZone, formatSample }: {
+export function AnalyticsMetric({ label, labelContent, value, title, tone = '', trend, ratio, note, timestamps, timeZone, formatSample, minHeight, compact }: {
   label: string; labelContent?: ReactNode; value: ReactNode; title?: string; tone?: string;
+  minHeight?: number; compact?: boolean;
   trend?: readonly (number | null)[]; ratio?: number | null; note?: string;
   timestamps?: readonly number[]; timeZone?: string; formatSample?: (value: number | null, index: number) => string;
 }) {
@@ -23,6 +24,7 @@ export function AnalyticsMetric({ label, labelContent, value, title, tone = '', 
   // Supplemental label details own their focus/tap; do not also activate the trend.
   const isLabelDetail = (target: EventTarget) => labelContent !== undefined && target instanceof Element && Boolean(target.closest('.metric-label'));
   const card = <div className={`metric analytics-metric ${tone}`} tabIndex={interactive ? 0 : undefined}
+    style={{ minHeight }} data-compact={compact || undefined}
     role={interactive ? 'slider' : undefined} aria-label={interactive ? label : undefined} aria-describedby={interactive ? summaryId : undefined}
     aria-valuemin={interactive ? 1 : undefined} aria-valuemax={interactive ? trend!.length : undefined} aria-valuenow={interactive ? selected + 1 : undefined} aria-valuetext={interactive ? detail : undefined}
     onFocus={event => { if (interactive) setIndex(event.target === event.currentTarget ? 0 : undefined); }} onBlur={() => setIndex(undefined)}

@@ -513,7 +513,7 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
   const summary = summarizeVisibleRequests(requests);
   const averageDuration = formatDurationDisplay(summary.averageDurationMs, locale);
   const points = useMemo(() => visibleRequestMetricSeries(requests), [requests]);
-  const sampling = { timestamps: points.map(point => point.timestamp), timeZone: displayTimeZone() };
+  const sampling = { timestamps: points.map(point => point.timestamp), timeZone: displayTimeZone(), compact: true, minHeight: 56 };
   const count = (value: number) => formatMetricDisplay(value, locale);
   const settlementCurrency = summary.localCosts.length === 1 ? summary.localCosts[0].currency : undefined;
   return <article className="panel request-page-surface" aria-busy={loading}><div className="panel-title traffic-heading"><div><h2>{typedFiltersActive(filters) ? t('traffic.filtered') : t('traffic.live')}</h2><span>{typedFiltersActive(filters) ? t('traffic.filteredHint') : t('traffic.liveHint')}</span></div><div className="traffic-heading-actions"><Button appearance="primary" disabled={loading || !token.trim() || !tenant} onClick={onRefreshFilteredResults}>{t('usage.refresh')}</Button><div className={`request-live-state session-live-state ${streamState}`} role="status">{t(`sessions.live.${streamState}`)}</div><RequestWorkspaceTabs selected="requests" onRequests={() => undefined} onGenerations={onOpenGenerations ?? (() => undefined)} onSessions={onOpenSessions} /></div></div>
@@ -521,17 +521,17 @@ function RequestsPanel({ requests, upstreams, filters, loading, hasOlder, stream
       {locale === 'zh-CN' ? '最近成功读取当前筛选首页：' : 'Last successful read of the current first page: '}
       {lastSuccessfulRead === undefined ? '—' : <time dateTime={new Date(lastSuccessfulRead).toISOString()}>{new Date(lastSuccessfulRead).toLocaleString(locale, { timeZone: displayTimeZone() })}</time>}
     </p>
-    {requestRefresh && <div className="request-refresh-row">
-      <RequestRefreshControl intervalMs={requestRefresh.intervalMs} onIntervalChange={requestRefresh.onIntervalChange}
+    <div className="request-refresh-row">
+      {requestRefresh && <RequestRefreshControl intervalMs={requestRefresh.intervalMs} onIntervalChange={requestRefresh.onIntervalChange}
         paused={requestRefresh.paused || refreshPaused}
         pausedHint={refreshPaused && !requestRefresh.paused
-          ? t('traffic.updatesPausedHint') : undefined} />
-      {onToggleRefreshPaused && <span className="request-refresh-pause">
+          ? t('traffic.updatesPausedHint') : undefined} />}
+      {requestRefresh && onToggleRefreshPaused && <span className="request-refresh-pause">
         <ToggleButton appearance="secondary" checked={refreshPaused} onClick={onToggleRefreshPaused}>{refreshPaused ? t('traffic.resumeUpdates') : t('traffic.pauseUpdates')}</ToggleButton>
       </span>}
-    </div>}
+      <TypedFilterBuilder ast={filters} disabled={!token.trim()} onApply={onApply} onClear={onClear} scope="requests" token={token} tenant={tenant} upstreams={upstreams} />
+    </div>
     {historyLoaded && !typedFiltersActive(filters) && <div className="request-refresh-control"><span>{locale === 'zh-CN' ? '正在浏览历史：已显示请求继续更新，新请求暂不插入。' : 'Browsing history: visible requests keep updating; new requests are not inserted.'}</span><Button appearance="subtle" disabled={loading} onClick={onReturnToLatest}>{locale === 'zh-CN' ? '返回最新请求' : 'Return to latest requests'}</Button></div>}
-    <TypedFilterBuilder ast={filters} disabled={!token.trim()} onApply={onApply} onClear={onClear} scope="requests" token={token} tenant={tenant} upstreams={upstreams} />
     {filteredResultsStale && typedFiltersActive(filters) && <div className="notice warning" role="status">{t('traffic.filteredResultsStale')}<Button appearance="secondary" disabled={loading} onClick={onRefreshFilteredResults}>{t('traffic.refreshFilteredResults')}</Button></div>}
     {requests.length > 0 && <section className="metrics request-traffic-metrics" aria-label={t('monitoring.summary')}>
       <AnalyticsMetric {...sampling} label={t('usage.totalTokens')} value={count(summary.totalTokens).text} title={count(summary.totalTokens).title} trend={points.map(point => point.totalTokens)} />
