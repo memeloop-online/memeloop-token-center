@@ -9,6 +9,7 @@ type WorkflowStep = { id?: string; if?: string; name?: string; uses?: string; ru
 type WorkflowJob = { 'runs-on'?: string; env?: Record<string, string>; outputs?: Record<string, string>; if?: string; needs?: string | string[]; steps?: WorkflowStep[]; strategy?: { matrix?: { include?: unknown[] } }; uses?: string; with?: Record<string, unknown> };
 type Workflow = {
   on?: Record<string, unknown>;
+  env?: Record<string, string>;
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean | string };
   jobs?: Record<string, WorkflowJob>;
 };
@@ -172,6 +173,151 @@ test('real object storage runs once and partitioned tests keep their full proxy 
   assert.match(run, /cargo nextest run --locked --all-targets --all-features/);
 });
 
+test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  assert.deepEqual(env?.CI_SOURCE_PATHS?.trim().split('\n'), [
+    '/*', '!/vendor/oci-client/tests/fixtures/blob.tar.gz', '!/docs/screenshots/', '!/docs/public/images/',
+  ]);
+  const checkout = (job: string) => {
+    const step = jobs[job]?.steps?.find(candidate => candidate.uses?.startsWith('actions/checkout@'));
+    assert.ok(step?.with, `${job} must check out the repository`);
+    assert.equal(step.with['persist-credentials'], false);
+    return step.with;
+  };
+  for (const name of ['signed-host-contracts', 'rust-suite', 'web-e2e', 'web-browser', 'migration-smoke']) {
+    const inputs = checkout(name);
+    assert.equal(inputs['sparse-checkout-cone-mode'], false, name);
+    assert.equal(inputs['sparse-checkout'], '${{ env.CI_SOURCE_PATHS }}', name);
+  }
+  assert.ok(jobs['signed-host-contracts']?.steps?.some(step => step.run?.includes('git rev-parse HEAD')));
+  const api = checkout('api-contract');
+  assert.equal(api['sparse-checkout-cone-mode'], false);
+  assert.deepEqual(String(api['sparse-checkout']).trim().split('\n'), [
+    '/package.json', '/package-lock.json', '/openapi/', '/src/', '/tests/ops/',
+  ]);
+  for (const name of ['repository-security', 'dependency-security', 'packaging']) {
+    assert.equal(checkout(name)['sparse-checkout'], undefined, name);
+  }
+});
+
+test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
+  const optional = (step: SnapshotStep) => {
+    assert.equal(step['continue-on-error'], true);
+    assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
+  };
+  const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
+  assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
+  assert.equal(checkout?.with?.['fetch-depth'], 0);
+  assert.equal(checkout?.with?.['persist-credentials'], false);
+  assert.equal(pack?.id, 'source-pack');
+  optional(pack!);
+  assert.ok(pack!.run!.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
+  assert.match(pack!.run!, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
+  assert.ok(pack!.run!.includes('git rev-parse "$revision" "$revision^{tree}"'));
+  assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
+  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| LC_ALL=C sort -u \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
+  assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
+  optional(upload!);
+  assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
+  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[0-9a-f]{40}$/);
+  assert.equal(upload?.with?.name, 'ci-source-${{ github.sha }}');
+  assert.equal(upload?.with?.path, '${{ runner.temp }}/source.pack');
+  assert.equal(upload?.with?.overwrite, true);
+  assert.equal(upload?.with?.['retention-days'], 1);
+  const restoreScript = env!.RESTORE_CI_SOURCE!;
+  assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
+  assert.match(restoreScript, /git index-pack --stdin --fsck-objects < "\$RUNNER_TEMP\/ci-source\/source\.pack"[\s\S]+git cat-file -p "\$GITHUB_SHA"/);
+  assert.ok(restoreScript.includes(`git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow`));
+  assert.ok(restoreScript.includes('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then test "${#parents[@]}" -eq 2; fi'));
+  assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
+  assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
+  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
+  const scopeSteps = jobs.changes!.steps!;
+  const hosted = scopeSteps.find(step => step.uses?.startsWith('actions/checkout@') && step.if === "runner.environment != 'self-hosted'");
+  assert.equal(hosted?.with?.['fetch-depth'], 0);
+  const fetchBase = scopeSteps.find(step => step.env?.BEFORE === '${{ github.event.before }}');
+  assert.equal(fetchBase?.if, "runner.environment == 'self-hosted' && github.event_name == 'push'");
+  assert.equal(fetchBase?.env?.BASE_REMOTE, "${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}");
+  assert.ok(fetchBase?.run?.includes('--depth=1 "$BASE_REMOTE" "$BEFORE"'));
+  const consumers = ['changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract'];
+  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
+  for (const name of consumers) {
+    const steps = jobs[name]!.steps! as SnapshotStep[];
+    const start = steps.findIndex(step => step.id === 'source-download');
+    const [download, restore, fallback] = steps.slice(start, start + 3);
+    optional(download!);
+    assert.equal(download?.if, "runner.environment == 'self-hosted'");
+    assert.match(download?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
+    assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/ci-source' });
+    optional(restore!);
+    assert.equal(restore?.id, 'source-restore');
+    assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
+    if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
+    assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
+    assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
+    if (name === 'changes') {
+      assert.equal(fallback?.if, "runner.environment == 'self-hosted' && steps.source-restore.outcome != 'success'");
+      assert.equal(fallback?.with?.['fetch-depth'], 2);
+      assert.ok(fallback?.with?.['sparse-checkout']);
+    } else {
+      assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
+    }
+    assert.equal(fallback?.['continue-on-error'], undefined);
+    assert.equal(fallback?.with?.['persist-credentials'], false);
+  }
+});
+
+test('the optional signed-host Crane handoff verifies both cache and download before use', () => {
+  const { jobs, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  assert.equal(env?.SIGNED_HOST_CRANE_URL, 'https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz');
+  assert.equal(env?.SIGNED_HOST_CRANE_SHA256, '5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e');
+  type ToolStep = WorkflowStep & { 'continue-on-error'?: boolean };
+  const tools = jobs!['memory-binary']!.steps!.slice(-3) as ToolStep[];
+  assert.deepEqual(tools.map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
+  const [cache, verify, upload] = tools;
+  assert.ok(tools.every(step => step['continue-on-error'] === true));
+  const rustScope = "steps.memory-scope.outputs.rust == 'true'";
+  assert.equal(cache?.if, rustScope);
+  assert.equal(verify?.if, rustScope);
+  assert.equal(upload?.if, `${rustScope} && steps.crane-verify.outcome == 'success'`);
+  assert.equal(cache?.uses, 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830');
+  assert.deepEqual(cache?.with, {
+    path: '${{ runner.temp }}/signed-host-tool/crane.tar.gz',
+    key: 'signed-host-crane-linux-x64-${{ env.SIGNED_HOST_CRANE_SHA256 }}',
+  });
+  const inOrder = (script: string, commands: string[]) => {
+    let offset = 0;
+    for (const command of commands) {
+      const index = script.indexOf(command, offset);
+      assert.ok(index >= 0, `missing or out-of-order command: ${command}`);
+      offset = index + command.length;
+    }
+  };
+  const checksum = 'echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict';
+  inOrder(verify?.run ?? '', [
+    'set -euo pipefail', `! ${checksum}; then`, 'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output "$archive"',
+    'echo "$SIGNED_HOST_CRANE_SHA256  $archive" | sha256sum --check --strict', 'mv -T "$archive" crane.tar.gz',
+  ]);
+  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[a-f0-9]{40}$/);
+  assert.equal(upload?.with?.name, 'signed-host-crane-${{ github.sha }}');
+  assert.equal(upload?.with?.path, cache?.with?.path);
+  assert.equal(upload?.with?.overwrite, true);
+  const { runs } = parse(read('.github/actions/prepare-signed-host/action.yml')) as { runs: { steps: ToolStep[] } };
+  const [download, prepare] = runs.steps;
+  assert.equal(download?.if, "runner.environment == 'self-hosted'");
+  assert.equal(download?.['continue-on-error'], true);
+  assert.match(download?.uses ?? '', /^actions\/download-artifact@[a-f0-9]{40}$/);
+  assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/signed-host-tool' });
+  assert.equal(prepare?.['continue-on-error'], undefined);
+  inOrder(prepare?.run ?? '', [
+    'set -euo pipefail', 'docker pull', 'exit 0', 'cp "$archive" crane.tar.gz', `! ${checksum}; then`,
+    'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
+    'tar -xzf crane.tar.gz crane', './crane config',
+  ]);
+});
+
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {
   const action = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02';
   for (const value of [action, `${action} # v4`, './.github/actions/local']) {
@@ -309,13 +455,15 @@ test('release contains only runtime images and no retired migration delivery sur
   const httpSteps = parsed.jobs?.['signed-host-contracts']?.steps ?? [];
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   assert.equal(gateway?.with?.path, '${{ runner.temp }}/memory-binary/memeloop-token-center');
-  assert.equal(httpSteps.find(step => step.uses?.startsWith('actions/download-artifact@'))?.with?.name, gateway?.with?.name);
+  assert.ok(httpSteps.some(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === gateway?.with?.name));
   const verifyGateway = httpSteps.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
-  for (const step of memoryBinary?.steps?.slice((memoryBinary?.steps?.indexOf(memoryScope!) ?? -1) + 1) ?? []) {
+  const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
+  assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
+  for (const step of scopedSteps.slice(0, -3)) {
     assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
   }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
