@@ -1727,9 +1727,8 @@ impl Database {
                AND (l.request_started_at IS NULL OR l.pending_credential_ciphertext IS NOT NULL)
              )
              SELECT id, credential_generation, priority, expiry FROM due
-             ORDER BY CASE WHEN priority = 0 AND ${priority} > 0 THEN 0
-                           WHEN (priority, expiry, id) > (${priority}, ${expiry}, ${account}) THEN 1
-                           ELSE 2 END,
+             ORDER BY CASE WHEN (priority, expiry, id) > (${priority}, ${expiry}, ${account})
+                           THEN 0 ELSE 1 END,
                       priority, expiry, id LIMIT ${count}",
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));

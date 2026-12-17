@@ -322,6 +322,52 @@ async fn oauth_scan_rotates_past_a_full_page_of_persistent_rejections() {
 }
 
 #[tokio::test]
+async fn oauth_scan_completes_the_ring_before_retrying_failed_pending_installs() {
+    let f = Box::pin(Fixture::new()).await;
+    let now = crate::db::unix_millis();
+    // This account is the 21st expiry, just beyond the second full page.
+    f.lifetime(now - 3_600_000, Some(now)).await;
+    let mut pending = std::collections::HashSet::new();
+    for index in 0..20 {
+        let id = Fixture::create_account(&f.state, &f.server, format!("pending-{index}")).await;
+        pending.insert(id);
+        sqlx::query("INSERT INTO upstream_oauth_refresh_leases (account_id, credential_generation, idempotency_key, pending_credential_ciphertext, lease_expires_at, created_at, request_started_at) VALUES ($1, 1, $2, 'unreadable', $3, $3, $3)")
+            .bind(id.to_string())
+            .bind(format!("failed-install-{index}"))
+            .bind(now)
+            .execute(&f.pool).await.unwrap();
+        let expired =
+            Fixture::create_account(&f.state, &f.server, format!("expired-{index}")).await;
+        sqlx::query("UPDATE upstream_credentials SET expires_at=$1 WHERE upstream_account_id=$2")
+            .bind(now - 1)
+            .bind(expired.to_string())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let mut cursor = crate::db::OAuthScanCursor::default();
+    let mut seen = std::collections::HashSet::new();
+    // Keep all rows eligible, as if every attempt failed without changing state.
+    for round in 0..3 {
+        let page = f
+            .state
+            .db
+            .oauth_refresh_candidates_for_catalog(now, 100, &mut cursor, 20, &f.state.providers)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 20);
+        if round == 0 {
+            assert!(page.iter().all(|(id, _)| pending.contains(id)));
+        }
+        if round == 2 {
+            assert_eq!(page[0], (f.account, 1));
+        }
+        seen.extend(page);
+    }
+    assert_eq!(seen.len(), 41);
+}
+
+#[tokio::test]
 async fn oauth_control_cas_rejects_invalid_stale_and_unauthorized_without_exchange() {
     let f = Box::pin(Fixture::new()).await;
     for query in [
