@@ -1450,6 +1450,18 @@ impl ProviderCatalog {
         );
     }
 
+    #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+    pub(crate) fn restore_refresh_fixture(&mut self, package: &str, recipe: &str, digest: &str) {
+        Arc::make_mut(&mut self.signed_refresh)
+            .get_mut(&(package.to_owned(), recipe.to_owned()))
+            .unwrap()
+            .package_digest = digest.to_owned();
+        Arc::make_mut(&mut self.signed_forward)
+            .get_mut(package)
+            .unwrap()
+            .package_digest = digest.to_owned();
+    }
+
     pub(crate) fn device_recipe(
         &self,
         driver: &str,

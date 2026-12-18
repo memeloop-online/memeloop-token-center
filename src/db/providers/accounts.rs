@@ -631,8 +631,26 @@ impl Database {
         &self,
         account_id: Uuid,
         tenant_external_id: &str,
+        input: UpdateUpstreamAccountInput,
+        key_material: &[u8],
+    ) -> Result<UpstreamAccountView, AppError> {
+        self.update_account_with_digest_migration(
+            account_id,
+            tenant_external_id,
+            input,
+            key_material,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn update_account_with_digest_migration(
+        &self,
+        account_id: Uuid,
+        tenant_external_id: &str,
         mut input: UpdateUpstreamAccountInput,
         key_material: &[u8],
+        migrate_from: Option<&str>,
     ) -> Result<UpstreamAccountView, AppError> {
         validate_upstream_account_name(&input.name)?;
         let credential_ciphertext = input
@@ -716,7 +734,59 @@ impl Database {
         let now = unix_millis();
         let updated_at = now.max(current_view.updated_at.saturating_add(1));
         let mut credential_generation = current_view.credential_generation;
-        if let Some(ciphertext) = credential_ciphertext {
+        if let (Some(source), Some(replacement)) = (migrate_from, input.credential.as_ref()) {
+            // A digest migration is metadata-only. Never reuse a generation for
+            // caller-supplied secrets or allow a claimed refresh to restore an old grant.
+            let busy = sqlx::query(
+                "SELECT 1 FROM upstream_oauth_refresh_leases WHERE account_id = $1 AND credential_generation = $2",
+            )
+            .bind(account_id.to_string())
+            .bind(credential_generation)
+            .fetch_optional(&mut *tx).await?.is_some();
+            if busy {
+                return Err(AppError::Conflict(
+                    "drain OAuth refresh before migrating its package".into(),
+                ));
+            }
+            let previous: String = sqlx::query_scalar(
+                "SELECT credential_ciphertext FROM upstream_credentials WHERE upstream_account_id = $1 AND generation = $2 AND revoked_at IS NULL",
+            )
+            .bind(account_id.to_string())
+            .bind(credential_generation)
+            .fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
+            let mut stored = open_credential(&previous, key_material)?;
+            use crate::oauth::refresh_recipe::{BINDING_KEY, binding};
+            let conflict = || AppError::Conflict("OAuth package migration source changed".into());
+            let old = binding(stored.adapter_state())?.ok_or_else(conflict)?;
+            let new = binding(replacement.adapter_state())?.ok_or_else(conflict)?;
+            if old.package_digest != source
+                || old.account_id != account_id
+                || new.account_id != account_id
+                || old.package_id != new.package_id
+                || old.recipe_id != new.recipe_id
+            {
+                return Err(conflict());
+            }
+            let UpstreamCredential::OAuth {
+                adapter_state: Some(state),
+                ..
+            } = &mut stored
+            else {
+                return Err(conflict());
+            };
+            state[BINDING_KEY]["package_digest"] = serde_json::Value::String(new.package_digest);
+            let changed = sqlx::query(
+                "UPDATE upstream_credentials SET credential_ciphertext = $1 WHERE upstream_account_id = $2 AND generation = $3 AND revoked_at IS NULL AND credential_ciphertext = $4",
+            )
+            .bind(seal_credential(&stored, key_material)?)
+            .bind(account_id.to_string())
+            .bind(credential_generation)
+            .bind(previous)
+            .execute(&mut *tx).await?;
+            if changed.rows_affected() != 1 {
+                return Err(conflict());
+            }
+        } else if let Some(ciphertext) = credential_ciphertext {
             let refresh_in_flight = sqlx::query(
                 "SELECT 1 FROM upstream_oauth_refresh_leases WHERE account_id = $1 AND credential_generation = $2 AND (request_started_at IS NOT NULL OR pending_credential_ciphertext IS NOT NULL)",
             )
