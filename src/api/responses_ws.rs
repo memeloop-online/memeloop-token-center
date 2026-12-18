@@ -21,7 +21,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 pub(super) mod upstream;
 #[cfg(test)]
 #[derive(Clone)]
@@ -56,19 +56,19 @@ struct Create {
 
 struct Inbox {
     reader: SplitStream<WebSocket>,
-    pending: Option<Create>,
+    pending: VecDeque<Create>,
 }
 
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
     let (mut writer, reader) = socket.split();
     let mut inbox = Inbox {
         reader,
-        pending: None,
+        pending: VecDeque::new(),
     };
     let session = Session::default();
     loop {
         let create = loop {
-            if let Some(create) = inbox.pending.take() {
+            if let Some(create) = inbox.pending.pop_front() {
                 break create;
             }
             let Some(Ok(frame)) = inbox.reader.next().await else {
@@ -120,15 +120,11 @@ async fn handle_frame(
                     return Ok(true);
                 }
                 Ok(request) if request["type"] == "response.create" => {
-                    if inbox.pending.is_some() {
-                        error(writer, 429, "response_queue_full").await?;
-                    } else {
-                        inbox.pending = Some(Create {
-                            request,
-                            memory,
-                            envelope_memory,
-                        });
-                    }
+                    inbox.pending.push_back(Create {
+                        request,
+                        memory,
+                        envelope_memory,
+                    });
                 }
                 _ => error(writer, 400, "invalid_websocket_message").await?,
             }
@@ -147,6 +143,14 @@ async fn with_controls<F: std::future::Future>(
 ) -> Result<Option<F::Output>, ()> {
     tokio::pin!(future);
     loop {
+        // Stop reading ahead under memory pressure. The socket buffers later
+        // frames until dispatch drains the queue; no create is retried.
+        if !inbox.pending.is_empty() {
+            let (used, limit, _, retained_limit) = state.proxy_memory_budget.snapshot();
+            if limit.saturating_sub(used) <= retained_limit {
+                return Ok(Some(future.await));
+            }
+        }
         tokio::select! {
             biased;
             result = &mut future => return Ok(Some(result)),

@@ -459,7 +459,6 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
         ),
         (create, "response.created"),
         (json!({"type":"unknown"}), "invalid_websocket_message"),
-        (json!({"type":"response.cancel"}), "response_cancelled"),
     ] {
         client
             .send(Message::Text(request.to_string().into()))
@@ -478,6 +477,37 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
             expected,
             "{event}"
         );
+    }
+    // Both continuations depend on the cancelled turn. Neither may be
+    // dispatched upstream, and cancellation must still reach the active turn.
+    for _ in 0..2 {
+        let continuation = json!({"type":"response.create","model":fixture.model,
+            "previous_response_id":"resp-cancel","input":[{"role":"user","content":"next"}]});
+        client
+            .send(Message::Text(continuation.to_string().into()))
+            .await
+            .unwrap();
+    }
+    client
+        .send(Message::Text(
+            json!({"type":"response.cancel"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    for code in [
+        "response_cancelled",
+        "previous_response_not_found",
+        "previous_response_not_found",
+    ] {
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let event: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(event["error"]["code"], code, "{event}");
     }
     tokio::time::timeout(Duration::from_secs(10), peer)
         .await
