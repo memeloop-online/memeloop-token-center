@@ -1822,7 +1822,7 @@ mod tests {
         );
         assert_eq!(bound.config, original.config);
         assert_eq!(actual.proxy(), existing_credential.proxy());
-        let mut expected = serde_json::to_value(existing_credential).unwrap();
+        let mut expected = serde_json::to_value(&existing_credential).unwrap();
         expected["adapter_state"]["refresh_binding"] = new_pin.clone();
         assert_eq!(serde_json::to_value(actual).unwrap(), expected);
         assert!(matches!(
