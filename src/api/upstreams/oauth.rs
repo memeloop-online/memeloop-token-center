@@ -111,50 +111,63 @@ pub(in crate::api) async fn start_codex_oauth(
     if body.upstream_account_id.is_some() && body.proxy_url.is_some() {
         require_global_service(&service)?;
     }
-    let (provider_config, session_proxy_url, reauthorize) =
-        if let Some(account_id) = body.upstream_account_id {
-            let (account, credential, _, oauth_driver) = state
-                .db
-                .upstream_account_with_current_credential(
-                    account_id,
-                    state.config.key_pepper.as_bytes(),
-                )
-                .await?;
-            if account.tenant_external_id.as_deref() != Some(body.tenant_external_id.as_str()) {
-                return Err(AppError::Forbidden);
-            }
-            if !account.can_reauthorize
-                || account.driver != CODEX_PROVIDER_DRIVER
-                || account.name != body.account_name.trim()
-                || oauth_driver.as_deref() != Some(CODEX_OAUTH_DRIVER)
-            {
-                return Err(AppError::Conflict(
+    let (provider_config, session_proxy_url, reauthorize) = if let Some(account_id) =
+        body.upstream_account_id
+    {
+        let (account, credential, _, oauth_driver) = state
+            .db
+            .upstream_account_with_current_credential(
+                account_id,
+                state.config.key_pepper.as_bytes(),
+            )
+            .await?;
+        if account.tenant_external_id.as_deref() != Some(body.tenant_external_id.as_str()) {
+            return Err(AppError::Forbidden);
+        }
+        if !account.can_reauthorize
+            || account.driver != CODEX_PROVIDER_DRIVER
+            || account.name != body.account_name.trim()
+            || oauth_driver.as_deref() != Some(CODEX_OAUTH_DRIVER)
+        {
+            return Err(AppError::Conflict(
                 "reauthorization must use the existing OpenAI Codex upstream and OAuth lifecycle"
                     .into(),
             ));
+        }
+        if let Some(pin) = crate::oauth::refresh_recipe::binding(credential.adapter_state())? {
+            let (recipe, package, digest) = state.providers.device_recipe(CODEX_PROVIDER_DRIVER)?;
+            if pin.account_id != account_id
+                || pin.package_id != package
+                || pin.package_digest != digest
+                || pin.recipe_id != recipe.id
+            {
+                return Err(AppError::Conflict(
+                    "OAuth device login must use the account's approved refresh package".into(),
+                ));
             }
-            let proxy_url = body
-                .proxy_url
-                .clone()
-                .or_else(|| credential.proxy().map(|(url, _)| url.to_owned()));
-            let target = OAuthReauthorizationTarget {
-                account_id,
-                expected_updated_at: account.updated_at,
-                expected_credential_generation: account.credential_generation,
-            };
-            (account.config, proxy_url, Some(target))
-        } else {
-            require_global_service(&service)?;
-            (
-                json!({
-                    "base_url": crate::oauth::codex_device::BASE_URL,
-                    "network_scope": "public",
-                    "reservation_token_bounds": {},
-                }),
-                body.proxy_url.clone(),
-                None,
-            )
+        }
+        let proxy_url = body
+            .proxy_url
+            .clone()
+            .or_else(|| credential.proxy().map(|(url, _)| url.to_owned()));
+        let target = OAuthReauthorizationTarget {
+            account_id,
+            expected_updated_at: account.updated_at,
+            expected_credential_generation: account.credential_generation,
         };
+        (account.config, proxy_url, Some(target))
+    } else {
+        require_global_service(&service)?;
+        (
+            json!({
+                "base_url": crate::oauth::codex_device::BASE_URL,
+                "network_scope": "public",
+                "reservation_token_bounds": {},
+            }),
+            body.proxy_url.clone(),
+            None,
+        )
+    };
     validate_provider_config_schema(&state, CODEX_PROVIDER_DRIVER, &provider_config)?;
     if let Some(proxy_url) = session_proxy_url.as_deref() {
         crate::provider::validate_codex_proxy_url(proxy_url)?;
