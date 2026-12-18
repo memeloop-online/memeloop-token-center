@@ -1743,7 +1743,7 @@ impl Database {
         // committed content-only prefix retryable rather than user-visible.
         let mut prepared_payload = None;
         let mut rebuilt_snapshot = None;
-        let (prepared_snapshot, prepared_paths, mut independent, _session_guard) = {
+        let (prepared_snapshot, prepared_paths, mut independent, _session_guard, deadline) = {
             let prepare_now = unix_millis();
             let prepare = sqlx::query(
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, observed_at, lease_owner, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
@@ -1914,11 +1914,22 @@ impl Database {
             // candidates. No database lock or checkout is held while waiting.
             // Operator replay may retry for an entire lease; it must not
             // monopolize a live session's queue across those waits.
+            // All ordinary queue waits and retry sleeps share one worker tick.
+            // An uncontended first write may still proceed after a long read.
+            let deadline = tokio::time::Instant::now() + crate::worker::WRITE_INTERVAL;
             let session_guard = match (self.backend, hints.session_id.as_deref()) {
                 (DatabaseBackend::PostgreSql, Some(id))
                     if exact.is_none() && !id.trim().is_empty() =>
                 {
-                    Some(self.archive_writers.session(&key, id).await)
+                    let Ok(guard) =
+                        tokio::time::timeout_at(deadline, self.archive_writers.session(&key, id))
+                            .await
+                    else {
+                        self.defer_busy_session_body_archive(lease_owner, request_id)
+                            .await?;
+                        return Ok(false);
+                    };
+                    Some(guard)
                 }
                 _ => None,
             };
@@ -1968,22 +1979,35 @@ impl Database {
                     .session_id
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty());
-            (snapshot, paths, independent, session_guard)
+            (snapshot, paths, independent, session_guard, deadline)
         };
 
         // Keep streamed objects and prepared paths across transient contention.
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64);
+        let deadline = if exact.is_some() {
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64)
+        } else {
+            deadline
+        };
         let mut retries = 0_u64;
         let (transaction, result, rebuild_guard) = loop {
             // Only transactions that already require the same exclusive
             // PostgreSQL rebuild key queue here. Independent writers bypass it.
-            let rebuild_guard =
-                if !independent && matches!(self.backend, DatabaseBackend::PostgreSql) {
-                    Some(self.archive_writers.rebuild.lock().await)
-                } else {
-                    None
+            let rebuild_guard = if exact.is_none()
+                && !independent
+                && matches!(self.backend, DatabaseBackend::PostgreSql)
+            {
+                let Ok(guard) =
+                    tokio::time::timeout_at(deadline, self.archive_writers.rebuild.lock()).await
+                else {
+                    self.defer_busy_session_body_archive(lease_owner, request_id)
+                        .await?;
+                    return Ok(false);
                 };
+                Some(guard)
+            } else {
+                None
+            };
             let mut transaction = self.begin_write_transaction().await?;
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
         if independent {
@@ -2282,7 +2306,10 @@ impl Database {
             } else {
                 None
             };
-            let Some(delay) = delay.filter(|_| tokio::time::Instant::now() < deadline) else {
+            let Some(delay) = delay.filter(|delay| {
+                let now = tokio::time::Instant::now();
+                now < deadline && (exact.is_some() || now + *delay < deadline)
+            }) else {
                 break (transaction, result, rebuild_guard);
             };
             // Never wait for the cursor while holding the stats gate or rows.
@@ -2300,7 +2327,12 @@ impl Database {
             retries += 1;
             tracing::info!(%request_id, stage = "semantic_archive_retry", contention, retries,
                 exact = exact.is_some(), "retrying prepared conversation archive");
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+            if exact.is_none() && tokio::time::Instant::now() >= deadline {
+                self.defer_busy_session_body_archive(lease_owner, request_id)
+                    .await?;
+                return Ok(false);
+            }
         };
         match result {
             Ok(ArchiveWriteOutcome::Projected) => {

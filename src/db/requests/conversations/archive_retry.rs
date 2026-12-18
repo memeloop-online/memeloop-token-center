@@ -182,13 +182,14 @@ mod tests {
         let writers = ArchiveWriters::default();
         let owner = writers.session("key", "session").await;
         let _rebuild = writers.rebuild.lock().await;
-        let _other_session = writers.session("key", "other").await;
-        let _other_key = writers.session("other", "session").await;
-        tokio::select! {
+        let (_other_session, _other_key) = tokio::select! {
             biased;
             _ = writers.session("key", "session") => panic!("sibling bypassed active owner"),
-            _ = std::future::ready(()) => {}
-        }
+            guards = async {
+                (writers.session("key", "other").await, writers.session("other", "session").await)
+            } => guards,
+            _ = tokio::time::sleep(crate::worker::WRITE_INTERVAL) => panic!("unrelated writers queued behind sibling"),
+        };
         drop(owner);
         let _next = writers.session("key", "session").await;
         assert_eq!(writers.sessions.lock().unwrap().len(), 3);
