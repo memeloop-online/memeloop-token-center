@@ -6,7 +6,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, handshake::server},
 };
 
-struct CheckAccount;
+struct CheckAccount(Vec<String>);
 
 #[tokio::test]
 async fn websocket_native_http_responses_preserves_tool_history_and_model_alias() {
@@ -237,6 +237,12 @@ impl server::Callback for CheckAccount {
         request: &server::Request,
         response: server::Response,
     ) -> Result<server::Response, server::ErrorResponse> {
+        assert!(
+            !self
+                .0
+                .iter()
+                .any(|key| request.headers()[header::SEC_WEBSOCKET_KEY] == key.as_str())
+        );
         assert_eq!(request.headers()["chatgpt-account-id"], "account-123");
         assert_eq!(
             request.headers()["openai-beta"],
@@ -275,14 +281,51 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let queued = release.clone();
     let fixture = codex_route_fixture("websocket").await;
+    super::codex_proxy_groups::set_transport_policy(
+        &fixture,
+        json!({"connect_attempts": 3, "connect_retry_delay_millis": 0}),
+    )
+    .await;
     #[cfg(feature = "experimental-plugin-revisions")]
     let (fixture, preparations) = super::codex_forward::bind(fixture).await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
     let upstream_model = fixture.upstream_model.clone();
     let peer = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        // Drop two complete upgrade GETs before any response. Only the third
+        // socket can receive create, and it must serve both turns.
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            assert!(
+                lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("GET ")
+            );
+            let mut nonce = None;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    assert_eq!(value.trim(), "0");
+                }
+                if name.eq_ignore_ascii_case("sec-websocket-key") {
+                    nonce = Some(value.trim().to_owned());
+                }
+            }
+            let nonce = nonce.unwrap();
+            assert!(!keys.contains(&nonce));
+            keys.push(nonce);
+        }
         let (stream, _) = upstream.accept().await.unwrap();
-        let mut socket = tokio_tungstenite::accept_hdr_async(stream, CheckAccount)
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, CheckAccount(keys))
             .await
             .unwrap();
         for index in 0..2 {
@@ -759,9 +802,9 @@ async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
 
 #[tokio::test]
 async fn websocket_handshake_keeps_account_rejections_for_normal_classification() {
-    use crate::api::responses_ws::upstream::{Handshake, connect};
+    use crate::api::responses_ws::upstream::{Connect, Handshake, connect};
     let server = MockServer::start().await;
-    for status in [401, 403, 429] {
+    for status in [200, 401, 403, 429, 503] {
         let endpoint = format!("/{status}");
         Mock::given(method("GET"))
             .and(path(endpoint.clone()))
@@ -774,7 +817,18 @@ async fn websocket_handshake_keeps_account_rejections_for_normal_classification(
             .post(format!("{}{endpoint}", server.uri()))
             .build()
             .unwrap();
-        let Handshake::Rejected(response) = connect(&client, request).await.unwrap() else {
+        let plan = Connect {
+            client: &client,
+            request_id: Uuid::now_v7(),
+            attempts: 3,
+            delay: Duration::ZERO,
+        };
+        let result = connect(plan, request).await;
+        if status == 200 {
+            assert!(matches!(result, Err("websocket_upgrade_failed")));
+            continue;
+        }
+        let Handshake::Rejected(response) = result.unwrap() else {
             panic!("unexpected upgrade")
         };
         assert_eq!(response.status().as_u16(), status);

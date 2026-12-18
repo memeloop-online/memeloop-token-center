@@ -12,6 +12,16 @@ use crate::provider::{
 
 use super::types::{GrantedModelCapabilitySource, RouteSelectionOptions};
 
+// One primary-key lookup inside the authorization snapshot; no follow-up
+// query or supplier operation. Old snapshots do not carry account scope.
+const ACCOUNT_QUOTA_JOIN: &str = "LEFT JOIN upstream_quota_observations allowance
+    ON allowance.upstream_account_id=a.id AND allowance.tenant_id=a.tenant_id
+    AND allowance.credential_generation=a.credential_generation
+    AND allowance.config_revision=a.updated_at
+    AND allowance.observed_at<=$6 AND allowance.valid_until>$6
+    AND allowance.observation_json LIKE '%:account:%'
+    AND allowance.observation_json LIKE '%\"exhausted\"%true%'";
+
 struct SnapshotPolicy {
     recovery_probe: bool,
     allow_empty_fallback: bool,
@@ -352,11 +362,12 @@ impl Database {
         let statement = SQL[usize::from(pg)][usize::from(signals)].get_or_init(|| format!(
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
                      a.id AS account_id, a.driver, a.updated_at AS transport_revision,
-                     a.credential_generation,
+                     a.credential_generation, allowance.observation_json AS account_quota,
                      {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              {candidates}
              JOIN upstream_accounts a ON a.id = candidates.upstream_account_id AND a.tenant_id = r.tenant_id
+             {ACCOUNT_QUOTA_JOIN}
              LEFT JOIN upstream_service_probes service_probe
                ON service_probe.upstream_account_id = a.id
               AND service_probe.credential_generation = a.credential_generation
@@ -422,8 +433,10 @@ impl Database {
             ));
         }
         let mut candidates = BTreeMap::<(Uuid, Uuid), RoutingCandidate>::new();
+        let mut account_quota = BTreeMap::new();
+        let snapshot_now = unix_millis();
         for row in rows {
-            let candidate = RoutingCandidate::from_row(row)?;
+            let candidate = RoutingCandidate::from_row(row, &mut account_quota, snapshot_now)?;
             if !recovery_probe && candidate.probe_rank == 2 {
                 continue;
             }
@@ -485,7 +498,7 @@ impl Database {
         let configured = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT r.id AS route_id, r.priority, link.scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
-                    a.credential_generation,
+                    a.credential_generation, allowance.observation_json AS account_quota,
                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN (
@@ -504,6 +517,7 @@ impl Database {
              JOIN upstream_accounts a
                ON a.tenant_id = r.tenant_id AND a.id = link.upstream_account_id
               AND a.status = 'active'
+             {ACCOUNT_QUOTA_JOIN}
              LEFT JOIN upstream_service_probes service_probe
                ON service_probe.upstream_account_id = a.id
               AND service_probe.credential_generation = a.credential_generation
@@ -552,13 +566,14 @@ impl Database {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT r.id AS route_id, r.priority, 100 AS scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
-                    a.credential_generation,
+                    a.credential_generation, allowance.observation_json AS account_quota,
                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN upstream_accounts a
                ON a.id = r.upstream_account_id
               AND a.tenant_id = r.tenant_id
               AND a.status = 'active'
+             {ACCOUNT_QUOTA_JOIN}
              LEFT JOIN upstream_service_probes service_probe
                ON service_probe.upstream_account_id = a.id
               AND service_probe.credential_generation = a.credential_generation
@@ -867,10 +882,15 @@ struct RoutingCandidate {
     scheduling_weight: i64,
     probe_rank: u8,
     key_pair_rank: u8,
+    account_exhausted: bool,
 }
 
 impl RoutingCandidate {
-    fn from_row(row: AnyRow) -> Result<Self, AppError> {
+    fn from_row(
+        row: AnyRow,
+        account_quota: &mut BTreeMap<Uuid, bool>,
+        now: i64,
+    ) -> Result<Self, AppError> {
         let scheduling_weight: i64 = row.try_get("scheduling_weight")?;
         if !(1..=1_000_000).contains(&scheduling_weight) {
             return Err(AppError::internal("resolver_from_row_1"));
@@ -879,13 +899,38 @@ impl RoutingCandidate {
         if !(0..=2).contains(&probe_rank) {
             return Err(AppError::internal("resolver_from_row_2"));
         }
+        let account_id = parse_uuid(row.try_get("account_id")?)?;
+        let driver: String = row.try_get("driver")?;
+        let transport_revision = row.try_get("transport_revision")?;
+        let credential_generation = row.try_get("credential_generation")?;
+        // The SQL predicates only prune irrelevant payloads. A typed,
+        // generation-fenced observation is still required for a demotion.
+        // The same account can occur on multiple authorized routes.
+        let account_exhausted = if let Some(value) = account_quota.get(&account_id) {
+            *value
+        } else if let Some(json) = row.try_get::<Option<String>, _>("account_quota")? {
+            use crate::upstream_quota::observations::RoutingQuotaObservation;
+            let exhausted =
+                serde_json::from_str::<RoutingQuotaObservation>(&json).is_ok_and(|value| {
+                    value.account_id == account_id
+                        && value.provider == driver
+                        && value.generation == credential_generation
+                        && value.config_revision == transport_revision
+                        && value.account_exhausted(now)
+                });
+            account_quota.insert(account_id, exhausted);
+            exhausted
+        } else {
+            false
+        };
         Ok(Self {
             route_id: parse_uuid(row.try_get("route_id")?)?,
-            account_id: parse_uuid(row.try_get("account_id")?)?,
-            driver: row.try_get("driver")?,
+            account_id,
+            driver,
             upstream_model: row.try_get("upstream_model")?,
-            transport_revision: row.try_get("transport_revision")?,
-            credential_generation: row.try_get("credential_generation")?,
+            transport_revision,
+            credential_generation,
+            account_exhausted,
             priority: row.try_get("priority")?,
             scheduling_weight,
             probe_rank: u8::try_from(probe_rank)
@@ -966,6 +1011,9 @@ fn order_authorized_candidates(
             candidates.swap(index, replacement);
         }
     }
+    crate::upstream_quota::observations::defer_exhausted(candidates, |candidate| {
+        (candidate.probe_rank == 0).then_some(candidate.account_exhausted)
+    });
     disposition
 }
 
@@ -1037,6 +1085,7 @@ mod tests {
             scheduling_weight: 100,
             probe_rank: 0,
             key_pair_rank: 0,
+            account_exhausted: false,
         }
     }
 
@@ -1052,6 +1101,27 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn exhausted_account_moves_behind_healthy_choices_without_removing_fallbacks() {
+        let mut exhausted = candidate(Uuid::from_u128(1));
+        exhausted.account_exhausted = true;
+        let hint = exhausted.account_id;
+        let healthy = candidate(Uuid::from_u128(2));
+        let order = |rows: &mut [RoutingCandidate]| {
+            order_authorized_candidates(rows, Uuid::nil(), Uuid::nil(), Some(hint), None);
+        };
+        let mut rows = [exhausted, healthy];
+        order(&mut rows);
+        assert_eq!(rows[1].account_id, hint);
+        rows[0].probe_rank = 1;
+        order(&mut rows);
+        assert_eq!(rows[0].account_id, hint);
+        rows[1].probe_rank = 0;
+        rows[0].account_exhausted = false;
+        order(&mut rows);
+        assert_eq!(rows[0].account_id, hint);
     }
 
     #[test]

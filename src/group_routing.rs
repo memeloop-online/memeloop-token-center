@@ -659,6 +659,8 @@ async fn prepare_inner(
                 health,
             });
         }
+        let deferred =
+            quota::deferred_accounts(&members, &inputs, &quota_observations, quota_now_ms);
         let mut input = GroupRoutingInput {
             tenant_id: tenant_id.to_string(),
             seed,
@@ -757,11 +759,15 @@ async fn prepare_inner(
                     .await?
                 };
                 sort_execution_candidates(selection_seed, &mut plan.candidates);
+                quota::apply_preferences(
+                    &input,
+                    &mut plan.candidates,
+                    reservation
+                        .as_ref()
+                        .and_then(|value| value.preferred.as_deref()),
+                    &deferred,
+                );
                 if let Some(reservation) = reservation {
-                    if let Some(preferred) = &reservation.preferred {
-                        plan.candidates
-                            .sort_by_key(|item| item.directive.account_id != *preferred);
-                    }
                     let selected = plan
                         .candidates
                         .iter()

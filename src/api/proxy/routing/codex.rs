@@ -24,6 +24,7 @@ tokio::task_local! {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::api::proxy) struct CodexRuntimeTransportPolicy {
     pub(in crate::api::proxy) connect_attempts: usize,
+    connect_retry_delay: std::time::Duration,
     pub(in crate::api::proxy) shared_probe_attempts: u32,
     pub(in crate::api::proxy) source: &'static str,
     pub(in crate::api::proxy) version: u32,
@@ -91,6 +92,7 @@ pub(in crate::api::proxy) fn runtime_transport_policy(
         .map_err(|_| AppError::BadRequest("invalid Codex transport policy".into()))?;
     Ok(CodexRuntimeTransportPolicy {
         connect_attempts: policy.connect_attempts,
+        connect_retry_delay: std::time::Duration::from_millis(policy.connect_retry_delay_millis),
         shared_probe_attempts: policy
             .shared_probe_attempts
             .unwrap_or(default_shared_probe_attempts),
@@ -635,7 +637,13 @@ async fn send_codex_attempt_once(
             let account_bearer = super::oauth_rejection::uses_account_bearer(request.headers(), &route.route.credential);
             let send_observation = proxy_diagnostics::UpstreamSend::start(proxy_diagnostics::Context::for_request(context.request_id), context.outbound_attempt, transport_identity.connect_attempt);
             let response = if let Some(turn) = websocket {
-                turn.execute(&client, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
+                let handshake = crate::api::responses_ws::upstream::Connect {
+                    client: &client,
+                    request_id,
+                    attempts: context.transport_policy.connect_attempts,
+                    delay: context.transport_policy.connect_retry_delay,
+                };
+                turn.execute(handshake, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
                     .await.map_err(|code| if turn.send_failure(code) {
                         ProxySendError::AmbiguousResponse(code)
                     } else {
