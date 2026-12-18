@@ -631,7 +631,7 @@ impl Database {
                     (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
-            if matched == 1 {
+            if matched.is_some() {
                 enqueue_unknown_terminal_stats_write_in_transaction(
                     &mut transaction,
                     &request_id,
