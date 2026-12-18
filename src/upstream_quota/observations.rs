@@ -463,11 +463,12 @@ async fn refresh_batch(state: &AppState, tick_at: i64) -> Result<(), AppError> {
 }
 
 async fn refresh_history_target(state: AppState, tenant: Uuid, account: Uuid) {
-    match tokio::time::timeout(
-        Duration::from_secs(2),
+    let deadline = tokio::time::Instant::now() + crate::db::allocation::REFRESH_BUDGET;
+    match tokio::time::timeout_at(
+        deadline,
         state
             .db
-            .refresh_allocation_history(tenant, account, crate::db::unix_millis()),
+            .refresh_allocation_history(tenant, account, crate::db::unix_millis(), deadline),
     )
     .await
     {

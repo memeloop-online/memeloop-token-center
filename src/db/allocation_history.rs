@@ -183,15 +183,17 @@ impl Database {
     pub(crate) async fn refresh_allocation_history(
         &self,
         tenant: Uuid,
-        account: Uuid,
+        _account: Uuid,
         now: i64,
+        deadline: tokio::time::Instant,
     ) -> Result<(), AppError> {
         // The quota worker bounds the complete target, including source selection.
         if let Some(reader) = self.history_reader().await? {
             self.refresh_allocation_clickhouse(&reader, tenant, now)
                 .await
         } else {
-            self.refresh_allocation_usage(tenant, account, now).await
+            self.refresh_allocation_usage_until(tenant, now, deadline)
+                .await
         }
     }
 
