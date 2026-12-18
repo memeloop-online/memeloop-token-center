@@ -25,6 +25,7 @@ struct State {
 pub(in crate::gateway_body) struct AllocationPool {
     semaphore: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
+    pub(super) streaming: std::sync::atomic::AtomicUsize,
 }
 
 pub(in crate::gateway_body) struct Registration {
@@ -86,6 +87,7 @@ impl AllocationPool {
         Self {
             semaphore: Arc::new(Semaphore::new(units)),
             state: Arc::new(Mutex::new(State::default())),
+            streaming: Default::default(),
         }
     }
 
