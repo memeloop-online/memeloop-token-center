@@ -504,6 +504,17 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
             assert_eq!(created["type"], "response.created", "{created}");
             assert_eq!(created["response"]["id"], id);
             if index < 2 {
+                // The peer expects only the subsequent valid command. An opaque
+                // fallback here would terminate the stream before completion.
+                for invalid in [
+                    json!({"type":"response.interrupt","response_id":id}),
+                    json!({"type":"response.interrupt","response_id":id,"mode":"other"}),
+                ] {
+                    client.send(Message::Text(invalid.to_string().into())).await.unwrap();
+                    let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":id}));
+                }
                 for (target, expected) in [("unknown", "response.interrupt.failed"), ("resp-0", "response.interrupt.accepted")] {
                     if target == id {continue;}
                     client.send(interrupt(target)).await.unwrap();
@@ -564,16 +575,17 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
     }).await.unwrap();
     wait_for_request_settlement(&fixture, 4).await;
     assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 4);
-    assert_eq!(
-        fixture
-            .state
-            .db
-            .list_requests(fixture.key_id, 10)
-            .await
-            .unwrap()
-            .len(),
-        4
-    );
+    let rows = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert_eq!(row.status_code, Some(200));
+        assert_eq!((row.input_tokens, row.output_tokens), (3, 7));
+    }
     gateway.abort();
 }
 

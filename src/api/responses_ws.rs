@@ -101,17 +101,17 @@ impl Inbox {
         if let Some((previous, rule, accepted)) = &self.completed
             && id == previous
             && kind == rule.request
-            && mode == rule.mode
             && self.active.as_ref().is_none_or(|active| active.id != id)
         {
-            return acknowledge(writer, rule, id, *accepted).await;
+            return acknowledge(writer, rule, id, *accepted && mode == rule.mode).await;
         }
         if let Some(active) = &mut self.active {
             if let Some(rule) = &active.binding.control
                 && kind == rule.request
-                && mode == rule.mode
             {
-                if id != active.id {
+                // A declared request must never bypass acknowledgement tracking
+                // via the opaque channel, even if its mode is absent or invalid.
+                if id != active.id || mode != rule.mode {
                     return acknowledge(writer, rule, id, false).await;
                 }
                 if !active.sent {
