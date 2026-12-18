@@ -6,6 +6,7 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 import { fixtureAssets } from './support/fixture-assets.js';
+import { openBrowserFixture } from './support/fixture-navigation.js';
 import { revealWindowedTableRow } from './support/windowed-table.js';
 
 const routes = [
@@ -105,8 +106,8 @@ test('shared surfaces contain long content and retain keyboard actions across lo
         }
         await request.continue();
       });
-      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/${route.name}.html?long-tokens=1`);
-      await page.locator(route.ready).first().waitFor();
+      await openBrowserFixture(page, `http://127.0.0.1:${address.port}/e2e/fixtures/${route.name}.html?long-tokens=1`,
+        page.locator(route.ready).first());
       if (route.name === 'operator-overview') {
         await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
         await page.getByText('beta-current-model', { exact: true }).waitFor();
