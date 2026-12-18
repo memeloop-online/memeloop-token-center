@@ -22,6 +22,13 @@ const LOCATED_SOURCES: &str = "(SELECT 'native' AS source, id AS request_id, ten
     UNION ALL SELECT 'archive', archive_request_id, tenant_id, key_id, source_started_at FROM session_archive_unlinked_requests
     UNION ALL SELECT 'event', id, tenant_id, key_id, created_at FROM request_event_locators) located_sources";
 
+#[derive(Clone, Copy)]
+enum DependencyCapture {
+    Unlocated,
+    Located,
+    DistinctRequests,
+}
+
 struct CaptureDefinition {
     table: &'static str,
     event: &'static str,
@@ -250,7 +257,11 @@ impl Database {
             terminal_lease_guard,
             generation_receipt_guard,
             distinct_terminal_ids,
-            true,
+            if terminal_lease_guard {
+                DependencyCapture::DistinctRequests
+            } else {
+                DependencyCapture::Located
+            },
         )
     }
 
@@ -260,7 +271,7 @@ impl Database {
         terminal_lease_guard: bool,
         generation_receipt_guard: bool,
         distinct_terminal_ids: bool,
-        located_dependencies: bool,
+        dependencies: DependencyCapture,
     ) -> Result<Vec<CaptureDefinition>, HistoryError> {
         let sources = [
             ("request_events", Some(("event", "event_id", "event_at"))),
@@ -289,7 +300,7 @@ impl Database {
         ];
         let mut definitions = Vec::new();
         for (table, identity) in sources {
-            let point = located_dependencies
+            let point = !matches!(dependencies, DependencyCapture::Unlocated)
                 && matches!(self.backend, DatabaseBackend::PostgreSql)
                 && matches!(
                     table,
@@ -378,10 +389,12 @@ impl Database {
                     // A correction may move a metadata row between requests.
                     // Both dependencies must get fresh canonical snapshots.
                     let old = enqueue.replace("NEW.", "OLD.");
-                    if distinct_terminal_ids
-                        && table == "terminal_projection_outbox"
-                        && matches!(self.backend, DatabaseBackend::PostgreSql)
-                    {
+                    let distinct_requests = if table == "terminal_projection_outbox" {
+                        distinct_terminal_ids && matches!(self.backend, DatabaseBackend::PostgreSql)
+                    } else {
+                        point && matches!(dependencies, DependencyCapture::DistinctRequests)
+                    };
+                    if distinct_requests {
                         // Both dependency queries are keyed solely by request_id.
                         enqueue.push_str(&format!(
                             "IF OLD.request_id IS DISTINCT FROM NEW.request_id THEN {old} END IF;"

@@ -639,8 +639,7 @@ fn missing_revision(required: bool) -> Result<(), AppError> {
 // Pass only its revision through the CTEs, never materialize the snapshot twice.
 static PG_CAPTURE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let owner = identity_upsert_sql("SELECT 'event',$1,$3,$4,$2,revision FROM exported");
-    let frozen = immutable_envelope_upsert_from(
-        true,
+    let frozen = immutable_envelope_insert_from(
         "SELECT revision,'event',$1,$3,$4,$2,concat($5::text,revision::text,$6::text)
          FROM exported WHERE EXISTS (SELECT FROM owned)",
     );
@@ -648,7 +647,7 @@ static PG_CAPTURE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         "WITH exported AS ({EVENT_REVISION}),
               owned AS ({owner} RETURNING 1),
               frozen AS ({frozen} RETURNING 1)
-         SELECT EXISTS(SELECT FROM exported), EXISTS(SELECT FROM owned), EXISTS(SELECT FROM frozen)"
+         SELECT (SELECT revision FROM exported), EXISTS(SELECT FROM owned), EXISTS(SELECT FROM frozen)"
     )
 });
 
@@ -661,7 +660,7 @@ async fn insert_postgres_capture(
     let (bytes, split) = revision_parts(envelope)
         .map_err(|_| AppError::storage("history_envelope_serialization"))?;
     let (before, after) = bytes.split_at(split);
-    let (exported, owned, frozen): (bool, bool, bool) =
+    let (exported, owned, frozen): (Option<i64>, bool, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(PG_CAPTURE.as_str()))
             .bind(identity.request_id.to_string())
             .bind(identity.created_at)
@@ -671,14 +670,20 @@ async fn insert_postgres_capture(
             .bind(after)
             .fetch_one(&mut **tx)
             .await?;
-    if !exported {
+    let Some(revision) = exported else {
         return missing_revision(required);
-    }
+    };
     if !owned {
         return Err(AppError::storage("history_identity_changed"));
     }
     if !frozen {
-        return Err(AppError::storage("history_envelope_revision_conflict"));
+        verify_envelope_retry(
+            tx,
+            identity,
+            revision,
+            &format!("{before}{revision}{after}"),
+        )
+        .await?;
     }
     Ok(())
 }

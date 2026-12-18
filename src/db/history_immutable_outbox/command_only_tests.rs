@@ -31,7 +31,7 @@ async fn command_only_contract(db: &Database) {
             .unwrap();
         // Exercise the exact helper SQL through the protocol executor. A large
         // snapshot must yield a command result and no returned DataRow.
-        let statement = immutable_envelope_upsert_sql(tx.as_mut().backend_name() == "PostgreSQL");
+        let statement = immutable_envelope_insert_sql();
         assert!(!statement.contains("RETURNING"));
         let mut output = sqlx::Executor::fetch_many(
             &mut *tx,
@@ -48,7 +48,7 @@ async fn command_only_contract(db: &Database) {
         while let Some(result) = output.try_next().await.unwrap() {
             match result {
                 sqlx::Either::Left(done) => {
-                    assert_eq!(done.rows_affected(), 1);
+                    assert_eq!(done.rows_affected(), 0, "retry must not rewrite the row");
                     commands += 1;
                 }
                 sqlx::Either::Right(_) => panic!("immutable capture returned a snapshot DataRow"),
@@ -136,7 +136,8 @@ async fn immutable_capture_command_only_keeps_identity_and_exact_bytes() {
 
 #[tokio::test]
 #[ignore = "requires the CI PostgreSQL service"]
-async fn postgres_immutable_capture_command_only_keeps_identity_and_exact_bytes() {
+async fn request_history_real_services_acceptance_postgres_immutable_capture_command_only_keeps_identity_and_exact_bytes()
+ {
     let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let admin = sqlx::PgPool::connect(&postgres).await.unwrap();
     let schema = format!("history_command_{}", Uuid::now_v7().simple());
@@ -163,6 +164,12 @@ async fn postgres_immutable_capture_command_only_keeps_identity_and_exact_bytes(
     insert_envelope_in_transaction(&mut first, &identity, 999, &value)
         .await
         .unwrap();
+    let tuple_before: String = sqlx::query_scalar(
+        "SELECT ctid::text FROM request_history_immutable_outbox WHERE revision=999",
+    )
+    .fetch_one(&mut *first)
+    .await
+    .unwrap();
     let retry_db = db.clone();
     let retry_id = identity.clone();
     let retry_value = value.clone();
@@ -190,6 +197,13 @@ async fn postgres_immutable_capture_command_only_keeps_identity_and_exact_bytes(
     .await
     .unwrap();
     assert_eq!(stored, serde_json::to_string(&value).unwrap());
+    let tuple_after: String = sqlx::query_scalar(
+        "SELECT ctid::text FROM request_history_immutable_outbox WHERE revision=999",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(tuple_before, tuple_after);
     db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
