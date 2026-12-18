@@ -657,7 +657,7 @@ jobs:
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
         run: |
-          # Foreground cargo test reuses these exact targets and reports any build failure.
+          # The foreground test step reuses these targets and reports any build failure.
           cargo test --locked --all-features --no-run --lib --test plugin_product \
             --test first_party_model_guard --test first_party_preferred_account \
             --test first_party_soonest_reset </dev/null >"$RUNNER_TEMP/host-build.log" 2>&1 &
