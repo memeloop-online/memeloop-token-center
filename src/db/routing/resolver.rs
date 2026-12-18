@@ -343,7 +343,8 @@ impl Database {
         } = selection;
         // Availability is read in the existing candidate snapshot, never by a
         // remote probe or a new per-attempt health query.
-        // Share SQL text, never grants or candidate data, across queued reads.
+        // Reuse SQL text across requests. Only readers queued before execution
+        // share rows; ordering, recovery and fallback stay request-specific.
         static SQL: [[std::sync::OnceLock<String>; 2]; 2] =
             [const { [const { std::sync::OnceLock::new() }; 2] }; 2];
         let signals = self.key_pair_signals_enabled();
@@ -396,16 +397,38 @@ impl Database {
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
             key_pair_rank = key_pair_rank_sql(signals, 4, "candidates.upstream_model"),
         ));
-        let rows = sqlx::query(statement.as_str())
-            .bind(tenant_id.to_string())
-            .bind(public_model)
-            .bind(protocol)
-            .bind(key_id.to_string())
-            .bind(PROXY_ROUTING_POLICY.candidate_query_limit())
-            .bind(unix_millis())
-            .bind(request_endpoint)
-            .fetch_all(&self.pool)
-            .await?;
+        use crate::db::queued_reads::Read;
+        let key = (
+            tenant_id,
+            key_id,
+            public_model.to_owned(),
+            protocol.to_owned(),
+            request_endpoint,
+            signals,
+        );
+        let rows = match self
+            .queued_read(&self.pool.group_reads.candidates, key)
+            .await?
+        {
+            Read::Shared(rows) => rows,
+            Read::Query(mut connection, sender) => {
+                connection.query_phase(false);
+                let rows = sqlx::query(statement.as_str())
+                    .bind(tenant_id.to_string())
+                    .bind(public_model)
+                    .bind(protocol)
+                    .bind(key_id.to_string())
+                    .bind(PROXY_ROUTING_POLICY.candidate_query_limit())
+                    .bind(unix_millis())
+                    .bind(request_endpoint)
+                    .fetch_all(&mut *connection)
+                    .await?;
+                connection.finish();
+                let rows = std::sync::Arc::new(rows);
+                let _ = sender.send(rows.clone());
+                rows
+            }
+        };
         let rows = if rows.is_empty() && allow_empty_fallback {
             // An empty authorized set must not stop the request. Catalog
             // eligibility and grants can hide every account; dispatch still
@@ -424,6 +447,7 @@ impl Database {
                 request_endpoint,
             )
             .await?
+            .into()
         } else {
             rows
         };
@@ -435,7 +459,7 @@ impl Database {
         let mut candidates = BTreeMap::<(Uuid, Uuid), RoutingCandidate>::new();
         let mut account_quota = BTreeMap::new();
         let snapshot_now = unix_millis();
-        for row in rows {
+        for row in rows.iter() {
             let candidate = RoutingCandidate::from_row(row, &mut account_quota, snapshot_now)?;
             if !recovery_probe && candidate.probe_rank == 2 {
                 continue;
@@ -887,7 +911,7 @@ struct RoutingCandidate {
 
 impl RoutingCandidate {
     fn from_row(
-        row: AnyRow,
+        row: &AnyRow,
         account_quota: &mut BTreeMap<Uuid, bool>,
         now: i64,
     ) -> Result<Self, AppError> {
