@@ -81,7 +81,7 @@ struct TokenCenterWorld {
     stable_service_id: Option<Uuid>,
     generation_job_id: Option<Uuid>,
     synchronous_request_id: Option<Uuid>,
-    provider_asset_expires_at: Option<i64>,
+    provider_asset_expires_at: Arc<std::sync::OnceLock<i64>>,
     image_route_id: Option<Uuid>,
     image_route_updated_at: i64,
     matrix_global_service_token: String,
@@ -136,7 +136,7 @@ impl Default for TokenCenterWorld {
             stable_service_id: None,
             generation_job_id: None,
             synchronous_request_id: None,
-            provider_asset_expires_at: None,
+            provider_asset_expires_at: Arc::default(),
             image_route_id: None,
             image_route_updated_at: 0,
             matrix_global_service_token: String::new(),
@@ -3333,16 +3333,20 @@ async fn mock_empty_after_validation_image(world: &mut TokenCenterWorld) {
 #[given("the mock OpenAI Images asset expires shortly after successful validation")]
 async fn mock_expires_after_validation_image(world: &mut TokenCenterWorld) {
     let mock_url = world.mock.as_ref().expect("mock server").uri();
-    let expires_at = memeloop_token_center::db::unix_millis().saturating_add(5_000);
-    world.provider_asset_expires_at = Some(expires_at);
+    let expiry = world.provider_asset_expires_at.clone();
     Mock::given(method("POST"))
         .and(path("/v1/images/generations"))
         .and(header("authorization", "Bearer image-secret"))
         .and(header_exists("idempotency-key"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "created": 1,
-            "data": [{"url": format!("{mock_url}/generated/expires-later.png?expires={expires_at}&token=must-not-leak")}]
-        })))
+        .respond_with(move |_: &wiremock::Request| {
+            // The provider issues the URL at generation, after route and key setup.
+            let expires_at = memeloop_token_center::db::unix_millis().saturating_add(5_000);
+            expiry.set(expires_at).expect("single image generation");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "created": 1,
+                "data": [{"url": format!("{mock_url}/generated/expires-later.png?expires={expires_at}&token=must-not-leak")}]
+            }))
+        })
         .expect(1)
         .mount(world.mock.as_ref().expect("mock server"))
         .await;
@@ -4496,6 +4500,7 @@ async fn assert_provider_image_download_unavailable(
     if wait_for_expiry {
         let expires_at = world
             .provider_asset_expires_at
+            .get()
             .expect("provider asset expiry fixture");
         let wait = expires_at
             .saturating_sub(memeloop_token_center::db::unix_millis())
