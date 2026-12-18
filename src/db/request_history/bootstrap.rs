@@ -5,11 +5,20 @@ use super::*;
 const MAINTENANCE_LOCK: i64 = 5569905361512744002;
 
 impl Database {
-    // Reconstruct pre-locator releases explicitly. Current catalog builders
-    // emit located SQL, which must not change the hashes of accepted upgrades.
-    fn unlocated_capture_versions(&self) -> Result<Vec<CaptureDefinition>, HistoryError> {
-        let mut versions = self.history_capture_catalog(true, true, true, true, false)?;
-        let distinct_predecessor = self.history_capture_catalog(true, true, true, false, false)?;
+    // Preserve historical bodies and manifests, including the first located
+    // release which enqueued both OLD and NEW even for an unchanged request.
+    fn prior_capture_versions(&self) -> Result<Vec<CaptureDefinition>, HistoryError> {
+        let mut versions =
+            self.history_capture_catalog(true, true, true, true, DependencyCapture::Unlocated)?;
+        versions.extend(self.history_capture_catalog(
+            true,
+            true,
+            true,
+            true,
+            DependencyCapture::Located,
+        )?);
+        let distinct_predecessor =
+            self.history_capture_catalog(true, true, true, false, DependencyCapture::Unlocated)?;
         versions.extend(
             distinct_predecessor
                 .into_iter()
@@ -20,7 +29,7 @@ impl Database {
             false,
             self.can_drain_deferred_terminal_events(),
             false,
-            false,
+            DependencyCapture::Unlocated,
         )? {
             versions.push(prior.without_off_guard()?);
             versions.push(prior);
@@ -34,8 +43,14 @@ impl Database {
         &self,
         tx: &mut Transaction<'_, Any>,
     ) -> Result<(), HistoryError> {
-        let versions = self.unlocated_capture_versions()?;
-        let current = self.history_capture_catalog(true, true, true, true, true)?;
+        let versions = self.prior_capture_versions()?;
+        let current = self.history_capture_catalog(
+            true,
+            true,
+            true,
+            true,
+            DependencyCapture::DistinctRequests,
+        )?;
         for (previous, next) in versions.iter().zip(&current) {
             if previous.body == next.body || next.matches(tx).await? {
                 continue;
@@ -156,7 +171,7 @@ impl Database {
         Self::history_require_unprepared(&mut transaction).await?;
         let previous_definitions =
             self.history_capture_definitions_with_change_guards(false, false)?;
-        let unlocated = self.unlocated_capture_versions()?;
+        let predecessors = self.prior_capture_versions()?;
         for definition in self.history_capture_definitions()? {
             if definition.matches(&mut transaction).await? {
                 continue;
@@ -169,7 +184,7 @@ impl Database {
             let known = previous.matches(&mut transaction).await?
                 || old.matches(&mut transaction).await?
                 || definition
-                    .matches_version(&mut transaction, &unlocated)
+                    .matches_version(&mut transaction, &predecessors)
                     .await?
                 || self
                     .prior_terminal_matches(&definition, &mut transaction)
@@ -271,7 +286,7 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
         let previous = self.history_capture_definitions_with_change_guards(true, false)?;
-        let unlocated = self.unlocated_capture_versions()?;
+        let predecessors = self.prior_capture_versions()?;
         let current = self.history_capture_definitions()?;
         for table in [
             "terminal_projection_outbox",
@@ -291,7 +306,7 @@ impl Database {
                 .ok_or(HistoryError::Mismatch)?;
             let known = old.matches(&mut tx).await?
                 || self.prior_terminal_matches(next, &mut tx).await?
-                || next.matches_version(&mut tx, &unlocated).await?;
+                || next.matches_version(&mut tx, &predecessors).await?;
             if !known {
                 return Err(HistoryError::Verification(
                     "unknown terminal update capture function",
@@ -425,7 +440,13 @@ mod tests {
             ("history_request_records_update", false, false),
         ] {
             let prior = database
-                .history_capture_catalog(false, lease_guard, true, false, false)
+                .history_capture_catalog(
+                    false,
+                    lease_guard,
+                    true,
+                    false,
+                    DependencyCapture::Unlocated,
+                )
                 .unwrap()
                 .into_iter()
                 .find(|d| d.name == name)
@@ -443,10 +464,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_history_egress_upgrade_refreshes_both_identities_without_partition_locks() {
-        let Ok(postgres) = std::env::var("MTC_TEST_POSTGRES_URL") else {
-            return;
-        };
+    #[ignore = "requires the CI PostgreSQL service"]
+    async fn request_history_real_services_acceptance_egress_upgrade_and_request_moves() {
+        let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
         let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
         let database = Database::connect_with_max(fixture.url(), 2).await.unwrap();
         database.migrate().await.unwrap();
@@ -460,12 +480,22 @@ mod tests {
         database.history_upgrade_terminal_capture().await.unwrap();
         install_unlocated_predecessors(&database).await;
         let prior = database
-            .history_capture_catalog(true, true, true, true, false)
+            .history_capture_catalog(true, true, true, true, DependencyCapture::Unlocated)
             .unwrap()
             .into_iter()
             .find(|d| d.name == "history_request_egress_attempts_insert")
             .unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(prior.sql))
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let located = database
+            .history_capture_catalog(true, true, true, true, DependencyCapture::Located)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "history_request_egress_attempts_update")
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(located.sql))
             .execute(&database.pool)
             .await
             .unwrap();
@@ -489,6 +519,37 @@ mod tests {
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM request_history_export WHERE tenant_id='tenant' AND key_id='key' AND ((source='native' AND request_id='request' AND created_at=1) OR (source='event' AND request_id='event' AND created_at=2))")
             .fetch_one(&mut *tx).await.unwrap();
         assert_eq!(count, 2);
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE capture_writes (request_id TEXT);
+             CREATE FUNCTION track_write() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN INSERT INTO capture_writes VALUES (NEW.request_id); RETURN NULL; END $$;
+             CREATE TRIGGER track_write AFTER INSERT OR UPDATE ON request_history_export
+             FOR EACH ROW EXECUTE FUNCTION track_write();
+             UPDATE request_egress_attempts SET observed_at=3 WHERE attempt_id='attempt';",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let writes: Vec<String> =
+            sqlx::query_scalar("SELECT request_id FROM capture_writes ORDER BY request_id")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(writes, ["event", "request"]);
+        sqlx::raw_sql(
+            "DELETE FROM capture_writes;
+             INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES ('other',3,'tenant','key');
+             UPDATE request_egress_attempts SET request_id='other' WHERE attempt_id='attempt';",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let writes: Vec<String> =
+            sqlx::query_scalar("SELECT request_id FROM capture_writes ORDER BY request_id")
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(writes, ["event", "other", "request"]);
         tx.rollback().await.unwrap();
         database.close().await;
         fixture.cleanup().await;
