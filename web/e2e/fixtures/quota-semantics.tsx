@@ -41,10 +41,18 @@ function Preview() {
     { ...summarySnapshot.windows[0], id: 'limit-0', label: 'limit-0', source: 'kimi_usage', used_percent: 80, period_seconds: 18_000 },
     { ...summarySnapshot.windows[0], id: 'summary', label: 'summary', source: 'kimi_usage', used_percent: 10, period_seconds: 604_800 },
   ] };
+  const kimiLongWindows: UpstreamQuotaSnapshot = { ...kimi, upstream_account_id: 'kimi-long-windows', windows: [
+    { ...kimi.windows[0], id: 'total:limit-0', label: 'Total', used: 30, used_percent: 30, remaining: 70, limit: 100, period_seconds: null, reset_at: null },
+    { ...kimi.windows[0], id: 'calendar_month:limit-1', label: 'Monthly', used: 40, used_percent: 40, remaining: 60, limit: 100, period_seconds: null, reset_at: null },
+    { ...kimi.windows[1], period_seconds: null, reset_at: null },
+    { ...kimi.windows[0], reset_at: null },
+  ] };
   return <main className="main"><article className="panel">
     <h1>Quota semantics · no network</h1>
     <section data-case="kimi-choice"><QuotaSummary snapshot={kimi} /><UpstreamQuotaDetails snapshot={kimi} /></section>
     <section data-case="kimi-other-account"><QuotaSummary snapshot={{ ...kimi, upstream_account_id: 'another-kimi' }} /></section>
+    <section data-case="kimi-long-windows"><QuotaSummary snapshot={kimiLongWindows} showWindowReset /><UpstreamQuotaDetails snapshot={kimiLongWindows} /></section>
+    <section data-case="kimi-exhausted"><QuotaSummary snapshot={{ ...kimiLongWindows, upstream_account_id: 'kimi-exhausted', windows: [...kimiLongWindows.windows, { ...kimi.windows[0], id: 'limit-exhausted', label: 'limit-exhausted', used: 100, used_percent: 100, remaining: 0, limit: 100, reset_at: null }] }} showWindowReset /></section>
     <section data-case="summary"><QuotaSummary snapshot={summarySnapshot} showResetCreditExpiryInTooltip /></section>
     <section data-case="summary-no-expiry"><QuotaSummary snapshot={{ ...summarySnapshot, capabilities: { ...summarySnapshot.capabilities, reset_credit_expiry: false } }} showResetCreditExpiryInTooltip /></section>
     <section data-case="summary-credit-unknown"><QuotaSummary snapshot={{ ...summarySnapshot, reset_credits: [{ status: 'available', granted_at: now - 60_000, expires_at: null, source: 'codex_reset_credits' }] }} showResetCreditExpiryInTooltip /></section>
