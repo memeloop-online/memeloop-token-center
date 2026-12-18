@@ -489,6 +489,19 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
             .unwrap();
     }
     client
+        .send(Message::Ping(Default::default()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Pong(_)))
+    ));
+    let pressure = fixture.state.proxy_memory_budget.reservation();
+    let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
+    assert!(pressure.try_grow(limit - used, 1));
+    client
         .send(Message::Text(
             json!({"type":"response.cancel"}).to_string().into(),
         ))
@@ -509,6 +522,7 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
         let event: Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(event["error"]["code"], code, "{event}");
     }
+    drop(pressure);
     tokio::time::timeout(Duration::from_secs(10), peer)
         .await
         .unwrap()

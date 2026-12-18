@@ -57,6 +57,7 @@ struct Create {
 struct Inbox {
     reader: SplitStream<WebSocket>,
     pending: VecDeque<Create>,
+    deferred: Option<Message>,
 }
 
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
@@ -64,6 +65,7 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
     let mut inbox = Inbox {
         reader,
         pending: VecDeque::new(),
+        deferred: None,
     };
     let session = Session::default();
     loop {
@@ -71,8 +73,14 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
             if let Some(create) = inbox.pending.pop_front() {
                 break create;
             }
-            let Some(Ok(frame)) = inbox.reader.next().await else {
-                return;
+            let frame = match inbox.deferred.take() {
+                Some(frame) => frame,
+                None => {
+                    let Some(Ok(frame)) = inbox.reader.next().await else {
+                        return;
+                    };
+                    frame
+                }
             };
             if handle_frame(&state, &mut writer, &mut inbox, frame, false)
                 .await
@@ -110,7 +118,26 @@ async fn handle_frame(
             let envelope_memory = state.proxy_memory_budget.reservation();
             if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text.as_bytes())
             {
-                error(writer, 503, "proxy_memory_json").await?;
+                if active {
+                    // Inspect just the discriminator without constructing a JSON tree.
+                    #[derive(serde::Deserialize)]
+                    struct Control<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'a str,
+                    }
+                    if text.as_str().trim_start().starts_with('{')
+                        && serde_json::from_slice::<Control<'_>>(text.as_bytes())
+                            .is_ok_and(|frame| frame.kind == "response.cancel")
+                    {
+                        error(writer, 409, "response_cancelled").await?;
+                        return Ok(true);
+                    }
+                    // Keep the already-read, transport-limited frame intact.
+                    // Retry admission only after earlier turns release their permits.
+                    inbox.deferred = Some(Message::Text(text));
+                } else {
+                    error(writer, 503, "proxy_memory_json").await?;
+                }
                 return Ok(false);
             }
             match parse_unique_json(text.as_bytes()) {
@@ -145,11 +172,8 @@ async fn with_controls<F: std::future::Future>(
     loop {
         // Stop reading ahead under memory pressure. The socket buffers later
         // frames until dispatch drains the queue; no create is retried.
-        if !inbox.pending.is_empty() {
-            let (used, limit, _, retained_limit) = state.proxy_memory_budget.snapshot();
-            if limit.saturating_sub(used) <= retained_limit {
-                return Ok(Some(future.await));
-            }
+        if inbox.deferred.is_some() {
+            return Ok(Some(future.await));
         }
         tokio::select! {
             biased;
