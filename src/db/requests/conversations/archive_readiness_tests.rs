@@ -113,6 +113,11 @@ async fn fair_archive_queue_contract(database_url: String) {
             .unwrap();
         assert_eq!(claimed.len(), 1);
         assert!(expected.contains(&claimed[0].request_id));
+        match turn {
+            0 => assert_eq!(claimed[0].request_id, fresh[0]),
+            1 => assert_eq!(claimed[0].request_id, fresh[30]),
+            _ => {}
+        }
         sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_owner END, lease_expires_at=CASE WHEN statistics_outcome='session_body' THEN 9223372036854775807 WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_expires_at END, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
             .bind(claimed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     }

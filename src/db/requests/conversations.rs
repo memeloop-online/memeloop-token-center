@@ -501,20 +501,13 @@ pub(crate) async fn wake_session_body_archive_in_transaction(
 // Count complete schedule cycles arithmetically so a large configured claim
 // budget never causes a proportional loop while holding the transaction.
 fn projection_lane_budgets(limit: i64, turn: usize) -> Vec<(usize, i64)> {
-    let schedule = [0usize, 0, 1, 2];
+    let schedule = [0usize, 3, 1, 2];
     let width = schedule.len() as i64;
-    let mut budgets = [0i64; 3];
-    let mut order = Vec::new();
-    for offset in 0..limit.min(width) {
-        let lane = schedule[turn.wrapping_add(offset as usize) % schedule.len()];
-        if budgets[lane] == 0 {
-            order.push(lane);
-        }
-        budgets[lane] += limit / width + i64::from(offset < limit % width);
-    }
-    order
-        .into_iter()
-        .map(|lane| (lane, budgets[lane]))
+    (0..limit.min(width))
+        .map(|offset| {
+            let lane = schedule[turn.wrapping_add(offset as usize) % schedule.len()];
+            (lane, limit / width + i64::from(offset < limit % width))
+        })
         .collect()
 }
 
@@ -1067,7 +1060,8 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        // Reserve half for first attempts, a quarter for retries and a quarter
+        // Split first attempts between FIFO and recent terminal snapshots.
+        // Reserve a quarter for retries and a quarter
         // for historical body rebuilds. An idle lane lends its slots to the
         // others. Both primary and terminal-snapshot claims share these budgets.
         // Retry order uses the previous deadline so one old failing row cannot
@@ -1079,14 +1073,23 @@ impl Database {
             format!("{ordinary} AND attempts > 0"),
             "(statistics_outcome = 'session_body' OR lease_owner = 'session-body-rebuild')"
                 .to_owned(),
+            format!("{ordinary} AND attempts = 0 AND ({LEGACY_TERMINAL_BODY})"),
         ];
-        let mut lanes: Vec<(String, i64)> = projection_lane_budgets(limit, turn)
-            .into_iter()
-            .map(|(lane, budget)| (predicates[lane].clone(), budget))
-            .collect();
-        lanes.push(("1 = 1".to_owned(), limit));
+        let lanes = projection_lane_budgets(limit, turn);
         let mut rows = Vec::new();
-        for (lane, lane_budget) in lanes {
+        for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
+            let index = if !worker && index == 3 { 0 } else { index };
+            let lane = predicates.get(index).map_or("1 = 1", String::as_str);
+            // Equal projected_at and lease_expires_at let the pending index
+            // serve this lane with a backwards scan even during a backfill.
+            let order = if index == 3 {
+                "observed_at DESC, request_id DESC".to_owned()
+            } else {
+                format!("CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
+                        WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
+                        ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
+                        observed_at, request_id")
+            };
             let budget = lane_budget.min(limit - rows.len() as i64);
             if budget == 0 {
                 continue;
@@ -1104,10 +1107,7 @@ impl Database {
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
                       AND ({primary} OR ({LEGACY_TERMINAL_BODY}))
-                    ORDER BY CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
-                        WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
-                        ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
-                        observed_at, request_id LIMIT $4{lock}
+                    ORDER BY {order} LIMIT $4{lock}
                  ) RETURNING request_id, observed_at"
             );
             rows.extend(
@@ -4538,10 +4538,18 @@ mod tests {
     #[test]
     fn projection_budgets_preserve_rotating_order_and_partial_cycles() {
         assert_eq!(projection_lane_budgets(1, 2), [(1, 1)]);
-        assert_eq!(projection_lane_budgets(7, 3), [(2, 2), (0, 4), (1, 1)]);
+        assert_eq!(
+            projection_lane_budgets(7, 3),
+            [(2, 2), (0, 2), (3, 2), (1, 1)]
+        );
         assert_eq!(
             projection_lane_budgets(i64::from(u32::MAX), 0),
-            [(0, 2_147_483_648), (1, 1_073_741_824), (2, 1_073_741_823)]
+            [
+                (0, 1_073_741_824),
+                (3, 1_073_741_824),
+                (1, 1_073_741_824),
+                (2, 1_073_741_823)
+            ]
         );
     }
 
