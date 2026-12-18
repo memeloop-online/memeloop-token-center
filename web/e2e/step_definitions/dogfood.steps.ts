@@ -6,7 +6,7 @@ import { baseURL, eventually, model, requestJson, runtime, tenant } from '../sup
 import type { DogfoodWorld } from '../support/world.js';
 
 import { setAppPreference, openAppRoute, openUsageDimension } from './app-route.support.js';
-import { openScopedSettings, signOutOperator } from './dogfood.support.js';
+import { openScopedSettings, signOutOperator, withCredentialListRead } from './dogfood.support.js';
 import { addTypedFilterCondition, applyUsageTypedFilter, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertOperatorTenantScope, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, clearStrictUsageFilters, clearUsageFilters, connectOperator, credentialGroupObservations, emptyUsageFixture, groupedModel, localizationUsageFixture, metric, nextStrictUsageUrl, openCatalogModelPicker, openTypedFilterDialog, requireStrictUsageObservation, strictDimensionUsageFixture, strictUsageObservations, usageDimension, usageFilterBuilder, uuidPattern, type StrictUsageObservation } from './dogfood.support.js';
 
 Given('dogfood 服务已有隔离租户、统一上游、请求记录和多模态价格', function () {
@@ -73,7 +73,7 @@ When('管理员以中文暗色主题连接控制台', async function (this: Dogf
 
 Then('下游凭据表单使用本地化校验且模型计费可见', async function (this: DogfoodWorld) {
   const page = this.requirePage();
-  await openAppRoute(page, 'operator', 'credentials');
+  await withCredentialListRead(page, () => openAppRoute(page, 'operator', 'credentials'), { status: 'active' });
   const createPanel = page.locator('.create-journey');
   await assertVisible(createPanel.locator('[data-workspace-toggle]'));
   await createPanel.locator('[data-workspace-toggle]').click();
