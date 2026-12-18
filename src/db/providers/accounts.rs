@@ -737,6 +737,16 @@ impl Database {
         if let (Some(source), Some(replacement)) = (migrate_from, input.credential.as_ref()) {
             // A digest migration is metadata-only. Never reuse a generation for
             // caller-supplied secrets or allow a claimed refresh to restore an old grant.
+            // The dispatch fence checks ownership, not expiry. Retire only an
+            // expired, unsent claim under the account lock so its old owner
+            // cannot dispatch after the metadata-only migration commits.
+            sqlx::query(
+                "DELETE FROM upstream_oauth_refresh_leases WHERE account_id = $1 AND credential_generation = $2 AND lease_expires_at <= $3 AND request_started_at IS NULL AND pending_credential_ciphertext IS NULL",
+            )
+            .bind(account_id.to_string())
+            .bind(credential_generation)
+            .bind(now)
+            .execute(&mut *tx).await?;
             let busy = sqlx::query(
                 "SELECT 1 FROM upstream_oauth_refresh_leases WHERE account_id = $1 AND credential_generation = $2",
             )
@@ -853,6 +863,18 @@ impl Database {
             ..current_view
         })
     }
+    #[cfg(all(test, feature = "experimental-plugin-revisions"))]
+    pub(crate) async fn expire_refresh_migration_fixture(&self, account_id: Uuid) {
+        let changed = sqlx::query(
+            "UPDATE upstream_oauth_refresh_leases SET lease_expires_at = 0 WHERE account_id = $1",
+        )
+        .bind(account_id.to_string())
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+
     pub async fn set_upstream_account_status(
         &self,
         account_id: Uuid,

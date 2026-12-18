@@ -1927,11 +1927,31 @@ mod tests {
             StatusCode::CONFLICT
         );
         upgrade["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
+        assert!(
+            database
+                .begin_upstream_oauth_refresh(old.id, "migration-unsent", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, upgrade.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        database.expire_refresh_migration_fixture(old.id).await;
         assert_eq!(
             put(control.clone(), bootstrap, old.id, upgrade)
                 .await
                 .status(),
             StatusCode::OK
+        );
+        assert!(
+            database
+                .mark_upstream_oauth_refresh_request_started(old.id, "migration-unsent")
+                .await
+                .is_err()
         );
         let (new, credential) = state
             .db
@@ -1993,6 +2013,26 @@ mod tests {
             .unwrap();
         assert_eq!(rolled_back.credential_generation, old.credential_generation);
         assert_eq!(rolled_back.config, old.config);
+        assert!(
+            database
+                .begin_upstream_oauth_refresh(old.id, "migration-sent", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        database
+            .mark_upstream_oauth_refresh_request_started(old.id, "migration-sent")
+            .await
+            .unwrap();
+        database.expire_refresh_migration_fixture(old.id).await;
+        let mut blocked = body(&rolled_back, package_id, &package_digest);
+        blocked["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, blocked)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
         assert_eq!(stored.proxy(), existing_credential.proxy());
         assert_eq!(
             refresh_recipe::binding(stored.adapter_state())
