@@ -1,4 +1,46 @@
 use super::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static FIRST_BUSY_ROLLBACK: Arc<tokio::sync::Barrier>;
+}
+
+// These queues mirror existing PostgreSQL exclusion scopes, not authorization.
+// All database checks still run, including for writers in other processes.
+#[derive(Default)]
+pub(crate) struct ArchiveWriters {
+    sessions: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    pub(super) rebuild: AsyncMutex<()>,
+}
+
+impl ArchiveWriters {
+    pub(super) async fn session(&self, key: &str, session: &str) -> OwnedMutexGuard<()> {
+        let queue = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            // Weak entries keep cancellation cheap and bound the map to the
+            // active worker set plus at most the last completed batch.
+            sessions.retain(|_, queue| queue.strong_count() != 0);
+            let slot = sessions.entry(format!("{key}:{session}")).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let queue = Arc::new(AsyncMutex::new(()));
+                *slot = Arc::downgrade(&queue);
+                queue
+            })
+        };
+        queue.lock_owned().await
+    }
+}
+
+// Bridge brief cross-worker conflicts within one worker tick. Persistent
+// contention must yield the worker slot to other durable obligations.
+pub(super) fn prepared_retry_delay(request_id: Uuid, retries: u64) -> Option<std::time::Duration> {
+    let base = [25, 50, 100].get(usize::try_from(retries).ok()?)?;
+    let jitter = (request_id.as_u128() % 25) as u64;
+    Some(std::time::Duration::from_millis(base + jitter))
+}
 
 #[derive(Debug)]
 pub(crate) enum ConversationContentError {
@@ -134,6 +176,33 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_siblings_queue_and_cancelled_waiters_release_their_slot() {
+        let writers = ArchiveWriters::default();
+        let owner = writers.session("key", "session").await;
+        let _rebuild = writers.rebuild.lock().await;
+        let _other_session = writers.session("key", "other").await;
+        let _other_key = writers.session("other", "session").await;
+        tokio::select! {
+            biased;
+            _ = writers.session("key", "session") => panic!("sibling bypassed active owner"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(owner);
+        let _next = writers.session("key", "session").await;
+        assert_eq!(writers.sessions.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn prepared_retries_yield_within_one_tick() {
+        let mut total = std::time::Duration::ZERO;
+        for retry in 0..3 {
+            total += prepared_retry_delay(Uuid::from_u128(24), retry).unwrap();
+        }
+        assert!(total < crate::worker::WRITE_INTERVAL);
+        assert_eq!(prepared_retry_delay(Uuid::nil(), 3), None);
+    }
 
     #[test]
     fn same_tenant_candidate_churn_is_a_typed_rollback_retry() {

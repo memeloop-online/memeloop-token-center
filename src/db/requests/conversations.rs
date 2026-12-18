@@ -37,6 +37,7 @@ mod archive_readiness_tests;
 use super::super::session_rollup::{
     RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
 };
+pub(crate) use archive_retry::ArchiveWriters;
 use archive_retry::ConversationContentError;
 
 /// The reviewed current row and source bytes for one pending session archive write.
@@ -1742,7 +1743,7 @@ impl Database {
         // committed content-only prefix retryable rather than user-visible.
         let mut prepared_payload = None;
         let mut rebuilt_snapshot = None;
-        let (prepared_snapshot, prepared_paths, mut independent) = {
+        let (prepared_snapshot, prepared_paths, mut independent, _session_guard) = {
             let prepare_now = unix_millis();
             let prepare = sqlx::query(
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, observed_at, lease_owner, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
@@ -1909,8 +1910,19 @@ impl Database {
                     .last()
                     .map(|node| node.node_hash.clone())
             };
-            // No request/session/archive write gate is held while this potentially
-            // large immutable graph is received from PostgreSQL.
+            // Queue only siblings of this explicit session before selecting
+            // candidates. No database lock or checkout is held while waiting.
+            // Operator replay may retry for an entire lease; it must not
+            // monopolize a live session's queue across those waits.
+            let session_guard = match (self.backend, hints.session_id.as_deref()) {
+                (DatabaseBackend::PostgreSql, Some(id))
+                    if exact.is_none() && !id.trim().is_empty() =>
+                {
+                    Some(self.archive_writers.session(&key, id).await)
+                }
+                _ => None,
+            };
+            // No database write gate is held while receiving the graph.
             let mut read = self.pool.begin().await?;
             let candidates = fetch_conversation_candidates(
                 &mut read,
@@ -1956,15 +1968,22 @@ impl Database {
                     .session_id
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty());
-            (snapshot, paths, independent)
+            (snapshot, paths, independent, session_guard)
         };
 
-        // Exact replay has already streamed both objects. Keep the prepared
-        // content across contention, releasing the connection between tries.
+        // Keep streamed objects and prepared paths across transient contention.
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64);
         let mut retries = 0_u64;
-        let (transaction, result) = loop {
+        let (transaction, result, rebuild_guard) = loop {
+            // Only transactions that already require the same exclusive
+            // PostgreSQL rebuild key queue here. Independent writers bypass it.
+            let rebuild_guard =
+                if !independent && matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    Some(self.archive_writers.rebuild.lock().await)
+                } else {
+                    None
+                };
             let mut transaction = self.begin_write_transaction().await?;
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
         if independent {
@@ -2251,21 +2270,37 @@ impl Database {
                 Err(ConversationContentError::WriterBusy(reason)) => *reason,
                 Err(error) => match error.retryable_sqlstate() {
                     Some(sqlstate) => sqlstate,
-                    None => break (transaction, result),
+                    None => break (transaction, result, rebuild_guard),
                 },
                 Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
-                _ => break (transaction, result),
+                _ => break (transaction, result, rebuild_guard),
             };
-            if exact.is_none() || tokio::time::Instant::now() >= deadline {
-                break (transaction, result);
-            }
+            let delay = if exact.is_some() {
+                Some(crate::worker::WRITE_INTERVAL)
+            } else if matches!(&result, Err(ConversationContentError::WriterBusy(_))) {
+                archive_retry::prepared_retry_delay(request_id, retries)
+            } else {
+                None
+            };
+            let Some(delay) = delay.filter(|_| tokio::time::Instant::now() < deadline) else {
+                break (transaction, result, rebuild_guard);
+            };
             // Never wait for the cursor while holding the stats gate or rows.
             // Rebind and revalidate the lease and source on every fresh attempt.
             transaction.rollback().await?;
+            drop(rebuild_guard);
+            #[cfg(test)]
+            if retries == 0
+                && contention == "explicit_session_busy"
+                && let Ok(gate) = archive_retry::FIRST_BUSY_ROLLBACK.try_with(Clone::clone)
+            {
+                gate.wait().await;
+                gate.wait().await;
+            }
             retries += 1;
             tracing::info!(%request_id, stage = "semantic_archive_retry", contention, retries,
-                "retrying prepared exact conversation archive");
-            tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
+                exact = exact.is_some(), "retrying prepared conversation archive");
+            tokio::time::sleep(delay).await;
         };
         match result {
             Ok(ArchiveWriteOutcome::Projected) => {
@@ -2274,6 +2309,7 @@ impl Database {
             }
             Ok(outcome) => {
                 transaction.rollback().await?;
+                drop(rebuild_guard);
                 if exact.is_some() {
                     let reason = match outcome {
                         ArchiveWriteOutcome::Deferred(reason) => reason,
@@ -2295,6 +2331,7 @@ impl Database {
             Err(error) => {
                 let retryable_sqlstate = error.retryable_sqlstate();
                 let rollback_confirmed = transaction.rollback().await.is_ok();
+                drop(rebuild_guard);
                 let failure_kind = match &error {
                     ConversationContentError::CandidatesChanged => "candidates_changed",
                     ConversationContentError::WriterBusy(reason) => *reason,
@@ -2310,6 +2347,7 @@ impl Database {
                 );
                 tracing::warn!(
                     %request_id,
+                    failure_kind, retries,
                     rollback_confirmed,
                     sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
                     "conversation archive transaction failed"

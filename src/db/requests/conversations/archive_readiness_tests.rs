@@ -4069,7 +4069,27 @@ async fn independent_body_with_references(with_parent: bool) {
         );
     }
     same_session.rollback().await.unwrap();
-    fixture.assert_completed_by(owner, true).await;
+    // Hold just the session lock (not the source rows) from another backend.
+    // A confirmed rollback must leave the same prepared owner able to publish.
+    let mut sibling = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,$2))")
+        .bind(format!("{key}:independent-body"))
+        .bind(EXPLICIT_SESSION_LOCK_SEED)
+        .execute(&mut *sibling)
+        .await
+        .unwrap();
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let archive = archive_retry::FIRST_BUSY_ROLLBACK
+        .scope(gate.clone(), fixture.assert_completed_by(owner, true));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(archive, async {
+            gate.wait().await;
+            sibling.rollback().await.unwrap();
+            gate.wait().await;
+        });
+    })
+    .await
+    .expect("a brief sibling conflict must resolve without another claim");
     online.rollback().await.unwrap();
     let row = sqlx::query("SELECT o.upstream_response_id,k.request_count FROM conversation_observations o JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id AND k.key_id=o.key_id WHERE o.request_id=$1")
         .bind(request).fetch_one(&db.pool).await.unwrap();
