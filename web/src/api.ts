@@ -116,7 +116,6 @@ function waitForReadRetry(milliseconds: number, signal?: AbortSignal): Promise<v
 
 interface ApiReadOptions {
   attempts?: number;
-  attemptTimeoutMilliseconds?: number;
   /** Bounds all attempts and retry backoff as one user-visible operation. */
   totalTimeoutMilliseconds?: number;
   signal?: AbortSignal;
@@ -129,23 +128,16 @@ interface ApiReadOptions {
 export async function apiRead<T>(
   path: string,
   credential: string,
-  { attempts = 4, attemptTimeoutMilliseconds = 3_000, totalTimeoutMilliseconds, signal }: ApiReadOptions = {},
+  { attempts = 4, totalTimeoutMilliseconds = 15_000, signal }: ApiReadOptions = {},
 ): Promise<T> {
-  const deadline = totalTimeoutMilliseconds === undefined
-    ? undefined
-    : AbortSignal.timeout(totalTimeoutMilliseconds);
-  const operationSignal = signal && deadline
-    ? AbortSignal.any([signal, deadline])
-    : signal ?? deadline;
+  const deadline = AbortSignal.timeout(totalTimeoutMilliseconds);
+  const operationSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   let lastError: unknown;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const attemptSignal = operationSignal
-      ? AbortSignal.any([operationSignal, AbortSignal.timeout(attemptTimeoutMilliseconds)])
-      : AbortSignal.timeout(attemptTimeoutMilliseconds);
     try {
-      return await api<T>(path, credential, { signal: attemptSignal });
+      return await api<T>(path, credential, { signal: operationSignal });
     } catch (reason) {
-      if (operationSignal?.aborted) throw reason;
+      if (operationSignal.aborted) throw reason;
       lastError = reason;
       const retryable = reason instanceof TypeError
         || (reason instanceof DOMException && reason.name === 'TimeoutError')

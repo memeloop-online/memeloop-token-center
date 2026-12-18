@@ -281,7 +281,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
         : await apiRead<LogicalSessionListResponse>(
             sessionsPath(tenant, selectedFilters, cursor ?? undefined),
             credential,
-            { attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal },
+            { attempts: 3, signal: request.signal },
           );
       if (!request.isCurrent() || sequence !== listSequence.current) return false;
       validateSessionPage(response);
@@ -387,7 +387,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     setSelected(session); setDetail(undefined); setDetailScope(''); setDetailLoading(true); setDetailError(undefined);
     try {
       const next = await apiRead<LogicalSessionDetail>(detailPath(tenant, session), token.trim(), {
-        attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
+        attempts: 3, signal: request.signal,
       });
       if (request.isCurrent()) {
         setDetail(next);
@@ -410,7 +410,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     const requestScope = scopeKey;
     try {
       const page = await apiRead<LogicalSessionDetail>(detailPath(tenant, session), token.trim(), {
-        attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
+        attempts: 3, signal: request.signal,
       });
       if (!request.isCurrent()) return false;
       if (!loadedOlderDetail.current) {
@@ -460,7 +460,7 @@ export function SessionMonitor({ token, tenant, revision, eventKeyIds, eventOver
     setDetailLoading(true);
     try {
       const page = await apiRead<LogicalSessionDetail>(detailPath(tenant, session, cursor), token.trim(), {
-        attempts: 3, attemptTimeoutMilliseconds: 15_000, totalTimeoutMilliseconds: 15_000, signal: request.signal,
+        attempts: 3, signal: request.signal,
       });
       if (!request.isCurrent()) return;
       loadedOlderDetail.current = true;
