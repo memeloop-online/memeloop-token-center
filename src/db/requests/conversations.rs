@@ -1954,6 +1954,9 @@ impl Database {
                 stored_prefix,
             )
             .await?;
+            // RequestConnection treats an unfinished drop as cancellation
+            // and detaches the PostgreSQL socket, even after successful reads.
+            connection.finish();
             let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
                 && leaf.is_some()
                 && (rebuilt_snapshot.is_some() || snapshot.is_some())

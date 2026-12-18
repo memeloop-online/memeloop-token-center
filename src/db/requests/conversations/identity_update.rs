@@ -172,6 +172,7 @@ impl Database {
             Default::default(),
         )
         .await?;
+        connection.finish();
         Ok(Some(paths))
     }
 
