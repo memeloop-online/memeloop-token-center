@@ -597,13 +597,15 @@ impl Database {
         &self,
         after: Option<&str>,
     ) -> Result<Option<String>, AppError> {
+        // Page the partial index, including already projected candidates in
+        // the cursor so a full backlog cannot turn one tick into a full scan.
         let rows = sqlx::query(
             "SELECT p.request_id, p.tenant_id, p.key_id, p.reservation_id,
-                    CAST(CASE WHEN p.state = 'pending' AND p.unknown_reason IS NOT NULL
-                         AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
+                    CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
                          THEN 1 ELSE 0 END AS BIGINT) AS missing
              FROM pending_proxy_settlements p
-             WHERE p.request_id > $1 ORDER BY p.request_id LIMIT 32",
+             WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL
+               AND p.request_id > $1 ORDER BY p.request_id LIMIT 32",
         )
         .bind(after.unwrap_or(""))
         .fetch_all(&self.pool)

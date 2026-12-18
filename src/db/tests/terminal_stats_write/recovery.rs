@@ -61,21 +61,25 @@ async fn recovery_pages_contract(database: &Database) {
         sqlx::query("INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at) SELECT $1, tenant_id, key_id, account_id, $1, owner_token, fence, contract_digest, contract_json, 'pending', created_at, updated_at FROM pending_proxy_settlements WHERE request_id = $2")
             .bind(request_id).bind(first.request_id.to_string()).execute(&database.pool).await.unwrap();
     }
-    let mut after = None;
-    for index in [31, 63] {
-        after = database
-            .recover_unknown_terminal_stats_writes(after.as_deref())
+    // Interleave 32 stale candidates with ordinary pending settlements.
+    // Missing owners must advance the cursor without creating any work.
+    sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = 'missing' WHERE request_id LIKE '00000000-%' AND CAST(substr(request_id, 25) AS BIGINT) % 2 = 1")
+        .execute(&database.pool).await.unwrap();
+    let after = database
+        .recover_unknown_terminal_stats_writes(None)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.as_deref(),
+        Some("00000000-0000-0000-0000-000000000063")
+    );
+    assert!(
+        database
+            .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
             .await
-            .unwrap();
-        assert_eq!(after, Some(format!("00000000-0000-0000-0000-{index:012}")));
-        assert!(
-            database
-                .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         database
             .recover_unknown_terminal_stats_writes(after.as_deref())
@@ -108,12 +112,12 @@ async fn recovery_pages_contract(database: &Database) {
     .unwrap();
     for pass in 0..2 {
         let mut after = None;
-        for page in 0..3 {
+        for page in 0..2 {
             after = database
                 .recover_unknown_terminal_stats_writes(after.as_deref())
                 .await
                 .unwrap();
-            assert_eq!(after.is_none(), page == 2);
+            assert_eq!(after.is_none(), page == 1);
         }
         let tasks = database
             .claim_terminal_stats_write_tasks(owner, 32)

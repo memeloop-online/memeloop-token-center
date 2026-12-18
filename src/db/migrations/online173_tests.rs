@@ -123,8 +123,65 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
             "{keys}"
         );
     }
+    verify_unknown_recovery_index(&mut connection).await;
     drop(connection);
     fixture.cleanup().await;
+}
+
+async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {
+    sqlx::raw_sql(
+        "CREATE TABLE pending_proxy_settlements (
+             request_id TEXT PRIMARY KEY, state TEXT NOT NULL, unknown_reason TEXT);
+         INSERT INTO pending_proxy_settlements
+             SELECT i::text, CASE WHEN i % 2 = 0 THEN 'pending' ELSE 'applied' END,
+                    CASE WHEN i % 100 = 0 OR i % 2 = 1 THEN 'unknown' END
+             FROM generate_series(1,20000) i;
+         ANALYZE pending_proxy_settlements",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        terminal_order::ensure_unknown_recovery(connection)
+            .await
+            .unwrap();
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 'pending_unknown_recovery_idx'::regclass::oid::bigint",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(ids[0], ids[1]);
+    let plan = sqlx::query_scalar::<_, String>(
+        "EXPLAIN SELECT p.request_id, NOT EXISTS (
+             SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
+         FROM pending_proxy_settlements p
+         WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL AND p.request_id > ''
+         ORDER BY p.request_id LIMIT 32",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("pending_unknown_recovery_idx"), "{plan}");
+    assert!(!plan.contains("Sort"), "{plan}");
+    sqlx::raw_sql(
+        "DROP INDEX pending_unknown_recovery_idx;
+         CREATE INDEX pending_unknown_recovery_idx ON pending_proxy_settlements (request_id)
+             WHERE state = 'pending'",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    assert!(
+        terminal_order::ensure_unknown_recovery(connection)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

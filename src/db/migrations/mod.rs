@@ -2218,6 +2218,7 @@ impl Database {
             // The session migration lock still serializes deploys. Build outside
             // the transaction, including for fresh databases and current ledgers.
             terminal_order::ensure(&mut connection).await?;
+            terminal_order::ensure_unknown_recovery(&mut connection).await?;
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
                 generation: 176,
             })?;
