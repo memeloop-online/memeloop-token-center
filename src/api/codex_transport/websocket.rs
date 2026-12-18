@@ -336,7 +336,7 @@ impl Turn {
 
     pub(in crate::api) async fn execute(
         &self,
-        client: &reqwest::Client,
+        handshake: upstream::Connect<'_>,
         mut request: reqwest::Request,
         route: &ResolvedUpstream,
         transport: Uuid,
@@ -369,7 +369,13 @@ impl Turn {
                         |rule| rule.beta.clone(),
                     ),
                 );
-                match upstream::connect(client, request).await? {
+                let mut downstream = self.downstream.clone();
+                let result = tokio::select! {
+                    biased;
+                    _ = downstream.changed() => return Err("downstream_disconnected"),
+                    result = upstream::connect(handshake, request) => result?,
+                };
+                match result {
                     upstream::Handshake::Connected(socket) => *socket,
                     upstream::Handshake::Rejected(response) => return Ok(response),
                 }

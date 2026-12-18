@@ -77,12 +77,18 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
     .await
     .unwrap();
     let oid = "SELECT 'terminal_pending_completion_order_idx'::regclass::oid::bigint";
-    terminal_order::ensure(&mut connection).await.unwrap();
+    post_commit_indexes::TERMINAL_ORDER
+        .ensure(&mut connection)
+        .await
+        .unwrap();
     let before: i64 = sqlx::query_scalar(oid)
         .fetch_one(&mut *connection)
         .await
         .unwrap();
-    terminal_order::ensure(&mut connection).await.unwrap();
+    post_commit_indexes::TERMINAL_ORDER
+        .ensure(&mut connection)
+        .await
+        .unwrap();
     let after: i64 = sqlx::query_scalar(oid)
         .fetch_one(&mut *connection)
         .await
@@ -119,7 +125,10 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
         .await
         .unwrap();
         assert!(
-            terminal_order::ensure(&mut connection).await.is_err(),
+            post_commit_indexes::TERMINAL_ORDER
+                .ensure(&mut connection)
+                .await
+                .is_err(),
             "{keys}"
         );
     }
@@ -144,7 +153,8 @@ async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {
     .unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
-        terminal_order::ensure_unknown_recovery(connection)
+        post_commit_indexes::UNKNOWN_RECOVERY
+            .ensure(connection)
             .await
             .unwrap();
         ids.push(
@@ -178,10 +188,115 @@ async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {
     .await
     .unwrap();
     assert!(
-        terminal_order::ensure_unknown_recovery(connection)
+        post_commit_indexes::UNKNOWN_RECOVERY
+            .ensure(connection)
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_edge_probe_reuses_source_index_and_rejects_partial_index() {
+    let fixture = Fixture::new().await;
+    let mut connection = fixture.database.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE conversation_edges (cluster_id TEXT NOT NULL, from_observation_id TEXT,
+            to_observation_id TEXT NOT NULL, relation_kind TEXT NOT NULL);
+         CREATE INDEX conversation_edges_cluster_target_idx ON conversation_edges
+            (cluster_id, to_observation_id);
+         INSERT INTO conversation_edges SELECT (i/8)::text, i::text, (i+1)::text, 'parent'
+            FROM generate_series(1,20000) i;
+         ANALYZE conversation_edges",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    let index = post_commit_indexes::EDGE_SOURCE;
+    // Hold a writer open until PostgreSQL publishes the unready index.
+    let mut blocker = fixture.administrative.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {}.conversation_edges IN ROW EXCLUSIVE MODE",
+        fixture.schema
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    let mut builder = fixture.database.pool.acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *builder)
+        .await
+        .unwrap();
+    let build =
+        tokio::spawn(async move { post_commit_indexes::EDGE_SOURCE.ensure(&mut builder).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index
+                 WHERE pid=$1 AND phase='waiting for writers before build')",
+            )
+            .bind(pid)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = index.ensure(&mut connection).await.unwrap_err();
+    assert!(error.to_string().contains("not safe to rebuild"), "{error}");
+    sqlx::query("SELECT pg_cancel_backend($1)")
+        .bind(pid)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let cancelled = build.await.unwrap().unwrap_err();
+    assert_eq!(
+        cancelled.as_database_error().unwrap().code().as_deref(),
+        Some("57014")
+    );
+    blocker.rollback().await.unwrap();
+    let invalid: bool = sqlx::query_scalar(
+        "SELECT NOT indisvalid FROM pg_index WHERE indexrelid='conversation_edges_source_idx'::regclass",
+    ).fetch_one(&mut *connection).await.unwrap();
+    assert!(invalid);
+    index.ensure(&mut connection).await.unwrap();
+    let oid = "SELECT 'conversation_edges_source_idx'::regclass::oid::bigint";
+    let before: i64 = sqlx::query_scalar(oid)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    index.ensure(&mut connection).await.unwrap();
+    let after: i64 = sqlx::query_scalar(oid)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let plan = sqlx::query_scalar::<_, String>(
+        "EXPLAIN INSERT INTO conversation_edges SELECT '1', '9', '10', 'parent'
+         WHERE NOT EXISTS (SELECT 1 FROM conversation_edges WHERE from_observation_id = '9'
+            AND to_observation_id = '10' AND relation_kind = 'parent')",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("conversation_edges_source_idx"), "{plan}");
+    sqlx::raw_sql(
+        "DROP INDEX conversation_edges_source_idx;
+         CREATE INDEX conversation_edges_source_idx ON conversation_edges (from_observation_id)
+            WHERE relation_kind = 'parent'",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    assert!(index.ensure(&mut connection).await.is_err());
+    drop(connection);
+    fixture.cleanup().await;
 }
 
 #[tokio::test]

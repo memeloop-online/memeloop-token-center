@@ -215,7 +215,8 @@ pub(super) async fn index_status(
                 OR op.opcintype IS DISTINCT FROM attr.atttypid
                 OR i.indcollation[pos] IS DISTINCT FROM attr.attcollation)
            AND (SELECT string_agg(pg_get_indexdef(c.oid,p,true), ', ' ORDER BY p)
-             FROM generate_series(1,i.indnkeyatts) p)=$3 AND pg_get_expr(i.indpred,i.indrelid)=$4,false) AS correct
+             FROM generate_series(1,i.indnkeyatts) p)=$3
+           AND COALESCE(pg_get_expr(i.indpred,i.indrelid),'')=$4,false) AS correct
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          LEFT JOIN pg_index i ON i.indexrelid=c.oid LEFT JOIN pg_am a ON a.oid=c.relam
          WHERE c.relname=$2 AND c.relnamespace=(SELECT relnamespace FROM pg_class WHERE oid=to_regclass($1))",

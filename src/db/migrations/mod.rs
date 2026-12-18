@@ -31,8 +31,8 @@ mod operator_identity170;
 mod operator_identity170_tests;
 mod operator_identity_convergence;
 mod plaintext_sweep;
+mod post_commit_indexes;
 pub(crate) mod started_duty;
-mod terminal_order;
 #[cfg(test)]
 mod transport_policy_tests;
 
@@ -2217,8 +2217,15 @@ impl Database {
             online175::verify(&mut connection).await?;
             // The session migration lock still serializes deploys. Build outside
             // the transaction, including for fresh databases and current ledgers.
-            terminal_order::ensure(&mut connection).await?;
-            terminal_order::ensure_unknown_recovery(&mut connection).await?;
+            post_commit_indexes::TERMINAL_ORDER
+                .ensure(&mut connection)
+                .await?;
+            post_commit_indexes::EDGE_SOURCE
+                .ensure(&mut connection)
+                .await?;
+            post_commit_indexes::UNKNOWN_RECOVERY
+                .ensure(&mut connection)
+                .await?;
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
                 generation: 176,
             })?;
