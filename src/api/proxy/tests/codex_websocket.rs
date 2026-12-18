@@ -272,6 +272,8 @@ fn signed_post_alone_does_not_authorize_a_websocket() {
 
 #[tokio::test]
 async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn() {
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let queued = release.clone();
     let fixture = codex_route_fixture("websocket").await;
     #[cfg(feature = "experimental-plugin-revisions")]
     let (fixture, preparations) = super::codex_forward::bind(fixture).await;
@@ -304,6 +306,9 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
                 json!({"type":"response.created","response":{"id":response["id"]}}),
                 json!({"type":"response.completed","response":response}),
             ] {
+                if index == 0 && event["type"] == "response.completed" {
+                    queued.notified().await;
+                }
                 socket
                     .send(Message::Text(event.to_string().into()))
                     .await
@@ -327,11 +332,11 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     let mut frame = json!({"type":"response.create","model":fixture.model,
         "parallel_tool_calls":false,"context_management":[{"type":"compaction","compact_threshold":10000}],
         "input":[{"role":"user","content":"first"}]});
+    client
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
     for index in 0..2 {
-        client
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
         for event in ["response.created", "response.completed"] {
             let message = tokio::time::timeout(Duration::from_secs(10), client.next())
                 .await
@@ -343,9 +348,27 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
             let value: Value = serde_json::from_str(&message).unwrap();
             assert_eq!(value["type"], event, "{value}");
             assert_eq!(value["response"]["id"], format!("resp-{index}"));
+            if index == 0 && event == "response.created" {
+                frame["previous_response_id"] = "resp-0".into();
+                frame["input"][0]["content"] = "next".into();
+                client
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+                client
+                    .send(Message::Ping(Default::default()))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(10), client.next())
+                        .await
+                        .unwrap(),
+                    Some(Ok(Message::Pong(_)))
+                ));
+                release.notify_one();
+            }
         }
         frame["previous_response_id"] = format!("resp-{index}").into();
-        frame["input"][0]["content"] = "next".into();
     }
     peer.await.unwrap();
     #[cfg(feature = "experimental-plugin-revisions")]
@@ -381,7 +404,7 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
 }
 
 #[tokio::test]
-async fn websocket_warmup_busy_and_cancel_do_not_replay() {
+async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
     let fixture = codex_route_fixture("websocket-controls").await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
@@ -434,8 +457,8 @@ async fn websocket_warmup_busy_and_cancel_do_not_replay() {
             json!({"type":"response.create","model":fixture.model,"input":[],"generate":false}),
             "response.completed",
         ),
-        (create.clone(), "response.created"),
-        (create, "response_in_progress"),
+        (create, "response.created"),
+        (json!({"type":"unknown"}), "invalid_websocket_message"),
         (json!({"type":"response.cancel"}), "response_cancelled"),
     ] {
         client
