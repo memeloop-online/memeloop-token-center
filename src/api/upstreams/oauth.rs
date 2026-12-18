@@ -111,50 +111,63 @@ pub(in crate::api) async fn start_codex_oauth(
     if body.upstream_account_id.is_some() && body.proxy_url.is_some() {
         require_global_service(&service)?;
     }
-    let (provider_config, session_proxy_url, reauthorize) =
-        if let Some(account_id) = body.upstream_account_id {
-            let (account, credential, _, oauth_driver) = state
-                .db
-                .upstream_account_with_current_credential(
-                    account_id,
-                    state.config.key_pepper.as_bytes(),
-                )
-                .await?;
-            if account.tenant_external_id.as_deref() != Some(body.tenant_external_id.as_str()) {
-                return Err(AppError::Forbidden);
-            }
-            if !account.can_reauthorize
-                || account.driver != CODEX_PROVIDER_DRIVER
-                || account.name != body.account_name.trim()
-                || oauth_driver.as_deref() != Some(CODEX_OAUTH_DRIVER)
-            {
-                return Err(AppError::Conflict(
+    let (provider_config, session_proxy_url, reauthorize) = if let Some(account_id) =
+        body.upstream_account_id
+    {
+        let (account, credential, _, oauth_driver) = state
+            .db
+            .upstream_account_with_current_credential(
+                account_id,
+                state.config.key_pepper.as_bytes(),
+            )
+            .await?;
+        if account.tenant_external_id.as_deref() != Some(body.tenant_external_id.as_str()) {
+            return Err(AppError::Forbidden);
+        }
+        if !account.can_reauthorize
+            || account.driver != CODEX_PROVIDER_DRIVER
+            || account.name != body.account_name.trim()
+            || oauth_driver.as_deref() != Some(CODEX_OAUTH_DRIVER)
+        {
+            return Err(AppError::Conflict(
                 "reauthorization must use the existing OpenAI Codex upstream and OAuth lifecycle"
                     .into(),
             ));
+        }
+        if let Some(pin) = crate::oauth::refresh_recipe::binding(credential.adapter_state())? {
+            let (recipe, package, digest) = state.providers.device_recipe(CODEX_PROVIDER_DRIVER)?;
+            if pin.account_id != account_id
+                || pin.package_id != package
+                || pin.package_digest != digest
+                || pin.recipe_id != recipe.id
+            {
+                return Err(AppError::Conflict(
+                    "OAuth device login must use the account's approved refresh package".into(),
+                ));
             }
-            let proxy_url = body
-                .proxy_url
-                .clone()
-                .or_else(|| credential.proxy().map(|(url, _)| url.to_owned()));
-            let target = OAuthReauthorizationTarget {
-                account_id,
-                expected_updated_at: account.updated_at,
-                expected_credential_generation: account.credential_generation,
-            };
-            (account.config, proxy_url, Some(target))
-        } else {
-            require_global_service(&service)?;
-            (
-                json!({
-                    "base_url": crate::oauth::codex_device::BASE_URL,
-                    "network_scope": "public",
-                    "reservation_token_bounds": {},
-                }),
-                body.proxy_url.clone(),
-                None,
-            )
+        }
+        let proxy_url = body
+            .proxy_url
+            .clone()
+            .or_else(|| credential.proxy().map(|(url, _)| url.to_owned()));
+        let target = OAuthReauthorizationTarget {
+            account_id,
+            expected_updated_at: account.updated_at,
+            expected_credential_generation: account.credential_generation,
         };
+        (account.config, proxy_url, Some(target))
+    } else {
+        require_global_service(&service)?;
+        (
+            json!({
+                "base_url": crate::oauth::codex_device::BASE_URL,
+                "network_scope": "public",
+                "reservation_token_bounds": {},
+            }),
+            body.proxy_url.clone(),
+            None,
+        )
+    };
     validate_provider_config_schema(&state, CODEX_PROVIDER_DRIVER, &provider_config)?;
     if let Some(proxy_url) = session_proxy_url.as_deref() {
         crate::provider::validate_codex_proxy_url(proxy_url)?;
@@ -181,7 +194,7 @@ pub(in crate::api) async fn start_codex_oauth(
                 proxy_url: session_proxy_url,
                 reauthorize,
             },
-            state.config.key_pepper.as_bytes(),
+            &state.providers,
             unix_millis(),
             state.config.codex_test_loopback,
         )
@@ -270,7 +283,7 @@ async fn poll_codex_oauth_impl(
         &state.db,
         &state.http,
         session_token,
-        state.config.key_pepper.as_bytes(),
+        &state.providers,
         unix_millis(),
         CodexDevicePollScope {
             required_tenant: service.tenant_external_id.as_deref(),
@@ -325,6 +338,7 @@ async fn codex_oauth_response(
             let session_id = ready.session_id;
             let result = async {
                 require_service_tenant(&service, &ready.tenant_external_id)?;
+                let (recipe, _, _) = state.providers.device_recipe(CODEX_PROVIDER_DRIVER)?;
                 validate_provider_schema(
                     &state,
                     CODEX_PROVIDER_DRIVER,
@@ -370,9 +384,7 @@ async fn codex_oauth_response(
                                     driver: CODEX_PROVIDER_DRIVER.to_owned(),
                                     oauth_session_id: ready.session_id,
                                     oauth_driver: CODEX_OAUTH_DRIVER.to_owned(),
-                                    oauth_refresh_url: Some(
-                                        crate::oauth::codex_device::TOKEN_ENDPOINT.to_owned(),
-                                    ),
+                                    oauth_refresh_url: Some(recipe.token_endpoint.clone()),
                                     provider_config: None,
                                     credential: ready.credential,
                                 },
@@ -383,7 +395,7 @@ async fn codex_oauth_response(
                     None => {
                         state
                             .db
-                            .create_upstream_account(
+                            .create_device_account(
                                 CreateUpstreamAccountInput {
                                     tenant_external_id: ready.tenant_external_id,
                                     name: ready.account_name,
@@ -392,10 +404,9 @@ async fn codex_oauth_response(
                                     credential: ready.credential,
                                     oauth_session_id: Some(ready.session_id),
                                     oauth_driver: Some(CODEX_OAUTH_DRIVER.to_owned()),
-                                    oauth_refresh_url: Some(
-                                        crate::oauth::codex_device::TOKEN_ENDPOINT.to_owned(),
-                                    ),
+                                    oauth_refresh_url: Some(recipe.token_endpoint.clone()),
                                 },
+                                &state.providers,
                                 state.config.key_pepper.as_bytes(),
                             )
                             .await?
@@ -1065,6 +1076,22 @@ async fn refresh_managed_upstream_oauth_impl(
                 "this OAuth lifecycle does not support a private proxy".into(),
             ));
         }
+        // The existing generation CAS persists the grant together with a
+        // successful rotation; a failed exchange does not mutate the account.
+        let credential = if account.driver == crate::oauth::codex_device::PROVIDER_DRIVER
+            && crate::oauth::refresh_recipe::NativeRefreshProfile::Codex.supports_lifecycle(&driver)
+        {
+            crate::oauth::refresh_recipe::adopt_device_recipe(
+                &state.providers,
+                account_id,
+                &driver,
+                &refresh_url,
+                &credential,
+            )?
+            .unwrap_or(credential)
+        } else {
+            credential
+        };
         let transport_selection = if account.driver == crate::oauth::codex_device::PROVIDER_DRIVER
             || crate::oauth::authorization_code::supports_managed_transport(&credential)
         {

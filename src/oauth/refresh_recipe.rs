@@ -22,6 +22,75 @@ pub struct ManagedOAuthRefreshRecipe {
     pub scope: Option<String>,
     pub token_encoding: RefreshTokenEncoding,
     pub adapter_state_schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_login: Option<Box<DeviceLoginRecipe>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceLoginRecipe {
+    pub issuer: String,
+    pub user_code: String,
+    pub device_token: String,
+    pub verification_url: String,
+    pub redirect_uri: String,
+    pub jwks: String,
+    pub pending_statuses: Vec<u16>,
+    pub device_id_field: String,
+    pub user_code_field: String,
+    pub user_code_alias: String,
+    pub account_pointer: String,
+}
+
+impl DeviceLoginRecipe {
+    fn valid(&self, endpoint: &str) -> bool {
+        let Ok(token) = url::Url::parse(endpoint) else {
+            return false;
+        };
+        // Keep the native origin trust boundary, including browser destinations.
+        self.issuer == token.origin().ascii_serialization()
+            && [
+                &self.user_code,
+                &self.device_token,
+                &self.verification_url,
+                &self.redirect_uri,
+                &self.jwks,
+            ]
+            .into_iter()
+            .all(|value| {
+                url::Url::parse(value).is_ok_and(|url| {
+                    url.origin() == token.origin()
+                        && url.as_str() == value.as_str()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.query().is_none()
+                        && url.fragment().is_none()
+                })
+            })
+            && !self.pending_statuses.is_empty()
+            && self
+                .pending_statuses
+                .iter()
+                .all(|status| (400..500).contains(status))
+            && [
+                &self.device_id_field,
+                &self.user_code_field,
+                &self.user_code_alias,
+            ]
+            .into_iter()
+            .all(|field| {
+                !field.is_empty()
+                    && field.len() <= 64
+                    && field
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            && self.device_id_field != self.user_code_field
+            && self.device_id_field != self.user_code_alias
+            && self.account_pointer.starts_with('/')
+            && self.account_pointer.len() <= 512
+            && !self.account_pointer.chars().any(char::is_control)
+    }
 }
 
 fn deserialize_scope<'de, D: serde::Deserializer<'de>>(
@@ -48,7 +117,8 @@ pub(crate) struct RefreshRecipeBinding {
 }
 
 impl ManagedOAuthRefreshRecipe {
-    pub(crate) fn legacy_codex() -> Self {
+    #[cfg(test)]
+    pub(crate) fn codex_fixture() -> Self {
         Self {
             id: "codex-refresh-v1".into(),
             provider_id: super::codex_device::PROVIDER_DRIVER.into(),
@@ -58,6 +128,7 @@ impl ManagedOAuthRefreshRecipe {
             scope: Some("openid profile email".into()),
             token_encoding: RefreshTokenEncoding::Form,
             adapter_state_schema: super::managed::codex::NATIVE_ADAPTER_SCHEMA.into(),
+            device_login: None,
         }
     }
 
@@ -100,8 +171,16 @@ impl ManagedOAuthRefreshRecipe {
             self.token_endpoint == profile.endpoint()
                 && self.adapter_state_schema == profile.schema()
                 && match profile {
-                    NativeRefreshProfile::Codex => self.scope.as_deref().is_some_and(plain),
-                    NativeRefreshProfile::Kimi => self.scope.is_none(),
+                    NativeRefreshProfile::Codex => {
+                        self.scope.as_deref().is_some_and(plain)
+                            && self
+                                .device_login
+                                .as_ref()
+                                .is_none_or(|login| login.valid(&self.token_endpoint))
+                    }
+                    NativeRefreshProfile::Kimi => {
+                        self.scope.is_none() && self.device_login.is_none()
+                    }
                 }
         });
         if !identifier(&self.id)
@@ -195,6 +274,35 @@ pub(crate) fn binding(
                 .map_err(|_| AppError::Conflict("invalid OAuth refresh package binding".into()))
         })
         .transpose()
+}
+
+/// Adopt only unbound credentials. Existing grants are never retargeted,
+/// including when an operator upgrades or uninstalls the device package.
+pub(crate) fn adopt_device_recipe(
+    catalog: &crate::provider::ProviderCatalog,
+    account_id: Uuid,
+    lifecycle: &str,
+    refresh_url: &str,
+    credential: &crate::provider::UpstreamCredential,
+) -> Result<Option<crate::provider::UpstreamCredential>, AppError> {
+    if binding(credential.adapter_state())?.is_some() {
+        return Ok(None);
+    }
+    let (recipe, package, digest) = catalog.device_recipe(super::codex_device::PROVIDER_DRIVER)?;
+    with_verified_binding(
+        catalog,
+        NativeRefreshProfile::Codex,
+        &recipe.provider_id,
+        lifecycle,
+        refresh_url,
+        credential,
+        &RefreshRecipeBinding {
+            account_id,
+            package_id: package.to_owned(),
+            package_digest: digest.to_owned(),
+            recipe_id: recipe.id.clone(),
+        },
+    )
 }
 
 /// Prepare a replacement of the existing native credential, with only its
@@ -349,8 +457,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn device_recipe_rejects_redirects_and_ambiguous_poll_fields() {
+        let mut catalog = ProviderCatalog::builtins();
+        catalog.install_device_fixture();
+        let (recipe, _, _) = catalog.device_recipe("openai-codex").unwrap();
+        let mut changed = recipe.clone();
+        let login = changed.device_login.as_mut().unwrap();
+        for invalid in [
+            "https://other.invalid/device",
+            "https://user@auth.openai.com/device",
+            "https://auth.openai.com/device?redirect=foreign",
+        ] {
+            login.verification_url = invalid.into();
+            assert!(!login.valid(&changed.token_endpoint));
+        }
+        login.verification_url = recipe
+            .device_login
+            .as_ref()
+            .unwrap()
+            .verification_url
+            .clone();
+        login.device_id_field.clone_from(&login.user_code_field);
+        assert!(changed.validate().is_err());
+    }
+
+    #[test]
     fn closed_form_recipe_rejects_templates_headers_and_other_protocols() {
-        let valid = ManagedOAuthRefreshRecipe::legacy_codex();
+        let valid = ManagedOAuthRefreshRecipe::codex_fixture();
         valid.validate().unwrap();
         for key in ["headers", "body_template", "client_secret", "pkce"] {
             let mut value = serde_json::to_value(&valid).unwrap();
@@ -441,5 +574,23 @@ mod tests {
             state.as_object_mut().unwrap().remove("refresh_binding");
         }
         assert!(resolve(&credential).unwrap().is_none());
+        let adopt = |catalog: &ProviderCatalog, credential: &UpstreamCredential| {
+            adopt_device_recipe(
+                catalog,
+                account_id,
+                "openai_codex_device",
+                super::super::managed::codex::TOKEN_ENDPOINT,
+                credential,
+            )
+        };
+        assert!(adopt(&catalog, &credential).is_err());
+        let mut approved = catalog.clone();
+        approved.install_device_fixture();
+        let migrated = adopt(&approved, &credential).unwrap().unwrap();
+        let pin = binding(migrated.adapter_state()).unwrap().unwrap();
+        assert_eq!(pin.account_id, account_id);
+        assert!(binding(credential.adapter_state()).unwrap().is_none());
+        assert!(adopt(&approved, &migrated).unwrap().is_none());
+        assert!(resolve(&migrated).is_err());
     }
 }
