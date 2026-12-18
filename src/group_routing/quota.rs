@@ -9,6 +9,26 @@ use crate::{
     upstream_quota::observations::RoutingQuotaObservation,
 };
 
+/// Apply the soft account guard last, including for the session fast path,
+/// before either selecting the reservation owner or publishing route ranks.
+pub(super) fn apply_preferences(
+    input: &GroupRoutingInput,
+    plan: &mut [crate::plugin::routing::GroupRoutingExecutionDirective],
+    preferred: Option<&str>,
+    deferred: &std::collections::BTreeSet<String>,
+) {
+    if let Some(preferred) = preferred {
+        plan.sort_by_key(|item| item.directive.account_id != preferred);
+    }
+    if !deferred.is_empty() {
+        crate::upstream_quota::observations::defer_exhausted(plan, |item| {
+            let candidate = planned_candidate(input, &item.directive)?;
+            (candidate.health == GroupRoutingHealth::Healthy)
+                .then(|| deferred.contains(&candidate.account_id))
+        });
+    }
+}
+
 /// Account-wide evidence remains applicable when a session preference would
 /// otherwise bypass the guest, including partially observed allocation groups.
 pub(super) fn deferred_accounts(
@@ -186,6 +206,27 @@ mod tests {
             );
         }
         exhausted.windows[0].id = "total:account:summary".into();
+        observations.insert((account, 7), exhausted.clone());
+        let deferred = deferred_accounts(&new_scope, &inputs, &observations, 1000);
+        let input = GroupRoutingInput {
+            tenant_id: Uuid::nil().to_string(),
+            seed: 0,
+            remaining_deadline_ms: 500,
+            config: serde_json::json!({}),
+            candidates: inputs.clone(),
+            quota_context: None,
+            allocation_context: None,
+        };
+        let preferred = account.to_string();
+        let mut plan = allocation::session_plan(&input, &preferred);
+        apply_preferences(&input, &mut plan.candidates, Some(&preferred), &deferred);
+        assert_eq!(
+            plan.candidates[0].directive.account_id,
+            inputs[1].account_id
+        );
+        let expired = deferred_accounts(&new_scope, &inputs, &observations, 1100);
+        apply_preferences(&input, &mut plan.candidates, Some(&preferred), &expired);
+        assert_eq!(plan.candidates[0].directive.account_id, preferred);
         for variant in 0..7 {
             let mut changed = exhausted.clone();
             match variant {

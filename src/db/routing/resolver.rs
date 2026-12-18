@@ -19,7 +19,8 @@ const ACCOUNT_QUOTA_JOIN: &str = "LEFT JOIN upstream_quota_observations allowanc
     AND allowance.credential_generation=a.credential_generation
     AND allowance.config_revision=a.updated_at
     AND allowance.observed_at<=$6 AND allowance.valid_until>$6
-    AND allowance.observation_json LIKE '%:account:%'";
+    AND allowance.observation_json LIKE '%:account:%'
+    AND allowance.observation_json LIKE '%\"exhausted\"%true%'";
 
 struct SnapshotPolicy {
     recovery_probe: bool,
@@ -432,8 +433,10 @@ impl Database {
             ));
         }
         let mut candidates = BTreeMap::<(Uuid, Uuid), RoutingCandidate>::new();
+        let mut account_quota = BTreeMap::new();
+        let snapshot_now = unix_millis();
         for row in rows {
-            let candidate = RoutingCandidate::from_row(row)?;
+            let candidate = RoutingCandidate::from_row(row, &mut account_quota, snapshot_now)?;
             if !recovery_probe && candidate.probe_rank == 2 {
                 continue;
             }
@@ -883,7 +886,11 @@ struct RoutingCandidate {
 }
 
 impl RoutingCandidate {
-    fn from_row(row: AnyRow) -> Result<Self, AppError> {
+    fn from_row(
+        row: AnyRow,
+        account_quota: &mut BTreeMap<Uuid, bool>,
+        now: i64,
+    ) -> Result<Self, AppError> {
         let scheduling_weight: i64 = row.try_get("scheduling_weight")?;
         if !(1..=1_000_000).contains(&scheduling_weight) {
             return Err(AppError::internal("resolver_from_row_1"));
@@ -896,21 +903,26 @@ impl RoutingCandidate {
         let driver: String = row.try_get("driver")?;
         let transport_revision = row.try_get("transport_revision")?;
         let credential_generation = row.try_get("credential_generation")?;
-        let account_exhausted =
-            row.try_get::<Option<String>, _>("account_quota")?
-                .and_then(|json| {
-                    serde_json::from_str::<
-                        crate::upstream_quota::observations::RoutingQuotaObservation,
-                    >(&json)
-                    .ok()
-                })
-                .is_some_and(|value| {
+        // The SQL predicates only prune irrelevant payloads. A typed,
+        // generation-fenced observation is still required for a demotion.
+        // The same account can occur on multiple authorized routes.
+        let account_exhausted = if let Some(value) = account_quota.get(&account_id) {
+            *value
+        } else if let Some(json) = row.try_get::<Option<String>, _>("account_quota")? {
+            use crate::upstream_quota::observations::RoutingQuotaObservation;
+            let exhausted =
+                serde_json::from_str::<RoutingQuotaObservation>(&json).is_ok_and(|value| {
                     value.account_id == account_id
                         && value.provider == driver
                         && value.generation == credential_generation
                         && value.config_revision == transport_revision
-                        && value.account_exhausted(unix_millis())
+                        && value.account_exhausted(now)
                 });
+            account_quota.insert(account_id, exhausted);
+            exhausted
+        } else {
+            false
+        };
         Ok(Self {
             route_id: parse_uuid(row.try_get("route_id")?)?,
             account_id,
