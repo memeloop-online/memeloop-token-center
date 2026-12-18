@@ -404,9 +404,17 @@ Then('连续事件期间会话计数有界前进且活跃筛选移除已完成�
   );
   const responses = await Promise.all(observation.liveRequests);
   assert.deepEqual(responses.map((response) => response.status).sort(), [200, 200, 429, 429]);
+  const responseIds = responses.map(response => {
+    const id = response.headers.get('x-mtc-request-id');
+    assert.ok(id, 'each session response must identify its request');
+    return id;
+  });
   const sessionReadyRequests = observation.sessionReadyRequests;
   assert.ok(sessionReadyRequests, 'session-ready request observation must cover the live calls');
-  const ready = await sessionReadyRequests;
+  const ready = await sessionReadyRequests.catch(reason => {
+    throw new Error(`session responses in turn order: ${responseIds.join(', ')}; ${String(reason)}`, { cause: reason });
+  });
+  assert.deepEqual(ready.requestIds, new Set(responseIds), 'session-ready events must cover the exact four HTTP responses');
   recordSessionRefresh(observation, 'ready');
   assert.equal(
     ready.requestIds.size,
