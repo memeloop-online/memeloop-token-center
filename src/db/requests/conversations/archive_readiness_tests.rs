@@ -5680,6 +5680,14 @@ async fn exact_request_archive_case(
                 "CREATE SEQUENCE rollup_subtractions",
                 "CREATE FUNCTION contend_on_first_subtraction() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN
+                     IF NOT EXISTS (
+                         SELECT 1 FROM conversation_projection_outbox p
+                         JOIN request_stats_facts f ON f.request_id=p.request_id
+                         WHERE p.key_id=OLD.key_id AND p.tenant_id=OLD.tenant_id
+                           AND p.projected_at IS NOT NULL AND f.session_id<>OLD.session_id
+                     ) THEN
+                         RAISE EXCEPTION 'shared subtraction preceded archive acknowledgement';
+                     END IF;
                      IF nextval('rollup_subtractions') = 1 THEN
                          LOCK TABLE rollup_lock_probe IN ACCESS EXCLUSIVE MODE NOWAIT;
                      END IF;

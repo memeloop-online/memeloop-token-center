@@ -91,6 +91,7 @@ async fn postgres_rich_event_parent_preparation_does_not_hold_global_cursor() {
             fixture.key.key_id,
             true,
             (false, false),
+            None,
         )
         .await
         .unwrap();
