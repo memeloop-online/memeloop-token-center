@@ -22,6 +22,14 @@ pub(crate) struct WebSocketControl {
 
 impl WebSocketControl {
     fn valid(&self) -> bool {
+        // The Responses sanitizer intentionally drops opaque provider metadata.
+        // A signed acknowledgement must be deliverable through that boundary.
+        if [&self.accepted, &self.failed].iter().any(|name| {
+            name.strip_prefix("response.")
+                .is_none_or(|suffix| suffix.is_empty())
+        }) {
+            return false;
+        }
         let events = [&self.request, &self.accepted, &self.failed];
         events.iter().enumerate().all(|(i, name)| {
             !events[..i].contains(name)
@@ -119,10 +127,12 @@ mod tests {
         rule.control = Some(WebSocketControl {
             request: "task.stop".into(),
             mode: "discard".into(),
-            accepted: "task.stopped".into(),
-            failed: "task.rejected".into(),
+            accepted: "response.task.stopped".into(),
+            failed: "response.task.rejected".into(),
         });
         assert!(rule.compile("openai-codex").is_ok());
+        rule.control.as_mut().unwrap().failed = "task.rejected".into();
+        assert!(rule.compile("openai-codex").is_err());
         rule.control.as_mut().unwrap().failed = "response.completed".into();
         assert!(rule.compile("openai-codex").is_err());
         rule.control = None;

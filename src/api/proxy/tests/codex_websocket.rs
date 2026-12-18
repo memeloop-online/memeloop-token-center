@@ -630,7 +630,7 @@ async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
         );
         socket
             .send(Message::Text(
-                json!({"type":"custom.receipt","response_id":"resp-cancel"})
+                json!({"type":"response.custom.receipt","response_id":"resp-cancel"})
                     .to_string()
                     .into(),
             ))
@@ -664,7 +664,7 @@ async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
         ),
         (
             json!({"type":"custom.control","response_id":"resp-cancel","extra":42}),
-            "custom.receipt",
+            "response.custom.receipt",
         ),
     ] {
         client

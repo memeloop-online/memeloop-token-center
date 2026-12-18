@@ -280,8 +280,8 @@
                   "properties": {
                     "request": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
                     "mode": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
-                    "accepted": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
-                    "failed": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" }
+                    "accepted": { "type": "string", "pattern": "^response[.][a-z0-9_.]{1,55}$" },
+                    "failed": { "type": "string", "pattern": "^response[.][a-z0-9_.]{1,55}$" }
                   }
                 }
               }
