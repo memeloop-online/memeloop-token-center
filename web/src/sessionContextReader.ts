@@ -171,7 +171,7 @@ export function createSessionContextLoader(sessionId: string, credential: string
     async response(requestId, signal) {
       const page = validateContextPage(await bounded(signal, () => apiRead<unknown>(
         queryPath(path(requestId, false), { response_only: 'true' }), credential,
-        { signal, totalTimeoutMilliseconds: 15_000 },
+        { signal },
       )), sessionId, requestId);
       if (!page.response) throw invalid();
       return page.response;
@@ -179,13 +179,13 @@ export function createSessionContextLoader(sessionId: string, credential: string
     async page(requestId, continuation, details, signal) {
       const response = await bounded(signal, () => apiRead<unknown>(queryPath(path(requestId, false), {
         ...(continuation ? { cursor: continuation } : {}), details: String(details),
-      }), credential, { signal, totalTimeoutMilliseconds: 15_000 }));
+      }), credential, { signal }));
       return validateContextPage(response, sessionId, requestId);
     },
     async content(requestId, continuation, signal) {
       return bounded(signal, async () => validateContextChunk(await apiRead<unknown>(
         queryPath(path(requestId, true), { cursor: continuation }), credential,
-        { signal, totalTimeoutMilliseconds: 15_000 },
+        { signal },
       )));
     },
     async dialogue(requestId, signal) {
@@ -193,7 +193,7 @@ export function createSessionContextLoader(sessionId: string, credential: string
       const target = base.replace(/\/context(?=\?|\/|$)/, '/dialogue');
       if (target === base) throw invalid();
       return bounded(signal, async () => validateSessionDialogue(await apiRead<unknown>(
-        target, credential, { signal, totalTimeoutMilliseconds: 15_000 },
+        target, credential, { signal },
       ), sessionId, requestId));
     },
   };

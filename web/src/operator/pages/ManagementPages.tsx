@@ -1222,11 +1222,8 @@ function ExactCredentialCombobox({ token, tenant, credentials, value, onChange, 
     const queryParameters = new URLSearchParams({ tenant_external_id: tenant, key_id: keyId, limit: '1' });
     setSearch({ query: keyId, loading: true, error: '', resultId: '' });
     void apiRead<KeyView[]>(`/internal/v1/keys?${queryParameters}`, token, {
-      // Exact lookup has no hidden automatic retry. The explicit bound is
-      // configurable per read, query/scope changes cancel it, and a visible
-      // retry remains under operator control.
+      // An exact lookup retries on operator action.
       attempts: 1,
-      attemptTimeoutMilliseconds: 15_000,
       signal: controller.signal,
     }).then((matches) => {
       if (controller.signal.aborted || currentSequence !== sequence.current
