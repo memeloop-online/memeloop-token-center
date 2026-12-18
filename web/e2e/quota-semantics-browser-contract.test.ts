@@ -57,6 +57,18 @@ test('failed quota refresh labels retained zeroes as historical and hides unobse
     await choice.selectOption('');
     await page.waitForFunction(() => document.querySelector('[data-case="kimi-choice"] .quota-summary')?.textContent?.includes('10% used'));
 
+    const longWindows = page.locator('[data-case="kimi-long-windows"]');
+    assert.match(await longWindows.locator('.quota-summary').innerText(), /Kimi Coding usage · Total limit · 30% used/);
+    assert.equal(await longWindows.locator('.quota-summary-reset').count(), 0, 'a total window has no inferred reset');
+    for (const period of ['Total limit', 'Calendar month limit']) {
+      const window = longWindows.locator('.upstream-quota-window').filter({ hasText: period });
+      assert.equal(await window.locator('.upstream-quota-window-reset').innerText(), 'Reset time unknown');
+    }
+    assert.match(await longWindows.innerText(), /Weekly limit/);
+    assert.match(await longWindows.innerText(), /5-hour limit/);
+    assert.doesNotMatch(await longWindows.innerText(), /30-day|Estimated reset/);
+    assert.match(await page.locator('[data-case="kimi-exhausted"] .quota-summary').innerText(), /5-hour limit · 100% used/, 'an exhausted window leads the overview');
+
     const summary = page.locator('[data-case="summary"]');
     assert.match(await summary.innerText(), /Codex usage · 5-hour limit · 51% used/);
     assert.equal(await summary.getByRole('meter').getAttribute('aria-valuenow'), '51');

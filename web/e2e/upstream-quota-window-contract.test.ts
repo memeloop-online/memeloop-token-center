@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { quotaCreditPresentation } from '../src/operator/upstreamQuota.js';
 import { formatCountdown } from '../src/format.js';
-import { UPSTREAM_QUOTA_BATCH_TIMEOUT_MILLIS, UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, quotaEffectiveSnapshot, quotaHighestUsageWindow, quotaSummaryWindow, quotaObservationState, quotaRefreshDiagnostic, quotaRemaining, quotaResetCreditExpiry, quotaSummaryPresentation, quotaUnitMessage, quotaUsedPercent, quotaWindowPresentation, upstreamQuotaBatchPath, upstreamQuotaPath, type UpstreamQuotaSnapshot } from '../src/operator/upstreamQuota.js';
+import { UPSTREAM_QUOTA_BATCH_TIMEOUT_MILLIS, UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, quotaEffectiveSnapshot, quotaHighestUsageWindow, quotaSummaryWindow, quotaObservationState, quotaRefreshDiagnostic, quotaRemaining, quotaResetCreditExpiry, quotaSummaryPresentation, quotaUnitMessage, quotaUsedPercent, quotaWindowExhausted, quotaWindowPresentation, upstreamQuotaBatchPath, upstreamQuotaPath, type UpstreamQuotaSnapshot } from '../src/operator/upstreamQuota.js';
 
 test('quota URL requires and preserves explicit account and tenant identity', () => {
   assert.equal(UPSTREAM_QUOTA_READ_TIMEOUT_MILLIS, 85_000, 'operator deadline preserves ten seconds beyond the server read budget');
@@ -99,6 +99,23 @@ test('Kimi weekly usage is named semantically while unknown limit cadence is not
   assert.equal(quotaWindowPresentation('other-provider', { ...window, id: 'summary', label: 'summary' }).periodKey, 'quota.periodSupplier');
 });
 
+test('Kimi total and calendar-month windows keep explicit semantics without inventing a reset or 30-day period', () => {
+  const window: UpstreamQuotaSnapshot['windows'][number] = { id: 'limit-0', label: 'limit-0', used_percent: null, used: null, remaining: null, limit: null, unit: null, reset_at: null, period_seconds: null, source: 'kimi_usage', reset_is_estimated: false, allowed: null, limit_reached: null };
+  for (const [id, label, periodKey] of [
+    ['total:limit-0', 'Total', 'quota.periodTotal'],
+    ['calendar_month:limit-1', 'Monthly', 'quota.periodCalendarMonth'],
+  ] as const) {
+    const semantic = { ...window, id, label };
+    assert.deepEqual(quotaWindowPresentation('kimi-oauth', semantic), {
+      scopeKey: 'quota.scopeKimi', periodKey, supplierLabel: null, qualifier: null,
+    });
+    assert.equal(semantic.period_seconds, null);
+    assert.equal(semantic.reset_at, null, 'the semantic window has no inferred reset date');
+  }
+  assert.equal(quotaWindowPresentation('kimi-oauth', { ...window, id: 'summary', label: 'summary' }).periodKey, 'quota.periodWeekly');
+  assert.equal(quotaWindowPresentation('kimi-oauth', { ...window, period_seconds: 18_000 }).periodKey, 'quota.periodFiveHour');
+});
+
 test('quota observation state does not confuse a failed refresh or expired snapshot with current data', () => {
   const snapshot: UpstreamQuotaSnapshot = {
     contract_version: 'upstream_quota_v1', upstream_account_id: 'account', tenant_external_id: 'tenant', provider: 'openai-codex',
@@ -184,4 +201,37 @@ test('Kimi summary defaults to a real weekly window and honors only existing dis
   assert.equal(quotaSummaryWindow({ ...snapshot, provider: 'openai-codex' })?.id, 'limit-0');
   const unknown = { ...snapshot, windows: [window, { ...window, id: 'summary', period_seconds: 604_800, used_percent: null, remaining: null }] };
   assert.equal(quotaUsedPercent(quotaSummaryWindow(unknown)!), null, 'unknown weekly use must not become a known short window');
+});
+
+test('Kimi summary prioritizes explicit exhaustion, preference, total or calendar month, then weekly and existing fallback', () => {
+  const window: UpstreamQuotaSnapshot['windows'][number] = { id: 'limit-0', label: 'limit-0', used_percent: 80, used: 80, remaining: 20, limit: 100, unit: null, reset_at: null, period_seconds: 18_000, source: 'kimi_usage', reset_is_estimated: false, allowed: null, limit_reached: null };
+  const total = { ...window, id: 'total:limit-1', label: 'Total', used_percent: 30, used: 30, remaining: 70, period_seconds: null };
+  const calendar = { ...window, id: 'calendar_month:limit-2', label: 'Monthly', used_percent: 40, used: 40, remaining: 60, period_seconds: null };
+  const weekly = { ...window, id: 'summary', label: 'summary', used_percent: 10, used: 10, remaining: 90, period_seconds: null };
+  const snapshot = { provider: 'kimi-oauth', windows: [window, weekly, calendar, total] } as UpstreamQuotaSnapshot;
+  assert.equal(quotaSummaryWindow(snapshot)?.id, calendar.id, 'total and calendar-month windows share one supplier-ordered tier');
+  assert.equal(quotaSummaryWindow(snapshot, window.id)?.id, window.id);
+  assert.equal(quotaSummaryWindow({ ...snapshot, windows: [window, weekly, total] })?.id, total.id);
+  assert.equal(quotaSummaryWindow({ ...snapshot, windows: [window, weekly] })?.id, weekly.id, 'legacy summary remains weekly with a null duration');
+  assert.equal(quotaSummaryWindow({ ...snapshot, windows: [window] })?.id, window.id);
+
+  const exhausted = { ...window, id: 'limit-exhausted', used_percent: 100, used: 100, remaining: 0 };
+  assert.equal(quotaSummaryWindow({ ...snapshot, windows: [total, exhausted, weekly] }, total.id)?.id, exhausted.id, 'explicit exhaustion overrides a user preference');
+  assert.equal(quotaSummaryWindow({ ...snapshot, windows: [total, { ...exhausted, used_percent: null, used: null, remaining: null, limit_reached: true }] })?.id, exhausted.id);
+  assert.equal(quotaSummaryWindow({ ...snapshot, provider: 'openai-codex', windows: [weekly, window] }, weekly.id)?.id, weekly.id, 'other providers retain their existing preference and fallback');
+});
+
+test('Kimi exhaustion requires explicit evidence and a missing total implies neither exhaustion nor availability', () => {
+  const window: UpstreamQuotaSnapshot['windows'][number] = { id: 'limit-0', label: 'limit-0', used_percent: null, used: null, remaining: 0, limit: null, unit: null, reset_at: null, period_seconds: 18_000, source: 'kimi_usage', reset_is_estimated: false, allowed: null, limit_reached: null };
+  assert.equal(quotaWindowExhausted(window), false);
+  assert.equal(quotaWindowExhausted({ ...window, used_percent: 100 }), false, 'a percentage without its total is not amount-based exhaustion evidence');
+  assert.equal(quotaWindowExhausted({ ...window, allowed: false }), false, 'not allowed is distinct from exhausted');
+  assert.equal(quotaWindowExhausted({ ...window, limit_reached: true }), true, 'an explicit supplier flag does not require a total');
+  assert.equal(quotaWindowExhausted({ ...window, limit: 100 }), true);
+  assert.equal(quotaWindowExhausted({ ...window, remaining: null, used: 100, limit: 100 }), true);
+  assert.equal(quotaWindowExhausted({ ...window, remaining: null, used_percent: 100, limit: 100 }), true);
+  assert.equal(quotaWindowExhausted({ ...window, remaining: 1, limit: 100 }), false, 'this still does not assert request availability');
+  assert.equal(quotaUsedPercent(window), null);
+  assert.equal(quotaRemaining(window), null);
+  assert.equal(window.allowed, null);
 });

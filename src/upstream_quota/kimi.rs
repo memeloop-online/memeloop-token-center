@@ -133,7 +133,7 @@ mod tests {
             "quota_windows":{
                 "summary":"usage", "windows":"limits", "detail":"detail",
                 "summary_seconds":604800, "duration_unit_seconds":60,
-                "total_labels":["total"], "calendar_month_labels":["monthly"]
+                "total_labels":["total","total usage","总使用量"], "calendar_month_labels":["monthly"]
             }
         });
         let compile = |value: &Value| {
@@ -142,6 +142,18 @@ mod tests {
                 .compile()
         };
         let mapping = compile(&profile).unwrap().quota_windows.unwrap();
+        for name in ["总使用量", "Total Usage"] {
+            let rows = mapping
+                .decode(
+                    &json!({"usage":{"name":name,"limit":100,"remaining":0}}),
+                    0,
+                    "kimi_usage",
+                )
+                .unwrap();
+            assert_eq!(rows[0].id, "total:summary");
+            assert_eq!(rows[0].period_seconds, None);
+            assert_eq!(rows[0].limit_reached, Some(true));
+        }
         let rows = mapping
             .decode(
                 &json!({
