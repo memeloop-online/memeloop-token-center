@@ -659,6 +659,8 @@ async fn prepare_inner(
                 health,
             });
         }
+        let deferred =
+            quota::deferred_accounts(&members, &inputs, &quota_observations, quota_now_ms);
         let mut input = GroupRoutingInput {
             tenant_id: tenant_id.to_string(),
             seed,
@@ -714,7 +716,12 @@ async fn prepare_inner(
                         request_id,
                         selection_seed,
                         &input,
-                        preference.as_ref(),
+                        preference.as_ref().filter(|snapshot| {
+                            !snapshot
+                                .account
+                                .as_ref()
+                                .is_some_and(|(id, _)| deferred.contains(id))
+                        }),
                     )
                     .await?;
                     read_phase.finish("returned");
@@ -757,6 +764,16 @@ async fn prepare_inner(
                     .await?
                 };
                 sort_execution_candidates(selection_seed, &mut plan.candidates);
+                if !deferred.is_empty() {
+                    crate::upstream_quota::observations::defer_exhausted(
+                        &mut plan.candidates,
+                        |item| {
+                            let candidate = planned_candidate(&input, &item.directive)?;
+                            (candidate.health == GroupRoutingHealth::Healthy)
+                                .then(|| deferred.contains(&candidate.account_id))
+                        },
+                    );
+                }
                 if let Some(reservation) = reservation {
                     if let Some(preferred) = &reservation.preferred {
                         plan.candidates

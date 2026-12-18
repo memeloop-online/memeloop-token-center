@@ -41,6 +41,7 @@ pub(crate) struct QuotaWindows {
     pub(crate) detail: String,
     pub(crate) summary_seconds: i64,
     pub(crate) duration_unit_seconds: i64,
+    pub(crate) account_wide_totals: bool,
     pub(crate) total_labels: Vec<String>,
     pub(crate) calendar_month_labels: Vec<String>,
 }

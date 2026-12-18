@@ -12,6 +12,7 @@ static LEGACY: std::sync::LazyLock<QuotaWindows> = std::sync::LazyLock::new(|| Q
     detail: "detail".into(),
     summary_seconds: 604_800,
     duration_unit_seconds: 60,
+    account_wide_totals: false,
     total_labels: vec![],
     calendar_month_labels: vec![],
 });
@@ -132,7 +133,7 @@ mod tests {
             "method":"post", "decision":"forward", "path":"host", "headers":{},
             "quota_windows":{
                 "summary":"usage", "windows":"limits", "detail":"detail",
-                "summary_seconds":604800, "duration_unit_seconds":60,
+                "summary_seconds":604800, "duration_unit_seconds":60, "account_wide_totals":true,
                 "total_labels":["total","total usage","总使用量"], "calendar_month_labels":["monthly"]
             }
         });
@@ -142,6 +143,14 @@ mod tests {
                 .compile()
         };
         let mapping = compile(&profile).unwrap().quota_windows.unwrap();
+        let scoped = mapping
+            .decode(
+                &json!({"limits":[{"name":"total","scope":"separate-model","remaining":0}]}),
+                0,
+                "kimi_usage",
+            )
+            .unwrap();
+        assert_eq!(scoped[0].id, "total:limit-0");
         for name in ["总使用量", "Total Usage"] {
             let rows = mapping
                 .decode(
@@ -150,7 +159,7 @@ mod tests {
                     "kimi_usage",
                 )
                 .unwrap();
-            assert_eq!(rows[0].id, "total:summary");
+            assert_eq!(rows[0].id, "total:account:summary");
             assert_eq!(rows[0].period_seconds, None);
             assert_eq!(rows[0].limit_reached, Some(true));
         }
@@ -171,11 +180,11 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].period_seconds, Some(18000));
-        assert_eq!(rows[1].id, "total:limit-1");
+        assert_eq!(rows[1].id, "total:account:limit-1");
         assert_eq!(rows[1].remaining, Some(0.0));
         assert_eq!(rows[1].limit_reached, Some(true));
         assert_eq!(rows[1].reset_at, None);
-        assert_eq!(rows[2].id, "calendar_month:limit-2");
+        assert_eq!(rows[2].id, "calendar_month:account:limit-2");
         assert_eq!(rows[2].reset_at, Some(1_835_481_600_000));
         assert!(
             rows[1..=2]
@@ -191,7 +200,7 @@ mod tests {
                 "kimi_usage",
             )
             .unwrap();
-        assert_eq!(rows[0].id, "calendar_month:summary");
+        assert_eq!(rows[0].id, "calendar_month:account:summary");
         assert_eq!(rows[0].reset_at, None);
         assert_eq!(rows[0].period_seconds, None);
         profile["provider_id"] = json!("openai-codex");

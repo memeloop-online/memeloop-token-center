@@ -278,13 +278,14 @@
             "quota_windows": {
               "description": "Direct amount-window fields and exact labels. Defaults apply only to omitted metadata.",
               "type": "object", "additionalProperties": false,
-              "required": ["summary", "windows", "detail", "summary_seconds", "duration_unit_seconds", "total_labels", "calendar_month_labels"],
+              "required": ["summary", "windows", "detail", "summary_seconds", "duration_unit_seconds", "account_wide_totals", "total_labels", "calendar_month_labels"],
               "properties": {
                 "summary": { "type": "string", "pattern": "^[a-zA-Z0-9_]+$" },
                 "windows": { "type": "string", "pattern": "^[a-zA-Z0-9_]+$" },
                 "detail": { "type": "string", "pattern": "^[a-zA-Z0-9_]+$" },
                 "summary_seconds": { "type": "integer", "minimum": 1 },
                 "duration_unit_seconds": { "type": "integer", "minimum": 1 },
+                "account_wide_totals": { "type": "boolean" },
                 "total_labels": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
                 "calendar_month_labels": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } }
               }

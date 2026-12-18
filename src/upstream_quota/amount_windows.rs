@@ -121,13 +121,30 @@ impl QuotaWindows {
             "WEEK" | "WEEKS" => Some(604800),
             _ => None,
         };
+        // A distinct scope is not proof of an account-wide allowance.
+        let scope = if self.account_wide_totals
+            && [item, detail]
+                .iter()
+                .filter_map(|value| value.get("scope"))
+                .all(|value| {
+                    value.as_str().is_some_and(|scope| {
+                        self.total_labels
+                            .iter()
+                            .chain(&self.calendar_month_labels)
+                            .any(|label| scope.trim().eq_ignore_ascii_case(label))
+                    })
+                }) {
+            "account:"
+        } else {
+            ""
+        };
         let period_seconds = if matches!(unit, "MONTH" | "MONTHS") && duration == Some(1)
             || raw_duration.is_none() && raw_unit.is_none() && matches(&self.calendar_month_labels)
         {
-            id = format!("calendar_month:{id}");
+            id = format!("calendar_month:{scope}{id}");
             None
         } else if raw_duration.is_none() && raw_unit.is_none() && matches(&self.total_labels) {
-            id = format!("total:{id}");
+            id = format!("total:{scope}{id}");
             None
         } else if id == "summary" && raw_duration.is_none() && raw_unit.is_none() {
             Some(self.summary_seconds)
