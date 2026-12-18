@@ -5,8 +5,10 @@ use crate::{
     plugin::provider_forward::{ForwardRequest, WebSocketControl, WebSocketPlan},
     provider::ResolvedUpstream,
 };
+use futures_util::{StreamExt, future::BoxFuture, stream::SplitSink};
 use serde_json::Value;
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -70,6 +72,32 @@ pub(in crate::api) struct Command {
     pub(in crate::api) payload: bytes::Bytes,
     pub(in crate::api) tracked: Option<String>,
     pub(in crate::api) _memory: Option<Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
+}
+
+type Writer = SplitSink<Socket, Message>;
+
+enum ControlWrite {
+    Ready(Writer),
+    Sending(BoxFuture<'static, std::io::Result<Writer>>),
+}
+
+impl ControlWrite {
+    fn start(mut writer: Writer, command: Command) -> Self {
+        Self::Sending(Box::pin(async move {
+            let _permit = command._memory;
+            upstream::send(&mut writer, command.payload)
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(writer)
+        }))
+    }
+
+    async fn finish(&mut self) -> std::io::Result<Writer> {
+        match self {
+            Self::Sending(write) => write.await,
+            Self::Ready(_) => std::future::pending().await,
+        }
+    }
 }
 
 const MISSING: &str = "previous_response_not_found";
@@ -356,11 +384,21 @@ impl Turn {
             control: identity.protocol.as_ref().and_then(|p| p.control.clone()),
         });
         let turn = self.clone();
+        let (writer, reader) = socket.split();
         let stream = futures_util::stream::try_unfold(
-            Some((socket, identity, turn, controls, None::<String>, false)),
+            Some((
+                reader,
+                ControlWrite::Ready(writer),
+                identity,
+                turn,
+                controls,
+                None::<String>,
+                false,
+            )),
             |state| async move {
                 let Some((
-                    mut socket,
+                    mut reader,
+                    mut writer,
                     identity,
                     mut turn,
                     mut controls,
@@ -376,11 +414,13 @@ impl Turn {
                     tokio::select! {
                         biased;
                         _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
-                        Some(command) = controls.recv() => {
-                            if command.tracked.is_some() { awaiting = command.tracked; }
-                            upstream::send(&mut socket, command.payload).await.map_err(std::io::Error::other)?;
+                        sent = writer.finish() => writer = ControlWrite::Ready(sent?),
+                        event = upstream::read(&mut reader) => break event?,
+                        Some(mut command) = controls.recv(), if matches!(writer, ControlWrite::Ready(_)) => {
+                            let ControlWrite::Ready(sink) = writer else { unreachable!() };
+                            if command.tracked.is_some() { awaiting = command.tracked.take(); }
+                            writer = ControlWrite::start(sink, command);
                         }
-                        event = upstream::read(&mut socket) => break event?,
                     }
                 };
                 if matches!(
@@ -420,8 +460,12 @@ impl Turn {
                     let _ = turn.failure.set((400, MISSING));
                 }
                 let next = if turn.observe(&event) {
+                    // Never reuse a connection with a partially flushed frame.
+                    // Dropping its pending write cannot delay terminal delivery.
                     if !rejected
                         && event["type"] == "response.completed"
+                        && let ControlWrite::Ready(writer) = writer
+                        && let Ok(socket) = writer.reunite(reader)
                         && let Some(id) = event
                             .pointer("/response/id")
                             .and_then(Value::as_str)
@@ -437,7 +481,7 @@ impl Turn {
                     }
                     None
                 } else {
-                    Some((socket, identity, turn, controls, awaiting, rejected))
+                    Some((reader, writer, identity, turn, controls, awaiting, rejected))
                 };
                 Ok(Some((
                     bytes::Bytes::from(format!("data: {event}\n\n")),

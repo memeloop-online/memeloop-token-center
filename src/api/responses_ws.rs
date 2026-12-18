@@ -411,19 +411,23 @@ async fn dispatch(
     if !terminal {
         return Err(());
     }
-    let delivered = inbox.active.take();
-    if let Some(active) = delivered
+    // Keep the binding visible to the frame handler until the late reply
+    // resolves. Repeating this command must not enqueue a second write.
+    if let Some(active) = inbox
+        .active
         .as_ref()
         .filter(|active| active.sent && !active.acknowledged)
-        && let Some(rule) = &active.binding.control
+        && let Some(rule) = active.binding.control.clone()
     {
+        let id = active.id.clone();
         let Some(accepted) =
-            with_controls(turn.finish_control(&active.id, rule), state, writer, inbox).await?
+            with_controls(turn.finish_control(&id, &rule), state, writer, inbox).await?
         else {
             return Ok(());
         };
-        acknowledge(writer, rule, &active.id, accepted).await?;
+        acknowledge(writer, &rule, &id, accepted).await?;
     }
+    let delivered = inbox.active.take();
     // Only a committed continuation may acknowledge a late interrupt.
     inbox.completed = turn
         .commit()

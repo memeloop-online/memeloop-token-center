@@ -464,6 +464,9 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                 }
             }
             for event in events {
+                if index == 1 && event["type"] == "response.interrupt.accepted" {
+                    memory_released.notified().await;
+                }
                 socket
                     .send(Message::Text(event.to_string().into()))
                     .await
@@ -547,6 +550,12 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                 let event: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(event["type"], kind, "{event}");
                 assert_eq!(event.pointer("/response/id").unwrap_or(&event["response_id"]), &id);
+                if index == 1 && kind == "response.completed" {
+                    client.send(interrupt(&id)).await.unwrap();
+                    client.send(Message::Ping(Default::default())).await.unwrap();
+                    assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                    resume.notify_one();
+                }
             }
             if index == 3 {
                 // The upstream leaves its socket open but never acknowledges.
