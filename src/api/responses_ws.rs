@@ -9,7 +9,7 @@ use super::{
     sse::{BoundedSseFramer, parse_sse_event, parse_unique_json},
     traffic::Protocol,
 };
-use crate::AppState;
+use crate::{AppState, gateway_body::memory::ProxyMemoryReservation};
 use axum::{
     body::Bytes,
     extract::ws::{Message, WebSocket},
@@ -21,6 +21,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use serde_json::json;
+use std::{collections::VecDeque, sync::Arc};
 pub(super) mod upstream;
 #[cfg(test)]
 #[derive(Clone)]
@@ -37,6 +38,7 @@ pub(super) fn current() -> Option<Turn> {
 type Writer = SplitSink<WebSocket, Message>;
 
 async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
+    tracing::warn!(status, code, "responses websocket error");
     let message = json!({"type":"error","status":status,
         "error":{"type":if status >= 500 {"server_error"} else {"invalid_request_error"},
             "code":code,"message":code}});
@@ -46,41 +48,43 @@ async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+struct Create {
+    request: serde_json::Value,
+    memory: Arc<ProxyMemoryReservation>,
+    envelope_memory: Arc<ProxyMemoryReservation>,
+}
+
+struct Inbox {
+    reader: SplitStream<WebSocket>,
+    pending: VecDeque<Create>,
+}
+
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
-    let (mut writer, mut reader) = socket.split();
+    let (mut writer, reader) = socket.split();
+    let mut inbox = Inbox {
+        reader,
+        pending: VecDeque::new(),
+    };
     let session = Session::default();
-    while let Some(Ok(message)) = reader.next().await {
-        let Message::Text(text) = message else {
-            match message {
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => {
-                    if writer.flush().await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                _ => {
-                    if error(&mut writer, 400, "invalid_websocket_message")
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
+    loop {
+        let create = loop {
+            if let Some(create) = inbox.pending.pop_front() {
+                break create;
+            }
+            let Some(Ok(frame)) = inbox.reader.next().await else {
+                return;
+            };
+            if handle_frame(&state, &mut writer, &mut inbox, frame, false)
+                .await
+                .is_err()
+            {
+                return;
             }
         };
         if proxy_diagnostics::CONTEXT
             .scope(
                 proxy_diagnostics::Context::new(),
-                dispatch(
-                    &state,
-                    &headers,
-                    &session,
-                    text.as_bytes(),
-                    &mut writer,
-                    &mut reader,
-                ),
+                dispatch(&state, &headers, &session, create, &mut writer, &mut inbox),
             )
             .await
             .is_err()
@@ -90,29 +94,77 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
     }
 }
 
+// Read one frame at a time, even with a queued create, so cancellation and
+// disconnects remain observable. Only dispatch prepares a turn or starts billing.
+async fn handle_frame(
+    state: &AppState,
+    writer: &mut Writer,
+    inbox: &mut Inbox,
+    frame: Message,
+    active: bool,
+) -> Result<bool, ()> {
+    match frame {
+        Message::Ping(_) | Message::Pong(_) => writer.flush().await.map_err(|_| ())?,
+        Message::Text(text) => {
+            let memory = state.proxy_memory_budget.reservation();
+            let envelope_memory = state.proxy_memory_budget.reservation();
+            if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text.as_bytes())
+            {
+                if active {
+                    // Inspect just the discriminator without constructing a JSON tree.
+                    #[derive(serde::Deserialize)]
+                    struct Control<'a> {
+                        #[serde(rename = "type")]
+                        kind: &'a str,
+                    }
+                    if text.as_str().trim_start().starts_with('{')
+                        && serde_json::from_slice::<Control<'_>>(text.as_bytes())
+                            .is_ok_and(|frame| frame.kind == "response.cancel")
+                    {
+                        error(writer, 409, "response_cancelled").await?;
+                        return Ok(true);
+                    }
+                }
+                error(writer, 503, "proxy_memory_json").await?;
+                return Ok(false);
+            }
+            match parse_unique_json(text.as_bytes()) {
+                Err(_) => error(writer, 400, "invalid_json").await?,
+                Ok(request) if active && request["type"] == "response.cancel" => {
+                    error(writer, 409, "response_cancelled").await?;
+                    return Ok(true);
+                }
+                Ok(request) if request["type"] == "response.create" => {
+                    inbox.pending.push_back(Create {
+                        request,
+                        memory,
+                        envelope_memory,
+                    });
+                }
+                _ => error(writer, 400, "invalid_websocket_message").await?,
+            }
+        }
+        Message::Binary(_) => error(writer, 400, "invalid_websocket_message").await?,
+        Message::Close(_) => return Err(()),
+    }
+    Ok(false)
+}
+
 async fn with_controls<F: std::future::Future>(
     future: F,
+    state: &AppState,
     writer: &mut Writer,
-    reader: &mut SplitStream<WebSocket>,
+    inbox: &mut Inbox,
 ) -> Result<Option<F::Output>, ()> {
     tokio::pin!(future);
     loop {
         tokio::select! {
             biased;
             result = &mut future => return Ok(Some(result)),
-            frame = reader.next() => match frame {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => writer.flush().await.map_err(|_| ())?,
-                Some(Ok(Message::Text(text))) => {
-                    if parse_unique_json(text.as_bytes()).is_ok_and(|v| v["type"] == "response.cancel") {
-                        // Dropping the processing future or body invokes the existing cancellation guard.
-                        error(writer, 409, "response_cancelled").await?;
-                        return Ok(None);
-                    }
-                    error(writer, 409, "response_in_progress").await?;
-                }
-                Some(Ok(Message::Binary(_))) => error(writer, 400, "invalid_websocket_message").await?,
-                _ => return Err(()),
-            }
+            frame = inbox.reader.next() => {
+                let Some(Ok(frame)) = frame else {return Err(())};
+                if handle_frame(state, writer, inbox, frame, true).await? {return Ok(None);}
+            },
         }
     }
 }
@@ -121,18 +173,15 @@ async fn dispatch(
     state: &AppState,
     headers: &HeaderMap,
     session: &Session,
-    text: &[u8],
+    create: Create,
     writer: &mut Writer,
-    reader: &mut SplitStream<WebSocket>,
+    inbox: &mut Inbox,
 ) -> Result<(), ()> {
-    let memory = state.proxy_memory_budget.reservation();
-    let envelope_memory = state.proxy_memory_budget.reservation();
-    if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text) {
-        return error(writer, 503, "proxy_memory_json").await;
-    }
-    let Ok(mut request) = parse_unique_json(text) else {
-        return error(writer, 400, "invalid_json").await;
-    };
+    let Create {
+        mut request,
+        memory,
+        envelope_memory,
+    } = create;
     let (_live, downstream) = tokio::sync::watch::channel(());
     let turn = match session.prepare(
         &mut request,
@@ -155,7 +204,7 @@ async fn dispatch(
             memory,
         ),
     );
-    let Some(result) = with_controls(proxy, writer, reader).await? else {
+    let Some(result) = with_controls(proxy, state, writer, inbox).await? else {
         return Ok(());
     };
     let response = result.unwrap_or_else(IntoResponse::into_response);
@@ -178,7 +227,7 @@ async fn dispatch(
         let chunk = if terminal {
             stream.next().await
         } else {
-            let Some(chunk) = with_controls(stream.next(), writer, reader).await? else {
+            let Some(chunk) = with_controls(stream.next(), state, writer, inbox).await? else {
                 return Ok(());
             };
             chunk
