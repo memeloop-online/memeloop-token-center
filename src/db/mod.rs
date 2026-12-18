@@ -248,6 +248,7 @@ use migrations::{apply_migration_range, maintain_postgres_partitions};
 pub use monitoring_snapshot::{MonitoringScope, MonitoringSnapshotFilter};
 pub use oauth_sessions::{BeginOAuthLoginSession, OAuthLoginClaim, OAuthLoginSessionReference};
 pub(crate) use plugin_service_data::PluginServiceDataRefreshErrorCode;
+pub(crate) use providers::OAuthScanCursor;
 pub use providers::{
     AggregatedUpstreamModelCatalogView, AggregatedUpstreamModelView,
     BatchUpstreamAccountCredential, ClaimUpstreamOAuthRefreshResult, ClaimedUpstreamOAuthRefresh,

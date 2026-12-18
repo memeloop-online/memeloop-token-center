@@ -135,6 +135,12 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
         None,
     ),
     ("group_routing_preparation_timeout_millis", 0, 250, None),
+    (
+        RuntimeSettings::OAUTH_REFRESH_AT_PERCENT,
+        *crate::config::OAUTH_REFRESH_PERCENT_RANGE.start() as u64,
+        crate::config::default_oauth_refresh_at_percent() as u64,
+        None,
+    ),
     ("database_max_connections", 1, 4, None),
     ("database_aux_pool_max_connections", 1, 2, None),
     ("projection_batch_limit", 1, 32, Some(4)),
@@ -142,12 +148,15 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
 ];
 
 impl RuntimeSettings {
+    pub(crate) const OAUTH_REFRESH_AT_PERCENT: &'static str = "oauth_refresh_at_percent";
     pub const RAW_BODY_BACKUP_ENABLED: &'static str = "raw_body_backup_enabled";
     pub const DEFAULT_RAW_BODY_BACKUP_ENABLED: bool = true;
 
     fn maximum(key: &str) -> u64 {
         if key == Self::RAW_BODY_BACKUP_ENABLED {
             1
+        } else if key == Self::OAUTH_REFRESH_AT_PERCENT {
+            u64::from(*crate::config::OAUTH_REFRESH_PERCENT_RANGE.end())
         } else {
             u64::from(u32::MAX)
         }
@@ -199,6 +208,19 @@ pub(crate) fn validate(settings: &Overrides) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_refresh_percent_matches_configuration_bounds() {
+        let key = RuntimeSettings::OAUTH_REFRESH_AT_PERCENT;
+        let view = RuntimeSettings::default().view_with(|_| None);
+        let policy = &view["effective"][key];
+        assert_eq!(policy["value"], 50);
+        assert_eq!(policy["min"], 1);
+        assert_eq!(policy["max"], 100);
+        for (value, valid) in [(0, false), (1, true), (100, true), (101, false)] {
+            assert_eq!(validate(&[(key.into(), value)].into()).is_ok(), valid);
+        }
+    }
 
     #[test]
     fn oidc_inheritance_preview_matches_login_configuration() {

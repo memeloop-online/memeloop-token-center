@@ -9,6 +9,7 @@ const fields = [
   'raw_body_backup_enabled',
   'operator_oidc_session_seconds', 'operator_oidc_membership_seconds', 'operator_oidc_flow_seconds',
   'group_routing_preparation_timeout_millis',
+  'oauth_refresh_at_percent',
   'database_max_connections', 'database_aux_pool_max_connections',
   'projection_batch_limit', 'conversation_projection_concurrency',
 ] as const;
@@ -110,6 +111,7 @@ export function RuntimeSettings({ token }: { token: string }) {
                 : t('settings.runtimeWorkerValue', { value: policy.value, projector: policy.projector_value })}</small>
               {backup && <small>{t('settings.runtimeBackupHint')}</small>}
               {key === 'group_routing_preparation_timeout_millis' && <small>{t('settings.runtimeRoutingZero')}</small>}
+              {key === 'oauth_refresh_at_percent' && <small>{t('settings.runtimeOAuthRefreshHint')}</small>}
             </div>
           </div>;
         })}
