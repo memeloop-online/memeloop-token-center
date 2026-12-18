@@ -154,10 +154,29 @@ impl Turn {
             return false;
         }
         if native.awaiting_ack {
-            let Ok(reply) = upstream::read(&mut native.socket).await else {
-                return false;
+            let reply = match tokio::time::timeout(
+                crate::proxy_lifecycle::MAX_PROXY_FINALIZATION_LIFETIME,
+                upstream::read(&mut native.socket),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => reply,
+                outcome => {
+                    tracing::warn!(
+                        timeout = outcome.is_err(),
+                        "upstream websocket late interrupt acknowledgement unavailable"
+                    );
+                    return false;
+                }
             };
             if reply["type"] != "response.interrupt.accepted" || reply["response_id"] != id {
+                tracing::warn!(
+                    rejected = reply["type"] == "response.interrupt.failed",
+                    mismatched_id = reply["response_id"] != id,
+                    invalid_websocket_message =
+                        reply["error"]["code"] == "invalid_websocket_message",
+                    "upstream websocket late interrupt acknowledgement rejected"
+                );
                 return false;
             }
             native.awaiting_ack = false;
@@ -198,12 +217,16 @@ impl Turn {
         Ok(())
     }
 
-    pub(in crate::api) fn commit(&self) {
+    pub(in crate::api) fn commit(&self) -> Option<String> {
         if let Ok(mut pending) = self.pending.lock()
             && let Ok(mut idle) = self.session.idle.lock()
         {
             *idle = pending.take();
+            if let Some(Idle::Native(native)) = idle.as_ref() {
+                return Some(native.response.clone());
+            }
         }
+        None
     }
 
     pub(in crate::api) fn route(

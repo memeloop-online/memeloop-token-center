@@ -81,13 +81,8 @@ async fn acknowledge(writer: &mut Writer, id: &str, accepted: bool) -> Result<()
 }
 
 impl Inbox {
-    async fn interrupt(
-        &mut self,
-        writer: &mut Writer,
-        request: &serde_json::Value,
-    ) -> Result<(), ()> {
-        let id = request["response_id"].as_str().unwrap_or_default();
-        let valid = !id.is_empty() && request["mode"] == "discard_partial_items";
+    async fn interrupt(&mut self, writer: &mut Writer, id: &str, mode: &str) -> Result<(), ()> {
+        let valid = !id.is_empty() && mode == "discard_partial_items";
         if valid && let Some(active) = self.active.as_mut().filter(|current| current.id == id) {
             if active.interrupt.borrow().is_none() {
                 active.interrupt.send_replace(Some(id.to_owned()));
@@ -152,19 +147,28 @@ async fn handle_frame(
             let envelope_memory = state.proxy_memory_budget.reservation();
             if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text.as_bytes())
             {
-                if active {
-                    // Inspect just the discriminator without constructing a JSON tree.
-                    #[derive(serde::Deserialize)]
-                    struct Control<'a> {
-                        #[serde(rename = "type")]
-                        kind: &'a str,
-                    }
-                    if text.as_str().trim_start().starts_with('{')
-                        && serde_json::from_slice::<Control<'_>>(text.as_bytes())
-                            .is_ok_and(|frame| frame.kind == "response.cancel")
-                    {
+                // Borrow control fields without constructing a JSON tree.
+                #[derive(serde::Deserialize)]
+                struct Control<'a> {
+                    #[serde(rename = "type")]
+                    kind: &'a str,
+                    #[serde(default)]
+                    response_id: &'a str,
+                    #[serde(default)]
+                    mode: &'a str,
+                }
+                if text.as_str().trim_start().starts_with('{')
+                    && let Ok(control) = serde_json::from_slice::<Control<'_>>(text.as_bytes())
+                {
+                    if active && control.kind == "response.cancel" {
                         error(writer, 409, "response_cancelled").await?;
                         return Ok(true);
+                    }
+                    if control.kind == "response.interrupt" {
+                        inbox
+                            .interrupt(writer, control.response_id, control.mode)
+                            .await?;
+                        return Ok(false);
                     }
                 }
                 error(writer, 503, "proxy_memory_json").await?;
@@ -177,7 +181,13 @@ async fn handle_frame(
                     return Ok(true);
                 }
                 Ok(request) if request["type"] == "response.interrupt" => {
-                    inbox.interrupt(writer, &request).await?;
+                    inbox
+                        .interrupt(
+                            writer,
+                            request["response_id"].as_str().unwrap_or_default(),
+                            request["mode"].as_str().unwrap_or_default(),
+                        )
+                        .await?;
                 }
                 Ok(request) if request["type"] == "response.create" => {
                     inbox.pending.push_back(Create {
@@ -322,12 +332,6 @@ async fn dispatch(
                 }
                 active.acknowledged = true;
             }
-            if value["type"] == "response.completed" {
-                inbox.completed = value
-                    .pointer("/response/id")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-            }
             writer
                 .send(Message::Text(
                     String::from_utf8(data).map_err(|_| ())?.into(),
@@ -351,6 +355,7 @@ async fn dispatch(
         };
         acknowledge(writer, &active.id, accepted).await?;
     }
-    turn.commit();
+    // Only a committed continuation may acknowledge a late interrupt.
+    inbox.completed = turn.commit();
     Ok(())
 }

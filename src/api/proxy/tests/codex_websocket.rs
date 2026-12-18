@@ -405,13 +405,19 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
 
 #[tokio::test]
 async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_ack() {
+    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+    let memory_released = resume.clone();
     let fixture = codex_route_fixture("websocket-interrupt").await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
     let peer = tokio::spawn(async move {
         let (stream, _) = upstream.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
-        for index in 0..3 {
+        for index in 0..4 {
+            if index == 3 {
+                let (stream, _) = upstream.accept().await.unwrap();
+                socket = accept_async(stream).await.unwrap();
+            }
             let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
             let create: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(create["type"], "response.create");
@@ -419,7 +425,7 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                 create["input"],
                 json!([{"role":"user","content":format!("turn-{index}")}])
             );
-            if index != 0 {
+            if index == 1 || index == 2 {
                 assert_eq!(
                     create["previous_response_id"],
                     format!("resp-{}", index - 1)
@@ -436,17 +442,24 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
             response["output"] = json!([]);
             let completed = json!({"type":"response.completed","response":response});
             let mut events = vec![completed];
-            if index < 2 {
+            {
                 let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
                 let interrupt: Value = serde_json::from_str(&text).unwrap();
                 assert_eq!(
                     interrupt,
                     json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
                 );
-                events.insert(
-                    index,
-                    json!({"type":"response.interrupt.accepted","response_id":id}),
-                );
+                if index == 0 {
+                    memory_released.notified().await;
+                }
+                if index < 3 {
+                    let kind = if index == 2 {
+                        "response.interrupt.failed"
+                    } else {
+                        "response.interrupt.accepted"
+                    };
+                    events.insert(index % 2, json!({"type":kind,"response_id":id}));
+                }
             }
             for event in events {
                 socket
@@ -455,6 +468,7 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                     .unwrap();
             }
         }
+        assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
     });
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
         crate::api::responses_ws::TestEndpoint(endpoint),
@@ -475,11 +489,11 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                 .into(),
         )
     };
-    tokio::time::timeout(Duration::from_secs(30), async {
-        for index in 0..3 {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for index in 0..4 {
             let id = format!("resp-{index}");
             let mut create = json!({"type":"response.create","model":fixture.model,"input":[{"role":"user","content":format!("turn-{index}")}]});
-            if index != 0 {
+            if index == 1 || index == 2 {
                 create["previous_response_id"] = format!("resp-{}", index-1).into();
             }
             client.send(Message::Text(create.to_string().into())).await.unwrap();
@@ -496,11 +510,24 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                     assert_eq!(reply["type"], expected, "{reply}");
                     assert_eq!(reply["response_id"], target);
                 }
+            }
+            if index == 0 {
+                let pressure = fixture.state.proxy_memory_budget.reservation();
+                let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
+                assert!(pressure.try_grow(limit - used, 1));
+                client.send(interrupt(&id)).await.unwrap();
+                client.send(Message::Ping(Default::default())).await.unwrap();
+                assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                drop(pressure);
+                resume.notify_one();
+            } else {
                 client.send(interrupt(&id)).await.unwrap();
             }
             let mut expected = vec!["response.completed"];
             if index < 2 {
                 expected.insert(index, "response.interrupt.accepted");
+            } else if index == 2 {
+                expected.insert(0, "response.interrupt.failed");
             }
             for kind in expected {
                 let text = client.next().await.unwrap().unwrap().into_text().unwrap();
@@ -508,14 +535,32 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                 assert_eq!(event["type"], kind, "{event}");
                 assert_eq!(event.pointer("/response/id").unwrap_or(&event["response_id"]), &id);
             }
+            if index == 3 {
+                // The upstream leaves its socket open but never acknowledges.
+                client.send(Message::Ping(Default::default())).await.unwrap();
+                assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                tokio::time::pause();
+                tokio::time::advance(crate::proxy_lifecycle::MAX_PROXY_FINALIZATION_LIFETIME + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":id}));
+            }
+            if index >= 2 {
+                client.send(interrupt(&id)).await.unwrap();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":id}));
+                create["previous_response_id"] = id.into();
+                client.send(Message::Text(create.to_string().into())).await.unwrap();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply["error"]["code"], "previous_response_not_found");
+            }
         }
-        client.send(interrupt("resp-2")).await.unwrap();
-        let text = client.next().await.unwrap().unwrap().into_text().unwrap();
-        let reply: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(reply, json!({"type":"response.interrupt.accepted","response_id":"resp-2"}));
         peer.await.unwrap();
     }).await.unwrap();
-    wait_for_request_settlement(&fixture, 3).await;
+    wait_for_request_settlement(&fixture, 4).await;
     assert_eq!(
         fixture
             .state
@@ -524,7 +569,7 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
             .await
             .unwrap()
             .len(),
-        3
+        4
     );
     gateway.abort();
 }
