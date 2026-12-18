@@ -1669,7 +1669,8 @@ mod tests {
             panic!("the second replay fits in the remaining credit");
         };
         assert_eq!(budget.required_waiters_for_test(), 0);
-        drop((first, second, scratch_a, scratch_b, a, b, active));
+        drop((first, second));
+        drop((scratch_a, scratch_b, a, b, active));
         assert_eq!(budget.snapshot().0, 0);
     }
 
@@ -1698,7 +1699,8 @@ mod tests {
             futures_util::poll!(&mut large),
             Poll::Ready(Some(_))
         ));
-        drop((large, scratch, a, b));
+        drop(large);
+        drop((scratch, a, b));
         assert_eq!(budget.snapshot().0, 0);
     }
 
