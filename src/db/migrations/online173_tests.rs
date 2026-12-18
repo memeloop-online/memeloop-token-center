@@ -131,8 +131,9 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
 async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {
     sqlx::raw_sql(
         "CREATE TABLE pending_proxy_settlements (
-             request_id TEXT PRIMARY KEY, state TEXT NOT NULL, unknown_reason TEXT);
-         INSERT INTO pending_proxy_settlements
+             request_id TEXT PRIMARY KEY, state TEXT NOT NULL, unknown_reason TEXT,
+             tenant_id TEXT, key_id TEXT, reservation_id TEXT);
+         INSERT INTO pending_proxy_settlements (request_id, state, unknown_reason)
              SELECT i::text, CASE WHEN i % 2 = 0 THEN 'pending' ELSE 'applied' END,
                     CASE WHEN i % 100 = 0 OR i % 2 = 1 THEN 'unknown' END
              FROM generate_series(1,20000) i;
@@ -156,13 +157,12 @@ async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {
         );
     }
     assert_eq!(ids[0], ids[1]);
-    let plan = sqlx::query_scalar::<_, String>(
-        "EXPLAIN SELECT p.request_id, NOT EXISTS (
-             SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
-         FROM pending_proxy_settlements p
-         WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL AND p.request_id > ''
-         ORDER BY p.request_id LIMIT 32",
-    )
+    let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN {}",
+        Database::UNKNOWN_RECOVERY_PAGE
+    )))
+    .bind("")
+    .bind("99999")
     .fetch_all(&mut *connection)
     .await
     .unwrap()

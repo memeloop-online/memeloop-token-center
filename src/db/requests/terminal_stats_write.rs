@@ -593,27 +593,48 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn recover_unknown_terminal_stats_writes(
-        &self,
-        after: Option<&str>,
-    ) -> Result<Option<String>, AppError> {
-        // Page the partial index, including already projected candidates in
-        // the cursor so a full backlog cannot turn one tick into a full scan.
-        let rows = sqlx::query(
+    pub(in crate::db) const UNKNOWN_RECOVERY_PAGE: &str =
             "SELECT p.request_id, p.tenant_id, p.key_id, p.reservation_id,
                     CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
                          THEN 1 ELSE 0 END AS BIGINT) AS missing
              FROM pending_proxy_settlements p
              WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL
-               AND p.request_id > $1 ORDER BY p.request_id LIMIT 32",
-        )
-        .bind(after.unwrap_or(""))
-        .fetch_all(&self.pool)
-        .await?;
+               AND p.request_id > $1 AND p.request_id <= $2 ORDER BY p.request_id LIMIT 32";
+
+    pub(crate) async fn recover_unknown_terminal_stats_writes(
+        &self,
+        cursor: Option<(String, String)>,
+    ) -> Result<Option<(String, String)>, AppError> {
+        // Freeze the upper bound for a sweep. Otherwise continuous appends
+        // could starve rows that become unknown behind the cursor.
+        let (after, through) = match cursor {
+            Some(bounds) => bounds,
+            None => {
+                let Some(last) = sqlx::query_scalar::<_, String>(
+                    "SELECT request_id FROM pending_proxy_settlements
+                     WHERE state = 'pending' AND unknown_reason IS NOT NULL
+                     ORDER BY request_id DESC LIMIT 1",
+                )
+                .fetch_optional(&self.pool)
+                .await?
+                else {
+                    return Ok(None);
+                };
+                (String::new(), last)
+            }
+        };
+        // Projected candidates still advance the bounded page.
+        let rows = sqlx::query(Self::UNKNOWN_RECOVERY_PAGE)
+            .bind(after)
+            .bind(&through)
+            .fetch_all(&self.pool)
+            .await?;
         let next = if rows.len() == 32 {
             rows.last()
                 .map(|row| row.try_get::<String, _>("request_id"))
                 .transpose()?
+                .filter(|last| last != &through)
+                .map(|last| (last, through))
         } else {
             None
         };

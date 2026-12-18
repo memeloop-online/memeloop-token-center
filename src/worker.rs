@@ -639,17 +639,13 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             }
         }
     );
-    let terminal_recovery_cursor = Mutex::new(None::<String>);
+    let terminal_recovery_cursor = Mutex::new(None::<(String, String)>);
     periodic!(
         "terminal_stats_write_recovery",
         WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             let after = terminal_recovery_cursor.lock().unwrap().clone();
-            match state
-                .db
-                .recover_unknown_terminal_stats_writes(after.as_deref())
-                .await
-            {
+            match state.db.recover_unknown_terminal_stats_writes(after).await {
                 Ok(next) => *terminal_recovery_cursor.lock().unwrap() = next,
                 Err(error) => {
                     tracing::error!(%error, "worker failed to recover unknown terminal statistics write");
