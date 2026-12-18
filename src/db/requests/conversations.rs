@@ -34,6 +34,9 @@ mod semantic_order_tests;
 #[cfg(test)]
 mod archive_readiness_tests;
 
+use super::super::session_rollup::{
+    RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
+};
 use archive_retry::ConversationContentError;
 
 /// The reviewed current row and source bytes for one pending session archive write.
@@ -2142,8 +2145,10 @@ impl Database {
         } else {
             false
         };
-        if !rewrote_existing {
-            self.record_conversation_observation_with_prepared_paths_in_transaction(
+        let pending_delta = if rewrote_existing {
+            None
+        } else {
+            let (_, delta) = self.stage_conversation_observation_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {
                     key: &archive_key,
@@ -2161,7 +2166,8 @@ impl Database {
                 independent,
             )
             .await?;
-        }
+            delta
+        };
         if independent {
             // No unresolved child can appear while we hold the shared stats
             // gate: inserting parent references requires the exclusive gate.
@@ -2211,15 +2217,16 @@ impl Database {
                 (self.can_drain_deferred_terminal_events(), self.can_drain_archive_events()),
             )
         };
-        Ok(emit_conversation_projected_event_in_transaction(
+        emit_conversation_projected_event_in_transaction(
             &mut transaction,
             request_id,
             tenant_id,
             key_id,
             started_marker,
             deferred_events,
+            pending_delta,
         )
-        .await?)
+        .await
         }.await;
             let contention = match &result {
                 Err(ConversationContentError::RequiresRebuild) if independent => {
@@ -2399,6 +2406,35 @@ impl Database {
         prepared_paths: Option<&prefix_storage::PreparedCandidatePaths>,
         independent: bool,
     ) -> Result<Uuid, ConversationContentError> {
+        let request_id = input.request_id.to_string();
+        let (cluster_id, delta) = self
+            .stage_conversation_observation_in_transaction(
+                transaction,
+                input,
+                snapshot,
+                prepared_paths,
+                independent,
+            )
+            .await?;
+        super::super::history_immutable_outbox::capture_request_in_transaction(
+            transaction,
+            &request_id,
+        )
+        .await?;
+        finish_session_delta(transaction, delta).await?;
+        Ok(cluster_id)
+    }
+
+    // The archive owner captures history once, after acknowledging the body.
+    // Other callers finish the observation immediately in the wrapper above.
+    async fn stage_conversation_observation_in_transaction(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        input: ConversationObservationInput<'_>,
+        snapshot: Option<&ConversationSemanticSnapshot>,
+        prepared_paths: Option<&prefix_storage::PreparedCandidatePaths>,
+        independent: bool,
+    ) -> Result<(Uuid, Option<RequestSessionDelta>), ConversationContentError> {
         let ConversationObservationInput {
             key,
             request_id,
@@ -2964,23 +3000,7 @@ impl Database {
             )
             .await?;
         }
-        super::super::history_immutable_outbox::capture_request_in_transaction(
-            transaction,
-            &request_id,
-        )
-        .await?;
-        if let Some(delta) = pending_delta
-            && let super::super::session_rollup::SessionProjection::RequiresRebuild =
-                super::super::session_rollup::apply_session_delta_in_transaction(
-                    transaction,
-                    delta,
-                    false,
-                )
-                .await?
-        {
-            return Err(ConversationContentError::RequiresRebuild);
-        }
-        Ok(cluster_id)
+        Ok((cluster_id, pending_delta))
     }
 
     pub async fn attach_conversation_upstream_response(
@@ -3350,6 +3370,19 @@ fn newest_conversation_candidate(
     }
 }
 
+async fn finish_session_delta(
+    transaction: &mut Transaction<'_, Any>,
+    pending_delta: Option<RequestSessionDelta>,
+) -> Result<(), ConversationContentError> {
+    if let Some(delta) = pending_delta
+        && let SessionProjection::RequiresRebuild =
+            apply_session_delta_in_transaction(transaction, delta, false).await?
+    {
+        return Err(ConversationContentError::RequiresRebuild);
+    }
+    Ok(())
+}
+
 pub(super) async fn emit_conversation_projected_event_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: Uuid,
@@ -3357,7 +3390,8 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     key_id: Uuid,
     started_marker: bool,
     deferred_events: (bool, bool),
-) -> Result<ArchiveWriteOutcome, AppError> {
+    pending_delta: Option<RequestSessionDelta>,
+) -> Result<ArchiveWriteOutcome, ConversationContentError> {
     // Take the cursor timestamp only after semantic content storage and the
     // outbox acknowledgement have succeeded. Reusing the projector's lease
     // timestamp would let a live cursor advance past this still-uncommitted
@@ -3409,6 +3443,9 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
         ),
         None => None,
     };
+    // Keep the hot unlinked row out of receipt, history and event preparation.
+    // As with terminal writers, aggregates must still precede the event cursor.
+    finish_session_delta(transaction, pending_delta).await?;
     if deferred_events.0 {
         if !super::lifecycle::try_request_event_cursor(transaction).await? {
             return Ok(ArchiveWriteOutcome::CursorBusy);
@@ -3434,7 +3471,8 @@ pub(super) async fn emit_conversation_projected_event_in_transaction(
     if inserted != 1 {
         return Err(AppError::internal(
             "conversations_emit_conversation_projected_event_in_transaction_1",
-        ));
+        )
+        .into());
     }
 
     Ok(ArchiveWriteOutcome::Projected)
