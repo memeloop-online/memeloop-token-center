@@ -107,7 +107,8 @@ test("driver and day rebuild SQL retain reconciliation safety markers", () => {
   ]) assert.ok(driverSource.includes(marker), `missing request-stats safety marker: ${marker}`);
   for (const marker of [
     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-    "a.ctid = r.tid AND a.xmin = r.version",
+    "a.ctid = $1 AND a.xmin = $2",
+    "changes ORDER BY %4$s, tid IS NULL",
     "ON CONFLICT (request_id) DO UPDATE SET",
     "cached_input_tokens, cache_write_tokens",
     "service_tier, currency",
@@ -120,14 +121,18 @@ test("driver and day rebuild SQL retain reconciliation safety markers", () => {
   const phases = [
     "CALL pg_temp.mtc_rollup_day(false)",
     "SELECT pg_advisory_xact_lock_shared",
-    "CREATE TEMP TABLE mtc_old_request",
     "CALL pg_temp.mtc_repair_day()",
+    "WITH old_request AS (",
+    "INSERT INTO mtc_old_daily",
     "INSERT INTO mtc_dirty",
+    "INSERT INTO mtc_replay_generations",
     "CALL pg_temp.mtc_rollup_day(true)",
     "CALL pg_temp.mtc_publish('request_daily_aggregates'",
     "COMMIT;",
   ];
   assert.doesNotMatch(sqlSource, /LOCK TABLE|pg_advisory_xact_lock\(/u);
+  const snapshot = sqlSource.slice(sqlSource.indexOf("WITH old_request AS ("), sqlSource.indexOf("DO $replay$"));
+  assert.equal(snapshot.split(";").length, 2, "baseline and replay must share one statement snapshot");
   let previous = -1;
   for (const phase of phases) {
     const current = sqlSource.indexOf(phase);

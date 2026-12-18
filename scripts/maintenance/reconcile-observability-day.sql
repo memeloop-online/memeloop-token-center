@@ -292,21 +292,35 @@ CALL pg_temp.mtc_rollup_day(false);
 SELECT pg_advisory_xact_lock_shared(
   hashtextextended('memeloop-token-center:request-stats', 734627102948314)
 );
-CREATE TEMP TABLE mtc_old_request ON COMMIT DROP AS
+CALL pg_temp.mtc_repair_day();
+CREATE TEMP TABLE mtc_old_request (prior request_daily_aggregates, tid tid, version xid) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_old_generation (prior generation_daily_aggregates, tid tid, version xid) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_old_hourly (prior usage_analysis_hourly, tid tid, version xid) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_old_daily (prior usage_analysis_daily, tid tid, version xid) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_replay_requests (LIKE mtc_requests) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_replay_generations (LIKE mtc_generations) ON COMMIT DROP;
+
+-- All four baselines, the dirty set and replay inputs must share ONE statement
+-- snapshot. Otherwise an online increment could cancel a pre-existing error
+-- in the computed delta and incorrectly bypass publication altogether.
+WITH old_request AS (
+INSERT INTO mtc_old_request
 SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM request_daily_aggregates a
- JOIN mtc_reconcile_day_bounds b USING (day_bucket);
-CREATE TEMP TABLE mtc_old_generation ON COMMIT DROP AS
+ JOIN mtc_reconcile_day_bounds b USING (day_bucket)
+), old_generation AS (
+INSERT INTO mtc_old_generation
 SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM generation_daily_aggregates a
- JOIN mtc_reconcile_day_bounds b USING (day_bucket);
-CREATE TEMP TABLE mtc_old_hourly ON COMMIT DROP AS
+ JOIN mtc_reconcile_day_bounds b USING (day_bucket)
+), old_hourly AS (
+INSERT INTO mtc_old_hourly
 SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM usage_analysis_hourly a
  CROSS JOIN mtc_reconcile_day_bounds b
- WHERE a.hour_bucket >= b.start_ms / 3600000 AND a.hour_bucket < b.end_ms / 3600000;
-CREATE TEMP TABLE mtc_old_daily ON COMMIT DROP AS
+ WHERE a.hour_bucket >= b.start_ms / 3600000 AND a.hour_bucket < b.end_ms / 3600000
+), old_daily AS (
+INSERT INTO mtc_old_daily
 SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM usage_analysis_daily a
- JOIN mtc_reconcile_day_bounds b USING (day_bucket);
-CALL pg_temp.mtc_repair_day();
-
+ JOIN mtc_reconcile_day_bounds b USING (day_bucket)
+), dirty AS (
 -- Only compare identifiers and tuple versions. Joining on ownership marks
 -- both sides of a key/tenant move, including the last deleted row.
 INSERT INTO mtc_dirty
@@ -324,7 +338,18 @@ SELECT COALESCE(s.tenant_id, l.tenant_id), COALESCE(s.key_id,l.key_id)
       FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
      WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
   ) l USING (tenant_id, key_id, job_id)
- WHERE (s.version_xid,s.version_tid) IS DISTINCT FROM (l.version_xid,l.version_tid);
+ WHERE (s.version_xid,s.version_tid) IS DISTINCT FROM (l.version_xid,l.version_tid)
+RETURNING tenant_id,key_id
+), replay_requests AS (
+INSERT INTO mtc_replay_requests
+SELECT f.*,f.xmin,f.ctid FROM request_stats_facts f JOIN dirty USING (tenant_id,key_id)
+ CROSS JOIN mtc_reconcile_day_bounds b
+ WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
+)
+INSERT INTO mtc_replay_generations
+SELECT f.*,f.xmin,f.ctid FROM generation_stats_facts f JOIN dirty USING (tenant_id,key_id)
+ CROSS JOIN mtc_reconcile_day_bounds b
+ WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
 
 DO $replay$
 BEGIN
@@ -334,14 +359,8 @@ BEGIN
     DELETE FROM mtc_hourly WHERE (tenant_id,key_id) IN (SELECT * FROM mtc_dirty);
     DELETE FROM mtc_daily WHERE (tenant_id,key_id) IN (SELECT * FROM mtc_dirty);
     TRUNCATE mtc_requests, mtc_generations;
-    INSERT INTO mtc_requests
-    SELECT f.*,f.xmin,f.ctid FROM request_stats_facts f JOIN mtc_dirty USING (tenant_id,key_id)
-     CROSS JOIN mtc_reconcile_day_bounds b
-     WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
-    INSERT INTO mtc_generations
-    SELECT f.*,f.xmin,f.ctid FROM generation_stats_facts f JOIN mtc_dirty USING (tenant_id,key_id)
-     CROSS JOIN mtc_reconcile_day_bounds b
-     WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
+    INSERT INTO mtc_requests SELECT * FROM mtc_replay_requests;
+    INSERT INTO mtc_generations SELECT * FROM mtc_replay_generations;
     CALL pg_temp.mtc_rollup_day(true);
   END IF;
 END;
@@ -353,30 +372,47 @@ $replay$;
 CREATE PROCEDURE pg_temp.mtc_publish(dst regclass, baseline regclass, shadow regclass)
 LANGUAGE plpgsql AS $publish$
 DECLARE
-  removed bigint;
-  inserted bigint;
+  item record;
+  dimensions text;
   affected bigint;
 BEGIN
-  EXECUTE format('CREATE TEMP TABLE mtc_remove ON COMMIT DROP AS
-    SELECT b.* FROM %2$s b JOIN (
-      SELECT prior FROM %2$s EXCEPT SELECT ROW(s.*)::%1$s FROM %3$s s
-    ) gone USING (prior)', dst, baseline, shadow);
-  GET DIAGNOSTICS removed = ROW_COUNT;
-  EXECUTE format('CREATE TEMP TABLE mtc_add ON COMMIT DROP AS
-    SELECT * FROM %2$s EXCEPT SELECT (prior).* FROM %1$s', baseline, shadow);
-  GET DIAGNOSTICS inserted = ROW_COUNT;
-  IF removed > 0 THEN
-    EXECUTE format('DELETE FROM %s a USING mtc_remove r
-      WHERE a.ctid = r.tid AND a.xmin = r.version AND a = r.prior', dst);
-    GET DIAGNOSTICS affected = ROW_COUNT;
-    IF affected <> removed THEN
-      RAISE EXCEPTION 'concurrent change in %, retry completed day', dst USING ERRCODE = '40001';
+  -- Mirror the online writer's numeric bucket and bytewise string ordering.
+  -- Interleave removals and additions; remove first only for an identical key.
+  dimensions := '(bucket).tenant_id COLLATE "C", (bucket).key_id COLLATE "C", ' ||
+    CASE WHEN dst = 'usage_analysis_hourly'::regclass THEN '(bucket).hour_bucket, '
+         ELSE '(bucket).day_bucket, ' END ||
+    CASE WHEN dst IN ('usage_analysis_hourly'::regclass,'usage_analysis_daily'::regclass)
+         THEN '(bucket).source_kind COLLATE "C", ' ELSE '' END ||
+    '(bucket).model COLLATE "C", ' ||
+    CASE WHEN dst = 'generation_daily_aggregates'::regclass THEN ''
+         ELSE '(bucket).protocol COLLATE "C", ' END ||
+    '(bucket).status_class COLLATE "C", (bucket).error_code COLLATE "C", (bucket).upstream_account_id COLLATE "C", ' ||
+    CASE WHEN dst = 'generation_daily_aggregates'::regclass THEN ''
+         ELSE '(bucket).model_route_id COLLATE "C", (bucket).service_tier COLLATE "C", ' END ||
+    '(bucket).currency COLLATE "C"';
+  FOR item IN EXECUTE format('
+    WITH desired AS (SELECT ROW(s.*)::%1$s AS bucket FROM %3$s s)
+    SELECT * FROM (
+      SELECT b.prior AS bucket, b.tid, b.version FROM %2$s b JOIN (
+        SELECT prior FROM %2$s EXCEPT SELECT bucket FROM desired
+      ) gone USING (prior)
+      UNION ALL
+      SELECT added.bucket, NULL::tid, NULL::xid FROM (
+        SELECT bucket FROM desired EXCEPT SELECT prior FROM %2$s
+      ) added
+    ) changes ORDER BY %4$s, tid IS NULL', dst, baseline, shadow, dimensions)
+  LOOP
+    IF item.tid IS NOT NULL THEN
+      EXECUTE format('DELETE FROM %s a WHERE a.ctid = $1 AND a.xmin = $2 AND a = $3', dst)
+        USING item.tid, item.version, item.bucket;
+      GET DIAGNOSTICS affected = ROW_COUNT;
+      IF affected <> 1 THEN
+        RAISE EXCEPTION 'concurrent change in %, retry completed day', dst USING ERRCODE = '40001';
+      END IF;
+    ELSE
+      EXECUTE format('INSERT INTO %s SELECT ($1).*', dst) USING item.bucket;
     END IF;
-  END IF;
-  IF inserted > 0 THEN
-    EXECUTE format('INSERT INTO %s SELECT * FROM mtc_add', dst);
-  END IF;
-  DROP TABLE mtc_remove, mtc_add;
+  END LOOP;
 END;
 $publish$;
 CALL pg_temp.mtc_publish('request_daily_aggregates','mtc_old_request','mtc_request_daily');

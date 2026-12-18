@@ -175,12 +175,16 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
         .unwrap();
     assert_eq!(version, unchanged);
 
-    // Force a real repair and race its publication on the same bucket.
-    sqlx::query("UPDATE generation_daily_aggregates SET cost_micros=1")
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    let (before_cas, cas) = script.split_at(script.find("CALL pg_temp.mtc_publish(").unwrap());
+    // One fact, but two contributions in the baseline. A concurrent second
+    // fact brings the truth to two and the live bucket to three. A replay
+    // that rereads live facts could see zero delta against the old baseline.
+    sqlx::query(
+        "UPDATE generation_daily_aggregates SET requests=2, billed_units=4, cost_micros=34",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (before_cas, cas) = script.split_at(script.find("DO $replay$").unwrap());
     sqlx::raw_sql(sqlx::AssertSqlSafe(before_cas))
         .execute(&mut *rebuild)
         .await
@@ -191,10 +195,22 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
             .await
             .unwrap()
     );
-    sqlx::query("UPDATE generation_daily_aggregates SET cost_micros=19")
-        .execute(&mut *online)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO generation_stats_facts(job_id, tenant_id, key_id, created_at, model,
+         status_class, error_code, upstream_account_id, duration_ms, cost_micros, billed_units, currency)
+         SELECT 'second', tenant_id, key_id, created_at, model, status_class, error_code,
+         upstream_account_id, duration_ms, cost_micros, billed_units, currency
+         FROM generation_stats_facts WHERE job_id='job'",
+    )
+    .execute(&mut *online)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE generation_daily_aggregates SET requests=3, billed_units=6, cost_micros=51",
+    )
+    .execute(&mut *online)
+    .await
+    .unwrap();
     online.commit().await.unwrap();
     let error = sqlx::raw_sql(sqlx::AssertSqlSafe(cas))
         .execute(&mut *rebuild)
@@ -208,11 +224,24 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
         .execute(&mut *rebuild)
         .await
         .unwrap();
-    let live: i64 = sqlx::query_scalar("SELECT cost_micros FROM generation_daily_aggregates")
+    let live: i64 = sqlx::query_scalar("SELECT requests FROM generation_daily_aggregates")
         .fetch_one(&db.pool)
         .await
         .unwrap();
-    assert_eq!(live, 19);
+    assert_eq!(live, 3);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script.clone()))
+        .execute(&mut *rebuild)
+        .await
+        .unwrap();
+    let repaired: i64 = sqlx::query_scalar("SELECT requests FROM generation_daily_aggregates")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(repaired, 2);
+    sqlx::query("DELETE FROM generation_stats_facts WHERE job_id='second'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     for (mutation, expected) in [
         (
