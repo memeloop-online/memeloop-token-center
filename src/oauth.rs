@@ -608,19 +608,22 @@ mod tests {
         let catalog = ProviderCatalog::builtins();
         let adapter = resolve_managed_oauth_refresh_adapter(
             &catalog,
-            "openai-codex",
-            managed::codex::TOKEN_ENDPOINT,
+            managed::kimi::PROVIDER_DRIVER,
+            managed::kimi::TOKEN_ENDPOINT,
         )
         .unwrap();
         assert!(matches!(
             adapter.backend(),
-            ManagedOAuthAdapterBackend::Codex
+            ManagedOAuthAdapterBackend::Kimi
         ));
 
         let stored_secret_url = "https://stored-lifecycle-secret.invalid/token";
-        let error =
-            resolve_managed_oauth_refresh_adapter(&catalog, "openai-codex", stored_secret_url)
-                .unwrap_err();
+        let error = resolve_managed_oauth_refresh_adapter(
+            &catalog,
+            managed::kimi::PROVIDER_DRIVER,
+            stored_secret_url,
+        )
+        .unwrap_err();
         assert_eq!(
             error.to_string(),
             "conflict: managed OAuth adapter lifecycle metadata no longer matches the active catalog"

@@ -6,6 +6,14 @@
   "additionalProperties": false,
   "required": ["id", "version", "wit_version"],
   "$defs": {
+    "deviceEndpoint": {
+      "type": "string",
+      "pattern": "^https://auth\\.openai\\.com/[^?#]*$"
+    },
+    "deviceField": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_]{1,64}$"
+    },
     "fixedProtocolHeaders": {
       "type": "object",
       "additionalProperties": false,
@@ -335,6 +343,31 @@
               "token_encoding": {
                 "const": "form"
               },
+              "device_login": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "issuer", "user_code", "device_token", "verification_url",
+                  "redirect_uri", "jwks", "pending_statuses", "device_id_field",
+                  "user_code_field", "user_code_alias", "account_pointer"
+                ],
+                "properties": {
+                  "issuer": { "const": "https://auth.openai.com" },
+                  "user_code": { "$ref": "#/$defs/deviceEndpoint" },
+                  "device_token": { "$ref": "#/$defs/deviceEndpoint" },
+                  "verification_url": { "$ref": "#/$defs/deviceEndpoint" },
+                  "redirect_uri": { "$ref": "#/$defs/deviceEndpoint" },
+                  "jwks": { "$ref": "#/$defs/deviceEndpoint" },
+                  "pending_statuses": {
+                    "type": "array", "minItems": 1,
+                    "items": { "type": "integer", "minimum": 400, "maximum": 499 }
+                  },
+                  "device_id_field": { "$ref": "#/$defs/deviceField" },
+                  "user_code_field": { "$ref": "#/$defs/deviceField" },
+                  "user_code_alias": { "$ref": "#/$defs/deviceField" },
+                  "account_pointer": { "type": "string", "pattern": "^/", "maxLength": 512 }
+                }
+              },
               "adapter_state_schema": {
                 "type": "string"
               }
@@ -352,6 +385,7 @@
                 "else": {
                   "not": { "required": ["scope"] },
                   "properties": {
+                    "device_login": false,
                     "token_endpoint": { "const": "https://auth.kimi.com/api/oauth/token" },
                     "adapter_state_schema": { "const": "kimi-oauth-v1" }
                   }

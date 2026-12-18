@@ -62,7 +62,17 @@ impl Database {
         transport_group: Option<&crate::db::transport_proxy_management::OAuthGroupSnapshot>,
         key_material: &[u8],
     ) -> Result<UpstreamAccountView, AppError> {
-        self.insert_upstream_account(input, transport_group, key_material)
+        self.insert_upstream_account(input, transport_group, None, key_material)
+            .await
+    }
+
+    pub(crate) async fn create_device_account(
+        &self,
+        input: CreateUpstreamAccountInput,
+        catalog: &crate::provider::ProviderCatalog,
+        key_material: &[u8],
+    ) -> Result<UpstreamAccountView, AppError> {
+        self.insert_upstream_account(input, None, Some(catalog), key_material)
             .await
     }
 
@@ -85,6 +95,7 @@ impl Database {
                 oauth_refresh_url: None,
             },
             None,
+            None,
             key_material,
         )
         .await
@@ -94,6 +105,7 @@ impl Database {
         &self,
         mut input: CreateUpstreamAccountInput<impl Into<Option<UpstreamCredential>>>,
         transport_group: Option<&crate::db::transport_proxy_management::OAuthGroupSnapshot>,
+        device_catalog: Option<&crate::provider::ProviderCatalog>,
         key_material: &[u8],
     ) -> Result<UpstreamAccountView, AppError> {
         let credential = input.credential.into();
@@ -121,6 +133,23 @@ impl Database {
         }
         let now = unix_millis();
         let account_id = Uuid::now_v7();
+        let credential = if let Some(catalog) = device_catalog {
+            let current = credential
+                .as_ref()
+                .ok_or_else(|| AppError::internal("missing_device_credential"))?;
+            crate::oauth::refresh_recipe::reject_supplied_binding(current)?;
+            let bound = crate::oauth::refresh_recipe::adopt_device_recipe(
+                catalog,
+                account_id,
+                input.oauth_driver.as_deref().unwrap_or_default(),
+                input.oauth_refresh_url.as_deref().unwrap_or_default(),
+                current,
+            )?
+            .ok_or_else(|| AppError::internal("missing_device_binding"))?;
+            Some(bound)
+        } else {
+            credential
+        };
         let tenant_candidate = Uuid::now_v7();
         let mut config_json = serde_json::to_string(&input.config)
             .map_err(|_| AppError::internal("accounts_create_upstream_account_with_transport_1"))?;

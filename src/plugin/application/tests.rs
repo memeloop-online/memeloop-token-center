@@ -1357,7 +1357,7 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
         "id": "codex-refresh-fixture", "version": "1.0.0", "wit_version": "0.2.0",
         "wasm": null,
         "contributions": {
-            "managed_oauth_refresh": [ManagedOAuthRefreshRecipe::legacy_codex()],
+            "managed_oauth_refresh": [ManagedOAuthRefreshRecipe::codex_fixture()],
             "provider_forward": {
                 "provider_id": PROVIDER_DRIVER, "api_version": "provider-forward-v1",
                 "method": "post", "decision": "forward", "path": "host", "headers": {}
@@ -1527,16 +1527,14 @@ async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package
         .unwrap()
         .is_none()
     );
-    assert!(matches!(
+    assert!(
         crate::oauth::resolve_managed_oauth_refresh_adapter(
             &snapshot.providers,
             OAUTH_DRIVER,
             endpoint
         )
-        .unwrap()
-        .backend(),
-        crate::provider::ManagedOAuthAdapterBackend::Codex
-    ));
+        .is_err()
+    );
 
     provenance["source"] = json!("ghcr.io/example/unapproved-substitute");
     std::fs::write(&provenance_path, serde_json::to_vec(&provenance).unwrap()).unwrap();

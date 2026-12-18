@@ -765,7 +765,7 @@ fn builtin_codex_routes_openai_and_verified_image_generation() {
     assert!(
         catalog
             .managed_oauth_adapter_for_driver("openai-codex")
-            .is_ok()
+            .is_err()
     );
 }
 

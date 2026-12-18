@@ -142,7 +142,6 @@ pub(crate) struct ResolvedManagedOAuthAdapter {
 #[derive(Clone, Debug)]
 pub(crate) enum ManagedOAuthAdapterBackend {
     Kimi,
-    Codex,
     SignedForm(ApprovedRefreshRecipe),
 }
 
@@ -160,7 +159,6 @@ impl ResolvedManagedOAuthAdapter {
     pub(crate) fn refresh_url(&self) -> &str {
         match &self.backend {
             ManagedOAuthAdapterBackend::Kimi => crate::oauth::managed::kimi::TOKEN_ENDPOINT,
-            ManagedOAuthAdapterBackend::Codex => crate::oauth::managed::codex::TOKEN_ENDPOINT,
             ManagedOAuthAdapterBackend::SignedForm(approved) => &approved.recipe.token_endpoint,
         }
     }
@@ -1083,18 +1081,10 @@ impl ProviderCatalog {
             signed_forward: Arc::default(),
             signed_catalogs: Arc::default(),
             catalog_refresh_drivers: Arc::default(),
-            builtin_managed_oauth: Arc::new(vec![
-                BuiltinManagedOAuthRegistration {
-                    provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
-                    backend: ManagedOAuthAdapterBackend::Kimi,
-                },
-                BuiltinManagedOAuthRegistration {
-                    // New authorization uses the native driver. Historical
-                    // rows are handled by the explicit database upgrade path.
-                    provider_driver: "openai-codex",
-                    backend: ManagedOAuthAdapterBackend::Codex,
-                },
-            ]),
+            builtin_managed_oauth: Arc::new(vec![BuiltinManagedOAuthRegistration {
+                provider_driver: crate::oauth::managed::kimi::PROVIDER_DRIVER,
+                backend: ManagedOAuthAdapterBackend::Kimi,
+            }]),
         }
     }
 
@@ -1438,6 +1428,51 @@ impl ProviderCatalog {
         Ok(ResolvedManagedOAuthAdapter {
             backend: ManagedOAuthAdapterBackend::SignedForm(entry.approved.clone()),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_device_fixture(&mut self) {
+        let mut recipe = crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe::codex_fixture();
+        let login =
+            crate::oauth::codex_device::CodexDeviceEndpoints::for_test("https://auth.openai.com")
+                .login;
+        recipe.device_login = Some(Box::new(login));
+        recipe.validate().unwrap();
+        Arc::make_mut(&mut self.signed_refresh).insert(
+            ("device-fixture".into(), recipe.id.clone()),
+            SignedRefreshRecipe {
+                package_digest: "fixture".into(),
+                approved: ApprovedRefreshRecipe {
+                    recipe,
+                    static_headers: None,
+                },
+            },
+        );
+    }
+
+    pub(crate) fn device_recipe(
+        &self,
+        driver: &str,
+    ) -> Result<
+        (
+            &crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe,
+            &str,
+            &str,
+        ),
+        AppError,
+    > {
+        let mut candidates = self.signed_refresh.iter().filter(|(_, entry)| {
+            entry.approved.recipe.provider_id == driver
+                && entry.approved.recipe.device_login.is_some()
+        });
+        match (candidates.next(), candidates.next()) {
+            (Some(((package, _), entry)), None) => {
+                Ok((&entry.approved.recipe, package, &entry.package_digest))
+            }
+            _ => Err(AppError::Conflict(
+                "OAuth device login requires one approved package".into(),
+            )),
+        }
     }
 
     pub(crate) fn managed_oauth_adapter_for_driver(

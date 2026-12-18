@@ -181,7 +181,7 @@ pub(in crate::api) async fn start_codex_oauth(
                 proxy_url: session_proxy_url,
                 reauthorize,
             },
-            state.config.key_pepper.as_bytes(),
+            &state.providers,
             unix_millis(),
             state.config.codex_test_loopback,
         )
@@ -270,7 +270,7 @@ async fn poll_codex_oauth_impl(
         &state.db,
         &state.http,
         session_token,
-        state.config.key_pepper.as_bytes(),
+        &state.providers,
         unix_millis(),
         CodexDevicePollScope {
             required_tenant: service.tenant_external_id.as_deref(),
@@ -325,6 +325,7 @@ async fn codex_oauth_response(
             let session_id = ready.session_id;
             let result = async {
                 require_service_tenant(&service, &ready.tenant_external_id)?;
+                let (recipe, _, _) = state.providers.device_recipe(CODEX_PROVIDER_DRIVER)?;
                 validate_provider_schema(
                     &state,
                     CODEX_PROVIDER_DRIVER,
@@ -370,9 +371,7 @@ async fn codex_oauth_response(
                                     driver: CODEX_PROVIDER_DRIVER.to_owned(),
                                     oauth_session_id: ready.session_id,
                                     oauth_driver: CODEX_OAUTH_DRIVER.to_owned(),
-                                    oauth_refresh_url: Some(
-                                        crate::oauth::codex_device::TOKEN_ENDPOINT.to_owned(),
-                                    ),
+                                    oauth_refresh_url: Some(recipe.token_endpoint.clone()),
                                     provider_config: None,
                                     credential: ready.credential,
                                 },
@@ -383,7 +382,7 @@ async fn codex_oauth_response(
                     None => {
                         state
                             .db
-                            .create_upstream_account(
+                            .create_device_account(
                                 CreateUpstreamAccountInput {
                                     tenant_external_id: ready.tenant_external_id,
                                     name: ready.account_name,
@@ -392,10 +391,9 @@ async fn codex_oauth_response(
                                     credential: ready.credential,
                                     oauth_session_id: Some(ready.session_id),
                                     oauth_driver: Some(CODEX_OAUTH_DRIVER.to_owned()),
-                                    oauth_refresh_url: Some(
-                                        crate::oauth::codex_device::TOKEN_ENDPOINT.to_owned(),
-                                    ),
+                                    oauth_refresh_url: Some(recipe.token_endpoint.clone()),
                                 },
+                                &state.providers,
                                 state.config.key_pepper.as_bytes(),
                             )
                             .await?
@@ -1065,6 +1063,22 @@ async fn refresh_managed_upstream_oauth_impl(
                 "this OAuth lifecycle does not support a private proxy".into(),
             ));
         }
+        // The existing generation CAS persists the grant together with a
+        // successful rotation; a failed exchange does not mutate the account.
+        let credential = if account.driver == crate::oauth::codex_device::PROVIDER_DRIVER
+            && crate::oauth::refresh_recipe::NativeRefreshProfile::Codex.supports_lifecycle(&driver)
+        {
+            crate::oauth::refresh_recipe::adopt_device_recipe(
+                &state.providers,
+                account_id,
+                &driver,
+                &refresh_url,
+                &credential,
+            )?
+            .unwrap_or(credential)
+        } else {
+            credential
+        };
         let transport_selection = if account.driver == crate::oauth::codex_device::PROVIDER_DRIVER
             || crate::oauth::authorization_code::supports_managed_transport(&credential)
         {

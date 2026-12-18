@@ -1410,7 +1410,7 @@ mod tests {
                 })
             } else {
                 json!({
-                    "managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()],
+                    "managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::codex_fixture()],
                     "provider_forward": {
                         "provider_id": codex_device::PROVIDER_DRIVER, "api_version": "provider-forward-v1",
                         "method": "post", "decision": "forward", "path": "host", "headers": {}

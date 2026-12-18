@@ -56,9 +56,6 @@ pub async fn refresh_managed_oauth_credential(
         ManagedOAuthAdapterBackend::Kimi => {
             managed::kimi::refresh(http, credential, allow_test_loopback, request_guard).await
         }
-        ManagedOAuthAdapterBackend::Codex => {
-            managed::codex::refresh(http, credential, allow_test_loopback, request_guard).await
-        }
     }
 }
 

@@ -14,6 +14,7 @@ async fn interrupted_exchange_is_not_replayed_after_worker_restart() {
     let key = b"device-restart-fixture-key-at-least-32-bytes";
     let session_id = Uuid::now_v7();
     let state = CodexDeviceLoginState {
+        recipe_digest: "fixture".into(),
         session_id,
         tenant_external_id: "restart-fixture".into(),
         account_name: "Synthetic".into(),

@@ -7,7 +7,6 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use url::Url;
 use uuid::Uuid;
 
 use crate::{
@@ -18,20 +17,17 @@ use crate::{
     provider::UpstreamCredential,
 };
 
-use super::OAuthReauthorizationTarget;
+use super::{OAuthReauthorizationTarget, refresh_recipe::DeviceLoginRecipe};
 
 pub const PROVIDER_DRIVER: &str = "openai-codex";
 pub const OAUTH_DRIVER: &str = "openai_codex_device";
-pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-pub const TOKEN_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
+#[cfg(test)]
+const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
+pub use super::managed::codex::TOKEN_ENDPOINT;
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
-const DEVICE_USER_CODE_ENDPOINT: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
-const DEVICE_TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
+#[cfg(test)]
 const DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
-const DEVICE_TOKEN_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
-const JWKS_ENDPOINT: &str = "https://auth.openai.com/.well-known/jwks.json";
-const EXPECTED_ISSUER: &str = "https://auth.openai.com";
 const SESSION_LIFETIME_MILLIS: i64 = 15 * 60 * 1_000;
 const DEFAULT_POLL_SECONDS: u64 = 5;
 const MIN_POLL_SECONDS: u64 = 1;
@@ -55,7 +51,7 @@ pub struct StartCodexDeviceLogin {
 pub struct CodexDeviceLoginStart {
     pub session_id: Uuid,
     pub driver: &'static str,
-    pub verification_url: &'static str,
+    pub verification_url: String,
     pub user_code: String,
     pub session_token: String,
     pub expires_at: i64,
@@ -65,6 +61,8 @@ pub struct CodexDeviceLoginStart {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReadyCodexDeviceLogin {
+    #[serde(default)]
+    pub(crate) recipe_digest: String,
     pub session_id: Uuid,
     pub tenant_external_id: String,
     pub account_name: String,
@@ -96,6 +94,8 @@ pub struct CodexDevicePollScope<'a> {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CodexDeviceLoginState {
+    #[serde(default)]
+    recipe_digest: String,
     session_id: Uuid,
     tenant_external_id: String,
     account_name: String,
@@ -129,13 +129,11 @@ struct CodexDeviceSessionToken {
 }
 
 #[derive(Clone, Debug)]
-struct CodexDeviceEndpoints {
-    user_code: String,
-    device_token: String,
-    verification_url: String,
+pub(crate) struct CodexDeviceEndpoints {
+    pub(crate) login: DeviceLoginRecipe,
+    client_id: String,
+    recipe_digest: String,
     token: String,
-    jwks: String,
-    issuer: String,
 }
 
 struct CodexDevicePollRuntime<'a> {
@@ -146,26 +144,39 @@ struct CodexDevicePollRuntime<'a> {
 }
 
 impl CodexDeviceEndpoints {
-    fn production() -> Self {
-        Self {
-            user_code: DEVICE_USER_CODE_ENDPOINT.to_owned(),
-            device_token: DEVICE_TOKEN_ENDPOINT.to_owned(),
-            verification_url: DEVICE_VERIFICATION_URL.to_owned(),
-            token: TOKEN_ENDPOINT.to_owned(),
-            jwks: JWKS_ENDPOINT.to_owned(),
-            issuer: EXPECTED_ISSUER.to_owned(),
-        }
+    fn approved(catalog: &crate::provider::ProviderCatalog) -> Result<Self, AppError> {
+        let (recipe, _, digest) = catalog.device_recipe(PROVIDER_DRIVER)?;
+        Ok(Self {
+            login: recipe
+                .device_login
+                .as_deref()
+                .ok_or_else(device_error)?
+                .clone(),
+            token: recipe.token_endpoint.clone(),
+            client_id: recipe.client_id.clone(),
+            recipe_digest: digest.to_owned(),
+        })
     }
 
     #[cfg(test)]
-    fn for_test(origin: &str) -> Self {
+    pub(crate) fn for_test(origin: &str) -> Self {
         Self {
-            user_code: format!("{origin}/device/usercode"),
-            device_token: format!("{origin}/device/token"),
-            verification_url: DEVICE_VERIFICATION_URL.to_owned(),
+            client_id: CLIENT_ID.into(),
+            recipe_digest: "fixture".into(),
             token: format!("{origin}/oauth/token"),
-            jwks: format!("{origin}/jwks"),
-            issuer: EXPECTED_ISSUER.to_owned(),
+            login: DeviceLoginRecipe {
+                user_code: format!("{origin}/device/usercode"),
+                device_token: format!("{origin}/device/token"),
+                verification_url: DEVICE_VERIFICATION_URL.to_owned(),
+                jwks: format!("{origin}/jwks"),
+                issuer: "https://auth.openai.com".into(),
+                redirect_uri: "https://auth.openai.com/deviceauth/callback".into(),
+                pending_statuses: vec![403, 404],
+                device_id_field: "device_auth_id".into(),
+                user_code_field: "user_code".into(),
+                user_code_alias: "usercode".into(),
+                account_pointer: "/https:~1~1api.openai.com~1auth/chatgpt_account_id".into(),
+            },
         }
     }
 }
@@ -173,23 +184,6 @@ impl CodexDeviceEndpoints {
 #[derive(Serialize)]
 struct DeviceUserCodeRequest<'a> {
     client_id: &'a str,
-}
-
-#[derive(Deserialize)]
-struct DeviceUserCodeResponse {
-    device_auth_id: String,
-    #[serde(default)]
-    user_code: String,
-    #[serde(default)]
-    usercode: String,
-    #[serde(default)]
-    interval: Option<Value>,
-}
-
-#[derive(Serialize)]
-struct DeviceTokenRequest<'a> {
-    device_auth_id: &'a str,
-    user_code: &'a str,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -207,24 +201,11 @@ struct OAuthTokenResponse {
     expires_in: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct VerifiedIdTokenClaims {
-    iat: i64,
-    sub: String,
-    #[serde(rename = "https://api.openai.com/auth")]
-    openai_auth: OpenAiAuthClaims,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiAuthClaims {
-    chatgpt_account_id: String,
-}
-
 pub async fn start_codex_device_login(
     db: &Database,
     http: &dyn crate::http_settings::HttpClientSource,
     input: StartCodexDeviceLogin,
-    key_material: &[u8],
+    catalog: &crate::provider::ProviderCatalog,
     now: i64,
     allow_test_loopback: bool,
 ) -> Result<CodexDeviceLoginStart, AppError> {
@@ -232,10 +213,9 @@ pub async fn start_codex_device_login(
         http,
         db,
         input,
-        key_material,
         now,
         allow_test_loopback,
-        &CodexDeviceEndpoints::production(),
+        &CodexDeviceEndpoints::approved(catalog)?,
     )
     .await
 }
@@ -244,7 +224,6 @@ async fn start_codex_device_login_at(
     http: &dyn crate::http_settings::HttpClientSource,
     db: &Database,
     input: StartCodexDeviceLogin,
-    _key_material: &[u8],
     now: i64,
     allow_test_loopback: bool,
     endpoints: &CodexDeviceEndpoints,
@@ -253,9 +232,9 @@ async fn start_codex_device_login_at(
     validate_account_text(input.account_name.trim(), 200, "account name")?;
     let response = post_json(
         http,
-        &endpoints.user_code,
+        &endpoints.login.user_code,
         &DeviceUserCodeRequest {
-            client_id: CLIENT_ID,
+            client_id: &endpoints.client_id,
         },
         input.proxy_url.as_deref(),
         allow_test_loopback,
@@ -265,27 +244,29 @@ async fn start_codex_device_login_at(
         return Err(device_error());
     }
     let body = bounded_body(response).await.map_err(|_| device_error())?;
-    let response: DeviceUserCodeResponse =
-        serde_json::from_slice(&body).map_err(|_| device_error())?;
-    let user_code = if response.user_code.is_empty() {
-        response.usercode
-    } else {
-        response.user_code
-    };
-    validate_secret_text(&response.device_auth_id)?;
+    let response: Value = serde_json::from_slice(&body).map_err(|_| device_error())?;
+    let field = |name: &str| response.get(name).and_then(Value::as_str);
+    let device_auth_id = field(&endpoints.login.device_id_field).ok_or_else(device_error)?;
+    let user_code = field(&endpoints.login.user_code_field)
+        .filter(|value| !value.is_empty())
+        .or_else(|| field(&endpoints.login.user_code_alias))
+        .ok_or_else(device_error)?
+        .to_owned();
+    validate_secret_text(device_auth_id)?;
     validate_user_code(&user_code)?;
-    let poll_interval_seconds = parse_poll_seconds(response.interval.as_ref());
+    let poll_interval_seconds = parse_poll_seconds(response.get("interval"));
     let session_id = Uuid::now_v7();
     let expires_at = now.saturating_add(SESSION_LIFETIME_MILLIS);
     let not_before = now.saturating_add(seconds_millis(poll_interval_seconds));
     let state = CodexDeviceLoginState {
+        recipe_digest: endpoints.recipe_digest.clone(),
         session_id,
         tenant_external_id: input.tenant_external_id,
         account_name: input.account_name.trim().to_owned(),
         provider_config: input.provider_config,
         proxy_url: input.proxy_url,
         operator_service_id: input.operator_service_id,
-        device_auth_id: response.device_auth_id,
+        device_auth_id: device_auth_id.to_owned(),
         user_code: user_code.clone(),
         poll_interval_seconds,
         not_before,
@@ -313,7 +294,7 @@ async fn start_codex_device_login_at(
         expires_at,
     })
     .await?;
-    let verification_url = exact_verification_url(&endpoints.verification_url)?;
+    let verification_url = endpoints.login.verification_url.clone();
     Ok(CodexDeviceLoginStart {
         session_id,
         driver: PROVIDER_DRIVER,
@@ -330,7 +311,7 @@ pub async fn poll_codex_device_login(
     db: &Database,
     http: &dyn crate::http_settings::HttpClientSource,
     session_token: &str,
-    _key_material: &[u8],
+    catalog: &crate::provider::ProviderCatalog,
     now: i64,
     scope: CodexDevicePollScope<'_>,
     allow_test_loopback: bool,
@@ -343,7 +324,7 @@ pub async fn poll_codex_device_login(
             now,
             scope,
             allow_test_loopback,
-            endpoints: &CodexDeviceEndpoints::production(),
+            endpoints: &CodexDeviceEndpoints::approved(catalog)?,
         },
     )
     .await
@@ -429,7 +410,14 @@ async fn poll_codex_device_login_at(
             lease_owner,
             ready_ciphertext,
         } => {
-            let ready = decode_handle(&ready_ciphertext)?;
+            let ready: ReadyCodexDeviceLogin = decode_handle(&ready_ciphertext)?;
+            if ready.recipe_digest != endpoints.recipe_digest {
+                db.release_oauth_login_poll(session.session_id, lease_owner, now)
+                    .await?;
+                return Err(AppError::Conflict(
+                    "OAuth login package changed; restart device login".into(),
+                ));
+            }
             return Ok(CodexDevicePollResult::Ready {
                 lease_owner,
                 login: Box::new(ready),
@@ -444,6 +432,13 @@ async fn poll_codex_device_login_at(
         }
     };
 
+    if state.recipe_digest != endpoints.recipe_digest {
+        db.release_oauth_login_poll(state.session_id, lease_owner, now)
+            .await?;
+        return Err(AppError::Conflict(
+            "OAuth login package changed; restart device login".into(),
+        ));
+    }
     if state.exchange_dispatched && state.issued_token.is_none() {
         db.fail_oauth_login_poll(state.session_id, lease_owner, now)
             .await?;
@@ -454,11 +449,11 @@ async fn poll_codex_device_login_at(
     if state.device_token.is_none() {
         let response = post_json(
             http,
-            &endpoints.device_token,
-            &DeviceTokenRequest {
-                device_auth_id: &state.device_auth_id,
-                user_code: &state.user_code,
-            },
+            &endpoints.login.device_token,
+            &json!({
+                (endpoints.login.device_id_field.as_str()): state.device_auth_id,
+                (endpoints.login.user_code_field.as_str()): state.user_code,
+            }),
             state.proxy_url.as_deref(),
             allow_test_loopback,
         )
@@ -471,7 +466,11 @@ async fn poll_codex_device_login_at(
                 return Err(reason);
             }
         };
-        if matches!(response.status().as_u16(), 403 | 404) {
+        if endpoints
+            .login
+            .pending_statuses
+            .contains(&response.status().as_u16())
+        {
             drop(response);
             db.release_oauth_login_poll(state.session_id, lease_owner, now)
                 .await?;
@@ -535,7 +534,7 @@ async fn poll_codex_device_login_at(
     .await?;
     validate_secret_text(&token.access_token)?;
     validate_secret_text(&token.refresh_token)?;
-    super::managed::account_id(&claims.openai_auth.chatgpt_account_id, "OpenAI Codex")?;
+    super::managed::account_id(&claims, "OpenAI Codex")?;
     if !(1..=MAX_TOKEN_LIFETIME_SECONDS).contains(&token.expires_in) {
         return Err(device_error());
     }
@@ -550,6 +549,7 @@ async fn poll_codex_device_login_at(
         )
         .ok_or_else(device_error)?;
     let ready = ReadyCodexDeviceLogin {
+        recipe_digest: endpoints.recipe_digest.clone(),
         session_id: state.session_id,
         tenant_external_id: state.tenant_external_id,
         account_name: state.account_name,
@@ -562,7 +562,7 @@ async fn poll_codex_device_login_at(
             prefix: "Bearer ".to_owned(),
             adapter_state: Some(json!({
                 "schema": "openai-codex-oauth-v1",
-                "account_id": claims.openai_auth.chatgpt_account_id,
+                "account_id": claims,
             })),
             proxy_network_scope: state.proxy_url.as_ref().map(|_| OutboundScope::Private),
             proxy_url: state.proxy_url,
@@ -606,9 +606,9 @@ async fn exchange_authorization_code(
 ) -> Result<OAuthTokenResponse, AppError> {
     let form = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", "authorization_code")
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", &endpoints.client_id)
         .append_pair("code", code)
-        .append_pair("redirect_uri", DEVICE_TOKEN_REDIRECT_URI)
+        .append_pair("redirect_uri", &endpoints.login.redirect_uri)
         .append_pair("code_verifier", verifier)
         .finish();
     let client = oauth_client(http, &endpoints.token, proxy_url, allow_test_loopback).await?;
@@ -634,16 +634,16 @@ async fn verify_id_token(
     proxy_url: Option<&str>,
     allow_test_loopback: bool,
     endpoints: &CodexDeviceEndpoints,
-) -> Result<VerifiedIdTokenClaims, AppError> {
+) -> Result<String, AppError> {
     validate_secret_text(id_token)?;
     let header = decode_header(id_token).map_err(|_| device_error())?;
     if header.alg != Algorithm::RS256 {
         return Err(device_error());
     }
     let kid = header.kid.as_deref().ok_or_else(device_error)?;
-    let client = oauth_client(http, &endpoints.jwks, proxy_url, allow_test_loopback).await?;
+    let client = oauth_client(http, &endpoints.login.jwks, proxy_url, allow_test_loopback).await?;
     let response = client
-        .get(&endpoints.jwks)
+        .get(&endpoints.login.jwks)
         .header(ACCEPT, "application/json")
         .send()
         .await
@@ -656,22 +656,28 @@ async fn verify_id_token(
     let jwk = jwks.find(kid).ok_or_else(device_error)?;
     let key = DecodingKey::from_jwk(jwk).map_err(|_| device_error())?;
     let mut validation = Validation::new(Algorithm::RS256);
-    validation.set_audience(&[CLIENT_ID]);
-    validation.set_issuer(&[endpoints.issuer.as_str()]);
+    validation.set_audience(&[endpoints.client_id.as_str()]);
+    validation.set_issuer(&[endpoints.login.issuer.as_str()]);
     validation.set_required_spec_claims(&["exp", "iat", "iss", "aud", "sub"]);
     validation.leeway = 30;
-    let token =
-        decode::<VerifiedIdTokenClaims>(id_token, &key, &validation).map_err(|_| device_error())?;
+    let token = decode::<Value>(id_token, &key, &validation).map_err(|_| device_error())?;
+    let iat = token.claims["iat"].as_i64().ok_or_else(device_error)?;
+    let sub = token.claims["sub"].as_str().ok_or_else(device_error)?;
     let now_seconds = now.div_euclid(1_000);
-    if token.claims.iat <= 0
-        || token.claims.iat > now_seconds.saturating_add(30)
-        || token.claims.sub.is_empty()
-        || token.claims.sub.len() > 512
-        || token.claims.sub.chars().any(char::is_control)
+    if iat <= 0
+        || iat > now_seconds.saturating_add(30)
+        || sub.is_empty()
+        || sub.len() > 512
+        || sub.chars().any(char::is_control)
     {
         return Err(device_error());
     }
-    Ok(token.claims)
+    token
+        .claims
+        .pointer(&endpoints.login.account_pointer)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(device_error)
 }
 
 async fn post_json<T: Serialize + ?Sized>(
@@ -730,14 +736,6 @@ fn seconds_millis(seconds: u64) -> i64 {
     i64::try_from(seconds)
         .unwrap_or(i64::MAX)
         .saturating_mul(1_000)
-}
-
-fn exact_verification_url(value: &str) -> Result<&'static str, AppError> {
-    let parsed = Url::parse(value).map_err(|_| device_error())?;
-    if parsed.as_str() != DEVICE_VERIFICATION_URL {
-        return Err(device_error());
-    }
-    Ok(DEVICE_VERIFICATION_URL)
 }
 
 fn validate_account_text(value: &str, max: usize, label: &str) -> Result<(), AppError> {
@@ -949,7 +947,6 @@ mod tests {
                 proxy_url: Some(proxy_url.clone()),
                 reauthorize: None,
             },
-            key_material,
             now,
             true,
             &endpoints,

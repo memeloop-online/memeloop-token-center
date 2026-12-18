@@ -45,7 +45,8 @@ async fn worker_reports_stale_account_conflict_without_replacing_or_creating_an_
 }
 
 async fn staged_login_recovery(stale_account: bool) {
-    let (state, _directory) = test_state().await;
+    let (mut state, _directory) = test_state().await;
+    state.providers.install_device_fixture();
     let key = state.config.key_pepper.as_bytes();
     let config = json!({"base_url":"https://chatgpt.com/backend-api/codex","network_scope":"public","reservation_token_bounds":{}});
     let original = state
@@ -115,6 +116,7 @@ async fn staged_login_recovery(stale_account: bool) {
         panic!("expected claim")
     };
     let ready = ReadyCodexDeviceLogin {
+        recipe_digest: "fixture".into(),
         session_id,
         tenant_external_id: reference.tenant_external_id.clone(),
         account_name: original.name.clone(),
