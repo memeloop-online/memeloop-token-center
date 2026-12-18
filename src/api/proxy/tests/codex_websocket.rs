@@ -404,6 +404,132 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
 }
 
 #[tokio::test]
+async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_ack() {
+    let fixture = codex_route_fixture("websocket-interrupt").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (stream, _) = upstream.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        for index in 0..3 {
+            let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let create: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(create["type"], "response.create");
+            assert_eq!(
+                create["input"],
+                json!([{"role":"user","content":format!("turn-{index}")}])
+            );
+            if index != 0 {
+                assert_eq!(
+                    create["previous_response_id"],
+                    format!("resp-{}", index - 1)
+                );
+            }
+            let id = format!("resp-{index}");
+            let created = json!({"type":"response.created","response":{"id":id}});
+            socket
+                .send(Message::Text(created.to_string().into()))
+                .await
+                .unwrap();
+            let mut response = completed_response_with_usage(3, 7);
+            response["id"] = id.clone().into();
+            response["output"] = json!([]);
+            let completed = json!({"type":"response.completed","response":response});
+            let mut events = vec![completed];
+            if index < 2 {
+                let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let interrupt: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    interrupt,
+                    json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+                );
+                events.insert(
+                    index,
+                    json!({"type":"response.interrupt.accepted","response_id":id}),
+                );
+            }
+            for event in events {
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
+        crate::api::responses_ws::TestEndpoint(endpoint),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    let (mut client, _) = connect_async(handshake).await.unwrap();
+    let interrupt = |id: &str| {
+        Message::Text(
+            json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+                .to_string()
+                .into(),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for index in 0..3 {
+            let id = format!("resp-{index}");
+            let mut create = json!({"type":"response.create","model":fixture.model,"input":[{"role":"user","content":format!("turn-{index}")}]});
+            if index != 0 {
+                create["previous_response_id"] = format!("resp-{}", index-1).into();
+            }
+            client.send(Message::Text(create.to_string().into())).await.unwrap();
+            let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let created: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(created["type"], "response.created", "{created}");
+            assert_eq!(created["response"]["id"], id);
+            if index < 2 {
+                for (target, expected) in [("unknown", "response.interrupt.failed"), ("resp-0", "response.interrupt.accepted")] {
+                    if target == id {continue;}
+                    client.send(interrupt(target)).await.unwrap();
+                    let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(reply["type"], expected, "{reply}");
+                    assert_eq!(reply["response_id"], target);
+                }
+                client.send(interrupt(&id)).await.unwrap();
+            }
+            let mut expected = vec!["response.completed"];
+            if index < 2 {
+                expected.insert(index, "response.interrupt.accepted");
+            }
+            for kind in expected {
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(event["type"], kind, "{event}");
+                assert_eq!(event.pointer("/response/id").unwrap_or(&event["response_id"]), &id);
+            }
+        }
+        client.send(interrupt("resp-2")).await.unwrap();
+        let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply, json!({"type":"response.interrupt.accepted","response_id":"resp-2"}));
+        peer.await.unwrap();
+    }).await.unwrap();
+    wait_for_request_settlement(&fixture, 3).await;
+    assert_eq!(
+        fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+    gateway.abort();
+}
+
+#[tokio::test]
 async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
     let fixture = codex_route_fixture("websocket-controls").await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();

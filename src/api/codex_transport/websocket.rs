@@ -33,6 +33,7 @@ struct Native {
     socket: Socket,
     identity: Identity,
     response: String,
+    awaiting_ack: bool,
 }
 
 #[derive(PartialEq)]
@@ -52,7 +53,8 @@ pub(in crate::api) struct Turn {
     previous: Option<String>,
     pending: Arc<Mutex<Option<Idle>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
-    downstream: tokio::sync::watch::Receiver<()>,
+    downstream: tokio::sync::watch::Receiver<Option<String>>,
+    native: Arc<OnceLock<()>>,
     pin: Option<(Uuid, Uuid)>,
     warmup: bool,
     pub(in crate::api) official_codex: bool,
@@ -84,7 +86,7 @@ impl Session {
     pub(in crate::api) fn prepare(
         &self,
         request: &mut Value,
-        downstream: tokio::sync::watch::Receiver<()>,
+        downstream: tokio::sync::watch::Receiver<Option<String>>,
         official_codex: bool,
     ) -> Result<Turn, &'static str> {
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
@@ -128,6 +130,7 @@ impl Session {
             pending: Arc::default(),
             failure: Arc::default(),
             downstream,
+            native: Arc::default(),
             pin,
             warmup,
             official_codex,
@@ -136,6 +139,36 @@ impl Session {
 }
 
 impl Turn {
+    pub(in crate::api) fn supports_interrupt(&self) -> bool {
+        self.native.get().is_some()
+    }
+
+    // The completion may win the race with its acknowledgement. Consume the
+    // outstanding control reply before reusing this socket for another turn.
+    pub(in crate::api) async fn finish_interrupt(&self, id: &str) -> bool {
+        let Some(Idle::Native(mut native)) = self.pending.lock().ok().and_then(|mut p| p.take())
+        else {
+            return false;
+        };
+        if native.response != id {
+            return false;
+        }
+        if native.awaiting_ack {
+            let Ok(reply) = upstream::read(&mut native.socket).await else {
+                return false;
+            };
+            if reply["type"] != "response.interrupt.accepted" || reply["response_id"] != id {
+                return false;
+            }
+            native.awaiting_ack = false;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = Some(Idle::Native(native));
+            return true;
+        }
+        false
+    }
+
     pub(in crate::api) fn failure(&self) -> Option<(u16, &'static str)> {
         self.failure.get().copied()
     }
@@ -279,20 +312,52 @@ impl Turn {
             }
         };
         upstream::send(&mut socket, body.clone()).await?;
+        let _ = self.native.set(());
         let turn = self.clone();
         let stream = futures_util::stream::try_unfold(
-            Some((socket, identity, turn)),
+            Some((socket, identity, turn, None::<String>, false)),
             |state| async move {
-                let Some((mut socket, identity, mut turn)) = state else {
+                let Some((mut socket, identity, mut turn, mut awaiting, mut rejected)) = state
+                else {
                     return Ok::<_, std::io::Error>(None);
                 };
                 // The archive owns a separate drain task, so dropping just
                 // the delivery body cannot interrupt a silent generation.
-                let event = tokio::select! {
-                    biased;
-                    event = upstream::read(&mut socket) => event?,
-                    _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
+                let event = loop {
+                    tokio::select! {
+                        biased;
+                        changed = turn.downstream.changed() => {
+                            changed.map_err(|_| std::io::Error::other("downstream_disconnected"))?;
+                            awaiting = turn.downstream.borrow_and_update().clone();
+                            let command = serde_json::json!({"type":"response.interrupt",
+                                "response_id":awaiting,"mode":"discard_partial_items"});
+                            upstream::send(&mut socket, command.to_string().into()).await.map_err(std::io::Error::other)?;
+                        }
+                        event = upstream::read(&mut socket) => break event?,
+                    }
                 };
+                if matches!(
+                    event["type"].as_str(),
+                    Some("error" | "response.error" | "response.failed")
+                ) {
+                    tracing::warn!(
+                        status = event["status"].as_u64(),
+                        invalid_websocket_message =
+                            event["error"]["code"] == "invalid_websocket_message",
+                        interrupt_pending = awaiting.is_some(),
+                        "upstream responses websocket error"
+                    );
+                }
+                if matches!(
+                    event["type"].as_str(),
+                    Some("response.interrupt.accepted" | "response.interrupt.failed")
+                ) {
+                    if awaiting.is_none() || event["response_id"].as_str() != awaiting.as_deref() {
+                        return Err(std::io::Error::other("unexpected_interrupt_ack"));
+                    }
+                    awaiting = None;
+                    rejected = event["type"] == "response.interrupt.failed";
+                }
                 let missing = identity
                     .protocol
                     .as_ref()
@@ -306,7 +371,8 @@ impl Turn {
                     let _ = turn.failure.set((400, MISSING));
                 }
                 let next = if turn.observe(&event) {
-                    if event["type"] == "response.completed"
+                    if !rejected
+                        && event["type"] == "response.completed"
                         && let Some(id) = event
                             .pointer("/response/id")
                             .and_then(Value::as_str)
@@ -317,11 +383,12 @@ impl Turn {
                             socket,
                             identity,
                             response: id.to_owned(),
+                            awaiting_ack: awaiting.is_some(),
                         })));
                     }
                     None
                 } else {
-                    Some((socket, identity, turn))
+                    Some((socket, identity, turn, awaiting, rejected))
                 };
                 Ok(Some((
                     bytes::Bytes::from(format!("data: {event}\n\n")),

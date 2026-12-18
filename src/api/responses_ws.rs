@@ -38,7 +38,7 @@ pub(super) fn current() -> Option<Turn> {
 type Writer = SplitSink<WebSocket, Message>;
 
 async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
-    tracing::warn!(status, code, "responses websocket error");
+    tracing::warn!(status, code, "gateway responses websocket error");
     let message = json!({"type":"error","status":status,
         "error":{"type":if status >= 500 {"server_error"} else {"invalid_request_error"},
             "code":code,"message":code}});
@@ -57,6 +57,45 @@ struct Create {
 struct Inbox {
     reader: SplitStream<WebSocket>,
     pending: VecDeque<Create>,
+    active: Option<Active>,
+    completed: Option<String>,
+}
+
+struct Active {
+    id: String,
+    interrupt: tokio::sync::watch::Sender<Option<String>>,
+    acknowledged: bool,
+}
+
+async fn acknowledge(writer: &mut Writer, id: &str, accepted: bool) -> Result<(), ()> {
+    let kind = if accepted {
+        "response.interrupt.accepted"
+    } else {
+        "response.interrupt.failed"
+    };
+    let event = json!({"type":kind,"response_id":id});
+    writer
+        .send(Message::Text(event.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+impl Inbox {
+    async fn interrupt(
+        &mut self,
+        writer: &mut Writer,
+        request: &serde_json::Value,
+    ) -> Result<(), ()> {
+        let id = request["response_id"].as_str().unwrap_or_default();
+        let valid = !id.is_empty() && request["mode"] == "discard_partial_items";
+        if valid && let Some(active) = self.active.as_mut().filter(|current| current.id == id) {
+            if active.interrupt.borrow().is_none() {
+                active.interrupt.send_replace(Some(id.to_owned()));
+            }
+            return Ok(());
+        }
+        acknowledge(writer, id, valid && self.completed.as_deref() == Some(id)).await
+    }
 }
 
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
@@ -64,6 +103,8 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
     let mut inbox = Inbox {
         reader,
         pending: VecDeque::new(),
+        active: None,
+        completed: None,
     };
     let session = Session::default();
     loop {
@@ -91,6 +132,7 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
         {
             return;
         }
+        inbox.active = None;
     }
 }
 
@@ -133,6 +175,9 @@ async fn handle_frame(
                 Ok(request) if active && request["type"] == "response.cancel" => {
                     error(writer, 409, "response_cancelled").await?;
                     return Ok(true);
+                }
+                Ok(request) if request["type"] == "response.interrupt" => {
+                    inbox.interrupt(writer, &request).await?;
                 }
                 Ok(request) if request["type"] == "response.create" => {
                     inbox.pending.push_back(Create {
@@ -182,7 +227,7 @@ async fn dispatch(
         memory,
         envelope_memory,
     } = create;
-    let (_live, downstream) = tokio::sync::watch::channel(());
+    let (live, downstream) = tokio::sync::watch::channel(None);
     let turn = match session.prepare(
         &mut request,
         downstream,
@@ -249,6 +294,40 @@ async fn dispatch(
             if terminal && let Some((status, code)) = turn.failure() {
                 return error(writer, status, code).await;
             }
+            if value["type"] == "response.created"
+                && turn.supports_interrupt()
+                && let Some(id) = value
+                    .pointer("/response/id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+            {
+                inbox.active = Some(Active {
+                    id: id.to_owned(),
+                    interrupt: live.clone(),
+                    acknowledged: false,
+                });
+            }
+            if matches!(
+                value["type"].as_str(),
+                Some("response.interrupt.accepted" | "response.interrupt.failed")
+            ) {
+                let Some(active) = inbox.active.as_mut() else {
+                    return Err(());
+                };
+                if active.acknowledged
+                    || value["response_id"] != active.id
+                    || active.interrupt.borrow().is_none()
+                {
+                    return Err(());
+                }
+                active.acknowledged = true;
+            }
+            if value["type"] == "response.completed" {
+                inbox.completed = value
+                    .pointer("/response/id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+            }
             writer
                 .send(Message::Text(
                     String::from_utf8(data).map_err(|_| ())?.into(),
@@ -259,6 +338,18 @@ async fn dispatch(
     }
     if !terminal {
         return Err(());
+    }
+    if let Some(active) = inbox
+        .active
+        .take()
+        .filter(|active| active.interrupt.borrow().is_some() && !active.acknowledged)
+    {
+        let Some(accepted) =
+            with_controls(turn.finish_interrupt(&active.id), state, writer, inbox).await?
+        else {
+            return Ok(());
+        };
+        acknowledge(writer, &active.id, accepted).await?;
     }
     turn.commit();
     Ok(())
