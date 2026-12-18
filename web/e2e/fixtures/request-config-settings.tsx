@@ -59,6 +59,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return Response.json({ revision: control.runtimeRevision, settings, effective: {
       raw_body_backup_enabled: { ...policy('raw_body_backup_enabled', 0, 'helm', 0), max: 1 },
       operator_oidc_session_seconds: policy('operator_oidc_session_seconds', 3601, 'helm'),
+      oauth_refresh_at_percent: { ...policy('oauth_refresh_at_percent', 50, 'application_default'), max: 100 },
       projection_batch_limit: { ...policy('projection_batch_limit', 32, 'application_default'), projector_value: settings.projection_batch_limit ?? 4 },
     } });
   }

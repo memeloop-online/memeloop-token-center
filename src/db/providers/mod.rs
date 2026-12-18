@@ -28,6 +28,7 @@ pub use native_oauth_imports::{
     NativeOAuthImportAccountInput, NativeOAuthImportApproval, NativeOAuthImportCohortResult,
 };
 pub use native_oauth_sources::{NativeCursorImportInput, NativeCursorImportResult};
+pub(crate) use oauth::OAuthScanCursor;
 pub use oauth::{
     ClaimUpstreamOAuthRefreshResult, ClaimedUpstreamOAuthRefresh, ReauthorizeUpstreamAccountInput,
 };

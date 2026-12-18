@@ -70,6 +70,10 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: MTC_MAX_TCP_CONNECTIONS_PER_IP
   value: {{ printf "%d" (int64 .Values.config.maxTcpConnectionsPerIp) | quote }}
 {{- end }}
+{{- if hasKey .Values.config "oauthRefreshAtPercent" }}
+- name: MTC_OAUTH_REFRESH_AT_PERCENT
+  value: {{ printf "%d" (int64 .Values.config.oauthRefreshAtPercent) | quote }}
+{{- end }}
 {{- if hasKey .Values.config "maxHttp2ConcurrentStreams" }}
 - name: MTC_MAX_HTTP2_CONCURRENT_STREAMS
   value: {{ printf "%d" (int64 .Values.config.maxHttp2ConcurrentStreams) | quote }}

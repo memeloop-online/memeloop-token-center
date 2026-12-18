@@ -51,6 +51,26 @@ const fn default_terminal_stats_write_enabled() -> bool {
 /// opt into enforcement explicitly after the mixed-version window closes.
 const DEFAULT_FAILURE_DOMAIN_ENFORCEMENT_ENABLED: bool = false;
 
+pub(crate) const fn default_oauth_refresh_at_percent() -> u32 {
+    50
+}
+
+pub(crate) const OAUTH_REFRESH_PERCENT_RANGE: std::ops::RangeInclusive<u32> = 1..=100;
+
+fn oauth_refresh_at_percent(value: u32) -> Result<u32, ConfigError> {
+    if OAUTH_REFRESH_PERCENT_RANGE.contains(&value) {
+        Ok(value)
+    } else {
+        Err(ConfigError::InvalidOAuthRefreshPercent)
+    }
+}
+
+fn deserialize_oauth_refresh_at_percent<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
+    oauth_refresh_at_percent(u32::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+}
+
 /// Global circuit-breaker safety defaults. Provider/account transport policy
 /// may narrow or tune supported recovery controls at runtime; these values
 /// remain the bounded fallback and lease timing authority.
@@ -221,6 +241,11 @@ pub struct Config {
     pub responses_body_read_concurrency: u32,
     /// Shared per-upstream-account circuit-breaker and half-open probe timings.
     pub upstream_health: UpstreamHealthConfig,
+    #[serde(
+        default = "default_oauth_refresh_at_percent",
+        deserialize_with = "deserialize_oauth_refresh_at_percent"
+    )]
+    pub oauth_refresh_at_percent: u32,
     pub quota_observation_interval_millis: u32,
     pub quota_observation_batch_limit: u32,
     pub quota_observation_timeout_millis: u32,
@@ -575,6 +600,10 @@ impl Config {
                 DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             )?),
             upstream_health,
+            oauth_refresh_at_percent: oauth_refresh_at_percent(env_u32(
+                "MTC_OAUTH_REFRESH_AT_PERCENT",
+                default_oauth_refresh_at_percent(),
+            )?)?,
             quota_observation_interval_millis: env_u32(
                 "MTC_QUOTA_OBSERVATION_INTERVAL_MILLIS",
                 10_000,
@@ -724,6 +753,7 @@ impl Config {
             audio_body_max_bytes: DEFAULT_AUDIO_BODY_MAX_BYTES,
             responses_body_read_concurrency: DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             upstream_health: UpstreamHealthConfig::DEFAULT,
+            oauth_refresh_at_percent: default_oauth_refresh_at_percent(),
             quota_observation_interval_millis: 10_000,
             quota_observation_batch_limit: 4,
             quota_observation_timeout_millis: 10_000,
@@ -924,6 +954,8 @@ fn responses_body_read_concurrency(value: u32) -> u32 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("MTC_OAUTH_REFRESH_AT_PERCENT must be between 1 and 100")]
+    InvalidOAuthRefreshPercent,
     #[error("MTC_DEFERRED_REQUEST_EVENTS must be off, terminal, or terminal_and_archive")]
     InvalidDeferredRequestEvents,
     #[error(
