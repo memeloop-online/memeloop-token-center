@@ -77,12 +77,18 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
     .await
     .unwrap();
     let oid = "SELECT 'terminal_pending_completion_order_idx'::regclass::oid::bigint";
-    terminal_order::ensure(&mut connection).await.unwrap();
+    post_commit_indexes::TERMINAL_ORDER
+        .ensure(&mut connection)
+        .await
+        .unwrap();
     let before: i64 = sqlx::query_scalar(oid)
         .fetch_one(&mut *connection)
         .await
         .unwrap();
-    terminal_order::ensure(&mut connection).await.unwrap();
+    post_commit_indexes::TERMINAL_ORDER
+        .ensure(&mut connection)
+        .await
+        .unwrap();
     let after: i64 = sqlx::query_scalar(oid)
         .fetch_one(&mut *connection)
         .await
@@ -119,10 +125,66 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
         .await
         .unwrap();
         assert!(
-            terminal_order::ensure(&mut connection).await.is_err(),
+            post_commit_indexes::TERMINAL_ORDER
+                .ensure(&mut connection)
+                .await
+                .is_err(),
             "{keys}"
         );
     }
+    drop(connection);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn postgres_edge_probe_reuses_source_index_and_rejects_partial_index() {
+    let fixture = Fixture::new().await;
+    let mut connection = fixture.database.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE conversation_edges (cluster_id TEXT NOT NULL, from_observation_id TEXT,
+            to_observation_id TEXT NOT NULL, relation_kind TEXT NOT NULL);
+         CREATE INDEX conversation_edges_cluster_target_idx ON conversation_edges
+            (cluster_id, to_observation_id);
+         INSERT INTO conversation_edges SELECT (i/8)::text, i::text, (i+1)::text, 'parent'
+            FROM generate_series(1,20000) i;
+         ANALYZE conversation_edges",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    let index = post_commit_indexes::EDGE_SOURCE;
+    index.ensure(&mut connection).await.unwrap();
+    let oid = "SELECT 'conversation_edges_source_idx'::regclass::oid::bigint";
+    let before: i64 = sqlx::query_scalar(oid)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    index.ensure(&mut connection).await.unwrap();
+    let after: i64 = sqlx::query_scalar(oid)
+        .fetch_one(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let plan = sqlx::query_scalar::<_, String>(
+        "EXPLAIN INSERT INTO conversation_edges SELECT '1', '9', '10', 'parent'
+         WHERE NOT EXISTS (SELECT 1 FROM conversation_edges WHERE from_observation_id = '9'
+            AND to_observation_id = '10' AND relation_kind = 'parent')",
+    )
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("conversation_edges_source_idx"), "{plan}");
+    sqlx::raw_sql(
+        "DROP INDEX conversation_edges_source_idx;
+         CREATE INDEX conversation_edges_source_idx ON conversation_edges (from_observation_id)
+            WHERE relation_kind = 'parent'",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    assert!(index.ensure(&mut connection).await.is_err());
     drop(connection);
     fixture.cleanup().await;
 }
