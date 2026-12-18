@@ -305,6 +305,21 @@ pub(crate) struct ProxyMemoryReservation {
     route_workspace_borrowed: AtomicBool,
 }
 
+impl Drop for ProxyMemoryReservation {
+    fn drop(&mut self) {
+        let held = self
+            .held
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(permit) = held.1.take()
+            && permit.num_permits() != 0
+        {
+            drop(permit);
+            self.permits.source_json_released.notify_one();
+        }
+    }
+}
+
 /// Exclusive use of the prepaid third request copy. This borrows an existing
 /// charge; it never creates or releases a second reservation for the same bytes.
 pub(crate) struct RequestRouteWorkspace {
@@ -490,10 +505,15 @@ impl SseStreamingMemory {
 impl Drop for SseStreamingMemory {
     fn drop(&mut self) {
         self.reservation.release(self.bytes, 1);
-        self.reservation
+        if self
+            .reservation
             .permits
             .streaming
-            .fetch_sub(1, Ordering::Release);
+            .fetch_sub(1, Ordering::Release)
+            == 1
+        {
+            self.reservation.permits.source_json_released.notify_one();
+        }
     }
 }
 
@@ -1120,6 +1140,10 @@ impl ProxyMemoryReservation {
         {
             drop(permit.split(units.min(permit.num_permits())));
         }
+        drop(held);
+        if units != 0 {
+            self.permits.source_json_released.notify_one();
+        }
     }
 
     /// Release every admission permit after all request-side owners have been
@@ -1129,7 +1153,12 @@ impl ProxyMemoryReservation {
     pub(crate) fn release_rejected_request(&self) {
         if let Ok(mut held) = self.held.lock() {
             self.admission_live.store(false, Ordering::Release);
+            let released = held.0 != 0;
             *held = (0, None);
+            drop(held);
+            if released {
+                self.permits.source_json_released.notify_one();
+            }
         }
         if let Ok(mut retained) = self.retained.lock() {
             *retained = None;
@@ -1268,7 +1297,6 @@ impl ProxyMemoryReservation {
         self: &Arc<Self>,
         bytes: usize,
         nodes: usize,
-        mut reclaim: impl FnMut(),
     ) -> Option<ArchiveOutputMemory> {
         let (json, working) = Self::source_json_charge(bytes, nodes)?;
         let total = json.checked_add(working)?;
@@ -1277,17 +1305,32 @@ impl ProxyMemoryReservation {
         }
         // Keep speculative parsers paused across retries. Otherwise a new
         // capture may build a tree only to have the next timer revoke it.
-        let _pressure = self.permits.pressure();
+        let pressure = self.permits.pressure();
+        // Only unbudgeted bodies enter the spool's resident queue. Scanning it
+        // cannot return allocation permits. Wake one replay on actual release;
+        // stagger bounded retries for direct permit drops and differently sized
+        // waiters (the notified replay might not fit).
+        let mut retry_ms = 10 + pressure.epoch % 16;
+        let released = &self.permits.source_json_released;
         loop {
-            reclaim();
             // An existing partial unit can cover the remainder. Avoid a lock
             // and a fresh revocation pass when even the whole units cannot fit.
             if self.permits.available_permits() >= total / self.unit_bytes
                 && let Some(working) = self.try_reserve_source_json(bytes, nodes)
             {
+                if self.permits.available_permits() > 0 {
+                    released.notify_one();
+                }
                 return Some(working);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let retry = std::time::Duration::from_millis(retry_ms);
+            if tokio::time::timeout(retry, released.notified())
+                .await
+                .is_err()
+                && retry_ms < 80
+            {
+                retry_ms *= 2;
+            }
         }
     }
 
@@ -1589,7 +1632,7 @@ mod tests {
         let active = budget.reservation();
         assert!(active.try_grow(768 * 1024, 1));
         let waiting = budget.reservation();
-        let mut admission = Box::pin(waiting.reserve_source_json(128 * 1024, 1, || {}));
+        let mut admission = Box::pin(waiting.reserve_source_json(128 * 1024, 1));
         assert!(futures_util::poll!(&mut admission).is_pending());
         assert!(budget.idle_snapshot_epoch().is_none());
         assert_eq!(budget.snapshot().0, 768 * 1024);
@@ -1600,13 +1643,62 @@ mod tests {
         assert_eq!(budget.snapshot().0, 832 * 1024);
         drop(response);
         active.release(768 * 1024, 1);
-        let working = waiting
-            .reserve_source_json(128 * 1024, 1, || {})
-            .await
-            .unwrap();
+        let working = waiting.reserve_source_json(128 * 1024, 1).await.unwrap();
         assert!(waiting.request_json_reserved_bytes() > 0);
         drop(working);
         waiting.release_unretained_json();
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_json_release_wakes_one_then_passes_remaining_credit_without_a_timer() {
+        let budget = ProxyMemoryBudget::gateway(1024 * 1024);
+        let active = budget.temporary(1024 * 1024).unwrap();
+        let a = budget.reservation();
+        let b = budget.reservation();
+        let mut first = Box::pin(a.reserve_source_json(16_677, 16));
+        let mut second = Box::pin(b.reserve_source_json(16_677, 16));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        active.release(256 * 1024, 1);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let Poll::Ready(Some(scratch_a)) = futures_util::poll!(&mut first) else {
+            panic!("release must wake the first replay");
+        };
+        let Poll::Ready(Some(scratch_b)) = futures_util::poll!(&mut second) else {
+            panic!("the second replay fits in the remaining credit");
+        };
+        assert_eq!(budget.required_waiters_for_test(), 0);
+        drop((first, second, scratch_a, scratch_b, a, b, active));
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn smaller_source_json_progresses_after_a_large_miss_and_unobserved_permit_drop() {
+        let budget = ProxyMemoryBudget::gateway(1024 * 1024);
+        let raw = budget.try_reserve_ingress_bytes(64 * 1024).unwrap();
+        let active = budget.temporary(960 * 1024).unwrap();
+        let a = budget.reservation();
+        let b = budget.reservation();
+        let mut large = Box::pin(a.reserve_source_json(128 * 1024, 1));
+        let mut small = Box::pin(b.reserve_source_json(16 * 1024, 4));
+        assert!(futures_util::poll!(&mut large).is_pending());
+        assert!(futures_util::poll!(&mut small).is_pending());
+        active.release(1024, 1);
+        assert!(futures_util::poll!(&mut large).is_pending());
+        drop(raw);
+        let scratch = tokio::time::timeout(std::time::Duration::from_millis(200), small)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.required_waiters_for_test(), 1);
+        assert_eq!(budget.snapshot().0, 1024 * 1024);
+        drop(active);
+        assert!(matches!(
+            futures_util::poll!(&mut large),
+            Poll::Ready(Some(_))
+        ));
+        drop((large, scratch, a, b));
         assert_eq!(budget.snapshot().0, 0);
     }
 

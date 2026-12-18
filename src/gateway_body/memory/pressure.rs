@@ -26,6 +26,7 @@ pub(in crate::gateway_body) struct AllocationPool {
     semaphore: Arc<Semaphore>,
     state: Arc<Mutex<State>>,
     pub(super) streaming: std::sync::atomic::AtomicUsize,
+    pub(super) source_json_released: tokio::sync::Notify,
 }
 
 pub(in crate::gateway_body) struct Registration {
@@ -73,11 +74,14 @@ impl<T: Send> Revocable for RevocableSlot<T> {
     }
 }
 
-pub(in crate::gateway_body) struct Waiter(Arc<Mutex<State>>);
+pub(in crate::gateway_body) struct Waiter {
+    state: Arc<Mutex<State>>,
+    pub(super) epoch: u64,
+}
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.waiters -= 1;
     }
 }
@@ -88,6 +92,7 @@ impl AllocationPool {
             semaphore: Arc::new(Semaphore::new(units)),
             state: Arc::new(Mutex::new(State::default())),
             streaming: Default::default(),
+            source_json_released: tokio::sync::Notify::new(),
         }
     }
 
@@ -141,7 +146,11 @@ impl AllocationPool {
             state.epoch = state.epoch.wrapping_add(1);
             state.waiters += 1;
             let entries = std::mem::take(&mut state.entries);
-            (Waiter(self.state.clone()), entries)
+            let waiter = Waiter {
+                state: self.state.clone(),
+                epoch: state.epoch,
+            };
+            (waiter, entries)
         };
         // Never run allocation destructors under the registry lock. A required
         // consumer remains registered throughout revocation and its FIFO wait.
