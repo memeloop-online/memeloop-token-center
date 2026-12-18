@@ -403,11 +403,13 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     gateway.abort();
 }
 
+#[cfg(feature = "experimental-plugin-revisions")]
 #[tokio::test]
 async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_ack() {
     let resume = std::sync::Arc::new(tokio::sync::Notify::new());
     let memory_released = resume.clone();
     let fixture = codex_route_fixture("websocket-interrupt").await;
+    let (fixture, preparations) = super::codex_forward::bind(fixture).await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
     let peer = tokio::spawn(async move {
@@ -561,6 +563,7 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
         peer.await.unwrap();
     }).await.unwrap();
     wait_for_request_settlement(&fixture, 4).await;
+    assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 4);
     assert_eq!(
         fixture
             .state
@@ -575,7 +578,7 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
 }
 
 #[tokio::test]
-async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
+async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
     let fixture = codex_route_fixture("websocket-controls").await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
@@ -607,6 +610,20 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
             ))
             .await
             .unwrap();
+        let control = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let event: Value = serde_json::from_str(&control).unwrap();
+        assert_eq!(
+            event,
+            json!({"type":"custom.control","response_id":"resp-cancel","extra":42})
+        );
+        socket
+            .send(Message::Text(
+                json!({"type":"custom.receipt","response_id":"resp-cancel"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
         assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
     });
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
@@ -629,7 +646,14 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
             "response.completed",
         ),
         (create, "response.created"),
-        (json!({"type":"unknown"}), "invalid_websocket_message"),
+        (
+            json!({"type":"custom.control","response_id":"other"}),
+            "invalid_websocket_message",
+        ),
+        (
+            json!({"type":"custom.control","response_id":"resp-cancel","extra":42}),
+            "custom.receipt",
+        ),
     ] {
         client
             .send(Message::Text(request.to_string().into()))

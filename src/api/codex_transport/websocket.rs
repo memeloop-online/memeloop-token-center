@@ -2,7 +2,7 @@
 //! conversation here: Codex sends either a full first input or the exact delta.
 use crate::{
     api::responses_ws::upstream::{self, Socket},
-    plugin::provider_forward::{ForwardRequest, WebSocketPlan},
+    plugin::provider_forward::{ForwardRequest, WebSocketControl, WebSocketPlan},
     provider::ResolvedUpstream,
 };
 use serde_json::Value;
@@ -53,11 +53,23 @@ pub(in crate::api) struct Turn {
     previous: Option<String>,
     pending: Arc<Mutex<Option<Idle>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
-    downstream: tokio::sync::watch::Receiver<Option<String>>,
-    native: Arc<OnceLock<()>>,
+    downstream: tokio::sync::watch::Receiver<()>,
+    native: Arc<Mutex<Option<Binding>>>,
     pin: Option<(Uuid, Uuid)>,
     warmup: bool,
     pub(in crate::api) official_codex: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::api) struct Binding {
+    pub(in crate::api) control: Option<Arc<WebSocketControl>>,
+    pub(in crate::api) sender: tokio::sync::mpsc::UnboundedSender<Command>,
+}
+
+pub(in crate::api) struct Command {
+    pub(in crate::api) payload: bytes::Bytes,
+    pub(in crate::api) tracked: Option<String>,
+    pub(in crate::api) _memory: Option<Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
 }
 
 const MISSING: &str = "previous_response_not_found";
@@ -86,7 +98,7 @@ impl Session {
     pub(in crate::api) fn prepare(
         &self,
         request: &mut Value,
-        downstream: tokio::sync::watch::Receiver<Option<String>>,
+        downstream: tokio::sync::watch::Receiver<()>,
         official_codex: bool,
     ) -> Result<Turn, &'static str> {
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
@@ -139,13 +151,13 @@ impl Session {
 }
 
 impl Turn {
-    pub(in crate::api) fn supports_interrupt(&self) -> bool {
-        self.native.get().is_some()
+    pub(in crate::api) fn binding(&self) -> Option<Binding> {
+        self.native.lock().ok()?.clone()
     }
 
     // The completion may win the race with its acknowledgement. Consume the
     // outstanding control reply before reusing this socket for another turn.
-    pub(in crate::api) async fn finish_interrupt(&self, id: &str) -> bool {
+    pub(in crate::api) async fn finish_control(&self, id: &str, rule: &WebSocketControl) -> bool {
         let Some(Idle::Native(mut native)) = self.pending.lock().ok().and_then(|mut p| p.take())
         else {
             return false;
@@ -164,18 +176,18 @@ impl Turn {
                 outcome => {
                     tracing::warn!(
                         timeout = outcome.is_err(),
-                        "upstream websocket late interrupt acknowledgement unavailable"
+                        "upstream websocket late control acknowledgement unavailable"
                     );
                     return false;
                 }
             };
-            if reply["type"] != "response.interrupt.accepted" || reply["response_id"] != id {
+            if rule.acknowledgement(&reply) != Some(true) || reply["response_id"] != id {
                 tracing::warn!(
-                    rejected = reply["type"] == "response.interrupt.failed",
+                    rejected = rule.acknowledgement(&reply) == Some(false),
                     mismatched_id = reply["response_id"] != id,
                     invalid_websocket_message =
                         reply["error"]["code"] == "invalid_websocket_message",
-                    "upstream websocket late interrupt acknowledgement rejected"
+                    "upstream websocket late control acknowledgement rejected"
                 );
                 return false;
             }
@@ -217,13 +229,14 @@ impl Turn {
         Ok(())
     }
 
-    pub(in crate::api) fn commit(&self) -> Option<String> {
+    pub(in crate::api) fn commit(&self) -> Option<(String, Arc<WebSocketControl>)> {
         if let Ok(mut pending) = self.pending.lock()
             && let Ok(mut idle) = self.session.idle.lock()
         {
             *idle = pending.take();
             if let Some(Idle::Native(native)) = idle.as_ref() {
-                return Some(native.response.clone());
+                let rule = native.identity.protocol.as_ref()?.control.clone()?;
+                return Some((native.response.clone(), rule));
             }
         }
         None
@@ -335,12 +348,25 @@ impl Turn {
             }
         };
         upstream::send(&mut socket, body.clone()).await?;
-        let _ = self.native.set(());
+        // Every opaque frame owns its ingress permit. A mapped command without
+        // a permit is restricted to one compact command per delivered response.
+        let (sender, controls) = tokio::sync::mpsc::unbounded_channel::<Command>();
+        *self.native.lock().map_err(|_| MISSING)? = Some(Binding {
+            sender,
+            control: identity.protocol.as_ref().and_then(|p| p.control.clone()),
+        });
         let turn = self.clone();
         let stream = futures_util::stream::try_unfold(
-            Some((socket, identity, turn, None::<String>, false)),
+            Some((socket, identity, turn, controls, None::<String>, false)),
             |state| async move {
-                let Some((mut socket, identity, mut turn, mut awaiting, mut rejected)) = state
+                let Some((
+                    mut socket,
+                    identity,
+                    mut turn,
+                    mut controls,
+                    mut awaiting,
+                    mut rejected,
+                )) = state
                 else {
                     return Ok::<_, std::io::Error>(None);
                 };
@@ -349,12 +375,10 @@ impl Turn {
                 let event = loop {
                     tokio::select! {
                         biased;
-                        changed = turn.downstream.changed() => {
-                            changed.map_err(|_| std::io::Error::other("downstream_disconnected"))?;
-                            awaiting = turn.downstream.borrow_and_update().clone();
-                            let command = serde_json::json!({"type":"response.interrupt",
-                                "response_id":awaiting,"mode":"discard_partial_items"});
-                            upstream::send(&mut socket, command.to_string().into()).await.map_err(std::io::Error::other)?;
+                        _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
+                        Some(command) = controls.recv() => {
+                            if command.tracked.is_some() { awaiting = command.tracked; }
+                            upstream::send(&mut socket, command.payload).await.map_err(std::io::Error::other)?;
                         }
                         event = upstream::read(&mut socket) => break event?,
                     }
@@ -367,19 +391,21 @@ impl Turn {
                         status = event["status"].as_u64(),
                         invalid_websocket_message =
                             event["error"]["code"] == "invalid_websocket_message",
-                        interrupt_pending = awaiting.is_some(),
+                        control_pending = awaiting.is_some(),
                         "upstream responses websocket error"
                     );
                 }
-                if matches!(
-                    event["type"].as_str(),
-                    Some("response.interrupt.accepted" | "response.interrupt.failed")
-                ) {
+                if let Some(accepted) = identity
+                    .protocol
+                    .as_ref()
+                    .and_then(|plan| plan.control.as_ref())
+                    .and_then(|rule| rule.acknowledgement(&event))
+                {
                     if awaiting.is_none() || event["response_id"].as_str() != awaiting.as_deref() {
-                        return Err(std::io::Error::other("unexpected_interrupt_ack"));
+                        return Err(std::io::Error::other("unexpected_control_ack"));
                     }
                     awaiting = None;
-                    rejected = event["type"] == "response.interrupt.failed";
+                    rejected = !accepted;
                 }
                 let missing = identity
                     .protocol
@@ -411,7 +437,7 @@ impl Turn {
                     }
                     None
                 } else {
-                    Some((socket, identity, turn, awaiting, rejected))
+                    Some((socket, identity, turn, controls, awaiting, rejected))
                 };
                 Ok(Some((
                     bytes::Bytes::from(format!("data: {event}\n\n")),

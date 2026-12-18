@@ -3,13 +3,16 @@
 use super::{
     proxy::{
         self,
-        codex_transport::websocket::{Session, Turn},
+        codex_transport::websocket::{Binding, Command, Session, Turn},
     },
     proxy_diagnostics,
     sse::{BoundedSseFramer, parse_sse_event, parse_unique_json},
     traffic::Protocol,
 };
-use crate::{AppState, gateway_body::memory::ProxyMemoryReservation};
+use crate::{
+    AppState, gateway_body::memory::ProxyMemoryReservation,
+    plugin::provider_forward::WebSocketControl,
+};
 use axum::{
     body::Bytes,
     extract::ws::{Message, WebSocket},
@@ -58,20 +61,26 @@ struct Inbox {
     reader: SplitStream<WebSocket>,
     pending: VecDeque<Create>,
     active: Option<Active>,
-    completed: Option<String>,
+    completed: Option<(String, Arc<WebSocketControl>, bool)>,
 }
 
 struct Active {
     id: String,
-    interrupt: tokio::sync::watch::Sender<Option<String>>,
+    binding: Binding,
+    sent: bool,
     acknowledged: bool,
 }
 
-async fn acknowledge(writer: &mut Writer, id: &str, accepted: bool) -> Result<(), ()> {
+async fn acknowledge(
+    writer: &mut Writer,
+    rule: &WebSocketControl,
+    id: &str,
+    accepted: bool,
+) -> Result<(), ()> {
     let kind = if accepted {
-        "response.interrupt.accepted"
+        &rule.accepted
     } else {
-        "response.interrupt.failed"
+        &rule.failed
     };
     let event = json!({"type":kind,"response_id":id});
     writer
@@ -81,15 +90,64 @@ async fn acknowledge(writer: &mut Writer, id: &str, accepted: bool) -> Result<()
 }
 
 impl Inbox {
-    async fn interrupt(&mut self, writer: &mut Writer, id: &str, mode: &str) -> Result<(), ()> {
-        let valid = !id.is_empty() && mode == "discard_partial_items";
-        if valid && let Some(active) = self.active.as_mut().filter(|current| current.id == id) {
-            if active.interrupt.borrow().is_none() {
-                active.interrupt.send_replace(Some(id.to_owned()));
-            }
-            return Ok(());
+    async fn control(
+        &mut self,
+        writer: &mut Writer,
+        kind: &str,
+        id: &str,
+        mode: &str,
+        raw: Option<(Bytes, Arc<ProxyMemoryReservation>)>,
+    ) -> Result<(), ()> {
+        if let Some((previous, rule, accepted)) = &self.completed
+            && id == previous
+            && kind == rule.request
+            && mode == rule.mode
+            && self.active.as_ref().is_none_or(|active| active.id != id)
+        {
+            return acknowledge(writer, rule, id, *accepted).await;
         }
-        acknowledge(writer, id, valid && self.completed.as_deref() == Some(id)).await
+        if let Some(active) = &mut self.active {
+            if let Some(rule) = &active.binding.control
+                && kind == rule.request
+                && mode == rule.mode
+            {
+                if id != active.id {
+                    return acknowledge(writer, rule, id, false).await;
+                }
+                if !active.sent {
+                    let payload = json!({"type":kind,"response_id":id,"mode":mode})
+                        .to_string()
+                        .into();
+                    // The upstream may already have reached its terminal while
+                    // delivery is still draining. Resolve that race at commit.
+                    active.sent = true;
+                    let _ = active.binding.sender.send(Command {
+                        payload,
+                        tracked: Some(id.to_owned()),
+                        _memory: None,
+                    });
+                }
+                return Ok(());
+            }
+            if !kind.is_empty() && (id.is_empty() || id == active.id) {
+                let Some((payload, memory)) = raw else {
+                    return error(writer, 503, "proxy_memory_json").await;
+                };
+                if active
+                    .binding
+                    .sender
+                    .send(Command {
+                        payload,
+                        tracked: None,
+                        _memory: Some(memory),
+                    })
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        error(writer, 400, "invalid_websocket_message").await
     }
 }
 
@@ -164,9 +222,15 @@ async fn handle_frame(
                         error(writer, 409, "response_cancelled").await?;
                         return Ok(true);
                     }
-                    if control.kind == "response.interrupt" {
+                    if control.kind != "response.create" {
                         inbox
-                            .interrupt(writer, control.response_id, control.mode)
+                            .control(
+                                writer,
+                                control.kind,
+                                control.response_id,
+                                control.mode,
+                                None,
+                            )
                             .await?;
                         return Ok(false);
                     }
@@ -180,15 +244,6 @@ async fn handle_frame(
                     error(writer, 409, "response_cancelled").await?;
                     return Ok(true);
                 }
-                Ok(request) if request["type"] == "response.interrupt" => {
-                    inbox
-                        .interrupt(
-                            writer,
-                            request["response_id"].as_str().unwrap_or_default(),
-                            request["mode"].as_str().unwrap_or_default(),
-                        )
-                        .await?;
-                }
                 Ok(request) if request["type"] == "response.create" => {
                     inbox.pending.push_back(Create {
                         request,
@@ -196,7 +251,17 @@ async fn handle_frame(
                         envelope_memory,
                     });
                 }
-                _ => error(writer, 400, "invalid_websocket_message").await?,
+                Ok(request) => {
+                    inbox
+                        .control(
+                            writer,
+                            request["type"].as_str().unwrap_or_default(),
+                            request["response_id"].as_str().unwrap_or_default(),
+                            request["mode"].as_str().unwrap_or_default(),
+                            Some((Message::Text(text).into_data(), memory)),
+                        )
+                        .await?;
+                }
             }
         }
         Message::Binary(_) => error(writer, 400, "invalid_websocket_message").await?,
@@ -237,7 +302,7 @@ async fn dispatch(
         memory,
         envelope_memory,
     } = create;
-    let (live, downstream) = tokio::sync::watch::channel(None);
+    let (_live, downstream) = tokio::sync::watch::channel(());
     let turn = match session.prepare(
         &mut request,
         downstream,
@@ -304,30 +369,16 @@ async fn dispatch(
             if terminal && let Some((status, code)) = turn.failure() {
                 return error(writer, status, code).await;
             }
-            if value["type"] == "response.created"
-                && turn.supports_interrupt()
-                && let Some(id) = value
-                    .pointer("/response/id")
-                    .and_then(|v| v.as_str())
-                    .filter(|id| !id.is_empty())
+            if let Some(active) = &mut inbox.active
+                && active.sent
+                && active
+                    .binding
+                    .control
+                    .as_ref()
+                    .and_then(|rule| rule.acknowledgement(&value))
+                    .is_some()
             {
-                inbox.active = Some(Active {
-                    id: id.to_owned(),
-                    interrupt: live.clone(),
-                    acknowledged: false,
-                });
-            }
-            if matches!(
-                value["type"].as_str(),
-                Some("response.interrupt.accepted" | "response.interrupt.failed")
-            ) {
-                let Some(active) = inbox.active.as_mut() else {
-                    return Err(());
-                };
-                if active.acknowledged
-                    || value["response_id"] != active.id
-                    || active.interrupt.borrow().is_none()
-                {
+                if active.acknowledged || value["response_id"] != active.id {
                     return Err(());
                 }
                 active.acknowledged = true;
@@ -338,24 +389,45 @@ async fn dispatch(
                 ))
                 .await
                 .map_err(|_| ())?;
+            if value["type"] == "response.created"
+                && let Some(binding) = turn.binding()
+                && let Some(id) = value
+                    .pointer("/response/id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                && inbox.active.as_ref().is_none_or(|active| {
+                    active.id != id || !active.binding.sender.same_channel(&binding.sender)
+                })
+            {
+                inbox.active = Some(Active {
+                    id: id.to_owned(),
+                    binding,
+                    sent: false,
+                    acknowledged: false,
+                });
+            }
         }
     }
     if !terminal {
         return Err(());
     }
-    if let Some(active) = inbox
-        .active
-        .take()
-        .filter(|active| active.interrupt.borrow().is_some() && !active.acknowledged)
+    let delivered = inbox.active.take();
+    if let Some(active) = delivered
+        .as_ref()
+        .filter(|active| active.sent && !active.acknowledged)
+        && let Some(rule) = &active.binding.control
     {
         let Some(accepted) =
-            with_controls(turn.finish_interrupt(&active.id), state, writer, inbox).await?
+            with_controls(turn.finish_control(&active.id, rule), state, writer, inbox).await?
         else {
             return Ok(());
         };
-        acknowledge(writer, &active.id, accepted).await?;
+        acknowledge(writer, rule, &active.id, accepted).await?;
     }
     // Only a committed continuation may acknowledge a late interrupt.
-    inbox.completed = turn.commit();
+    inbox.completed = turn
+        .commit()
+        .map(|(id, rule)| (id, rule, true))
+        .or_else(|| delivered.and_then(|active| Some((active.id, active.binding.control?, false))));
     Ok(())
 }
