@@ -108,8 +108,30 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const sql = 'ops/postgres/history-partition-indexes.sql';
     const docs = '.github/workflows/docs.yml';
     const requestOnly = { ...full, browser_contracts: 'false' };
+    const runtimeOnly = { ...requestOnly, migration: 'false' };
+    const statsLock = 'src/db/stats_lock.rs';
+    const terminal = 'src/db/requests/terminal_stats_write.rs';
+    const conversation = 'src/db/requests/conversations.rs';
+    const manifest = 'schemas/plugin-manifest.schema.json';
     const matrix: [string[], typeof full][] = [
       [requestPaths, requestOnly],
+      [['src/db/migrations/mod.rs', 'src/db/migrations/online173_tests.rs', 'src/db/migrations/terminal_order.rs',
+        terminal, 'src/db/tests/terminal_stats_write/recovery.rs', 'src/worker.rs'], requestOnly],
+      [[statsLock, 'scripts/maintenance/reconcile-observability-day.sql', 'tests/ops/request-stats-reconcile-static.ts'], runtimeOnly],
+      [['src/db/requests/lifecycle.rs', 'src/db/requests/metered_usage_write.rs',
+        'src/db/requests/metered_usage_write/daily.rs', terminal], runtimeOnly],
+      [[conversation], full],
+      [[manifest, 'src/provider/catalog.rs', 'src/oauth.rs'], fullPlugin],
+      [['src/db/migrations/observation_prefix.rs', conversation, 'src/db/requests/conversations/prefix_storage.rs'], full],
+      [['src/db/requests/conversations/prefix_storage.rs'], requestOnly],
+      [[manifest, 'src/api/codex_transport/bad_request.rs', 'src/api/proxy/routing.rs', 'src/api/proxy/routing/codex/retry.rs',
+        'src/plugin/provider_forward.rs', 'src/plugin/provider_forward/retry.rs'], { ...runtimeOnly, plugin_installer: 'true' }],
+      [[conversation, 'src/db/requests/conversations/archive_readiness_tests.rs', terminal, 'src/worker.rs'], full],
+      [['src/db/allocation.rs', 'src/db/allocation_history.rs'], runtimeOnly],
+      ...['src/api/web.rs', 'src/provider/catalog.rs', 'src/config.rs', 'web/src/operator/RuntimeSettings.tsx',
+        'tests/load/postgres_explain.ts', 'tests/load/seed_postgres_observability.sql', 'src/db/stats_lock_extra.rs',
+        'schemas/key-create.schema.json', 'migrations/common/0174_change.sql']
+        .map((other): [string[], typeof full] => [[statsLock, other], fullPlugin]),
       [[docs], staticContractsOnly],
       [['docs/docs/guide.md'], staticContractsOnly],
       [['docs/docs/guide.md', 'web/App.tsx'], webOnly],
@@ -149,7 +171,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
       assert.deepEqual(scopes('push', changes), fullPlugin);
     }
-    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf], [sql, 'migrations/moved.sql'], ['migrations/moved.sql', sql]] as const) {
+    for (const [from, to] of [[leaf, 'web/moved.rs'], ['web/moved.rs', leaf], [sql, 'migrations/moved.sql'], ['migrations/moved.sql', sql],
+      [statsLock, 'src/config.rs'], ['src/config.rs', statsLock]] as const) {
       git('read-tree', actualBase);
       mkdirSync(join(temporary, from.slice(0, from.lastIndexOf('/'))), { recursive: true });
       writeFileSync(join(temporary, from), 'identical rename payload\n'); git('add', from);
@@ -276,6 +299,15 @@ test('verified push scopes use the complete before-after range and fail closed w
     run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], { cwd: temporary, env: { ...env, GITHUB_SHA: after, GITHUB_EVENT_BEFORE: before, GITHUB_EVENT_AFTER: after } });
     const result = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2)));
     assert.equal(result.memory, 'true'); assert.equal(result.rust, 'false');
+    mkdirSync(join(temporary, 'src/db'), { recursive: true });
+    writeFileSync(join(temporary, 'src/db/stats_lock.rs'), 'runtime\n'); git('add', 'src/db/stats_lock.rs');
+    const runtime = git('commit-tree', git('write-tree'), '-p', after, '-m', 'runtime'); git('update-ref', 'HEAD', runtime);
+    writeFileSync(output, '');
+    run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], {
+      cwd: temporary, env: { ...env, GITHUB_SHA: runtime, GITHUB_EVENT_BEFORE: after, GITHUB_EVENT_AFTER: runtime },
+    });
+    assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))), fullPlugin);
+    git('update-ref', 'HEAD', after);
     writeFileSync(output, ''); run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], { cwd: temporary, env: { ...env, GITHUB_SHA: after, GITHUB_EVENT_BEFORE: '', GITHUB_EVENT_AFTER: after } });
     assert.equal(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))).memory, 'true');
   } finally { rmSync(temporary, { recursive: true, force: true }); }
