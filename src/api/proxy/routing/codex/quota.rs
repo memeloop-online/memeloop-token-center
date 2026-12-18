@@ -1,5 +1,6 @@
 //! Classify structured supplier quota rejections while preserving response ownership.
 use super::super::super::*;
+use crate::plugin::provider_forward::retry::RetryPolicy;
 use crate::{
     db::{SupplierQuotaEvidence, UpstreamFailureKind},
     plugin::provider_forward::{ConcurrencyRefusalMatcher, SupplierErrorEvidence},
@@ -235,7 +236,7 @@ pub(in crate::api::proxy) async fn classify_stream_quota_with_replay(
     limits: crate::provider::SseFramingLimits,
     memory: &crate::gateway_body::memory::ProxyMemoryBudget,
 ) -> (UpstreamResponse, Option<StreamQuota>, bool) {
-    inspect_stream(response, limits, memory, None).await
+    inspect_stream(response, limits, memory, None, RetryPolicy::Legacy).await
 }
 
 pub(super) async fn inspect_stream(
@@ -243,6 +244,7 @@ pub(super) async fn inspect_stream(
     limits: crate::provider::SseFramingLimits,
     memory: &crate::gateway_body::memory::ProxyMemoryBudget,
     downstream: Option<&tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>>,
+    policy: RetryPolicy<'_>,
 ) -> (UpstreamResponse, Option<StreamQuota>, bool) {
     let is_sse = response
         .headers()
@@ -350,7 +352,7 @@ pub(super) async fn inspect_stream(
                         && if evidence.is_some() {
                             quota_only_event(event_name, &value, error)
                         } else {
-                            strict_capacity_event(event_name, &value, error)
+                            strict_capacity_event(event_name, &value, error, policy)
                         }
                         && match parts.content_length {
                             Some(length) => length == inspected as u64,
@@ -383,7 +385,7 @@ pub(super) async fn inspect_stream(
                     if let Some((kind, evidence)) = evidence {
                         preexecution_replay = rejected_before_execution
                             && !evidence.exhausted
-                            && strict_preexecution_stream_error(event_name, &value, error);
+                            && strict_preexecution_stream_error(event_name, &value, error, policy);
                         break 'read Some(StreamQuota {
                             kind,
                             evidence,
@@ -419,9 +421,9 @@ pub(super) async fn inspect_stream(
 
 // This evidence authorizes a single same-account retry, not a quota write or
 // a candidate transition. Never infer it from sanitized output or prose.
-fn capacity_error(error: &serde_json::Map<String, Value>) -> bool {
+fn capacity_error(error: &serde_json::Map<String, Value>, policy: RetryPolicy<'_>) -> bool {
     use crate::supplier_error::SafeReason;
-    let overload = |code: &str| SafeReason::from_code(code) == Some(SafeReason::ServerOverloaded);
+    let overload = |code: &str| policy.capacity(code);
     error
         .get("code")
         .and_then(Value::as_str)
@@ -446,11 +448,16 @@ fn capacity_error(error: &serde_json::Map<String, Value>) -> bool {
         })
 }
 
-fn strict_capacity_event(event: Option<&str>, value: &Value, error: Option<&Value>) -> bool {
+fn strict_capacity_event(
+    event: Option<&str>,
+    value: &Value,
+    error: Option<&Value>,
+    policy: RetryPolicy<'_>,
+) -> bool {
     let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
         return false;
     };
-    if !capacity_error(error) {
+    if !capacity_error(error, policy) {
         return false;
     }
     // The caller has already checked event/payload agreement and response ID.
@@ -506,6 +513,7 @@ fn strict_preexecution_stream_error(
     event: Option<&str>,
     value: &Value,
     error: Option<&Value>,
+    policy: RetryPolicy<'_>,
 ) -> bool {
     let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
         return false;
@@ -531,7 +539,7 @@ fn strict_preexecution_stream_error(
         }
         _ => false,
     };
-    safe_envelope && machine_temporary_error(error)
+    safe_envelope && machine_temporary_error(error, policy)
 }
 
 fn has_execution_evidence(value: &Value) -> bool {
@@ -628,12 +636,13 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, None, concurrency).await
+    inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await
 }
 
 pub(in crate::api::proxy) async fn inspect_direct_admission(
     response: UpstreamResponse,
     require_machine_reason: bool,
+    policy: RetryPolicy<'_>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
@@ -644,11 +653,12 @@ pub(in crate::api::proxy) async fn inspect_direct_admission(
         response,
         Some(require_machine_reason),
         ConcurrencyPolicy::Legacy,
+        policy,
     )
     .await
 }
 
-fn direct_temporary_rejection(value: &Value, require_machine_reason: bool) -> bool {
+fn direct_temporary_rejection(value: &Value, policy: Option<RetryPolicy<'_>>) -> bool {
     let Some(root) = value.as_object().filter(|root| root.len() == 1) else {
         return false;
     };
@@ -659,22 +669,21 @@ fn direct_temporary_rejection(value: &Value, require_machine_reason: bool) -> bo
     else {
         return false;
     };
-    if require_machine_reason {
-        machine_temporary_error(error)
+    if let Some(policy) = policy {
+        machine_temporary_error(error, policy)
     } else {
         structured_temporary_error(error)
     }
 }
 
-fn machine_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
+fn machine_temporary_error(
+    error: &serde_json::Map<String, Value>,
+    policy: RetryPolicy<'_>,
+) -> bool {
     error
         .get("code")
         .and_then(Value::as_str)
-        .is_some_and(|value| {
-            value == "rate_limit_error"
-                || crate::supplier_error::SafeReason::from_supplier(Some(value), None)
-                    == Some(crate::supplier_error::SafeReason::RateLimited)
-        })
+        .is_some_and(|value| policy.rate_limit(value))
         && structured_temporary_error(error)
 }
 
@@ -740,6 +749,7 @@ async fn inspect_supplier_rejection(
     response: UpstreamResponse,
     direct: Option<bool>,
     concurrency: ConcurrencyPolicy<'_>,
+    policy: RetryPolicy<'_>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
@@ -854,13 +864,14 @@ async fn inspect_supplier_rejection(
             .content_length
             .is_none_or(|length| length == body.len() as u64)
         && value.as_ref().is_some_and(|value| {
-            (direct_429 && direct_temporary_rejection(value, direct.unwrap_or(false)))
+            (direct_429
+                && direct_temporary_rejection(value, (direct == Some(true)).then_some(policy)))
                 || (direct == Some(true)
                     && value.as_object().is_some_and(|root| root.len() == 1)
                     && value
                         .get("error")
                         .and_then(Value::as_object)
-                        .is_some_and(capacity_error))
+                        .is_some_and(|error| capacity_error(error, policy)))
         });
     let kind = if forbidden && !evidence.exhausted && !concurrency_rejected {
         UpstreamFailureKind::Authentication
@@ -1028,6 +1039,95 @@ mod tests {
             assert_eq!(kind, UpstreamFailureKind::Authentication);
             assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), want_read);
             assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+        }
+    }
+
+    #[tokio::test]
+    async fn signed_retry_codes_narrow_http_and_stream_without_replaying_output() {
+        use crate::plugin::provider_forward::ProviderForwardContribution;
+        let manifest = json!({
+            "api_version":"provider-forward-v1", "provider_id":"openai-codex",
+            "method":"post", "decision":"forward", "path":"host", "headers":{},
+            "retry_refusal":{
+                "bad_request_types":["temporarily_unavailable"],
+                "capacity_codes":["server_is_overloaded"],
+                "rate_limit_codes":["rate_limit_exceeded"]
+            }
+        });
+        for (field, value) in [
+            ("bad_request_types", json!(["invalid_api_key"])),
+            ("capacity_codes", json!(["insufficient_quota"])),
+            ("rate_limit_codes", json!(["rate_limited", "rate_limited"])),
+        ] {
+            let mut invalid = manifest.clone();
+            invalid["retry_refusal"][field] = value;
+            assert!(
+                serde_json::from_value::<ProviderForwardContribution>(invalid)
+                    .unwrap()
+                    .compile()
+                    .is_err()
+            );
+        }
+        let plan = serde_json::from_value::<ProviderForwardContribution>(manifest)
+            .unwrap()
+            .compile()
+            .unwrap();
+        let policy = RetryPolicy::Signed(plan.retry_refusal.as_ref());
+        for (code, expected) in [
+            ("rate_limit_exceeded", true),
+            ("rate_limited", false),
+            ("server_is_overloaded", true),
+            ("slow_down", false),
+            ("insufficient_quota", false),
+        ] {
+            let body = json!({"error":{"code":code}});
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: None,
+                stream: Box::pin(stream::iter([Ok(Bytes::from(body.to_string()))])),
+            };
+            assert_eq!(
+                inspect_direct_admission(response, true, policy).await.3,
+                expected,
+                "{code}"
+            );
+            for prefix in [
+                "",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n",
+            ] {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                let event = json!({"type":"error","error":body["error"]});
+                let chunk = Bytes::from(format!("{prefix}data: {event}\n\n"));
+                let response = UpstreamResponse::for_test(
+                    headers,
+                    http::Version::HTTP_2,
+                    vec![Ok(chunk.clone())],
+                );
+                let (original, _, replay) = inspect_stream(
+                    response,
+                    crate::provider::SseFramingLimits::default(),
+                    &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+                    None,
+                    policy,
+                )
+                .await;
+                assert_eq!(replay, expected && prefix.is_empty(), "{code}");
+                assert_eq!(
+                    original.bytes_stream().collect::<Vec<_>>().await,
+                    [Ok(chunk)]
+                );
+            }
         }
     }
 
@@ -1372,6 +1472,7 @@ mod tests {
             crate::provider::SseFramingLimits::default(),
             &memory,
             Some(&sender),
+            RetryPolicy::Legacy,
         );
         tokio::pin!(inspect);
         assert!(futures_util::poll!(&mut inspect).is_pending());
@@ -1844,7 +1945,7 @@ mod direct_deepseek_proof_tests {
         ] {
             assert!(direct_temporary_rejection(
                 &serde_json::json!({"error":error}),
-                false
+                None
             ));
         }
         for value in [
@@ -1856,7 +1957,7 @@ mod direct_deepseek_proof_tests {
             serde_json::json!({"error":{"code":"rate_limit_exceeded"},"id":"accepted"}),
             serde_json::json!({"error":{"code":"rate_limit_exceeded"},"output":["partial"]}),
         ] {
-            assert!(!direct_temporary_rejection(&value, false));
+            assert!(!direct_temporary_rejection(&value, None));
         }
         assert!(crate::api::sse::parse_unique_json(
             br#"{"error":{"code":"rate_limit_exceeded"},"error":{"code":"rate_limit_exceeded"}}"#
@@ -1868,7 +1969,7 @@ mod direct_deepseek_proof_tests {
         ] {
             assert!(!direct_temporary_rejection(
                 &serde_json::json!({"error":error}),
-                false
+                None
             ));
         }
     }

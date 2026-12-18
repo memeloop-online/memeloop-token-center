@@ -83,11 +83,13 @@ impl DeferredReplay {
             quota::RetryAfter::Valid(at) => Some(at),
             quota::RetryAfter::Missing => None,
         };
+        let policy = retry::policy_for(state, &self.route.route);
         let (response, quota, replay) = quota::inspect_stream(
             response,
             self.context.transport_policy.sse_framing_limits,
             &state.proxy_memory_budget,
             Some(sender),
+            policy,
         )
         .await;
         if !replay || quota.is_some() || sender.is_closed() {
@@ -100,7 +102,13 @@ impl DeferredReplay {
             _ = sender.closed() => false,
             retry = recovery.wait_and_claim(true, retry_at) => retry,
         };
-        if !retry || sender.is_closed() {
+        if !retry
+            || sender.is_closed()
+            || (policy.signed()
+                && !super::super::signed_forward_revision_is_current(state, &self.route.route)
+                    .await)
+            || sender.is_closed()
+        {
             return response;
         }
         let mut context = self.context;

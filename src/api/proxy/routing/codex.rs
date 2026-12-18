@@ -6,7 +6,7 @@ mod deferred;
 pub(in crate::api::proxy) mod egress;
 pub(super) mod quota;
 #[path = "codex/retry.rs"]
-mod retry;
+pub(super) mod retry;
 pub(in crate::api::proxy) use deferred::DeferredReplay;
 #[path = "codex/send_diagnostics.rs"]
 pub(in crate::api::proxy) mod send_diagnostics;
@@ -192,6 +192,7 @@ pub(super) async fn send_proxy_route(
     // bounded, domain-level classification identifies known transient
     // semantics.
     let mut retry = CodexRetryState::new(plan.store_disabled);
+    let policy = retry::policy_for(state, &route.route);
     let transport_policy = runtime_transport_policy(
         &route.route.config,
         state.config.upstream_health.shared_probe_attempts,
@@ -241,54 +242,60 @@ pub(super) async fn send_proxy_route(
                 return Err(error);
             }
         };
-        let (response, codex_transient_bad_request) = if response.status()
-            == StatusCode::BAD_REQUEST
-        {
-            let archive_identity = RESPONSE_ARCHIVE_IDENTITY
-                .try_with(|identity| *identity)
-                .ok();
-            let (disposition, response) =
-                codex_transport::inspect_bad_request_response(response, request_id, |response| {
-                    if let Some(identity) = archive_identity {
-                        drop(response.with_original_archive_capture(state, identity));
-                    }
-                })
-                .await;
-            observe_bad_request_disposition(&state.metrics, disposition);
-            if recovery.can_claim(within_attempt_budget)
-                && matches!(
-                    retry.after_bad_request(disposition),
-                    AttemptControl::RetrySameAccount
+        let (response, codex_transient_bad_request) =
+            if response.status() == StatusCode::BAD_REQUEST {
+                let archive_identity = RESPONSE_ARCHIVE_IDENTITY
+                    .try_with(|identity| *identity)
+                    .ok();
+                let (disposition, response) = codex_transport::inspect_bad_request_response(
+                    response,
+                    request_id,
+                    policy,
+                    |response| {
+                        if let Some(identity) = archive_identity {
+                            drop(response.with_original_archive_capture(state, identity));
+                        }
+                    },
                 )
-                && recovery.claim(within_attempt_budget)
-            {
-                // The immutable PreparedProxyRoute preserves body, identity,
-                // session, and the store: false contract.
-                state
-                    .metrics
-                    .observe_codex_bad_request_retry(CodexBadRequestRetry::Started);
-                if let Some(identity) = archive_identity {
-                    drop(response.with_discarded_attempt_capture(
-                        state,
-                        identity,
-                        crate::archive::RawResponseAttempt {
-                            outbound_attempt,
-                            subattempt: 1,
-                            upstream_account_id: route.route.account_id,
-                            model_route_id: route.route.route_id,
-                            status_code: StatusCode::BAD_REQUEST.as_u16(),
-                        },
-                    ));
+                .await;
+                observe_bad_request_disposition(&state.metrics, disposition);
+                if recovery.can_claim(within_attempt_budget)
+                    && (!policy.signed()
+                        || disposition != codex_transport::BadRequestDisposition::DefiniteTransient
+                        || super::signed_forward_revision_is_current(state, &route.route).await)
+                    && matches!(
+                        retry.after_bad_request(disposition),
+                        AttemptControl::RetrySameAccount
+                    )
+                    && recovery.claim(within_attempt_budget)
+                {
+                    // The immutable PreparedProxyRoute preserves body, identity,
+                    // session, and the store: false contract.
+                    state
+                        .metrics
+                        .observe_codex_bad_request_retry(CodexBadRequestRetry::Started);
+                    if let Some(identity) = archive_identity {
+                        drop(response.with_discarded_attempt_capture(
+                            state,
+                            identity,
+                            crate::archive::RawResponseAttempt {
+                                outbound_attempt,
+                                subattempt: 1,
+                                upstream_account_id: route.route.account_id,
+                                model_route_id: route.route.route_id,
+                                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                            },
+                        ));
+                    }
+                    continue;
                 }
-                continue;
-            }
-            (
-                response,
-                disposition == codex_transport::BadRequestDisposition::DefiniteTransient,
-            )
-        } else {
-            (response, false)
-        };
+                (
+                    response,
+                    disposition == codex_transport::BadRequestDisposition::DefiniteTransient,
+                )
+            } else {
+                (response, false)
+            };
         if !response.status().is_success() {
             return Ok(ProxyRouteResponse {
                 rejection_quota: None,
@@ -328,10 +335,12 @@ pub(super) async fn send_proxy_route(
                         && (!plan.downstream_stream
                             || crate::api::responses_ws::current().is_some()));
                 let (response, preoutput_quota, preoutput_replay_proven) = if inspect {
-                    quota::classify_stream_quota_with_replay(
+                    quota::inspect_stream(
                         response,
                         transport_policy.sse_framing_limits,
                         &state.proxy_memory_budget,
+                        None,
+                        policy,
                     )
                     .await
                 } else {
