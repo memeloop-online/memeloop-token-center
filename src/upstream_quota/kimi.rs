@@ -1,7 +1,20 @@
 //! Read-only native Kimi quota adapter. Never refreshes credentials or sends model traffic.
 use super::*;
+use crate::plugin::provider_forward::QuotaWindows;
 
 const USAGE_URL: &str = "https://api.kimi.com/coding/v1/usages";
+
+// Unbound accounts and signed packages predating quota_windows retain the
+// original two defaults. New label semantics belong to the signed recipe.
+static LEGACY: std::sync::LazyLock<QuotaWindows> = std::sync::LazyLock::new(|| QuotaWindows {
+    summary: "usage".into(),
+    windows: "limits".into(),
+    detail: "detail".into(),
+    summary_seconds: 604_800,
+    duration_unit_seconds: 60,
+    total_labels: vec![],
+    calendar_month_labels: vec![],
+});
 
 pub(super) async fn read(
     state: &AppState,
@@ -11,6 +24,26 @@ pub(super) async fn read(
     trigger: QuotaReadTrigger,
     session: &retry::ReadSession<'_>,
 ) -> Result<QuotaSnapshot, &'static str> {
+    let pinned;
+    let mapping = if account
+        .config
+        .get(crate::plugin::provider_forward::CONFIG_KEY)
+        .is_some_and(|value| !value.is_null())
+    {
+        pinned = state
+            .clone()
+            .pin_application_plugins()
+            .await
+            .map_err(|_| "quota_provider_unavailable")?;
+        pinned
+            .providers
+            .bound_forward_plan(&account.driver, &account.config)
+            .map_err(|_| "quota_provider_unavailable")?
+            .and_then(|plan| plan.quota_windows.as_ref())
+            .unwrap_or(&LEGACY)
+    } else {
+        &LEGACY
+    };
     credential
         .validate(unix_millis())
         .map_err(|_| "credential_invalid")?;
@@ -34,7 +67,7 @@ pub(super) async fn read(
     )
     .await?;
     let now = unix_millis();
-    snapshot.windows = session.validated("usage", windows(&payload, now))?;
+    snapshot.windows = session.validated("usage", mapping.decode(&payload, now, "kimi_usage"))?;
     snapshot.status = "ready";
     snapshot.freshness = "fresh";
     snapshot.observed_at = Some(now);
@@ -83,143 +116,78 @@ async fn get_usage(
         .await
 }
 
-fn amount(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-}
-
-fn integer(value: &Value) -> Option<i64> {
-    value
-        .as_i64()
-        .or_else(|| value.as_str()?.parse::<i64>().ok())
-        .filter(|value| *value >= 0)
-}
-
-fn absolute_millis(value: &Value) -> Option<i64> {
-    normalize::timestamp(value).or_else(|| {
-        let value = integer(value)?;
-        // Contemporary epoch milliseconds are >= 10^12; seconds remain < 10^11.
-        if value >= 100_000_000_000 {
-            Some(value)
-        } else {
-            value.checked_mul(1000)
-        }
-    })
-}
-
-fn label(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .filter(|value| {
-            !value.is_empty() && value.len() <= 160 && !value.chars().any(char::is_control)
-        })
-        .map(str::to_owned)
-}
-
-fn row(id: String, item: &Value, now: i64) -> Result<QuotaWindow, &'static str> {
-    let detail = item.get("detail").unwrap_or(item);
-    if !detail.is_object() {
-        return Err("quota_invalid_payload");
-    }
-    let limit = amount(&detail["limit"]);
-    let mut used = amount(&detail["used"]);
-    let mut remaining = amount(&detail["remaining"]);
-    if used.is_none() {
-        used = limit
-            .zip(remaining)
-            .filter(|(limit, remaining)| remaining <= limit)
-            .map(|(limit, remaining)| limit - remaining);
-    }
-    if remaining.is_none() {
-        remaining = limit.zip(used).map(|(limit, used)| (limit - used).max(0.0));
-    }
-    let used_percent = used
-        .zip(limit)
-        .filter(|(_, limit)| *limit > 0.0)
-        .map(|(used, limit)| used / limit * 100.0)
-        .filter(|value| value.is_finite());
-    let absolute = ["reset_at", "resetAt", "reset_time", "resetTime"]
-        .iter()
-        .find_map(|key| absolute_millis(&detail[*key]));
-    let relative = ["reset_in", "resetIn", "ttl"].iter().find_map(|key| {
-        integer(&detail[*key])
-            .and_then(|value| value.checked_mul(1000))
-            .and_then(|value| now.checked_add(value))
-    });
-    let window = &item["window"];
-    let metadata = [window, item, detail];
-    let unit = metadata
-        .iter()
-        .find_map(|value| value["timeUnit"].as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_uppercase();
-    // An omitted timeUnit denotes minutes.
-    // An explicitly unknown unit is not evidence for any particular period.
-    let multiplier = match unit.trim_start_matches("TIME_UNIT_") {
-        "SECOND" | "SECONDS" => Some(1),
-        "" | "MINUTE" | "MINUTES" => Some(60),
-        "HOUR" | "HOURS" => Some(3600),
-        "DAY" | "DAYS" => Some(86400),
-        "WEEK" | "WEEKS" => Some(604800),
-        _ => None,
-    };
-    let duration = metadata
-        .iter()
-        .find_map(|value| integer(&value["duration"]))
-        .filter(|value| *value > 0);
-    let period_seconds = duration
-        .zip(multiplier)
-        .and_then(|(duration, multiplier)| duration.checked_mul(multiplier))
-        // The usages API's top-level usage object is the weekly allowance;
-        // limits are additional windows. This is not inferred from reset_at.
-        .or_else(|| (id == "summary" && duration.is_none() && unit.is_empty()).then_some(604800));
-    Ok(QuotaWindow {
-        label: label(&item["name"])
-            .or_else(|| label(&detail["name"]))
-            .or_else(|| label(&item["title"]))
-            .or_else(|| label(&item["scope"]))
-            .unwrap_or_else(|| id.clone()),
-        id,
-        used_percent,
-        used,
-        remaining,
-        limit,
-        unit: None,
-        reset_at: absolute.or(relative),
-        period_seconds,
-        source: "kimi_usage",
-        reset_is_estimated: absolute.is_none() && relative.is_some(),
-        allowed: None,
-        limit_reached: None,
-    })
-}
-
-fn windows(payload: &Value, now: i64) -> Result<Vec<QuotaWindow>, &'static str> {
-    let mut rows = Vec::new();
-    if let Some(limits) = payload.get("limits") {
-        let limits = limits.as_array().ok_or("quota_invalid_payload")?;
-        if limits.len() > 32 {
-            return Err("quota_too_many_windows");
-        }
-        for (index, item) in limits.iter().enumerate() {
-            rows.push(row(format!("limit-{index}"), item, now)?);
-        }
-    }
-    if let Some(usage) = payload.get("usage") {
-        rows.push(row("summary".into(), usage, now)?);
-    }
-    if rows.is_empty() {
-        return Err("quota_invalid_payload");
-    }
-    Ok(rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn windows(payload: &Value, now: i64) -> Result<Vec<QuotaWindow>, &'static str> {
+        LEGACY.decode(payload, now, "kimi_usage")
+    }
+
+    #[test]
+    fn signed_mapping_keeps_independent_allowances_and_only_supplier_resets() {
+        use crate::plugin::provider_forward::ProviderForwardContribution;
+        let mut profile = json!({
+            "provider_id":"kimi-oauth", "api_version":"provider-forward-v1",
+            "method":"post", "decision":"forward", "path":"host", "headers":{},
+            "quota_windows":{
+                "summary":"usage", "windows":"limits", "detail":"detail",
+                "summary_seconds":604800, "duration_unit_seconds":60,
+                "total_labels":["total"], "calendar_month_labels":["monthly"]
+            }
+        });
+        let compile = |value: &Value| {
+            serde_json::from_value::<ProviderForwardContribution>(value.clone())
+                .unwrap()
+                .compile()
+        };
+        let mapping = compile(&profile).unwrap().quota_windows.unwrap();
+        let rows = mapping
+            .decode(
+                &json!({
+                    "usage":{"limit":100, "remaining":96},
+                    "limits":[
+                        {"window":{"duration":300}, "detail":{"limit":50,"remaining":45}},
+                        {"detail":{"scope":"TOTAL", "remaining":0}},
+                        {"window":{"duration":1,"timeUnit":"TIME_UNIT_MONTH"},
+                         "detail":{"limit":30,"remaining":20,"resetAt":"2028-03-01T00:00:00Z"}}
+                    ]
+                }),
+                1000,
+                "kimi_usage",
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].period_seconds, Some(18000));
+        assert_eq!(rows[1].id, "total:limit-1");
+        assert_eq!(rows[1].remaining, Some(0.0));
+        assert_eq!(rows[1].limit_reached, Some(true));
+        assert_eq!(rows[1].reset_at, None);
+        assert_eq!(rows[2].id, "calendar_month:limit-2");
+        assert_eq!(rows[2].reset_at, Some(1_835_481_600_000));
+        assert!(
+            rows[1..=2]
+                .iter()
+                .all(|row| row.period_seconds.is_none() && !row.reset_is_estimated)
+        );
+        assert_eq!(rows[3].id, "summary");
+        assert_eq!(rows[3].period_seconds, Some(604800));
+        let rows = mapping
+            .decode(
+                &json!({"usage":{"name":"Monthly","used":3}}),
+                0,
+                "kimi_usage",
+            )
+            .unwrap();
+        assert_eq!(rows[0].id, "calendar_month:summary");
+        assert_eq!(rows[0].reset_at, None);
+        assert_eq!(rows[0].period_seconds, None);
+        profile["provider_id"] = json!("openai-codex");
+        assert!(compile(&profile).is_err());
+        profile["provider_id"] = json!("kimi-oauth");
+        profile["quota_windows"]["total_labels"] = json!(["MONTHLY"]);
+        assert!(compile(&profile).is_err());
+    }
 
     #[tokio::test]
     async fn native_usage_mock_is_one_get_and_sanitizes_supplier_errors() {

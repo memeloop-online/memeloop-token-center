@@ -26,7 +26,51 @@ pub struct ProviderForwardContribution {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_windows: Option<QuotaWindows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     websocket: Option<websocket::WebSocketRule>,
+}
+
+/// Signed mapping for an amount-based read. Selectors are direct response
+/// members only; the package never receives the payload or controls transport.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QuotaWindows {
+    pub(crate) summary: String,
+    pub(crate) windows: String,
+    pub(crate) detail: String,
+    pub(crate) summary_seconds: i64,
+    pub(crate) duration_unit_seconds: i64,
+    pub(crate) total_labels: Vec<String>,
+    pub(crate) calendar_month_labels: Vec<String>,
+}
+
+impl QuotaWindows {
+    fn validate(&self) -> Result<(), AppError> {
+        let mut labels = std::collections::BTreeSet::new();
+        if self.summary == self.windows
+            || [&self.summary, &self.windows, &self.detail]
+                .iter()
+                .any(|key| {
+                    key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                })
+            || self.summary_seconds <= 0
+            || self.duration_unit_seconds <= 0
+            || self
+                .total_labels
+                .iter()
+                .chain(&self.calendar_month_labels)
+                .any(|label| {
+                    label.is_empty()
+                        || label.trim() != label
+                        || label.chars().any(char::is_control)
+                        || !labels.insert(label.to_ascii_lowercase())
+                })
+        {
+            return Err(invalid_contribution());
+        }
+        Ok(())
+    }
 }
 
 /// Operations are evaluated locally against the already-owned wire tree.
@@ -148,6 +192,7 @@ pub(crate) struct ProviderForwardPlan {
     headers: HeaderMap,
     account_identity_header: Option<&'static str>,
     pub(crate) request_rules: Option<RequestRules>,
+    pub(crate) quota_windows: Option<QuotaWindows>,
     websocket: Option<WebSocketPlan>,
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
 }
@@ -189,6 +234,12 @@ impl ProviderForwardContribution {
             );
         }
         let native_kimi = self.provider_id == crate::oauth::managed::kimi::PROVIDER_DRIVER;
+        if let Some(mapping) = &self.quota_windows {
+            if !native_kimi {
+                return Err(invalid_contribution());
+            }
+            mapping.validate()?;
+        }
         if let Some(rules) = &self.request_rules {
             rules.validate(&self.provider_id)?;
         }
@@ -210,6 +261,7 @@ impl ProviderForwardContribution {
             path: self.path,
             headers,
             request_rules: self.request_rules.clone(),
+            quota_windows: self.quota_windows.clone(),
             account_identity_header: native_kimi
                 .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
             concurrency_refusal: self.concurrency_refusal.clone(),

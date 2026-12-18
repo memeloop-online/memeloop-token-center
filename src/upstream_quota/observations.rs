@@ -625,6 +625,25 @@ mod tests {
         let value = project(&account, &snapshot, 150).unwrap();
         assert_eq!(value.windows[0].remaining_fraction, None);
         assert_eq!(value.windows[0].exhausted, None);
+        for id in ["total:limit-1", "calendar_month:limit-2"] {
+            let mut extra = snapshot.windows[0].clone();
+            extra.id = id.into();
+            extra.period_seconds = None;
+            extra.remaining = Some(0.0);
+            extra.limit_reached = Some(true);
+            extra.reset_at = None;
+            snapshot.windows.push(extra);
+        }
+        let value = project(&account, &snapshot, 150).unwrap();
+        assert_eq!(value.windows.len(), 3);
+        assert!(
+            value.windows[1..]
+                .iter()
+                .all(|window| window.exhausted == Some(true)
+                    && window.remaining_fraction.is_none()
+                    && window.period_seconds.is_none()
+                    && window.reset_at.is_none())
+        );
         assert!(project(&account, &snapshot, 180).is_none());
         snapshot.error_code = Some("quota_transport_failed");
         assert!(project(&account, &snapshot, 150).is_none());

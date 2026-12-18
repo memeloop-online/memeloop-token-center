@@ -275,6 +275,20 @@
                 "continuation_missing_code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" }
               }
             },
+            "quota_windows": {
+              "description": "Direct amount-window fields and exact labels. Defaults apply only to omitted metadata.",
+              "type": "object", "additionalProperties": false,
+              "required": ["summary", "windows", "detail", "summary_seconds", "duration_unit_seconds", "total_labels", "calendar_month_labels"],
+              "properties": {
+                "summary": { "type": "string", "pattern": "^[a-zA-Z0-9_]+$" },
+                "windows": { "type": "string", "pattern": "^[a-zA-Z0-9_]+$" },
+                "detail": { "type": "string", "pattern": "^[a-zA-Z0-9_]+$" },
+                "summary_seconds": { "type": "integer", "minimum": 1 },
+                "duration_unit_seconds": { "type": "integer", "minimum": 1 },
+                "total_labels": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+                "calendar_month_labels": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } }
+              }
+            },
             "concurrency_refusal": {
               "description": "Match two literal strings from a complete native provider HTTP 403 error. The host owns response admission and any retry decision.",
               "type": "object",
