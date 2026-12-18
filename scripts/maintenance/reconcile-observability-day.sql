@@ -390,9 +390,11 @@ BEGIN
     CASE WHEN dst = 'generation_daily_aggregates'::regclass THEN ''
          ELSE '(bucket).model_route_id COLLATE "C", (bucket).service_tier COLLATE "C", ' END ||
     '(bucket).currency COLLATE "C"';
+  -- PL/pgSQL caches the type of each record field across calls. Keep the
+  -- four distinct composite types inside dynamic SQL, including the sort.
   FOR item IN EXECUTE format('
     WITH desired AS (SELECT ROW(s.*)::%1$s AS bucket FROM %3$s s)
-    SELECT * FROM (
+    SELECT bucket::text AS row_text, tid, version FROM (
       SELECT b.prior AS bucket, b.tid, b.version FROM %2$s b JOIN (
         SELECT prior FROM %2$s EXCEPT SELECT bucket FROM desired
       ) gone USING (prior)
@@ -403,14 +405,14 @@ BEGIN
     ) changes ORDER BY %4$s, tid IS NULL', dst, baseline, shadow, dimensions)
   LOOP
     IF item.tid IS NOT NULL THEN
-      EXECUTE format('DELETE FROM %s a WHERE a.ctid = $1 AND a.xmin = $2 AND a = $3', dst)
-        USING item.tid, item.version, item.bucket;
+      EXECUTE format('DELETE FROM %1$s a WHERE a.ctid = $1 AND a.xmin = $2 AND a = $3::%1$s', dst)
+        USING item.tid, item.version, item.row_text;
       GET DIAGNOSTICS affected = ROW_COUNT;
       IF affected <> 1 THEN
         RAISE EXCEPTION 'concurrent change in %, retry completed day', dst USING ERRCODE = '40001';
       END IF;
     ELSE
-      EXECUTE format('INSERT INTO %s SELECT ($1).*', dst) USING item.bucket;
+      EXECUTE format('INSERT INTO %1$s SELECT ($1::%1$s).*', dst) USING item.row_text;
     END IF;
   END LOOP;
 END;
