@@ -107,26 +107,27 @@ test("driver and day rebuild SQL retain reconciliation safety markers", () => {
   ]) assert.ok(driverSource.includes(marker), `missing request-stats safety marker: ${marker}`);
   for (const marker of [
     "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
-    "IN SHARE ROW EXCLUSIVE MODE",
+    "a.ctid = r.tid AND a.xmin = r.version",
     "ON CONFLICT (request_id) DO UPDATE SET",
     "cached_input_tokens, cache_write_tokens",
     "service_tier, currency",
     "'request'",
     "'generation'",
-    "INSERT INTO usage_analysis_hourly",
-    "INSERT INTO usage_analysis_daily",
+    "INSERT INTO mtc_hourly",
+    "INSERT INTO mtc_daily",
     "FROM mtc_hourly h",
   ]) assert.ok(sqlSource.includes(marker), `missing observability rebuild marker: ${marker}`);
   const phases = [
     "CALL pg_temp.mtc_rollup_day(false)",
-    "SELECT pg_advisory_xact_lock",
-    "LOCK TABLE request_stats_facts",
+    "SELECT pg_advisory_xact_lock_shared",
+    "CREATE TEMP TABLE mtc_old_request",
     "CALL pg_temp.mtc_repair_day()",
     "INSERT INTO mtc_dirty",
     "CALL pg_temp.mtc_rollup_day(true)",
-    "DELETE FROM request_daily_aggregates",
+    "CALL pg_temp.mtc_publish('request_daily_aggregates'",
     "COMMIT;",
   ];
+  assert.doesNotMatch(sqlSource, /LOCK TABLE|pg_advisory_xact_lock\(/u);
   let previous = -1;
   for (const phase of phases) {
     const current = sqlSource.indexOf(phase);

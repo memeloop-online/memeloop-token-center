@@ -45,8 +45,8 @@ const REQUEST_STATS_REBUILD_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hasht
 /// Every live writer takes this shared lock before session, conversation, key-budget, settlement,
 /// source-table, fact, or aggregate locks. Shared mode keeps independent requests concurrent while
 /// excluding fact backfills and authoritative replacements. The completed-day rebuild
-/// prepares private rollups without this gate, then compares facts and replays changed
-/// tenants under the exclusive gate. SQLite serializes writers with `BEGIN IMMEDIATE`.
+/// prepares private rollups without this gate, then joins the shared cohort and
+/// publishes only version-checked deltas. SQLite serializes writers with `BEGIN IMMEDIATE`.
 pub(crate) async fn lock_request_stats_writer_in_transaction(
     transaction: &mut Transaction<'_, Any>,
 ) -> Result<(), sqlx::Error> {
@@ -145,7 +145,7 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
     for (statement, expected) in [
         (script.replace("COMMIT;", "ROLLBACK;"), 11_i64),
         (script.clone(), 17),
-        (script, 17),
+        (script.clone(), 17),
     ] {
         sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
             .execute(&mut *rebuild)
@@ -157,6 +157,99 @@ async fn postgres_day_rebuild_replays_late_commits_and_rollback_preserves_old_ro
             "SELECT SUM(cost_micros)::bigint FROM usage_analysis_daily",
         ] {
             let actual: i64 = sqlx::query_scalar(query).fetch_one(&db.pool).await.unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+    let version_sql = "SELECT xmin::text FROM generation_daily_aggregates";
+    let version: String = sqlx::query_scalar(version_sql)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(script.clone()))
+        .execute(&mut *rebuild)
+        .await
+        .unwrap();
+    let unchanged: String = sqlx::query_scalar(version_sql)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(version, unchanged);
+
+    // Force a real repair and race its publication on the same bucket.
+    sqlx::query("UPDATE generation_daily_aggregates SET cost_micros=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (before_cas, cas) = script.split_at(script.find("CALL pg_temp.mtc_publish(").unwrap());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(before_cas))
+        .execute(&mut *rebuild)
+        .await
+        .unwrap();
+    let mut online = db.pool.begin().await.unwrap();
+    assert!(
+        try_lock_request_stats_writer_in_transaction(&mut online)
+            .await
+            .unwrap()
+    );
+    sqlx::query("UPDATE generation_daily_aggregates SET cost_micros=19")
+        .execute(&mut *online)
+        .await
+        .unwrap();
+    online.commit().await.unwrap();
+    let error = sqlx::raw_sql(sqlx::AssertSqlSafe(cas))
+        .execute(&mut *rebuild)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some("40001")
+    );
+    sqlx::query("ROLLBACK")
+        .execute(&mut *rebuild)
+        .await
+        .unwrap();
+    let live: i64 = sqlx::query_scalar("SELECT cost_micros FROM generation_daily_aggregates")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(live, 19);
+
+    for (mutation, expected) in [
+        (
+            "UPDATE generation_stats_facts SET cost_micros=23",
+            "tenant:23",
+        ),
+        (
+            "UPDATE generation_stats_facts SET tenant_id='moved', key_id='other'",
+            "moved:23",
+        ),
+        ("DELETE FROM generation_stats_facts", "empty"),
+    ] {
+        let mut writer = db.pool.begin().await.unwrap();
+        lock_request_stats_writer_in_transaction(&mut writer)
+            .await
+            .unwrap();
+        sqlx::query(mutation).execute(&mut *writer).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(prepare))
+            .execute(&mut *rebuild)
+            .await
+            .unwrap();
+        writer.commit().await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(publish))
+            .execute(&mut *rebuild)
+            .await
+            .unwrap();
+        for table in [
+            "generation_daily_aggregates",
+            "usage_analysis_hourly",
+            "usage_analysis_daily",
+        ] {
+            let actual: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COALESCE(string_agg(tenant_id || ':' || cost_micros::text, ','), 'empty') FROM {table}"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
             assert_eq!(actual, expected);
         }
     }

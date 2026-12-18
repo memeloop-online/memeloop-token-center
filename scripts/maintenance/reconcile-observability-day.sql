@@ -17,8 +17,7 @@ SELECT true
   FROM mtc_reconcile_day_bounds
  WHERE end_ms > (extract(epoch FROM (CURRENT_DATE::timestamp AT TIME ZONE 'UTC')) * 1000)::bigint;
 
--- Repair only after fencing writers. Keep the guards in this procedure so
--- they see a new READ COMMITTED snapshot after any wait for the gate.
+-- Repair only after joining the writer cohort (which excludes pruning).
 CREATE PROCEDURE pg_temp.mtc_repair_day() LANGUAGE SQL AS $repair$
 INSERT INTO mtc_reconcile_completed_day_guard (invalid)
 SELECT true FROM mtc_reconcile_day_bounds b
@@ -49,6 +48,7 @@ SELECT t.request_id, t.tenant_id, t.key_id, t.created_at, t.model, t.protocol,
   FROM terminal_projection_outbox t CROSS JOIN mtc_reconcile_day_bounds b
  WHERE t.created_at >= b.start_ms AND t.created_at < b.end_ms
    AND t.projected_at IS NOT NULL AND t.statistics_outcome = 'applied'
+   AND NOT EXISTS (SELECT FROM request_stats_facts f WHERE f.request_id = t.request_id)
 ON CONFLICT (request_id) DO NOTHING;
 
 INSERT INTO request_stats_facts (
@@ -72,6 +72,13 @@ SELECT r.id, r.tenant_id, r.key_id, r.created_at, r.model, r.protocol,
  WHERE r.created_at >= b.start_ms AND r.created_at < b.end_ms
    AND r.completed_at IS NOT NULL AND r.status_code IS NOT NULL
    AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = r.id)
+EXCEPT
+SELECT f.request_id, f.tenant_id, f.key_id, f.created_at, f.model, f.protocol,
+       f.status_class, f.error_code, f.upstream_account_id, f.model_route_id, f.duration_ms,
+       f.input_tokens, f.output_tokens, f.cached_input_tokens, f.cache_write_tokens,
+       f.cache_known_read_tokens, f.cache_known_input_tokens, f.service_tier, f.currency, f.cost_micros
+  FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+ WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
 ON CONFLICT (request_id) DO UPDATE SET
   tenant_id = excluded.tenant_id,
   key_id = excluded.key_id,
@@ -111,15 +118,15 @@ DELETE FROM request_stats_facts f
 
 $repair$;
 
--- No persistent rows or writer locks during preparation. Separate snapshots
--- are safe: both inputs are compared against the fenced state before publish.
+-- No persistent rows or writer locks during preparation. Keep tuple versions
+-- for replay: an earlier allocated xid can commit after this snapshot.
 CREATE TEMP TABLE mtc_requests ON COMMIT DROP AS
-SELECT f.* FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+SELECT f.*, f.xmin AS version_xid, f.ctid AS version_tid FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
  WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
 CREATE TEMP TABLE mtc_generations ON COMMIT DROP AS
-SELECT f.* FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+SELECT f.*, f.xmin AS version_xid, f.ctid AS version_tid FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
  WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
-CREATE TEMP TABLE mtc_dirty (tenant_id text PRIMARY KEY) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_dirty (tenant_id text, key_id text, PRIMARY KEY (tenant_id,key_id)) ON COMMIT DROP;
 CREATE TEMP TABLE mtc_request_daily (LIKE request_daily_aggregates INCLUDING DEFAULTS) ON COMMIT DROP;
 CREATE TEMP TABLE mtc_generation_daily (LIKE generation_daily_aggregates INCLUDING DEFAULTS) ON COMMIT DROP;
 CREATE TEMP TABLE mtc_hourly (LIKE usage_analysis_hourly INCLUDING DEFAULTS) ON COMMIT DROP;
@@ -272,7 +279,7 @@ SELECT h.tenant_id, h.key_id, h.hour_bucket / 24, h.source_kind, h.model, h.prot
   CROSS JOIN mtc_reconcile_day_bounds b
  WHERE h.hour_bucket >= b.start_ms / 3600000
    AND h.hour_bucket < b.end_ms / 3600000
-   AND (NOT replay OR h.tenant_id IN (SELECT tenant_id FROM mtc_dirty))
+   AND (NOT replay OR (h.tenant_id,h.key_id) IN (SELECT tenant_id,key_id FROM mtc_dirty))
  GROUP BY h.tenant_id, h.key_id, h.hour_bucket / 24, h.source_kind, h.model,
           h.protocol, h.status_class, h.error_code, h.upstream_account_id,
           h.model_route_id, h.service_tier, h.currency;
@@ -280,47 +287,59 @@ SELECT h.tenant_id, h.key_id, h.hour_bucket / 24, h.source_kind, h.model, h.prot
 $rollup$;
 CALL pg_temp.mtc_rollup_day(false);
 
-SELECT pg_advisory_xact_lock(
+-- The maintenance writer shares the online gate. A changed live bucket is
+-- never overwritten: publication below compares the original tuple version.
+SELECT pg_advisory_xact_lock_shared(
   hashtextextended('memeloop-token-center:request-stats', 734627102948314)
 );
-LOCK TABLE request_stats_facts, request_daily_aggregates,
-           generation_stats_facts, generation_daily_aggregates,
-           usage_analysis_hourly, usage_analysis_daily
-  IN SHARE ROW EXCLUSIVE MODE;
+CREATE TEMP TABLE mtc_old_request ON COMMIT DROP AS
+SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM request_daily_aggregates a
+ JOIN mtc_reconcile_day_bounds b USING (day_bucket);
+CREATE TEMP TABLE mtc_old_generation ON COMMIT DROP AS
+SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM generation_daily_aggregates a
+ JOIN mtc_reconcile_day_bounds b USING (day_bucket);
+CREATE TEMP TABLE mtc_old_hourly ON COMMIT DROP AS
+SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM usage_analysis_hourly a
+ CROSS JOIN mtc_reconcile_day_bounds b
+ WHERE a.hour_bucket >= b.start_ms / 3600000 AND a.hour_bucket < b.end_ms / 3600000;
+CREATE TEMP TABLE mtc_old_daily ON COMMIT DROP AS
+SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM usage_analysis_daily a
+ JOIN mtc_reconcile_day_bounds b USING (day_bucket);
 CALL pg_temp.mtc_repair_day();
 
--- Compare complete rows, not timestamps or allocation order. A late commit,
--- deletion or repair invalidates its tenant. Joining on tenant as well as
--- identity marks both sides of a tenant move, including the last deleted row.
+-- Only compare identifiers and tuple versions. Joining on ownership marks
+-- both sides of a key/tenant move, including the last deleted row.
 INSERT INTO mtc_dirty
-SELECT COALESCE(s.tenant_id, l.tenant_id)
+SELECT COALESCE(s.tenant_id, l.tenant_id), COALESCE(s.key_id,l.key_id)
   FROM mtc_requests s FULL JOIN (
-    SELECT f.* FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+    SELECT f.request_id,f.tenant_id,f.key_id,f.xmin AS version_xid,f.ctid AS version_tid
+      FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
      WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
-  ) l USING (tenant_id, request_id)
- WHERE s.* IS DISTINCT FROM l.*
+  ) l USING (tenant_id, key_id, request_id)
+ WHERE (s.version_xid,s.version_tid) IS DISTINCT FROM (l.version_xid,l.version_tid)
 UNION
-SELECT COALESCE(s.tenant_id, l.tenant_id)
+SELECT COALESCE(s.tenant_id, l.tenant_id), COALESCE(s.key_id,l.key_id)
   FROM mtc_generations s FULL JOIN (
-    SELECT f.* FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+    SELECT f.job_id,f.tenant_id,f.key_id,f.xmin AS version_xid,f.ctid AS version_tid
+      FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
      WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
-  ) l USING (tenant_id, job_id)
- WHERE s.* IS DISTINCT FROM l.*;
+  ) l USING (tenant_id, key_id, job_id)
+ WHERE (s.version_xid,s.version_tid) IS DISTINCT FROM (l.version_xid,l.version_tid);
 
 DO $replay$
 BEGIN
   IF EXISTS (SELECT FROM mtc_dirty) THEN
-    DELETE FROM mtc_request_daily USING mtc_dirty d WHERE mtc_request_daily.tenant_id = d.tenant_id;
-    DELETE FROM mtc_generation_daily USING mtc_dirty d WHERE mtc_generation_daily.tenant_id = d.tenant_id;
-    DELETE FROM mtc_hourly USING mtc_dirty d WHERE mtc_hourly.tenant_id = d.tenant_id;
-    DELETE FROM mtc_daily USING mtc_dirty d WHERE mtc_daily.tenant_id = d.tenant_id;
+    DELETE FROM mtc_request_daily WHERE (tenant_id,key_id) IN (SELECT * FROM mtc_dirty);
+    DELETE FROM mtc_generation_daily WHERE (tenant_id,key_id) IN (SELECT * FROM mtc_dirty);
+    DELETE FROM mtc_hourly WHERE (tenant_id,key_id) IN (SELECT * FROM mtc_dirty);
+    DELETE FROM mtc_daily WHERE (tenant_id,key_id) IN (SELECT * FROM mtc_dirty);
     TRUNCATE mtc_requests, mtc_generations;
     INSERT INTO mtc_requests
-    SELECT f.* FROM request_stats_facts f JOIN mtc_dirty USING (tenant_id)
+    SELECT f.*,f.xmin,f.ctid FROM request_stats_facts f JOIN mtc_dirty USING (tenant_id,key_id)
      CROSS JOIN mtc_reconcile_day_bounds b
      WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
     INSERT INTO mtc_generations
-    SELECT f.* FROM generation_stats_facts f JOIN mtc_dirty USING (tenant_id)
+    SELECT f.*,f.xmin,f.ctid FROM generation_stats_facts f JOIN mtc_dirty USING (tenant_id,key_id)
      CROSS JOIN mtc_reconcile_day_bounds b
      WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
     CALL pg_temp.mtc_rollup_day(true);
@@ -328,18 +347,43 @@ BEGIN
 END;
 $replay$;
 
-DELETE FROM request_daily_aggregates a USING mtc_reconcile_day_bounds b
- WHERE a.day_bucket = b.day_bucket;
-INSERT INTO request_daily_aggregates SELECT * FROM mtc_request_daily;
-DELETE FROM generation_daily_aggregates a USING mtc_reconcile_day_bounds b
- WHERE a.day_bucket = b.day_bucket;
-INSERT INTO generation_daily_aggregates SELECT * FROM mtc_generation_daily;
-DELETE FROM usage_analysis_hourly a USING mtc_reconcile_day_bounds b
- WHERE a.hour_bucket >= b.start_ms / 3600000 AND a.hour_bucket < b.end_ms / 3600000;
-INSERT INTO usage_analysis_hourly SELECT * FROM mtc_hourly;
-DELETE FROM usage_analysis_daily a USING mtc_reconcile_day_bounds b
- WHERE a.day_bucket = b.day_bucket;
-INSERT INTO usage_analysis_daily SELECT * FROM mtc_daily;
+-- Compare complete bucket values (including NULLs). Only deltas touch live
+-- rows. A competing update/delete fails the CAS; a competing insert fails
+-- the unique constraint. Either rolls back all four publications and repairs.
+CREATE PROCEDURE pg_temp.mtc_publish(dst regclass, baseline regclass, shadow regclass)
+LANGUAGE plpgsql AS $publish$
+DECLARE
+  removed bigint;
+  inserted bigint;
+  affected bigint;
+BEGIN
+  EXECUTE format('CREATE TEMP TABLE mtc_remove ON COMMIT DROP AS
+    SELECT b.* FROM %2$s b JOIN (
+      SELECT prior FROM %2$s EXCEPT SELECT ROW(s.*)::%1$s FROM %3$s s
+    ) gone USING (prior)', dst, baseline, shadow);
+  GET DIAGNOSTICS removed = ROW_COUNT;
+  EXECUTE format('CREATE TEMP TABLE mtc_add ON COMMIT DROP AS
+    SELECT * FROM %2$s EXCEPT SELECT (prior).* FROM %1$s', baseline, shadow);
+  GET DIAGNOSTICS inserted = ROW_COUNT;
+  IF removed > 0 THEN
+    EXECUTE format('DELETE FROM %s a USING mtc_remove r
+      WHERE a.ctid = r.tid AND a.xmin = r.version AND a = r.prior', dst);
+    GET DIAGNOSTICS affected = ROW_COUNT;
+    IF affected <> removed THEN
+      RAISE EXCEPTION 'concurrent change in %, retry completed day', dst USING ERRCODE = '40001';
+    END IF;
+  END IF;
+  IF inserted > 0 THEN
+    EXECUTE format('INSERT INTO %s SELECT * FROM mtc_add', dst);
+  END IF;
+  DROP TABLE mtc_remove, mtc_add;
+END;
+$publish$;
+CALL pg_temp.mtc_publish('request_daily_aggregates','mtc_old_request','mtc_request_daily');
+CALL pg_temp.mtc_publish('generation_daily_aggregates','mtc_old_generation','mtc_generation_daily');
+CALL pg_temp.mtc_publish('usage_analysis_hourly','mtc_old_hourly','mtc_hourly');
+CALL pg_temp.mtc_publish('usage_analysis_daily','mtc_old_daily','mtc_daily');
+DROP PROCEDURE pg_temp.mtc_publish(regclass,regclass,regclass);
 DROP PROCEDURE pg_temp.mtc_rollup_day(boolean);
 DROP PROCEDURE pg_temp.mtc_repair_day();
 COMMIT;
