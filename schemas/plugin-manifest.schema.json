@@ -272,7 +272,18 @@
               "properties": {
                 "protocol": { "const": "responses-v2" },
                 "beta": { "type": "string", "pattern": "^responses_websockets=[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
-                "continuation_missing_code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" }
+                "continuation_missing_code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+                "control": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["request", "mode", "accepted", "failed"],
+                  "properties": {
+                    "request": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
+                    "mode": { "type": "string", "pattern": "^[a-z][a-z0-9_.]{0,63}$" },
+                    "accepted": { "type": "string", "pattern": "^response[.][a-z0-9_.]{1,55}$" },
+                    "failed": { "type": "string", "pattern": "^response[.][a-z0-9_.]{1,55}$" }
+                  }
+                }
               }
             },
             "concurrency_refusal": {

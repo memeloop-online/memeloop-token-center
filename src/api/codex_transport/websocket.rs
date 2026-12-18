@@ -2,11 +2,13 @@
 //! conversation here: Codex sends either a full first input or the exact delta.
 use crate::{
     api::responses_ws::upstream::{self, Socket},
-    plugin::provider_forward::{ForwardRequest, WebSocketPlan},
+    plugin::provider_forward::{ForwardRequest, WebSocketControl, WebSocketPlan},
     provider::ResolvedUpstream,
 };
+use futures_util::{StreamExt, future::BoxFuture, stream::SplitSink};
 use serde_json::Value;
 use std::sync::{Arc, Mutex, OnceLock};
+use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -33,6 +35,7 @@ struct Native {
     socket: Socket,
     identity: Identity,
     response: String,
+    awaiting_ack: bool,
 }
 
 #[derive(PartialEq)]
@@ -53,9 +56,48 @@ pub(in crate::api) struct Turn {
     pending: Arc<Mutex<Option<Idle>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
     downstream: tokio::sync::watch::Receiver<()>,
+    native: Arc<Mutex<Option<Binding>>>,
     pin: Option<(Uuid, Uuid)>,
     warmup: bool,
     pub(in crate::api) official_codex: bool,
+}
+
+#[derive(Clone)]
+pub(in crate::api) struct Binding {
+    pub(in crate::api) control: Option<Arc<WebSocketControl>>,
+    pub(in crate::api) sender: tokio::sync::mpsc::UnboundedSender<Command>,
+}
+
+pub(in crate::api) struct Command {
+    pub(in crate::api) payload: bytes::Bytes,
+    pub(in crate::api) tracked: Option<String>,
+    pub(in crate::api) _memory: Option<Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
+}
+
+type Writer = SplitSink<Socket, Message>;
+
+enum ControlWrite {
+    Ready(Writer),
+    Sending(BoxFuture<'static, std::io::Result<Writer>>),
+}
+
+impl ControlWrite {
+    fn start(mut writer: Writer, command: Command) -> Self {
+        Self::Sending(Box::pin(async move {
+            let _permit = command._memory;
+            upstream::send(&mut writer, command.payload)
+                .await
+                .map_err(std::io::Error::other)?;
+            Ok(writer)
+        }))
+    }
+
+    async fn finish(&mut self) -> std::io::Result<Writer> {
+        match self {
+            Self::Sending(write) => write.await,
+            Self::Ready(_) => std::future::pending().await,
+        }
+    }
 }
 
 const MISSING: &str = "previous_response_not_found";
@@ -128,6 +170,7 @@ impl Session {
             pending: Arc::default(),
             failure: Arc::default(),
             downstream,
+            native: Arc::default(),
             pin,
             warmup,
             official_codex,
@@ -136,6 +179,55 @@ impl Session {
 }
 
 impl Turn {
+    pub(in crate::api) fn binding(&self) -> Option<Binding> {
+        self.native.lock().ok()?.clone()
+    }
+
+    // The completion may win the race with its acknowledgement. Consume the
+    // outstanding control reply before reusing this socket for another turn.
+    pub(in crate::api) async fn finish_control(&self, id: &str, rule: &WebSocketControl) -> bool {
+        let Some(Idle::Native(mut native)) = self.pending.lock().ok().and_then(|mut p| p.take())
+        else {
+            return false;
+        };
+        if native.response != id {
+            return false;
+        }
+        if native.awaiting_ack {
+            let reply = match tokio::time::timeout(
+                crate::proxy_lifecycle::MAX_PROXY_FINALIZATION_LIFETIME,
+                upstream::read(&mut native.socket),
+            )
+            .await
+            {
+                Ok(Ok(reply)) => reply,
+                outcome => {
+                    tracing::warn!(
+                        timeout = outcome.is_err(),
+                        "upstream websocket late control acknowledgement unavailable"
+                    );
+                    return false;
+                }
+            };
+            if rule.acknowledgement(&reply) != Some(true) || reply["response_id"] != id {
+                tracing::warn!(
+                    rejected = rule.acknowledgement(&reply) == Some(false),
+                    mismatched_id = reply["response_id"] != id,
+                    invalid_websocket_message =
+                        reply["error"]["code"] == "invalid_websocket_message",
+                    "upstream websocket late control acknowledgement rejected"
+                );
+                return false;
+            }
+            native.awaiting_ack = false;
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = Some(Idle::Native(native));
+            return true;
+        }
+        false
+    }
+
     pub(in crate::api) fn failure(&self) -> Option<(u16, &'static str)> {
         self.failure.get().copied()
     }
@@ -165,12 +257,17 @@ impl Turn {
         Ok(())
     }
 
-    pub(in crate::api) fn commit(&self) {
+    pub(in crate::api) fn commit(&self) -> Option<(String, Arc<WebSocketControl>)> {
         if let Ok(mut pending) = self.pending.lock()
             && let Ok(mut idle) = self.session.idle.lock()
         {
             *idle = pending.take();
+            if let Some(Idle::Native(native)) = idle.as_ref() {
+                let rule = native.identity.protocol.as_ref()?.control.clone()?;
+                return Some((native.response.clone(), rule));
+            }
         }
+        None
     }
 
     pub(in crate::api) fn route(
@@ -279,20 +376,77 @@ impl Turn {
             }
         };
         upstream::send(&mut socket, body.clone()).await?;
+        // Every opaque frame owns its ingress permit. A mapped command without
+        // a permit is restricted to one compact command per delivered response.
+        let (sender, controls) = tokio::sync::mpsc::unbounded_channel::<Command>();
+        *self.native.lock().map_err(|_| MISSING)? = Some(Binding {
+            sender,
+            control: identity.protocol.as_ref().and_then(|p| p.control.clone()),
+        });
         let turn = self.clone();
+        let (writer, reader) = socket.split();
         let stream = futures_util::stream::try_unfold(
-            Some((socket, identity, turn)),
+            Some((
+                reader,
+                ControlWrite::Ready(writer),
+                identity,
+                turn,
+                controls,
+                None::<String>,
+                false,
+            )),
             |state| async move {
-                let Some((mut socket, identity, mut turn)) = state else {
+                let Some((
+                    mut reader,
+                    mut writer,
+                    identity,
+                    mut turn,
+                    mut controls,
+                    mut awaiting,
+                    mut rejected,
+                )) = state
+                else {
                     return Ok::<_, std::io::Error>(None);
                 };
                 // The archive owns a separate drain task, so dropping just
                 // the delivery body cannot interrupt a silent generation.
-                let event = tokio::select! {
-                    biased;
-                    event = upstream::read(&mut socket) => event?,
-                    _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
+                let event = loop {
+                    tokio::select! {
+                        biased;
+                        _ = turn.downstream.changed() => return Err(std::io::Error::other("downstream_disconnected")),
+                        sent = writer.finish() => writer = ControlWrite::Ready(sent?),
+                        event = upstream::read(&mut reader) => break event?,
+                        Some(mut command) = controls.recv(), if matches!(writer, ControlWrite::Ready(_)) => {
+                            let ControlWrite::Ready(sink) = writer else { unreachable!() };
+                            if command.tracked.is_some() { awaiting = command.tracked.take(); }
+                            writer = ControlWrite::start(sink, command);
+                        }
+                    }
                 };
+                if matches!(
+                    event["type"].as_str(),
+                    Some("error" | "response.error" | "response.failed")
+                ) {
+                    tracing::warn!(
+                        status = event["status"].as_u64(),
+                        invalid_websocket_message =
+                            event["error"]["code"] == "invalid_websocket_message",
+                        control_pending = awaiting.is_some(),
+                        "upstream responses websocket error"
+                    );
+                }
+                if let Some(accepted) = identity
+                    .protocol
+                    .as_ref()
+                    .and_then(|plan| plan.control.as_ref())
+                    .and_then(|rule| rule.acknowledgement(&event))
+                {
+                    if awaiting.is_none() || event["response_id"].as_str() != awaiting.as_deref() {
+                        return Err(std::io::Error::other("unexpected_control_ack"));
+                    }
+                    awaiting = None;
+                    rejected = !accepted;
+                }
                 let missing = identity
                     .protocol
                     .as_ref()
@@ -306,7 +460,12 @@ impl Turn {
                     let _ = turn.failure.set((400, MISSING));
                 }
                 let next = if turn.observe(&event) {
-                    if event["type"] == "response.completed"
+                    // Never reuse a connection with a partially flushed frame.
+                    // Dropping its pending write cannot delay terminal delivery.
+                    if !rejected
+                        && event["type"] == "response.completed"
+                        && let ControlWrite::Ready(writer) = writer
+                        && let Ok(socket) = writer.reunite(reader)
                         && let Some(id) = event
                             .pointer("/response/id")
                             .and_then(Value::as_str)
@@ -317,11 +476,12 @@ impl Turn {
                             socket,
                             identity,
                             response: id.to_owned(),
+                            awaiting_ack: awaiting.is_some(),
                         })));
                     }
                     None
                 } else {
-                    Some((socket, identity, turn))
+                    Some((reader, writer, identity, turn, controls, awaiting, rejected))
                 };
                 Ok(Some((
                     bytes::Bytes::from(format!("data: {event}\n\n")),
