@@ -322,17 +322,30 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
     expected: 4,
   });
   await sessionReady.opened;
-  // The dedicated upstream fixture holds all four calls. Its long-poll signal
-  // proves that the complete batch reached the upstream before it is released;
-  // scheduling delays cannot silently turn this into a two- or three-call batch.
-  const calls = [0, 1, 2, 3].map(sendCall);
-  observation.liveRequests = calls;
+  // The fixture service has two SQLite connections. Pace admission by upstream
+  // arrivals so four simultaneous writers don't compete with the live readers.
+  // No response is released until all four requests are in flight together.
+  const activeCardTimeout = 8_000;
+  const batchBudget = 5_000 + activeCardTimeout;
+  const deadline = performance.now() + batchBudget;
+  const signal = AbortSignal.timeout(batchBudget);
   observation.sessionReadyRequests = sessionReady.completed;
   let activeSessionConfirmed = false;
   try {
-    await waitForPendingSessionRequests(4);
+    for (let index = 0; index < 4; index++) {
+      const call = sendCall(index);
+      observation.liveRequests.push(call);
+      const expected = index + 1;
+      const earlyResponse = await Promise.race([waitForPendingSessionRequests(expected, signal), call]).catch(reason => {
+        if (!signal.aborted) throw reason;
+        throw new Error(`session fixture timed out waiting for upstream arrival ${expected}/4`, { cause: reason });
+      });
+      if (earlyResponse) assert.fail(`session request ${expected} returned HTTP ${earlyResponse.status} before release`);
+    }
     const activeCard = page.locator('.session-table tbody tr').filter({ hasText: '活跃' }).first();
-    await activeCard.waitFor({ state: 'visible', timeout: 8_000 });
+    const remaining = Math.ceil(deadline - performance.now());
+    assert.ok(remaining > 0, 'session fixture exhausted the batch budget before checking the active card');
+    await activeCard.waitFor({ state: 'visible', timeout: Math.min(activeCardTimeout, remaining) });
     activeSessionConfirmed = true;
   } finally {
     recordSessionRefresh(observation, 'release');
