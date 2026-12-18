@@ -809,6 +809,7 @@ impl Database {
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
+        let mut previous_daily = None;
         if notification_only {
             if matches!(mode, TerminalWriteMode::HistoricalStats) {
                 return Ok(false);
@@ -855,6 +856,10 @@ impl Database {
         }
         if !pruned {
             if replacing_unknown {
+                previous_daily = Some(super::metered_usage_write::daily::snapshot(
+                    &mut transaction,
+                    &request_id,
+                ).await?);
                 super::metered_usage_write::write_metered_request_fact_in_transaction(
                     &mut transaction,
                     &request_id,
@@ -937,7 +942,7 @@ impl Database {
         // Snapshots read the individual fact, not its aggregates. Take shared
         // day/session locks only after preparing them, still before the cursor
         // and in the same transaction as the fact and its acknowledgement.
-        // Replacement must still subtract the old fact before overwriting it.
+        // Only the daily projections retain the old contribution for a net update.
         if !notification_only && !pruned {
             timings.enter(StatsWriteStage::FactWrite);
             super::metered_usage_write::write_metered_request_fact_in_transaction(
@@ -947,6 +952,11 @@ impl Database {
                 1,
             )
             .await?;
+            super::metered_usage_write::daily::apply(
+                &mut transaction,
+                &request_id,
+                previous_daily.as_ref(),
+            ).await?;
         }
         if defer_notification {
             // Keep projected_at NULL: the normal skip-locked queue now owns
