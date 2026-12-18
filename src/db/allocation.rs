@@ -248,15 +248,25 @@ impl Database {
         now: i64,
     ) -> Result<(), AppError> {
         let mut tx = self.begin_write_transaction().await?;
-        if matches!(self.backend, DatabaseBackend::PostgreSql) {
-            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let tenant = tenant.to_string();
+        if postgres {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("SELECT set_config('lock_timeout','5ms',true),set_config('statement_timeout','80ms',true),set_config('jit','off',true)")
-                .execute(&mut *tx)
-                .await?;
+            // Serialize workers without blocking foreground revision increments.
+            let acquired: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended('allocation-refresh:' || $1,0))",
+            )
+            .bind(&tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !acquired {
+                return Ok(());
+            }
+            sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
         }
-        let mode_sql = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+        let mode_sql = if postgres {
             "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE"
         } else {
             "SELECT mode FROM request_history_state WHERE id=1"
@@ -267,36 +277,87 @@ impl Database {
         if mode == "clickhouse" {
             return Ok(());
         }
-        let inserted=sqlx::query("INSERT INTO group_allocation_revisions(tenant_id,revision,refreshed_at) VALUES($1,1,$2) ON CONFLICT(tenant_id) DO NOTHING")
-            .bind(tenant.to_string()).bind(now).execute(&mut *tx).await?.rows_affected();
-        if inserted == 0 {
-            let refreshed=sqlx::query("UPDATE group_allocation_revisions SET revision=revision+1,refreshed_at=$2 WHERE tenant_id=$1 AND refreshed_at<=$3")
-                .bind(tenant.to_string()).bind(now).bind(now-5000).execute(&mut *tx).await?.rows_affected();
-            if refreshed == 0 {
-                tx.rollback().await?;
-                return Ok(());
-            }
+        let last: Option<i64> = sqlx::query_scalar(
+            "SELECT refreshed_at FROM group_allocation_revisions WHERE tenant_id=$1",
+        )
+        .bind(&tenant)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if last.is_some_and(|last| last > now - 5000) {
+            return Ok(());
         }
         sqlx::query("DELETE FROM group_allocation_usage WHERE tenant_id=$1")
-            .bind(tenant.to_string())
+            .bind(&tenant)
             .execute(&mut *tx)
             .await
             .map_err(|error| allocation_refresh_error("usage_clear", error))?;
-        sqlx::query("INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens) SELECT tenant_id,upstream_account_id,hour_bucket,CAST(SUM(requests) AS BIGINT),CAST(SUM(input_tokens+output_tokens) AS BIGINT) FROM usage_analysis_hourly WHERE tenant_id=$1 AND hour_bucket>=$2 GROUP BY tenant_id,upstream_account_id,hour_bucket")
-            .bind(tenant.to_string()).bind(now/HOUR_MS-23).execute(&mut *tx).await.map_err(|error| allocation_refresh_error("usage_snapshot", error))?;
+        sqlx::query(
+            "DELETE FROM group_allocation_reservations WHERE tenant_id=$1 AND created_at<$2",
+        )
+        .bind(&tenant)
+        .bind(now - DAY_MS)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| allocation_refresh_error("reservation_expiry", error))?;
+
         // A deferred notification does not make an already aggregated request
         // pending again. The independent metered receipt must still be complete.
-        sqlx::query("DELETE FROM group_allocation_reservations WHERE tenant_id=$1 AND (created_at<$2 OR EXISTS (SELECT 1 FROM request_stats_facts f JOIN request_records r ON r.id=f.request_id AND r.created_at=f.created_at WHERE f.request_id=group_allocation_reservations.request_id AND f.tenant_id=$1 AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id=f.request_id AND t.projected_at IS NULL AND t.statistics_outcome IS DISTINCT FROM 'applied') AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox m WHERE m.reservation_id=r.reservation_id AND m.projected_at IS NULL)))")
-            .bind(tenant.to_string()).bind(now-DAY_MS).execute(&mut *tx).await.map_err(|error| allocation_refresh_error("reservation_reconcile", error))?;
-        sqlx::query("DELETE FROM group_allocation_pending WHERE tenant_id=$1")
-            .bind(tenant.to_string())
+        const RECONCILE: &str = "DELETE FROM group_allocation_reservations
+            WHERE tenant_id=$1 AND request_id IN (
+                SELECT a.request_id FROM group_allocation_reservations a
+                JOIN request_stats_facts f ON f.tenant_id=a.tenant_id AND f.request_id=a.request_id
+                JOIN request_records r ON r.tenant_id=f.tenant_id AND r.id=f.request_id AND r.created_at=f.created_at
+                WHERE a.tenant_id=$1
+                AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id=f.request_id
+                    AND t.projected_at IS NULL AND t.statistics_outcome IS DISTINCT FROM 'applied')
+                AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox m
+                    WHERE m.reservation_id=r.reservation_id AND m.projected_at IS NULL))";
+        const USAGE: &str = "INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens)
+            SELECT tenant_id,upstream_account_id,hour_bucket,CAST(SUM(requests) AS BIGINT),CAST(SUM(input_tokens+output_tokens) AS BIGINT)
+            FROM usage_analysis_hourly WHERE tenant_id=$1 AND hour_bucket>=$2
+            GROUP BY tenant_id,upstream_account_id,hour_bucket";
+        // Coverage and hourly totals must see the same projections. PostgreSQL
+        // gives both writes one statement snapshot; SQLite already owns the writer.
+        let snapshot = if postgres {
+            format!("WITH reconciled AS ({RECONCILE}) {USAGE}")
+        } else {
+            sqlx::query(RECONCILE)
+                .bind(&tenant)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| allocation_refresh_error("reservation_reconcile", error))?;
+            USAGE.to_owned()
+        };
+        sqlx::query(sqlx::AssertSqlSafe(snapshot))
+            .bind(&tenant)
+            .bind(now / HOUR_MS - 23)
             .execute(&mut *tx)
             .await
-            .map_err(|error| allocation_refresh_error("pending_clear", error))?;
-        sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests) SELECT tenant_id,account_id,created_at/3600000,COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1 AND created_at>=$2 GROUP BY tenant_id,account_id,created_at/3600000")
-            .bind(tenant.to_string()).bind((now/HOUR_MS-23)*HOUR_MS).execute(&mut *tx).await.map_err(|error| allocation_refresh_error("pending_snapshot", error))?;
-        sqlx::query("DELETE FROM group_allocation_sessions WHERE tenant_id=$1 AND session_key IN (SELECT session_key FROM group_allocation_sessions WHERE tenant_id=$1 AND expires_at<=$2 ORDER BY expires_at LIMIT 512)")
-            .bind(tenant.to_string()).bind(now).execute(&mut *tx).await.map_err(|error| allocation_refresh_error("session_expiry", error))?;
+            .map_err(|error| allocation_refresh_error("usage_snapshot", error))?;
+
+        // Take the foreground fence only after reconciliation, in the same
+        // revision -> pending lock order as allocation_reserve.
+        sqlx::query("INSERT INTO group_allocation_revisions(tenant_id,revision,refreshed_at) VALUES($1,1,$2)
+            ON CONFLICT(tenant_id) DO UPDATE SET revision=group_allocation_revisions.revision+1,refreshed_at=excluded.refreshed_at")
+            .bind(&tenant).bind(now).execute(&mut *tx).await?;
+        // Apply only the discrepancy seen in one snapshot. Concurrent established
+        // sessions append to both tables atomically; never overwrite their count.
+        sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests)
+            SELECT $1,account_id,hour_bucket,CAST(SUM(delta) AS BIGINT) FROM (
+                SELECT account_id,created_at/3600000 AS hour_bucket,COUNT(*) AS delta
+                FROM group_allocation_reservations WHERE tenant_id=$1 AND created_at>=$2
+                GROUP BY account_id,created_at/3600000
+                UNION ALL
+                SELECT account_id,hour_bucket,-requests FROM group_allocation_pending WHERE tenant_id=$1
+            ) counts GROUP BY account_id,hour_bucket HAVING SUM(delta)<>0
+            ON CONFLICT(tenant_id,account_id,hour_bucket) DO UPDATE SET requests=group_allocation_pending.requests+excluded.requests")
+            .bind(&tenant).bind((now/HOUR_MS-23)*HOUR_MS).execute(&mut *tx).await
+            .map_err(|error| allocation_refresh_error("pending_snapshot", error))?;
+        sqlx::query("DELETE FROM group_allocation_pending WHERE tenant_id=$1 AND requests=0")
+            .bind(&tenant)
+            .execute(&mut *tx)
+            .await?;
+        // The shared allocation history sweep expires sessions outside this fence.
         tx.commit().await?;
         Ok(())
     }
@@ -863,8 +924,36 @@ mod tests {
         let backlog_tenant = Uuid::now_v7();
         sqlx::query("WITH RECURSIVE sequence(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM sequence WHERE n<25000) INSERT INTO group_allocation_reservations(tenant_id,request_id,account_id,session_key,generation,created_at) SELECT $1,CAST(n AS TEXT),'a','',1,$2 FROM sequence")
             .bind(backlog_tenant.to_string()).bind(now).execute(&restarted.pool).await.unwrap();
-        sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests) VALUES($1,'a',$2,25000)")
+        sqlx::query("INSERT INTO group_allocation_pending(tenant_id,account_id,hour_bucket,requests) VALUES($1,'a',$2,25001)")
             .bind(backlog_tenant.to_string()).bind(now/HOUR_MS).execute(&restarted.pool).await.unwrap();
+        let other = Uuid::now_v7();
+        sqlx::query("INSERT INTO group_allocation_reservations(tenant_id,request_id,account_id,session_key,generation,created_at)
+            VALUES($1,'expired','a','',1,$3),($2,'expired','a','',1,$3)")
+            .bind(backlog_tenant.to_string()).bind(other.to_string()).bind(now-DAY_MS-1)
+            .execute(&restarted.pool).await.unwrap();
+        if matches!(restarted.backend, DatabaseBackend::PostgreSql) {
+            // Exceed both former worker deadlines without depending on machine speed.
+            sqlx::raw_sql(
+                "CREATE FUNCTION slow_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_sleep(0.12); RETURN OLD; END $$;
+                CREATE TRIGGER slow_expiry BEFORE DELETE ON group_allocation_reservations
+                FOR EACH ROW WHEN (OLD.request_id='expired') EXECUTE FUNCTION slow_expiry();",
+            )
+            .execute(&restarted.pool)
+            .await
+            .unwrap();
+        }
+        restarted
+            .refresh_allocation_history(backlog_tenant, Uuid::nil(), now)
+            .await
+            .unwrap();
+        let survivors: Vec<String> = sqlx::query_scalar(
+            "SELECT tenant_id FROM group_allocation_reservations WHERE request_id='expired'",
+        )
+        .fetch_all(&restarted.pool)
+        .await
+        .unwrap();
+        assert_eq!(survivors, [other.to_string()]);
         // SQLx returns connections asynchronously. Populate every slot before
         // measuring so a serial read cannot race a return and open a new socket.
         if matches!(restarted.backend, DatabaseBackend::PostgreSql) {
