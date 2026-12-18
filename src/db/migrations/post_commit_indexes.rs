@@ -26,30 +26,56 @@ pub(super) const EDGE_SOURCE: Index = Index {
 
 impl Index {
     pub(super) async fn ensure(&self, connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
-        if self.present(connection).await? {
-            return Ok(());
-        }
-        let mut ddl = format!(
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})",
-            self.name, self.table, self.keys
-        );
-        if let Some(predicate) = self.predicate {
-            ddl.push_str(" WHERE ");
-            ddl.push_str(predicate);
-        }
+        let ddl = match self.status(connection).await? {
+            Some((true, _)) => return Ok(()),
+            Some((false, qualified)) => {
+                // A cancelled concurrent build can leave a live INVALID index.
+                // The migration lock serializes deploys, not external builders.
+                let repairable: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_index i
+                     WHERE i.indexrelid=to_regclass($1) AND i.indislive AND NOT i.indisvalid
+                       AND NOT EXISTS (SELECT 1 FROM pg_stat_progress_create_index p
+                         WHERE p.datid=(SELECT oid FROM pg_database WHERE datname=current_database())
+                           AND p.relid=i.indrelid))",
+                )
+                .bind(&qualified)
+                .fetch_one(&mut *connection)
+                .await?;
+                if !repairable {
+                    return Err(sqlx::Error::Protocol(format!(
+                        "{qualified} is not safe to rebuild; retry after concurrent DDL finishes"
+                    )));
+                }
+                format!("REINDEX INDEX CONCURRENTLY {qualified}")
+            }
+            None => {
+                let mut ddl = format!(
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS {} ON {} ({})",
+                    self.name, self.table, self.keys
+                );
+                if let Some(predicate) = self.predicate {
+                    ddl.push_str(" WHERE ");
+                    ddl.push_str(predicate);
+                }
+                ddl
+            }
+        };
         sqlx::query(sqlx::AssertSqlSafe(ddl))
             .execute(&mut *connection)
             .await?;
-        if self.present(connection).await? {
+        if matches!(self.status(connection).await?, Some((true, _))) {
             return Ok(());
         }
         Err(sqlx::Error::Protocol(format!(
-            "{} is missing after concurrent creation",
+            "{} is missing or unusable after concurrent build",
             self.name
         )))
     }
 
-    async fn present(&self, connection: &mut AnyConnection) -> Result<bool, sqlx::Error> {
+    async fn status(
+        &self,
+        connection: &mut AnyConnection,
+    ) -> Result<Option<(bool, String)>, sqlx::Error> {
         // IF NOT EXISTS only checks the name. Never drop an operator's concurrent
         // build or a conflicting definition; a later migration can retry safely.
         let name = self.name;
@@ -62,11 +88,8 @@ impl Index {
         )
         .await?
         {
-            None => Ok(false),
-            Some((true, true, _)) => Ok(true),
-            Some((true, false, _)) => Err(sqlx::Error::Protocol(format!(
-                "{name} is not usable; wait for any active build in pg_stat_progress_create_index. If still INVALID with no active build, have the index owner run REINDEX INDEX CONCURRENTLY {name} outside a transaction, then retry migration"
-            ))),
+            None => Ok(None),
+            Some((true, usable, qualified)) => Ok(Some((usable, qualified))),
             _ => Err(sqlx::Error::Protocol(format!(
                 "{name} does not match the expected index definition on {}",
                 self.table

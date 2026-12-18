@@ -154,6 +154,57 @@ async fn postgres_edge_probe_reuses_source_index_and_rejects_partial_index() {
     .await
     .unwrap();
     let index = post_commit_indexes::EDGE_SOURCE;
+    // Hold a writer open until PostgreSQL publishes the unready index.
+    let mut blocker = fixture.administrative.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {}.conversation_edges IN ROW EXCLUSIVE MODE",
+        fixture.schema
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    let mut builder = fixture.database.pool.acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *builder)
+        .await
+        .unwrap();
+    let build =
+        tokio::spawn(async move { post_commit_indexes::EDGE_SOURCE.ensure(&mut builder).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index
+                 WHERE pid=$1 AND phase='waiting for writers before build')",
+            )
+            .bind(pid)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = index.ensure(&mut connection).await.unwrap_err();
+    assert!(error.to_string().contains("not safe to rebuild"), "{error}");
+    sqlx::query("SELECT pg_cancel_backend($1)")
+        .bind(pid)
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+    let cancelled = build.await.unwrap().unwrap_err();
+    assert_eq!(
+        cancelled.as_database_error().unwrap().code().as_deref(),
+        Some("57014")
+    );
+    blocker.rollback().await.unwrap();
+    let invalid: bool = sqlx::query_scalar(
+        "SELECT NOT indisvalid FROM pg_index WHERE indexrelid='conversation_edges_source_idx'::regclass",
+    ).fetch_one(&mut *connection).await.unwrap();
+    assert!(invalid);
     index.ensure(&mut connection).await.unwrap();
     let oid = "SELECT 'conversation_edges_source_idx'::regclass::oid::bigint";
     let before: i64 = sqlx::query_scalar(oid)
