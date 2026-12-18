@@ -11,7 +11,7 @@ pub(crate) const CONFIG_KEY: &str = "provider_forward";
 pub(crate) mod model;
 pub(crate) mod retry;
 mod websocket;
-pub(crate) use websocket::WebSocketPlan;
+pub(crate) use websocket::{WebSocketControl, WebSocketPlan};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

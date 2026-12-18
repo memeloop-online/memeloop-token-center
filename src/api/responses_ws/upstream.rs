@@ -85,7 +85,7 @@ pub(in crate::api) async fn connect(
 }
 
 pub(in crate::api) async fn send(
-    socket: &mut Socket,
+    socket: &mut (impl futures_util::Sink<Message> + Unpin),
     frame: bytes::Bytes,
 ) -> Result<(), &'static str> {
     socket
@@ -96,7 +96,9 @@ pub(in crate::api) async fn send(
         .map_err(|_| "websocket_delivery_unknown")
 }
 
-pub(in crate::api) async fn read(socket: &mut Socket) -> std::io::Result<serde_json::Value> {
+pub(in crate::api) async fn read<E>(
+    socket: &mut (impl futures_util::Stream<Item = Result<Message, E>> + Unpin),
+) -> std::io::Result<serde_json::Value> {
     loop {
         match socket.next().await {
             Some(Ok(Message::Text(frame))) => {
