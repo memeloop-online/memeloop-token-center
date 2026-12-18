@@ -334,7 +334,7 @@ impl Database {
         let receipt = self
             .request_copy_receipt(&mut connection, copy, false)
             .await?;
-        drop(connection);
+        connection.finish();
         match receipt {
             Some(receipt) => self.request_session_readable(copy, &receipt).await,
             None => Ok(false),
