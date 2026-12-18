@@ -272,6 +272,8 @@ fn signed_post_alone_does_not_authorize_a_websocket() {
 
 #[tokio::test]
 async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn() {
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let queued = release.clone();
     let fixture = codex_route_fixture("websocket").await;
     #[cfg(feature = "experimental-plugin-revisions")]
     let (fixture, preparations) = super::codex_forward::bind(fixture).await;
@@ -304,6 +306,9 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
                 json!({"type":"response.created","response":{"id":response["id"]}}),
                 json!({"type":"response.completed","response":response}),
             ] {
+                if index == 0 && event["type"] == "response.completed" {
+                    queued.notified().await;
+                }
                 socket
                     .send(Message::Text(event.to_string().into()))
                     .await
@@ -327,11 +332,11 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     let mut frame = json!({"type":"response.create","model":fixture.model,
         "parallel_tool_calls":false,"context_management":[{"type":"compaction","compact_threshold":10000}],
         "input":[{"role":"user","content":"first"}]});
+    client
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
     for index in 0..2 {
-        client
-            .send(Message::Text(frame.to_string().into()))
-            .await
-            .unwrap();
         for event in ["response.created", "response.completed"] {
             let message = tokio::time::timeout(Duration::from_secs(10), client.next())
                 .await
@@ -343,9 +348,27 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
             let value: Value = serde_json::from_str(&message).unwrap();
             assert_eq!(value["type"], event, "{value}");
             assert_eq!(value["response"]["id"], format!("resp-{index}"));
+            if index == 0 && event == "response.created" {
+                frame["previous_response_id"] = "resp-0".into();
+                frame["input"][0]["content"] = "next".into();
+                client
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+                client
+                    .send(Message::Ping(Default::default()))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(10), client.next())
+                        .await
+                        .unwrap(),
+                    Some(Ok(Message::Pong(_)))
+                ));
+                release.notify_one();
+            }
         }
         frame["previous_response_id"] = format!("resp-{index}").into();
-        frame["input"][0]["content"] = "next".into();
     }
     peer.await.unwrap();
     #[cfg(feature = "experimental-plugin-revisions")]
@@ -380,8 +403,203 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     gateway.abort();
 }
 
+#[cfg(feature = "experimental-plugin-revisions")]
 #[tokio::test]
-async fn websocket_warmup_busy_and_cancel_do_not_replay() {
+async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_ack() {
+    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+    let memory_released = resume.clone();
+    let fixture = codex_route_fixture("websocket-interrupt").await;
+    let (fixture, preparations) = super::codex_forward::bind(fixture).await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let (stream, _) = upstream.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        for index in 0..4 {
+            if index == 3 {
+                let (stream, _) = upstream.accept().await.unwrap();
+                socket = accept_async(stream).await.unwrap();
+            }
+            let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let create: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(create["type"], "response.create");
+            assert_eq!(
+                create["input"],
+                json!([{"role":"user","content":format!("turn-{index}")}])
+            );
+            if index == 1 || index == 2 {
+                assert_eq!(
+                    create["previous_response_id"],
+                    format!("resp-{}", index - 1)
+                );
+            }
+            let id = format!("resp-{index}");
+            let created = json!({"type":"response.created","response":{"id":id}});
+            socket
+                .send(Message::Text(created.to_string().into()))
+                .await
+                .unwrap();
+            let mut response = completed_response_with_usage(3, 7);
+            response["id"] = id.clone().into();
+            response["output"] = json!([]);
+            let completed = json!({"type":"response.completed","response":response});
+            let mut events = vec![completed];
+            {
+                let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let interrupt: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    interrupt,
+                    json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+                );
+                if index == 0 {
+                    memory_released.notified().await;
+                }
+                if index < 3 {
+                    let kind = if index == 2 {
+                        "response.interrupt.failed"
+                    } else {
+                        "response.interrupt.accepted"
+                    };
+                    events.insert(index % 2, json!({"type":kind,"response_id":id}));
+                }
+            }
+            for event in events {
+                if index == 1 && event["type"] == "response.interrupt.accepted" {
+                    memory_released.notified().await;
+                }
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+    });
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
+        crate::api::responses_ws::TestEndpoint(endpoint),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    let (mut client, _) = connect_async(handshake).await.unwrap();
+    let interrupt = |id: &str| {
+        Message::Text(
+            json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+                .to_string()
+                .into(),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for index in 0..4 {
+            let id = format!("resp-{index}");
+            let mut create = json!({"type":"response.create","model":fixture.model,"input":[{"role":"user","content":format!("turn-{index}")}]});
+            if index == 1 || index == 2 {
+                create["previous_response_id"] = format!("resp-{}", index-1).into();
+            }
+            client.send(Message::Text(create.to_string().into())).await.unwrap();
+            let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let created: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(created["type"], "response.created", "{created}");
+            assert_eq!(created["response"]["id"], id);
+            if index < 2 {
+                // The peer expects only the subsequent valid command. An opaque
+                // fallback here would terminate the stream before completion.
+                for invalid in [
+                    json!({"type":"response.interrupt","response_id":id}),
+                    json!({"type":"response.interrupt","response_id":id,"mode":"other"}),
+                ] {
+                    client.send(Message::Text(invalid.to_string().into())).await.unwrap();
+                    let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":id}));
+                }
+                for (target, expected) in [("unknown", "response.interrupt.failed"), ("resp-0", "response.interrupt.accepted")] {
+                    if target == id {continue;}
+                    client.send(interrupt(target)).await.unwrap();
+                    let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                    let reply: Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(reply["type"], expected, "{reply}");
+                    assert_eq!(reply["response_id"], target);
+                }
+            }
+            if index == 0 {
+                let pressure = fixture.state.proxy_memory_budget.reservation();
+                let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
+                assert!(pressure.try_grow(limit - used, 1));
+                client.send(interrupt(&id)).await.unwrap();
+                client.send(Message::Ping(Default::default())).await.unwrap();
+                assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                drop(pressure);
+                resume.notify_one();
+            } else {
+                client.send(interrupt(&id)).await.unwrap();
+            }
+            let mut expected = vec!["response.completed"];
+            if index < 2 {
+                expected.insert(index, "response.interrupt.accepted");
+            } else if index == 2 {
+                expected.insert(0, "response.interrupt.failed");
+            }
+            for kind in expected {
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(event["type"], kind, "{event}");
+                assert_eq!(event.pointer("/response/id").unwrap_or(&event["response_id"]), &id);
+                if index == 1 && kind == "response.completed" {
+                    client.send(interrupt(&id)).await.unwrap();
+                    client.send(Message::Ping(Default::default())).await.unwrap();
+                    assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                    resume.notify_one();
+                }
+            }
+            if index == 3 {
+                // The upstream leaves its socket open but never acknowledges.
+                client.send(Message::Ping(Default::default())).await.unwrap();
+                assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                tokio::time::pause();
+                tokio::time::advance(crate::proxy_lifecycle::MAX_PROXY_FINALIZATION_LIFETIME + Duration::from_secs(1)).await;
+                tokio::time::resume();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":id}));
+            }
+            if index >= 2 {
+                client.send(interrupt(&id)).await.unwrap();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":id}));
+                create["previous_response_id"] = id.into();
+                client.send(Message::Text(create.to_string().into())).await.unwrap();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply["error"]["code"], "previous_response_not_found");
+            }
+        }
+        peer.await.unwrap();
+    }).await.unwrap();
+    wait_for_request_settlement(&fixture, 4).await;
+    assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 4);
+    let rows = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        assert_eq!(row.status_code, Some(200));
+        assert_eq!((row.input_tokens, row.output_tokens), (3, 7));
+    }
+    gateway.abort();
+}
+
+#[tokio::test]
+async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
     let fixture = codex_route_fixture("websocket-controls").await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
@@ -413,6 +631,20 @@ async fn websocket_warmup_busy_and_cancel_do_not_replay() {
             ))
             .await
             .unwrap();
+        let control = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let event: Value = serde_json::from_str(&control).unwrap();
+        assert_eq!(
+            event,
+            json!({"type":"custom.control","response_id":"resp-cancel","extra":42})
+        );
+        socket
+            .send(Message::Text(
+                json!({"type":"response.custom.receipt","response_id":"resp-cancel"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
         assert!(!matches!(socket.next().await, Some(Ok(Message::Text(_)))));
     });
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
@@ -434,9 +666,15 @@ async fn websocket_warmup_busy_and_cancel_do_not_replay() {
             json!({"type":"response.create","model":fixture.model,"input":[],"generate":false}),
             "response.completed",
         ),
-        (create.clone(), "response.created"),
-        (create, "response_in_progress"),
-        (json!({"type":"response.cancel"}), "response_cancelled"),
+        (create, "response.created"),
+        (
+            json!({"type":"custom.control","response_id":"other"}),
+            "invalid_websocket_message",
+        ),
+        (
+            json!({"type":"custom.control","response_id":"resp-cancel","extra":42}),
+            "response.custom.receipt",
+        ),
     ] {
         client
             .send(Message::Text(request.to_string().into()))
@@ -456,6 +694,62 @@ async fn websocket_warmup_busy_and_cancel_do_not_replay() {
             "{event}"
         );
     }
+    // Both continuations depend on the cancelled turn. Neither may be
+    // dispatched upstream, and cancellation must still reach the active turn.
+    for _ in 0..2 {
+        let continuation = json!({"type":"response.create","model":fixture.model,
+            "previous_response_id":"resp-cancel","input":[{"role":"user","content":"next"}]});
+        client
+            .send(Message::Text(continuation.to_string().into()))
+            .await
+            .unwrap();
+    }
+    client
+        .send(Message::Ping(Default::default()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap(),
+        Some(Ok(Message::Pong(_)))
+    ));
+    let pressure = fixture.state.proxy_memory_budget.reservation();
+    let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
+    assert!(pressure.try_grow(limit - used, 1));
+    // A rejected create must not block the following cancellation or become
+    // a new active turn after the current one is cancelled.
+    client
+        .send(Message::Text(
+            json!({"type":"response.create","model":fixture.model,"input":"over budget"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    client
+        .send(Message::Text(
+            json!({"type":"response.cancel"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    for code in [
+        "proxy_memory_json",
+        "response_cancelled",
+        "previous_response_not_found",
+        "previous_response_not_found",
+    ] {
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let event: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(event["error"]["code"], code, "{event}");
+    }
+    drop(pressure);
     tokio::time::timeout(Duration::from_secs(10), peer)
         .await
         .unwrap()

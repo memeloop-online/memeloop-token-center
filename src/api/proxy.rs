@@ -2262,6 +2262,16 @@ fn dispatch_admitted_proxy_request<'a>(
         // Capture before any delivery/validation branch can discard a supplier
         // response, including successful envelopes rejected by local boundaries.
         let upstream = buffered_request.capture_original_response(upstream).await;
+        let buffer_codex_response = active_route.buffers_codex_response();
+        let validated_compact = upstream.validated_compact().is_some();
+        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+        let is_sse = content_type
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        let sse_memory = (status.is_success() && is_sse && !validated_compact && !buffer_codex_response)
+            .then(|| buffered_request.memory.start_sse_streaming());
         drop(request_json);
         active_route.release_request_buffers();
         if let Some(conversation) = buffered_request.conversation.as_ref() {
@@ -2270,7 +2280,6 @@ fn dispatch_admitted_proxy_request<'a>(
             buffered_request.memory.release_unretained_json();
         }
         let is_codex_route = active_route.is_codex();
-        let buffer_codex_response = active_route.buffers_codex_response();
         let upstream_account_id = Some(active_route.route.account_id);
         let route_driver = Some(active_route.route.driver.as_str());
         if !status.is_success() {
@@ -2301,13 +2310,6 @@ fn dispatch_admitted_proxy_request<'a>(
         } else {
             HeaderMap::new()
         };
-        let validated_compact = upstream.validated_compact().is_some();
-        let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
-        let is_sse = content_type
-            .as_ref()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
         let will_buffer_response =
             !validated_compact && (buffer_codex_response || (!is_sse && !strict_openai_chat_usage));
         if requested_native_stream
@@ -2526,6 +2528,7 @@ fn dispatch_admitted_proxy_request<'a>(
             .release_retained_request_for_stream();
         streaming::stream_response(streaming::StreamingResponse {
             state,
+            sse_memory,
             upstream,
             deferred_replay: deferred_replay.map(|replay| (replay, preexecution_recovery)),
             status,

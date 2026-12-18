@@ -256,7 +256,6 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
         upstream_response_id,
         observed_at,
     } = input;
-    let payload: Option<(String, String)> = None;
     let request_json = "{}";
     let semantic_snapshot = {
         let snapshot = ConversationSemanticSnapshot {
@@ -280,7 +279,7 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
     })
     .to_string();
     let inserted = sqlx::query(
-        "INSERT INTO conversation_projection_outbox (request_id, tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, semantic_snapshot_json, semantic_payload_snapshot_json, lease_owner, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN COALESCE($11, $12) IS NOT NULL THEN 'terminal-v118' END, CASE WHEN COALESCE($11, $12) IS NOT NULL THEN 9223372036854775807 END) ON CONFLICT(request_id) DO NOTHING",
+        "INSERT INTO conversation_projection_outbox (request_id, tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, semantic_snapshot_json, lease_owner, lease_expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'terminal-v118', 9223372036854775807) ON CONFLICT(request_id) DO NOTHING",
     )
     .bind(request_id.to_string())
     .bind(key.tenant_id.to_string())
@@ -292,8 +291,7 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
     .bind(upstream_response_id)
     .bind(observed_at)
     .bind(&key_snapshot)
-    .bind(if payload.is_some() { None } else { semantic_snapshot.as_deref() })
-    .bind(if payload.is_some() { semantic_snapshot.as_deref() } else { None })
+    .bind(semantic_snapshot.as_deref())
     .execute(&mut **transaction)
     .await?;
     if inserted.rows_affected() == 0 {
@@ -368,7 +366,7 @@ pub(crate) async fn enqueue_conversation_archive_in_transaction(
             ),
             (
                 "payload_required",
-                (existing.try_get::<i64, _>("payload_required")? != 0) != payload.is_some(),
+                existing.try_get::<i64, _>("payload_required")? != 0,
             ),
         ]
         .into_iter()
@@ -2024,15 +2022,25 @@ impl Database {
         {
             return Ok(ArchiveWriteOutcome::Deferred("exact_binding_changed"));
         }
-        let select = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3 FOR UPDATE"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT tenant_id, key_id, principal_id, request_json, hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3"
-            }
+        // A prepared snapshot supplies the leaf and fingerprint. Avoid fetching
+        // the inline body again while the owner holds the queue row lock.
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => " FOR UPDATE",
+            DatabaseBackend::Sqlite => "",
         };
-        let task = sqlx::query(select)
+        let inline = if prepared_snapshot.is_some() || rebuilt_snapshot.is_some() {
+            ""
+        } else {
+            "request_json,"
+        };
+        let select = format!("SELECT tenant_id, key_id, principal_id, {inline}
+            hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json,
+            COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json,
+            CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required
+            FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL
+            AND COALESCE(terminal_lease_owner, lease_owner) = $2
+            AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3{lock}");
+        let task = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(request_id.to_string())
             .bind(lease_owner.to_string())
             .bind(now)
@@ -2089,8 +2097,6 @@ impl Database {
                     .map_err(|_| AppError::internal("conversations_site_7"))?,
             }
         };
-        let request_json = serde_json::from_str(&task.try_get::<String, _>("request_json")?)
-            .map_err(|_| AppError::internal("conversations_site_8"))?;
         let hints = serde_json::from_str(&task.try_get::<String, _>("hints_json")?)
             .map_err(|_| AppError::internal("conversations_site_9"))?;
         let client_name: Option<String> = task.try_get("client_name")?;
@@ -2148,6 +2154,12 @@ impl Database {
         let pending_delta = if rewrote_existing {
             None
         } else {
+            let request_json = if snapshot.is_some() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_str(&task.try_get::<String, _>("request_json")?)
+                    .map_err(|_| AppError::internal("conversations_site_8"))?
+            };
             let (_, delta) = self.stage_conversation_observation_in_transaction(
                 &mut transaction,
                 ConversationObservationInput {

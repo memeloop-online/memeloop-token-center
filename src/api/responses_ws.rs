@@ -3,13 +3,16 @@
 use super::{
     proxy::{
         self,
-        codex_transport::websocket::{Session, Turn},
+        codex_transport::websocket::{Binding, Command, Session, Turn},
     },
     proxy_diagnostics,
     sse::{BoundedSseFramer, parse_sse_event, parse_unique_json},
     traffic::Protocol,
 };
-use crate::AppState;
+use crate::{
+    AppState, gateway_body::memory::ProxyMemoryReservation,
+    plugin::provider_forward::WebSocketControl,
+};
 use axum::{
     body::Bytes,
     extract::ws::{Message, WebSocket},
@@ -21,6 +24,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 use serde_json::json;
+use std::{collections::VecDeque, sync::Arc};
 pub(super) mod upstream;
 #[cfg(test)]
 #[derive(Clone)]
@@ -37,6 +41,7 @@ pub(super) fn current() -> Option<Turn> {
 type Writer = SplitSink<WebSocket, Message>;
 
 async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
+    tracing::warn!(status, code, "gateway responses websocket error");
     let message = json!({"type":"error","status":status,
         "error":{"type":if status >= 500 {"server_error"} else {"invalid_request_error"},
             "code":code,"message":code}});
@@ -46,73 +51,240 @@ async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+struct Create {
+    request: serde_json::Value,
+    memory: Arc<ProxyMemoryReservation>,
+    envelope_memory: Arc<ProxyMemoryReservation>,
+}
+
+struct Inbox {
+    reader: SplitStream<WebSocket>,
+    pending: VecDeque<Create>,
+    active: Option<Active>,
+    completed: Option<(String, Arc<WebSocketControl>, bool)>,
+}
+
+struct Active {
+    id: String,
+    binding: Binding,
+    sent: bool,
+    acknowledged: bool,
+}
+
+async fn acknowledge(
+    writer: &mut Writer,
+    rule: &WebSocketControl,
+    id: &str,
+    accepted: bool,
+) -> Result<(), ()> {
+    let kind = if accepted {
+        &rule.accepted
+    } else {
+        &rule.failed
+    };
+    let event = json!({"type":kind,"response_id":id});
+    writer
+        .send(Message::Text(event.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+impl Inbox {
+    async fn control(
+        &mut self,
+        writer: &mut Writer,
+        kind: &str,
+        id: &str,
+        mode: &str,
+        raw: Option<(Bytes, Arc<ProxyMemoryReservation>)>,
+    ) -> Result<(), ()> {
+        if let Some((previous, rule, accepted)) = &self.completed
+            && id == previous
+            && kind == rule.request
+            && self.active.as_ref().is_none_or(|active| active.id != id)
+        {
+            return acknowledge(writer, rule, id, *accepted && mode == rule.mode).await;
+        }
+        if let Some(active) = &mut self.active {
+            if let Some(rule) = &active.binding.control
+                && kind == rule.request
+            {
+                // A declared request must never bypass acknowledgement tracking
+                // via the opaque channel, even if its mode is absent or invalid.
+                if id != active.id || mode != rule.mode {
+                    return acknowledge(writer, rule, id, false).await;
+                }
+                if !active.sent {
+                    let payload = json!({"type":kind,"response_id":id,"mode":mode})
+                        .to_string()
+                        .into();
+                    // The upstream may already have reached its terminal while
+                    // delivery is still draining. Resolve that race at commit.
+                    active.sent = true;
+                    let _ = active.binding.sender.send(Command {
+                        payload,
+                        tracked: Some(id.to_owned()),
+                        _memory: None,
+                    });
+                }
+                return Ok(());
+            }
+            if !kind.is_empty() && (id.is_empty() || id == active.id) {
+                let Some((payload, memory)) = raw else {
+                    return error(writer, 503, "proxy_memory_json").await;
+                };
+                if active
+                    .binding
+                    .sender
+                    .send(Command {
+                        payload,
+                        tracked: None,
+                        _memory: Some(memory),
+                    })
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        error(writer, 400, "invalid_websocket_message").await
+    }
+}
+
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
-    let (mut writer, mut reader) = socket.split();
+    let (mut writer, reader) = socket.split();
+    let mut inbox = Inbox {
+        reader,
+        pending: VecDeque::new(),
+        active: None,
+        completed: None,
+    };
     let session = Session::default();
-    while let Some(Ok(message)) = reader.next().await {
-        let Message::Text(text) = message else {
-            match message {
-                Message::Close(_) => break,
-                Message::Ping(_) | Message::Pong(_) => {
-                    if writer.flush().await.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-                _ => {
-                    if error(&mut writer, 400, "invalid_websocket_message")
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
+    loop {
+        let create = loop {
+            if let Some(create) = inbox.pending.pop_front() {
+                break create;
+            }
+            let Some(Ok(frame)) = inbox.reader.next().await else {
+                return;
+            };
+            if handle_frame(&state, &mut writer, &mut inbox, frame, false)
+                .await
+                .is_err()
+            {
+                return;
             }
         };
         if proxy_diagnostics::CONTEXT
             .scope(
                 proxy_diagnostics::Context::new(),
-                dispatch(
-                    &state,
-                    &headers,
-                    &session,
-                    text.as_bytes(),
-                    &mut writer,
-                    &mut reader,
-                ),
+                dispatch(&state, &headers, &session, create, &mut writer, &mut inbox),
             )
             .await
             .is_err()
         {
             return;
         }
+        inbox.active = None;
     }
+}
+
+// Read one frame at a time, even with a queued create, so cancellation and
+// disconnects remain observable. Only dispatch prepares a turn or starts billing.
+async fn handle_frame(
+    state: &AppState,
+    writer: &mut Writer,
+    inbox: &mut Inbox,
+    frame: Message,
+    active: bool,
+) -> Result<bool, ()> {
+    match frame {
+        Message::Ping(_) | Message::Pong(_) => writer.flush().await.map_err(|_| ())?,
+        Message::Text(text) => {
+            let memory = state.proxy_memory_budget.reservation();
+            let envelope_memory = state.proxy_memory_budget.reservation();
+            if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text.as_bytes())
+            {
+                // Borrow control fields without constructing a JSON tree.
+                #[derive(serde::Deserialize)]
+                struct Control<'a> {
+                    #[serde(rename = "type")]
+                    kind: &'a str,
+                    #[serde(default)]
+                    response_id: &'a str,
+                    #[serde(default)]
+                    mode: &'a str,
+                }
+                if text.as_str().trim_start().starts_with('{')
+                    && let Ok(control) = serde_json::from_slice::<Control<'_>>(text.as_bytes())
+                {
+                    if active && control.kind == "response.cancel" {
+                        error(writer, 409, "response_cancelled").await?;
+                        return Ok(true);
+                    }
+                    if control.kind != "response.create" {
+                        inbox
+                            .control(
+                                writer,
+                                control.kind,
+                                control.response_id,
+                                control.mode,
+                                None,
+                            )
+                            .await?;
+                        return Ok(false);
+                    }
+                }
+                error(writer, 503, "proxy_memory_json").await?;
+                return Ok(false);
+            }
+            match parse_unique_json(text.as_bytes()) {
+                Err(_) => error(writer, 400, "invalid_json").await?,
+                Ok(request) if active && request["type"] == "response.cancel" => {
+                    error(writer, 409, "response_cancelled").await?;
+                    return Ok(true);
+                }
+                Ok(request) if request["type"] == "response.create" => {
+                    inbox.pending.push_back(Create {
+                        request,
+                        memory,
+                        envelope_memory,
+                    });
+                }
+                Ok(request) => {
+                    inbox
+                        .control(
+                            writer,
+                            request["type"].as_str().unwrap_or_default(),
+                            request["response_id"].as_str().unwrap_or_default(),
+                            request["mode"].as_str().unwrap_or_default(),
+                            Some((Message::Text(text).into_data(), memory)),
+                        )
+                        .await?;
+                }
+            }
+        }
+        Message::Binary(_) => error(writer, 400, "invalid_websocket_message").await?,
+        Message::Close(_) => return Err(()),
+    }
+    Ok(false)
 }
 
 async fn with_controls<F: std::future::Future>(
     future: F,
+    state: &AppState,
     writer: &mut Writer,
-    reader: &mut SplitStream<WebSocket>,
+    inbox: &mut Inbox,
 ) -> Result<Option<F::Output>, ()> {
     tokio::pin!(future);
     loop {
         tokio::select! {
             biased;
             result = &mut future => return Ok(Some(result)),
-            frame = reader.next() => match frame {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => writer.flush().await.map_err(|_| ())?,
-                Some(Ok(Message::Text(text))) => {
-                    if parse_unique_json(text.as_bytes()).is_ok_and(|v| v["type"] == "response.cancel") {
-                        // Dropping the processing future or body invokes the existing cancellation guard.
-                        error(writer, 409, "response_cancelled").await?;
-                        return Ok(None);
-                    }
-                    error(writer, 409, "response_in_progress").await?;
-                }
-                Some(Ok(Message::Binary(_))) => error(writer, 400, "invalid_websocket_message").await?,
-                _ => return Err(()),
-            }
+            frame = inbox.reader.next() => {
+                let Some(Ok(frame)) = frame else {return Err(())};
+                if handle_frame(state, writer, inbox, frame, true).await? {return Ok(None);}
+            },
         }
     }
 }
@@ -121,18 +293,15 @@ async fn dispatch(
     state: &AppState,
     headers: &HeaderMap,
     session: &Session,
-    text: &[u8],
+    create: Create,
     writer: &mut Writer,
-    reader: &mut SplitStream<WebSocket>,
+    inbox: &mut Inbox,
 ) -> Result<(), ()> {
-    let memory = state.proxy_memory_budget.reservation();
-    let envelope_memory = state.proxy_memory_budget.reservation();
-    if !memory.try_grow(text.len(), 1) || !envelope_memory.try_reserve_json(text) {
-        return error(writer, 503, "proxy_memory_json").await;
-    }
-    let Ok(mut request) = parse_unique_json(text) else {
-        return error(writer, 400, "invalid_json").await;
-    };
+    let Create {
+        mut request,
+        memory,
+        envelope_memory,
+    } = create;
     let (_live, downstream) = tokio::sync::watch::channel(());
     let turn = match session.prepare(
         &mut request,
@@ -155,7 +324,7 @@ async fn dispatch(
             memory,
         ),
     );
-    let Some(result) = with_controls(proxy, writer, reader).await? else {
+    let Some(result) = with_controls(proxy, state, writer, inbox).await? else {
         return Ok(());
     };
     let response = result.unwrap_or_else(IntoResponse::into_response);
@@ -178,7 +347,7 @@ async fn dispatch(
         let chunk = if terminal {
             stream.next().await
         } else {
-            let Some(chunk) = with_controls(stream.next(), writer, reader).await? else {
+            let Some(chunk) = with_controls(stream.next(), state, writer, inbox).await? else {
                 return Ok(());
             };
             chunk
@@ -200,17 +369,69 @@ async fn dispatch(
             if terminal && let Some((status, code)) = turn.failure() {
                 return error(writer, status, code).await;
             }
+            if let Some(active) = &mut inbox.active
+                && active.sent
+                && active
+                    .binding
+                    .control
+                    .as_ref()
+                    .and_then(|rule| rule.acknowledgement(&value))
+                    .is_some()
+            {
+                if active.acknowledged || value["response_id"] != active.id {
+                    return Err(());
+                }
+                active.acknowledged = true;
+            }
             writer
                 .send(Message::Text(
                     String::from_utf8(data).map_err(|_| ())?.into(),
                 ))
                 .await
                 .map_err(|_| ())?;
+            if value["type"] == "response.created"
+                && let Some(binding) = turn.binding()
+                && let Some(id) = value
+                    .pointer("/response/id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                && inbox.active.as_ref().is_none_or(|active| {
+                    active.id != id || !active.binding.sender.same_channel(&binding.sender)
+                })
+            {
+                inbox.active = Some(Active {
+                    id: id.to_owned(),
+                    binding,
+                    sent: false,
+                    acknowledged: false,
+                });
+            }
         }
     }
     if !terminal {
         return Err(());
     }
-    turn.commit();
+    // Keep the binding visible to the frame handler until the late reply
+    // resolves. Repeating this command must not enqueue a second write.
+    if let Some(active) = inbox
+        .active
+        .as_ref()
+        .filter(|active| active.sent && !active.acknowledged)
+        && let Some(rule) = active.binding.control.clone()
+    {
+        let id = active.id.clone();
+        let Some(accepted) =
+            with_controls(turn.finish_control(&id, &rule), state, writer, inbox).await?
+        else {
+            return Ok(());
+        };
+        acknowledge(writer, &rule, &id, accepted).await?;
+    }
+    let delivered = inbox.active.take();
+    // Only a committed continuation may acknowledge a late interrupt.
+    inbox.completed = turn
+        .commit()
+        .map(|(id, rule)| (id, rule, true))
+        .or_else(|| delivered.and_then(|active| Some((active.id, active.binding.control?, false))));
     Ok(())
 }

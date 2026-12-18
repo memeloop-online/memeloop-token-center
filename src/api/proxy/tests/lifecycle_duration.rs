@@ -77,7 +77,9 @@ async fn stream_fixture(
         .await
         .unwrap();
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let memory = fixture.state.proxy_memory_budget.reservation();
     let response = stream_response(StreamingResponse {
+        sse_memory: Some(memory.start_sse_streaming()),
         state: &fixture.state,
         upstream: UpstreamResponse::Prefetched {
             status: StatusCode::OK,
@@ -133,7 +135,7 @@ async fn stream_fixture(
             protocol: Protocol::OpenAiResponses,
             tenant_id: key.tenant_id,
             original_response_capture: false,
-            memory: fixture.state.proxy_memory_budget.reservation(),
+            memory,
         },
         proxy_lifecycle_permit: fixture.state.proxy_lifecycles.start(),
         dispatch_permit: None,

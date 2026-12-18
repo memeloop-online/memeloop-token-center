@@ -76,7 +76,7 @@ async fn parse_replay_with_shape(
     // When pressure revoked the speculative parse, a single paid RAM page
     // can still be parsed directly. Drop it before any spill or credit wait.
     if let Some(page) = source.carrier().and_then(|carrier| carrier.resident_page())
-        && memory.try_reserve_json_shape(bytes, nodes)
+        && memory.try_reserve_resident_json(bytes, nodes)
     {
         return super::super::sse::parse_unique_json(&page)
             .map_err(|_| AppError::BadRequest("request body must be valid JSON".into()));

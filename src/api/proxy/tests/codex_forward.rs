@@ -53,7 +53,14 @@ pub(super) fn installed(id: &str) -> (std::path::PathBuf, String) {
     let receipt = read(".mtc-oci-install.json");
     let manifest = read("plugin.json");
     assert_eq!(manifest["id"], id);
-    assert_eq!(manifest["version"], "1.2.0");
+    assert_eq!(
+        manifest["version"],
+        if id == "codex-provider" {
+            "1.4.0"
+        } else {
+            "1.2.0"
+        }
+    );
     assert_eq!(receipt["signature_policy"], "cosign-keyless");
     assert_eq!(
         receipt["source"],
@@ -74,13 +81,15 @@ pub(super) async fn bind(
     let root = fixture._directory.path().join(id);
     std::fs::create_dir(&root).unwrap();
     let mut manifest = json!({
-        "id":id,"version":"1.2.0","wit_version":"0.2.0","wasm":null,
+        "id":id,"version":"1.4.0","wit_version":"0.2.0","wasm":null,
         "contributions":{"provider_forward":{
             "provider_id":"openai-codex","api_version":"provider-forward-v1",
             "method":"post","decision":"forward","path":"host","headers":{},
             "request_rules":{"operation":"omit_response_options","fields":["temperature","top_p"]},
             "websocket":{"protocol":"responses-v2","beta":"responses_websockets=2026-02-07",
-                "continuation_missing_code":"previous_response_not_found"}
+                "continuation_missing_code":"previous_response_not_found",
+                "control":{"request":"response.interrupt","mode":"discard_partial_items",
+                    "accepted":"response.interrupt.accepted","failed":"response.interrupt.failed"}}
         }}
     });
     let path = root.join("plugin.json");

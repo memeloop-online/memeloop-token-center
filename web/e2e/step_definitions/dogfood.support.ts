@@ -10,6 +10,28 @@ import type { DogfoodWorld } from '../support/world.js';
 import { requestEventFixture } from '../support/request-event-fixture.js';
 export { requestEventFixture } from '../support/request-event-fixture.js';
 
+export async function withCredentialListRead(
+  page: Page,
+  action: () => Promise<void>,
+  { search, status }: { search?: string; status?: string } = {},
+) {
+  const origin = new URL(page.url()).origin;
+  const [response] = await Promise.all([
+    page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET' && url.origin === origin
+        && url.pathname === '/internal/v1/keys'
+        && url.searchParams.get('tenant_external_id') === tenant
+        && url.searchParams.get('search') === (search ?? null)
+        && url.searchParams.get('status') === (status ?? null)
+        && !url.searchParams.has('key_id') && !url.searchParams.has('before_id');
+    }),
+    action(),
+  ]);
+  assert.equal(response.status(), 200);
+  assert.equal(await response.finished(), null);
+}
+
 export interface RealtimeReconnectObservation {
   connectionUrls: string[];
   disconnectedForMs: number;
