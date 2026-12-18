@@ -227,9 +227,10 @@ pub(super) async fn apply_session_delta_in_transaction(
     // each session every writer takes totals, hourly and then daily. A failed
     // shared subtraction requires rollback of the entire move, including a
     // destination increment performed before the subtraction savepoint.
+    // The membership CAS already acquired the writer gate in this transaction.
     let destination_first = delta.authoritative_session_id < delta.previous_session_id;
     if destination_first {
-        add_request_fact_to_session_rollup_in_transaction(tx, &delta.request_id, 1).await?;
+        add_request_fact_to_session_rollup_with_stats_gate_held(tx, &delta.request_id, 1).await?;
     }
     if !delta.previous_session_id.is_empty()
         && let SessionProjection::RequiresRebuild =
@@ -239,7 +240,7 @@ pub(super) async fn apply_session_delta_in_transaction(
         return Ok(SessionProjection::RequiresRebuild);
     }
     if !destination_first {
-        add_request_fact_to_session_rollup_in_transaction(tx, &delta.request_id, 1).await?;
+        add_request_fact_to_session_rollup_with_stats_gate_held(tx, &delta.request_id, 1).await?;
     }
     Ok(SessionProjection::Complete)
 }
@@ -285,7 +286,7 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
         .execute(&mut **tx)
         .await?;
     let error_delta = i64::from(delta.status_class == "failure");
-    let totals = sqlx::query(
+    let totals: Option<(i64, i64)> = sqlx::query_as(
         r#"UPDATE session_usage_totals SET
                requests = requests - 1,
                errors = errors - $1,
@@ -301,7 +302,8 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
              AND requests >= 1 AND errors >= $1 AND input_tokens >= $2
              AND output_tokens >= $3 AND cached_input_tokens >= $4
              AND cache_write_tokens >= $5 AND generation_units >= $6
-             AND duration_count >= 1 AND duration_sum_ms >= $7 AND cost_micros >= $8"#,
+             AND duration_count >= 1 AND duration_sum_ms >= $7 AND cost_micros >= $8
+           RETURNING requests, last_activity_at"#,
     )
     .bind(error_delta)
     .bind(delta.input_tokens)
@@ -315,13 +317,13 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
     .bind(&delta.key_id)
     .bind(&delta.previous_session_id)
     .bind(&delta.currency)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await?;
-    if totals.rows_affected() != 1 {
+    let Some((remaining, last_activity_at)) = totals else {
         return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
-    }
-    {
-        let deleted = sqlx::query(
+    };
+    if remaining == 0 {
+        sqlx::query(
             "DELETE FROM session_usage_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3 AND currency = $4 AND requests = 0",
         )
         .bind(&delta.tenant_id)
@@ -330,41 +332,36 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
         .bind(&delta.currency)
         .execute(&mut **tx)
         .await?;
-        if deleted.rows_affected() == 0 {
-            let last_activity_at: i64 = sqlx::query_scalar(
-                "SELECT last_activity_at FROM session_usage_totals WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3 AND currency = $4",
-            )
-            .bind(&delta.tenant_id)
-            .bind(&delta.key_id)
-            .bind(&delta.previous_session_id)
-            .bind(&delta.currency)
-            .fetch_one(&mut **tx)
-            .await?;
-            if last_activity_at == delta.created_at {
-                let next_activity: Option<i64> = sqlx::query_scalar(
-                    "SELECT MAX(created_at) FROM (SELECT MAX(created_at) AS created_at FROM request_stats_facts WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3 AND currency = $4 UNION ALL SELECT MAX(created_at) AS created_at FROM generation_stats_facts WHERE tenant_id = $1 AND key_id = $2 AND $3 = 'unlinked:' || key_id AND currency = $4) activity",
-                )
-                .bind(&delta.tenant_id)
-                .bind(&delta.key_id)
-                .bind(&delta.previous_session_id)
-                .bind(&delta.currency)
-                .fetch_one(&mut **tx)
-                .await?;
-                let Some(next_activity) = next_activity else {
-                    return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
-                };
-                sqlx::query(
-                    "UPDATE session_usage_totals SET last_activity_at = $1 WHERE tenant_id = $2 AND key_id = $3 AND session_id = $4 AND currency = $5",
-                )
-                .bind(next_activity)
-                .bind(&delta.tenant_id)
-                .bind(&delta.key_id)
-                .bind(&delta.previous_session_id)
-                .bind(&delta.currency)
-                .execute(&mut **tx)
-                .await?;
-            }
-        }
+    } else if last_activity_at == delta.created_at {
+        let next_activity: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(created_at) FROM (
+                 SELECT MAX(created_at) AS created_at FROM request_stats_facts
+                  WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3 AND currency = $4
+                 UNION ALL
+                 SELECT MAX(created_at) AS created_at FROM generation_stats_facts
+                  WHERE tenant_id = $1 AND key_id = $2 AND $3 = 'unlinked:' || key_id AND currency = $4
+             ) activity",
+        )
+        .bind(&delta.tenant_id)
+        .bind(&delta.key_id)
+        .bind(&delta.previous_session_id)
+        .bind(&delta.currency)
+        .fetch_one(&mut **tx)
+        .await?;
+        let Some(next_activity) = next_activity else {
+            return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
+        };
+        sqlx::query(
+            "UPDATE session_usage_totals SET last_activity_at = $1
+              WHERE tenant_id = $2 AND key_id = $3 AND session_id = $4 AND currency = $5",
+        )
+        .bind(next_activity)
+        .bind(&delta.tenant_id)
+        .bind(&delta.key_id)
+        .bind(&delta.previous_session_id)
+        .bind(&delta.currency)
+        .execute(&mut **tx)
+        .await?;
     }
 
     let canonical_protocol = canonical_session_protocol(&delta.protocol);
@@ -390,9 +387,10 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
                  AND currency = $18 AND requests >= 1 AND input_tokens >= $1
                  AND output_tokens >= $2 AND cached_input_tokens >= $3
                  AND cache_write_tokens >= $4 AND generation_units >= $5
-                 AND duration_count >= 1 AND duration_sum_ms >= $6 AND cost_micros >= $7"#,
+                 AND duration_count >= 1 AND duration_sum_ms >= $6 AND cost_micros >= $7
+               RETURNING requests"#,
         );
-        let updated = sqlx::query(sqlx::AssertSqlSafe(statement))
+        let remaining: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
             .bind(delta.input_tokens)
             .bind(delta.output_tokens)
             .bind(delta.cached_input_tokens)
@@ -411,10 +409,13 @@ async fn remove_request_fact_from_session_rollup_in_transaction(
             .bind(&delta.upstream_account_id)
             .bind(&delta.model_route_id)
             .bind(&delta.currency)
-            .execute(&mut **tx)
+            .fetch_optional(&mut **tx)
             .await?;
-        if updated.rows_affected() != 1 {
+        let Some(remaining) = remaining else {
             return rollback_session_delta_and_rebuild(tx, delta, allow_rebuild).await;
+        };
+        if remaining != 0 {
+            continue;
         }
         let delete = format!(
             "DELETE FROM {table} WHERE tenant_id = $1 AND key_id = $2 AND session_id = $3 AND {bucket_column} = $4 AND model = $5 AND protocol = $6 AND status_class = $7 AND error_code = $8 AND upstream_account_id = $9 AND model_route_id = $10 AND currency = $11 AND requests = 0"
