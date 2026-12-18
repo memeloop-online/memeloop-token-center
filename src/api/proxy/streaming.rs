@@ -113,6 +113,7 @@ fn resume_pending_delivery_after_send_disconnect(
 }
 
 pub(super) struct StreamingResponse<'a> {
+    pub(super) sse_memory: Option<crate::gateway_body::memory::SseStreamingMemory>,
     pub(super) deferred_replay: Option<(
         Box<routing::codex::DeferredReplay>,
         routing::PreExecutionRecovery,
@@ -151,6 +152,7 @@ pub(super) struct StreamingResponse<'a> {
 pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Response, AppError> {
     let diagnostic_context = proxy_diagnostics::Context::for_request(input.request_id);
     let StreamingResponse {
+        sse_memory,
         state,
         upstream,
         deferred_replay,
@@ -202,9 +204,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         ..
     } = buffered_request;
     tokio::spawn(async move {
-        let mut _sse_streaming_memory: Option<
-            std::sync::Arc<crate::gateway_body::memory::SseAllocationBudget>,
-        > = None;
         let stream_owner = proxy_diagnostics::Phase::account(
             diagnostic_context,
             "stream_owner",
@@ -337,6 +336,19 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             let mut terminal_delivery = ResponsesTerminalDelivery::default();
             let mut terminal_frames =
                 delivery::TerminalFrames::with_limit(sse_framing_limits.terminal_hold_bytes);
+            let sse_budget = sse_memory.map(|memory| {
+                let budget = std::sync::Arc::new(
+                    crate::gateway_body::memory::SseAllocationBudget::new(memory),
+                );
+                if let Some(sanitizer) = responses_streaming_sanitizer.as_mut() {
+                    sanitizer.set_allocation_budget(budget.clone());
+                }
+                if let Some(capture) = sse_capture.as_mut() {
+                    capture.set_allocation_budget(budget.clone());
+                }
+                terminal_frames.set_allocation_budget(budget.clone());
+                budget
+            });
             let mut output_timing = timing::OutputTiming::default();
             let mut terminal_memory = background_state
                 .metrics
@@ -350,7 +362,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             // contents, usage, settlement, or the delivery transition.
             let mut progress_heartbeat_deadline = None;
             loop {
-                if let Some(budget) = _sse_streaming_memory.as_ref() {
+                if let Some(budget) = sse_budget.as_ref() {
                     let retained = live_sse_parser_bytes(
                         responses_streaming_sanitizer.as_ref(),
                         sse_capture.as_ref(),
@@ -399,7 +411,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                 progress_heartbeat_deadline = None;
                                 continue;
                             };
-                            let heartbeat = if let Some(budget) = _sse_streaming_memory.as_ref() {
+                            let heartbeat = if let Some(budget) = sse_budget.as_ref() {
                                 let Some(bytes) = budget.retain_output(heartbeat) else {
                                     output_capacity_rejection = Some("heartbeat_output");
                                     transport_error = Some("upstream_response_memory_capacity");
@@ -479,41 +491,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 };
                 match next {
                     Ok(raw_chunk) => {
-                        if is_sse
-                            && validated_compact.is_none()
-                            && !flushing_terminal
-                            && !raw_chunk.is_empty()
-                            && _sse_streaming_memory.is_none()
-                        {
-                            let Some(memory) = request_memory.try_reserve_sse_streaming(0) else {
-                                transport_error = Some(transport_error_with_downstream_precedence(
-                                    downstream_closed_observed || body_sender.is_closed(),
-                                    "upstream_response_memory_capacity",
-                                ));
-                                let _ = tokio::time::timeout(
-                                    MAX_DOWNSTREAM_SEND_WAIT,
-                                    body_sender.send(downstream_stream_failure(
-                                        protocol,
-                                        is_sse,
-                                        responses_streaming_sanitizer.as_ref(),
-                                        "upstream response exceeded memory capacity",
-                                    )),
-                                )
-                                .await;
-                                break;
-                            };
-                            let budget = std::sync::Arc::new(
-                                crate::gateway_body::memory::SseAllocationBudget::new(memory),
-                            );
-                            if let Some(sanitizer) = responses_streaming_sanitizer.as_mut() {
-                                sanitizer.set_allocation_budget(budget.clone());
-                            }
-                            if let Some(capture) = sse_capture.as_mut() {
-                                capture.set_allocation_budget(budget.clone());
-                            }
-                            terminal_frames.set_allocation_budget(budget.clone());
-                            _sse_streaming_memory = Some(budget);
-                        }
                         let raw_chunk_len = raw_chunk.len();
                         if downstream_closed_observed && !flushing_terminal {
                             downstream_ready_bytes =
@@ -559,7 +536,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                         // The sanitized backing carries its own credit.
                                         // All other first-pass scratch has been dropped. Do not keep that
                                         // parse's scratch charged during the second parse.
-                                        if let Some(budget) = _sse_streaming_memory.as_ref()
+                                        if let Some(budget) = sse_budget.as_ref()
                                             && !budget.reconcile_retained(
                                                 live_sse_parser_bytes(
                                                     Some(&*sanitizer),
@@ -750,7 +727,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                         }
                         for mut frame in delivery_frames {
                             if !frame.output_charged
-                                && let Some(budget) = _sse_streaming_memory.as_ref()
+                                && let Some(budget) = sse_budget.as_ref()
                             {
                                 let Some(bytes) = budget.retain_output(frame.bytes) else {
                                     output_capacity_rejection = Some("delivery_output");
@@ -992,7 +969,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             // has a final classification. Return their process-wide envelope
             // before routing publication or request settlement can block on
             // database work.
-            drop(_sse_streaming_memory.take());
+            drop(sse_budget);
             // This observation never waits on persistence or replays this stream.
             // A success must belong to this same account and validated terminal;
             // another candidate's success cannot erase its overload observation.

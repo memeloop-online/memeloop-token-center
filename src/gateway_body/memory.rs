@@ -14,6 +14,7 @@ use pressure::AllocationPool;
 pub(crate) const REQUEST_MEMORY_WEIGHT: usize = 3;
 pub(crate) const CAPTURE_MEMORY_WEIGHT: usize = 3;
 pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(test)]
 const SSE_STREAMING_MEMORY_WEIGHT: usize = 2;
 const UNIT_BYTES: usize = 64 * 1024;
 
@@ -489,6 +490,10 @@ impl SseStreamingMemory {
 impl Drop for SseStreamingMemory {
     fn drop(&mut self) {
         self.reservation.release(self.bytes, 1);
+        self.reservation
+            .permits
+            .streaming
+            .fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -532,20 +537,29 @@ impl ProxyMemoryReservation {
         })
     }
 
+    /// Mark the stream before returning its request JSON credit. Actual bytes
+    /// are still acquired only as the parser grows.
+    pub(crate) fn start_sse_streaming(self: &Arc<Self>) -> SseStreamingMemory {
+        self.permits.streaming.fetch_add(1, Ordering::Release);
+        SseStreamingMemory {
+            reservation: self.clone(),
+            bytes: 0,
+        }
+    }
+
     /// Reserve one request-local envelope for the two independently retained
     /// SSE maxima: framing/sanitizer state and terminal delivery state. This turns the
     /// configured per-stream byte ceiling into process-wide concurrency
     /// admission instead of allowing every active stream to allocate its
     /// maximum independently of the global proxy memory budget.
+    #[cfg(test)]
     pub(crate) fn try_reserve_sse_streaming(
         self: &Arc<Self>,
         framed_bytes: usize,
     ) -> Option<SseStreamingMemory> {
         let bytes = framed_bytes.checked_mul(SSE_STREAMING_MEMORY_WEIGHT)?;
-        self.try_grow(bytes, 1).then(|| SseStreamingMemory {
-            reservation: self.clone(),
-            bytes,
-        })
+        let mut memory = self.start_sse_streaming();
+        memory.try_resize(bytes).then_some(memory)
     }
 
     pub(crate) fn try_reserve_archive_output(
@@ -1231,6 +1245,22 @@ impl ProxyMemoryReservation {
         Some((json, bytes.clamp(1, 64 * 1024)))
     }
 
+    // An admitted stream cannot replay a parser turn once it has consumed
+    // provider bytes. Leave room for one shared framing/terminal envelope
+    // ahead of replayable work, not a reservation per stream. This is a
+    // scheduling hint only: never acquire that space, even transiently, or
+    // an SSE allocation on another thread could fail during this check.
+    fn source_json_ready(&self, bytes: usize) -> bool {
+        use crate::provider::SseFramingLimits;
+        if self.permits.streaming.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        let room = (SseFramingLimits::DEFAULT_FRAMED_BYTES
+            + SseFramingLimits::DEFAULT_TERMINAL_HOLD_BYTES)
+            .min(self.capacity.saturating_sub(bytes) / 4);
+        self.permits.available_permits() >= (bytes + room) / self.unit_bytes
+    }
+
     /// Wait without joining the semaphore FIFO: a large JSON waiter must not
     /// prevent active requests from acquiring small response buffers and releasing
     /// their JSON owners. The caller retains only its locally replayable source.
@@ -1244,9 +1274,6 @@ impl ProxyMemoryReservation {
         let total = json.checked_add(working)?;
         if total.div_ceil(self.unit_bytes) > self.capacity / self.unit_bytes {
             return None;
-        }
-        if let Some(working) = self.try_reserve_source_json(bytes, nodes) {
-            return Some(working);
         }
         // Keep speculative parsers paused across retries. Otherwise a new
         // capture may build a tree only to have the next timer revoke it.
@@ -1270,7 +1297,8 @@ impl ProxyMemoryReservation {
         nodes: usize,
     ) -> Option<ArchiveOutputMemory> {
         let (json, working) = Self::source_json_charge(bytes, nodes)?;
-        if !self.try_grow(json.checked_add(working)?, 1) {
+        let total = json.checked_add(working)?;
+        if !self.source_json_ready(total) || !self.try_grow(total, 1) {
             return None;
         }
         self.json_body_ceiling.store(bytes, Ordering::Release);
@@ -1285,14 +1313,14 @@ impl ProxyMemoryReservation {
     /// Only the capture-local owner grows this envelope. A miss never waits
     /// while holding a partial JSON tree; its observer exits and falls back.
     pub(crate) fn try_extend_capture_json(&self, bytes: usize, nodes: usize) -> bool {
-        let Some(required) = bytes
-            .checked_mul(3)
-            .and_then(|n| nodes.checked_mul(256).and_then(|m| n.checked_add(m)))
-        else {
+        let Some((required, _)) = Self::source_json_charge(bytes, nodes) else {
             return false;
         };
         let current = self.json_reserved_bytes.load(Ordering::Acquire);
-        if required < current || !self.try_grow(required - current, 1) {
+        if required < current
+            || !self.source_json_ready(required - current)
+            || !self.try_grow(required - current, 1)
+        {
             return false;
         }
         self.json_reserved_bytes.store(required, Ordering::Release);
@@ -1356,13 +1384,13 @@ impl ProxyMemoryReservation {
     }
 
     pub(crate) fn try_reserve_json_shape(&self, bytes: usize, nodes: usize) -> bool {
-        let Some(required) = bytes.checked_mul(3).and_then(|bytes| {
-            nodes
-                .checked_mul(256)
-                .and_then(|nodes| bytes.checked_add(nodes))
-        }) else {
+        let Some((required, _)) = Self::source_json_charge(bytes, nodes) else {
             return false;
         };
+        self.reserve_json_tree(bytes, nodes, required)
+    }
+
+    fn reserve_json_tree(&self, bytes: usize, nodes: usize, required: usize) -> bool {
         if !self.try_grow(required, 1) {
             return false;
         }
@@ -1371,6 +1399,12 @@ impl ProxyMemoryReservation {
         self.json_reserved_bytes
             .fetch_add(required, Ordering::AcqRel);
         true
+    }
+
+    pub(crate) fn try_reserve_resident_json(&self, bytes: usize, nodes: usize) -> bool {
+        Self::source_json_charge(bytes, nodes).is_some_and(|(tree, _)| {
+            self.source_json_ready(tree) && self.reserve_json_tree(bytes, nodes, tree)
+        })
     }
 
     pub(crate) fn try_grow(&self, bytes: usize, weight: usize) -> bool {

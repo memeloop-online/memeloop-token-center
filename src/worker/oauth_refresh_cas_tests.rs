@@ -32,12 +32,22 @@ impl Fixture {
         let database_url = config.database_url.clone();
         let state = Box::pin(AppState::initialize(config)).await.unwrap();
         let pool = sqlx::AnyPool::connect(&database_url).await.unwrap();
-        let account = state
+        let account = Self::create_account(&state, &server, "synthetic-cursor".into()).await;
+        Self {
+            state,
+            server,
+            account,
+            pool,
+            _directory: directory,
+        }
+    }
+    async fn create_account(state: &AppState, server: &MockServer, name: String) -> Uuid {
+        state
             .db
             .create_upstream_account(
                 CreateUpstreamAccountInput {
                     tenant_external_id: "cas-contract".into(),
-                    name: "synthetic-cursor".into(),
+                    name,
                     driver: "http-json".into(),
                     config: json!({"base_url":"https://api.example.test"}),
                     credential: Self::credential(),
@@ -49,14 +59,7 @@ impl Fixture {
             )
             .await
             .unwrap()
-            .id;
-        Self {
-            state,
-            server,
-            account,
-            pool,
-            _directory: directory,
-        }
+            .id
     }
     fn credential() -> UpstreamCredential {
         UpstreamCredential::OAuth {
@@ -112,6 +115,15 @@ impl Fixture {
             .filter(|request| request.url.path() == "/refresh")
             .count()
     }
+    async fn lifetime(&self, created_at: i64, expires_at: Option<i64>) {
+        sqlx::query("UPDATE upstream_credentials SET created_at=$1, expires_at=$2 WHERE upstream_account_id=$3 AND generation=1")
+            .bind(created_at)
+            .bind(expires_at)
+            .bind(self.account.to_string())
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
     async fn supplier(&self) {
         Mock::given(method("POST"))
             .and(path("/refresh"))
@@ -121,6 +133,238 @@ impl Fixture {
             .mount(&self.server)
             .await;
     }
+}
+
+#[tokio::test]
+async fn oauth_proactive_refresh_respects_generation_lifetime_and_rejection() {
+    let f = Box::pin(Fixture::new()).await;
+    let now = crate::db::unix_millis();
+    let hour = 3_600_000;
+    for (lifetime, elapsed, percent, due) in [
+        (24 * hour, 12 * hour - 1, 50, false),
+        (24 * hour, 12 * hour, 50, true),
+        (24 * hour, 23 * hour, 50, true),
+        (1_001, 500, 50, false),
+        (1_001, 501, 50, true),
+        (1_000, 9, 1, false),
+        (1_000, 10, 1, true),
+        (hour, hour - 1, 100, false),
+        (hour, hour, 100, true),
+        (hour, hour + 1, 100, true),
+        (i64::MAX - now, 0, 50, false),
+    ] {
+        let created = now - elapsed;
+        f.lifetime(created, Some(created + lifetime)).await;
+        let candidates = f
+            .state
+            .db
+            .oauth_refresh_candidates_for_catalog(
+                now,
+                percent,
+                &mut Default::default(),
+                1,
+                &f.state.providers,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            !candidates.is_empty(),
+            due,
+            "{elapsed}/{lifetime} at {percent}%"
+        );
+    }
+    f.lifetime(now, None).await;
+    assert!(
+        f.state
+            .db
+            .oauth_refresh_candidates_for_catalog(
+                now,
+                50,
+                &mut Default::default(),
+                1,
+                &f.state.providers
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    f.state
+        .db
+        .observe_rejected_oauth_generation(f.account, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.state
+            .db
+            .oauth_refresh_candidates_for_catalog(
+                now,
+                100,
+                &mut Default::default(),
+                1,
+                &f.state.providers
+            )
+            .await
+            .unwrap(),
+        vec![(f.account, 1)]
+    );
+}
+
+#[tokio::test]
+async fn oauth_worker_applies_live_override_and_restores_inherited_percent() {
+    for helm in [None, Some(75)] {
+        let mut f = Box::pin(Fixture::new()).await;
+        f.supplier().await;
+        if let Some(percent) = helm {
+            Arc::make_mut(&mut f.state.config).oauth_refresh_at_percent = percent;
+        }
+        let now = crate::db::unix_millis();
+        // 60% elapsed, four hours left: the exchange must not wait for expiry.
+        let hour = 3_600_000;
+        f.lifetime(now - 6 * hour, Some(now + 4 * hour)).await;
+        let publish = |revision, percent: Option<u64>| {
+            f.state
+                .runtime_settings
+                .publish(crate::runtime_settings::Document {
+                    revision,
+                    settings: percent
+                        .into_iter()
+                        .map(|n| ("oauth_refresh_at_percent".into(), n))
+                        .collect(),
+                });
+        };
+        publish(1, Some(100));
+        Box::pin(run_oauth_batch_for_test(&f.state)).await;
+        assert_eq!(f.exchanges().await, 0);
+        publish(2, None);
+        Box::pin(run_oauth_batch_for_test(&f.state)).await;
+        if helm.is_some() {
+            assert_eq!(f.exchanges().await, 0);
+            publish(3, Some(55));
+            Box::pin(run_oauth_batch_for_test(&f.state)).await;
+        }
+        assert_eq!(f.exchanges().await, 1);
+    }
+}
+
+#[tokio::test]
+async fn oauth_saved_result_survives_threshold_change_without_another_exchange() {
+    let f = Box::pin(Fixture::new()).await;
+    let now = crate::db::unix_millis();
+    f.lifetime(now - 3_600_000, Some(now + 3_600_000)).await;
+    let db = &f.state.db;
+    let pepper = f.state.config.key_pepper.as_bytes();
+    let key = "halfway-interrupted";
+    let mut cursor = crate::db::OAuthScanCursor::default();
+    assert_eq!(
+        db.oauth_refresh_candidates_for_catalog(now, 50, &mut cursor, 20, &f.state.providers)
+            .await
+            .unwrap(),
+        vec![(f.account, 1)]
+    );
+    db.claim_upstream_oauth_refresh(f.account, key, pepper)
+        .await
+        .unwrap();
+    db.mark_upstream_oauth_refresh_request_started(f.account, key)
+        .await
+        .unwrap();
+    assert!(
+        db.oauth_refresh_candidates_for_catalog(now, 50, &mut cursor, 20, &f.state.providers)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut saved = Fixture::credential();
+    if let UpstreamCredential::OAuth { access_token, .. } = &mut saved {
+        *access_token = "persisted-result".into();
+    }
+    let ciphertext = crate::provider::seal_credential(&saved, pepper).unwrap();
+    sqlx::query("UPDATE upstream_oauth_refresh_leases SET pending_credential_ciphertext=$1, pending_expires_at=$2 WHERE account_id=$3")
+        .bind(ciphertext).bind(saved.expires_at()).bind(f.account.to_string())
+        .execute(&f.pool).await.unwrap();
+    f.state
+        .runtime_settings
+        .publish(crate::runtime_settings::Document {
+            revision: 1,
+            settings: [("oauth_refresh_at_percent".into(), 100)].into(),
+        });
+    Box::pin(run_oauth_batch_for_test(&f.state)).await;
+    let (installed, credential) = db
+        .upstream_account_with_credential(f.account, pepper)
+        .await
+        .unwrap();
+    assert_eq!(installed.credential_generation, 2);
+    assert!(
+        matches!(credential, UpstreamCredential::OAuth { access_token, .. } if access_token == "persisted-result")
+    );
+    assert_eq!(f.exchanges().await, 0);
+}
+
+#[tokio::test]
+async fn oauth_scan_rotates_past_a_full_page_of_persistent_rejections() {
+    let f = Box::pin(Fixture::new()).await;
+    let now = crate::db::unix_millis();
+    f.lifetime(now - 3_600_000, Some(now + 3_600_000)).await;
+    let db = &f.state.db;
+    for index in 0..20 {
+        let id = Fixture::create_account(&f.state, &f.server, format!("rejected-{index}")).await;
+        db.observe_rejected_oauth_generation(id, 1).await.unwrap();
+    }
+    let mut cursor = crate::db::OAuthScanCursor::default();
+    // No lease or diagnostic is written if a failure occurs before claim.
+    for first in [true, false] {
+        let page = db
+            .oauth_refresh_candidates_for_catalog(now, 50, &mut cursor, 20, &f.state.providers)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 20);
+        assert_eq!(page.contains(&(f.account, 1)), !first);
+    }
+}
+
+#[tokio::test]
+async fn oauth_scan_completes_the_ring_before_retrying_failed_pending_installs() {
+    let f = Box::pin(Fixture::new()).await;
+    let now = crate::db::unix_millis();
+    // This account is the 21st expiry, just beyond the second full page.
+    f.lifetime(now - 3_600_000, Some(now)).await;
+    let mut pending = std::collections::HashSet::new();
+    for index in 0..20 {
+        let id = Fixture::create_account(&f.state, &f.server, format!("pending-{index}")).await;
+        pending.insert(id);
+        sqlx::query("INSERT INTO upstream_oauth_refresh_leases (account_id, credential_generation, idempotency_key, pending_credential_ciphertext, lease_expires_at, created_at, request_started_at) VALUES ($1, 1, $2, 'unreadable', $3, $3, $3)")
+            .bind(id.to_string())
+            .bind(format!("failed-install-{index}"))
+            .bind(now)
+            .execute(&f.pool).await.unwrap();
+        let expired =
+            Fixture::create_account(&f.state, &f.server, format!("expired-{index}")).await;
+        sqlx::query("UPDATE upstream_credentials SET expires_at=$1 WHERE upstream_account_id=$2")
+            .bind(now - 1)
+            .bind(expired.to_string())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let mut cursor = crate::db::OAuthScanCursor::default();
+    let mut seen = std::collections::HashSet::new();
+    // Keep all rows eligible, as if every attempt failed without changing state.
+    for round in 0..3 {
+        let page = f
+            .state
+            .db
+            .oauth_refresh_candidates_for_catalog(now, 100, &mut cursor, 20, &f.state.providers)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 20);
+        if round == 0 {
+            assert!(page.iter().all(|(id, _)| pending.contains(id)));
+        }
+        if round == 2 {
+            assert_eq!(page[0], (f.account, 1));
+        }
+        seen.extend(page);
+    }
+    assert_eq!(seen.len(), 41);
 }
 
 #[tokio::test]

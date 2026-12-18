@@ -33,7 +33,7 @@ jobs:
            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
           'k3s-staging-runner' || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - name: Verify isolated workspace before checkout
         if: runner.environment == 'self-hosted'
@@ -47,7 +47,6 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -75,16 +74,21 @@ jobs:
           DOCS_BASE: ${{ steps.pages.outputs.base }}
         run: npm run --prefix docs build
 
+      - name: Install documentation browser dependencies
+        if: runner.environment == 'self-hosted'
+        working-directory: web
+        run: npm ci --no-audit
+
+      - uses: ./.github/actions/prepare-chromium
+        if: runner.environment == 'self-hosted'
+        timeout-minutes: 15
+
       - name: Exercise the local documentation preview in Chromium
         if: runner.environment == 'self-hosted'
         working-directory: web
         env:
           DOCS_BASE: ${{ steps.pages.outputs.base }}
-          PLAYWRIGHT_BROWSERS_PATH: /home/user/.cache/ms-playwright
-        run: |
-          npm ci --no-audit
-          npx playwright install chromium
-          node ../docs/scripts/browser.mjs
+        run: node ../docs/scripts/browser.mjs
 
       - name: Retain documentation browser evidence
         if: always() && runner.environment == 'self-hosted'

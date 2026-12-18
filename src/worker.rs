@@ -32,7 +32,6 @@ pub(crate) const WRITE_INTERVAL: Duration = Duration::from_secs(1);
 const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
-const OAUTH_REFRESH_AHEAD_MILLIS: i64 = 5 * 60 * 1_000;
 const MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
 
 fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
@@ -150,14 +149,26 @@ async fn refresh_oauth_batch(
     state: &AppState,
     shutdown: &watch::Receiver<bool>,
     blocking: &BlockingTasks,
+    cursor: &Mutex<crate::db::OAuthScanCursor>,
 ) -> Result<(), AppError> {
     tracing::info!(stage = "oauth_scan_start", "OAuth renewal phase");
-    let refresh_before = crate::db::unix_millis().saturating_add(OAUTH_REFRESH_AHEAD_MILLIS);
     let pinned = state.clone().pin_application_plugins().await?;
+    let refresh_at_percent = state.runtime_settings.resolve(
+        crate::runtime_settings::RuntimeSettings::OAUTH_REFRESH_AT_PERCENT,
+        state.config.oauth_refresh_at_percent.into(),
+    );
+    let mut after = *cursor.lock().unwrap_or_else(|e| e.into_inner());
     let accounts = state
         .routing_persistence_db
-        .oauth_refresh_candidates_for_catalog(refresh_before, 20, &pinned.providers)
+        .oauth_refresh_candidates_for_catalog(
+            crate::db::unix_millis(),
+            refresh_at_percent as i64,
+            &mut after,
+            20,
+            &pinned.providers,
+        )
         .await?;
+    *cursor.lock().unwrap_or_else(|e| e.into_inner()) = after;
     tracing::info!(
         stage = "oauth_scan_complete",
         candidates = accounts.len(),
@@ -187,7 +198,7 @@ async fn refresh_oauth_batch(
 #[cfg(test)]
 pub(crate) async fn run_oauth_batch_for_test(state: &AppState) {
     let (_sender, shutdown) = watch::channel(false);
-    refresh_oauth_batch(state, &shutdown, &BlockingTasks::new())
+    refresh_oauth_batch(state, &shutdown, &BlockingTasks::new(), &Mutex::default())
         .await
         .unwrap();
 }
@@ -353,6 +364,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     let catalog_blocking = blocking_tasks.clone();
     // Rotate even past pre-lease failures, which have no last_attempt_at.
     let catalog_after = Mutex::new(None);
+    let oauth_after = Mutex::default();
     let worker_id = format!("worker-{}", Uuid::now_v7());
     let metered_owner = Uuid::now_v7();
     let reaper_owner = ArchiveStagingLeaseOwner::new(format!("archive-reaper-{}", Uuid::now_v7()))
@@ -745,7 +757,9 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         "oauth_refresh",
         OAUTH_REFRESH_INTERVAL,
         async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            if let Err(error) = refresh_oauth_batch(state, shutdown, &oauth_blocking).await {
+            if let Err(error) =
+                refresh_oauth_batch(state, shutdown, &oauth_blocking, &oauth_after).await
+            {
                 tracing::error!(%error, "worker failed to list expiring managed OAuth credentials");
             }
         }
