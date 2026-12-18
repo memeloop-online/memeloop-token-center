@@ -162,6 +162,8 @@ impl Database {
             &request_id.to_string(),
         )
         .await?;
+        read.commit().await?;
+        let mut read = self.pool.acquire().await?;
         let paths = prefix_storage::PreparedCandidatePaths::load(
             &mut read,
             tenant,
@@ -170,7 +172,6 @@ impl Database {
             Default::default(),
         )
         .await?;
-        read.commit().await?;
         Ok(Some(paths))
     }
 

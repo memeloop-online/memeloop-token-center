@@ -1942,6 +1942,10 @@ impl Database {
             } else {
                 prefix_storage::PrefixPaths::default()
             };
+            // Immutable pages can use separate statement snapshots. The writer
+            // reselects candidates and checks ownership before publication.
+            read.commit().await?;
+            let mut read = self.pool.acquire().await?;
             let paths = prefix_storage::PreparedCandidatePaths::load(
                 &mut read,
                 tenant,
@@ -1950,7 +1954,6 @@ impl Database {
                 stored_prefix,
             )
             .await?;
-            read.commit().await?;
             let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
                 && leaf.is_some()
                 && (rebuilt_snapshot.is_some() || snapshot.is_some())

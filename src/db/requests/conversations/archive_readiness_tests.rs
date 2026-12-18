@@ -4879,7 +4879,7 @@ async fn exact_prefix_contract(url: String) {
     };
     let stored = store_body(&mut tx).await;
     tx.commit().await.unwrap();
-    assert_eq!(stored.nodes.len(), nodes.len());
+    assert_eq!(stored.node_count(), nodes.len());
     let mut read = db.pool.begin().await.unwrap();
     let fingerprint = prefix_storage::Fingerprint::from_hashes(&snapshot.atom_hashes);
     let candidates = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
@@ -4972,7 +4972,7 @@ async fn exact_prefix_contract(url: String) {
         sibling_hashes
     );
     let expected = branch.len() - shared + sibling.len() - fork_at;
-    assert_eq!(graph.nodes.len(), nodes.len() + expected);
+    assert_eq!(graph.node_count(), nodes.len() + expected);
     assert_eq!(graph.page_sizes.iter().sum::<usize>(), expected);
     let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
     assert!(graph.page_sizes.iter().all(|count| *count <= budget));
