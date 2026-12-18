@@ -412,7 +412,7 @@ impl Database {
         {
             Read::Shared(rows) => rows,
             Read::Query(mut connection, sender) => {
-                connection.query_phase(false);
+                connection.query_phase(true);
                 let rows = sqlx::query(statement.as_str())
                     .bind(tenant_id.to_string())
                     .bind(public_model)
