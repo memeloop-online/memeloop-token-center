@@ -151,14 +151,9 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         "the real native resolver must prefer the lower-priority-number route before quota ordering"
     );
     fixture.state.plugins = quota_plugin(&fixture);
-    // The first real guest invocation builds the snapshot for the durable
-    // round trip. Give only this cold setup the full request budget; the
-    // deadline matrix and real ingress below still use the original config.
-    let mut setup = fixture.state.clone();
-    std::sync::Arc::make_mut(&mut setup.config).group_routing_preparation_timeout_millis = 5000;
     let started = tokio::time::Instant::now();
     crate::group_routing::prepare(
-        &mut setup,
+        &mut fixture.state,
         group.tenant_id,
         Uuid::from_u128(7),
         Uuid::now_v7(),
@@ -173,9 +168,8 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         fixture.accounts[1],
         "cold guest setup elapsed={:?}, snapshot={}",
         started.elapsed(),
-        setup.group_routing.is_some()
+        fixture.state.group_routing.is_some()
     );
-    fixture.state.group_routing = setup.group_routing;
     let snapshot = fixture.state.group_routing.as_ref().unwrap();
     for candidate in &candidates {
         assert!(
@@ -216,7 +210,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             .is_none()
     );
     // Exercise the real shared quota read and guest order after a controlled wait.
-    // The established healthy account must survive past the former 25ms cut,
+    // The established healthy account must survive past the former 250ms cut,
     // while a wait exceeding the single request budget retains native order.
     let saved_snapshot = fixture.state.group_routing.clone();
     let session = Uuid::now_v7();
@@ -244,40 +238,10 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         .fetch_one(&pool).await.unwrap();
     let ledgers_before: i64 = financial_before.get("ledgers");
     let reservations_before: i64 = financial_before.get("reservations");
-    let default_timeout = fixture
-        .state
-        .config
-        .group_routing_preparation_timeout_millis;
-    assert_eq!(default_timeout, 250);
-    for (timeout_ms, request_ms, delay_ms, completes) in [
-        (default_timeout, 5000_u64, 50, true),
-        (default_timeout, 5000, 1000, false),
-        (1500, 5000, 350, true),
-        (75, 5000, 1000, false),
-        (1500, 100, 1000, false),
-        (0, 5000, 1000, false),
-    ] {
+    for (request_ms, delay_ms, completes) in [(5000, 350, true), (100, 1000, false)] {
         let mut state = fixture.state.clone();
-        std::sync::Arc::make_mut(&mut state.config).group_routing_preparation_timeout_millis =
-            timeout_ms;
-        if timeout_ms == 1500 || timeout_ms == 0 {
-            std::sync::Arc::make_mut(&mut state.config).group_routing_preparation_timeout_millis =
-                default_timeout;
-            state.runtime_settings =
-                std::sync::Arc::new(crate::runtime_settings::RuntimeSettings::default());
-            state
-                .runtime_settings
-                .publish(crate::runtime_settings::Document {
-                    revision: 1,
-                    settings: [(
-                        "group_routing_preparation_timeout_millis".into(),
-                        u64::from(timeout_ms),
-                    )]
-                    .into(),
-                });
-        }
         let delay = Duration::from_millis(delay_ms);
-        let budget = Duration::from_millis(request_ms.min(u64::from(timeout_ms)));
+        let budget = Duration::from_millis(request_ms);
         let request = Uuid::now_v7();
         let mut current = candidates.clone();
         current.sort_by_key(|candidate| candidate.account_id != fixture.accounts[0]);
@@ -295,7 +259,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
                         group.tenant_id,
                         session,
                         request,
-                        started + Duration::from_millis(request_ms),
+                        started + budget,
                         &mut current,
                         None,
                     ),
@@ -312,7 +276,10 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
             assert_eq!(current[0].account_id, fixture.accounts[1]);
         } else {
             assert!(elapsed >= budget);
-            assert!(elapsed < delay, "preparation must respect both deadlines");
+            assert!(
+                elapsed < delay,
+                "preparation must respect the request deadline"
+            );
             assert_eq!(current, native_order);
         }
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_allocation_reservations WHERE tenant_id=$1 AND request_id=$2")

@@ -178,9 +178,6 @@ config:
   # maxTcpConnections: 2048
   # maxTcpConnectionsPerIp: 512
   # maxHttp2ConcurrentStreams: 256
-  # Shared across all group snapshots and plans, capped by the native request
-  # deadline. Omit for the runtime default (250 ms); zero keeps native order.
-  # groupRoutingPreparationTimeoutMillis: 500
   # Weighted text-body/JSON/ciphertext admission. Keep pod memory at least
   # this budget + 256Mi. The budget is not a multiple of the maximum body.
   proxyMemoryBudgetBytes: 2147483648

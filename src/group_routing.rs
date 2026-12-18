@@ -40,7 +40,7 @@ async fn wait_for_snapshot_peers() {
 }
 
 /// Snapshot diagnostics deliberately exclude policy, identity and SQL data.
-/// Drop records interruption when the enclosing preparation budget expires.
+/// Drop records interruption when the request expires or is cancelled.
 struct SnapshotPhase {
     request_id: Uuid,
     stage: &'static str,
@@ -347,23 +347,17 @@ pub(crate) async fn prepare(
     session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
 ) -> Result<(), AppError> {
     state.group_routing = None;
-    let now = tokio::time::Instant::now();
-    let timeout = Duration::from_millis(state.runtime_settings.resolve(
-        "group_routing_preparation_timeout_millis",
-        state.config.group_routing_preparation_timeout_millis.into(),
-    ));
-    let stage_deadline = deadline.min(now + timeout);
-    if stage_deadline <= now {
+    if deadline <= tokio::time::Instant::now() {
         return Ok(());
     }
     match tokio::time::timeout_at(
-        stage_deadline,
+        deadline,
         prepare_inner(
             state,
             tenant_id,
             selection_seed,
             request_id,
-            (deadline, stage_deadline),
+            deadline,
             candidates,
             session_identity,
         ),
@@ -387,14 +381,11 @@ async fn prepare_inner(
     tenant_id: Uuid,
     selection_seed: Uuid,
     request_id: Uuid,
-    (deadline, hook_deadline): (tokio::time::Instant, tokio::time::Instant),
+    deadline: tokio::time::Instant,
     candidates: &mut [AuthorizedUpstreamCandidate],
     session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
 ) -> Result<(), AppError> {
     let started = tokio::time::Instant::now();
-    // All groups share the preparation deadline. Recovery directives still
-    // use the native request deadline, which preparation cannot extend.
-    let remaining_deadline_ms = deadline.saturating_duration_since(started).as_millis() as u64;
     let seed = u64::from_le_bytes(selection_seed.as_bytes()[..8].try_into().unwrap());
     let mut buckets = StrategyBuckets::new();
     if candidates.len() > 1024 {
@@ -413,7 +404,7 @@ async fn prepare_inner(
         .collect::<Vec<_>>();
     // The authorized candidate batch already returns no bindings for native
     // groups. A tenant-wide existence preflight would add a serial DB round
-    // trip inside the same preparation budget, without authorizing data.
+    // trip without authorizing data.
     let binding_snapshot = SnapshotPhase::new(request_id, "group_routing_candidate_snapshot");
     let bindings = state
         .db
@@ -525,20 +516,12 @@ async fn prepare_inner(
             }
             observations.await
         };
-        let result = tokio::time::timeout_at(hook_deadline, observations).await;
-        quota_snapshot.finish(match &result {
-            Ok(Ok(_)) => "returned",
-            Ok(Err(_)) => "error",
-            Err(_) => "deadline",
-        });
+        let result = observations.await;
+        quota_snapshot.finish(if result.is_ok() { "returned" } else { "error" });
         match result {
-            Ok(Ok(observations)) => observations,
-            Ok(Err(error)) => {
+            Ok(observations) => observations,
+            Err(error) => {
                 tracing::warn!(%request_id, stage="group_routing_quota_fallback", reason="read_failed", error_category=error.diagnostic_category(), accounts=quota_candidates.len(), "quota observation unavailable; native order retained");
-                BTreeMap::new()
-            }
-            Err(_) => {
-                tracing::warn!(%request_id, stage="group_routing_quota_fallback", reason="deadline", accounts=quota_candidates.len(), "quota observation unavailable; native order retained");
                 BTreeMap::new()
             }
         }
@@ -592,9 +575,9 @@ async fn prepare_inner(
         // healthy lower-priority plugins. Reserve native order first, and
         // replace only this bucket's slots after a validated plan succeeds.
         let bucket_rank = reserve_native_bucket_ranks(&members, &mut ranks, &mut next_rank);
-        if tokio::time::Instant::now() >= hook_deadline {
+        if tokio::time::Instant::now() >= deadline {
             tracing::warn!(%request_id, %group_id, stage="group_routing_native_fallback", "request group scheduling budget exhausted");
-            continue;
+            return Ok(());
         }
         if members.iter().any(|member| member.3 != members[0].3) {
             tracing::warn!(%request_id, %group_id, stage="group_routing_native_fallback", "group changed while preparing snapshot; native policy retained");
@@ -662,8 +645,9 @@ async fn prepare_inner(
         let mut input = GroupRoutingInput {
             tenant_id: tenant_id.to_string(),
             seed,
-            remaining_deadline_ms: remaining_deadline_ms
-                .saturating_sub(started.elapsed().as_millis() as u64),
+            remaining_deadline_ms: deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64,
             config: config.clone(),
             candidates: inputs,
             quota_context,
@@ -739,7 +723,7 @@ async fn prepare_inner(
                     crate::api::plugin_execution::run_until(
                         state.metrics.clone(),
                         crate::metrics::plugin_execution::Phase::GroupRoutingPlan,
-                        Some(hook_deadline),
+                        Some(deadline),
                         move || {
                             // The native recovery window also spent time in
                             // allocation and the shared component queue.
@@ -783,8 +767,8 @@ async fn prepare_inner(
                         reservation.commit(state, selected).await?
                     } else {
                         let established = reservation.preferred.is_some();
-                        let count_deadline = hook_deadline
-                            .min(tokio::time::Instant::now() + Duration::from_millis(5));
+                        let count_deadline =
+                            deadline.min(tokio::time::Instant::now() + Duration::from_millis(5));
                         match tokio::time::timeout_at(
                             count_deadline,
                             reservation.commit(state, selected),
@@ -820,11 +804,7 @@ async fn prepare_inner(
             }
             Err(AppError::internal("allocation_contention"))
         };
-        let result = tokio::time::timeout_at(hook_deadline, Box::pin(result))
-            .await
-            .map_err(|_| AppError::internal("group_routing_site_1"))
-            .and_then(|result| result);
-        match result {
+        match Box::pin(result).await {
             Ok(plan) => {
                 for (position, execution) in plan.candidates.into_iter().enumerate() {
                     let crate::plugin::routing::GroupRoutingExecutionDirective {

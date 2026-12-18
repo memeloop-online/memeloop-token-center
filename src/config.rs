@@ -51,10 +51,6 @@ const fn default_terminal_stats_write_enabled() -> bool {
 /// opt into enforcement explicitly after the mixed-version window closes.
 const DEFAULT_FAILURE_DOMAIN_ENFORCEMENT_ENABLED: bool = false;
 
-const fn default_group_routing_preparation_timeout_millis() -> u32 {
-    250
-}
-
 /// Global circuit-breaker safety defaults. Provider/account transport policy
 /// may narrow or tune supported recovery controls at runtime; these values
 /// remain the bounded fallback and lease timing authority.
@@ -225,8 +221,6 @@ pub struct Config {
     pub responses_body_read_concurrency: u32,
     /// Shared per-upstream-account circuit-breaker and half-open probe timings.
     pub upstream_health: UpstreamHealthConfig,
-    #[serde(default = "default_group_routing_preparation_timeout_millis")]
-    pub group_routing_preparation_timeout_millis: u32,
     pub quota_observation_interval_millis: u32,
     pub quota_observation_batch_limit: u32,
     pub quota_observation_timeout_millis: u32,
@@ -328,10 +322,6 @@ impl std::fmt::Debug for Config {
                 &self.responses_body_read_concurrency,
             )
             .field("upstream_health", &self.upstream_health)
-            .field(
-                "group_routing_preparation_timeout_millis",
-                &self.group_routing_preparation_timeout_millis,
-            )
             .field("run_migrations_on_start", &self.run_migrations_on_start)
             .field("key_pepper", &"[redacted]")
             .field("service_token", &"[redacted]")
@@ -585,10 +575,6 @@ impl Config {
                 DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             )?),
             upstream_health,
-            group_routing_preparation_timeout_millis: env_u32(
-                "MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS",
-                default_group_routing_preparation_timeout_millis(),
-            )?,
             quota_observation_interval_millis: env_u32(
                 "MTC_QUOTA_OBSERVATION_INTERVAL_MILLIS",
                 10_000,
@@ -738,8 +724,6 @@ impl Config {
             audio_body_max_bytes: DEFAULT_AUDIO_BODY_MAX_BYTES,
             responses_body_read_concurrency: DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             upstream_health: UpstreamHealthConfig::DEFAULT,
-            group_routing_preparation_timeout_millis:
-                default_group_routing_preparation_timeout_millis(),
             quota_observation_interval_millis: 10_000,
             quota_observation_batch_limit: 4,
             quota_observation_timeout_millis: 10_000,

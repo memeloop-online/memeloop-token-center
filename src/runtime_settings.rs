@@ -94,7 +94,7 @@ impl RuntimeSettings {
 }
 
 pub(crate) fn decode(bytes: Option<&[u8]>) -> Result<Document, AppError> {
-    let document: Document = bytes
+    let mut document: Document = bytes
         .map(serde_json::from_slice)
         .transpose()
         .map_err(|_| AppError::internal("runtime_settings_decode"))?
@@ -104,6 +104,10 @@ pub(crate) fn decode(bytes: Option<&[u8]>) -> Result<Document, AppError> {
     {
         return Err(AppError::internal("runtime_settings_revision"));
     }
+    // Ignore the retired override on upgrade, but reject it on new writes.
+    document
+        .settings
+        .remove("group_routing_preparation_timeout_millis");
     validate(&document.settings).map_err(|_| AppError::internal("runtime_settings_invalid"))?;
     Ok(document)
 }
@@ -134,7 +138,6 @@ const POLICIES: &[(&str, u64, u64, Option<u64>)] = &[
         OperatorOidcTiming::FLOW_SECONDS as u64,
         None,
     ),
-    ("group_routing_preparation_timeout_millis", 0, 250, None),
     ("database_max_connections", 1, 4, None),
     ("database_aux_pool_max_connections", 1, 2, None),
     ("projection_batch_limit", 1, 32, Some(4)),
@@ -199,6 +202,17 @@ pub(crate) fn validate(settings: &Overrides) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_routing_timeout_does_not_invalidate_stored_settings() {
+        let stored = br#"{"revision":7,"settings":{"group_routing_preparation_timeout_millis":0,"projection_batch_limit":71}}"#;
+        let document = decode(Some(stored)).unwrap();
+        assert_eq!(document.revision, 7);
+        assert_eq!(
+            document.settings,
+            Overrides::from([("projection_batch_limit".into(), 71)])
+        );
+    }
 
     #[test]
     fn oidc_inheritance_preview_matches_login_configuration() {

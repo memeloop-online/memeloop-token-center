@@ -38,7 +38,7 @@ Example input:
 ```
 
 - `health` ∈ `healthy`, `transient`, `hard_quota`, `authentication`.
-- `remaining_deadline_ms` is the remaining native core budget, not a renewable plugin timeout; `plan` cannot extend it.
+- Snapshot reads, queueing, and plan execution across all groups share the request scheduling deadline. `remaining_deadline_ms` is the time left; `plan` cannot extend it.
 - `seed` is stable within the host's selection scope for reproducible ordering; it is not an authorization token.
 
 Example output:
