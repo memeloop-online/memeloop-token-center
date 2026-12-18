@@ -81,6 +81,10 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          # Same Cargo profile as CI; only master's rust-suite populates this cache.
+          shared-key: rust-suite
+          save-if: 'false'
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Start isolated RustFS TEST fixture
         uses: ./.github/actions/archive-rustfs
