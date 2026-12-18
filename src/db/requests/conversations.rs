@@ -2040,7 +2040,7 @@ impl Database {
             FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL
             AND COALESCE(terminal_lease_owner, lease_owner) = $2
             AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3{lock}");
-        let task = sqlx::query(&select)
+        let task = sqlx::query(sqlx::AssertSqlSafe(select))
             .bind(request_id.to_string())
             .bind(lease_owner.to_string())
             .bind(now)
