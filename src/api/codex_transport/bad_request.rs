@@ -658,6 +658,26 @@ mod tests {
     use tracing::instrument::WithSubscriber;
 
     #[test]
+    fn quota_and_auth_types_never_retry_even_with_high_demand_text() {
+        for kind in [
+            "usage_limit_reached",
+            "authentication_error",
+            "permission_error",
+        ] {
+            let rule = serde_json::from_value(json!({
+                "bad_request_types":[kind],
+                "capacity_codes":["server_is_overloaded"],
+                "rate_limit_codes":["rate_limit_exceeded"]
+            }))
+            .unwrap();
+            let body = json!({"error":{"type":kind,"message":"high demand"}});
+            for policy in [RetryPolicy::Legacy, RetryPolicy::Signed(Some(&rule))] {
+                assert!(!transient_error(&body, policy), "{kind}");
+            }
+        }
+    }
+
+    #[test]
     fn signed_bad_request_needs_an_exact_type_and_an_error_only_document() {
         let rule = serde_json::from_value(json!({
             "bad_request_types":["temporarily_unavailable"],

@@ -29,9 +29,10 @@ impl RetryRefusal {
             || !valid(&self.bad_request_types)
             || !valid(&self.capacity_codes)
             || !valid(&self.rate_limit_codes)
-            || self.bad_request_types.iter().any(|kind| {
-                SafeReason::from_code(kind).is_some_and(|r| r != SafeReason::ServerOverloaded)
-            })
+            || self
+                .bad_request_types
+                .iter()
+                .any(|kind| !transient_type(kind))
             || self
                 .capacity_codes
                 .iter()
@@ -46,6 +47,21 @@ impl RetryRefusal {
 
 fn rate_limit(code: &str) -> bool {
     code == "rate_limit_error" || SafeReason::from_code(code) == Some(SafeReason::RateLimited)
+}
+
+// A package may narrow the host's pre-execution vocabulary, never promote
+// unknown types (including provider-specific auth and quota failures).
+fn transient_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "server_error"
+            | "internal_error"
+            | "temporarily_unavailable"
+            | "service_unavailable"
+            | "overloaded_error"
+            | "high_demand"
+            | "high_demand_error"
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -78,23 +94,19 @@ impl RetryPolicy<'_> {
     pub(crate) fn transient(self, kind: &str, message: Option<&str>) -> bool {
         match self {
             Self::Signed(rule) => {
-                SafeReason::from_supplier(None, message).is_none()
+                transient_type(kind)
+                    && SafeReason::from_supplier(None, message).is_none()
                     && rule.is_some_and(|r| r.bad_request_types.iter().any(|v| v == kind))
             }
             Self::Legacy => {
-                matches!(
-                    kind,
-                    "server_error"
-                        | "internal_error"
-                        | "temporarily_unavailable"
-                        | "service_unavailable"
-                        | "overloaded_error"
-                        | "high_demand"
-                        | "high_demand_error"
-                ) || message.is_some_and(|message| {
-                    let lower = message.to_ascii_lowercase();
-                    lower.contains("high demand") || lower.contains("high-demand")
-                })
+                transient_type(kind)
+                    || (!matches!(
+                        kind,
+                        "usage_limit_reached" | "authentication_error" | "permission_error"
+                    ) && message.is_some_and(|message| {
+                        let lower = message.to_ascii_lowercase();
+                        lower.contains("high demand") || lower.contains("high-demand")
+                    }))
             }
         }
     }

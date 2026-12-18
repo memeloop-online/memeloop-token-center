@@ -1056,6 +1056,13 @@ mod tests {
         });
         for (field, value) in [
             ("bad_request_types", json!(["invalid_api_key"])),
+            ("bad_request_types", json!(["usage_limit_reached"])),
+            ("bad_request_types", json!(["authentication_error"])),
+            ("bad_request_types", json!(["permission_error"])),
+            (
+                "bad_request_types",
+                json!(["server_error", "unknown_error"]),
+            ),
             ("capacity_codes", json!(["insufficient_quota"])),
             ("rate_limit_codes", json!(["rate_limited", "rate_limited"])),
         ] {
