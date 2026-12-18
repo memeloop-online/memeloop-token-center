@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { chromium } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 import { fixtureAssets } from './support/fixture-assets.js';
 import { metricArea } from '../src/operator/analyticsPresentation.js';
 import { dataThemes } from '../src/design-system/dataTheme.js';
