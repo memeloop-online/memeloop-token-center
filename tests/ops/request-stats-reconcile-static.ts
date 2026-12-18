@@ -115,8 +115,24 @@ test("driver and day rebuild SQL retain reconciliation safety markers", () => {
     "'generation'",
     "INSERT INTO usage_analysis_hourly",
     "INSERT INTO usage_analysis_daily",
-    "FROM usage_analysis_hourly h",
+    "FROM mtc_hourly h",
   ]) assert.ok(sqlSource.includes(marker), `missing observability rebuild marker: ${marker}`);
+  const phases = [
+    "CALL pg_temp.mtc_rollup_day(false)",
+    "SELECT pg_advisory_xact_lock",
+    "LOCK TABLE request_stats_facts",
+    "CALL pg_temp.mtc_repair_day()",
+    "INSERT INTO mtc_dirty",
+    "CALL pg_temp.mtc_rollup_day(true)",
+    "DELETE FROM request_daily_aggregates",
+    "COMMIT;",
+  ];
+  let previous = -1;
+  for (const phase of phases) {
+    const current = sqlSource.indexOf(phase);
+    assert.ok(current > previous, `missing or out-of-order rebuild phase: ${phase}`);
+    previous = current;
+  }
 
   const pruneSource = driverSource.slice(driverSource.indexOf("function pruneApply"));
   const exclusiveStatsLock = pruneSource.indexOf("SELECT pg_advisory_xact_lock");

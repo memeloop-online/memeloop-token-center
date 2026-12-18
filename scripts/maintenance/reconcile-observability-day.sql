@@ -3,17 +3,6 @@
 BEGIN;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = '5s';
-SELECT pg_advisory_xact_lock(
-  hashtextextended('memeloop-token-center:request-stats', 734627102948314)
-);
-
--- Prevent a request or generation settlement from committing between the source
--- snapshot and rollup replacement. The short lock timeout makes live traffic
--- win over maintenance contention: operators can retry the completed day later.
-LOCK TABLE request_stats_facts, request_daily_aggregates,
-           generation_stats_facts, generation_daily_aggregates,
-           usage_analysis_hourly, usage_analysis_daily
-  IN SHARE ROW EXCLUSIVE MODE;
 
 CREATE TEMP TABLE mtc_reconcile_day_bounds ON COMMIT DROP AS
 SELECT (extract(epoch FROM (:'day'::date::timestamp AT TIME ZONE 'UTC')) * 1000)::bigint AS start_ms,
@@ -28,6 +17,9 @@ SELECT true
   FROM mtc_reconcile_day_bounds
  WHERE end_ms > (extract(epoch FROM (CURRENT_DATE::timestamp AT TIME ZONE 'UTC')) * 1000)::bigint;
 
+-- Repair only after fencing writers. Keep the guards in this procedure so
+-- they see a new READ COMMITTED snapshot after any wait for the gate.
+CREATE PROCEDURE pg_temp.mtc_repair_day() LANGUAGE SQL AS $repair$
 INSERT INTO mtc_reconcile_completed_day_guard (invalid)
 SELECT true FROM mtc_reconcile_day_bounds b
  WHERE EXISTS (SELECT 1 FROM observability_prune_boundaries p
@@ -117,11 +109,24 @@ DELETE FROM request_stats_facts f
         AND r.status_code IS NOT NULL
    );
 
-DELETE FROM request_daily_aggregates a
- USING mtc_reconcile_day_bounds b
- WHERE a.day_bucket = b.day_bucket;
+$repair$;
 
-INSERT INTO request_daily_aggregates (
+-- No persistent rows or writer locks during preparation. Separate snapshots
+-- are safe: both inputs are compared against the fenced state before publish.
+CREATE TEMP TABLE mtc_requests ON COMMIT DROP AS
+SELECT f.* FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+ WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
+CREATE TEMP TABLE mtc_generations ON COMMIT DROP AS
+SELECT f.* FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+ WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
+CREATE TEMP TABLE mtc_dirty (tenant_id text PRIMARY KEY) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_request_daily (LIKE request_daily_aggregates INCLUDING DEFAULTS) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_generation_daily (LIKE generation_daily_aggregates INCLUDING DEFAULTS) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_hourly (LIKE usage_analysis_hourly INCLUDING DEFAULTS) ON COMMIT DROP;
+CREATE TEMP TABLE mtc_daily (LIKE usage_analysis_daily INCLUDING DEFAULTS) ON COMMIT DROP;
+
+CREATE PROCEDURE pg_temp.mtc_rollup_day(replay boolean) LANGUAGE SQL AS $rollup$
+INSERT INTO mtc_request_daily (
   tenant_id, key_id, day_bucket, model, protocol, status_class, error_code,
   upstream_account_id, model_route_id, service_tier, currency, requests,
   input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, cache_eligible_requests, cache_unknown_requests, cache_reported_read_tokens, cache_reported_requests,
@@ -136,36 +141,27 @@ SELECT f.tenant_id, f.key_id, f.created_at / 86400000, f.model, f.protocol,
        SUM(CASE WHEN f.cache_known_read_tokens IS NOT NULL AND f.cache_known_input_tokens IS NOT NULL THEN 1 ELSE 0 END),
        SUM(CASE WHEN f.cache_known_read_tokens IS NOT NULL AND f.cache_known_input_tokens IS NOT NULL THEN 0 ELSE 1 END), COALESCE(SUM(f.cache_known_read_tokens), 0), SUM(CASE WHEN f.cache_known_read_tokens IS NOT NULL THEN 1 ELSE 0 END), COUNT(*),
        COALESCE(SUM(f.duration_ms), 0), COALESCE(SUM(f.cost_micros), 0)
-  FROM request_stats_facts f
+  FROM mtc_requests f
   CROSS JOIN mtc_reconcile_day_bounds b
  WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
  GROUP BY f.tenant_id, f.key_id, f.created_at / 86400000, f.model, f.protocol,
           f.status_class, f.error_code, f.upstream_account_id, f.model_route_id,
           f.service_tier, f.currency;
 
-DELETE FROM generation_daily_aggregates a
- USING mtc_reconcile_day_bounds b
- WHERE a.day_bucket = b.day_bucket;
-
-INSERT INTO generation_daily_aggregates (
+INSERT INTO mtc_generation_daily (
   tenant_id, key_id, day_bucket, model, status_class, error_code,
   upstream_account_id, requests, billed_units, cost_micros, currency
 )
 SELECT f.tenant_id, f.key_id, f.created_at / 86400000, f.model, f.status_class,
        f.error_code, f.upstream_account_id, COUNT(*),
        COALESCE(SUM(f.billed_units), 0), COALESCE(SUM(f.cost_micros), 0), f.currency
-  FROM generation_stats_facts f
+  FROM mtc_generations f
   CROSS JOIN mtc_reconcile_day_bounds b
  WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
  GROUP BY f.tenant_id, f.key_id, f.created_at / 86400000, f.model,
           f.status_class, f.error_code, f.upstream_account_id, f.currency;
 
-DELETE FROM usage_analysis_hourly a
- USING mtc_reconcile_day_bounds b
- WHERE a.hour_bucket >= b.start_ms / 3600000
-   AND a.hour_bucket < b.end_ms / 3600000;
-
-INSERT INTO usage_analysis_hourly (
+INSERT INTO mtc_hourly (
   tenant_id, key_id, hour_bucket, source_kind, model, protocol, status_class,
   error_code, upstream_account_id, model_route_id, service_tier, currency, requests,
   input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, generation_units,
@@ -203,7 +199,7 @@ SELECT f.tenant_id, f.key_id, f.created_at / 3600000,
        COALESCE(SUM(CASE WHEN f.duration_ms > 30000 AND f.duration_ms <= 60000 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN f.duration_ms > 60000 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(f.cost_micros), 0)
-  FROM request_stats_facts f
+  FROM mtc_requests f
   CROSS JOIN mtc_reconcile_day_bounds b
  WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
  GROUP BY f.tenant_id, f.key_id, f.created_at / 3600000, f.model,
@@ -217,7 +213,7 @@ SELECT f.tenant_id, f.key_id, f.created_at / 3600000,
           f.status_class, f.error_code, f.upstream_account_id, f.model_route_id,
           f.service_tier, f.currency;
 
-INSERT INTO usage_analysis_hourly (
+INSERT INTO mtc_hourly (
   tenant_id, key_id, hour_bucket, source_kind, model, protocol, status_class,
   error_code, upstream_account_id, model_route_id, service_tier, currency, requests,
   input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, generation_units,
@@ -243,18 +239,14 @@ SELECT f.tenant_id, f.key_id, f.created_at / 3600000, 'generation', f.model,
        COALESCE(SUM(CASE WHEN f.duration_ms > 30000 AND f.duration_ms <= 60000 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(CASE WHEN f.duration_ms > 60000 THEN 1 ELSE 0 END), 0),
        COALESCE(SUM(f.cost_micros), 0)
-  FROM generation_stats_facts f
+  FROM mtc_generations f
   CROSS JOIN mtc_reconcile_day_bounds b
  WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
  GROUP BY f.tenant_id, f.key_id, f.created_at / 3600000, f.model,
           f.status_class, f.error_code, f.upstream_account_id, f.currency;
 
-DELETE FROM usage_analysis_daily a
- USING mtc_reconcile_day_bounds b
- WHERE a.day_bucket = b.day_bucket;
-
 -- Daily usage is derived only from the bounded hourly rollup.
-INSERT INTO usage_analysis_daily (
+INSERT INTO mtc_daily (
   tenant_id, key_id, day_bucket, source_kind, model, protocol, status_class,
   error_code, upstream_account_id, model_route_id, service_tier, currency, requests,
   input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, generation_units,
@@ -276,14 +268,80 @@ SELECT h.tenant_id, h.key_id, h.hour_bucket / 24, h.source_kind, h.model, h.prot
        COALESCE(SUM(h.duration_bucket_7), 0), COALESCE(SUM(h.duration_bucket_8), 0),
        COALESCE(SUM(h.duration_bucket_9), 0), COALESCE(SUM(h.duration_bucket_10), 0),
        COALESCE(SUM(h.duration_bucket_11), 0), COALESCE(SUM(h.cost_micros), 0)
-  FROM usage_analysis_hourly h
+  FROM mtc_hourly h
   CROSS JOIN mtc_reconcile_day_bounds b
  WHERE h.hour_bucket >= b.start_ms / 3600000
    AND h.hour_bucket < b.end_ms / 3600000
+   AND (NOT replay OR h.tenant_id IN (SELECT tenant_id FROM mtc_dirty))
  GROUP BY h.tenant_id, h.key_id, h.hour_bucket / 24, h.source_kind, h.model,
           h.protocol, h.status_class, h.error_code, h.upstream_account_id,
           h.model_route_id, h.service_tier, h.currency;
 
+$rollup$;
+CALL pg_temp.mtc_rollup_day(false);
+
+SELECT pg_advisory_xact_lock(
+  hashtextextended('memeloop-token-center:request-stats', 734627102948314)
+);
+LOCK TABLE request_stats_facts, request_daily_aggregates,
+           generation_stats_facts, generation_daily_aggregates,
+           usage_analysis_hourly, usage_analysis_daily
+  IN SHARE ROW EXCLUSIVE MODE;
+CALL pg_temp.mtc_repair_day();
+
+-- Compare complete rows, not timestamps or allocation order. A late commit,
+-- deletion or repair invalidates its tenant. Joining on tenant as well as
+-- identity marks both sides of a tenant move, including the last deleted row.
+INSERT INTO mtc_dirty
+SELECT COALESCE(s.tenant_id, l.tenant_id)
+  FROM mtc_requests s FULL JOIN (
+    SELECT f.* FROM request_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+     WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
+  ) l USING (tenant_id, request_id)
+ WHERE s.* IS DISTINCT FROM l.*
+UNION
+SELECT COALESCE(s.tenant_id, l.tenant_id)
+  FROM mtc_generations s FULL JOIN (
+    SELECT f.* FROM generation_stats_facts f CROSS JOIN mtc_reconcile_day_bounds b
+     WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms
+  ) l USING (tenant_id, job_id)
+ WHERE s.* IS DISTINCT FROM l.*;
+
+DO $replay$
+BEGIN
+  IF EXISTS (SELECT FROM mtc_dirty) THEN
+    DELETE FROM mtc_request_daily USING mtc_dirty d WHERE mtc_request_daily.tenant_id = d.tenant_id;
+    DELETE FROM mtc_generation_daily USING mtc_dirty d WHERE mtc_generation_daily.tenant_id = d.tenant_id;
+    DELETE FROM mtc_hourly USING mtc_dirty d WHERE mtc_hourly.tenant_id = d.tenant_id;
+    DELETE FROM mtc_daily USING mtc_dirty d WHERE mtc_daily.tenant_id = d.tenant_id;
+    TRUNCATE mtc_requests, mtc_generations;
+    INSERT INTO mtc_requests
+    SELECT f.* FROM request_stats_facts f JOIN mtc_dirty USING (tenant_id)
+     CROSS JOIN mtc_reconcile_day_bounds b
+     WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
+    INSERT INTO mtc_generations
+    SELECT f.* FROM generation_stats_facts f JOIN mtc_dirty USING (tenant_id)
+     CROSS JOIN mtc_reconcile_day_bounds b
+     WHERE f.created_at >= b.start_ms AND f.created_at < b.end_ms;
+    CALL pg_temp.mtc_rollup_day(true);
+  END IF;
+END;
+$replay$;
+
+DELETE FROM request_daily_aggregates a USING mtc_reconcile_day_bounds b
+ WHERE a.day_bucket = b.day_bucket;
+INSERT INTO request_daily_aggregates SELECT * FROM mtc_request_daily;
+DELETE FROM generation_daily_aggregates a USING mtc_reconcile_day_bounds b
+ WHERE a.day_bucket = b.day_bucket;
+INSERT INTO generation_daily_aggregates SELECT * FROM mtc_generation_daily;
+DELETE FROM usage_analysis_hourly a USING mtc_reconcile_day_bounds b
+ WHERE a.hour_bucket >= b.start_ms / 3600000 AND a.hour_bucket < b.end_ms / 3600000;
+INSERT INTO usage_analysis_hourly SELECT * FROM mtc_hourly;
+DELETE FROM usage_analysis_daily a USING mtc_reconcile_day_bounds b
+ WHERE a.day_bucket = b.day_bucket;
+INSERT INTO usage_analysis_daily SELECT * FROM mtc_daily;
+DROP PROCEDURE pg_temp.mtc_rollup_day(boolean);
+DROP PROCEDURE pg_temp.mtc_repair_day();
 COMMIT;
 
 ANALYZE request_stats_facts;
