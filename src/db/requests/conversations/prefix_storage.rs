@@ -54,6 +54,10 @@ fn invalid_path() -> AppError {
 }
 
 impl PrefixPaths {
+    pub(crate) fn atom_hashes(&self) -> impl Iterator<Item = &String> {
+        self.nodes.values().map(|node| &node.atom)
+    }
+
     #[cfg(test)]
     pub(super) fn node_count(&self) -> usize {
         self.nodes.len()
