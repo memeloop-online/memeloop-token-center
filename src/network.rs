@@ -76,7 +76,7 @@ pub async fn client_for_url(
     let port = url.port_or_known_default().ok_or_else(|| {
         AppError::BadRequest("outbound URL must use a known or explicit port".into())
     })?;
-    let addresses = resolve_once(host_name, port).await?;
+    let addresses = resolve_target(host_name, port, scope).await?;
     let test_loopback = allow_test_loopback
         && loopback_name
         && addresses.iter().all(|address| address.ip().is_loopback());
@@ -645,7 +645,7 @@ async fn validated_endpoint(
         })?;
     let (host_name, addresses, loopback_name) = match host {
         Host::Domain(name) => {
-            let values = resolve_once(name, port).await?;
+            let values = resolve_target(name, port, scope).await?;
             (Some(name.to_owned()), values, is_loopback_name(name))
         }
         Host::Ipv4(address) => (
@@ -840,7 +840,27 @@ pub(crate) fn preparation_failure_category(error: &AppError) -> &'static str {
     }
 }
 
-async fn resolve_once(host: &str, port: u16) -> Result<Vec<SocketAddr>, AppError> {
+fn public_dns_name(host: &str, scope: OutboundScope) -> Option<String> {
+    (scope == OutboundScope::Public
+        && host.contains('.')
+        && !host.ends_with('.')
+        && !is_loopback_name(host))
+    .then(|| format!("{host}."))
+}
+
+async fn resolve_target(
+    host: &str,
+    port: u16,
+    scope: OutboundScope,
+) -> Result<Vec<SocketAddr>, AppError> {
+    // Skip the pod search list for public DNS. Use the original spelling for
+    // local overrides if lookup failed, never after receiving an address.
+    if let Some(absolute) = public_dns_name(host, scope)
+        && let Ok(addresses) =
+            resolve_lookup(tokio::net::lookup_host((absolute.as_str(), port))).await
+    {
+        return Ok(addresses);
+    }
     resolve_lookup(tokio::net::lookup_host((host, port))).await
 }
 
@@ -1020,6 +1040,18 @@ mod tests {
         assert!(
             validate_transport_security("http", &addresses, OutboundScope::Public, false).is_err()
         );
+    }
+
+    #[test]
+    fn public_dns_bypasses_search_suffixes_without_changing_private_service_names() {
+        use OutboundScope::{Private, Public};
+        assert_eq!(
+            public_dns_name("api.example.org", Public).as_deref(),
+            Some("api.example.org.")
+        );
+        assert_eq!(public_dns_name("api.example.org.", Public), None);
+        assert_eq!(public_dns_name("service.namespace", Private), None);
+        assert_eq!(public_dns_name("localhost", Public), None);
     }
 
     #[tokio::test(start_paused = true)]
