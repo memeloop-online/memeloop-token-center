@@ -501,6 +501,16 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
     let pressure = fixture.state.proxy_memory_budget.reservation();
     let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
     assert!(pressure.try_grow(limit - used, 1));
+    // A rejected create must not block the following cancellation or become
+    // a new active turn after the current one is cancelled.
+    client
+        .send(Message::Text(
+            json!({"type":"response.create","model":fixture.model,"input":"over budget"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
     client
         .send(Message::Text(
             json!({"type":"response.cancel"}).to_string().into(),
@@ -508,6 +518,7 @@ async fn websocket_warmup_invalid_control_and_cancel_do_not_replay() {
         .await
         .unwrap();
     for code in [
+        "proxy_memory_json",
         "response_cancelled",
         "previous_response_not_found",
         "previous_response_not_found",

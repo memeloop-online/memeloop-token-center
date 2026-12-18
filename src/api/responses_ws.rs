@@ -57,7 +57,6 @@ struct Create {
 struct Inbox {
     reader: SplitStream<WebSocket>,
     pending: VecDeque<Create>,
-    deferred: Option<Message>,
 }
 
 pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap) {
@@ -65,7 +64,6 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
     let mut inbox = Inbox {
         reader,
         pending: VecDeque::new(),
-        deferred: None,
     };
     let session = Session::default();
     loop {
@@ -73,14 +71,8 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
             if let Some(create) = inbox.pending.pop_front() {
                 break create;
             }
-            let frame = match inbox.deferred.take() {
-                Some(frame) => frame,
-                None => {
-                    let Some(Ok(frame)) = inbox.reader.next().await else {
-                        return;
-                    };
-                    frame
-                }
+            let Some(Ok(frame)) = inbox.reader.next().await else {
+                return;
             };
             if handle_frame(&state, &mut writer, &mut inbox, frame, false)
                 .await
@@ -132,12 +124,8 @@ async fn handle_frame(
                         error(writer, 409, "response_cancelled").await?;
                         return Ok(true);
                     }
-                    // Keep the already-read, transport-limited frame intact.
-                    // Retry admission only after earlier turns release their permits.
-                    inbox.deferred = Some(Message::Text(text));
-                } else {
-                    error(writer, 503, "proxy_memory_json").await?;
                 }
+                error(writer, 503, "proxy_memory_json").await?;
                 return Ok(false);
             }
             match parse_unique_json(text.as_bytes()) {
@@ -170,11 +158,6 @@ async fn with_controls<F: std::future::Future>(
 ) -> Result<Option<F::Output>, ()> {
     tokio::pin!(future);
     loop {
-        // Stop reading ahead under memory pressure. The socket buffers later
-        // frames until dispatch drains the queue; no create is retried.
-        if inbox.deferred.is_some() {
-            return Ok(Some(future.await));
-        }
         tokio::select! {
             biased;
             result = &mut future => return Ok(Some(result)),
