@@ -78,7 +78,8 @@ impl RetryPolicy<'_> {
     pub(crate) fn transient(self, kind: &str, message: Option<&str>) -> bool {
         match self {
             Self::Signed(rule) => {
-                rule.is_some_and(|r| r.bad_request_types.iter().any(|v| v == kind))
+                SafeReason::from_supplier(None, message).is_none()
+                    && rule.is_some_and(|r| r.bad_request_types.iter().any(|v| v == kind))
             }
             Self::Legacy => {
                 matches!(

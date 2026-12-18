@@ -251,6 +251,7 @@ pub(super) async fn send_proxy_route(
                     response,
                     request_id,
                     policy,
+                    super::signed_forward_revision_is_current(state, &route.route),
                     |response| {
                         if let Some(identity) = archive_identity {
                             drop(response.with_original_archive_capture(state, identity));
@@ -260,9 +261,6 @@ pub(super) async fn send_proxy_route(
                 .await;
                 observe_bad_request_disposition(&state.metrics, disposition);
                 if recovery.can_claim(within_attempt_budget)
-                    && (!policy.signed()
-                        || disposition != codex_transport::BadRequestDisposition::DefiniteTransient
-                        || super::signed_forward_revision_is_current(state, &route.route).await)
                     && matches!(
                         retry.after_bad_request(disposition),
                         AttemptControl::RetrySameAccount

@@ -100,15 +100,13 @@ impl DeferredReplay {
         let retry = tokio::select! {
             biased;
             _ = sender.closed() => false,
-            retry = recovery.wait_and_claim(true, retry_at) => retry,
+            retry = async {
+                recovery.wait_and_claim(true, retry_at).await
+                    && (!policy.signed()
+                        || super::super::signed_forward_revision_is_current(state, &self.route.route).await)
+            } => retry,
         };
-        if !retry
-            || sender.is_closed()
-            || (policy.signed()
-                && !super::super::signed_forward_revision_is_current(state, &self.route.route)
-                    .await)
-            || sender.is_closed()
-        {
+        if !retry || sender.is_closed() {
             return response;
         }
         let mut context = self.context;
