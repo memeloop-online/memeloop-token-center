@@ -8,6 +8,7 @@ import type { DogfoodWorld } from '../support/world.js';
 import { assertWindowedRequestCount } from '../support/windowed-table.js';
 import { setAppPreference, openAppRoute } from './app-route.support.js';
 import { openIndividualAuthorization } from './form-disclosure.support.js';
+import { withCredentialListRead } from './dogfood.support.js';
 
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
 When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
@@ -157,8 +158,10 @@ Then('请求列表的完整筛选和错误下钻均可用', async function (this
   // The alias value editor is the shared credential combobox named by the
   // field itself; free typed text commits on blur, keeping contains semantics.
   const keyAliasValue = keyAlias.getByLabel('客户端凭据', { exact: true });
-  await keyAliasValue.fill('Browser');
-  await keyAliasValue.blur();
+  // Opening, typing and committing on blur each replace the picker's read.
+  await withCredentialListRead(page, () => keyAliasValue.click());
+  await withCredentialListRead(page, () => keyAliasValue.fill('Browser'), { search: 'Browser' });
+  await withCredentialListRead(page, () => keyAliasValue.blur());
   await assertValue(keyAliasValue, 'Browser');
   const principal = await addTypedFilterCondition(dialog, 'principal');
   await principal.getByLabel('操作符').selectOption('contains');
