@@ -42,10 +42,10 @@ export async function releaseSessionFixture(): Promise<number> {
   return released;
 }
 
-export async function waitForPendingSessionRequests(expected: number): Promise<void> {
+export async function waitForPendingSessionRequests(expected: number, signal: AbortSignal): Promise<void> {
   const response = await fetch(
     `http://127.0.0.1:${mockPort}/__e2e/session-fixture/pending?expected=${expected}`,
-    { signal: AbortSignal.timeout(5_000) },
+    { signal },
   );
   assert.equal(response.status, 200, 'session fixture pending endpoint must be available');
   const { pending } = await response.json() as { pending: number };
