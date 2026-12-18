@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { chromium } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
+import { openBrowserFixture } from './support/fixture-navigation.js';
 import { createServer } from 'vite';
 
 declare global {
@@ -21,15 +22,8 @@ async function nextPaint(page: import('playwright').Page) {
 }
 
 async function waitForFixture(page: import('playwright').Page, url: string) {
-  const deadline = Date.now() + 15_000;
-  const remaining = () => {
-    const milliseconds = deadline - Date.now();
-    if (milliseconds <= 0) throw new Error('upstream availability fixture did not become ready within 15 seconds');
-    return milliseconds;
-  };
-  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: remaining() });
-  await page.locator('[data-fixture-ready="upstream-availability"]').waitFor({ state: 'attached', timeout: remaining() });
-  await page.getByText('Recent availability', { exact: true }).first().waitFor({ state: 'visible', timeout: remaining() });
+  await openBrowserFixture(page, url, page.getByText('Recent availability', { exact: true }).first(),
+    page.locator('[data-fixture-ready="upstream-availability"]'));
 }
 
 async function retainFailureDiagnostics(page: import('playwright').Page) {

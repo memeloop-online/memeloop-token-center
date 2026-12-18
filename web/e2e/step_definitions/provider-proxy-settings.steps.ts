@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { editProviderAccount } from '../support/provider-account-navigation.js';
+import { editProviderAccount, manageProviderAccount } from '../support/provider-account-navigation.js';
 import { When } from '@cucumber/cucumber';
+import type { Locator } from 'playwright';
 import { requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
 import { connectOperator } from './dogfood.support.js';
@@ -21,7 +22,30 @@ When('管理员通过统一编辑工作区维护真实代理设置', async funct
   await connectOperator(this, 'light', seed.globalServiceCredential, 'visible');
   const page = this.requirePage();
   await openAppRoute(page, 'operator', 'providers');
-  await editProviderAccount(page, account.id);
+  const accountPath = `/internal/v1/upstreams/${account.id}`;
+  const proxyPath = `${accountPath}/transport-proxy`;
+  // Each workspace and credential generation owns fresh reads. Leaving it
+  // before the bodies arrive cancels both requests during React cleanup.
+  async function enterAccountView(action: () => Promise<unknown>) {
+    const reads = [proxyPath, `${accountPath}/models`].map(async path => {
+      const response = await page.waitForResponse(response =>
+        response.request().method() === 'GET' && new URL(response.url()).pathname === path);
+      assert.equal(response.status(), 200, `loading ${path}`);
+      assert.equal(await response.finished(), null, `reading ${path}`);
+    });
+    await Promise.all([...reads, action()]);
+  }
+  async function saveAndReload(path: string, button: Locator) {
+    await enterAccountView(async () => {
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).pathname === path && response.request().method() === 'PUT'),
+        button.click(),
+      ]);
+      assert.equal(saved.status(), 200, `saving ${path} with the current CAS revision`);
+    });
+  }
+  await enterAccountView(() => manageProviderAccount(page, account.id));
+  await enterAccountView(() => editProviderAccount(page, account.id));
   const workspace = page.locator('.provider-edit-workspace');
   const current = workspace.locator('.provider-proxy-value input');
   await current.waitFor();
@@ -39,18 +63,12 @@ When('管理员通过统一编辑工作区维护真实代理设置', async funct
   await proxy.fill(replacement);
   const outerSave = workspace.locator('.rjsf > button[type="submit"]');
   assert.equal(await outerSave.isEnabled(), false);
-  const proxyPath = `/internal/v1/upstreams/${account.id}/transport-proxy`;
-  const proxySaved = page.waitForResponse(response => new URL(response.url()).pathname === proxyPath && response.request().method() === 'PUT');
-  const proxyReloaded = page.waitForResponse(response => new URL(response.url()).pathname === proxyPath && response.request().method() === 'GET');
-  await workspace.getByRole('button', { name: '保存网络代理', exact: true }).click();
-  assert.equal((await proxySaved).status(), 200);
-  assert.equal((await proxyReloaded).status(), 200, 'the new credential generation reloads before leaving the proxy editor');
+  await saveAndReload(proxyPath, workspace.getByRole('button', { name: '保存网络代理', exact: true }));
   await workspace.getByRole('button', { name: '配置网络代理', exact: true }).waitFor();
   assert.equal(await workspace.locator('.provider-proxy-value input').inputValue(), replacement, 'the reloaded editor shows the saved proxy value');
   assert.equal(await name.inputValue(), 'Browser proxy settings renamed');
-  const providerSaved = page.waitForResponse(response => new URL(response.url()).pathname === `/internal/v1/upstreams/${account.id}` && response.request().method() === 'PUT');
-  await outerSave.click();
-  assert.equal((await providerSaved).status(), 200, 'outer save uses the updated CAS revision');
-  const saved = await requestJson<{ proxy_url: string }>(`/internal/v1/upstreams/${account.id}/transport-proxy?tenant_external_id=${encodeURIComponent(tenant)}`, { credential: seed.globalServiceCredential });
+  await saveAndReload(accountPath, outerSave);
+  await page.locator('.provider-detail-workspace').getByRole('heading', { name: 'Browser proxy settings renamed', exact: true }).waitFor();
+  const saved = await requestJson<{ proxy_url: string }>(`${proxyPath}?tenant_external_id=${encodeURIComponent(tenant)}`, { credential: seed.globalServiceCredential });
   assert.ok(saved.proxy_url === replacement, 'real Control storage contains the replacement proxy');
 });
