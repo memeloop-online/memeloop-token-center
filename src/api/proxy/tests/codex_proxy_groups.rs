@@ -86,7 +86,7 @@ async fn fixture_with_members(label: &str, members: &[&str]) -> CodexRouteFixtur
     fixture
 }
 
-async fn set_transport_policy(fixture: &CodexRouteFixture, policy: Value) {
+pub(super) async fn set_transport_policy(fixture: &CodexRouteFixture, policy: Value) {
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let mut config: Value = serde_json::from_str(
         &sqlx::query_scalar::<_, String>("SELECT config_json FROM upstream_accounts WHERE id = $1")

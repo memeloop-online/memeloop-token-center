@@ -111,6 +111,8 @@ pub(crate) struct TransportClass {
     pub connect: bool,
     pub timeout: bool,
     pub connection_reset: bool,
+    pub unreachable: bool,
+    pub interrupted: bool,
 }
 
 impl TransportClass {
@@ -138,6 +140,7 @@ impl TransportClass {
 }
 
 pub(crate) fn classify_transport(error: &reqwest::Error) -> TransportClass {
+    use std::io::ErrorKind;
     let mut class = TransportClass {
         proxy_connect: false,
         dns: false,
@@ -145,6 +148,8 @@ pub(crate) fn classify_transport(error: &reqwest::Error) -> TransportClass {
         connect: error.is_connect(),
         timeout: error.is_timeout(),
         connection_reset: false,
+        unreachable: false,
+        interrupted: false,
     };
     let mut source = std::error::Error::source(error);
     while let Some(current) = source {
@@ -162,13 +167,31 @@ pub(crate) fn classify_transport(error: &reqwest::Error) -> TransportClass {
         {
             class.dns = true;
         }
+        // reqwest wraps network failures in several kinds, including Decode.
+        if let Some(error) = current.downcast_ref::<hyper::Error>() {
+            class.interrupted |= error.is_incomplete_message()
+                || error.is_closed()
+                || error.is_canceled()
+                || error.is_timeout();
+        }
         if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
-            if io_error.kind() == std::io::ErrorKind::ConnectionReset {
-                class.connection_reset = true;
-            }
-            if io_error.kind() == std::io::ErrorKind::TimedOut {
-                class.timeout = true;
-            }
+            class.unreachable |= matches!(
+                io_error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::HostUnreachable
+                    | ErrorKind::NetworkUnreachable
+            );
+            class.connection_reset |= io_error.kind() == ErrorKind::ConnectionReset;
+            class.timeout |= io_error.kind() == ErrorKind::TimedOut;
+            class.interrupted |= matches!(
+                io_error.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::NotConnected
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::TimedOut
+            );
         }
         source = current.source();
     }

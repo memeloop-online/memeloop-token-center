@@ -41,6 +41,44 @@ pub(crate) struct RoutingQuotaWindow {
     pub exhausted: Option<bool>,
 }
 
+pub(crate) fn account_window_exhausted(id: &str, exhausted: Option<bool>) -> bool {
+    exhausted == Some(true)
+        && (id.starts_with("total:account:") || id.starts_with("calendar_month:account:"))
+}
+
+impl RoutingQuotaObservation {
+    pub(crate) fn account_exhausted(&self, now: i64) -> bool {
+        self.observed_at <= now
+            && self.valid_until > now
+            && self
+                .windows
+                .iter()
+                .all(|window| window.reset_at.is_none_or(|at| at > now))
+            && self
+                .windows
+                .iter()
+                .any(|window| account_window_exhausted(&window.id, window.exhausted))
+    }
+}
+
+/// Reorder only healthy slots. Keep every candidate as a fallback, including
+/// when every account is exhausted. This never changes admission or health.
+pub(crate) fn defer_exhausted<T>(rows: &mut [T], classify: impl Fn(&T) -> Option<bool>) {
+    let mut deferred = std::collections::VecDeque::new();
+    for index in 0..rows.len() {
+        match classify(&rows[index]) {
+            Some(true) => deferred.push_back(index),
+            Some(false) => {
+                if let Some(slot) = deferred.pop_front() {
+                    rows.swap(slot, index);
+                    deferred.push_back(index);
+                }
+            }
+            None => {}
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct QuotaWindowMetadata {
     pub upstream_account_id: Uuid,
@@ -322,29 +360,35 @@ async fn refresh_batch(state: &AppState, tick_at: i64) -> Result<(), AppError> {
     // Core Codex recovery must remain available even when an optional
     // application-plugin snapshot cannot be pinned. In that case only the
     // plugin-owned observation targets are skipped for this batch.
-    let (plugins, allocation_plugins) = match state.clone().pin_application_plugins().await {
-        Ok(pinned) => {
-            let plugins = pinned.plugins.quota_observation_plugin_ids();
-            let allocation = plugins
-                .iter()
-                .filter(|id| pinned.plugins.group_routing_uses_allocation_context(id))
-                .cloned()
-                .collect::<Vec<_>>();
-            (plugins, allocation)
-        }
-        Err(error) => {
-            tracing::warn!(
-                error_category = error.diagnostic_category(),
-                "quota observation plugin snapshot unavailable; continuing core Codex recovery"
-            );
-            (Vec::new(), Vec::new())
-        }
-    };
+    let (plugins, allocation_plugins, provider_bindings) =
+        match state.clone().pin_application_plugins().await {
+            Ok(pinned) => {
+                let plugins = pinned.plugins.quota_observation_plugin_ids();
+                let allocation = plugins
+                    .iter()
+                    .filter(|id| pinned.plugins.group_routing_uses_allocation_context(id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (
+                    plugins,
+                    allocation,
+                    pinned.providers.quota_window_bindings(),
+                )
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error_category = error.diagnostic_category(),
+                    "quota observation plugin snapshot unavailable; continuing core Codex recovery"
+                );
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        };
     let mut targets = state
         .db
         .quota_observation_targets(
             &plugins,
             &allocation_plugins,
+            &provider_bindings,
             crate::db::unix_millis(),
             state.config.quota_observation_batch_limit.into(),
         )
@@ -625,6 +669,25 @@ mod tests {
         let value = project(&account, &snapshot, 150).unwrap();
         assert_eq!(value.windows[0].remaining_fraction, None);
         assert_eq!(value.windows[0].exhausted, None);
+        for id in ["total:limit-1", "calendar_month:limit-2"] {
+            let mut extra = snapshot.windows[0].clone();
+            extra.id = id.into();
+            extra.period_seconds = None;
+            extra.remaining = Some(0.0);
+            extra.limit_reached = Some(true);
+            extra.reset_at = None;
+            snapshot.windows.push(extra);
+        }
+        let value = project(&account, &snapshot, 150).unwrap();
+        assert_eq!(value.windows.len(), 3);
+        assert!(
+            value.windows[1..]
+                .iter()
+                .all(|window| window.exhausted == Some(true)
+                    && window.remaining_fraction.is_none()
+                    && window.period_seconds.is_none()
+                    && window.reset_at.is_none())
+        );
         assert!(project(&account, &snapshot, 180).is_none());
         snapshot.error_code = Some("quota_transport_failed");
         assert!(project(&account, &snapshot, 150).is_none());

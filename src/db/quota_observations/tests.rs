@@ -105,7 +105,7 @@ async fn verify(config: Config) {
     .await
     .unwrap();
     let recovery_targets = db
-        .quota_observation_targets(&[], &[], 100, 4)
+        .quota_observation_targets(&[], &[], &[], 100, 4)
         .await
         .unwrap();
     assert_eq!(recovery_targets.len(), 1);
@@ -125,7 +125,7 @@ async fn verify(config: Config) {
         .bind(prior_attempt).bind(prior_attempt + 300_000)
         .execute(&db.pool).await.unwrap();
     assert!(
-        db.quota_observation_targets(&[], &[], prior_attempt + 1, 4)
+        db.quota_observation_targets(&[], &[], &[], prior_attempt + 1, 4)
             .await
             .unwrap()
             .is_empty(),
@@ -138,7 +138,7 @@ async fn verify(config: Config) {
         .await
         .unwrap();
     let renewed_recovery = db
-        .quota_observation_targets(&[], &[], prior_attempt + 3, 4)
+        .quota_observation_targets(&[], &[], &[], prior_attempt + 3, 4)
         .await
         .unwrap();
     assert_eq!(renewed_recovery.len(), 1);
@@ -146,11 +146,27 @@ async fn verify(config: Config) {
     assert_eq!(renewed_recovery[0].recovery_mark, prior_attempt + 2);
 
     // Fixture only: no credential is used and no supplier request is made.
-    sqlx::query("UPDATE upstream_accounts SET driver='kimi-oauth' WHERE id=$1")
+    sqlx::query("UPDATE upstream_accounts SET driver='kimi-oauth', config_json=$2 WHERE id=$1")
         .bind(account.id.to_string())
+        .bind(
+            json!({"base_url":"http://127.0.0.1:18081","network_scope":"private",
+            "provider_forward":{"package_id":"test-provider","package_digest":"test-digest"}})
+            .to_string(),
+        )
         .execute(&db.pool)
         .await
         .unwrap();
+    for (digest, expected) in [("test-digest", true), ("other-digest", false)] {
+        let bindings = [("kimi-oauth".into(), "test-provider".into(), digest.into())];
+        let targets = db
+            .quota_observation_targets(&[], &[], &bindings, 100, 4)
+            .await
+            .unwrap();
+        assert_eq!(
+            targets.iter().any(|target| target.account_id == account.id),
+            expected
+        );
+    }
     let group = Uuid::now_v7();
     let plugin_id = format!("quota-fixture-{group}");
     sqlx::query("INSERT INTO route_groups (id,tenant_id,name,normalized_name,created_at,updated_at,routing_strategy,routing_priority,strategy_version) VALUES ($1,$2,'quota','quota',1,1,$3,0,1)")
@@ -158,7 +174,7 @@ async fn verify(config: Config) {
     sqlx::query("INSERT INTO model_route_group_memberships (tenant_id,route_group_id,model_route_id,created_at) VALUES ($1,$2,$3,1)")
         .bind(auth.tenant_id.to_string()).bind(group.to_string()).bind(route.id.to_string()).execute(&db.pool).await.unwrap();
     let non_opted_in = db
-        .quota_observation_targets(&["not-enabled".into()], &[], 100, 4)
+        .quota_observation_targets(&["not-enabled".into()], &[], &[], 100, 4)
         .await
         .unwrap();
     assert_eq!(non_opted_in.len(), 1);
@@ -215,6 +231,7 @@ async fn verify(config: Config) {
         .quota_observation_targets(
             std::slice::from_ref(&plugin_id),
             std::slice::from_ref(&plugin_id),
+            &[],
             100,
             4,
         )
@@ -228,7 +245,7 @@ async fn verify(config: Config) {
             .allocation_history
     );
     let target = db
-        .quota_observation_targets(&[plugin_id], &[], 100, 4)
+        .quota_observation_targets(&[plugin_id], &[], &[], 100, 4)
         .await
         .unwrap()
         .into_iter()
@@ -472,7 +489,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .bind(account.id.to_string()).bind(account.credential_generation).bind(account.updated_at)
         .bind(now + 86_400_000).bind(started_at - 1).execute(&db.pool).await.unwrap();
     let target = db
-        .quota_observation_targets(&[], &[], now, 100)
+        .quota_observation_targets(&[], &[], &[], now, 100)
         .await
         .unwrap()
         .into_iter()

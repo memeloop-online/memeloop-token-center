@@ -9,6 +9,64 @@ use crate::{
 };
 use std::fs;
 
+#[tokio::test]
+async fn native_routes_defer_only_current_account_wide_exhaustion() {
+    let fixture = resilient_route_fixture(
+        "account-total",
+        &[
+            ("http://127.0.0.1:18080".into(), 0),
+            ("http://127.0.0.1:18081".into(), 10),
+        ],
+    )
+    .await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    let account = fixture.accounts[0];
+    let row = sqlx::query("SELECT tenant_id,credential_generation,updated_at,driver FROM upstream_accounts WHERE id=$1")
+        .bind(account.to_string()).fetch_one(&pool).await.unwrap();
+    let tenant = Uuid::parse_str(&row.get::<String, _>("tenant_id")).unwrap();
+    let revision = row.get::<i64, _>("updated_at");
+    let generation = row.get::<i64, _>("credential_generation");
+    let now = unix_millis();
+    for (id, delta, reset_at, expected) in [
+        ("total:account:summary", 0, now + 60_000, 1),
+        ("calendar_month:account:limit-0", 0, now + 60_000, 1),
+        ("total:limit-0", 0, now + 60_000, 0),
+        ("total:account:summary", 1, now + 60_000, 0),
+        ("total:account:summary", 0, now, 0),
+    ] {
+        let observation = json!({
+            "account_id":account, "generation":generation + delta, "config_revision":revision,
+            "provider":row.get::<String,_>("driver"), "observed_at":now, "valid_until":now+60_000,
+            "windows":[{"id":id,"period_seconds":null,"reset_at":reset_at,
+                "reset_is_estimated":false,"remaining_fraction":null,"exhausted":true}]
+        });
+        sqlx::query("INSERT INTO upstream_quota_observations (upstream_account_id,tenant_id,credential_generation,config_revision,observation_json,valid_until,observed_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(upstream_account_id) DO UPDATE SET observation_json=excluded.observation_json")
+            .bind(account.to_string()).bind(tenant.to_string()).bind(generation).bind(revision)
+            .bind(observation.to_string()).bind(now+60_000).bind(now).execute(&pool).await.unwrap();
+        let candidates = fixture
+            .state
+            .db
+            .list_authorized_upstream_candidates_with_hint(
+                fixture.key_id,
+                tenant,
+                &fixture.model,
+                "openai",
+                crate::db::RouteSelectionOptions {
+                    request_endpoint: None,
+                    upstream_account_hint: Some(account),
+                    avoid_route_account: None,
+                    selection_seed: Uuid::nil(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].account_id, fixture.accounts[expected], "{id}");
+    }
+    pool.close().await;
+}
+
 fn quota_plugin(fixture: &ResilientRouteFixture) -> PluginRuntime {
     let source = std::path::PathBuf::from(
         std::env::var("MTC_SOONEST_RESET_PACKAGE").expect("real guest package required"),
