@@ -3279,6 +3279,7 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             None => None,
         };
         if fact_inserted && project_aggregates {
+            super::metered_usage_write::daily::apply(tx, &request_id).await?;
             super::super::session_rollup::add_request_fact_to_session_rollup_with_stats_gate_held(
                 tx,
                 &request_id,
@@ -3319,7 +3320,6 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
                     .execute(&mut **tx)
                     .await?;
             }
-            super::metered_usage_write::daily::apply(tx, &request_id, None).await?;
         }
         if defer_finished_event {
             use crate::db::history_immutable_outbox::{

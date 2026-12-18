@@ -3,7 +3,9 @@ use std::sync::LazyLock;
 
 // Both the append fast path and a locked pre-revision snapshot use this
 // projection. A reported zero and a missing cache measurement are distinct.
-const CONTRIBUTION: &str = r#"
+fn contribution(source: &str) -> String {
+    format!(
+        r#"
     SELECT tenant_id, key_id, created_at / 86400000 AS day_bucket, model, protocol,
            status_class, error_code, upstream_account_id, model_route_id, service_tier, currency,
            CAST(1 AS BIGINT) AS requests,
@@ -18,13 +20,14 @@ const CONTRIBUTION: &str = r#"
            CAST(CASE WHEN cache_known_read_tokens IS NULL THEN 0 ELSE 1 END AS BIGINT) AS cache_reported_requests,
            CAST(1 AS BIGINT) AS duration_count, duration_ms AS duration_sum_ms
       FROM (SELECT *, cache_known_read_tokens IS NOT NULL AND cache_known_input_tokens IS NOT NULL AS eligible
-              FROM request_stats_facts WHERE request_id = $1) AS fact"#;
+              FROM {source} WHERE request_id = $1) AS fact"#
+    )
+}
 
-pub(in crate::db::requests) async fn snapshot(
-    tx: &mut Transaction<'_, Any>,
-    request_id: &str,
-) -> Result<AnyRow, AppError> {
-    Ok(sqlx::query(CONTRIBUTION)
+static CONTRIBUTION: LazyLock<String> = LazyLock::new(|| contribution("request_stats_facts"));
+
+async fn snapshot(tx: &mut Transaction<'_, Any>, request_id: &str) -> Result<AnyRow, AppError> {
+    Ok(sqlx::query(sqlx::AssertSqlSafe(CONTRIBUTION.as_str()))
         .bind(request_id)
         .fetch_one(&mut **tx)
         .await?)
@@ -34,6 +37,7 @@ struct Bucket {
     dimensions: &'static [&'static str],
     measures: &'static [&'static str],
     append: String,
+    insert_snapshot: String,
     adjust: String,
 }
 
@@ -46,6 +50,10 @@ impl Bucket {
     ) -> Self {
         let key = dimensions.join(", ");
         let columns = format!("{key}, {}", measures.join(", "));
+        let values = (1..=dimensions.len() + measures.len())
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut additions = Vec::new();
         let mut adjustments = Vec::new();
         for (index, &measure) in measures.iter().enumerate() {
@@ -66,10 +74,16 @@ impl Bucket {
         Self {
             dimensions,
             measures,
+            insert_snapshot: format!(
+                "INSERT INTO {table} ({columns}) VALUES ({values})
+                 ON CONFLICT ({key}) DO UPDATE SET {}",
+                additions.join(", ")
+            ),
             append: format!(
                 "INSERT INTO {table} ({columns})
-                 SELECT {columns} FROM ({CONTRIBUTION}) AS contribution WHERE TRUE
+                 SELECT {columns} FROM ({}) AS contribution WHERE TRUE
                  ON CONFLICT ({key}) DO UPDATE SET {}",
+                CONTRIBUTION.as_str(),
                 additions.join(", ")
             ),
             adjust: format!(
@@ -91,10 +105,28 @@ impl Bucket {
         require_one(result.rows_affected())
     }
 
+    async fn insert_snapshot(
+        &'static self,
+        tx: &mut Transaction<'_, Any>,
+        new: &AnyRow,
+    ) -> Result<(), AppError> {
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(self.insert_snapshot.as_str()));
+        for &column in self.dimensions {
+            query = if column == "day_bucket" {
+                query.bind(new.try_get::<i64, _>(column)?)
+            } else {
+                query.bind(new.try_get::<String, _>(column)?)
+            };
+        }
+        for &column in self.measures {
+            query = query.bind(new.try_get::<i64, _>(column)?);
+        }
+        require_one(query.execute(&mut **tx).await?.rows_affected())
+    }
+
     async fn revise(
         &'static self,
         tx: &mut Transaction<'_, Any>,
-        id: &str,
         old: &AnyRow,
         new: &AnyRow,
     ) -> Result<(), AppError> {
@@ -114,7 +146,7 @@ impl Bucket {
         // moves. Negative deltas must UPDATE, not INSERT ... ON CONFLICT:
         // non-negative cache checks apply to the proposed insert first.
         if order == Ordering::Greater {
-            self.append(tx, id).await?;
+            self.insert_snapshot(tx, new).await?;
         }
         let mut update = sqlx::query(sqlx::AssertSqlSafe(self.adjust.as_str()));
         for &column in self.measures {
@@ -137,7 +169,7 @@ impl Bucket {
         }
         require_one(update.execute(&mut **tx).await?.rows_affected())?;
         if order == Ordering::Less {
-            self.append(tx, id).await?;
+            self.insert_snapshot(tx, new).await?;
         }
         Ok(())
     }
@@ -152,9 +184,20 @@ fn require_one(rows: u64) -> Result<(), AppError> {
     Ok(())
 }
 
-// Always write the narrower contention domain first and the hottest key last.
+// Rolling upgrades must preserve usage -> request -> session -> analysis.
 static BUCKETS: LazyLock<[Bucket; 2]> = LazyLock::new(|| {
     [
+        Bucket::new(
+            "usage_daily_aggregates",
+            &[
+                "key_id",
+                "day_bucket",
+                "model",
+                "status_class",
+                "error_code",
+            ],
+            &["requests", "input_tokens", "output_tokens", "cost_micros"],
+        ),
         Bucket::new(
             "request_daily_aggregates",
             &[
@@ -187,34 +230,45 @@ static BUCKETS: LazyLock<[Bucket; 2]> = LazyLock::new(|| {
                 "duration_sum_ms",
             ],
         ),
-        Bucket::new(
-            "usage_daily_aggregates",
-            &[
-                "key_id",
-                "day_bucket",
-                "model",
-                "status_class",
-                "error_code",
-            ],
-            &["requests", "input_tokens", "output_tokens", "cost_micros"],
-        ),
     ]
 });
 
 pub(in crate::db::requests) async fn apply(
     tx: &mut Transaction<'_, Any>,
     id: &str,
-    previous: Option<&AnyRow>,
 ) -> Result<(), AppError> {
-    if let Some(old) = previous {
-        let new = snapshot(tx, id).await?;
-        for bucket in BUCKETS.iter() {
-            bucket.revise(tx, id, old, &new).await?;
-        }
-    } else {
-        for bucket in BUCKETS.iter() {
-            bucket.append(tx, id).await?;
-        }
+    for bucket in BUCKETS.iter() {
+        bucket.append(tx, id).await?;
+    }
+    Ok(())
+}
+
+pub(in crate::db::requests) async fn replace_unknown(
+    tx: &mut Transaction<'_, Any>,
+    id: &str,
+) -> Result<(), AppError> {
+    // Read the locked old fact and the same candidate used by the fact UPSERT.
+    // Its conflict arm retains the original time, model and protocol.
+    static PREVIEW: LazyLock<String> = LazyLock::new(|| {
+        let source = format!("(SELECT f.tenant_id, f.key_id, f.created_at, f.model, f.protocol,
+            f.currency, t.status_class, t.error_code, t.upstream_account_id, t.model_route_id,
+            t.service_tier, t.input_tokens, t.output_tokens, t.cost_micros, t.cached_input_tokens,
+            t.cache_write_tokens, t.cache_known_read_tokens, t.cache_known_input_tokens, t.duration_ms,
+            f.request_id FROM request_stats_facts f JOIN ({}) t ON t.request_id = f.request_id) AS replacement",
+            super::super::terminal_stats_write::TERMINAL_FACT_SELECT);
+        contribution(&source)
+    });
+    let old = snapshot(tx, id).await?;
+    let new = sqlx::query(sqlx::AssertSqlSafe(PREVIEW.as_str()))
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    revise(tx, &old, &new).await
+}
+
+async fn revise(tx: &mut Transaction<'_, Any>, old: &AnyRow, new: &AnyRow) -> Result<(), AppError> {
+    for bucket in BUCKETS.iter() {
+        bucket.revise(tx, old, new).await?;
     }
     Ok(())
 }
@@ -237,7 +291,7 @@ mod tests {
         .execute(&mut *tx)
         .await
         .unwrap();
-        apply(&mut tx, &id, None).await.unwrap();
+        apply(&mut tx, &id).await.unwrap();
         let previous = snapshot(&mut tx, &id).await.unwrap();
         sqlx::query(
             "UPDATE request_stats_facts SET input_tokens = 12, output_tokens = 4, cost_micros = 8,
@@ -247,7 +301,8 @@ mod tests {
         .execute(&mut *tx)
         .await
         .unwrap();
-        apply(&mut tx, &id, Some(&previous)).await.unwrap();
+        let new = snapshot(&mut tx, &id).await.unwrap();
+        revise(&mut tx, &previous, &new).await.unwrap();
         let counters: (i64, i64, i64, i64, i64) = sqlx::query_as(
             "SELECT requests, cache_unknown_requests, cache_eligible_requests,
                     cache_reported_requests, cost_micros FROM request_daily_aggregates WHERE key_id = $1",
@@ -262,7 +317,8 @@ mod tests {
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            apply(&mut tx, &id, Some(&previous)).await.unwrap();
+            let new = snapshot(&mut tx, &id).await.unwrap();
+            revise(&mut tx, &previous, &new).await.unwrap();
             for table in ["request_daily_aggregates", "usage_daily_aggregates"] {
                 let rows: Vec<(String, i64, i64, i64, i64)> =
                     sqlx::query_as(sqlx::AssertSqlSafe(format!(

@@ -173,6 +173,7 @@ impl Database {
             .fetch_one(&mut *transaction)
             .await?
             .try_get("queued")?;
+            daily::apply(&mut transaction, &request_id).await?;
             write_metered_request_fact_in_transaction(
                 &mut transaction,
                 &request_id,
@@ -180,7 +181,6 @@ impl Database {
                 1,
             )
             .await?;
-            daily::apply(&mut transaction, &request_id, None).await?;
         }
 
         let acknowledged = sqlx::query(
@@ -201,13 +201,14 @@ impl Database {
     }
 }
 
+// Both outbox writers acquire the stats gate before locking their receipts.
+// Do not round-trip for that same gate again while holding the daily rows.
 pub(super) async fn write_metered_request_fact_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
     project_session_rollups: bool,
     direction: i64,
 ) -> Result<(), AppError> {
-    lock_request_stats_writer_in_transaction(transaction).await?;
     if project_session_rollups {
         add_request_fact_to_session_rollup_in_transaction(transaction, request_id, direction)
             .await?;
