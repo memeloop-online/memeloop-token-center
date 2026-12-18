@@ -571,6 +571,72 @@ async fn thirty_two_live_streams_deliver_small_fragmented_events_and_cancel_clea
 }
 
 #[test]
+fn replayable_requests_yield_to_an_admitted_responses_terminal() {
+    use crate::gateway_body::memory::{ProxyMemoryBudget, SseAllocationBudget};
+    let budget = ProxyMemoryBudget::gateway(256 * 1024 * 1024);
+    let ingress = budget
+        .try_reserve_carrier_ingress(budget.snapshot().3)
+        .unwrap();
+    let owners: Vec<_> = (0..4096).map(|_| budget.reservation()).collect();
+    let mut admitted = 0;
+    for request in &owners {
+        let Some(scratch) = request.try_reserve_source_json(16_677, 16) else {
+            break;
+        };
+        drop(scratch);
+        admitted += 1;
+    }
+    assert!((512..4096).contains(&admitted));
+    // Dispatch exchanges request trees for live streams. Other replays
+    // keep trying to take that credit while the upstream bodies arrive.
+    let streams: Vec<_> = owners[..512]
+        .iter()
+        .map(|request| {
+            let memory = request.start_sse_streaming();
+            request.release_unretained_json();
+            memory
+        })
+        .collect();
+    let mut waiting = None;
+    for request in &owners[admitted..] {
+        let Some(scratch) = request.try_reserve_source_json(16_677, 16) else {
+            waiting = Some(request);
+            break;
+        };
+        drop(scratch);
+    }
+    let waiting = waiting.unwrap();
+    let terminal = format!(
+        "data: {}\n\n",
+        json!({"type":"response.completed","response":{"id":"resp-pressure","status":"completed",
+            "output":[],"metadata":{"text":"x".repeat(4096)},
+            "usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}})
+    );
+    let mut pending = Vec::new();
+    for memory in streams {
+        let allocation = std::sync::Arc::new(SseAllocationBudget::new(memory));
+        let mut sanitizer = crate::api::sse::ResponsesStreamingSanitizer::default();
+        sanitizer.set_allocation_budget(allocation.clone());
+        assert!(sanitizer.push(terminal.as_bytes()).unwrap().is_empty());
+        assert!(allocation.reconcile_retained(sanitizer.retained_capacity()));
+        pending.push((sanitizer, allocation));
+    }
+    assert!(!waiting.try_reserve_resident_json(16_677, 16));
+    for (mut sanitizer, allocation) in pending {
+        let mut capture = ResponsesSseCapture::for_responses();
+        capture.set_allocation_budget(allocation);
+        let bytes = sanitizer.finish().unwrap();
+        let frames = capture.push_delivery_frames(&bytes).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].terminal);
+        assert_eq!(capture.finish_summary().usage.unwrap().total_tokens(), 3);
+    }
+    drop(waiting.try_reserve_source_json(16_677, 16).unwrap());
+    drop((owners, ingress));
+    assert_eq!(budget.snapshot().0, 0);
+}
+
+#[test]
 fn large_responses_frame_handoff_reuses_finished_parser_credit() {
     const MIB: usize = 1024 * 1024;
     let large_part = format!(
