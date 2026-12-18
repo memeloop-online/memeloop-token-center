@@ -88,6 +88,7 @@ impl Database {
         &self,
         plugins: &[String],
         allocation_plugins: &[String],
+        provider_bindings: &[(String, String, String)],
         now: i64,
         limit: i64,
     ) -> Result<Vec<QuotaObservationTarget>, AppError> {
@@ -100,8 +101,18 @@ impl Database {
             DatabaseBackend::Sqlite => "SELECT value FROM json_each($1)",
         };
         let allocation_list = plugin_list.replace("$1", "$4");
-        // Normal quota observations are drawn only from enabled route candidates
-        // attached to opt-in strategy groups. Exhausted Codex accounts are also
+        let bound_provider = match self.backend {
+            DatabaseBackend::PostgreSql => "SELECT 1 FROM jsonb_array_elements(CAST($5 AS jsonb)) AS pins(pin)
+                WHERE a.driver=pin->>0
+                  AND CAST(a.config_json AS jsonb)->'provider_forward'->>'package_id'=pin->>1
+                  AND CAST(a.config_json AS jsonb)->'provider_forward'->>'package_digest'=pin->>2",
+            DatabaseBackend::Sqlite => "SELECT 1 FROM json_each($5) pins
+                WHERE a.driver=json_extract(pins.value,'$[0]')
+                  AND json_extract(a.config_json,'$.provider_forward.package_id')=json_extract(pins.value,'$[1]')
+                  AND json_extract(a.config_json,'$.provider_forward.package_digest')=json_extract(pins.value,'$[2]')",
+        };
+        // Enabled route candidates opt in via strategy groups or an exact
+        // signed provider recipe. Exhausted Codex accounts are also
         // observed independently so an external quota reset can restore routing
         // without an operator opening the account page. Both paths share the same
         // persisted lease and refresh cadence below.
@@ -120,6 +131,12 @@ impl Database {
             WHERE {plugin_id} IN ({plugin_list})
         ), targets AS (
             SELECT id,tenant_id,1 AS recovery_priority,0 AS recovery_mark,allocation_history FROM bound
+            UNION ALL
+            SELECT a.id,a.tenant_id,1,0,0 FROM upstream_accounts a
+            WHERE a.status='active' AND EXISTS ({bound_provider}) AND EXISTS (
+                SELECT 1 FROM model_route_eligible_upstream_accounts e
+                JOIN model_routes r ON r.id=e.model_route_id AND r.tenant_id=e.tenant_id
+                WHERE e.tenant_id=a.tenant_id AND e.upstream_account_id=a.id AND r.enabled=1 AND r.archived_at IS NULL)
             UNION ALL
             SELECT h.upstream_account_id AS id,a.tenant_id,0 AS recovery_priority,
                 h.updated_at AS recovery_mark,0 AS allocation_history
@@ -164,6 +181,10 @@ impl Database {
             .bind(
                 serde_json::to_string(allocation_plugins)
                     .map_err(|_| AppError::internal("quota_observations_allocation_plugins"))?,
+            )
+            .bind(
+                serde_json::to_string(provider_bindings)
+                    .map_err(|_| AppError::internal("quota_provider_bindings"))?,
             )
             .fetch_all(&self.pool)
             .await?

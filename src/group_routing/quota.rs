@@ -9,6 +9,58 @@ use crate::{
     upstream_quota::observations::RoutingQuotaObservation,
 };
 
+/// Apply the soft account guard last, including for the session fast path,
+/// before either selecting the reservation owner or publishing route ranks.
+pub(super) fn apply_preferences(
+    input: &GroupRoutingInput,
+    plan: &mut [crate::plugin::routing::GroupRoutingExecutionDirective],
+    preferred: Option<&str>,
+    deferred: &std::collections::BTreeSet<String>,
+) {
+    if let Some(preferred) = preferred {
+        plan.sort_by_key(|item| item.directive.account_id != preferred);
+    }
+    if !deferred.is_empty() {
+        crate::upstream_quota::observations::defer_exhausted(plan, |item| {
+            let candidate = planned_candidate(input, &item.directive)?;
+            (candidate.health == GroupRoutingHealth::Healthy)
+                .then(|| deferred.contains(&candidate.account_id))
+        });
+    }
+}
+
+/// Account-wide evidence remains applicable when a session preference would
+/// otherwise bypass the guest, including partially observed allocation groups.
+pub(super) fn deferred_accounts(
+    members: &[BucketMember],
+    inputs: &[GroupRoutingCandidate],
+    observations: &BTreeMap<(Uuid, i64), RoutingQuotaObservation>,
+    now: i64,
+) -> std::collections::BTreeSet<String> {
+    let mut deferred = std::collections::BTreeSet::new();
+    let mut alternative = false;
+    for ((_, candidate, _, _), input) in members.iter().zip(inputs) {
+        if input.health != GroupRoutingHealth::Healthy {
+            continue;
+        }
+        let key = (candidate.account_id, candidate.credential_generation);
+        if observations.get(&key).is_some_and(|value| {
+            (value.account_id, value.generation) == key
+                && value.config_revision == candidate.transport_revision
+                && value.provider == candidate.driver
+                && value.account_exhausted(now)
+        }) {
+            deferred.insert(input.account_id.clone());
+        } else {
+            alternative = true;
+        }
+    }
+    if !alternative {
+        deferred.clear();
+    }
+    deferred
+}
+
 pub(super) fn context_for_bucket(
     members: &[BucketMember],
     observations: &BTreeMap<(Uuid, i64), RoutingQuotaObservation>,
@@ -126,8 +178,57 @@ mod tests {
         let mut new_scope = members.clone();
         new_scope[1].1.account_id = Uuid::from_u128(100);
         assert!(context_for_bucket(&new_scope, &observations, 1000).is_none());
+        let inputs = new_scope
+            .iter()
+            .map(|(_, candidate, _, _)| GroupRoutingCandidate {
+                account_id: candidate.account_id.to_string(),
+                generation: 7,
+                route_id: candidate.route_id.to_string(),
+                tenant_id: Uuid::nil().to_string(),
+                health: GroupRoutingHealth::Healthy,
+            })
+            .collect::<Vec<_>>();
+        let mut exhausted = observation.clone();
+        exhausted.windows[0].exhausted = Some(true);
+        for (id, expected) in [
+            ("total:account:summary", true),
+            ("calendar_month:account:limit-1", true),
+            ("total:limit-0", false),
+            ("summary", false),
+            ("code_review:secondary_window", false),
+        ] {
+            exhausted.windows[0].id = id.into();
+            observations.insert((account, 7), exhausted.clone());
+            assert_eq!(
+                deferred_accounts(&new_scope, &inputs, &observations, 1000)
+                    .contains(&account.to_string()),
+                expected
+            );
+        }
+        exhausted.windows[0].id = "total:account:summary".into();
+        observations.insert((account, 7), exhausted.clone());
+        let deferred = deferred_accounts(&new_scope, &inputs, &observations, 1000);
+        let input = GroupRoutingInput {
+            tenant_id: Uuid::nil().to_string(),
+            seed: 0,
+            remaining_deadline_ms: 500,
+            config: serde_json::json!({}),
+            candidates: inputs.clone(),
+            quota_context: None,
+            allocation_context: None,
+        };
+        let preferred = account.to_string();
+        let mut plan = allocation::session_plan(&input, &preferred);
+        apply_preferences(&input, &mut plan.candidates, Some(&preferred), &deferred);
+        assert_eq!(
+            plan.candidates[0].directive.account_id,
+            inputs[1].account_id
+        );
+        let expired = deferred_accounts(&new_scope, &inputs, &observations, 1100);
+        apply_preferences(&input, &mut plan.candidates, Some(&preferred), &expired);
+        assert_eq!(plan.candidates[0].directive.account_id, preferred);
         for variant in 0..7 {
-            let mut changed = observation.clone();
+            let mut changed = exhausted.clone();
             match variant {
                 0 => changed.generation += 1,
                 1 => changed.config_revision += 1,
@@ -138,6 +239,7 @@ mod tests {
                 _ => changed.account_id = outside,
             }
             observations.insert((account, 7), changed);
+            assert!(deferred_accounts(&new_scope, &inputs, &observations, 1000).is_empty());
             assert!(
                 context_for_bucket(&members, &observations, 1000).is_none(),
                 "variant {variant}"

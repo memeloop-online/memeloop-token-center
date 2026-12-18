@@ -151,12 +151,36 @@ export function quotaHighestUsageWindow(windows: UpstreamQuotaSnapshot['windows'
   }, undefined);
 }
 
+/** False means exhaustion is not established; it never establishes availability. */
+export function quotaWindowExhausted(window: UpstreamQuotaSnapshot['windows'][number]): boolean {
+  if (window.limit_reached === true) return true;
+  if (window.limit === null || !Number.isFinite(window.limit) || window.limit <= 0) return false;
+  return (window.remaining !== null && Number.isFinite(window.remaining) && window.remaining <= 0)
+    || (window.used !== null && Number.isFinite(window.used) && window.used >= window.limit)
+    || (window.used_percent !== null && Number.isFinite(window.used_percent) && window.used_percent >= 100);
+}
+
+type KimiWindowKind = 'total' | 'calendar_month' | 'weekly' | 'other';
+
+function kimiWindowKind(window: Pick<UpstreamQuotaSnapshot['windows'][number], 'id' | 'period_seconds'>): KimiWindowKind {
+  if (window.id.startsWith('total:')) return 'total';
+  if (window.id.startsWith('calendar_month:')) return 'calendar_month';
+  if (window.period_seconds === 604_800 || (window.id === 'summary' && window.period_seconds === null)) return 'weekly';
+  return 'other';
+}
+
 /** Display preferences never change admission or the supplier's other limits. */
 export function quotaSummaryWindow(snapshot: UpstreamQuotaSnapshot, preferredId?: string | null) {
+  if (snapshot.provider === 'kimi-oauth') {
+    const exhausted = snapshot.windows.find(quotaWindowExhausted);
+    if (exhausted) return exhausted;
+  }
   const preferred = preferredId ? snapshot.windows.find(window => window.id === preferredId) : undefined;
   if (preferred) return preferred;
   if (snapshot.provider === 'kimi-oauth') {
-    const weekly = snapshot.windows.find(window => window.period_seconds === 604_800);
+    const longWindow = snapshot.windows.find(window => ['total', 'calendar_month'].includes(kimiWindowKind(window)));
+    if (longWindow) return longWindow;
+    const weekly = snapshot.windows.find(window => kimiWindowKind(window) === 'weekly');
     if (weekly) return weekly;
   }
   return quotaHighestUsageWindow(snapshot.windows);
@@ -331,12 +355,13 @@ function quotaPeriodKey(periodSeconds: number | null, role: string | undefined) 
 export function quotaWindowPresentation(provider: string, window: Pick<UpstreamQuotaSnapshot['windows'][number], 'id' | 'label' | 'period_seconds'>): QuotaWindowPresentation {
   const match = /^([^:]+):(primary_window|secondary_window)$/.exec(window.id);
   const role = match?.[2];
-  // Kimi's usages API defines `usage` (normalized id `summary`) as the
-  // weekly allowance. Also applies to cached snapshots from older parsers;
-  // never infer the other window's duration from its remaining countdown.
-  const periodSeconds = provider === 'kimi-oauth' && window.id === 'summary' && window.period_seconds === null
-    ? 604_800 : window.period_seconds;
-  const periodKey = quotaPeriodKey(periodSeconds, role);
+  const kimiKind = provider === 'kimi-oauth' ? kimiWindowKind(window) : 'other';
+  // Semantic IDs define neither a fixed duration nor a reset date; only the
+  // supplier's reset_at is rendered.
+  const periodKey = kimiKind === 'total' ? 'quota.periodTotal'
+    : kimiKind === 'calendar_month' ? 'quota.periodCalendarMonth'
+    : kimiKind === 'weekly' ? 'quota.periodWeekly'
+    : quotaPeriodKey(window.period_seconds, role);
   if (provider === 'openai-codex') {
     const scopeKey = match?.[1] === 'code' ? 'quota.scopeCodex'
       : match?.[1] === 'code_review' ? 'quota.scopeCodexReview'
@@ -348,7 +373,8 @@ export function quotaWindowPresentation(provider: string, window: Pick<UpstreamQ
       && !/[_.:]/.test(label) && /\s|[^\x00-\x7f]/.test(label) ? label : null;
     return { scopeKey, periodKey, supplierLabel: null, qualifier };
   }
-  const supplierLabel = window.label.trim() && window.label !== window.id ? window.label : null;
+  const supplierLabel = kimiKind === 'total' || kimiKind === 'calendar_month'
+    ? null : window.label.trim() && window.label !== window.id ? window.label : null;
   return { scopeKey: provider === 'kimi-oauth' ? 'quota.scopeKimi' : 'quota.scopeSupplier', periodKey, supplierLabel, qualifier: null };
 }
 

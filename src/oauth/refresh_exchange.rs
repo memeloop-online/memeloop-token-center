@@ -4,38 +4,6 @@ use super::{
     OAuthRefreshRequestGuard, OAuthRefreshTimeoutSource,
 };
 use crate::error::AppError;
-use std::error::Error as _;
-
-fn body_network_failure(error: &reqwest::Error) -> bool {
-    // Response::bytes wraps both transport and decoding failures as Decode in
-    // reqwest 0.13. Inspect typed causes rather than retrying every decode error.
-    let mut source = error.source();
-    while let Some(cause) = source {
-        if let Some(error) = cause.downcast_ref::<hyper::Error>()
-            && (error.is_incomplete_message()
-                || error.is_closed()
-                || error.is_canceled()
-                || error.is_timeout())
-        {
-            return true;
-        }
-        if let Some(error) = cause.downcast_ref::<std::io::Error>()
-            && matches!(
-                error.kind(),
-                std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::NotConnected
-                    | std::io::ErrorKind::UnexpectedEof
-                    | std::io::ErrorKind::TimedOut
-            )
-        {
-            return true;
-        }
-        source = cause.source();
-    }
-    false
-}
 
 pub(super) async fn execute(
     client: &reqwest::Client,
@@ -98,7 +66,9 @@ pub(super) async fn execute_started(
         .map_err(|error| {
             let kind = if preserve_body_transport_error && error.is_timeout() {
                 OAuthRefreshFailureKind::Timeout
-            } else if preserve_body_transport_error && body_network_failure(&error) {
+            } else if preserve_body_transport_error
+                && crate::simple_http::classify_transport(&error).interrupted
+            {
                 OAuthRefreshFailureKind::Network
             } else {
                 OAuthRefreshFailureKind::ResponseBody

@@ -465,6 +465,20 @@ pub(super) struct BuiltinManagedOAuthRegistration {
 }
 
 impl ProviderCatalog {
+    pub(crate) fn quota_window_bindings(&self) -> Vec<(String, String, String)> {
+        self.signed_forward
+            .iter()
+            .filter(|(_, entry)| entry.plan.quota_windows.is_some())
+            .map(|(package, entry)| {
+                (
+                    entry.provider_id.clone(),
+                    package.clone(),
+                    entry.package_digest.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn builtins() -> Self {
         let config_schema = json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
