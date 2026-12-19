@@ -1,5 +1,7 @@
 use super::*;
 
+const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+
 pub(super) async fn assert_original_response(
     fixture: &CodexRouteFixture,
     request_id: Uuid,
@@ -76,6 +78,11 @@ pub(super) async fn assert_unknown_request_state(
 ) {
     let pool = sqlx::AnyPool::connect(database_url).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
+        // Wait for the owner notification before polling SQLite. The full
+        // receipt check reads several tables also needed by the writer.
+        if active_owners == 0 {
+            state.proxy_lifecycles.wait_for_idle().await;
+        }
         loop {
             let row = sqlx::query(
                 "SELECT q.completed_at, q.status_code, q.usage_basis, q.terminal_cause_code, \
@@ -158,7 +165,7 @@ pub(super) async fn assert_unknown_request_state(
                 assert_eq!(operational.financial_state, crate::model::RequestFinancialState::Unknown);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
         }
     })
     .await
@@ -240,7 +247,8 @@ async fn read_unknown_receipt(
         assert_eq!(json!(operational.stage), receipt["operational_terminal"]["stage"]);
         return receipt;
         }
-        tokio::task::yield_now().await;
+        // This probe reads the journal directory synchronously.
+        tokio::time::sleep(OBSERVATION_INTERVAL).await;
       }
     }).await.expect("unknown terminal evidence and visible runtime failure must converge within the original budget")
 }
@@ -266,7 +274,7 @@ async fn cancel_before_headers(stream: bool) {
         loop {
             tokio::select! {
                 _ = &mut request => panic!("upstream must not return headers before cancellation"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                _ = tokio::time::sleep(OBSERVATION_INTERVAL) => {
                     if upstream.received_requests().await.unwrap().len() == 1 {
                         break;
                     }
