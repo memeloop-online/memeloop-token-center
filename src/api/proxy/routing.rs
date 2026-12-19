@@ -211,6 +211,7 @@ pub(super) fn plan_proxy_route(
         protocol,
         request_json,
         passthrough_responses && responses_chat.is_none(),
+        state.providers.client_summary_instruction(&route.config),
         &mut forwarded_json,
     )?;
     let compact_v2_bridge = compact != CompactBridge::Off;
@@ -409,23 +410,19 @@ fn prepare_compact_bridge(
     protocol: Protocol,
     request_json: &Value,
     passthrough_responses: bool,
+    instruction: Option<&str>,
     forwarded_json: &mut Arc<Value>,
 ) -> Result<CompactBridge, AppError> {
-    let summarize = passthrough_responses
-        && matches!(protocol, Protocol::OpenAiResponses)
-        && crate::provider::is_openai_compatible_http_driver(&route.driver)
-        && route
-            .config
-            .get("responses_compact_v2_summary")
-            .and_then(Value::as_bool)
-            == Some(true);
+    let instruction = instruction.filter(|_| {
+        passthrough_responses
+            && matches!(protocol, Protocol::OpenAiResponses)
+            && crate::provider::is_openai_compatible_http_driver(&route.driver)
+    });
     let bridge = if !passthrough_responses
         || !matches!(protocol, Protocol::OpenAiResponses)
         || !crate::api::new_api_transport::has_compaction_trigger(request_json)
     {
         CompactBridge::Off
-    } else if summarize {
-        CompactBridge::Summary
     } else if crate::provider::is_new_api_driver(&route.driver)
         || (crate::provider::is_openai_compatible_http_driver(&route.driver)
             && route
@@ -435,6 +432,8 @@ fn prepare_compact_bridge(
                 == Some(true))
     {
         CompactBridge::Dedicated
+    } else if instruction.is_some() {
+        CompactBridge::Summary
     } else {
         CompactBridge::Off
     };
@@ -445,15 +444,17 @@ fn prepare_compact_bridge(
             forwarded_json,
             &route.upstream_model,
         )?;
-        if summarize && let Some(input) = compact["input"].as_array_mut() {
+        if bridge == CompactBridge::Summary
+            && let Some(input) = compact["input"].as_array_mut()
+        {
             input.push(serde_json::json!({
                 "role": "user",
-                "content": crate::api::kimi_transport::responses_request::COMPACTION_INSTRUCTION
+                "content": instruction
             }));
         }
         *forwarded_json = Arc::new(compact);
     }
-    if summarize {
+    if instruction.is_some() {
         crate::api::new_api_transport::restore_checkpoints(forwarded_json)?;
     }
     Ok(bridge)
@@ -904,6 +905,7 @@ mod compact_bridge_tests {
                 Protocol::OpenAiResponses,
                 &request,
                 true,
+                None,
                 &mut forwarded,
             )
             .unwrap();
@@ -935,7 +937,7 @@ mod compact_bridge_tests {
 
     #[test]
     fn summary_bridge_restores_tool_history_and_can_compact_again() {
-        let route = route("http-json", json!({"responses_compact_v2_summary":true}));
+        let route = route("http-json", json!({}));
         let checkpoint = crate::api::kimi_transport::responses::compaction_item(
             "cmp_resp_test",
             "continue the task",
@@ -956,6 +958,7 @@ mod compact_bridge_tests {
                 Protocol::OpenAiResponses,
                 &request,
                 true,
+                Some("Summarize this conversation."),
                 &mut forwarded,
             )
             .unwrap();
@@ -978,7 +981,7 @@ mod compact_bridge_tests {
                 assert!(forwarded.get("tools").is_none());
                 assert_eq!(
                     forwarded["input"][3]["content"],
-                    crate::api::kimi_transport::responses_request::COMPACTION_INSTRUCTION
+                    "Summarize this conversation."
                 );
             } else {
                 assert_eq!(forwarded["tools"], request["tools"]);
@@ -995,6 +998,7 @@ mod compact_bridge_tests {
             Protocol::OpenAiResponsesCompact,
             &forwarded.clone(),
             true,
+            None,
             &mut forwarded,
         )
         .unwrap();

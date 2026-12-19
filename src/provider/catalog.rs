@@ -433,6 +433,7 @@ pub struct ProviderCatalog {
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
+    client_summaries: Arc<std::collections::BTreeMap<String, String>>,
     signed_catalogs: Arc<std::collections::BTreeMap<String, SignedCatalog>>,
     catalog_refresh_drivers: Arc<std::collections::BTreeSet<String>>,
 }
@@ -644,11 +645,10 @@ impl ProviderCatalog {
             ]
         });
         let mut http_json_config_schema = config_schema.clone();
-        http_json_config_schema["properties"]["responses_compact_v2_summary"] = json!({
-            "title": "Summarize context with Responses",
-            "type": "boolean",
-            "default": false,
-            "description": "Use the regular Responses endpoint for context summaries. The client receives a readable, encoded checkpoint and returns it as conversation history."
+        http_json_config_schema["properties"]["responses_summary_plugin"] = json!({
+            "title": "Client context summary plugin",
+            "type": "string",
+            "description": "Installed client plugin ID for summarizing context through regular Responses. The checkpoint contains readable, encoded conversation history."
         });
         http_json_config_schema["properties"]["responses_compact_v2_bridge"] = json!({
             "title": "Responses compact v2 bridge",
@@ -1099,6 +1099,7 @@ impl ProviderCatalog {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
             signed_forward: Arc::default(),
+            client_summaries: Arc::default(),
             signed_catalogs: Arc::default(),
             catalog_refresh_drivers: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![BuiltinManagedOAuthRegistration {
@@ -1285,6 +1286,7 @@ impl ProviderCatalog {
         for manifest in runtime.manifests() {
             if manifest.contributions.managed_oauth_refresh.is_empty()
                 && manifest.contributions.provider_forward.is_none()
+                && manifest.contributions.client_compaction.is_none()
                 && manifest.contributions.upstream_read.is_none()
                 && manifest.contributions.model_catalog_refresh.is_none()
             {
@@ -1294,6 +1296,13 @@ impl ProviderCatalog {
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
+            if let Some(crate::plugin::ClientCompaction::ResponsesV2 {
+                summary_instruction,
+            }) = manifest.contributions.client_compaction
+            {
+                Arc::make_mut(&mut self.client_summaries)
+                    .insert(manifest.id.clone(), summary_instruction);
+            }
             if let Some(refresh) = manifest.contributions.model_catalog_refresh {
                 Arc::make_mut(&mut self.catalog_refresh_drivers).insert(refresh.provider_id);
             }
@@ -1405,6 +1414,11 @@ impl ProviderCatalog {
                 })
             })
             .transpose()
+    }
+
+    pub(crate) fn client_summary_instruction(&self, config: &Value) -> Option<&str> {
+        let id = config.get("responses_summary_plugin")?.as_str()?;
+        self.client_summaries.get(id).map(String::as_str)
     }
 
     pub(crate) fn bound_forward_plan(
