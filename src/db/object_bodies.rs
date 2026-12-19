@@ -520,7 +520,22 @@ impl Database {
                     if !staging.validates_owner(request_id)? {
                         return Ok(false);
                     }
-                    if archive.verified_legacy_source(&old, &effective).await? {
+                    // A recovered request has a verified CAS root and a bound
+                    // receipt, but its interrupted staging PUT may never have
+                    // created an object. Match the receipt to the original
+                    // pointer and bytes before falling back to a legacy read.
+                    let recovered = published
+                        && side == "request"
+                        && sqlx::query("SELECT 1 FROM request_archive_spools WHERE request_id=$1 AND tenant_id=$2 AND state='bound' AND bound_locator=$3 AND body_blake3=$4 AND body_byte_count=$5")
+                            .bind(request_id.to_string())
+                            .bind(tenant_id.to_string())
+                            .bind(&old)
+                            .bind(&effective.blake3_digest)
+                            .bind(i64::try_from(effective.size_bytes).map_err(|_| AppError::storage("request_source_recovery_length"))?)
+                            .fetch_optional(&self.pool)
+                            .await?
+                            .is_some();
+                    if recovered || archive.verified_legacy_source(&old, &effective).await? {
                         Some(VerifiedLegacyBinding {
                             key_id: row.try_get("key_id")?,
                             created_at: row.try_get("created_at")?,
