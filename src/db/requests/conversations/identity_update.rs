@@ -150,7 +150,8 @@ impl Database {
             return Ok(None);
         }
         let tenant: String = row.try_get("tenant_id")?;
-        let mut read = self.pool.begin().await?;
+        let mut connection = self.pool.acquire().await?;
+        let mut read = sqlx::Connection::begin(&mut *connection).await?;
         let candidates = fetch_conversation_candidates(
             &mut read,
             &tenant,
@@ -162,15 +163,16 @@ impl Database {
             &request_id.to_string(),
         )
         .await?;
+        read.commit().await?;
         let paths = prefix_storage::PreparedCandidatePaths::load(
-            &mut read,
+            &mut connection,
             tenant,
             &candidates,
             None,
             Default::default(),
         )
         .await?;
-        read.commit().await?;
+        connection.finish();
         Ok(Some(paths))
     }
 

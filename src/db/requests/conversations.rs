@@ -1911,7 +1911,8 @@ impl Database {
             };
             // No request/session/archive write gate is held while this potentially
             // large immutable graph is received from PostgreSQL.
-            let mut read = self.pool.begin().await?;
+            let mut connection = self.pool.acquire().await?;
+            let mut read = sqlx::Connection::begin(&mut *connection).await?;
             let candidates = fetch_conversation_candidates(
                 &mut read,
                 &tenant,
@@ -1940,15 +1941,20 @@ impl Database {
             } else {
                 prefix_storage::PrefixPaths::default()
             };
+            // Immutable pages can use separate statement snapshots. The writer
+            // reselects candidates and checks ownership before publication.
+            read.commit().await?;
             let paths = prefix_storage::PreparedCandidatePaths::load(
-                &mut read,
+                &mut connection,
                 tenant,
                 &candidates,
                 leaf.as_deref(),
                 stored_prefix,
             )
             .await?;
-            read.commit().await?;
+            // RequestConnection treats an unfinished drop as cancellation
+            // and detaches the PostgreSQL socket, even after successful reads.
+            connection.finish();
             let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
                 && leaf.is_some()
                 && (rebuilt_snapshot.is_some() || snapshot.is_some())
