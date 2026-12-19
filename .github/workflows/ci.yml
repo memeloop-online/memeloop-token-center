@@ -84,6 +84,7 @@ jobs:
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
+      archive: ${{ steps.scope.outputs.archive }}
       memory: ${{ steps.scope.outputs.memory }}
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
@@ -176,7 +177,8 @@ jobs:
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
-      - id: source-download
+      - &download-source
+        id: source-download
         if: runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
@@ -184,12 +186,14 @@ jobs:
         with:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
-      - id: source-restore
+      - &restore-source
+        id: source-restore
         if: steps.source-download.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &checkout-source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.source-restore.outcome != 'success'
         with:
           fetch-depth: 1
@@ -222,6 +226,17 @@ jobs:
           exit-code: 1
           format: table
           skip-dirs: target,web/node_modules
+
+  archive-contract:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false' }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - *download-source
+      - *restore-source
+      - *checkout-source
+      - uses: ./.github/actions/archive-contract
 
   dependency-security:
     needs: changes
