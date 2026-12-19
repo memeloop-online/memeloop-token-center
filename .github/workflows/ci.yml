@@ -983,6 +983,9 @@ jobs:
       - name: Run ${{ matrix.name }} of the locked test suite
         run: |
           set -euo pipefail
+          # Keep file-backed SQLite fixtures and their WALs on the runner's
+          # job volume instead of the container writable layer.
+          export TMPDIR="$RUNNER_TEMP"
           if [ "${{ matrix.name }}" = "cucumber" ]; then
             cargo test --locked --all-features --test archive_s3
             # cucumber's harness rejects nextest's --list probe.
