@@ -600,6 +600,12 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
                     resume.notify_one();
                 }
             }
+            if index == 1 {
+                client.send(interrupt("resp-0")).await.unwrap();
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply, json!({"type":"response.interrupt.failed","response_id":"resp-0"}));
+            }
             if index == 3 {
                 // The upstream leaves its socket open but never acknowledges.
                 client.send(Message::Ping(Default::default())).await.unwrap();
