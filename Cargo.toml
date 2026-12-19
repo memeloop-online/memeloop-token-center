@@ -70,6 +70,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "any", "postgres", "sqlite"] }
+sqlx-core = { version = "0.9", default-features = false }
 subtle = "2"
 thiserror = "2"
 tempfile = "3"

@@ -1203,6 +1203,17 @@ impl Fixture {
         owner
     }
 
+    async fn reconnect_worker(&mut self, database_url: &str) {
+        let db = Database::connect_with_max(database_url, 4)
+            .await
+            .unwrap()
+            .with_archive(self.state.archive.clone());
+        db.verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
+            .await
+            .unwrap();
+        self.state.db = db;
+    }
+
     async fn capture(&self) {
         for (purpose, body) in [
             (BufferedArchivePurpose::Request, Bytes::from_static(br#"{"messages":[{"role":"user","content":"archive question"}]}"#)),
@@ -1600,16 +1611,7 @@ async fn source_contract(database_url: String) {
             .execute(&fixture.state.db.pool)
             .await
             .unwrap();
-        fixture.state.db = Database::connect_with_max(&database_url, 4)
-            .await
-            .unwrap()
-            .with_archive(fixture.state.archive.clone());
-        fixture
-            .state
-            .db
-            .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
-            .await
-            .unwrap();
+        fixture.reconnect_worker(&database_url).await;
         let owner = fixture.claim().await;
         if protocol == "openai" {
             let qualified = format!(
@@ -2170,6 +2172,7 @@ async fn lost_source_writer_contract(database_url: String) {
             .await
             .unwrap()
     );
+    let original = source.read_all().await.unwrap();
     source.abort_writer_for_test().await;
     drop(source);
     assert!(release.send(()).is_err());
@@ -2194,10 +2197,7 @@ async fn lost_source_writer_contract(database_url: String) {
     );
     sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
         .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
-    fixture.state.db = Database::connect_with_max(&database_url, 4)
-        .await
-        .unwrap()
-        .with_archive(fixture.state.archive.clone());
+    fixture.reconnect_worker(&database_url).await;
     assert!(fixture.state.archive.get(&locator).await.is_err());
     let owner = fixture.claim().await;
     assert!(
@@ -2251,6 +2251,52 @@ async fn lost_source_writer_contract(database_url: String) {
             .await
             .unwrap();
     assert_eq!(state, "gap", "a fenced writer cannot resurrect the source");
+
+    // The independent recovery writer has the original bytes. Exercise both
+    // orders: a receipt after the skip, and a stale skip after the receipt.
+    let archive = &fixture.state.archive;
+    let object = archive
+        .put_tenant_content(fixture.identity.tenant_id, original.clone())
+        .await
+        .unwrap();
+    archive
+        .settle_raw_capture(
+            fixture.identity.tenant_id,
+            fixture.request_id,
+            "request",
+            &object,
+        )
+        .await
+        .unwrap();
+    let db = &fixture.state.db;
+    let digest = *blake3::hash(&original).as_bytes();
+    db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
+        .await
+        .unwrap();
+    let owner = fixture.claim_ready().await;
+    db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
+        .await
+        .unwrap();
+    assert!(
+        db.skip_session_body_archive(owner, fixture.request_id, MISSING_SOURCE)
+            .await
+            .unwrap()
+    );
+    fixture
+        .assert_completed_by(fixture.claim_ready().await, true)
+        .await;
+    let events = fixture.projected_event_ids().await;
+    db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
+        .await
+        .unwrap();
+    assert_eq!(fixture.projected_event_ids().await, events);
+    assert!(
+        db.claim_conversation_archive_tasks(Uuid::now_v7(), 32)
+            .await
+            .unwrap()
+            .iter()
+            .all(|task| task.request_id != fixture.request_id)
+    );
 }
 
 async fn source_failure_contract(database_url: String) {
