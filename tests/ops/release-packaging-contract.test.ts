@@ -20,7 +20,10 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   const selector = jobs.changes?.['runs-on'] ?? '';
   const downstreamChecks = ['api-contract', 'archive-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
-  for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
+  for (const key of downstreamChecks) {
+    const selector = jobs['api-contract']!['runs-on']!;
+    assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
+  }
   const isolated = (environment: string, status: string) => runInNewContext(
     jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
   );
