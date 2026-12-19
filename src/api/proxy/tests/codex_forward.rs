@@ -53,14 +53,8 @@ pub(super) fn installed(id: &str) -> (std::path::PathBuf, String) {
     let receipt = read(".mtc-oci-install.json");
     let manifest = read("plugin.json");
     assert_eq!(manifest["id"], id);
-    assert_eq!(
-        manifest["version"],
-        if id == "codex-provider" {
-            "1.4.0"
-        } else {
-            "1.2.0"
-        }
-    );
+    // Publication compares the installed manifest byte-for-byte with its source.
+    // Exercise that exact package without pinning a second release version here.
     assert_eq!(receipt["signature_policy"], "cosign-keyless");
     assert_eq!(
         receipt["source"],
