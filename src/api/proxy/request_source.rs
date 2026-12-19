@@ -88,9 +88,7 @@ async fn parse_replay_with_shape(
                 Box::pin(carrier.seal_to_objects()).await?;
             }
             memory
-                .reserve_source_json(bytes, nodes, || {
-                    source.reclaim_for(|| false);
-                })
+                .reserve_source_json(bytes, nodes)
                 .await
                 .ok_or_else(|| AppError::capacity_error("proxy_memory_json"))?
         }
@@ -168,7 +166,7 @@ pub(super) async fn parse_normalized(
         None => {
             source.seal_to_objects().await?;
             memory
-                .reserve_source_json(bytes, nodes, || {})
+                .reserve_source_json(bytes, nodes)
                 .await
                 .ok_or_else(|| AppError::capacity_error("proxy_memory_json"))?
         }
