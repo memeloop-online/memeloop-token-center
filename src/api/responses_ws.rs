@@ -99,11 +99,16 @@ impl Inbox {
         raw: Option<(Bytes, Arc<ProxyMemoryReservation>)>,
     ) -> Result<(), ()> {
         if let Some((previous, rule, accepted)) = &self.completed
-            && id == previous
             && kind == rule.request
-            && self.active.as_ref().is_none_or(|active| active.id != id)
+            && self
+                .active
+                .as_ref()
+                .is_none_or(|active| id == previous && active.id != id)
         {
-            return acknowledge(writer, rule, id, *accepted && mode == rule.mode).await;
+            // An older turn may send a delayed control after a newer turn
+            // finished. Reject that control without failing the connection.
+            let matched = id == previous && *accepted && mode == rule.mode;
+            return acknowledge(writer, rule, id, matched).await;
         }
         if let Some(active) = &mut self.active {
             if let Some(rule) = &active.binding.control
