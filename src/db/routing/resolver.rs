@@ -657,10 +657,17 @@ impl Database {
         candidate: &AuthorizedUpstreamCandidate,
         key_material: &[u8],
     ) -> Result<(Option<ResolvedUpstream>, Option<&'static str>), AppError> {
-        let row = sqlx::query(
-            "WITH snapshot AS (
+        use crate::db::queued_reads::Read;
+        let key = (
+            candidate.route_id,
+            candidate.account_id,
+            candidate.transport_revision,
+            candidate.credential_generation,
+            candidate.driver.clone(),
+        );
+        const SNAPSHOT: &str = "WITH snapshot AS (
                 SELECT route_candidate.upstream_model, account.driver,
-                       account.config_json, credential.credential_ciphertext,
+                       account.config_json, credential.credential_ciphertext, credential.expires_at,
                        CASE
                          WHEN route.enabled <> 1 OR route.archived_at IS NOT NULL THEN 'route_disabled'
                          WHEN account.id IS NULL THEN 'account_missing'
@@ -682,19 +689,34 @@ impl Database {
                 LEFT JOIN upstream_credentials credential
                   ON credential.upstream_account_id = account.id AND credential.generation = account.credential_generation
                 WHERE route.id = $1
-             ) SELECT readiness, upstream_model, driver,
+             ) SELECT readiness, upstream_model, driver, expires_at,
                       CASE WHEN readiness = 'ready' THEN config_json ELSE NULL END AS config_json,
                       CASE WHEN readiness = 'ready' THEN credential_ciphertext ELSE NULL END AS credential_ciphertext
-               FROM snapshot"
-        )
-        .bind(candidate.route_id.to_string())
-        .bind(candidate.account_id.to_string())
-        .bind(candidate.transport_revision)
-        .bind(candidate.credential_generation)
-        .bind(&candidate.driver)
-        .bind(unix_millis())
-        .fetch_optional(&self.pool)
-        .await?;
+               FROM snapshot";
+        // Only share the encrypted row with peers queued before SQL starts.
+        // Each request still decrypts and validates its own transport.
+        let row = match self
+            .queued_read(&self.pool.group_reads.details, key)
+            .await?
+        {
+            Read::Shared(row) => row,
+            Read::Query(mut connection, sender) => {
+                connection.query_phase(false);
+                let row = sqlx::query(SNAPSHOT)
+                    .bind(candidate.route_id.to_string())
+                    .bind(candidate.account_id.to_string())
+                    .bind(candidate.transport_revision)
+                    .bind(candidate.credential_generation)
+                    .bind(&candidate.driver)
+                    .bind(unix_millis())
+                    .fetch_optional(&mut *connection)
+                    .await?
+                    .map(std::sync::Arc::new);
+                connection.finish();
+                let _ = sender.send(row.clone());
+                row
+            }
+        };
         let Some(row) = row else {
             return Ok((None, Some("route_missing")));
         };
@@ -715,6 +737,12 @@ impl Database {
         };
         if reason.is_some() {
             return Ok((None, reason));
+        }
+        if row
+            .try_get::<Option<i64>, _>("expires_at")?
+            .is_some_and(|expiry| expiry <= unix_millis())
+        {
+            return Ok((None, Some("credential_expired")));
         }
         let config_json: String = row.try_get("config_json")?;
         let persisted_config: serde_json::Value = serde_json::from_str(&config_json)
