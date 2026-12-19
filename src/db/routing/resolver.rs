@@ -22,9 +22,17 @@ const ACCOUNT_QUOTA_JOIN: &str = "LEFT JOIN upstream_quota_observations allowanc
     AND allowance.observation_json LIKE '%:account:%'
     AND allowance.observation_json LIKE '%\"exhausted\"%true%'";
 
-struct SnapshotPolicy {
-    recovery_probe: bool,
-    allow_empty_fallback: bool,
+pub(crate) struct DispatchCandidates {
+    tenant_id: Uuid,
+    key_id: Uuid,
+    rows: std::sync::Arc<Vec<AnyRow>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmptySnapshot {
+    ReturnEmpty,
+    Fallback,
+    CheckGrantBeforeFallback,
 }
 
 type DispatchSnapshot = (
@@ -290,11 +298,31 @@ impl Database {
             tenant_id,
             public_model,
             protocol,
-            selection,
-            SnapshotPolicy {
-                recovery_probe,
-                allow_empty_fallback: true,
-            },
+            selection.request_endpoint,
+            EmptySnapshot::Fallback,
+        )
+        .await?
+        .select(selection, recovery_probe)
+    }
+
+    /// A nonempty snapshot proves a matching exact or group grant for the
+    /// effective model. Only an empty snapshot needs a separate grant read
+    /// to distinguish a forbidden model from an unavailable one.
+    pub(crate) async fn authorize_proxy_dispatch(
+        &self,
+        key_id: Uuid,
+        tenant_id: Uuid,
+        public_model: &str,
+        protocol: &str,
+        request_endpoint: Option<&'static str>,
+    ) -> Result<DispatchCandidates, AppError> {
+        self.list_dispatch_candidates_snapshot(
+            key_id,
+            tenant_id,
+            public_model,
+            protocol,
+            request_endpoint,
+            EmptySnapshot::CheckGrantBeforeFallback,
         )
         .await
     }
@@ -314,13 +342,11 @@ impl Database {
             tenant_id,
             public_model,
             protocol,
-            selection,
-            SnapshotPolicy {
-                recovery_probe: false,
-                allow_empty_fallback: false,
-            },
+            selection.request_endpoint,
+            EmptySnapshot::ReturnEmpty,
         )
-        .await
+        .await?
+        .select(selection, false)
     }
 
     async fn list_dispatch_candidates_snapshot(
@@ -329,18 +355,9 @@ impl Database {
         tenant_id: Uuid,
         public_model: &str,
         protocol: &str,
-        selection: RouteSelectionOptions,
-        SnapshotPolicy {
-            recovery_probe,
-            allow_empty_fallback,
-        }: SnapshotPolicy,
-    ) -> Result<Vec<AuthorizedUpstreamCandidate>, AppError> {
-        let RouteSelectionOptions {
-            request_endpoint,
-            upstream_account_hint,
-            avoid_route_account,
-            selection_seed,
-        } = selection;
+        request_endpoint: Option<&'static str>,
+        empty: EmptySnapshot,
+    ) -> Result<DispatchCandidates, AppError> {
         // Availability is read in the existing candidate snapshot, never by a
         // remote probe or a new per-attempt health query.
         // Reuse SQL text across requests. Only readers queued before execution
@@ -429,7 +446,18 @@ impl Database {
                 rows
             }
         };
-        let rows = if rows.is_empty() && allow_empty_fallback {
+        let rows = if rows.is_empty() && empty != EmptySnapshot::ReturnEmpty {
+            if empty == EmptySnapshot::CheckGrantBeforeFallback
+                && !Box::pin(self.credential_has_authorized_route(
+                    key_id,
+                    tenant_id,
+                    public_model,
+                    protocol,
+                ))
+                .await?
+            {
+                return Err(AppError::Forbidden);
+            }
             // An empty authorized set must not stop the request. Catalog
             // eligibility and grants can hide every account; dispatch still
             // needs one active upstream on this route.
@@ -456,6 +484,31 @@ impl Database {
                 "authorized routing candidate set exceeds the safety limit".into(),
             ));
         }
+        Ok(DispatchCandidates {
+            tenant_id,
+            key_id,
+            rows,
+        })
+    }
+}
+
+impl DispatchCandidates {
+    pub(crate) fn select(
+        self,
+        selection: RouteSelectionOptions,
+        recovery_probe: bool,
+    ) -> Result<Vec<AuthorizedUpstreamCandidate>, AppError> {
+        let Self {
+            tenant_id,
+            key_id,
+            rows,
+        } = self;
+        let RouteSelectionOptions {
+            upstream_account_hint,
+            avoid_route_account,
+            selection_seed,
+            ..
+        } = selection;
         let mut candidates = BTreeMap::<(Uuid, Uuid), RoutingCandidate>::new();
         let mut account_quota = BTreeMap::new();
         let snapshot_now = unix_millis();
@@ -509,7 +562,9 @@ impl Database {
         }
         Ok(ordered)
     }
+}
 
+impl Database {
     async fn fallback_dispatch_candidates(
         &self,
         tenant_id: Uuid,
