@@ -2295,6 +2295,64 @@ fn archive_bodies() -> [(BufferedArchivePurpose, Bytes); 2] {
     ]
 }
 
+#[tokio::test]
+async fn rejected_raw_bind_yields_only_the_current_archive_claim() {
+    run_sqlite(rejected_raw_bind_contract).await;
+    run_postgres(None, rejected_raw_bind_contract).await;
+}
+
+async fn rejected_raw_bind_contract(url: String) {
+    for rejected_side in ["request", "response"] {
+        let fixture = Fixture::new(url.clone(), false).await;
+        let db = &fixture.state.db;
+        let archive = &fixture.state.archive;
+        let id = fixture.request_id;
+        let tenant = fixture.key.tenant_id;
+        let mut expected = None;
+        for (side, (_, bytes)) in ["request", "response"].into_iter().zip(archive_bodies()) {
+            let object = archive.put_tenant_content(tenant, bytes).await.unwrap();
+            archive
+                .publish_raw_capture(tenant, id, side, &object)
+                .await
+                .unwrap();
+            if side == rejected_side {
+                expected = Some(object.object_locator);
+            }
+        }
+        // A published capture cannot replace a different, unverified pointer.
+        // This is a bind refusal with a live owner, not a lost claim.
+        let changed = archive
+            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        let update = if rejected_side == "request" {
+            "UPDATE request_records SET request_object=$1 WHERE id=$2 AND request_object=$3"
+        } else {
+            "UPDATE request_records SET response_object=$1 WHERE id=$2 AND response_object=$3"
+        };
+        let replace = async |new: &str, old: &str| {
+            let result = sqlx::query(sqlx::AssertSqlSafe(update))
+                .bind(new)
+                .bind(id.to_string())
+                .bind(old)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+        };
+        replace(
+            &changed.object_locator,
+            &format!("gap://{id}/{rejected_side}"),
+        )
+        .await;
+        let stale = fixture.assert_deferred().await;
+        replace(&expected.unwrap(), &changed.object_locator).await;
+        let replacement = fixture.claim().await;
+        db.defer_session_body_archive(stale, id).await.unwrap();
+        fixture.assert_completed_by(replacement, true).await;
+    }
+}
+
 async fn terminal_archive_order_contract(database_url: String) {
     for archive_before_terminal in [
         ArchiveBeforeTerminal::Bound,
