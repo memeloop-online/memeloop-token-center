@@ -2283,7 +2283,21 @@ async fn lost_source_writer_contract(database_url: String) {
             .await
             .unwrap()
     );
-    fixture.assert_completed(true).await;
+    fixture
+        .assert_completed_by(fixture.claim_ready().await, true)
+        .await;
+    let events = fixture.projected_event_ids().await;
+    db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
+        .await
+        .unwrap();
+    assert_eq!(fixture.projected_event_ids().await, events);
+    assert!(
+        db.claim_conversation_archive_tasks(Uuid::now_v7(), 32)
+            .await
+            .unwrap()
+            .iter()
+            .all(|task| task.request_id != fixture.request_id)
+    );
 }
 
 async fn source_failure_contract(database_url: String) {
