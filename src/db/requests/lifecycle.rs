@@ -367,6 +367,7 @@ enum TerminalStatsGate {
 
 #[derive(Default)]
 struct TerminalMetadata {
+    locked_locator: Option<(i64, String, String)>,
     stats_gate: TerminalStatsGate,
     started_marker: bool,
     defer_finished_event: bool,
@@ -1940,7 +1941,7 @@ impl Database {
 
             // Preserve the owner CAS and post-lock guard ordering. A missing
             // locator returns no owner so deferred outbox replay still runs.
-            let (claimed, locked_created_at) = self
+            let (owner, locked_created_at) = self
                 .lock_request_terminal_owner(
                     &mut transaction,
                     input.request_id,
@@ -1964,32 +1965,28 @@ impl Database {
                 }
                 return Ok(result);
             }
-            if pending_receipt.is_some() && claimed == 0 {
+            if pending_receipt.is_some() && owner.is_none() {
                 return Err(AppError::Conflict(
                     "request completed without matching settlement receipt".into(),
                 ));
             }
-            // PostgreSQL's locked locator also bounds the follow-up owner reads;
-            // SQLite retains the original predicate and write-lock behavior.
-            let owner_partition = locked_created_at
-                .map(|value| format!(" AND created_at={value}"))
-                .unwrap_or_default();
-            if reap_orphan && claimed == 1 {
-                let expires_at: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT proxy_owner_expires_at FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4{owner_partition}"))).persistent(false)
-                    .bind(&request_id).bind(&tenant_id).bind(&key_id).bind(&reservation_id)
-                    .fetch_one(&mut *transaction).await?;
-                let owner_now = self.request_owner_now(&mut transaction).await?;
-                if expires_at.is_some_and(|expires_at| expires_at > owner_now) {
+            if let Some(owner) = &owner {
+                if reap_orphan
+                    && let Some(expires_at) = owner.expires_at
+                    && expires_at > self.request_owner_now(&mut transaction).await?
+                {
                     return Err(AppError::Conflict(
                         "proxy request owner is still live".into(),
                     ));
                 }
+                if owner.submission_started_at.is_some() {
+                    return Err(AppError::Conflict(
+                        "submitted image requires authoritative image settlement or quarantine"
+                            .into(),
+                    ));
+                }
             }
-            if claimed == 1 && sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM request_records WHERE id = $1 AND key_id = $2 AND submission_started_at IS NOT NULL{owner_partition}"))).persistent(false)
-                .bind(&request_id).bind(&key_id).fetch_optional(&mut *transaction).await?.is_some() {
-                return Err(AppError::Conflict("submitted image requires authoritative image settlement or quarantine".into()));
-            }
-            if claimed == 0 && defer_archive
+            if owner.is_none() && defer_archive
                 && let Some(existing) = sqlx::query("SELECT status_code, cost_micros, NULLIF(error_code, '') AS error_code, response_object FROM terminal_projection_outbox WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4")
                     .bind(&request_id).bind(&tenant_id).bind(&key_id).bind(&reservation_id)
                     .fetch_optional(&mut *transaction).await?
@@ -2006,20 +2003,20 @@ impl Database {
                 }
                 return Ok(result);
             }
-            let locator = sqlx::query(
-                "SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1",
-            )
-            .bind(&request_id)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or(AppError::NotFound)?;
-            let created_at: i64 = locator.try_get("created_at")?;
-            if locator.try_get::<String, _>("tenant_id")? != tenant_id
-                || locator.try_get::<String, _>("key_id")? != key_id
-            {
-                return Err(AppError::NotFound);
-            }
-            if claimed == 0 {
+            // PostgreSQL already resolved this tenant/key before taking the lock.
+            // SQLite takes its write lock first and still needs the catalog check.
+            let created_at = match self.backend {
+                DatabaseBackend::PostgreSql => locked_created_at.ok_or(AppError::NotFound)?,
+                DatabaseBackend::Sqlite => sqlx::query_scalar(
+                    "SELECT created_at FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3",
+                )
+                .bind(&request_id).bind(&tenant_id).bind(&key_id)
+                .fetch_optional(&mut *transaction).await?.ok_or(AppError::NotFound)?,
+            };
+            if owner.is_none() {
+                let owner_partition = locked_created_at
+                    .map(|value| format!(" AND created_at={value}"))
+                    .unwrap_or_default();
                 let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT reservation_id, completed_at, status_code, cost_micros, error_code, response_object FROM request_records WHERE id = $1 AND created_at = $2 AND tenant_id = $3 AND key_id = $4{owner_partition}",
             )))
@@ -2481,6 +2478,7 @@ impl Database {
                     billing_unit: &reservation.billing_unit,
                 }),
             TerminalMetadata {
+                locked_locator: Some((created_at, tenant_id, key_id)),
                 // The non-deferred transaction joined the writer cohort before
                 // taking its private request and financial locks above.
                 stats_gate: if defer_archive {
@@ -3118,6 +3116,7 @@ pub(super) async fn record_early_terminal_in_transaction(
         Some(crate::model::RequestUsageBasis::NotObserved),
         None,
         TerminalMetadata {
+            locked_locator: None,
             stats_gate: TerminalStatsGate::Acquire,
             started_marker: false,
             defer_finished_event,
@@ -3142,6 +3141,7 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<bool, AppError>> + Send + 'a>> {
     Box::pin(async move {
         let TerminalMetadata {
+            locked_locator,
             stats_gate,
             started_marker,
             defer_finished_event,
@@ -3152,18 +3152,20 @@ fn record_request_finished_with_basis_and_metering_in_transaction<'a, 'connectio
             lock_request_stats_writer_in_transaction(tx).await?;
         }
         let request_id = request.request_id.to_string();
-        let locator = sqlx::query(
-            "SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1",
-        )
-        .bind(&request_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some(locator) = locator else {
-            return Ok(false);
+        let (created_at, tenant_id, key_id) = match locked_locator {
+            Some(locator) => locator,
+            None => {
+                let Some(locator) = sqlx::query_as(
+                    "SELECT created_at, tenant_id, key_id FROM request_record_locators WHERE id = $1",
+                )
+                .bind(&request_id)
+                .fetch_optional(&mut **tx)
+                .await? else {
+                    return Ok(false);
+                };
+                locator
+            }
         };
-        let created_at: i64 = locator.try_get("created_at")?;
-        let tenant_id: String = locator.try_get("tenant_id")?;
-        let key_id: String = locator.try_get("key_id")?;
         let billed_units = metered_usage
             .as_ref()
             .map(|usage| usage.billed_units)
