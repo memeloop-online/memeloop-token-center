@@ -22,6 +22,7 @@ threads-required = 4
 filter = '''
 test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
 or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
+or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
 '''
 threads-required = 4
