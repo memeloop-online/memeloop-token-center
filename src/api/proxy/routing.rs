@@ -206,17 +206,20 @@ pub(super) fn plan_proxy_route(
     } else {
         (forward_native_request(&route, request_json), None, None)
     };
-    let (compact_v2_bridge, wrap_compact_as_sse) = prepare_compact_bridge(
+    let compact = prepare_compact_bridge(
         &route,
         protocol,
         request_json,
-        passthrough_responses,
+        passthrough_responses && responses_chat.is_none(),
         &mut forwarded_json,
     )?;
+    let compact_v2_bridge = compact != CompactBridge::Off;
+    let wrap_compact_as_sse =
+        compact_v2_bridge && request_json.get("stream").and_then(Value::as_bool) == Some(true);
     let upstream_path = if responses_anthropic.is_some() {
         Protocol::AnthropicMessages.path()
     } else {
-        upstream_path_for(protocol, compact_v2_bridge, responses_chat.is_some())
+        upstream_path_for(protocol, compact, responses_chat.is_some())
     };
     let codex_plan = if is_codex {
         Some(codex_transport::prepare_with_rules(
@@ -394,41 +397,74 @@ fn configured_output_reservation_bound(
     Ok(4_096)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactBridge {
+    Off,
+    Dedicated,
+    Summary,
+}
+
 fn prepare_compact_bridge(
     route: &ResolvedUpstream,
     protocol: Protocol,
     request_json: &Value,
     passthrough_responses: bool,
     forwarded_json: &mut Arc<Value>,
-) -> Result<(bool, bool), AppError> {
-    let compact_v2_bridge = matches!(protocol, Protocol::OpenAiResponses)
-        && crate::api::new_api_transport::has_compaction_trigger(request_json)
-        && (crate::provider::is_new_api_driver(&route.driver)
-            || (crate::provider::is_openai_compatible_http_driver(&route.driver)
-                && route
-                    .config
-                    .get("responses_compact_v2_bridge")
-                    .and_then(Value::as_bool)
-                    == Some(true)));
-    let wrap_compact_as_sse =
-        compact_v2_bridge && request_json.get("stream").and_then(Value::as_bool) == Some(true);
-    if passthrough_responses
-        && (compact_v2_bridge || matches!(protocol, Protocol::OpenAiResponsesCompact))
+) -> Result<CompactBridge, AppError> {
+    let summarize = passthrough_responses
+        && matches!(protocol, Protocol::OpenAiResponses)
+        && crate::provider::is_openai_compatible_http_driver(&route.driver)
+        && route
+            .config
+            .get("responses_compact_v2_summary")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let bridge = if !passthrough_responses
+        || !matches!(protocol, Protocol::OpenAiResponses)
+        || !crate::api::new_api_transport::has_compaction_trigger(request_json)
     {
-        *forwarded_json = Arc::new(crate::api::new_api_transport::prepare_compact_request(
+        CompactBridge::Off
+    } else if summarize {
+        CompactBridge::Summary
+    } else if crate::provider::is_new_api_driver(&route.driver)
+        || (crate::provider::is_openai_compatible_http_driver(&route.driver)
+            && route
+                .config
+                .get("responses_compact_v2_bridge")
+                .and_then(Value::as_bool)
+                == Some(true))
+    {
+        CompactBridge::Dedicated
+    } else {
+        CompactBridge::Off
+    };
+    if passthrough_responses
+        && (bridge != CompactBridge::Off || matches!(protocol, Protocol::OpenAiResponsesCompact))
+    {
+        let mut compact = crate::api::new_api_transport::prepare_compact_request(
             forwarded_json,
             &route.upstream_model,
-        )?);
+        )?;
+        if summarize && let Some(input) = compact["input"].as_array_mut() {
+            input.push(serde_json::json!({
+                "role": "user",
+                "content": crate::api::kimi_transport::responses_request::COMPACTION_INSTRUCTION
+            }));
+        }
+        *forwarded_json = Arc::new(compact);
     }
-    Ok((compact_v2_bridge, wrap_compact_as_sse))
+    if summarize {
+        crate::api::new_api_transport::restore_checkpoints(forwarded_json)?;
+    }
+    Ok(bridge)
 }
 
 fn upstream_path_for(
     protocol: Protocol,
-    compact_v2_bridge: bool,
+    compact: CompactBridge,
     responses_chat: bool,
 ) -> &'static str {
-    if compact_v2_bridge || matches!(protocol, Protocol::OpenAiResponsesCompact) {
+    if compact == CompactBridge::Dedicated || matches!(protocol, Protocol::OpenAiResponsesCompact) {
         crate::api::new_api_transport::compact_path()
     } else if matches!(protocol, Protocol::OpenAiAlphaSearch) {
         crate::api::new_api_transport::alpha_search_path()
@@ -863,7 +899,7 @@ mod compact_bridge_tests {
         ] {
             let route = route(driver, config);
             let mut forwarded = forward_native_request(&route, &request);
-            let (bridge, wrap_sse) = prepare_compact_bridge(
+            let bridge = prepare_compact_bridge(
                 &route,
                 Protocol::OpenAiResponses,
                 &request,
@@ -871,8 +907,11 @@ mod compact_bridge_tests {
                 &mut forwarded,
             )
             .unwrap();
-            assert_eq!(bridge, expected_bridge, "{driver}");
-            assert_eq!(wrap_sse, expected_bridge, "{driver}");
+            assert_eq!(
+                bridge == CompactBridge::Dedicated,
+                expected_bridge,
+                "{driver}"
+            );
             assert_eq!(
                 upstream_path_for(Protocol::OpenAiResponses, bridge, false),
                 if expected_bridge {
@@ -895,10 +934,70 @@ mod compact_bridge_tests {
     }
 
     #[test]
+    fn summary_bridge_restores_tool_history_and_can_compact_again() {
+        let route = route("http-json", json!({"responses_compact_v2_summary":true}));
+        let response = crate::api::new_api_transport::compact_to_responses(&json!({
+            "id":"resp_test","output":[{"type":"reasoning"},{"type":"message",
+                "content":[{"type":"output_text","text":"continue the task"}]}]
+        }))
+        .unwrap();
+        let mut checkpoints = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "compaction");
+        let checkpoint = checkpoints.next().unwrap();
+        assert!(checkpoints.next().is_none());
+        let mut request = json!({"stream":true,"tools":[{"type":"function","name":"read"}],
+            "input":[checkpoint,{"type":"function_call","call_id":"c","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"done"}]});
+        for expected in [CompactBridge::Off, CompactBridge::Summary] {
+            if expected == CompactBridge::Summary {
+                request["input"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"compaction_trigger"}));
+            }
+            let mut forwarded = Arc::new(request.clone());
+            let mode = prepare_compact_bridge(
+                &route,
+                Protocol::OpenAiResponses,
+                &request,
+                true,
+                &mut forwarded,
+            )
+            .unwrap();
+            assert_eq!(mode, expected);
+            assert_eq!(
+                upstream_path_for(Protocol::OpenAiResponses, mode, false),
+                "/v1/responses"
+            );
+            assert_eq!(forwarded["input"][0]["role"], "user");
+            assert!(
+                forwarded["input"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("continue the task")
+            );
+            assert_eq!(forwarded["input"][2], request["input"][2]);
+            if mode == CompactBridge::Summary {
+                assert_eq!(forwarded["stream"], false);
+                assert!(forwarded.get("tools").is_none());
+                assert_eq!(
+                    forwarded["input"][3]["content"],
+                    crate::api::kimi_transport::responses_request::COMPACTION_INSTRUCTION
+                );
+            } else {
+                assert_eq!(forwarded["tools"], request["tools"]);
+            }
+        }
+    }
+
+    #[test]
     fn explicit_compact_protocol_keeps_its_existing_path() {
         let route = route("http-json", json!({}));
         let mut forwarded = Arc::new(json!({"model": "upstream-model", "input": "history"}));
-        let (bridge, wrap_sse) = prepare_compact_bridge(
+        let bridge = prepare_compact_bridge(
             &route,
             Protocol::OpenAiResponsesCompact,
             &forwarded.clone(),
@@ -906,8 +1005,7 @@ mod compact_bridge_tests {
             &mut forwarded,
         )
         .unwrap();
-        assert!(!bridge);
-        assert!(!wrap_sse);
+        assert_eq!(bridge, CompactBridge::Off);
         assert_eq!(
             upstream_path_for(Protocol::OpenAiResponsesCompact, bridge, false),
             "/v1/responses/compact"

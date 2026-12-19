@@ -644,6 +644,12 @@ impl ProviderCatalog {
             ]
         });
         let mut http_json_config_schema = config_schema.clone();
+        http_json_config_schema["properties"]["responses_compact_v2_summary"] = json!({
+            "title": "Summarize context with Responses",
+            "type": "boolean",
+            "default": false,
+            "description": "Use the regular Responses endpoint for context summaries. The client receives a readable, encoded checkpoint and returns it as conversation history."
+        });
         http_json_config_schema["properties"]["responses_compact_v2_bridge"] = json!({
             "title": "Responses compact v2 bridge",
             "type": "boolean",

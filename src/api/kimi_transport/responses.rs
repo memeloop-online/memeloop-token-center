@@ -127,7 +127,7 @@ pub(in crate::api) fn compaction_item(id: &str, text: &str) -> Value {
     json!({"id":id,"type":"compaction","encrypted_content":compaction_blob(text)})
 }
 
-pub(super) fn compaction_text(item: &Value) -> Result<Option<String>, super::AppError> {
+pub(in crate::api) fn compaction_text(item: &Value) -> Result<Option<String>, super::AppError> {
     use base64::Engine as _;
     let Some(encoded) = item["encrypted_content"]
         .as_str()
