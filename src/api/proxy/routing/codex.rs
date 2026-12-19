@@ -637,10 +637,21 @@ async fn send_codex_attempt_once(
                     delay: context.transport_policy.connect_retry_delay,
                 };
                 turn.execute(handshake, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
-                    .await.map_err(|code| if turn.send_failure(code) {
-                        ProxySendError::AmbiguousResponse(code)
-                    } else {
-                        ProxySendError::CandidateUnavailable
+                    .await.map_err(|code| {
+                        let ambiguous = turn.send_failure(code);
+                        tracing::warn!(
+                            %request_id,
+                            stage = "websocket_send_failure",
+                            code,
+                            ambiguous,
+                            client_cache_hit = transport_identity.cache_hit,
+                            "WebSocket send failed"
+                        );
+                        if ambiguous {
+                            ProxySendError::AmbiguousResponse(code)
+                        } else {
+                            ProxySendError::CandidateUnavailable
+                        }
                     })?
             } else {
                 client.execute(request).await.map_err(|error| {
