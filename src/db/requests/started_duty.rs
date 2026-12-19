@@ -83,13 +83,24 @@ pub(super) async fn enqueue_proxy(
     insert_envelope(tx, request, created_at, legacy, envelope).await
 }
 
+// Retirement is one-way. Only writers that can still create a legacy marker
+// need to synchronize with the handoff. Re-read under the lock if it races us.
+async fn legacy_writers_active(tx: &mut Transaction<'_, Any>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT CASE WHEN legacy_writers_active THEN
+            (SELECT legacy_writers_active FROM request_started_duty_receipt WHERE singleton=1 FOR SHARE)
+            ELSE false END FROM request_started_duty_receipt WHERE singleton=1",
+    )
+    .fetch_one(&mut **tx)
+    .await
+}
+
 async fn mark_legacy(
     tx: &mut Transaction<'_, Any>,
     request: &NewRequest,
     created_at: i64,
 ) -> Result<bool, AppError> {
-    let legacy:bool=sqlx::query_scalar("SELECT legacy_writers_active FROM request_started_duty_receipt WHERE singleton=1 FOR SHARE")
-        .fetch_one(&mut **tx).await?;
+    let legacy = legacy_writers_active(tx).await?;
     if legacy {
         let changed=sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5")
             .bind(request.request_id.to_string()).bind(created_at).bind(request.tenant_id.to_string())
@@ -396,8 +407,7 @@ impl Database {
                     upstream_account_id: None,
                     model_route_id: None,
                 };
-                let active:bool=sqlx::query_scalar("SELECT legacy_writers_active FROM request_started_duty_receipt WHERE singleton=1 FOR SHARE")
-                    .fetch_one(&mut *tx).await?;
+                let active = legacy_writers_active(&mut tx).await?;
                 insert_frozen(&mut tx, &request, at, active).await?;
                 if !active {
                     // After the explicit old-publisher handoff, move the real

@@ -307,8 +307,8 @@ async fn postgres_capability_batched_readiness_rechecks_catalog_receipt_and_arch
 
 impl crate::db::Database {
     /// Explicit rolling-upgrade handoff. The operator must already have stopped
-    /// every old producer AND publisher. New producers hold this receipt FOR
-    /// SHARE until commit, so all pre-handoff markers precede the final sweep.
+    /// every old producer AND publisher. Producers writing a legacy marker hold
+    /// this receipt FOR SHARE until commit, so markers precede the final sweep.
     /// Retrying never restarts an in-progress/completed sweep.
     pub async fn retire_legacy_started_publishers(&self) -> Result<(), sqlx::Error> {
         if !matches!(self.backend, crate::db::DatabaseBackend::PostgreSql) {
