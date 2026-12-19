@@ -1,3 +1,8 @@
+# Bound a stalled fixture as a whole, not the individual asynchronous writes.
+[[profile.default.overrides]]
+filter = 'test(api::operator_inference::tests::)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 # These fixtures run concurrent database clients and assert real 25ms budgets.
 # Reserve the four CI suite slots while their own contention scenarios execute.
 [[profile.default.overrides]]

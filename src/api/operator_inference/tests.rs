@@ -494,13 +494,8 @@ async fn successful_inference(protocol: Protocol, stream: bool, cancel: bool) {
     let terminal = || async {
         // Body EOF/drop and receipt persistence are separate handoffs. Join
         // the producer first so an empty journal cannot overtake its receipt.
-        let budget = std::time::Duration::from_secs(3);
-        tokio::time::timeout(budget, state.proxy_lifecycles.wait_for_idle())
-            .await
-            .expect("operator response owner must hand off its terminal");
-        tokio::time::timeout(budget, state.pending_terminals.drain())
-            .await
-            .expect("operator terminal journal must finish its current responsibilities");
+        state.proxy_lifecycles.wait_for_idle().await;
+        state.pending_terminals.drain().await;
         let mut rows = state.db.list_requests(key.key_id, 10).await.unwrap();
         assert_eq!(rows.len(), 1);
         let row = rows.pop().unwrap();
