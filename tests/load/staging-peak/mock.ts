@@ -1,4 +1,5 @@
 import { createMockServer, MockState, streamChatSse } from "../benchmark-memory.ts";
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -38,21 +39,23 @@ export function createStagingMock() {
         if(followup && body.messages.at(-1).tool_call_id!=="call_staging_echo") { response.writeHead(400); response.end(); return; }
         const message=followup?{role:"assistant",content:"tool-complete"}:{role:"assistant",content:null,tool_calls:[{id:"call_staging_echo",type:"function",function:{name:"staging_echo",arguments:'{"value":"synthetic"}'}}]};
         response.writeHead(200,{"content-type":"application/json"});
-        response.end(JSON.stringify({id:"chatcmpl-staging-tool",object:"chat.completion",model:body.model,choices:[{index:0,message,finish_reason:followup?"stop":"tool_calls"}],usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}})); return;
+        response.end(JSON.stringify({id:`chatcmpl-${randomUUID()}`,object:"chat.completion",model:body.model,choices:[{index:0,message,finish_reason:followup?"stop":"tool_calls"}],usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}})); return;
       }
       if (match[1] === "slow-read") { request.pause(); await delay(250); request.resume(); }
       if(request.url==="/v1/chat/completions") {
         const chunks:Buffer[]=[];for await(const chunk of request)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if(body.stream||body.benchmark?.mode==="stream"){await streamChatSse(request,response,state,Number(body.benchmark?.bytes??4096),Math.max(4096,Math.min(Number(body.benchmark?.chunk_bytes??4096),1048576)),Number(body.benchmark?.delay_ms??0));return;}
+        const id=`chatcmpl-${randomUUID()}`;
+        if(body.stream||body.benchmark?.mode==="stream"){await streamChatSse(request,response,state,Number(body.benchmark?.bytes??4096),Math.max(4096,Math.min(Number(body.benchmark?.chunk_bytes??4096),1048576)),Number(body.benchmark?.delay_ms??0),undefined,id);return;}
         const text=body.benchmark?"x".repeat(Number(body.benchmark.bytes)):"ok";
-        response.writeHead(200,{"content-type":"application/json"});response.end(JSON.stringify({id:"chatcmpl-staging",object:"chat.completion",model:body.model,choices:[{index:0,message:{role:"assistant",content:text},finish_reason:"stop"}],usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}}));return;
+        response.writeHead(200,{"content-type":"application/json"});response.end(JSON.stringify({id,object:"chat.completion",model:body.model,choices:[{index:0,message:{role:"assistant",content:text},finish_reason:"stop"}],usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}}));return;
       }
       if(request.url==="/v1/responses") {
         const chunks:Buffer[]=[]; for await(const chunk of request) chunks.push(Buffer.from(chunk));
         const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
         const text="x".repeat(Number(body.benchmark?.bytes??2));
-        const item={id:"msg_staging",type:"message",status:"completed",role:"assistant",content:[{type:"output_text",text,annotations:[]}]};
-        const complete={id:"resp_staging",object:"response",status:"completed",model:body.model,output:[item],usage:{input_tokens:2,output_tokens:1,total_tokens:3}};
+        const suffix=randomUUID().replaceAll("-","");
+        const item={id:`msg_${suffix}`,type:"message",status:"completed",role:"assistant",content:[{type:"output_text",text,annotations:[]}]};
+        const complete={id:`resp_${suffix}`,object:"response",status:"completed",model:body.model,output:[item],usage:{input_tokens:2,output_tokens:1,total_tokens:3}};
         if(!body.stream){response.writeHead(200,{"content-type":"application/json"});response.end(JSON.stringify(complete));return;}
         response.writeHead(200,{"content-type":"text/event-stream"}); let sequence=0;
         const event=async(type:string,data:Record<string,unknown>)=>{

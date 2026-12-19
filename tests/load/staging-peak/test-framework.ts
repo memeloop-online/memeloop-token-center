@@ -19,7 +19,8 @@ test("external staging mock reuses gateway JSON/SSE contracts and isolates failu
     const json = await fetch(`${url}/scenario/normal/v1/chat/completions`, { method: "POST", body: JSON.stringify({ model: "isolated-mock", messages: [{ role: "user", content: "test" }] }) });
     assert.equal(json.status, 200); assert.equal((await json.json() as any).choices[0].message.content, "ok");
     const sse = await fetch(`${url}/scenario/normal/v1/chat/completions`, { method: "POST", body: JSON.stringify({ model: "isolated-mock", benchmark: { mode: "stream", bytes: 8192, chunk_bytes: 4096 } }) });
-    assert.equal(sse.status, 200); assert.match(await sse.text(), /data: \[DONE\]/);
+    const firstStream = await sse.text();
+    assert.equal(sse.status, 200); assert.match(firstStream, /data: \[DONE\]/);
     const chat = await fetch(`${url}/scenario/normal/v1/chat/completions`, {
       method: "POST",
       body: JSON.stringify({ model: "isolated-mock", stream: true, messages: [{ role: "user", content: "test" }] }),
@@ -27,6 +28,10 @@ test("external staging mock reuses gateway JSON/SSE contracts and isolates failu
     assert.equal(chat.status, 200);
     assert.equal(chat.headers.get("content-type"), "text/event-stream");
     const stream = await chat.text();
+    const ids = (body: string) => new Set([...body.matchAll(/"id":"(chatcmpl-[^"]+)"/g)].map(m => m[1]));
+    assert.equal(ids(stream).size, 1);
+    assert.equal(ids(firstStream).size, 1);
+    assert.equal(ids(firstStream + stream).size, 2);
     assert.equal(Buffer.byteLength(stream), Number(chat.headers.get("content-length")));
     assert.match(stream, /"completion_tokens":1/);
     assert.match(stream, /data: \[DONE\]\n\n$/);
@@ -71,7 +76,22 @@ test("tool session mock preserves the tool-call identity through its result", as
 test("native Responses SSE exposes completed usage and output",async()=>{
   const {server}=createStagingMock();await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
   const address=server.address();assert(address&&typeof address!=="string");
-  try{const response:Response=await fetch(`http://127.0.0.1:${address.port}/scenario/normal/v1/responses`,{method:"POST",body:JSON.stringify({model:"synthetic",input:"test",stream:true,benchmark:{bytes:8192}})});const text=await response.text();assert.match(text,/event: response.completed/);assert.match(text,/"input_tokens":2/);assert.match(text,/"output_text"/);}finally{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  try {
+    const send = () => fetch(`http://127.0.0.1:${address.port}/scenario/normal/v1/responses`, {
+      method:"POST",body:JSON.stringify({model:"synthetic",input:"test",stream:true,benchmark:{bytes:8192}})
+    }).then(response => response.text());
+    const responses = new Set<string>();
+    for (const text of await Promise.all([send(), send()])) {
+      assert.match(text,/event: response.completed/);
+      assert.match(text,/"input_tokens":2/);
+      assert.match(text,/"output_text"/);
+      const ids = [...text.matchAll(/"id":"(resp_[^"]+)"/g)].map(m => m[1]);
+      assert.equal(ids.length, 2);
+      assert.equal(ids[0], ids[1]);
+      responses.add(ids[0]!);
+    }
+    assert.equal(responses.size, 2);
+  } finally {server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
 
 import { referencePlan } from "./reference-plan.ts";

@@ -200,10 +200,6 @@ async function streamAssetBytes(request: IncomingMessage, response: ServerRespon
   } finally { state.end(); }
 }
 
-function chatSseFrame(choices: unknown[], usage?: Obj): Buffer {
-  return Buffer.from(`data: ${JSON.stringify({ id: "chatcmpl-memory-stream", object: "chat.completion.chunk", model: "benchmark-text", choices, ...(usage ? { usage } : {}) })}\n\n`);
-}
-
 async function writeStreamChunk(response: ServerResponse, chunk: Buffer): Promise<boolean> {
   if (response.destroyed) return false;
   if (response.write(chunk)) return true;
@@ -216,7 +212,10 @@ async function writeStreamChunk(response: ServerResponse, chunk: Buffer): Promis
   return !response.destroyed;
 }
 
-export async function streamChatSse(request: IncomingMessage, response: ServerResponse, state: MockState, total: number, maximumFrameBytes: number, delayMs: number, barrier?: StreamStartBarrier): Promise<void> {
+export async function streamChatSse(request: IncomingMessage, response: ServerResponse, state: MockState, total: number, maximumFrameBytes: number, delayMs: number, barrier?: StreamStartBarrier, id = "chatcmpl-memory-stream"): Promise<void> {
+  function chatSseFrame(choices: unknown[], usage?: Obj): Buffer {
+    return Buffer.from(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", model: "benchmark-text", choices, ...(usage ? { usage } : {}) })}\n\n`);
+  }
   const finish = chatSseFrame([{ index: 0, delta: {}, finish_reason: "stop" }]);
   const usage = chatSseFrame([], { prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 });
   const done = Buffer.from("data: [DONE]\n\n");
