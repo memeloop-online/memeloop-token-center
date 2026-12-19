@@ -33,6 +33,35 @@ without access to provider credentials.
 With a gateway URL and a client credential, call `GET /v1/models` to see
 which models you can use. [Connect a client and send your first request](https://memeloop-online.github.io/memeloop-token-center/en/guide/getting-started).
 
+### Example: summarize a test run
+
+Use a test gateway. In a private Bash session, set `MTC_URL` to its base URL
+without `/v1` or a trailing slash, and supply `MTC_CLIENT_KEY` through your
+secret manager. Use an MTC client credential, not a provider key.
+
+```bash
+curl -fsS "${MTC_URL:?}/v1/models" \
+  -H "Authorization: Bearer ${MTC_CLIENT_KEY:?}"
+```
+
+Pick a model ID from `data` that supports Chat Completions. If the list is
+empty, check route access with the administrator. Replace `example-chat`
+below with that ID. This second request can incur usage charges.
+
+```bash
+curl -fsS "${MTC_URL:?}/v1/chat/completions" \
+  -H "Authorization: Bearer ${MTC_CLIENT_KEY:?}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "example-chat",
+    "messages": [{"role": "user", "content": "In one sentence: 7 of 8 demo tests passed. One timed out."}]
+  }'
+```
+
+Look for the summary in `choices[0].message.content`. To check which model
+handled the request and how much it used, [review your requests](https://memeloop-online.github.io/memeloop-token-center/en/guide/requests/)
+or call `GET /self/v1/requests?limit=5` with the same credential.
+
 ## Documentation
 
 - [Upstream accounts](https://memeloop-online.github.io/memeloop-token-center/en/guide/upstreams) · [Model routing](https://memeloop-online.github.io/memeloop-token-center/en/guide/routing) · [Client credentials](https://memeloop-online.github.io/memeloop-token-center/en/guide/credentials)
