@@ -764,6 +764,11 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
     .await
     .unwrap();
     let mut history = fixture.contender.pool.begin().await.unwrap();
+    // A retired writer receipt must not serialize admissions behind its row lock.
+    sqlx::query("SELECT singleton FROM request_started_duty_receipt WHERE singleton=1 AND NOT legacy_writers_active FOR UPDATE")
+        .fetch_one(&mut *history)
+        .await
+        .unwrap();
     sqlx::query("LOCK TABLE request_history_state IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *history)
         .await
