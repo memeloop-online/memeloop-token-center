@@ -479,6 +479,29 @@ async fn rewrite_reopened_session_body_if_present(
     Ok(())
 }
 
+/// A late request receipt can arrive after a gap was acknowledged. Reuse the
+/// existing rebuild lane to enrich the original observation, not its usage.
+pub(crate) async fn reopen_empty_session_body(
+    transaction: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE conversation_projection_outbox
+         SET projected_at=NULL, semantic_snapshot_json=NULL, semantic_payload_snapshot_json=NULL,
+             lease_owner='session-body-rebuild', lease_expires_at=9223372036854775807,
+             terminal_lease_expires_at=NULL
+         WHERE request_id=$1 AND projected_at IS NOT NULL AND statistics_outcome='session_body'
+           AND lease_owner IS NULL AND terminal_lease_owner IS NULL
+           AND EXISTS (SELECT 1 FROM conversation_observations o
+                       WHERE o.request_id=$1 AND o.key_id=conversation_projection_outbox.key_id
+                         AND o.leaf_node_hash IS NULL)",
+    )
+    .bind(request_id.to_string())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn wake_session_body_archive_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: Uuid,

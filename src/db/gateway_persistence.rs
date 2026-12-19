@@ -1008,6 +1008,13 @@ impl Database {
         if changed.rows_affected() == 1
             && let Some(success) = success
         {
+            if success && (recovery || existing.as_deref() == Some("gap")) {
+                super::requests::conversations::reopen_empty_session_body(
+                    &mut transaction,
+                    identity.request_id,
+                )
+                .await?;
+            }
             super::requests::conversations::wake_session_body_archive_in_transaction(
                 &mut transaction,
                 identity.request_id,

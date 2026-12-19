@@ -554,6 +554,18 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture.capture().await;
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    // The request receipt may follow a completed gap with only the identity.
+    let mut tx = fixture.state.db.pool.begin().await.unwrap();
+    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=$1, statistics_outcome='session_body', lease_owner=NULL, terminal_lease_owner=NULL WHERE request_id=$2")
+        .bind(unix_millis())
+        .bind(fixture.request_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    reopen_empty_session_body(&mut tx, fixture.request_id)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     fixture.assert_completed(true).await;
     let rows = sqlx::query(
         "SELECT id, leaf_node_hash FROM conversation_observations WHERE request_id = $1",
