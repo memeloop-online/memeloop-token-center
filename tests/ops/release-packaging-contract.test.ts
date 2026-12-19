@@ -363,6 +363,22 @@ test('action pins require a complete immutable SHA, not a trailing version comme
   }
 });
 
+const backupPackagingSteps = [
+  'Validate pinned backup egress preparation and safety counterexamples',
+  'Exercise bounded CNPG export, interrupted copy and isolated full restore',
+  'Exercise aggregate CNPG capacity exhaustion and fail-closed restore receipts',
+  'Render suspended CNPG preparation only (never deploy)',
+  'Exercise rootless offhost CSI leases and independent copy bundle',
+  'Render independently traceable suspended copy preparation (never deploy)',
+  'Exercise independent rootless restore CSI collectors and receipt contracts',
+  'Render independently traceable suspended restore preparation (never deploy)',
+] as const;
+const backupPackagingArtifacts = [
+  'cnpg-hard-capacity-preparation',
+  'cnpg-copy-preparation',
+  'cnpg-restore-preparation',
+] as const;
+
 test('release contains only runtime images and no retired migration delivery surface', () => {
   const dockerfile = read('Dockerfile');
   const compose = read('compose.yaml');
@@ -546,6 +562,7 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(parsed.jobs?.[jobName]?.if, '${{ !cancelled() }}', `${jobName} must run even if scope detection fails`);
   }
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
+  assert.equal(parsed.jobs?.changes?.outputs?.backup, '${{ steps.scope.outputs.backup }}');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
   assert.ok(read('scripts/ci/detect-expensive-ci-scopes.ts').includes('--find-renames=100%'));
@@ -581,6 +598,14 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(githubRelease?.steps?.some((step) => step.run?.includes('create-github-release-assets.ts')));
   assert.ok(githubRelease?.steps?.some((step) => step.run?.includes('gh release create')));
   const packaging = parsed.jobs?.packaging;
+  const backupIf = "needs.changes.outputs.backup == 'true'";
+  for (const name of backupPackagingSteps) {
+    assert.equal(packaging?.steps?.find((step) => step.name === name)?.if, backupIf, name);
+  }
+  for (const name of backupPackagingArtifacts) {
+    const step = packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name);
+    assert.equal(step?.if, backupIf, name);
+  }
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
   assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
     'type=gha,scope=plugin-installer',
@@ -597,7 +622,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
-  const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', plugin_installer: 'true', is_version_tag: 'false' };
+  const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', backup: 'true', plugin_installer: 'true', is_version_tag: 'false' };
   const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
@@ -651,6 +676,15 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   steps['memory-scope'].outputs.memory = 'false';
   assert.equal(admits(memoryBuild?.if), false, 'non-memory scope must not build');
   steps['memory-scope'].outputs.memory = 'true';
+  const backupSteps = [
+    ...backupPackagingSteps.map((name) => jobs.packaging?.steps?.find((step) => step.name === name)),
+    ...backupPackagingArtifacts.map((name) => jobs.packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)),
+  ];
+  for (const [backup, expected] of [['true', true], ['false', false]] as const) {
+    needs.changes!.outputs.backup = backup;
+    for (const step of backupSteps) assert.equal(admits(step?.if), expected, step?.name ?? String(step?.with?.name));
+  }
+  needs.changes!.outputs.backup = 'true';
   for (const name of ['Build the cached hardened plugin installer contract image', 'Build and exercise the hardened plugin installer image']) {
     assert.equal(admits(jobs.packaging?.steps?.find(step => step.name === name)?.if), true, name);
   }

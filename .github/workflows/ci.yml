@@ -86,6 +86,7 @@ jobs:
       migration: ${{ steps.scope.outputs.migration }}
       archive: ${{ steps.scope.outputs.archive }}
       memory: ${{ steps.scope.outputs.memory }}
+      backup: ${{ steps.scope.outputs.backup }}
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
       version_tag: ${{ steps.release.outputs.version_tag }}
@@ -1895,45 +1896,56 @@ jobs:
           KUBECONFORM_BIN: /tmp/kubeconform
         run: node --test tests/ops/helm-packaging-contract.test.ts tests/ops/archive-budget-rollout.test.ts
       - name: Validate pinned backup egress preparation and safety counterexamples
+        if: needs.changes.outputs.backup == 'true'
         env:
           KUBECONFORM_BIN: /tmp/kubeconform
         run: node --test tests/deployment/backup-egress/contract.test.ts
       - name: Exercise bounded CNPG export, interrupted copy and isolated full restore
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 12
         run: node --test tests/deployment/cnpg-backup/contract.test.ts
       - name: Exercise aggregate CNPG capacity exhaustion and fail-closed restore receipts
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 12
         run: node --test tests/deployment/cnpg-backup/hard-capacity.test.ts tests/deployment/cnpg-backup/export-supervisor.test.ts tests/deployment/cnpg-backup/storage-preflight.test.ts tests/deployment/cnpg-backup/source-space.test.ts tests/deployment/cnpg-backup/source-filesystem.test.ts tests/deployment/cnpg-backup/source-collector.test.ts tests/deployment/cnpg-backup/volume-identity.test.ts tests/deployment/cnpg-backup/prepare-artifact.test.ts
       - name: Render suspended CNPG preparation only (never deploy)
+        if: needs.changes.outputs.backup == 'true'
         env:
           BACKUP_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node tests/deployment/cnpg-backup/prepare-artifact.ts "$RUNNER_TEMP/cnpg-hard-capacity-preparation"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.changes.outputs.backup == 'true'
         with:
           name: cnpg-hard-capacity-preparation
           path: ${{ runner.temp }}/cnpg-hard-capacity-preparation
           if-no-files-found: error
       - name: Exercise rootless offhost CSI leases and independent copy bundle
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 5
         run: node --test tests/deployment/cnpg-backup/copy-guard.test.ts tests/deployment/cnpg-backup/prepare-copy-artifact.test.ts
       - name: Render independently traceable suspended copy preparation (never deploy)
+        if: needs.changes.outputs.backup == 'true'
         env:
           BACKUP_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node tests/deployment/cnpg-backup/prepare-copy-artifact.ts "$RUNNER_TEMP/cnpg-copy-preparation"
       - name: Upload standalone copy preparation with upload-artifact v4
+        if: needs.changes.outputs.backup == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: cnpg-copy-preparation
           path: ${{ runner.temp }}/cnpg-copy-preparation
           if-no-files-found: error
       - name: Exercise independent rootless restore CSI collectors and receipt contracts
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 5
         run: node --test tests/deployment/cnpg-backup/restore-guard.test.ts
       - name: Render independently traceable suspended restore preparation (never deploy)
+        if: needs.changes.outputs.backup == 'true'
         env:
           BACKUP_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node tests/deployment/cnpg-backup/prepare-restore-artifact.ts "$RUNNER_TEMP/cnpg-restore-preparation"
       - name: Upload standalone restore preparation with upload-artifact v4
+        if: needs.changes.outputs.backup == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: cnpg-restore-preparation
