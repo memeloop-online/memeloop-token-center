@@ -3872,6 +3872,57 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
 mod rebuild_partition_tests;
 
 #[tokio::test]
+async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let key = fixture.key.key_id.to_string();
+    let financial = fixture.projected_event_ids().await;
+    for session in [None, Some("busy-session")] {
+        let hints = ConversationHints {
+            session_id: session.map(str::to_owned),
+            ..Default::default()
+        };
+        sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1 WHERE request_id=$2")
+            .bind(serde_json::to_string(&hints).unwrap())
+            .bind(fixture.request_id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let owner = fixture.claim().await;
+        let _session = db.archive_writers.session(&key, "busy-session").await;
+        let _rebuild = db.archive_writers.rebuild.lock().await;
+        let completed = tokio::time::timeout(
+            crate::worker::WRITE_INTERVAL * 10,
+            crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
+        )
+        .await
+        .expect("a slow local owner must not retain a worker until lease expiry")
+        .unwrap();
+        assert!(!completed);
+        let pending: bool = sqlx::query_scalar(
+            "SELECT projected_at IS NULL AND lease_owner='terminal-v118'
+             AND terminal_lease_owner IS NULL AND terminal_lease_expires_at > $2
+             FROM conversation_projection_outbox WHERE request_id=$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(unix_millis())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(pending);
+        assert_eq!(fixture.projected_event_ids().await, financial);
+    }
+    fixture.assert_completed(true).await;
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn postgres_independent_body_completes_alongside_online_writers() {
     independent_body_with_references(false).await;
     independent_body_with_references(true).await;
@@ -4074,7 +4125,27 @@ async fn independent_body_with_references(with_parent: bool) {
         );
     }
     same_session.rollback().await.unwrap();
-    fixture.assert_completed_by(owner, true).await;
+    // Hold just the session lock (not the source rows) from another backend.
+    // A confirmed rollback must leave the same prepared owner able to publish.
+    let mut sibling = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,$2))")
+        .bind(format!("{key}:independent-body"))
+        .bind(EXPLICIT_SESSION_LOCK_SEED)
+        .execute(&mut *sibling)
+        .await
+        .unwrap();
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let archive = archive_retry::FIRST_BUSY_ROLLBACK
+        .scope(gate.clone(), fixture.assert_completed_by(owner, true));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(archive, async {
+            gate.wait().await;
+            sibling.rollback().await.unwrap();
+            gate.wait().await;
+        });
+    })
+    .await
+    .expect("a brief sibling conflict must resolve without another claim");
     online.rollback().await.unwrap();
     let row = sqlx::query("SELECT o.upstream_response_id,k.request_count FROM conversation_observations o JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id AND k.key_id=o.key_id WHERE o.request_id=$1")
         .bind(request).fetch_one(&db.pool).await.unwrap();
