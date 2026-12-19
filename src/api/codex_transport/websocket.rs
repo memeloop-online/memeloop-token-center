@@ -373,15 +373,29 @@ impl Turn {
             model: route.upstream_model.clone(),
         };
         let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
-        let mut socket = match idle {
-            Some(Idle::Native(idle))
-                if idle.identity == identity
-                    && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
-            {
-                idle.socket
+        let mut downstream = self.downstream.clone();
+        let reusable = if let Some(Idle::Native(mut idle)) = idle
+            && idle.identity == identity
+            && self.previous.as_ref().is_none_or(|id| id == &idle.response)
+        {
+            let ready = tokio::select! {
+                biased;
+                _ = downstream.changed() => return Err("downstream_disconnected"),
+                ready = upstream::reusable(&mut idle.socket) => ready,
+            };
+            if !ready {
+                tracing::warn!(request_id = %handshake.request_id, continuation = self.previous.is_some(),
+                    "discarding unavailable idle websocket before create");
             }
-            _ if self.previous.is_some() => return Err(MISSING),
-            _ => {
+            ready.then_some(idle.socket)
+        } else {
+            None
+        };
+        let mut socket = match reusable {
+            Some(socket) => socket,
+            // A delta cannot reconstruct the state of a lost native session.
+            None if self.previous.is_some() => return Err(MISSING),
+            None => {
                 request.headers_mut().insert(
                     "openai-beta",
                     session.protocol.map_or_else(
@@ -389,7 +403,6 @@ impl Turn {
                         |rule| rule.beta.clone(),
                     ),
                 );
-                let mut downstream = self.downstream.clone();
                 let result = tokio::select! {
                     biased;
                     _ = downstream.changed() => return Err("downstream_disconnected"),
