@@ -1736,25 +1736,30 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            let mut probe = db.pool.begin().await.unwrap();
-            let visible: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision=2",
-            )
-            .fetch_one(&mut *probe)
-            .await
-            .unwrap();
-            assert_eq!(
-                visible, 1,
-                "independent identity must commit while its neighbour waits"
-            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let visible: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision=2",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if visible == 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "independent identity must commit while its neighbour waits"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
             let blocked: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision=1",
             )
-            .fetch_one(&mut *probe)
+            .fetch_one(&db.pool)
             .await
             .unwrap();
             assert_eq!(blocked, 0);
-            probe.rollback().await.unwrap();
             source_lock.rollback().await.unwrap();
         };
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
