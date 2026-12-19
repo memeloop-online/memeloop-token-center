@@ -149,6 +149,26 @@ const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(p
   || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
 const migration = rust && !migrationUnchanged;
 
+// Archive checks were a separate PR workflow. Keep the original path scope,
+// including both sides of moves, and never skip on an unverifiable merge.
+if (eventName === 'pull_request' && verifiedMergeMode) {
+  const archiveFiles = new Set([
+    'src/worker.rs', 'src/gateway_body.rs', 'src/api/audio.rs', 'src/api/auth.rs',
+    'src/api/traffic.rs', 'src/api/sse/unique_json.rs', 'src/api/session_reading.rs',
+    'src/api/proxy.rs', 'src/api/proxy/request_source.rs', 'src/api/proxy/buffered_upstream.rs',
+    'src/api/proxy/persistence.rs', 'src/api/proxy/streaming.rs', 'src/api/proxy/upstream_response.rs',
+    'src/api/proxy/tests/archive_terminal.rs', 'src/api/proxy/tests/gateway_persistence.rs',
+    '.github/workflows/conversation-objects.yml', '.github/workflows/ci.yml',
+    'scripts/ci/detect-expensive-ci-scopes.ts',
+  ]);
+  const archiveRoots = [
+    'src/archive/', 'src/db/', 'src/gateway_body/', 'src/response_archive_spool/',
+    '.github/actions/local-postgres/', '.github/actions/archive-rustfs/', '.github/actions/archive-contract/',
+  ];
+  const archive = !verifiedPr || paths.some(path => archiveFiles.has(path) || archiveRoots.some(root => path.startsWith(root)));
+  appendFileSync(outputValue, `archive=${String(archive)}\n`, 'utf8');
+}
+
 appendFileSync(
   outputValue,
   `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nplugin_installer=${String(pluginInstaller)}\n`,

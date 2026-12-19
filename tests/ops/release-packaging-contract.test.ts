@@ -18,7 +18,7 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
+  const downstreamChecks = ['api-contract', 'archive-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
   const isolated = (environment: string, status: string) => runInNewContext(
@@ -243,7 +243,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.equal(fetchBase?.if, "runner.environment == 'self-hosted' && github.event_name == 'push'");
   assert.equal(fetchBase?.env?.BASE_REMOTE, "${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}");
   assert.ok(fetchBase?.run?.includes('--depth=1 "$BASE_REMOTE" "$BEFORE"'));
-  const consumers = ['changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract'];
+  const consumers = ['changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];

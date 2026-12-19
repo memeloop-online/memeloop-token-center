@@ -66,24 +66,25 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     assert.match(git('diff', '--name-only', eventBase, merge), /^src\/runtime\.rs$/m,
       'the stale event-base comparison must reproduce the unrelated runtime change');
 
-    const resolve = (checkout: string, head: string): { scopes: Record<string, string>; evidence: Record<string, unknown> } => {
+    const resolve = (checkout: string, head: string) => {
       const output = join(temporary, 'scope-output.txt');
       writeFileSync(output, '');
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      return {
-        scopes: Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2))),
-        evidence: JSON.parse(result),
-      };
+      const { archive, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      assert.ok(archive === 'true' || archive === 'false');
+      return { archive, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
+    assert.equal(verified.archive, 'false');
     assert.deepEqual(verified.scopes, webOnly);
     assert.equal(verified.evidence.comparison_base, actualBase);
     assert.equal(verified.evidence.change_count, 1);
     assert.equal(verified.evidence.force_full, false);
     for (const [checkout, head] of [[merge, actualBase], [merge, 'not-a-sha'], [prHead, prHead]]) {
       const fallback = resolve(checkout!, head!);
+      assert.equal(fallback.archive, 'true');
       assert.deepEqual(fallback.scopes, fullPlugin);
       assert.equal(fallback.evidence.force_full, true);
     }
@@ -161,8 +162,11 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const candidate = commit('review browser boundary', actualBase);
       const checkout = commit('verified browser boundary', actualBase, candidate);
       git('update-ref', 'HEAD', checkout);
-      const result = resolve(checkout, candidate).scopes;
-      assert.deepEqual(result, expected, paths.join(', '));
+      const result = resolve(checkout, candidate);
+      assert.deepEqual(result.scopes, expected, paths.join(', '));
+      if (paths.some(path => path.startsWith('src/db/') || path === 'src/api/proxy.rs')) {
+        assert.equal(result.archive, 'true', paths.join(', '));
+      }
       const changes = paths.map(path => ['M', path] as Change);
       const unverified = paths.every(path => /^(docs|web)\//.test(path)) ? webOnly
         : paths.every(path => path.startsWith('ops/') || path === docs || path.startsWith('docs/')) ? full : fullPlugin;
@@ -183,7 +187,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const candidate = commit('cross-boundary rename', base);
       const checkout = commit('verified rename', base, candidate); git('update-ref', 'HEAD', checkout);
       assert.match(git('diff', '--name-status', '--find-renames=100%', base, checkout), /^R100\t/m);
-      assert.deepEqual(resolve(checkout, candidate).scopes, fullPlugin, `${from} -> ${to}`);
+      const renamed = resolve(checkout, candidate);
+      assert.deepEqual(renamed.scopes, fullPlugin, `${from} -> ${to}`);
+      assert.equal(renamed.archive, String(from === statsLock || to === statsLock));
     }
     git('update-ref', 'HEAD', prHead);
     assert.deepEqual(resolve(prHead, prHead).scopes, fullPlugin, 'one-parent checkout must not grant skips');
