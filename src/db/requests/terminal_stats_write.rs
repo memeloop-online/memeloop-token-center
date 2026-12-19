@@ -339,11 +339,16 @@ impl Database {
         };
         let candidates = if archives {
             format!(
-                "{candidates} UNION
+                "SELECT * FROM ({candidates} UNION
              SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
                 SELECT id, created_at, tenant_id, key_id FROM request_record_locators
                 WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) archive ORDER BY created_at,id LIMIT 32"
+             ) archive ORDER BY created_at,id LIMIT 32) backlog
+             UNION
+             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
+                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
+                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 32
+             ) recent ORDER BY created_at,id,generation"
             )
         } else if deferred {
             format!("{candidates} ORDER BY created_at,id LIMIT 32")

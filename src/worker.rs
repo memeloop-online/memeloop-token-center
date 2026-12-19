@@ -634,8 +634,16 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                 // scans still cover other processes and interrupted workers.
                 stats_ready.notify_one();
             }
+        }
+    );
+    // Pending events are prerequisites for statistics. Drain them independently
+    // so a slow statistics batch cannot postpone its own next inputs.
+    periodic!(
+        "request_event_delivery",
+        WRITE_INTERVAL,
+        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             if let Err(error) = state.db.publish_pending_proxy_started_events().await {
-                tracing::warn!(%error, "worker failed to publish pending request starts");
+                tracing::warn!(%error, "worker failed to publish pending request events");
             }
         }
     );
