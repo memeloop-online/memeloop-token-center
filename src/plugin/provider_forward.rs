@@ -9,6 +9,7 @@ use crate::error::AppError;
 
 pub(crate) const CONFIG_KEY: &str = "provider_forward";
 pub(crate) mod model;
+pub(crate) mod retry;
 mod websocket;
 pub(crate) use websocket::{WebSocketControl, WebSocketPlan};
 
@@ -27,6 +28,8 @@ pub struct ProviderForwardContribution {
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     quota_windows: Option<QuotaWindows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_refusal: Option<retry::RetryRefusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     websocket: Option<websocket::WebSocketRule>,
 }
@@ -196,6 +199,7 @@ pub(crate) struct ProviderForwardPlan {
     pub(crate) quota_windows: Option<QuotaWindows>,
     websocket: Option<WebSocketPlan>,
     concurrency_refusal: Option<ConcurrencyRefusalMatcher>,
+    pub(crate) retry_refusal: Option<retry::RetryRefusal>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,6 +258,9 @@ impl ProviderForwardContribution {
             }
             matcher.validate()?;
         }
+        if let Some(rule) = &self.retry_refusal {
+            rule.validate(&self.provider_id)?;
+        }
         let plan = ProviderForwardPlan {
             #[cfg(all(test, feature = "experimental-plugin-revisions"))]
             preparations: Default::default(),
@@ -266,6 +273,7 @@ impl ProviderForwardContribution {
             account_identity_header: native_kimi
                 .then_some(crate::oauth::managed::kimi::DEVICE_ID_HEADER),
             concurrency_refusal: self.concurrency_refusal.clone(),
+            retry_refusal: self.retry_refusal.clone(),
             websocket: self
                 .websocket
                 .as_ref()

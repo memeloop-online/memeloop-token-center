@@ -1,6 +1,21 @@
 use crate::metrics::{CodexBadRequestClassification, CodexBadRequestRetry, Metrics};
 
 use super::super::super::codex_transport;
+use crate::plugin::provider_forward::retry::RetryPolicy;
+
+pub(in crate::api::proxy::routing) fn policy_for<'a>(
+    state: &'a super::AppState,
+    route: &super::ResolvedUpstream,
+) -> RetryPolicy<'a> {
+    match state
+        .providers
+        .bound_forward_plan(&route.driver, &route.config)
+    {
+        Ok(None) => RetryPolicy::Legacy,
+        Ok(Some(plan)) => RetryPolicy::Signed(plan.retry_refusal.as_ref()),
+        Err(_) => RetryPolicy::Signed(None),
+    }
+}
 
 /// Typed state for the one replay which Codex's non-persistent request
 /// contract permits. `Retried` is terminal for replay decisions, so no caller
