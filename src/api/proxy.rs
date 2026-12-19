@@ -1069,9 +1069,21 @@ async fn proxy_with_cancellation_guard(
         return Err(AppError::capacity_error("proxy_memory_json"));
     }
     let json_parse = proxy_diagnostics::Phase::new(diagnostic_context, "request_json_parse");
+    // Keep the parser independent of ingress leases so a queued original
+    // can return its entire tree without releasing the durable source.
+    let parser = conversation_spool
+        .as_ref()
+        .filter(|_| {
+            streamed_source && pinned_route.is_none() && memory.request_json_reserved_bytes() == 0
+        })
+        .map(|source| (source, state.proxy_memory_budget.reservation()));
+    let parse_memory = parser.as_ref().map_or(&memory, |(_, credit)| credit);
     let original_request_json: Value = if streamed_source {
-        match request_source::parse(conversation_spool.as_ref().unwrap().clone(), memory.clone())
-            .await
+        match request_source::parse(
+            conversation_spool.as_ref().unwrap().clone(),
+            parse_memory.clone(),
+        )
+        .await
         {
             Ok(value) => value,
             Err(error) => {
@@ -1107,7 +1119,7 @@ async fn proxy_with_cancellation_guard(
         &key,
         TrafficPolicyProtocols::same(protocol.name()),
         policy_input,
-        memory.clone(),
+        parse_memory.clone(),
     ))
     .await?;
     traffic_policy.finish("completed", None, None);
@@ -1152,6 +1164,12 @@ async fn proxy_with_cancellation_guard(
         // its stable seed is still passed to group_routing::prepare.
         selection_seed: request_id,
     };
+    let queued = request_source::QueuedJson::park(
+        request_json,
+        parser,
+        applied.request_rewrite_supplied,
+        &memory,
+    )?;
     let candidates = Box::pin(state.db.list_upstream_candidates_for_dispatch(
         key.key_id,
         key.tenant_id,
@@ -1162,6 +1180,7 @@ async fn proxy_with_cancellation_guard(
     ))
     .await?;
     candidate_query.finish("completed", None, None);
+    let request_json = Box::pin(queued.resume(memory.clone())).await?;
     // Allocate the admission and settlement future only once both policy
     // and candidate lookups have returned. Neither queue needs that state.
     Box::pin(route_parsed_request(

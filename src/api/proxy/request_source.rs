@@ -6,8 +6,69 @@ use serde_json::Value;
 
 use crate::{
     error::AppError,
-    gateway_body::{memory::ProxyMemoryReservation, request_spool::RequestSpool},
+    gateway_body::{
+        capture_json::CapturedJson, memory::ProxyMemoryReservation, request_spool::RequestSpool,
+    },
 };
+
+pub(super) enum QueuedJson {
+    Required(Value),
+    Replayable(Arc<RequestSpool>, Option<CapturedJson>),
+}
+
+impl QueuedJson {
+    pub(super) fn park(
+        value: Value,
+        parser: Option<(&Arc<RequestSpool>, Arc<ProxyMemoryReservation>)>,
+        rewritten: bool,
+        memory: &ProxyMemoryReservation,
+    ) -> Result<Self, AppError> {
+        let Some((source, credit)) = parser else {
+            return Ok(Self::Required(value));
+        };
+        if rewritten {
+            // Never replay a policy output from its pre-policy source.
+            if !memory.adopt_capture_json(&credit) {
+                return Err(AppError::capacity_error("proxy_memory_json"));
+            }
+            return Ok(Self::Required(value));
+        }
+        Ok(Self::Replayable(
+            source.clone(),
+            CapturedJson::park(value, credit, source),
+        ))
+    }
+
+    pub(super) async fn resume(
+        self,
+        memory: Arc<ProxyMemoryReservation>,
+    ) -> Result<Value, AppError> {
+        match self {
+            Self::Required(value) => Ok(value),
+            Self::Replayable(source, parked) => {
+                if let Some(parsed) = parked.and_then(|snapshot| {
+                    snapshot.into_value(&memory, source.len(), source.digest(), 0, 0)
+                }) {
+                    return parsed.map_err(|_| AppError::internal("parked_json_invalid"));
+                }
+                // No database checkout or tree credit is held during replay.
+                use crate::api::proxy_diagnostics::{Context, Phase};
+                let replay = Phase::new(Context::current(), "request_json_replay");
+                let length = source.len();
+                let result = parse(source, memory).await;
+                replay.finish(
+                    result
+                        .as_ref()
+                        .err()
+                        .map_or("completed", AppError::diagnostic_category),
+                    None,
+                    Some(length),
+                );
+                result
+            }
+        }
+    }
+}
 
 struct SourceReader {
     runtime: tokio::runtime::Handle,
@@ -214,6 +275,66 @@ async fn parse_normalized_replay(
 mod tests {
     use super::*;
     use crate::gateway_body::{memory::ProxyMemoryBudget, request_spool::RequestSpoolAdmission};
+
+    #[tokio::test]
+    async fn candidate_wait_revokes_only_originals_and_never_replays_rewrites() {
+        let budget = ProxyMemoryBudget::gateway(256 * 1024);
+        let admission = RequestSpoolAdmission::new(std::env::temp_dir());
+        let original = serde_json::json!({"model":"original", "input":"x".repeat(16 * 1024)});
+        let wire = Bytes::from(serde_json::to_vec(&original).unwrap());
+        let ingress = budget.reservation();
+        let source = Arc::new(
+            admission
+                .capture_with_memory(
+                    axum::body::Body::from(wire.clone()),
+                    wire.len(),
+                    None,
+                    Some(&ingress),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap(),
+        );
+        for (pressure, rewritten) in [(false, false), (true, false), (true, true)] {
+            let target = budget.reservation();
+            let credit = budget.reservation();
+            let mut value = parse(source.clone(), credit.clone()).await.unwrap();
+            let charge = credit.request_json_reserved_bytes();
+            if rewritten {
+                value["model"] = Value::String("changed".into());
+            }
+            let (used, capacity, _, _) = budget.snapshot();
+            let queued =
+                QueuedJson::park(value, Some((&source, credit)), rewritten, &target).unwrap();
+            assert_eq!(budget.snapshot().0, used);
+            if pressure {
+                let competing = budget.try_reserve_ingress_bytes(capacity - used + 1);
+                assert_eq!(competing.is_some(), !rewritten);
+                drop(competing);
+                assert_eq!(
+                    budget.snapshot().0,
+                    if rewritten {
+                        used
+                    } else {
+                        used - charge.next_multiple_of(256)
+                    }
+                );
+            }
+            let restored = queued.resume(target.clone()).await.unwrap();
+            assert_eq!(target.request_json_reserved_bytes(), charge);
+            assert_eq!(restored["input"], original["input"]);
+            assert_eq!(
+                restored["model"],
+                if rewritten { "changed" } else { "original" }
+            );
+        }
+        let credit = budget.reservation();
+        let value = parse(source.clone(), credit.clone()).await.unwrap();
+        let queued = QueuedJson::park(value, Some((&source, credit)), false, &ingress).unwrap();
+        drop((queued, source, ingress));
+        assert_eq!(budget.snapshot().0, 0);
+    }
 
     #[tokio::test]
     async fn two_normalized_objects_finish_with_only_their_paid_trees_and_scratch() {
