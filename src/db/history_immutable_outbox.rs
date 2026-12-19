@@ -11,9 +11,9 @@ pub(crate) use event_capture::{
 };
 pub(super) use summary_batch::SummaryBatch;
 
-// Finish every SQL/archive lookup in the window before freezing its rows.
-// A buffered successor can otherwise hold the last pool slot while the
-// consumer awaits UPDATE and no longer polls that successor.
+// Run bounded preparation windows and finish every future in a window before
+// yielding results. A buffered successor can otherwise hold the last pool slot
+// while the consumer awaits work outside the polled stream.
 fn preparation_windows<F: std::future::Future>(
     pending: impl futures_util::Stream<Item = F>,
 ) -> impl futures_util::Stream<Item = F::Output> {
@@ -22,6 +22,36 @@ fn preparation_windows<F: std::future::Future>(
         .chunks(4)
         .then(futures_util::future::join_all)
         .flat_map(stream::iter)
+}
+
+struct PendingHistoryCapture {
+    revision: i64,
+    identity: crate::request_history::HistoryIdentity,
+    captured: Option<String>,
+}
+
+// The journal is unique by (source, request_id), so one page normally has one
+// row per identity. Grouping still keeps any future multi-revision page in
+// ascending revision order and prevents same-identity transactions from
+// overlapping while distinct identities run concurrently.
+fn group_pending_history_captures(
+    rows: Vec<PendingHistoryCapture>,
+) -> Vec<Vec<PendingHistoryCapture>> {
+    let mut groups: Vec<Vec<PendingHistoryCapture>> = Vec::new();
+    let mut group_by_identity = std::collections::BTreeMap::new();
+    for row in rows {
+        let index = *group_by_identity
+            .entry((row.identity.source.clone(), row.identity.request_id))
+            .or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+        groups[index].push(row);
+    }
+    for group in &mut groups {
+        group.sort_by_key(|row| row.revision);
+    }
+    groups
 }
 
 /// Preserve the original scalar types rather than coercing unknown money to zero.
@@ -809,8 +839,9 @@ impl Database {
     }
 
     /// Transfer a bounded journal page to immutable envelopes while locking the
-    /// existing revision fence. Source triggers cannot commit a newer revision
-    /// halfway through this SQL-only capture.
+    /// existing revision fence. Revisions of one identity stay ordered with one
+    /// transaction each; distinct identities run in bounded preparation windows.
+    /// Source triggers cannot commit a newer revision halfway through a capture.
     #[cfg(test)]
     pub(crate) async fn history_capture_pending(&self, page_size: i64) -> Result<(), AppError> {
         self.history_capture_pending_scoped(page_size, None, None)
@@ -845,16 +876,59 @@ impl Database {
               AND i.tenant_id=p.tenant_id AND i.key_id=p.key_id AND i.created_at=p.created_at
             ORDER BY p.revision")
             .bind(page_size).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(ceiling).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
+        let pending = rows
+            .into_iter()
+            .map(|row| {
+                let revision: i64 = row.try_get("revision")?;
+                let identity = crate::request_history::HistoryIdentity {
+                    source: row.try_get("source")?,
+                    request_id: parse_uuid(row.try_get("request_id")?)?,
+                    tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                    key_id: parse_uuid(row.try_get("key_id")?)?,
+                    created_at: row.try_get("created_at")?,
+                };
+                let captured: Option<String> = row.try_get("captured")?;
+                Ok::<_, AppError>(PendingHistoryCapture {
+                    revision,
+                    identity,
+                    captured,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let groups = group_pending_history_captures(pending);
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            use futures_util::{StreamExt, stream};
+            let database = self;
+            let capture = preparation_windows(stream::iter(groups).map(move |group| {
+                let database = database;
+                async move { database.capture_history_group(group, lock).await }
+            }));
+            futures_util::pin_mut!(capture);
+            while let Some(result) = capture.next().await {
+                result?;
+            }
+            return Ok(());
+        }
+        // SQLite has one writer; serializing avoids deferred read-to-write
+        // upgrade races while PostgreSQL overlaps independent transactions.
+        for group in groups {
+            self.capture_history_group(group, lock).await?;
+        }
+        Ok(())
+    }
+
+    async fn capture_history_group(
+        &self,
+        rows: Vec<PendingHistoryCapture>,
+        lock: &str,
+    ) -> Result<(), AppError> {
         for row in rows {
-            let revision: i64 = row.try_get("revision")?;
-            let identity = crate::request_history::HistoryIdentity {
-                source: row.try_get("source")?,
-                request_id: parse_uuid(row.try_get("request_id")?)?,
-                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
-                key_id: parse_uuid(row.try_get("key_id")?)?,
-                created_at: row.try_get("created_at")?,
-            };
-            if let Some(frozen) = row.try_get::<Option<String>, _>("captured")? {
+            let PendingHistoryCapture {
+                revision,
+                identity,
+                captured,
+            } = row;
+            if let Some(frozen) = captured {
                 decode_captured_envelope(&frozen, &identity, revision).map_err(AppError::from)?;
                 continue;
             }
@@ -1097,6 +1171,61 @@ mod tests {
 
     use super::*;
     use crate::request_history::{HistoryIdentity, HistorySnapshot};
+
+    #[test]
+    fn pending_history_capture_groups_keep_identity_revision_order() {
+        let native = HistoryIdentity {
+            source: "native".into(),
+            request_id: Uuid::now_v7(),
+            tenant_id: Uuid::now_v7(),
+            key_id: Uuid::now_v7(),
+            created_at: 42,
+        };
+        let event = HistoryIdentity {
+            source: "event".into(),
+            request_id: native.request_id,
+            ..native.clone()
+        };
+        let groups = group_pending_history_captures(vec![
+            PendingHistoryCapture {
+                revision: 8,
+                identity: native.clone(),
+                captured: None,
+            },
+            PendingHistoryCapture {
+                revision: 5,
+                identity: event.clone(),
+                captured: None,
+            },
+            PendingHistoryCapture {
+                revision: 3,
+                identity: native,
+                captured: Some("frozen".into()),
+            },
+            PendingHistoryCapture {
+                revision: 6,
+                identity: event,
+                captured: None,
+            },
+        ]);
+        assert_eq!(groups.len(), 2);
+        let native = groups
+            .iter()
+            .find(|group| group[0].identity.source == "native")
+            .unwrap();
+        assert_eq!(
+            native.iter().map(|row| row.revision).collect::<Vec<_>>(),
+            vec![3, 8]
+        );
+        let event = groups
+            .iter()
+            .find(|group| group[0].identity.source == "event")
+            .unwrap();
+        assert_eq!(
+            event.iter().map(|row| row.revision).collect::<Vec<_>>(),
+            vec![5, 6]
+        );
+    }
 
     #[tokio::test]
     async fn request_history_capture_reuses_legacy_immutable_without_source() {
@@ -1573,6 +1702,84 @@ mod tests {
             .await
             .unwrap();
         admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn postgres_history_capture_overlaps_distinct_identities() {
+        let Ok(postgres) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let isolated = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let db = Database::connect_with_max(isolated.url(), 5).await.unwrap();
+        db.migrate().await.unwrap();
+        db.history_start().await.unwrap();
+        // Revision 1 blocks on generation_jobs while revision 2 (native) has
+        // no source row and can commit immediately. Serial capture would leave
+        // revision 2 untouched until revision 1 finishes.
+        sqlx::query("INSERT INTO request_history_export (revision,source,request_id,tenant_id,key_id,created_at) VALUES (1,'generation',$1,$2,$3,42),(2,'native',$4,$5,$6,42)")
+            .bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string())
+            .bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string())
+            .execute(&db.pool).await.unwrap();
+        let mut source_lock = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE generation_jobs IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *source_lock)
+            .await
+            .unwrap();
+        let capture = db.history_capture_pending(2);
+        tokio::pin!(capture);
+        let observer = async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT 1 FROM generation_jobs%' AND pid<>pg_backend_pid()")
+                    .fetch_one(&db.pool).await.unwrap();
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let visible: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision=2",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if visible == 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "independent identity must commit while its neighbour waits"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision=1",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(blocked, 0);
+            source_lock.rollback().await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut capture => panic!("capture returned before the blocked source was released: {result:?}"),
+                () = observer => {}
+            }
+            capture.await.unwrap();
+        })
+        .await
+        .expect("distinct identities must overlap capture within the deadline");
+        let captured: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE revision IN (1,2)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(captured, 2);
+        db.close().await;
+        isolated.cleanup().await;
     }
 
     #[tokio::test]
