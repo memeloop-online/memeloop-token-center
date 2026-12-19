@@ -112,14 +112,42 @@ const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => p
 const staticOnly = staticContractsOnly || staticPr;
 const web = fullCoverage || !staticOnly;
 const rust = fullCoverage || !(staticOnly || presentationOnly);
-const migration = rust;
-// Request execution and persistence are outside the standalone installer.
-// Keep real-service Web E2E, authorization, Rust, migration and memory coverage.
+// Narrow individual jobs only for verified PRs, including both sides of moves.
+// Service E2E, Rust and memory coverage do not depend on these exclusions.
 const requestModule = /^src\/(?:gateway_body|api\/proxy|proxy_lifecycle|db\/(?:requests|request_pool|request_history|gateway_persistence|history_immutable_outbox|tests\/terminal_stats_write))(?:\/\w+)*\.rs$/;
-const requestOnlyPr = verifiedPr && paths.every(path => requestModule.test(path));
-// The session-detail browser contract reads this Rust source directly.
-const browserContracts = web && (!requestOnlyPr || paths.includes('src/db/requests/conversations.rs'));
-const pluginInstaller = fullCoverage || (!requestOnlyPr && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
+const runtimeInputs = new Set([
+  'src/worker.rs',
+  'src/db/allocation.rs',
+  'src/db/allocation_history.rs',
+  'src/db/stats_lock.rs',
+  'scripts/maintenance/reconcile-observability-day.sql',
+  'tests/ops/request-stats-reconcile-static.ts',
+]);
+// The standalone installer validates plugin packages, but never runs service
+// database migrations. Keep schema and plugin code on its image-build path.
+const serviceOnly = (path: string) => runtimeInputs.has(path) || requestModule.test(path)
+  || /^src\/db\/migrations(?:\/\w+)*\.rs$/.test(path);
+const installerUnchanged = verifiedPr && paths.every(serviceOnly);
+const pluginInstaller = fullCoverage || (!installerUnchanged && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
+
+const forwardingInputs = new Set([
+  'schemas/plugin-manifest.schema.json',
+  'src/api/codex_transport/bad_request.rs',
+  'src/plugin/provider_forward.rs',
+  'src/plugin/provider_forward/retry.rs',
+]);
+// Browser fixtures exercise forwarding through mocks. Session detail, however,
+// reads conversations.rs directly; other source readers stay outside the list.
+const browserUnchanged = verifiedPr && paths.every(path =>
+  path !== 'src/db/requests/conversations.rs' && (serviceOnly(path) || forwardingInputs.has(path)));
+const browserContracts = web && !browserUnchanged;
+
+// The migrate CLI and the fixed PostgreSQL plan probes do not run proxy routing
+// or runtime statistics writers. Do not exempt request storage generally:
+// observation_prefix migration code uses conversations::prefix_storage.
+const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(path) || forwardingInputs.has(path)
+  || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
+const migration = rust && !migrationUnchanged;
 
 appendFileSync(
   outputValue,

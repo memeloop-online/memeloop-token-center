@@ -38,7 +38,7 @@ interface group-routing-v1 {
 ```
 
 - `health` ∈ `healthy`、`transient`、`hard_quota`、`authentication`。
-- `remaining_deadline_ms` 是核心原生预算的剩余值，不是可续期的插件超时；plan 不能延长它。
+- 所有分组的快照读取、排队和计划执行共用请求调度时限。`remaining_deadline_ms` 是剩余时间，`plan` 不能延长它。
 - `seed` 在宿主选择范围内稳定，用于可复现排序，不是授权令牌。
 
 输出示例：

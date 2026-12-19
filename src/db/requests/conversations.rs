@@ -37,6 +37,7 @@ mod archive_readiness_tests;
 use super::super::session_rollup::{
     RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
 };
+pub(crate) use archive_retry::ArchiveWriters;
 use archive_retry::ConversationContentError;
 
 /// The reviewed current row and source bytes for one pending session archive write.
@@ -499,20 +500,13 @@ pub(crate) async fn wake_session_body_archive_in_transaction(
 // Count complete schedule cycles arithmetically so a large configured claim
 // budget never causes a proportional loop while holding the transaction.
 fn projection_lane_budgets(limit: i64, turn: usize) -> Vec<(usize, i64)> {
-    let schedule = [0usize, 0, 1, 2];
+    let schedule = [0usize, 3, 1, 2];
     let width = schedule.len() as i64;
-    let mut budgets = [0i64; 3];
-    let mut order = Vec::new();
-    for offset in 0..limit.min(width) {
-        let lane = schedule[turn.wrapping_add(offset as usize) % schedule.len()];
-        if budgets[lane] == 0 {
-            order.push(lane);
-        }
-        budgets[lane] += limit / width + i64::from(offset < limit % width);
-    }
-    order
-        .into_iter()
-        .map(|lane| (lane, budgets[lane]))
+    (0..limit.min(width))
+        .map(|offset| {
+            let lane = schedule[turn.wrapping_add(offset as usize) % schedule.len()];
+            (lane, limit / width + i64::from(offset < limit % width))
+        })
         .collect()
 }
 
@@ -1065,7 +1059,8 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        // Reserve half for first attempts, a quarter for retries and a quarter
+        // Split first attempts between FIFO and recent terminal snapshots.
+        // Reserve a quarter for retries and a quarter
         // for historical body rebuilds. An idle lane lends its slots to the
         // others. Both primary and terminal-snapshot claims share these budgets.
         // Retry order uses the previous deadline so one old failing row cannot
@@ -1077,14 +1072,23 @@ impl Database {
             format!("{ordinary} AND attempts > 0"),
             "(statistics_outcome = 'session_body' OR lease_owner = 'session-body-rebuild')"
                 .to_owned(),
+            format!("{ordinary} AND attempts = 0 AND ({LEGACY_TERMINAL_BODY})"),
         ];
-        let mut lanes: Vec<(String, i64)> = projection_lane_budgets(limit, turn)
-            .into_iter()
-            .map(|(lane, budget)| (predicates[lane].clone(), budget))
-            .collect();
-        lanes.push(("1 = 1".to_owned(), limit));
+        let lanes = projection_lane_budgets(limit, turn);
         let mut rows = Vec::new();
-        for (lane, lane_budget) in lanes {
+        for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
+            let index = if !worker && index == 3 { 0 } else { index };
+            let lane = predicates.get(index).map_or("1 = 1", String::as_str);
+            // Equal projected_at and lease_expires_at let the pending index
+            // serve this lane with a backwards scan even during a backfill.
+            let order = if index == 3 {
+                "observed_at DESC, request_id DESC".to_owned()
+            } else {
+                format!("CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
+                        WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
+                        ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
+                        observed_at, request_id")
+            };
             let budget = lane_budget.min(limit - rows.len() as i64);
             if budget == 0 {
                 continue;
@@ -1102,10 +1106,7 @@ impl Database {
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
                       AND ({primary} OR ({LEGACY_TERMINAL_BODY}))
-                    ORDER BY CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
-                        WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
-                        ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
-                        observed_at, request_id LIMIT $4{lock}
+                    ORDER BY {order} LIMIT $4{lock}
                  ) RETURNING request_id, observed_at"
             );
             rows.extend(
@@ -1742,7 +1743,7 @@ impl Database {
         // committed content-only prefix retryable rather than user-visible.
         let mut prepared_payload = None;
         let mut rebuilt_snapshot = None;
-        let (prepared_snapshot, prepared_paths, mut independent) = {
+        let (prepared_snapshot, prepared_paths, mut independent, _session_guard, deadline) = {
             let prepare_now = unix_millis();
             let prepare = sqlx::query(
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, observed_at, lease_owner, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
@@ -1909,9 +1910,32 @@ impl Database {
                     .last()
                     .map(|node| node.node_hash.clone())
             };
-            // No request/session/archive write gate is held while this potentially
-            // large immutable graph is received from PostgreSQL.
-            let mut read = self.pool.begin().await?;
+            // Queue only siblings of this explicit session before selecting
+            // candidates. No database lock or checkout is held while waiting.
+            // Operator replay may retry for an entire lease; it must not
+            // monopolize a live session's queue across those waits.
+            // All ordinary queue waits and retry sleeps share one worker tick.
+            // An uncontended first write may still proceed after a long read.
+            let deadline = tokio::time::Instant::now() + crate::worker::WRITE_INTERVAL;
+            let session_guard = match (self.backend, hints.session_id.as_deref()) {
+                (DatabaseBackend::PostgreSql, Some(id))
+                    if exact.is_none() && !id.trim().is_empty() =>
+                {
+                    let Ok(guard) =
+                        tokio::time::timeout_at(deadline, self.archive_writers.session(&key, id))
+                            .await
+                    else {
+                        self.defer_busy_session_body_archive(lease_owner, request_id)
+                            .await?;
+                        return Ok(false);
+                    };
+                    Some(guard)
+                }
+                _ => None,
+            };
+            // No database write gate is held while receiving the graph.
+            let mut connection = self.pool.acquire().await?;
+            let mut read = sqlx::Connection::begin(&mut *connection).await?;
             let candidates = fetch_conversation_candidates(
                 &mut read,
                 &tenant,
@@ -1940,15 +1964,20 @@ impl Database {
             } else {
                 prefix_storage::PrefixPaths::default()
             };
+            // Immutable pages can use separate statement snapshots. The writer
+            // reselects candidates and checks ownership before publication.
+            read.commit().await?;
             let paths = prefix_storage::PreparedCandidatePaths::load(
-                &mut read,
+                &mut connection,
                 tenant,
                 &candidates,
                 leaf.as_deref(),
                 stored_prefix,
             )
             .await?;
-            read.commit().await?;
+            // RequestConnection treats an unfinished drop as cancellation
+            // and detaches the PostgreSQL socket, even after successful reads.
+            connection.finish();
             let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
                 && leaf.is_some()
                 && (rebuilt_snapshot.is_some() || snapshot.is_some())
@@ -1956,15 +1985,35 @@ impl Database {
                     .session_id
                     .as_deref()
                     .is_some_and(|id| !id.trim().is_empty());
-            (snapshot, paths, independent)
+            (snapshot, paths, independent, session_guard, deadline)
         };
 
-        // Exact replay has already streamed both objects. Keep the prepared
-        // content across contention, releasing the connection between tries.
-        let deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64);
+        // Keep streamed objects and prepared paths across transient contention.
+        let deadline = if exact.is_some() {
+            tokio::time::Instant::now()
+                + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64)
+        } else {
+            deadline
+        };
         let mut retries = 0_u64;
-        let (transaction, result) = loop {
+        let (transaction, result, rebuild_guard) = loop {
+            // Only transactions that already require the same exclusive
+            // PostgreSQL rebuild key queue here. Independent writers bypass it.
+            let rebuild_guard = if exact.is_none()
+                && !independent
+                && matches!(self.backend, DatabaseBackend::PostgreSql)
+            {
+                let Ok(guard) =
+                    tokio::time::timeout_at(deadline, self.archive_writers.rebuild.lock()).await
+                else {
+                    self.defer_busy_session_body_archive(lease_owner, request_id)
+                        .await?;
+                    return Ok(false);
+                };
+                Some(guard)
+            } else {
+                None
+            };
             let mut transaction = self.begin_write_transaction().await?;
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
         if independent {
@@ -2251,21 +2300,45 @@ impl Database {
                 Err(ConversationContentError::WriterBusy(reason)) => *reason,
                 Err(error) => match error.retryable_sqlstate() {
                     Some(sqlstate) => sqlstate,
-                    None => break (transaction, result),
+                    None => break (transaction, result, rebuild_guard),
                 },
                 Ok(ArchiveWriteOutcome::CursorBusy) => "event_cursor_busy",
-                _ => break (transaction, result),
+                _ => break (transaction, result, rebuild_guard),
             };
-            if exact.is_none() || tokio::time::Instant::now() >= deadline {
-                break (transaction, result);
-            }
+            let delay = if exact.is_some() {
+                Some(crate::worker::WRITE_INTERVAL)
+            } else if matches!(&result, Err(ConversationContentError::WriterBusy(_))) {
+                archive_retry::prepared_retry_delay(request_id, retries)
+            } else {
+                None
+            };
+            let Some(delay) = delay.filter(|delay| {
+                let now = tokio::time::Instant::now();
+                now < deadline && (exact.is_some() || now + *delay < deadline)
+            }) else {
+                break (transaction, result, rebuild_guard);
+            };
             // Never wait for the cursor while holding the stats gate or rows.
             // Rebind and revalidate the lease and source on every fresh attempt.
             transaction.rollback().await?;
+            drop(rebuild_guard);
+            #[cfg(test)]
+            if retries == 0
+                && contention == "explicit_session_busy"
+                && let Ok(gate) = archive_retry::FIRST_BUSY_ROLLBACK.try_with(Clone::clone)
+            {
+                gate.wait().await;
+                gate.wait().await;
+            }
             retries += 1;
             tracing::info!(%request_id, stage = "semantic_archive_retry", contention, retries,
-                "retrying prepared exact conversation archive");
-            tokio::time::sleep(crate::worker::WRITE_INTERVAL).await;
+                exact = exact.is_some(), "retrying prepared conversation archive");
+            tokio::time::sleep_until((tokio::time::Instant::now() + delay).min(deadline)).await;
+            if exact.is_none() && tokio::time::Instant::now() >= deadline {
+                self.defer_busy_session_body_archive(lease_owner, request_id)
+                    .await?;
+                return Ok(false);
+            }
         };
         match result {
             Ok(ArchiveWriteOutcome::Projected) => {
@@ -2274,6 +2347,7 @@ impl Database {
             }
             Ok(outcome) => {
                 transaction.rollback().await?;
+                drop(rebuild_guard);
                 if exact.is_some() {
                     let reason = match outcome {
                         ArchiveWriteOutcome::Deferred(reason) => reason,
@@ -2295,6 +2369,7 @@ impl Database {
             Err(error) => {
                 let retryable_sqlstate = error.retryable_sqlstate();
                 let rollback_confirmed = transaction.rollback().await.is_ok();
+                drop(rebuild_guard);
                 let failure_kind = match &error {
                     ConversationContentError::CandidatesChanged => "candidates_changed",
                     ConversationContentError::WriterBusy(reason) => *reason,
@@ -2310,6 +2385,7 @@ impl Database {
                 );
                 tracing::warn!(
                     %request_id,
+                    failure_kind, retries,
                     rollback_confirmed,
                     sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
                     "conversation archive transaction failed"
@@ -4550,10 +4626,18 @@ mod tests {
     #[test]
     fn projection_budgets_preserve_rotating_order_and_partial_cycles() {
         assert_eq!(projection_lane_budgets(1, 2), [(1, 1)]);
-        assert_eq!(projection_lane_budgets(7, 3), [(2, 2), (0, 4), (1, 1)]);
+        assert_eq!(
+            projection_lane_budgets(7, 3),
+            [(2, 2), (0, 2), (3, 2), (1, 1)]
+        );
         assert_eq!(
             projection_lane_budgets(i64::from(u32::MAX), 0),
-            [(0, 2_147_483_648), (1, 1_073_741_824), (2, 1_073_741_823)]
+            [
+                (0, 1_073_741_824),
+                (3, 1_073_741_824),
+                (1, 1_073_741_824),
+                (2, 1_073_741_823)
+            ]
         );
     }
 

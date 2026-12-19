@@ -72,16 +72,23 @@ pub(super) async fn after_reset_eviction() {
 
 #[tokio::test]
 async fn accepted_reset_coalesced_nonreset_owner_applies_supplier_start_fence() {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        for relevant_usage in [true, false] {
-            concurrent_reset(relevant_usage).await;
-        }
-    })
-    .await
-    .unwrap();
+    for relevant_usage in [true, false] {
+        concurrent_reset(relevant_usage).await;
+    }
 }
 
 async fn concurrent_reset(relevant_usage: bool) {
+    // Each case owns a fresh database. Time the reset flight, not the
+    // migrations for both databases or the preceding case's cleanup.
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("reset-flight.db").display()
+    );
+    let state = AppState::initialize(crate::config::Config::for_test(url.clone()))
+        .await
+        .unwrap();
+    let pool = sqlx::AnyPool::connect(&url).await.unwrap();
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/backend-api/wham/rate-limit-reset-credits"))
@@ -121,11 +128,7 @@ async fn concurrent_reset(relevant_usage: bool) {
         started_at: AtomicI64::new(0),
         pause_owner: AtomicBool::new(true),
     });
-    FIXTURE.scope(hooks.clone(), async {
-        let directory = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}?mode=rwc", directory.path().join("reset-flight.db").display());
-        let state = AppState::initialize(crate::config::Config::for_test(url.clone())).await.unwrap();
-        let pool = sqlx::AnyPool::connect(&url).await.unwrap();
+    let flight = FIXTURE.scope(hooks.clone(), async {
         let tenant = "r2-reset-flight";
         let credential = UpstreamCredential::OAuth {
             access_token: "fixture-only".into(), refresh_token: None, expires_at: None,
@@ -244,5 +247,8 @@ async fn concurrent_reset(relevant_usage: bool) {
         assert_eq!(server.received_requests().await.unwrap().iter().filter(|request| request.method.as_str() == "POST").count(), 1);
         server.verify().await;
         pool.close().await;
-    }).await;
+    });
+    tokio::time::timeout(Duration::from_secs(30), flight)
+        .await
+        .expect("quota reset flight timed out");
 }

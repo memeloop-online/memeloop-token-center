@@ -871,24 +871,6 @@ impl RequestSpool {
             .map_err(|_| RequestSpoolReadError)
     }
 
-    pub(crate) fn reclaim_for(&self, mut reserve: impl FnMut() -> bool) -> bool {
-        let usage = self
-            .shared
-            .lease
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .usage
-            .clone();
-        loop {
-            if reserve() {
-                return true;
-            }
-            if !evict_oldest_settled(&usage) {
-                return false;
-            }
-        }
-    }
-
     pub(crate) async fn open_stream(
         &self,
     ) -> Result<crate::archive::ArchiveDownload, RequestSpoolReadError> {

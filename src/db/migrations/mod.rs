@@ -2223,6 +2223,9 @@ impl Database {
             post_commit_indexes::EDGE_SOURCE
                 .ensure(&mut connection)
                 .await?;
+            post_commit_indexes::UNKNOWN_RECOVERY
+                .ensure(&mut connection)
+                .await?;
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
                 generation: 176,
             })?;

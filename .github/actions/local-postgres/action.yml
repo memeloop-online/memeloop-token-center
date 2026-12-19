@@ -32,8 +32,10 @@ runs:
         fi
         "$bin/postgres" --version | grep -E 'PostgreSQL\) 16\.'
         printf '%s\n' token_center > "$pg/password"
-        "$bin/initdb" -U token_center --auth-local=trust --auth-host=scram-sha-256 --pwfile="$pg/password" -D "$pg/data"
-        "$bin/pg_ctl" -D "$pg/data" -l "$pg/server.log" -o "-h 127.0.0.1 -k $pg -p 5432" -w start
+        # This job-local cluster is discarded on exit. Keep transaction and
+        # lock semantics, but skip crash-durability flushes on runner storage.
+        "$bin/initdb" --no-sync -U token_center --auth-local=trust --auth-host=scram-sha-256 --pwfile="$pg/password" -D "$pg/data"
+        "$bin/pg_ctl" -D "$pg/data" -l "$pg/server.log" -o "-F -h 127.0.0.1 -k $pg -p 5432" -w start
         "$bin/createdb" -h "$pg" -U token_center memeloop_token_center_test
         "$bin/psql" -X -v ON_ERROR_STOP=1 postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test -c 'SELECT version()'
         echo "$bin" >> "$GITHUB_PATH"

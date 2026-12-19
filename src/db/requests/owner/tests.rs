@@ -615,7 +615,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         )
         .await
         .unwrap();
-    assert_eq!(matched, 1);
+    assert!(matched.unwrap().submission_started_at.is_none());
     super::super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
         &mut write,
         &owner.request_id.to_string(),
@@ -733,7 +733,7 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         )
         .await
         .unwrap();
-    assert_eq!(matched, 1);
+    assert!(matched.is_some());
     assert_eq!(
         probe_count().await,
         0,
@@ -803,12 +803,12 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         .await
         .unwrap();
     first.commit().await.unwrap();
-    assert_eq!(
+    assert!(
         tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
             .unwrap()
-            .unwrap(),
-        0,
+            .unwrap()
+            .is_none(),
         "a waiting pending owner must recheck completed_at after the winner commits"
     );
     let after_update_revision = revision().await;
@@ -824,8 +824,11 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         ))
         .await
         .unwrap();
-    assert_eq!(replay.0, 0, "completed owners must reach the receipt guard");
-    assert_eq!(
+    assert!(
+        replay.0.is_none(),
+        "completed owners must reach the receipt guard"
+    );
+    assert!(
         fixture
             .database
             .lock_request_terminal_owner(
@@ -838,8 +841,8 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
             )
             .await
             .unwrap()
-            .0,
-        1,
+            .0
+            .is_some(),
         "operational receipt may lock an already financially completed owner"
     );
     operational.rollback().await.unwrap();
@@ -849,6 +852,34 @@ async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_
         .bind(owner.reservation_id.to_string()).fetch_one(&fixture.database.pool).await.unwrap();
     assert_eq!(untouched.get::<String, _>("reservation_status"), "reserved");
     assert_eq!(untouched.get::<i64, _>("ledger_count"), 0);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn postgres_terminal_owner_reads_submission_after_waiting_for_writer() {
+    let fixture = Fixture::postgres()
+        .await
+        .expect("PostgreSQL contract requires MTC_TEST_POSTGRES_URL");
+    let (owner, reservation) = fixture.request().await;
+    let mut writer = fixture.database.begin_write_transaction().await.unwrap();
+    sqlx::query("UPDATE request_records SET submission_started_at=$1 WHERE id=$2")
+        .bind(unix_millis())
+        .bind(owner.request_id.to_string())
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let replica = fixture.replica.clone();
+    let task = tokio::spawn(async move {
+        replica
+            .finish_proxy_request(terminal(&owner, &reservation, false))
+            .await
+    });
+    fixture.wait_for_replica_lock().await;
+    writer.commit().await.unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap(),
+        Err(AppError::Conflict(message)) if message.contains("submitted image")
+    ));
     fixture.close().await;
 }
 

@@ -178,9 +178,6 @@ config:
   # maxTcpConnections: 2048
   # maxTcpConnectionsPerIp: 512
   # maxHttp2ConcurrentStreams: 256
-  # Shared across all group snapshots and plans, capped by the native request
-  # deadline. Omit for the runtime default (250 ms); zero keeps native order.
-  # groupRoutingPreparationTimeoutMillis: 500
   # Refresh after this percentage of the current OAuth credential lifetime
   # has elapsed (1–100, default 50). Rejected generations bypass the threshold.
   # oauthRefreshAtPercent: 75

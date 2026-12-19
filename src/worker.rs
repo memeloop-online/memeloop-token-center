@@ -634,22 +634,26 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                 // scans still cover other processes and interrupted workers.
                 stats_ready.notify_one();
             }
+        }
+    );
+    // Pending events are prerequisites for statistics. Drain them independently
+    // so a slow statistics batch cannot postpone its own next inputs.
+    periodic!(
+        "request_event_delivery",
+        WRITE_INTERVAL,
+        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             if let Err(error) = state.db.publish_pending_proxy_started_events().await {
-                tracing::warn!(%error, "worker failed to publish pending request starts");
+                tracing::warn!(%error, "worker failed to publish pending request events");
             }
         }
     );
-    let terminal_recovery_cursor = Mutex::new(None::<String>);
+    let terminal_recovery_cursor = Mutex::new(None::<(String, String)>);
     periodic!(
         "terminal_stats_write_recovery",
         WRITE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
             let after = terminal_recovery_cursor.lock().unwrap().clone();
-            match state
-                .db
-                .recover_unknown_terminal_stats_writes(after.as_deref())
-                .await
-            {
+            match state.db.recover_unknown_terminal_stats_writes(after).await {
                 Ok(next) => *terminal_recovery_cursor.lock().unwrap() = next,
                 Err(error) => {
                     tracing::error!(%error, "worker failed to recover unknown terminal statistics write");
@@ -1815,6 +1819,20 @@ async fn archive_session_body_with_result(
     }
     #[cfg(test)]
     crate::db::Database::wait_raw_archive_gate_for_test(request_id).await;
+    // A gateway can change the locator or staging hold between verification
+    // and binding. A rejected bind is not proof that we lost the archive lease.
+    // Yield our own unfinished claim with the normal backoff; the owner fence
+    // leaves a replacement worker's lease and completed rows untouched.
+    let bind_capture = async |side: &str, object: &crate::archive::CasArchiveObject| {
+        let bound = db
+            .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
+            .await?;
+        if !bound {
+            db.defer_session_body_archive(lease_owner, request_id)
+                .await?;
+        }
+        Ok::<_, AppError>(bound)
+    };
     tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation archive stage");
     if let Some(response) = archive
         .raw_capture_reference(tenant_id, request_id, "response")
@@ -1829,17 +1847,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none()
-            && !db
-                .bind_raw_capture_for_archive(
-                    tenant_id,
-                    request_id,
-                    "response",
-                    &response,
-                    lease_owner,
-                )
-                .await?
-        {
+        if exact.is_none() && !bind_capture("response", &response).await? {
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -1868,17 +1876,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none()
-            && !db
-                .bind_raw_capture_for_archive(
-                    tenant_id,
-                    request_id,
-                    "request",
-                    &request,
-                    lease_owner,
-                )
-                .await?
-        {
+        if exact.is_none() && !bind_capture("request", &request).await? {
             return Ok(false);
         }
         locators.request = request.object_locator;
@@ -2010,9 +2008,7 @@ async fn archive_session_body_with_result(
             if let Some(object) = archive
                 .raw_capture_reference(tenant_id, request_id, side)
                 .await?
-                && !db
-                    .bind_raw_capture_for_archive(tenant_id, request_id, side, &object, lease_owner)
-                    .await?
+                && !bind_capture(side, &object).await?
             {
                 return Ok(false);
             }

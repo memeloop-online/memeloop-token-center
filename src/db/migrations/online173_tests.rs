@@ -132,8 +132,67 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
             "{keys}"
         );
     }
+    verify_unknown_recovery_index(&mut connection).await;
     drop(connection);
     fixture.cleanup().await;
+}
+
+async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {
+    sqlx::raw_sql(
+        "CREATE TABLE pending_proxy_settlements (
+             request_id TEXT PRIMARY KEY, state TEXT NOT NULL, unknown_reason TEXT,
+             tenant_id TEXT, key_id TEXT, reservation_id TEXT);
+         INSERT INTO pending_proxy_settlements (request_id, state, unknown_reason)
+             SELECT i::text, CASE WHEN i % 2 = 0 THEN 'pending' ELSE 'applied' END,
+                    CASE WHEN i % 100 = 0 OR i % 2 = 1 THEN 'unknown' END
+             FROM generate_series(1,20000) i;
+         ANALYZE pending_proxy_settlements",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        post_commit_indexes::UNKNOWN_RECOVERY
+            .ensure(connection)
+            .await
+            .unwrap();
+        ids.push(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 'pending_unknown_recovery_idx'::regclass::oid::bigint",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(ids[0], ids[1]);
+    let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN {}",
+        Database::UNKNOWN_RECOVERY_PAGE
+    )))
+    .bind("")
+    .bind("99999")
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("pending_unknown_recovery_idx"), "{plan}");
+    assert!(!plan.contains("Sort"), "{plan}");
+    sqlx::raw_sql(
+        "DROP INDEX pending_unknown_recovery_idx;
+         CREATE INDEX pending_unknown_recovery_idx ON pending_proxy_settlements (request_id)
+             WHERE state = 'pending'",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    assert!(
+        post_commit_indexes::UNKNOWN_RECOVERY
+            .ensure(connection)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]

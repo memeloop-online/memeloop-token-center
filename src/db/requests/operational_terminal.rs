@@ -157,7 +157,7 @@ impl Database {
                     (Some(created_at), super::owner::TerminalLockScope::Any),
                 )
                 .await?;
-            if owned != 1 {
+            if owned.is_none() {
                 return Err(conflict());
             }
             if require_expired {

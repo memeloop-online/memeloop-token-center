@@ -29,6 +29,12 @@ pub(super) enum TerminalLockScope {
     Any,
 }
 
+#[derive(Debug)]
+pub(super) struct LockedTerminalOwner {
+    pub(super) submission_started_at: Option<i64>,
+    pub(super) expires_at: Option<i64>,
+}
+
 tokio::task_local! {
     // Only durable receipt scans can yield ownership to another replica.
     // The scope follows this future, not a pooled connection or spawned task.
@@ -137,7 +143,7 @@ impl Database {
         key_id: Uuid,
         reservation_id: Uuid,
         (created_at, scope): (Option<i64>, TerminalLockScope),
-    ) -> Result<(u64, Option<i64>), AppError> {
+    ) -> Result<(Option<LockedTerminalOwner>, Option<i64>), AppError> {
         let pending = if matches!(scope, TerminalLockScope::Pending) {
             " AND completed_at IS NULL"
         } else {
@@ -148,17 +154,20 @@ impl Database {
                 .map(|value| format!(" AND created_at={value}"))
                 .unwrap_or_default();
             let sql = format!(
-                "UPDATE request_records SET completed_at = completed_at WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4{partition}{pending}"
+                "UPDATE request_records SET completed_at = completed_at WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4{partition}{pending} RETURNING submission_started_at, proxy_owner_expires_at"
             );
-            let affected = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let owner = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(sqlx::AssertSqlSafe(sql))
                 .bind(request_id.to_string())
                 .bind(tenant_id.to_string())
                 .bind(key_id.to_string())
                 .bind(reservation_id.to_string())
-                .execute(&mut **tx)
+                .fetch_optional(&mut **tx)
                 .await?
-                .rows_affected();
-            return Ok((affected, created_at));
+                .map(|(submission_started_at, expires_at)| LockedTerminalOwner {
+                    submission_started_at,
+                    expires_at,
+                });
+            return Ok((owner, created_at));
         }
         let created_at = match created_at {
             Some(value) => value,
@@ -167,10 +176,10 @@ impl Database {
                     .authoritative_request_locator_in_transaction(tx, request_id, tenant_id)
                     .await?
                 else {
-                    return Ok((0, None));
+                    return Ok((None, None));
                 };
                 if locator.key_id != key_id {
-                    return Ok((0, None));
+                    return Ok((None, None));
                 }
                 locator.created_at
             }
@@ -178,32 +187,43 @@ impl Database {
         // Only the authoritative catalog integer is interpolated. An uncached
         // statement prunes the leaf even under force_generic_plan.
         let owner = format!(
-            "SELECT 1 FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 AND created_at={created_at}{pending}"
+            "FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 AND created_at={created_at}{pending}"
+        );
+        let lock = format!(
+            "SELECT submission_started_at, proxy_owner_expires_at, 0 AS busy {owner} FOR UPDATE"
         );
         // A skipped row must not be mistaken for a retired source, an applied
         // receipt or an ownership mismatch. Check visibility in the same
         // statement snapshot, only when the locking probe returned no row.
         let sql = if RECEIPT_REPLAY.try_with(|_| ()).is_ok() {
             format!(
-                "SELECT CASE WHEN EXISTS ({owner} FOR UPDATE SKIP LOCKED) THEN 1
-                             WHEN EXISTS ({owner}) THEN -1 ELSE 0 END"
+                "WITH locked AS ({lock} SKIP LOCKED)
+                 SELECT * FROM locked
+                 UNION ALL SELECT NULL, NULL, 1
+                 WHERE NOT EXISTS (SELECT 1 FROM locked) AND EXISTS (SELECT 1 {owner})"
             )
         } else {
-            format!("{owner} FOR UPDATE")
+            lock
         };
-        let matched = sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(sql))
+        let matched = sqlx::query(sqlx::AssertSqlSafe(sql))
             .persistent(false)
             .bind(request_id.to_string())
             .bind(tenant_id.to_string())
             .bind(key_id.to_string())
             .bind(reservation_id.to_string())
             .fetch_optional(&mut **tx)
-            .await?
-            .unwrap_or_default();
-        if matched < 0 {
+            .await?;
+        let Some(row) = matched else {
+            return Ok((None, Some(created_at)));
+        };
+        if row.try_get::<i32, _>("busy")? != 0 {
             return Err(AppError::storage(REPLAY_BUSY));
         }
-        Ok((u64::from(matched == 1), Some(created_at)))
+        let owner = LockedTerminalOwner {
+            submission_started_at: row.try_get("submission_started_at")?,
+            expires_at: row.try_get("proxy_owner_expires_at")?,
+        };
+        Ok((Some(owner), Some(created_at)))
     }
 
     pub(crate) async fn proxy_request_owner_finished(

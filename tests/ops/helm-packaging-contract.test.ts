@@ -195,7 +195,6 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
         '--set', 'config.maxTcpConnections=4096',
         '--set', 'config.maxTcpConnectionsPerIp=2048',
         '--set', 'config.maxHttp2ConcurrentStreams=4294967295',
-        '--set', 'config.groupRoutingPreparationTimeoutMillis=0',
         '--set', 'config.oauthRefreshAtPercent=75',
       ]),
       proxyMemory: render('proxy-memory', ['--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.gateway.resources.requests.memory=512Mi', '--set', 'roles.gateway.resources.limits.memory=768Mi']),
@@ -308,7 +307,6 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['MTC_MAX_TCP_CONNECTIONS', '4096'],
       ['MTC_MAX_TCP_CONNECTIONS_PER_IP', '2048'],
       ['MTC_MAX_HTTP2_CONCURRENT_STREAMS', '4294967295'],
-      ['MTC_GROUP_ROUTING_PREPARATION_TIMEOUT_MILLIS', '0'],
       ['MTC_OAUTH_REFRESH_AT_PERCENT', '75'],
     ] as const) {
       lacks('default', `name: ${name}`);
@@ -459,8 +457,6 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['maxTcpConnections', '0'],
       ['maxTcpConnectionsPerIp', '-1'],
       ['maxHttp2ConcurrentStreams', '4294967296'],
-      ['groupRoutingPreparationTimeoutMillis', '-1'],
-      ['groupRoutingPreparationTimeoutMillis', '4294967296'],
       ['oauthRefreshAtPercent', '0'],
       ['oauthRefreshAtPercent', '101'],
     ] as const) {

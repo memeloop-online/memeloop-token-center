@@ -13,9 +13,11 @@ type BindingKey = (Uuid, Vec<(Uuid, Uuid, i64)>);
 type Binding = (Uuid, Uuid, super::group_routing::CandidateGroupStrategy);
 type SignalKey = Vec<(Uuid, i64, String)>;
 type QuotaKey = (Uuid, Vec<(Uuid, i64, i64)>);
+type CandidateKey = (Uuid, Uuid, String, String, Option<&'static str>, bool);
 
 #[derive(Default)]
 pub(super) struct GroupReads {
+    pub candidates: Reads<CandidateKey, std::sync::Arc<Vec<sqlx::any::AnyRow>>>,
     pub bindings: Reads<BindingKey, Vec<Binding>>,
     pub signals: Reads<SignalKey, Vec<super::group_routing::ScopedTransientHealthSignal>>,
     pub quota: Reads<QuotaKey, super::quota_observations::QuotaBatch>,
