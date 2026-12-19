@@ -61,24 +61,31 @@ async fn recovery_pages_contract(database: &Database) {
         sqlx::query("INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at) SELECT $1, tenant_id, key_id, account_id, $1, owner_token, fence, contract_digest, contract_json, 'pending', created_at, updated_at FROM pending_proxy_settlements WHERE request_id = $2")
             .bind(request_id).bind(first.request_id.to_string()).execute(&database.pool).await.unwrap();
     }
-    let mut after = None;
-    for index in [31, 63] {
-        after = database
-            .recover_unknown_terminal_stats_writes(after.as_deref())
+    // Interleave 32 stale candidates with ordinary pending settlements.
+    // Missing owners must advance the cursor without creating any work.
+    sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = 'missing' WHERE request_id LIKE '00000000-%' AND CAST(substr(request_id, 25) AS BIGINT) % 2 = 1")
+        .execute(&database.pool).await.unwrap();
+    let after = database
+        .recover_unknown_terminal_stats_writes(None)
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        Some((
+            "00000000-0000-0000-0000-000000000063".to_owned(),
+            first.request_id.to_string()
+        ))
+    );
+    assert!(
+        database
+            .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
             .await
-            .unwrap();
-        assert_eq!(after, Some(format!("00000000-0000-0000-0000-{index:012}")));
-        assert!(
-            database
-                .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         database
-            .recover_unknown_terminal_stats_writes(after.as_deref())
+            .recover_unknown_terminal_stats_writes(after)
             .await
             .unwrap(),
         None
@@ -108,12 +115,12 @@ async fn recovery_pages_contract(database: &Database) {
     .unwrap();
     for pass in 0..2 {
         let mut after = None;
-        for page in 0..3 {
+        for page in 0..2 {
             after = database
-                .recover_unknown_terminal_stats_writes(after.as_deref())
+                .recover_unknown_terminal_stats_writes(after)
                 .await
                 .unwrap();
-            assert_eq!(after.is_none(), page == 2);
+            assert_eq!(after.is_none(), page == 1);
         }
         let tasks = database
             .claim_terminal_stats_write_tasks(owner, 32)
@@ -164,6 +171,58 @@ async fn sqlite_terminal_recovery_pages_and_revisits_without_settling_unknowns()
     .unwrap();
     database.migrate().await.unwrap();
     recovery_pages_contract(&database).await;
+}
+
+#[tokio::test]
+async fn sqlite_unknown_recovery_wraps_under_continuous_appends() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("continuous.db").display()
+    ))
+    .await
+    .unwrap();
+    database.migrate().await.unwrap();
+    let late = historical_unknown(&database).await;
+    sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = NULL")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    let mut cursor = None;
+    for tick in 0..3 {
+        // Add more than a page of higher IDs on every tick. None have owners.
+        sqlx::query(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<33)
+             INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id,
+                 reservation_id, owner_token, fence, contract_digest, contract_json, state,
+                 created_at, updated_at, unknown_reason)
+             SELECT printf('ffffffff-ffff-ffff-ffff-%012d', $1+i), tenant_id, key_id, account_id,
+                 printf('ffffffff-ffff-ffff-ffff-%012d', $1+i), owner_token, fence, contract_digest,
+                 contract_json, 'pending', created_at, updated_at, 'missing'
+             FROM pending_proxy_settlements CROSS JOIN seq WHERE request_id=$2",
+        )
+        .bind(tick * 33_i64)
+        .bind(late.request_id.to_string())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+        cursor = database
+            .recover_unknown_terminal_stats_writes(cursor)
+            .await
+            .unwrap();
+        assert_eq!(cursor.is_none(), tick == 1);
+        if tick == 0 {
+            sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = 'missing' WHERE request_id=$1")
+                .bind(late.request_id.to_string()).execute(&database.pool).await.unwrap();
+        }
+    }
+    assert_eq!(
+        database
+            .claim_terminal_stats_write_tasks(Uuid::now_v7(), 32)
+            .await
+            .unwrap(),
+        vec![late.request_id]
+    );
 }
 
 #[tokio::test]
