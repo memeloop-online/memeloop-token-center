@@ -2914,30 +2914,61 @@ async fn insert_request_started_record_with_model_in_transaction(
     let reservation_id = request.reservation_id.to_string();
     let upstream_account_id = request.upstream_account_id.map(|id| id.to_string());
     let model_route_id = request.model_route_id.map(|id| id.to_string());
-    let claimed = claim_request_record_locator(transaction, &request_id, now, &tenant_id, &key_id)
-        .await
-        .map_err(|error| admission_failure(request.request_id, "locator", error))?;
-    if !claimed {
+    let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+    if !postgres
+        && !claim_request_record_locator(transaction, &request_id, now, &tenant_id, &key_id)
+            .await
+            .map_err(|error| admission_failure(request.request_id, "locator", error))?
+    {
         return Err(AppError::BadRequest(
             "request id is already owned by an existing request".into(),
         ));
     }
-    let inserted = sqlx::query(
-        "INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, request_object, reservation_id, upstream_account_id, model_route_id, upstream_model, currency, input_tokens, output_tokens, cost_micros) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE((SELECT account.currency FROM usage_reservations reservation JOIN credit_accounts account ON account.id = reservation.account_id WHERE reservation.id = $8 AND reservation.key_id = $3), (SELECT currency FROM key_records WHERE id = $3), ''), 0, 0, 0)",
-    )
-    .bind(&request_id)
-    .bind(&tenant_id)
-    .bind(&key_id)
-    .bind(now)
-    .bind(&request.protocol)
-    .bind(&request.model)
-    .bind(&request.request_object)
-    .bind(&reservation_id)
-    .bind(&upstream_account_id)
-    .bind(&model_route_id)
-    .bind(upstream_model)
-    .execute(&mut **transaction)
-    .await.map_err(|error| admission_failure(request.request_id, "owner_insert_with_route_snapshot", error.into()))?;
+    // A duplicate locator yields no row, so it can never start a second request.
+    macro_rules! insert_record {
+        ($prefix:literal, $source:literal) => {
+            concat!(
+                $prefix,
+                "INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, request_object, reservation_id, upstream_account_id, model_route_id, upstream_model, currency, input_tokens, output_tokens, cost_micros) ",
+                "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE((SELECT account.currency FROM usage_reservations reservation JOIN credit_accounts account ON account.id = reservation.account_id WHERE reservation.id = $8 AND reservation.key_id = $3), (SELECT currency FROM key_records WHERE id = $3), ''), 0, 0, 0",
+                $source
+            )
+        };
+    }
+    let sql = if postgres {
+        insert_record!(
+            "WITH claimed AS (INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1, $4, $2, $3) ON CONFLICT(id) DO NOTHING RETURNING id) ",
+            " FROM claimed"
+        )
+    } else {
+        insert_record!("", "")
+    };
+    let inserted = sqlx::query(sql)
+        .bind(&request_id)
+        .bind(&tenant_id)
+        .bind(&key_id)
+        .bind(now)
+        .bind(&request.protocol)
+        .bind(&request.model)
+        .bind(&request.request_object)
+        .bind(&reservation_id)
+        .bind(&upstream_account_id)
+        .bind(&model_route_id)
+        .bind(upstream_model)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| {
+            admission_failure(
+                request.request_id,
+                "owner_insert_with_route_snapshot",
+                error.into(),
+            )
+        })?;
+    if postgres && inserted.rows_affected() == 0 {
+        return Err(AppError::BadRequest(
+            "request id is already owned by an existing request".into(),
+        ));
+    }
     if inserted.rows_affected() != 1 {
         return Err(admission_failure(
             request.request_id,
