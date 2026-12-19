@@ -664,7 +664,7 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
     let (_, checkout) = snapshot().await.unwrap().unwrap();
     assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     assert!(
-        db.claim_pending_proxy_settlement_with(&f.owner, -1, 20, None, checkout)
+        db.claim_pending_proxy_settlement_with(&f.owner, -1, 20, None, None, checkout)
             .await
             .is_err()
     );
@@ -680,7 +680,7 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
         .unwrap();
     let claim = tokio::time::timeout(
         Duration::from_secs(5),
-        db.claim_pending_proxy_settlement_with(&f.owner, 10, 20, None, checkout),
+        db.claim_pending_proxy_settlement_with(&f.owner, 10, 20, None, None, checkout),
     )
     .await
     .unwrap()
@@ -766,6 +766,12 @@ async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() 
         return;
     };
     let claim = f.claim().await;
+    let persisted_created_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM request_records WHERE id = $1")
+            .bind(f.owner.request_id.to_string())
+            .fetch_one(&f.database.pool)
+            .await
+            .unwrap();
     for (column, original) in [("tenant_id", f.owner.tenant_id), ("key_id", f.owner.key_id)] {
         let change = format!("UPDATE request_record_locators SET {column} = $2 WHERE id = $1");
         sqlx::query(sqlx::AssertSqlSafe(change.clone()))
@@ -799,12 +805,51 @@ async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() 
             .await,
         Err(AppError::Conflict(_))
     ));
+    assert!(matches!(
+        f.database
+            .claim_pending_proxy_settlement_with(
+                &f.owner,
+                10,
+                20,
+                None,
+                Some(persisted_created_at),
+                None,
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
     sqlx::query("UPDATE request_record_locators SET created_at = created_at - 1 WHERE id = $1")
         .bind(f.owner.request_id.to_string())
         .execute(&f.database.pool)
         .await
         .unwrap();
-    assert_eq!(f.claim().await, claim);
+    assert!(matches!(
+        f.database
+            .claim_pending_proxy_settlement_with(
+                &f.owner,
+                10,
+                20,
+                None,
+                Some(persisted_created_at + 1),
+                None,
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(
+        f.database
+            .claim_pending_proxy_settlement_with(
+                &f.owner,
+                10,
+                20,
+                None,
+                Some(persisted_created_at),
+                None,
+            )
+            .await
+            .unwrap(),
+        claim
+    );
     f.assert_pending().await;
     f.close().await;
 }
