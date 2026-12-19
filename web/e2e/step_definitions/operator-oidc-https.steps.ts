@@ -9,6 +9,7 @@ import type { DogfoodWorld } from '../support/world.js';
 import { openPersonalIdentity } from './app-route.support.js';
 
 const sessionDisplayName = 'Synthetic OIDC tenant operator';
+const directoryPaths = ['/internal/v1/upstreams', '/internal/v1/provider-types'];
 
 interface Observation { path: string; status: number }
 interface ScenarioEvidence {
@@ -17,6 +18,7 @@ interface ScenarioEvidence {
   authorizationSent: boolean;
   phase: string;
   pendingReads: Map<Request, string>;
+  directoryReads: Map<string, Request>;
   readActivity: number;
   failedReads: Array<{ path: string; started: string; ended: string; failure: string }>;
 }
@@ -32,10 +34,28 @@ async function beforeLeaving(world: DogfoodWorld, action: string) {
     await delay(100);
     if (record.pendingReads.size === 0 && record.readActivity === activity) {
       record.phase = action;
+      record.directoryReads.clear();
       return;
     }
   }
   assert.fail(`Pending control reads before ${action}: ${[...record.pendingReads.keys()].map(request => new URL(request.url()).pathname).join(', ')}`);
+}
+
+async function waitForDirectoryReads(world: DogfoodWorld) {
+  const page = world.requirePage();
+  const record = evidence.get(world)!;
+  await Promise.all(directoryPaths.map(async path => {
+    // Effects may have already started during login or history navigation.
+    // Only reuse reads seen since the last navigation/action boundary.
+    const request = record.directoryReads.get(path) ?? await page.waitForRequest(request => {
+      const url = new URL(request.url());
+      return request.method() === 'GET' && url.origin === runtime.oidc!.origin && url.pathname === path;
+    });
+    const response = await request.response();
+    assert.ok(response, `${record.phase}: ${path} did not return a response`);
+    assert.equal(response.status(), 200, `${record.phase}: ${path}`);
+    assert.equal(await response.finished(), null, `${record.phase}: ${path} did not finish`);
+  }));
 }
 
 function accountListReady(page: Page) {
@@ -47,7 +67,7 @@ Given('the real HTTPS operator root is anonymous', async function (this: Dogfood
   const page = this.requirePage();
   const record: ScenarioEvidence = {
     observations: [], authorizationSent: false, phase: 'anonymous entry',
-    pendingReads: new Map(), readActivity: 0, failedReads: [],
+    pendingReads: new Map(), directoryReads: new Map(), readActivity: 0, failedReads: [],
   };
   evidence.set(this, record);
   page.on('request', request => {
@@ -56,6 +76,7 @@ Given('the real HTTPS operator root is anonymous', async function (this: Dogfood
       record.authorizationSent ||= Boolean(request.headers().authorization);
       if (request.method() === 'GET' && url.pathname !== '/internal/v1/request-events') {
         record.pendingReads.set(request, record.phase);
+        if (directoryPaths.includes(url.pathname)) record.directoryReads.set(url.pathname, request);
         record.readActivity++;
       }
     }
@@ -109,11 +130,15 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   const page = this.requirePage();
   const origin = runtime.oidc!.origin;
   const providersLink = page.locator('.app-navigation a[href="/providers"]');
-  // The sidebar renders before the lazy overview and its trends request. Wait
-  // for the rendered trends before leaving each visit to the overview.
-  const overviewReady = page.locator('.overview-trends .overview-trend-grid');
+  // Trends and monitoring load independently. A populated snapshot mounts
+  // the quota reader, which starts a second batch even for non-quota accounts.
+  const overviewReady = async () => {
+    await page.locator('.overview-trends .overview-trend-grid').waitFor();
+    await page.locator('.operator-monitoring .monitoring-top-panel').waitFor();
+    if (await page.locator('.monitoring-top-list').count()) await waitForDirectoryReads(this);
+  };
   const selected = (path: string) => page.locator(`.app-navigation a[href="${path}"][aria-current="page"]`);
-  await overviewReady.waitFor();
+  await overviewReady();
   assert.equal(await page.locator('.app-navigation a[href="/tenants"], .app-navigation a[href="/service-credentials"]').count(), 0);
   await beforeLeaving(this, 'open providers from overview');
   await providersLink.click();
@@ -124,7 +149,7 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await page.goBack();
   await selected('/').waitFor();
   await page.waitForURL(`${origin}/`);
-  await overviewReady.waitFor();
+  await overviewReady();
   await beforeLeaving(this, 'forward to providers');
   await page.goForward();
   await selected('/providers').waitFor();
@@ -150,7 +175,7 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   await beforeLeaving(this, 'back to initial overview');
   await page.goBack();
   await page.waitForURL(`${origin}/`);
-  await overviewReady.waitFor();
+  await overviewReady();
 });
 
 Then('the existing scoped accounts remain authorized after reloading', async function (this: DogfoodWorld) {
@@ -220,6 +245,9 @@ Then('the operator refreshes the synthetic managed account through its existing 
   // read. The credential-generation change starts a fresh directory batch.
   await workspace.getByRole('button', { name: 'Refresh authorization', exact: true }).click();
   assert.equal((await refreshed).ok(), true, 'the actual refresh handler accepted the browser session');
+  // The independent verification fetch below must not substitute for the
+  // application's own account and provider-type reload after the mutation.
+  await waitForDirectoryReads(this);
   const accounts = await page.evaluate(async () => {
     const response = await fetch('/internal/v1/upstreams', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
     return { status: response.status, values: await response.json() as Array<{ id: string; credential_generation: number }> };
@@ -273,6 +301,7 @@ Then('signing out revokes the same browser session', async function (this: Dogfo
       || (request.method() === 'GET' && new URL(request.url()).pathname === '/operator/auth/session');
   }).map(({ request, failure }) => `${request.method()} ${new URL(request.url()).pathname}: ${failure}`);
   if (record.failedReads.length) await this.attach(JSON.stringify(record.failedReads), 'application/json');
-  assert.deepEqual(this.failedRequests, expectedAborts, 'only cancelled session reads and the response-confirmed logout may abort');
+  assert.deepEqual(this.failedRequests, expectedAborts,
+    `only cancelled session reads and the response-confirmed logout may abort: ${JSON.stringify(record.failedReads)}`);
   await this.attach(JSON.stringify({ observations: record.observations, loginCycleRetained: true, authorizationSent: false, logoutRevoked: true, cancelledScopeReads: expectedAborts.filter(value => value.startsWith('GET ')).length }), 'application/json');
 });
