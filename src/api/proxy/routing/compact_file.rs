@@ -267,6 +267,9 @@ fn emit_checkpoint(
     write(out, br#""}"#)
 }
 
+const COMPLETED_PREFIX: &[u8] =
+    b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":";
+
 struct ResponseLayout {
     status: Span,
     output_start: u64,
@@ -319,11 +322,20 @@ fn emit_response(
     let mut at = items.head;
     let mut index = 0;
     while let Some(item) = scanner.disk_node(&mut at)? {
+        if summary
+            && native
+            && !scanner.equals(
+                item.get("type").ok_or("output_item_malformed")?,
+                "compaction",
+            )?
+        {
+            continue;
+        }
         if index != 0 {
             write(out, b",")?;
         }
         let start = position(out)?;
-        if summary {
+        if summary && !native {
             emit_checkpoint(scanner, out, root, CheckpointText::Summary(items), None)?;
             at = 0;
         } else if !native
@@ -534,10 +546,7 @@ fn response_pieces<P: Write + Seek>(
                     + b"]}}\n\n".len() as u64
                     + added_lengths;
         }
-        emit(Bytes(
-            b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":"
-                .to_vec(),
-        ))?;
+        emit(Bytes(COMPLETED_PREFIX.to_vec()))?;
         emit(Range(0..layout.end))?;
         emit(Bytes(b"}\n\n".to_vec()))?;
     }
@@ -801,6 +810,9 @@ fn prepare_scanner<W: Write + Seek>(
             .ok_or("output_item_malformed")?;
         completed(&mut scanner, &node)?;
         if scanner.equals(kind, "compaction")? {
+            if format.summary && native {
+                return Err("compaction_item_malformed");
+            }
             native = true;
             if !node
                 .get("encrypted_content")
@@ -820,7 +832,9 @@ fn prepare_scanner<W: Write + Seek>(
         Some(node) if node.string() => response_identity(&mut scanner, node)?,
         _ => Some("resp_compact".to_owned()),
     };
-    if format.sse && response_id.is_none() {
+    if ((format.sse || format.summary) && response_id.is_none())
+        || (format.summary && !root.get("id").is_some_and(Node::nonempty_string))
+    {
         return Err("upstream_invalid_response");
     }
     output
@@ -829,6 +843,14 @@ fn prepare_scanner<W: Write + Seek>(
     let layout = {
         let mut out = BufWriter::with_capacity(CHUNK, &mut output);
         let layout = emit_response(&mut scanner, &mut out, &root, nodes, native, format.summary)?;
+        // The completed event contains the entire encoded item plus response metadata.
+        if format.summary
+            && format.sse
+            && layout.end + (COMPLETED_PREFIX.len() + b"}\n\n".len()) as u64
+                > crate::provider::SseFramingLimits::DEFAULT_EVENT_BYTES as u64
+        {
+            return Err("compaction_text_too_large");
+        }
         out.flush().map_err(|_| "compact_file_io")?;
         layout
     };
@@ -1125,12 +1147,25 @@ mod tests {
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).unwrap();
             Ok(if sse {
+                let mut framer = crate::api::sse::BoundedSseFramer::default();
+                for chunk in bytes.chunks(CHUNK) {
+                    assert!(framer.push(chunk).rejection.is_none());
+                }
                 events(&bytes).pop().unwrap()["response"].take()
             } else {
                 serde_json::from_slice(&bytes).unwrap()
             })
         };
         for sse in [false, true] {
+            let native = json!({"type":"compaction","encrypted_content":"opaque"});
+            assert_eq!(
+                translate_summary(json!([{"type":"reasoning"}, native]), sse).unwrap()["output"],
+                json!([native])
+            );
+            assert!(matches!(
+                translate_summary(json!([native, native]), sse),
+                Err("compaction_item_malformed")
+            ));
             let response = translate_summary(json!([
                 {"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"first"}]},
                 {"type":"message","content":"second"}
@@ -1147,6 +1182,11 @@ mod tests {
                 Err("compaction_text_missing")
             ));
         }
+        let size = crate::provider::SseFramingLimits::DEFAULT_EVENT_BYTES * 3 / 4;
+        assert!(matches!(
+            translate_summary(json!([{"type":"message","content":"x".repeat(size)}]), true),
+            Err("compaction_text_too_large")
+        ));
     }
 
     #[test]
