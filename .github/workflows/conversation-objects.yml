@@ -62,7 +62,7 @@ jobs:
         run: |
           objects="${ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE:-/opt/runner-action-archives}/tools/mtc-git/$BASE/objects"
           [[ "$BASE" =~ ^[0-9a-f]{40}$ && -d "$objects" ]] || exit 0
-          # Seed git init before checkout so only missing blobs need fetching.
+          # Keep the runner's read-only object cache available to Git.
           template=$(mktemp -d "$RUNNER_TEMP/git-template.XXXXXXXX")
           mkdir -p "$template/objects/info"
           printf '%s\n' "$objects" > "$template/objects/info/alternates"
@@ -72,7 +72,8 @@ jobs:
           GIT_TEMPLATE_DIR: ${{ steps.cache.outputs.template }}
         with:
           ref: ${{ github.sha }}
-          filter: ${{ steps.cache.outputs.template && 'blob:none' || '' }}
+          # Fetch blobs in checkout's retried fetch, not a lazy network read at checkout.
+          fetch-depth: 1
           persist-credentials: false
       - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: ./.github/actions/local-postgres
