@@ -20,7 +20,10 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   const selector = jobs.changes?.['runs-on'] ?? '';
   const downstreamChecks = ['api-contract', 'archive-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
-  for (const key of downstreamChecks) assert.equal(jobs[key]?.['runs-on'], jobs['api-contract']?.['runs-on']);
+  for (const key of downstreamChecks) {
+    const selector = jobs['api-contract']!['runs-on']!;
+    assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
+  }
   const isolated = (environment: string, status: string) => runInNewContext(
     jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
   );
@@ -207,7 +210,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     assert.equal(step['continue-on-error'], true);
     assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
   };
-  const [checkout, pack, advisories, shareAdvisories, upload] = jobs['memory-binary']!.steps!;
+  const [checkout, pack, upload, advisories, shareAdvisories] = jobs['memory-binary']!.steps!;
   assert.equal(advisories?.id, 'rustsec');
   assert.equal(shareAdvisories?.with?.name, 'rustsec-${{ github.sha }}');
   assert.match(checkout?.uses ?? '', /^actions\/checkout@/);

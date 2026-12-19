@@ -95,6 +95,10 @@ jobs:
         id: scratch
         if: ${{ !cancelled() }}
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
+      # Prepare Node while the parallel build publishes the source snapshot.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
       - id: source-download
         if: runner.environment == 'self-hosted'
         continue-on-error: true
@@ -151,9 +155,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24.18.0
       - name: Resolve fail-closed CI scopes including both sides of renames
         id: scope
         env:
@@ -227,7 +228,8 @@ jobs:
   archive-contract:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false' }}
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    # Match pre-admission-started: local-postgres uses the bundled PostgreSQL 16.
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
       - id: source-download
@@ -1339,6 +1341,18 @@ jobs:
             git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
               awk '$1 == "160000" { exit 1 } { print $2 }'
           done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+      - name: Share the same-run Git snapshot with isolated checks
+        if: steps.source-pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/source.pack
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
       - name: Fetch the latest RustSec main commit before running repository code
         id: rustsec
         continue-on-error: true
@@ -1361,18 +1375,6 @@ jobs:
           path: ${{ runner.temp }}/rustsec
           overwrite: true
           compression-level: 0
-          retention-days: 1
-      - name: Share the same-run Git snapshot with isolated checks
-        if: steps.source-pack.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: ci-source-${{ github.sha }}
-          path: ${{ runner.temp }}/source.pack
-          overwrite: true
-          compression-level: 0
-          if-no-files-found: error
           retention-days: 1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
