@@ -133,6 +133,8 @@ test("driver and day rebuild SQL retain reconciliation safety markers", () => {
   assert.doesNotMatch(sqlSource, /LOCK TABLE|pg_advisory_xact_lock\(/u);
   const snapshot = sqlSource.slice(sqlSource.indexOf("WITH old_request AS ("), sqlSource.indexOf("DO $replay$"));
   assert.equal(snapshot.split(";").length, 2, "baseline and replay must share one statement snapshot");
+  assert.match(snapshot, /INSERT INTO mtc_reconcile_completed_day_guard[\s\S]+JOIN metered_usage_projection_outbox[\s\S]+m\.projected_at IS NULL/u,
+    "a metered fact committed during repair must be checked in the replay snapshot");
   let previous = -1;
   for (const phase of phases) {
     const current = sqlSource.indexOf(phase);

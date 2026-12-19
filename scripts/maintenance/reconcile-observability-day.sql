@@ -22,12 +22,7 @@ CREATE PROCEDURE pg_temp.mtc_repair_day() LANGUAGE SQL AS $repair$
 INSERT INTO mtc_reconcile_completed_day_guard (invalid)
 SELECT true FROM mtc_reconcile_day_bounds b
  WHERE EXISTS (SELECT 1 FROM observability_prune_boundaries p
-                WHERE p.scope = 'global' AND b.day_bucket < p.before_day)
-    OR EXISTS (SELECT 1 FROM request_records r
-                JOIN metered_usage_projection_outbox m ON m.reservation_id = r.reservation_id
-               WHERE r.created_at >= b.start_ms AND r.created_at < b.end_ms
-                 AND m.projected_at IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = r.id));
+                WHERE p.scope = 'global' AND b.day_bucket < p.before_day);
 
 INSERT INTO request_stats_facts (
   request_id, tenant_id, key_id, created_at, model, protocol, status_class,
@@ -307,6 +302,16 @@ WITH old_request AS (
 INSERT INTO mtc_old_request
 SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM request_daily_aggregates a
  JOIN mtc_reconcile_day_bounds b USING (day_bucket)
+), pending_metered AS (
+-- A writer may commit a fact before its usage increment. Check the same
+-- snapshot as replay so that increment can never be counted twice.
+INSERT INTO mtc_reconcile_completed_day_guard (invalid)
+SELECT true FROM mtc_reconcile_day_bounds b
+ WHERE EXISTS (SELECT 1 FROM request_records r
+                JOIN metered_usage_projection_outbox m ON m.reservation_id = r.reservation_id
+               WHERE r.created_at >= b.start_ms AND r.created_at < b.end_ms
+                 AND m.projected_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = r.id))
 ), old_generation AS (
 INSERT INTO mtc_old_generation
 SELECT a AS prior, a.ctid AS tid, a.xmin AS version FROM generation_daily_aggregates a
