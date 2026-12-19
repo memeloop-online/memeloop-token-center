@@ -2626,17 +2626,12 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
             "recovery must not reproject the leaf or SQL acknowledgement"
         );
         assert_eq!(after.1.as_deref(), Some("semantic-raw-retire-v1"));
-        let mut transaction = db.pool.begin().await.unwrap();
         assert!(
-            crate::db::archive_staging::conversation_archive_committed(
-                &mut transaction,
-                &fixture.request_id.to_string()
-            )
-            .await
-            .unwrap(),
+            db.conversation_source_archived(fixture.request_id)
+                .await
+                .unwrap(),
             "actual coverage receipt ACK permits staging cleanup"
         );
-        transaction.rollback().await.unwrap();
 
         // An unrelated global carrier receipt is deliberately unreadable as
         // ownership metadata. Logical retirement must not enumerate that

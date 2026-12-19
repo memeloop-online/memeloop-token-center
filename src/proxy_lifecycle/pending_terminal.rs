@@ -1993,15 +1993,24 @@ impl Journal {
                                 // full conversation path; a new source seed needs a store.
                                 false
                             };
-                        source_durable = source_ready;
                         if let Err(error) = identity_enqueued {
                             Err(error)
-                        } else if source_ready {
-                            Ok(())
                         } else {
-                            Err(crate::error::AppError::storage(
-                                "terminal_conversation_source_pending",
-                            ))
+                            // A replay can outlive the raw object. Accept the same
+                            // durable coverage receipt that allowed its retirement.
+                            let durable = if source_ready {
+                                Ok(true)
+                            } else {
+                                database.conversation_source_archived(request_id).await
+                            };
+                            source_durable = matches!(durable, Ok(true));
+                            durable.and_then(|ready| {
+                                ready.then_some(()).ok_or_else(|| {
+                                    crate::error::AppError::storage(
+                                        "terminal_conversation_source_pending",
+                                    )
+                                })
+                            })
                         }
                     }
                     (_, None) if pending_write.conversation_state != ConversationState::Pending => {
