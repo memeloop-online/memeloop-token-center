@@ -129,6 +129,7 @@ impl Session {
         downstream: tokio::sync::watch::Receiver<()>,
         official_codex: bool,
     ) -> Result<Turn, &'static str> {
+        crate::api::new_api_transport::detach_checkpoint_parent(request);
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
         if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
             return Err("invalid_websocket_message");
@@ -176,6 +177,25 @@ impl Session {
             official_codex,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn self_contained_checkpoint_replaces_only_its_own_previous_response() {
+    let session = Session::default();
+    let (_, downstream) = tokio::sync::watch::channel(());
+    let checkpoint =
+        crate::api::kimi_transport::responses::compaction_item("cmp_resp_test", "earlier history");
+    let mut request = serde_json::json!({"type":"response.create","input":[checkpoint],"previous_response_id":"resp_test"});
+    let mut unrelated = request.clone();
+    unrelated["previous_response_id"] = serde_json::json!("other");
+    assert!(
+        session
+            .prepare(&mut unrelated, downstream.clone(), true)
+            .is_err()
+    );
+    session.prepare(&mut request, downstream, true).unwrap();
+    assert!(request.get("previous_response_id").is_none());
 }
 
 impl Turn {

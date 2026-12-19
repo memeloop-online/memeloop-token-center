@@ -936,19 +936,11 @@ mod compact_bridge_tests {
     #[test]
     fn summary_bridge_restores_tool_history_and_can_compact_again() {
         let route = route("http-json", json!({"responses_compact_v2_summary":true}));
-        let response = crate::api::new_api_transport::compact_to_responses(&json!({
-            "id":"resp_test","output":[{"type":"reasoning"},{"type":"message",
-                "content":[{"type":"output_text","text":"continue the task"}]}]
-        }))
-        .unwrap();
-        let mut checkpoints = response["output"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|item| item["type"] == "compaction");
-        let checkpoint = checkpoints.next().unwrap();
-        assert!(checkpoints.next().is_none());
-        let mut request = json!({"stream":true,"tools":[{"type":"function","name":"read"}],
+        let checkpoint = crate::api::kimi_transport::responses::compaction_item(
+            "cmp_resp_test",
+            "continue the task",
+        );
+        let mut request = json!({"stream":true,"previous_response_id":"resp_test","tools":[{"type":"function","name":"read"}],
             "input":[checkpoint,{"type":"function_call","call_id":"c","name":"read","arguments":"{}"},
                 {"type":"function_call_output","call_id":"c","output":"done"}]});
         for expected in [CompactBridge::Off, CompactBridge::Summary] {
@@ -968,6 +960,7 @@ mod compact_bridge_tests {
             )
             .unwrap();
             assert_eq!(mode, expected);
+            assert!(forwarded.get("previous_response_id").is_none());
             assert_eq!(
                 upstream_path_for(Protocol::OpenAiResponses, mode, false),
                 "/v1/responses"

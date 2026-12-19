@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const MAX_ACCUMULATED_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::api) const MAX_ACCUMULATED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ITEMS: usize = 512;
 
 pub(in crate::api) use crate::provider::ResponsesViaChatDialect;

@@ -157,18 +157,44 @@ fn legacy_text(scanner: &mut Scanner, item: &Node) -> Result<bool> {
     Ok(nonempty)
 }
 
-fn emit_item(
+#[derive(Clone, Copy)]
+pub(super) struct CompactOutput {
+    pub sse: bool,
+    pub summary: bool,
+}
+
+fn emit_text(
+    scanner: &mut Scanner,
+    item: &Node,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let content = item.get("content").ok_or("output_item_malformed")?;
+    if content.string() {
+        scanner.seek(content.span.start)?;
+        scanner.string(&mut emit)?;
+    } else if let Kind::Array(parts) = &content.kind {
+        let mut at = parts.head;
+        while let Some(part) = scanner.disk_node(&mut at)? {
+            let text = part.get("text").ok_or("output_item_malformed")?;
+            scanner.seek(text.span.start)?;
+            scanner.string(&mut emit)?;
+        }
+    }
+    Ok(())
+}
+
+enum CheckpointText<'a> {
+    Message(&'a Node),
+    Summary(DiskNodes),
+}
+
+fn emit_checkpoint(
     scanner: &mut Scanner,
     out: &mut impl Write,
     root: &Node,
-    item: &Node,
-    translate_text: bool,
-    index: usize,
-    count: usize,
+    source: CheckpointText<'_>,
+    suffix: Option<usize>,
 ) -> Result<()> {
-    if !translate_text {
-        return scanner.copy(item.span, out);
-    }
     write(out, br#"{"id":"cmp_"#)?;
     if let Some(id) = root.get("id").filter(|n| n.string()) {
         // Copy the interior verbatim: JSON escapes remain escapes, even for very large IDs.
@@ -188,7 +214,7 @@ fn emit_item(
     } else {
         write(out, b"compact")?;
     }
-    if count != 1 {
+    if let Some(index) = suffix {
         write!(out, "_{index}").map_err(|_| "compact_file_io")?;
     }
     write(
@@ -201,16 +227,39 @@ fn emit_item(
             &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         );
         // Keep one encoder across all parts: base64 boundaries follow concatenated UTF-8.
-        let content = item.get("content").ok_or("output_item_malformed")?;
-        if content.string() {
-            scanner.seek(content.span.start)?;
-            scanner.string(|bytes| write(&mut encoder, bytes))?;
-        } else if let Kind::Array(parts) = &content.kind {
-            let mut at = parts.head;
-            while let Some(part) = scanner.disk_node(&mut at)? {
-                let text = part.get("text").ok_or("output_item_malformed")?;
-                scanner.seek(text.span.start)?;
-                scanner.string(|bytes| write(&mut encoder, bytes))?;
+        match source {
+            CheckpointText::Message(item) => {
+                emit_text(scanner, item, |bytes| write(&mut encoder, bytes))?
+            }
+            CheckpointText::Summary(items) => {
+                let mut at = items.head;
+                let mut bytes_written = 0usize;
+                let mut append = |bytes: &[u8]| {
+                    bytes_written += bytes.len();
+                    if bytes_written > crate::api::kimi_transport::responses::MAX_ACCUMULATED_BYTES
+                    {
+                        return Err("compaction_text_too_large");
+                    }
+                    write(&mut encoder, bytes)
+                };
+                let mut found = false;
+                while let Some(item) = scanner.disk_node(&mut at)? {
+                    let kind = item.get("type").ok_or("output_item_malformed")?;
+                    if scanner.equals(kind, "reasoning")? {
+                        continue;
+                    }
+                    if !scanner.equals(kind, "message")? || !legacy_text(scanner, &item)? {
+                        return Err("compaction_text_missing");
+                    }
+                    if found {
+                        append(b"\n")?;
+                    }
+                    emit_text(scanner, &item, &mut append)?;
+                    found = true;
+                }
+                if !found {
+                    return Err("compaction_text_missing");
+                }
             }
         }
         encoder.finish().map_err(|_| "compact_file_io")?;
@@ -235,6 +284,7 @@ fn emit_response(
     root: &Node,
     items: DiskNodes,
     native: bool,
+    summary: bool,
 ) -> Result<ResponseLayout> {
     write(out, b"{")?;
     let mut field = root.raw_fields.map(|fields| fields.head).unwrap_or(0);
@@ -273,18 +323,23 @@ fn emit_response(
             write(out, b",")?;
         }
         let start = position(out)?;
-        let translate_text = !native
+        if summary {
+            emit_checkpoint(scanner, out, root, CheckpointText::Summary(items), None)?;
+            at = 0;
+        } else if !native
             && scanner.equals(item.get("type").ok_or("output_item_malformed")?, "message")?
-            && legacy_text(scanner, &item)?;
-        emit_item(
-            scanner,
-            out,
-            root,
-            &item,
-            translate_text,
-            index,
-            items.count,
-        )?;
+            && legacy_text(scanner, &item)?
+        {
+            emit_checkpoint(
+                scanner,
+                out,
+                root,
+                CheckpointText::Message(&item),
+                (items.count != 1).then_some(index),
+            )?;
+        } else {
+            scanner.copy(item.span, out)?;
+        }
         let span = Span {
             start,
             end: position(out)?,
@@ -678,7 +733,7 @@ fn translate_cancellable(
 pub(super) fn prepare_carrier<W: Write + Seek>(
     input: Arc<crate::gateway_body::carrier::BodyCarrier>,
     output: W,
-    wrap_as_sse: bool,
+    format: CompactOutput,
     cancelled: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
     wake: Arc<tokio::sync::Notify>,
@@ -687,7 +742,7 @@ pub(super) fn prepare_carrier<W: Write + Seek>(
     prepare_scanner(
         Scanner::from_carrier(input, runtime, cancelled.clone(), wake, index)?,
         output,
-        wrap_as_sse,
+        format,
         cancelled,
     )
 }
@@ -700,17 +755,22 @@ fn translate_scanner<W: Write + Seek, P: Write + Seek>(
     wrap_as_sse: bool,
     cancelled: Arc<AtomicBool>,
 ) -> Result<TranslatedCompact<W, P>> {
-    prepare_scanner(scanner, output, wrap_as_sse, cancelled.clone())?.finish(
-        plan,
-        wrap_as_sse,
-        &cancelled,
-    )
+    prepare_scanner(
+        scanner,
+        output,
+        CompactOutput {
+            sse: wrap_as_sse,
+            summary: false,
+        },
+        cancelled.clone(),
+    )?
+    .finish(plan, wrap_as_sse, &cancelled)
 }
 
 fn prepare_scanner<W: Write + Seek>(
     mut scanner: Scanner,
     mut output: W,
-    wrap_as_sse: bool,
+    format: CompactOutput,
     cancelled: Arc<AtomicBool>,
 ) -> Result<PreparedCompact<W>> {
     scanner.index.as_mut().ok_or("compact_file_io")?.cancelled = cancelled.clone();
@@ -760,7 +820,7 @@ fn prepare_scanner<W: Write + Seek>(
         Some(node) if node.string() => response_identity(&mut scanner, node)?,
         _ => Some("resp_compact".to_owned()),
     };
-    if wrap_as_sse && response_id.is_none() {
+    if format.sse && response_id.is_none() {
         return Err("upstream_invalid_response");
     }
     output
@@ -768,7 +828,7 @@ fn prepare_scanner<W: Write + Seek>(
         .map_err(|_| "compact_file_io")?;
     let layout = {
         let mut out = BufWriter::with_capacity(CHUNK, &mut output);
-        let layout = emit_response(&mut scanner, &mut out, &root, nodes, native)?;
+        let layout = emit_response(&mut scanner, &mut out, &root, nodes, native, format.summary)?;
         out.flush().map_err(|_| "compact_file_io")?;
         layout
     };
@@ -835,7 +895,10 @@ mod tests {
             prepare_carrier(
                 source,
                 Cursor::new(Vec::new()),
-                false,
+                CompactOutput {
+                    sse: false,
+                    summary: false,
+                },
                 Arc::new(AtomicBool::new(false)),
                 handle,
                 Arc::new(tokio::sync::Notify::new()),
@@ -856,7 +919,10 @@ mod tests {
             prepare_carrier(
                 body,
                 Cursor::new(Vec::new()),
-                false,
+                CompactOutput {
+                    sse: false,
+                    summary: false,
+                },
                 Arc::new(AtomicBool::new(true)),
                 runtime,
                 Arc::new(tokio::sync::Notify::new()),
@@ -1040,6 +1106,47 @@ mod tests {
             .filter_map(|line| line.strip_prefix("data: "))
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn summary_merges_messages_into_one_resumable_checkpoint() {
+        let translate_summary = |items: Value, sse: bool| -> Result<Value> {
+            let mut input = tempfile::tempfile().unwrap();
+            serde_json::to_writer(&mut input, &json!({"id":"resp_test","output":items})).unwrap();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let prepared = prepare_scanner(
+                Scanner::with_index(input, tempfile::tempfile().unwrap())?,
+                tempfile::tempfile().unwrap(),
+                CompactOutput { sse, summary: true },
+                cancelled.clone(),
+            )?;
+            let mut file =
+                write_translated_file(prepared.finish(Cursor::new(Vec::new()), sse, &cancelled)?);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            Ok(if sse {
+                events(&bytes).pop().unwrap()["response"].take()
+            } else {
+                serde_json::from_slice(&bytes).unwrap()
+            })
+        };
+        for sse in [false, true] {
+            let response = translate_summary(json!([
+                {"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"first"}]},
+                {"type":"message","content":"second"}
+            ]), sse).unwrap();
+            assert_eq!(
+                response["output"],
+                json!([crate::api::kimi_transport::responses::compaction_item(
+                    "cmp_resp_test",
+                    "first\nsecond"
+                )])
+            );
+            assert!(matches!(
+                translate_summary(json!([{"type":"reasoning"}]), sse),
+                Err("compaction_text_missing")
+            ));
+        }
     }
 
     #[test]
