@@ -1203,6 +1203,17 @@ impl Fixture {
         owner
     }
 
+    async fn reconnect_worker(&mut self, database_url: &str) {
+        let db = Database::connect_with_max(database_url, 4)
+            .await
+            .unwrap()
+            .with_archive(self.state.archive.clone());
+        db.verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
+            .await
+            .unwrap();
+        self.state.db = db;
+    }
+
     async fn capture(&self) {
         for (purpose, body) in [
             (BufferedArchivePurpose::Request, Bytes::from_static(br#"{"messages":[{"role":"user","content":"archive question"}]}"#)),
@@ -1600,16 +1611,7 @@ async fn source_contract(database_url: String) {
             .execute(&fixture.state.db.pool)
             .await
             .unwrap();
-        fixture.state.db = Database::connect_with_max(&database_url, 4)
-            .await
-            .unwrap()
-            .with_archive(fixture.state.archive.clone());
-        fixture
-            .state
-            .db
-            .verify_startup_capabilities(crate::db::capability::CapabilityRole::Worker)
-            .await
-            .unwrap();
+        fixture.reconnect_worker(&database_url).await;
         let owner = fixture.claim().await;
         if protocol == "openai" {
             let qualified = format!(
@@ -2195,10 +2197,7 @@ async fn lost_source_writer_contract(database_url: String) {
     );
     sqlx::query("UPDATE archive_staging_attempts SET lease_expires_at = 0 WHERE attempt_id = $1 AND state = 'writing'")
         .bind(fixture.request_id.to_string()).execute(&fixture.state.db.pool).await.unwrap();
-    fixture.state.db = Database::connect_with_max(&database_url, 4)
-        .await
-        .unwrap()
-        .with_archive(fixture.state.archive.clone());
+    fixture.reconnect_worker(&database_url).await;
     assert!(fixture.state.archive.get(&locator).await.is_err());
     let owner = fixture.claim().await;
     assert!(
