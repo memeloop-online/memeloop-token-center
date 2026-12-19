@@ -475,10 +475,16 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
             .unwrap()
             .unwrap();
         assert_eq!(loaded_candidate.upstream_model, "known-model");
-        let (diagnostic_ready, reason) = database
-            .load_authorized_upstream_candidate_diagnostic(&current, PEPPER)
-            .await
-            .unwrap();
+        // Readers of the same encrypted row still use their own key material.
+        let (ready, wrong_key) = tokio::join!(
+            database.load_authorized_upstream_candidate_diagnostic(&current, PEPPER),
+            database.load_authorized_upstream_candidate_diagnostic(
+                &current,
+                b"different synthetic pepper"
+            )
+        );
+        assert!(wrong_key.is_err());
+        let (diagnostic_ready, reason) = ready.unwrap();
         assert_eq!(reason, None);
         let diagnostic_ready = diagnostic_ready.unwrap();
         assert_eq!(diagnostic_ready.route_id, loaded_candidate.route_id);
@@ -520,16 +526,6 @@ async fn verify_transport_edits(database: &Database, account_id: Uuid, tenant: &
             assert!(resolved.is_none());
             assert_eq!(reason, Some(expected));
         }
-        // A decryption failure must stay Err, never become unavailability.
-        assert!(
-            database
-                .load_authorized_upstream_candidate_diagnostic(
-                    &current,
-                    b"different synthetic pepper"
-                )
-                .await
-                .is_err()
-        );
         let stale = crate::provider::AuthorizedUpstreamCandidate {
             transport_revision: before.updated_at,
             credential_generation: before.credential_generation,

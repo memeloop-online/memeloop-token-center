@@ -31,12 +31,12 @@ async fn traffic_policy_queue_does_not_embed_grant_or_plugin_frames() {
         policy: KeyPolicy::default(),
     };
     let protocols = TrafficPolicyProtocols::same("openai");
-    let policy = apply_traffic_policy_with_memory(
+    let policy = prepare_dispatch_traffic(
         &state,
         &key,
         protocols,
         Value::Null,
-        state.proxy_memory_budget.reservation(),
+        Some(state.proxy_memory_budget.reservation()),
     );
     let grant = state.db.credential_has_authorized_route(
         key.key_id,
@@ -444,20 +444,26 @@ async fn occupied_budget_never_grants_requested_rewritten_or_cross_tenant_models
                 .id,
         );
     }
-    for grant_count in 0..=2 {
+    let mut native = state.clone();
+    native.plugins = PluginRuntime::load(None, state.db.clone()).unwrap();
+    assert!(!native.plugins.has_traffic_hooks());
+    for (index, grants) in [&routes[..0], &routes[..1], &routes[1..], &routes[..]]
+        .into_iter()
+        .enumerate()
+    {
         let issued = state
             .db
             .create_key_with_routing(
                 CreateKeyInput {
                     tenant_external_id: "plugin-memory".into(),
                     principal_external_id: "member".into(),
-                    alias: format!("grants-{grant_count}"),
+                    alias: format!("grants-{index}"),
                     currency: "USD".into(),
                     policy: KeyPolicy::default(),
                     initial_balance: Decimal::ONE,
                     idempotency_key: None,
                 },
-                &routes[..grant_count],
+                grants,
                 &[],
                 state.config.key_pepper.as_bytes(),
             )
@@ -472,18 +478,56 @@ async fn occupied_budget_never_grants_requested_rewritten_or_cross_tenant_models
             if cross_tenant {
                 authorized.tenant_id = Uuid::new_v4();
             }
-            let result = apply_traffic_policy_with_memory(
-                &state,
-                &authorized,
-                TrafficPolicyProtocols::same("openai"),
-                json!({"model":"requested-model","messages":[]}),
-                state.proxy_memory_budget.reservation(),
-            )
-            .await;
-            if grant_count == 2 && !cross_tenant {
-                assert_eq!(result.unwrap().model, "example-rewritten");
-            } else {
-                assert!(matches!(result, Err(AppError::Forbidden)));
+            for (runtime, rewrite) in [(&state, true), (&native, false)] {
+                let result = async {
+                    let applied = prepare_dispatch_traffic(
+                        runtime,
+                        &authorized,
+                        TrafficPolicyProtocols::same("openai"),
+                        json!({"model":"requested-model","messages":[]}),
+                        Some(runtime.proxy_memory_budget.reservation()),
+                    )
+                    .await?;
+                    let candidates = runtime
+                        .db
+                        .authorize_proxy_dispatch(
+                            authorized.key_id,
+                            authorized.tenant_id,
+                            &applied.model,
+                            "openai",
+                            None,
+                        )
+                        .await?
+                        .select(
+                            crate::db::RouteSelectionOptions {
+                                request_endpoint: None,
+                                upstream_account_hint: applied.upstream_account_hint,
+                                avoid_route_account: None,
+                                selection_seed: Uuid::new_v4(),
+                            },
+                            false,
+                        )?;
+                    Ok::<_, AppError>((applied.model, candidates))
+                }
+                .await;
+                if !cross_tenant
+                    && grants.contains(&routes[0])
+                    && (!rewrite || grants.contains(&routes[1]))
+                {
+                    let (model, candidates) = result.unwrap();
+                    assert_eq!(
+                        model,
+                        if rewrite {
+                            "example-rewritten"
+                        } else {
+                            "requested-model"
+                        }
+                    );
+                    assert_eq!(candidates.len(), 1);
+                    assert_eq!(candidates[0].route_id, routes[usize::from(rewrite)]);
+                } else {
+                    assert!(matches!(result, Err(AppError::Forbidden)));
+                }
             }
         }
     }
