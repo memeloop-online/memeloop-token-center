@@ -100,6 +100,7 @@ mod tests {
             json!({"raw_body_backup_enabled":2}),
             json!({"raw_body_backup_enabled":true}),
             json!({"unknown":7}),
+            json!({"group_routing_preparation_timeout_millis":0}),
             json!({"database_max_connections":4294967296_u64}),
         ] {
             assert_eq!(
@@ -110,7 +111,7 @@ mod tests {
         let response = put(
             0,
             json!({
-                "projection_batch_limit":71, "group_routing_preparation_timeout_millis":0,
+                "projection_batch_limit":71,
                 "operator_oidc_session_seconds":5555, "raw_body_backup_enabled":0
             }),
             true,
@@ -127,12 +128,6 @@ mod tests {
                 .runtime_settings
                 .resolve("operator_oidc_session_seconds", 42),
             5555
-        );
-        assert_eq!(
-            state
-                .runtime_settings
-                .resolve("group_routing_preparation_timeout_millis", 250),
-            0
         );
         second.refresh(&state.db).await.unwrap();
         assert_eq!(second.resolve("projection_batch_limit", 93), 71);
