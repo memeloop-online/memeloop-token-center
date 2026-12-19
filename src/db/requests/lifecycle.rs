@@ -452,7 +452,9 @@ async fn enqueue_conversation_task(
 pub(crate) struct StartedProxyRequest {
     pub(crate) reservation: UsageReservation,
     pub(crate) archive_admission: RequestArchiveAdmission,
-    pub(crate) initial_owner: Option<(ProxyRequestOwner, tokio::time::Instant)>,
+    /// Owner, lease start, and the exact `request_records.created_at` persisted
+    /// by this admission.
+    pub(crate) initial_owner: Option<(ProxyRequestOwner, tokio::time::Instant, i64)>,
 }
 
 impl std::ops::Deref for StartedProxyRequest {
@@ -1101,7 +1103,7 @@ impl Database {
                     error
                 ))
             );
-            Some((owner, lease_started))
+            Some((owner, lease_started, now))
         } else {
             None
         };

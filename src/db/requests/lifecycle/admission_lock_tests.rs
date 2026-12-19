@@ -655,14 +655,15 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         diagnostics.transaction_transfers.load(Ordering::Relaxed),
         transfers + 1
     );
-    let (owner, _) = started.initial_owner.unwrap();
+    let (owner, _, request_created_at) = started.initial_owner.unwrap();
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);
-    let committed: (String, String, i64, i64) = sqlx::query_as(
-        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at AND d.tenant_id=r.tenant_id AND d.key_id=r.key_id AND d.reservation_id=r.reservation_id AND d.protocol=r.protocol AND d.model=r.model AND d.request_object=r.request_object) FROM request_records r WHERE id=$1",
+    let committed: (String, String, i64, i64, i64) = sqlx::query_as(
+        "SELECT reservation_id,proxy_owner_token,proxy_owner_expires_at,r.created_at,(SELECT COUNT(*) FROM request_started_event_duties d WHERE d.request_id=r.id AND d.created_at=r.created_at AND d.tenant_id=r.tenant_id AND d.key_id=r.key_id AND d.reservation_id=r.reservation_id AND d.protocol=r.protocol AND d.model=r.model AND d.request_object=r.request_object) FROM request_records r WHERE id=$1",
     ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
     assert_eq!(committed.0, owner.reservation_id.to_string());
     assert_eq!(committed.1, owner.token.to_string());
+    assert_eq!(request_created_at, committed.3);
     let after = fixture
         .contender
         .request_owner_now(&mut observer)
@@ -671,7 +672,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     drop(observer);
     let lease = super::super::owner::REQUEST_OWNER_LEASE_MILLIS;
     assert!((before + lease..=after + lease).contains(&committed.2));
-    assert_eq!(committed.3, 1);
+    assert_eq!(committed.4, 1);
 
     // A second admission for the same request cannot replace the committed
     // owner or reserve more credit on another connection.
@@ -700,7 +701,14 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert!(
         fixture
             .contender
-            .claim_pending_proxy_settlement(&impostor, 10, 20, None)
+            .claim_pending_proxy_settlement_with(
+                &impostor,
+                10,
+                20,
+                None,
+                Some(request_created_at),
+                None,
+            )
             .await
             .is_err()
     );
@@ -713,7 +721,14 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert!(
         fixture
             .contender
-            .claim_pending_proxy_settlement(&owner, 10, 20, None)
+            .claim_pending_proxy_settlement_with(
+                &owner,
+                10,
+                20,
+                None,
+                Some(request_created_at),
+                None,
+            )
             .await
             .is_err()
     );
@@ -727,7 +742,14 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert!(
         fixture
             .contender
-            .claim_pending_proxy_settlement(&owner, 10, 20, None)
+            .claim_pending_proxy_settlement_with(
+                &owner,
+                10,
+                20,
+                None,
+                Some(request_created_at),
+                None,
+            )
             .await
             .is_ok()
     );

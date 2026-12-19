@@ -112,6 +112,7 @@ impl Database {
             output_token_ceiling,
             requested_service_tier,
             None,
+            None,
         )
         .await
     }
@@ -122,6 +123,7 @@ impl Database {
         input_token_ceiling: i64,
         output_token_ceiling: i64,
         requested_service_tier: Option<&str>,
+        request_created_at: Option<i64>,
         checkout: Option<crate::db::AdmissionConnection>,
     ) -> Result<PendingProxySettlementClaim, AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
@@ -133,12 +135,18 @@ impl Database {
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
         // Record the dispatch stage with the claim; rejected claims roll it back.
-        // Prune PostgreSQL partitions using the globally unique locator. The
-        // locked row supplies the route even after a concurrent reassignment.
-        let mut partition =
-            super::request_partition(&mut *tx, self.backend, &owner.request_id.to_string())
-                .await?
-                .predicate();
+        // Prune PostgreSQL partitions with the exact timestamp persisted by
+        // admission when available; rebuilt owners without it resolve the
+        // globally unique locator first. The locked row supplies the route even
+        // after a concurrent reassignment.
+        let mut partition = super::partition::request_partition_with_created_at(
+            &mut *tx,
+            self.backend,
+            &owner.request_id.to_string(),
+            request_created_at,
+        )
+        .await?
+        .predicate();
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             // Keep the ownership fence in the UPDATE snapshot as well as
             // supplying a constant for plan-time partition pruning.

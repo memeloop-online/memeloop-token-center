@@ -25,6 +25,22 @@ pub(crate) async fn request_partition<'e>(
     )
 }
 
+/// Reuse the exact timestamp persisted by admission for PostgreSQL partition
+/// pruning. Rebuilt owners without that fact still resolve the locator.
+pub(crate) async fn request_partition_with_created_at<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    backend: DatabaseBackend,
+    request_id: &str,
+    created_at: Option<i64>,
+) -> Result<RequestPartition, sqlx::Error> {
+    match (backend, created_at) {
+        (DatabaseBackend::PostgreSql, Some(created_at)) => {
+            Ok(RequestPartition::Located(created_at))
+        }
+        _ => request_partition(executor, backend, request_id).await,
+    }
+}
+
 impl RequestPartition {
     pub(crate) fn predicate(&self) -> String {
         self.for_column("created_at")
@@ -93,4 +109,26 @@ async fn postgres_request_partition_limits_relation_locks_under_generic_plans() 
         .execute(&mut *connection)
         .await
         .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cached_created_at_skips_locator_query_and_keeps_sqlite_unpartitioned() {
+    sqlx::any::install_default_drivers();
+    let pool = sqlx::AnyPool::connect("sqlite::memory:").await.unwrap();
+    pool.close().await;
+
+    let location =
+        request_partition_with_created_at(&pool, DatabaseBackend::PostgreSql, "missing", Some(123))
+            .await
+            .unwrap();
+    assert!(matches!(location, RequestPartition::Located(123)));
+    assert_eq!(location.predicate(), " AND created_at = 123");
+
+    let sqlite =
+        request_partition_with_created_at(&pool, DatabaseBackend::Sqlite, "missing", Some(123))
+            .await
+            .unwrap();
+    assert!(matches!(sqlite, RequestPartition::Unpartitioned));
+    assert!(sqlite.predicate().is_empty());
 }

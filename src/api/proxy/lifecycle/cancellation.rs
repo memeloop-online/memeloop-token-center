@@ -23,6 +23,7 @@ struct CancelledRequest {
     reservation: UsageReservation,
     permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
     identity: crate::db::ProxyRequestOwner,
+    request_created_at: i64,
     stage: &'static str,
     all_attempts_not_delivered: bool,
 }
@@ -35,7 +36,11 @@ impl CancellationGuard {
         context: proxy_diagnostics::Context,
         reservation: UsageReservation,
         mut permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
-        (identity, lease_started): (crate::db::ProxyRequestOwner, tokio::time::Instant),
+        (identity, lease_started, request_created_at): (
+            crate::db::ProxyRequestOwner,
+            tokio::time::Instant,
+            i64,
+        ),
     ) {
         permit.track_admitted_owner(
             database.clone(),
@@ -52,6 +57,7 @@ impl CancellationGuard {
             reservation,
             permit,
             identity,
+            request_created_at,
             stage: "upstream_response_headers",
             all_attempts_not_delivered: true,
         }));
@@ -73,6 +79,7 @@ impl CancellationGuard {
                 request.input_token_ceiling,
                 request.output_token_ceiling,
                 request.requested_service_tier.as_deref(),
+                Some(owner.request_created_at),
                 checkout,
             )
             .await?;
