@@ -576,9 +576,7 @@ async fn insert_envelope_in_transaction(
     capture_identity_in_transaction(transaction, identity, revision).await?;
     let frozen = serde_json::to_string(envelope)
         .map_err(|_| AppError::storage("history_envelope_serialization"))?;
-    let statement =
-        immutable_envelope_upsert_sql(transaction.as_mut().backend_name() == "PostgreSQL");
-    let changed = sqlx::query(sqlx::AssertSqlSafe(statement))
+    let changed = sqlx::query(sqlx::AssertSqlSafe(immutable_envelope_insert_sql()))
         .bind(revision)
         .bind(&identity.source)
         .bind(identity.request_id.to_string())
@@ -588,26 +586,56 @@ async fn insert_envelope_in_transaction(
         .bind(&frozen)
         .execute(&mut **transaction)
         .await?;
-    if changed.rows_affected() != 1 {
-        return Err(AppError::storage("history_envelope_revision_conflict"));
+    if changed.rows_affected() == 0 {
+        verify_envelope_retry(transaction, identity, revision, &frozen).await?;
     }
     Ok(())
 }
 
-// Compare the exact stored bytes, matching the former Rust String equality.
-// A successful capture sends only CommandComplete, never the snapshot body.
-fn immutable_envelope_upsert_sql(postgres: bool) -> String {
-    immutable_envelope_upsert_from(postgres, "VALUES ($1,$2,$3,$4,$5,$6,$7)")
+fn immutable_envelope_insert_sql() -> String {
+    immutable_envelope_insert_from("VALUES ($1,$2,$3,$4,$5,$6,$7)")
 }
 
-fn immutable_envelope_upsert_from(postgres: bool, rows: &str) -> String {
-    let collation = if postgres { "\"C\"" } else { "BINARY" };
-    let equal = ["source", "request_id", "tenant_id", "key_id", "snapshot"]
-        .map(|field| format!("request_history_immutable_outbox.{field} COLLATE {collation} = excluded.{field} COLLATE {collation}"))
-        .join(" AND ");
+fn immutable_envelope_insert_from(rows: &str) -> String {
     format!(
-        "INSERT INTO request_history_immutable_outbox (revision,source,request_id,tenant_id,key_id,created_at,snapshot) {rows} ON CONFLICT(revision) DO UPDATE SET snapshot=request_history_immutable_outbox.snapshot WHERE {equal} AND request_history_immutable_outbox.created_at=excluded.created_at"
+        "INSERT INTO request_history_immutable_outbox (revision,source,request_id,tenant_id,key_id,created_at,snapshot) {rows} ON CONFLICT(revision) DO NOTHING"
     )
+}
+
+// A concurrent insert can win after the INSERT statement snapshot. Verify in
+// a fresh statement and lock the winner through commit, without rewriting it
+// or returning its potentially large snapshot to the application.
+async fn verify_envelope_retry(
+    transaction: &mut Transaction<'_, Any>,
+    identity: &crate::request_history::HistoryIdentity,
+    revision: i64,
+    frozen: &str,
+) -> Result<(), AppError> {
+    let (collation, lock) = if transaction.as_mut().backend_name() == "PostgreSQL" {
+        ("\"C\"", "FOR UPDATE")
+    } else {
+        ("BINARY", "")
+    };
+    let sql = format!(
+        "SELECT 1 FROM request_history_immutable_outbox WHERE revision=$1
+         AND source COLLATE {collation}=$2 AND request_id COLLATE {collation}=$3
+         AND tenant_id COLLATE {collation}=$4 AND key_id COLLATE {collation}=$5
+         AND created_at=$6 AND snapshot COLLATE {collation}=$7 {lock}"
+    );
+    let matched = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(revision)
+        .bind(&identity.source)
+        .bind(identity.request_id.to_string())
+        .bind(identity.tenant_id.to_string())
+        .bind(identity.key_id.to_string())
+        .bind(identity.created_at)
+        .bind(frozen)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    if matched.is_none() {
+        return Err(AppError::storage("history_envelope_revision_conflict"));
+    }
+    Ok(())
 }
 
 /// Decode the frozen capture without rebuilding its source at a newer schema.

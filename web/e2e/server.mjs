@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -67,7 +68,7 @@ function sendSessionResponse(response, fail, body) {
   response.end(JSON.stringify(fail ? {
     error: { type: 'rate_limit_error', message: 'mock gated session rate limit' },
   } : {
-    id: 'chatcmpl-browser-session-live',
+    id: `chatcmpl-browser-session-live-${randomUUID()}`,
     object: 'chat.completion',
     created: Math.floor(Date.now() / 1000),
     model: body.model,
@@ -395,7 +396,7 @@ upstream.listen(mockPort, '127.0.0.1', async () => {
       process.send?.({ type: 'oidc-fixture', origin: oidcFixture.origin, issuer: oidcFixture.issuer, chromiumHome: oidcFixture.chromiumHome, ca: oidcFixture.ca });
     } catch { process.stderr.write('synthetic OIDC HTTPS fixture initialization failed (requires openssl and certutil)\n'); await stop(1); return; }
   }
-  process.send?.({ type: 'mock-listening' });
+  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
   const prebuiltBinary = process.env.MTC_E2E_BINARY;
   application = spawn(
     prebuiltBinary || 'cargo',

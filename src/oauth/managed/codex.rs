@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[cfg(test)]
 use crate::network::OutboundScope;
+#[cfg(test)]
 use crate::oauth::OAuthRefreshRequestGuard;
 use crate::{error::AppError, provider::UpstreamCredential};
 
@@ -18,22 +19,7 @@ pub(crate) const USER_AGENT: &str =
 #[cfg(test)]
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub(crate) const NATIVE_ADAPTER_SCHEMA: &str = "openai-codex-oauth-v1";
-pub async fn refresh(
-    http: &dyn crate::http_settings::HttpClientSource,
-    credential: &UpstreamCredential,
-    allow_test_loopback: bool,
-    request_guard: &dyn OAuthRefreshRequestGuard,
-) -> Result<UpstreamCredential, AppError> {
-    refresh_at(
-        http,
-        credential,
-        allow_test_loopback,
-        TOKEN_ENDPOINT,
-        request_guard,
-    )
-    .await
-}
-
+#[cfg(test)]
 async fn refresh_at(
     http: &dyn crate::http_settings::HttpClientSource,
     credential: &UpstreamCredential,
@@ -44,7 +30,7 @@ async fn refresh_at(
     super::super::form_refresh::refresh(
         http,
         credential,
-        &crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex(),
+        &crate::oauth::refresh_recipe::ManagedOAuthRefreshRecipe::codex_fixture(),
         allow_test_loopback,
         endpoint,
         request_guard,

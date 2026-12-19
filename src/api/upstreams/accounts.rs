@@ -955,7 +955,7 @@ async fn configure_refresh_binding(
         account_id,
     };
     let mut config = current.config;
-    if let Some(previous_digest) = requested.migrate_from_digest {
+    if let Some(previous_digest) = requested.migrate_from_digest.as_deref() {
         let previous = refresh_recipe::binding(snapshot.credential.adapter_state())?
             .ok_or_else(|| AppError::Conflict("no refresh binding to migrate".into()))?;
         if previous.package_id != pin.package_id
@@ -998,7 +998,7 @@ async fn configure_refresh_binding(
     )?;
     let mut account = state
         .db
-        .update_upstream_account(
+        .update_account_with_digest_migration(
             account_id,
             &body.tenant_external_id,
             UpdateUpstreamAccountInput {
@@ -1009,6 +1009,7 @@ async fn configure_refresh_binding(
                 credential,
             },
             key,
+            requested.migrate_from_digest.as_deref(),
         )
         .await?;
     account.attach_proxy_metadata(&snapshot.credential, key)?;
@@ -1410,7 +1411,7 @@ mod tests {
                 })
             } else {
                 json!({
-                    "managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::legacy_codex()],
+                    "managed_oauth_refresh": [refresh_recipe::ManagedOAuthRefreshRecipe::codex_fixture()],
                     "provider_forward": {
                         "provider_id": codex_device::PROVIDER_DRIVER, "api_version": "provider-forward-v1",
                         "method": "post", "decision": "forward", "path": "host", "headers": {}
@@ -1821,7 +1822,7 @@ mod tests {
         );
         assert_eq!(bound.config, original.config);
         assert_eq!(actual.proxy(), existing_credential.proxy());
-        let mut expected = serde_json::to_value(existing_credential).unwrap();
+        let mut expected = serde_json::to_value(&existing_credential).unwrap();
         expected["adapter_state"]["refresh_binding"] = new_pin.clone();
         assert_eq!(serde_json::to_value(actual).unwrap(), expected);
         assert!(matches!(
@@ -1926,11 +1927,31 @@ mod tests {
             StatusCode::CONFLICT
         );
         upgrade["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
+        assert!(
+            database
+                .begin_upstream_oauth_refresh(old.id, "migration-unsent", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, upgrade.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        database.expire_refresh_migration_fixture(old.id).await;
         assert_eq!(
             put(control.clone(), bootstrap, old.id, upgrade)
                 .await
                 .status(),
             StatusCode::OK
+        );
+        assert!(
+            database
+                .mark_upstream_oauth_refresh_request_started(old.id, "migration-unsent")
+                .await
+                .is_err()
         );
         let (new, credential) = state
             .db
@@ -1948,7 +1969,8 @@ mod tests {
                 .package_digest,
             package_digest
         );
-        assert_eq!(new.credential_generation, old.credential_generation + 1);
+        assert_eq!(new.credential_generation, old.credential_generation);
+        assert_eq!(credential.proxy(), existing_credential.proxy());
         let mut repeat = body(&new, package_id, &package_digest);
         repeat["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
         assert_eq!(
@@ -1963,6 +1985,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repeated.credential_generation, new.credential_generation);
+        assert_eq!(repeated.updated_at, new.updated_at);
+        let mut reverse = body(&repeated, package_id, &old_digest);
+        reverse["oauth_refresh_binding"]["migrate_from_digest"] = json!(package_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, reverse.clone())
+                .await
+                .status(),
+            StatusCode::CONFLICT,
+            "the rollback target must be approved before changing account metadata"
+        );
+        let mut restored = state.clone();
+        restored
+            .providers
+            .restore_refresh_fixture(package_id, "codex-refresh-v1", &old_digest);
+        let reverse_control =
+            crate::api::router_for_role(restored, crate::config::RuntimeRole::Control);
+        assert_eq!(
+            put(reverse_control, bootstrap, old.id, reverse)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let (rolled_back, stored) = database
+            .upstream_account_with_credential(old.id, key)
+            .await
+            .unwrap();
+        assert_eq!(rolled_back.credential_generation, old.credential_generation);
+        assert_eq!(rolled_back.config, old.config);
+        assert!(
+            database
+                .begin_upstream_oauth_refresh(old.id, "migration-sent", key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        database
+            .mark_upstream_oauth_refresh_request_started(old.id, "migration-sent")
+            .await
+            .unwrap();
+        database.expire_refresh_migration_fixture(old.id).await;
+        let mut blocked = body(&rolled_back, package_id, &package_digest);
+        blocked["oauth_refresh_binding"]["migrate_from_digest"] = json!(old_digest);
+        assert_eq!(
+            put(control.clone(), bootstrap, old.id, blocked)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(stored.proxy(), existing_credential.proxy());
+        assert_eq!(
+            refresh_recipe::binding(stored.adapter_state())
+                .unwrap()
+                .unwrap()
+                .package_digest,
+            old_digest
+        );
         let rename = json!({
             "tenant_external_id": tenant, "name": "renamed",
             "expected_updated_at": rebound.updated_at

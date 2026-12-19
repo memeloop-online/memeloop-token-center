@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { dirname, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser } from 'playwright';
 import { seedOidcIdentity } from './oidc-https-fixture.mjs';
@@ -79,6 +80,7 @@ export function observeSessionReadyRequests({
   const deadline = AbortSignal.timeout(30_000);
   const signal = AbortSignal.any([controller.signal, deadline]);
   const requestIds = new Set<string>();
+  const observed = new Map<string, string[]>();
   const readyEventIds = new Set<string>();
   const readyTerminals = new Map<string, Pick<RequestEvent, 'status_code' | 'error_code' | 'duration_ms'>>();
   let ready: SessionReadyRequests | undefined;
@@ -108,7 +110,10 @@ export function observeSessionReadyRequests({
     completedReject(reason);
   };
   deadline.addEventListener('abort', () => {
-    fail(new Error(`observed ${requestIds.size} of ${expected} session-ready requests before the deadline`));
+    if (settled) return;
+    const durable = runtime.sessionEventSnapshot(keyId);
+    fail(new Error(`observed ${requestIds.size} of ${expected} session-ready requests before the deadline; `
+      + `received=${JSON.stringify(Object.fromEntries(observed))}; durable=${JSON.stringify(durable)}`));
   }, { once: true });
   void (async () => {
     while (!settled && !signal.aborted) {
@@ -133,8 +138,13 @@ export function observeSessionReadyRequests({
               assert.ok(event.event_at > eventAt || (event.event_at === eventAt && id > eventId),
                 `request-event cursor did not advance: ${eventAt}/${eventId} -> ${event.event_at}/${id}`);
             }
-            const isReady = event.key_id === keyId && event.model === requestModel
-              && matchesReadySessionEvent(event, sessionName);
+            const inScope = event.key_id === keyId && event.model === requestModel;
+            const isReady = inScope && matchesReadySessionEvent(event, sessionName);
+            if (inScope) {
+              const events = observed.get(event.request_id) ?? [];
+              events.push(`${event.event_at}/${id}/${event.event_kind}/${event.session_context?.association ?? 'none'}/${isReady}`);
+              observed.set(event.request_id, events);
+            }
             if (!isReady) {
               eventAt = event.event_at;
               eventId = id;
@@ -252,6 +262,29 @@ interface JsonRequest {
 }
 
 class E2ERuntime {
+  private databasePath?: string;
+
+  // Failure diagnostics only: compare committed cursors with the public stream.
+  // Never use a database read to satisfy the browser's readiness contract.
+  sessionEventSnapshot(keyId: string) {
+    if (!this.databasePath) return 'unavailable';
+    try {
+      const db = new DatabaseSync(this.databasePath, { readOnly: true });
+      try {
+        return db.prepare(`
+          SELECT r.id, r.status_code, r.conversation_cluster_id IS NOT NULL AS linked,
+                 o.session_name IS NOT NULL AS named, q.attempts, q.projected_at,
+                 e.event_at, e.event_id, e.event_kind
+            FROM request_records r
+            LEFT JOIN conversation_observations o ON o.request_id = r.id
+            LEFT JOIN conversation_projection_outbox q ON q.request_id = r.id
+            LEFT JOIN request_events e ON e.request_id = r.id
+           WHERE r.key_id = ? ORDER BY e.event_at, e.event_id
+        `).all(keyId);
+      } finally { db.close(); }
+    } catch { return 'unavailable'; }
+  }
+
   browser?: Browser;
   seed?: SeedState;
   oidcOAuthAccount?: { id: string; credential_generation: number };
@@ -410,6 +443,7 @@ class E2ERuntime {
         const onMessage = (message: unknown) => {
           if (!message || typeof message !== 'object' || !('type' in message)
             || message.type !== 'mock-listening') return;
+          if ('databasePath' in message && typeof message.databasePath === 'string') this.databasePath = message.databasePath;
           server.off('message', onMessage);
           resolveReady();
         };
