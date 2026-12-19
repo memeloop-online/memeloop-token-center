@@ -554,18 +554,6 @@ async fn declared_identity_before_body_contract(database_url: String) {
     fixture.capture().await;
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
-    // The request receipt may follow a completed gap with only the identity.
-    let mut tx = fixture.state.db.pool.begin().await.unwrap();
-    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=$1, statistics_outcome='session_body', lease_owner=NULL, terminal_lease_owner=NULL WHERE request_id=$2")
-        .bind(unix_millis())
-        .bind(fixture.request_id.to_string())
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    reopen_empty_session_body(&mut tx, fixture.request_id)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
     fixture.assert_completed(true).await;
     let rows = sqlx::query(
         "SELECT id, leaf_node_hash FROM conversation_observations WHERE request_id = $1",
@@ -2182,6 +2170,7 @@ async fn lost_source_writer_contract(database_url: String) {
             .await
             .unwrap()
     );
+    let original = source.read_all().await.unwrap();
     source.abort_writer_for_test().await;
     drop(source);
     assert!(release.send(()).is_err());
@@ -2263,6 +2252,38 @@ async fn lost_source_writer_contract(database_url: String) {
             .await
             .unwrap();
     assert_eq!(state, "gap", "a fenced writer cannot resurrect the source");
+
+    // The independent recovery writer has the original bytes. Exercise both
+    // orders: a receipt after the skip, and a stale skip after the receipt.
+    let archive = &fixture.state.archive;
+    let object = archive
+        .put_tenant_content(fixture.identity.tenant_id, original.clone())
+        .await
+        .unwrap();
+    archive
+        .settle_raw_capture(
+            fixture.identity.tenant_id,
+            fixture.request_id,
+            "request",
+            &object,
+        )
+        .await
+        .unwrap();
+    let db = &fixture.state.db;
+    let digest = *blake3::hash(&original).as_bytes();
+    db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
+        .await
+        .unwrap();
+    let owner = fixture.claim_ready().await;
+    db.record_request_source(fixture.identity, &locator, original.len(), digest, true)
+        .await
+        .unwrap();
+    assert!(
+        db.skip_session_body_archive(owner, fixture.request_id, MISSING_SOURCE)
+            .await
+            .unwrap()
+    );
+    fixture.assert_completed(true).await;
 }
 
 async fn source_failure_contract(database_url: String) {

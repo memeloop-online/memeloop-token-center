@@ -1009,6 +1009,14 @@ impl Database {
             && let Some(success) = success
         {
             if success && (recovery || existing.as_deref() == Some("gap")) {
+                // Serialize a late receipt with the worker finishing a missing-source
+                // skip, including when that worker still holds the body lease.
+                if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    sqlx::query("SELECT request_id FROM conversation_projection_outbox WHERE request_id=$1 FOR UPDATE")
+                        .bind(identity.request_id.to_string())
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                }
                 super::requests::conversations::reopen_empty_session_body(
                     &mut transaction,
                     identity.request_id,

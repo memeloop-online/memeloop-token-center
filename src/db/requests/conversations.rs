@@ -479,12 +479,15 @@ async fn rewrite_reopened_session_body_if_present(
     Ok(())
 }
 
-/// A late request receipt can arrive after a gap was acknowledged. Reuse the
-/// existing rebuild lane to enrich the original observation, not its usage.
+const MISSING_SOURCE: &str = "session_body_skipped_missing_source";
+
+/// Both orders of the missing-source acknowledgement and late binding converge
+/// on this row. Reuse the rebuild lane without replaying usage.
 pub(crate) async fn reopen_empty_session_body(
     transaction: &mut Transaction<'_, Any>,
     request_id: Uuid,
 ) -> Result<(), AppError> {
+    let note = serde_json::json!({ "session_body_skip": MISSING_SOURCE }).to_string();
     sqlx::query(
         "UPDATE conversation_projection_outbox
          SET projected_at=NULL, semantic_snapshot_json=NULL, semantic_payload_snapshot_json=NULL,
@@ -492,11 +495,14 @@ pub(crate) async fn reopen_empty_session_body(
              terminal_lease_expires_at=NULL
          WHERE request_id=$1 AND projected_at IS NOT NULL AND statistics_outcome='session_body'
            AND lease_owner IS NULL AND terminal_lease_owner IS NULL
-           AND EXISTS (SELECT 1 FROM conversation_observations o
-                       WHERE o.request_id=$1 AND o.key_id=conversation_projection_outbox.key_id
-                         AND o.leaf_node_hash IS NULL)",
+           AND semantic_snapshot_json=$2
+           AND EXISTS (SELECT 1 FROM request_archive_spools s WHERE s.request_id=$1
+                       AND s.tenant_id=conversation_projection_outbox.tenant_id AND s.state='bound')
+           AND NOT EXISTS (SELECT 1 FROM conversation_observations o
+                           WHERE o.request_id=$1 AND o.leaf_node_hash IS NOT NULL)",
     )
     .bind(request_id.to_string())
+    .bind(note)
     .execute(&mut **transaction)
     .await?;
     Ok(())
@@ -1630,6 +1636,7 @@ impl Database {
     ) -> Result<bool, AppError> {
         let now = unix_millis();
         let note = serde_json::json!({ "session_body_skip": reason }).to_string();
+        let mut tx = self.begin_write_transaction().await?;
         let updated = sqlx::query(
             "UPDATE conversation_projection_outbox SET projected_at = $1, semantic_snapshot_json = $2, semantic_payload_snapshot_json = NULL, statistics_outcome = 'session_body', lease_owner = NULL, lease_expires_at = NULL, terminal_lease_owner = NULL, terminal_lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $4",
         )
@@ -1637,8 +1644,12 @@ impl Database {
         .bind(note)
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        if reason == MISSING_SOURCE && updated.rows_affected() == 1 {
+            reopen_empty_session_body(&mut tx, request_id).await?;
+        }
+        tx.commit().await?;
         Ok(updated.rows_affected() == 1)
     }
 
