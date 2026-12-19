@@ -1069,9 +1069,21 @@ async fn proxy_with_cancellation_guard(
         return Err(AppError::capacity_error("proxy_memory_json"));
     }
     let json_parse = proxy_diagnostics::Phase::new(diagnostic_context, "request_json_parse");
+    // Keep the parser independent of ingress leases so a queued original
+    // can return its entire tree without releasing the durable source.
+    let parser = conversation_spool
+        .as_ref()
+        .filter(|_| {
+            streamed_source && pinned_route.is_none() && memory.request_json_reserved_bytes() == 0
+        })
+        .map(|source| (source, state.proxy_memory_budget.reservation()));
+    let parse_memory = parser.as_ref().map_or(&memory, |(_, credit)| credit);
     let original_request_json: Value = if streamed_source {
-        match request_source::parse(conversation_spool.as_ref().unwrap().clone(), memory.clone())
-            .await
+        match request_source::parse(
+            conversation_spool.as_ref().unwrap().clone(),
+            parse_memory.clone(),
+        )
+        .await
         {
             Ok(value) => value,
             Err(error) => {
@@ -1107,7 +1119,7 @@ async fn proxy_with_cancellation_guard(
         &key,
         TrafficPolicyProtocols::same(protocol.name()),
         policy_input,
-        Some(memory.clone()),
+        Some(parse_memory.clone()),
     ))
     .await?;
     traffic_policy.finish("completed", None, None);
@@ -1131,6 +1143,12 @@ async fn proxy_with_cancellation_guard(
     let candidate_query =
         proxy_diagnostics::Phase::new(diagnostic_context, "authorized_candidate_query");
     let request_endpoint = Some(protocol.path());
+    let queued = request_source::QueuedJson::park(
+        request_json,
+        parser,
+        applied.request_rewrite_supplied,
+        &memory,
+    )?;
     let snapshot = Box::pin(state.db.authorize_proxy_dispatch(
         key.key_id,
         key.tenant_id,
@@ -1142,9 +1160,6 @@ async fn proxy_with_cancellation_guard(
     // Session lookups can schedule background reads. Only touch the effective
     // model's routing state after the candidate snapshot has proved the grant.
     super::early_request::observe_model(Some(&Value::String(model.clone())));
-    let codex_multi_agent_v2_request = matches!(protocol, Protocol::OpenAiResponses)
-        && official_codex_client
-        && crate::api::request_normalization::has_codex_multi_agent_v2_shape(&request_json);
     let avoid_route_account = session_route_account_to_avoid(
         &state,
         &key,
@@ -1165,6 +1180,10 @@ async fn proxy_with_cancellation_guard(
     };
     let candidates = snapshot.select(route_selection, pinned_account.is_some())?;
     candidate_query.finish("completed", None, None);
+    let request_json = Box::pin(queued.resume(memory.clone())).await?;
+    let codex_multi_agent_v2_request = matches!(protocol, Protocol::OpenAiResponses)
+        && official_codex_client
+        && crate::api::request_normalization::has_codex_multi_agent_v2_shape(&request_json);
     // Allocate the admission and settlement future only once both policy
     // and candidate lookups have returned. Neither queue needs that state.
     Box::pin(route_parsed_request(

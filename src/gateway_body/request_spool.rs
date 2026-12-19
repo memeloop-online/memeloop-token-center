@@ -953,7 +953,6 @@ impl RequestSpool {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn digest(&self) -> [u8; 32] {
         self.shared.digest
     }

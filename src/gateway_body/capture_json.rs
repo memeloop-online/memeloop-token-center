@@ -155,6 +155,43 @@ pub(crate) struct CapturedJson {
 }
 
 impl CapturedJson {
+    /// Only an unchanged value from this exact spool can be reconstructed
+    /// after revocation. The parser's independent credit moves with the tree.
+    pub(crate) fn park(
+        value: Value,
+        credit: Arc<ProxyMemoryReservation>,
+        source: &super::request_spool::RequestSpool,
+    ) -> Option<Self> {
+        Self::register(
+            &credit.shared_budget(),
+            ParsedJson {
+                value: Ok(value),
+                credit,
+                length: source.len(),
+                nodes: source.json_nodes(),
+                digest: source.digest(),
+            },
+            None,
+        )
+    }
+
+    fn register(
+        budget: &ProxyMemoryBudget,
+        parsed: ParsedJson,
+        previous: Option<u64>,
+    ) -> Option<Self> {
+        let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
+        let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
+        let registration = match previous {
+            Some(epoch) => budget.register_snapshot_at_epoch(&erased, epoch),
+            None => budget.register_snapshot(&erased),
+        }?;
+        budget.snapshot_epoch_live(&registration).then_some(Self {
+            slot,
+            _registration: registration,
+        })
+    }
+
     pub(crate) fn into_value(
         self,
         target: &ProxyMemoryReservation,
@@ -401,19 +438,8 @@ impl CaptureJson {
         parsed: ParsedJson,
         previous: Option<u64>,
     ) {
-        let slot = Arc::new(super::memory::pressure::RevocableSlot::new(parsed));
-        let erased: Arc<dyn super::memory::pressure::Revocable> = slot.clone();
-        let registration = match previous {
-            Some(epoch) => self.budget.register_snapshot_at_epoch(&erased, epoch),
-            None => self.budget.register_snapshot(&erased),
-        };
-        if let Some(registration) = registration
-            && self.budget.snapshot_epoch_live(&registration)
-        {
-            let _ = result.send(CapturedJson {
-                slot,
-                _registration: registration,
-            });
+        if let Some(captured) = CapturedJson::register(&self.budget, parsed, previous) {
+            let _ = result.send(captured);
         }
     }
 }
