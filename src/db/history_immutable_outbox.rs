@@ -833,7 +833,17 @@ impl Database {
         // Source writers update their source row before their AFTER trigger
         // advances this journal. Hold its revision fence while reading source
         // rows with plain MVCC SELECTs; never reverse it with source FOR UPDATE.
-        let rows=sqlx::query("SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export WHERE snapshot IS NULL AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND revision<=COALESCE($7,9223372036854775807))) ORDER BY revision LIMIT $1")
+        // A committed envelope needs no source read or journal lock. Probe only
+        // the bounded page; misses still recheck under the writer fence below.
+        let rows=sqlx::query("WITH page AS MATERIALIZED (
+            SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export
+            WHERE snapshot IS NULL AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND revision<=COALESCE($7,9223372036854775807)))
+            ORDER BY revision LIMIT $1)
+            SELECT p.*,i.snapshot AS captured FROM page p
+            LEFT JOIN request_history_immutable_outbox i
+              ON i.revision=p.revision AND i.source=p.source AND i.request_id=p.request_id
+              AND i.tenant_id=p.tenant_id AND i.key_id=p.key_id AND i.created_at=p.created_at
+            ORDER BY p.revision")
             .bind(page_size).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(ceiling).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         for row in rows {
             let revision: i64 = row.try_get("revision")?;
@@ -844,6 +854,10 @@ impl Database {
                 key_id: parse_uuid(row.try_get("key_id")?)?,
                 created_at: row.try_get("created_at")?,
             };
+            if let Some(frozen) = row.try_get::<Option<String>, _>("captured")? {
+                decode_captured_envelope(&frozen, &identity, revision).map_err(AppError::from)?;
+                continue;
+            }
             let mut transaction = self.pool.begin().await?;
             let locked=sqlx::query(sqlx::AssertSqlSafe(format!("SELECT revision,tenant_id,key_id,created_at FROM request_history_export WHERE revision=$1 AND source=$2 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND snapshot IS NULL{lock}")))
                 .bind(revision).bind(&identity.source).bind(identity.request_id.to_string())
