@@ -597,6 +597,9 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   const priceResponsePromise = page.waitForResponse((response) => response.url().includes(`/internal/v1/generation-prices/USD/${videoModel}`) && response.request().method() === 'POST');
   await manualPricing.getByRole('button', { name: '保存手动价格', exact: true }).click();
   assert.equal((await priceResponsePromise).status(), 200);
+  // The success notice precedes the two price reads. The save button returns
+  // after both lists refresh, so navigation won't cancel either request.
+  await manualPricing.getByRole('button', { name: '保存手动价格', exact: true }).waitFor();
   await assertContains(page.getByRole('status').filter({ hasText: '价格已保存' }), '价格已保存');
   await assertCount(page.getByRole('status').filter({ hasText: '价格已保存' }), 1);
 

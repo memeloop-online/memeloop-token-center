@@ -56,9 +56,8 @@ pub(super) async fn convert(transaction: &mut Transaction<'_, Any>) -> Result<()
                 .map_err(|_| invalid())?;
             // Verify semantic ownership without rewriting or scanning bodies.
             let atoms: Vec<_> = paths
-                .nodes
-                .values()
-                .map(|node| node.atom.clone())
+                .atom_hashes()
+                .cloned()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();

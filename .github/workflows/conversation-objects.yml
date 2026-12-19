@@ -108,11 +108,13 @@ jobs:
             sleep 2
           done
           exit 1
-      - run: cargo test --locked --lib db::request_pool::tests -- --test-threads=1
-      - run: cargo test --locked --lib request_pool_wait_survives_timeout_and_cancels_cleanly
-      - run: cargo test --locked --lib api::proxy::request_source
-      - run: cargo test --locked --lib api::proxy::buffered_upstream
-      - run: cargo test --locked --lib api::proxy::tests::memory_metrics
+      # ci.yml runs ordinary tests across both nextest shards. Keep the
+      # default-feature database checks and real object-store fixtures here.
+      - name: Exercise serialized database and archive reads
+        run: |
+          cargo test --locked --lib -- --test-threads=1 \
+            db::request_pool::tests archive::session_body_archive \
+            db::requests::conversations::archive_readiness_tests
       - name: Verify paid carrier PUT under RustFS workspace pressure
         env: &rustfs-client
           MTC_RUSTFS_TEST_ENDPOINT: http://127.0.0.1:19000
@@ -124,38 +126,12 @@ jobs:
           cargo test --locked --lib credited_spill_observation_distinguishes_workspace_pressure_from_put_ack -- --ignored
           cargo test --locked --lib real_s3_small_spill_uses_one_put_and_large_boundary_keeps_multipart -- --ignored
           cargo test --locked --lib real_s3_small_spill_lost_ack_retains_source_and_routes_both_backends -- --ignored
-      - run: cargo test --locked --lib gateway_body
-      - run: cargo test --locked --lib api::proxy::tests::disabled_body_backup_preserves_buffered_and_streaming_usage_without_archive_work -- --exact
-      - run: cargo test --locked --lib api::proxy::tests::memory_admission::source_backed_conversation_releases_all_raw_request_permits -- --exact
-      - run: cargo test --locked --lib json_source
-      - run: cargo test --locked --lib api::proxy::routing::compact_file
-      - run: cargo test --locked --lib api::proxy::routing::http::tests::compact
-      - run: cargo test --locked --lib api::proxy::tests::early_terminal
-      - run: cargo test --locked --lib archive::conversation
-      - run: cargo test --locked --lib archive::session_body_archive -- --test-threads=1
-      - run: cargo test --locked --lib archive::semantic_publication::exact_read_tests
       - name: Verify committed semantic coverage recovery on SQLite and PostgreSQL
         run: |
           set -o pipefail
           cargo test --locked --lib semantic_coverage_recovers_committed_archive_and_failed_put -- --test-threads=1 2>&1 | tee /tmp/semantic-coverage-recovery.log
           grep -F '2 passed; 0 failed' /tmp/semantic-coverage-recovery.log
-      - run: cargo test --locked --lib conversation::return_stream_tests
-      - run: cargo test --locked --lib db::archive_staging::backend_tests
-      - run: cargo test --locked --lib archive::carrier_ownership::tests
-      - run: cargo test --locked --lib archive::semantic_manifest::tests
-      - run: cargo test --locked --lib archive::routing_tests
-      - run: cargo test --locked --lib archive::compressed_tests
-      - run: cargo test --locked --lib archive::text
-      - run: cargo test --locked --lib archive::supplier_summary
-      - run: cargo test --locked --lib archive::durable_roots
-      - run: cargo test --locked --lib archive::raw_capture
-      - run: cargo test --locked --lib db::requests::conversations::archive_readiness_tests -- --test-threads=1
       - run: cargo test --locked --test proxy_atomic_postgres postgres_proxy_conversation_content_wait_does_not_hold_session_lock
-      - run: cargo test --locked --lib db::object_bodies
-      - run: cargo test --locked --lib db::archive_spool
-      - run: cargo test --locked --lib -- response_archive_spool::tests response_archive_spool::producer::workspace_fairness_contracts response_archive_spool::producer::tests
-      - run: cargo test --locked --lib buffered_archive_waits_off_frontend
-      - run: cargo test --locked --lib object_capture_recovers_a_completed_request
       - name: Verify RustFS multipart CAS
         env: *rustfs-client
         run: |
@@ -182,28 +158,8 @@ jobs:
           done
           test "$ready" = true
           MTC_RUSTFS_RESTORE_ONLY=1 cargo test --locked --lib rustfs_multipart_cas_promotion_and_restart_reconstruction -- --ignored
-      - run: cargo test --locked --lib api::proxy::tests::archive_terminal
-      - run: cargo test --locked --lib failover_dispatch_overload_preserves_response_archive_and_releases_old_lane
-      - run: cargo test --locked --lib sixty_five_small_streams_keep_activity_and_settle_once
-      - run: cargo test --locked --lib api::proxy::tests::shutdown_durability
-      - run: cargo test --locked --lib buffered_text_response_survives_total_archive_failure_with_durable_pending_bodies
-      - run: cargo test --locked --lib streaming_text_delivery_does_not_wait_for_an_unavailable_archive_worker
-      - run: cargo test --locked --lib codex_retry_streaming_failure_is_redacted_and_records_failed_terminal
-      - run: cargo test --locked --lib codex_failed_then_bare_secret_event_is_redacted_for_delivery_and_preserved_in_raw_archive
-      - run: cargo test --locked --lib downstream_disconnect_records_unknown_without_waiting_for_stalled_upstream
-      - run: cargo test --locked --lib completed_provider_usage_survives_a_later_downstream_disconnect
-      - run: cargo test --locked --lib real_http2_downstream_reset_and_tcp_close_cancel_once_and_release_permits
-      - run: cargo test --locked --lib native_tls_socks_h1_h2_stream_tool_cancel_and_compact_contract
-      - run: cargo test --locked --lib native_codex_ambiguous_transport_after_request_bytes_is_not_replayed
-      - run: cargo test --locked --lib api::proxy::tests::upstream_error_details
-      - run: cargo test --locked --lib sqlite_semantic_payload_recovers_without_source_or_duplicate_finance
-      - run: cargo test --locked --lib semantic_payload::reference_tests
       - run: cargo test --locked --lib postgres_semantic_reference_external_read_and_source_token_contract -- --ignored
-      - run: cargo test --locked --lib sqlite_semantic_payload_v2_recovers_without_duplicate_finance
       - run: cargo test --locked --lib postgres_semantic_payload_v2_recovers_without_duplicate_finance -- --ignored
-      - run: cargo test --locked --lib api::audio::tests
-      - run: cargo test --locked --lib api::proxy::tests::kimi
-      - run: cargo test --locked --lib saturated_request_archive_does_not_change_sse_or_exactly_once_settlement
       - name: RustFS fixture diagnostics
         if: always() && hashFiles('.github/actions/archive-rustfs/action.yml') != ''
         uses: ./.github/actions/archive-rustfs

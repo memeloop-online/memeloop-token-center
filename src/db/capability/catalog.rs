@@ -478,6 +478,7 @@ impl Database {
             .await?;
         let report = inspect(&mut tx, role).await?;
         tx.commit().await?;
+        c.finish();
         if let Some(report) = &report {
             self.install_schema_track(report.track)?;
         }

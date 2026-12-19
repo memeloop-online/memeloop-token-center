@@ -659,7 +659,8 @@ pub(super) async fn send_proxy_route(
                 // Keep the original rejection if its required delay is unknown.
                 codex::quota::RetryAfter::Unusable => return Ok(result),
             };
-        let mut signed_kimi_retry = false;
+        let policy = codex::retry::policy_for(state, &route.route);
+        let mut signed_retry = replayable_codex && policy.signed();
         let retry_at = if preoutput {
             // A structured first-event delay may be stricter than Retry-After.
             retry_at.max(
@@ -670,10 +671,11 @@ pub(super) async fn send_proxy_route(
             )
         } else {
             let (response, kind, evidence, rejected_before_execution) = if direct_admission {
-                codex::quota::inspect_direct_admission(result.response, replayable_codex).await
+                codex::quota::inspect_direct_admission(result.response, replayable_codex, policy)
+                    .await
             } else {
                 let policy = concurrency_policy_for_account(state, &route.route);
-                signed_kimi_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
+                signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
                 codex::quota::inspect_supplier_quota(result.response, policy).await
             };
             result.response = response;
@@ -699,7 +701,7 @@ pub(super) async fn send_proxy_route(
         // retry belongs to the exact revision that used the plan; rebinding
         // or rotation while waiting invalidates that admission evidence.
         let current =
-            !signed_kimi_retry || signed_forward_revision_is_current(state, &route.route).await;
+            !signed_retry || signed_forward_revision_is_current(state, &route.route).await;
         let mut result = retained
             .result
             .take()

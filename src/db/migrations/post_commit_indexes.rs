@@ -24,6 +24,13 @@ pub(super) const EDGE_SOURCE: Index = Index {
     predicate: None,
 };
 
+pub(super) const UNKNOWN_RECOVERY: Index = Index {
+    name: "pending_unknown_recovery_idx",
+    table: "pending_proxy_settlements",
+    keys: "request_id",
+    predicate: Some("((state = 'pending'::text) AND (unknown_reason IS NOT NULL))"),
+};
+
 impl Index {
     pub(super) async fn ensure(&self, connection: &mut AnyConnection) -> Result<(), sqlx::Error> {
         let ddl = match self.status(connection).await? {

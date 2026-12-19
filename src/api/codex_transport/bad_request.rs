@@ -1,3 +1,4 @@
+use crate::plugin::provider_forward::retry::RetryPolicy;
 use futures_util::StreamExt;
 use http::header;
 use serde_json::Value;
@@ -40,14 +41,22 @@ pub(in crate::api) async fn classify_bad_request(
     response: UpstreamResponse,
     request_id: Uuid,
 ) -> BadRequestDisposition {
-    inspect_bad_request_response(response, request_id, |_| {})
-        .await
-        .0
+    inspect_bad_request_response(
+        response,
+        request_id,
+        RetryPolicy::Legacy,
+        std::future::ready(true),
+        |_| {},
+    )
+    .await
+    .0
 }
 
 pub(in crate::api) async fn inspect_bad_request_response(
     response: UpstreamResponse,
     request_id: Uuid,
+    policy: RetryPolicy<'_>,
+    revision_current: impl std::future::Future<Output = bool> + Send,
     capture_on_cancel: impl FnOnce(UpstreamResponse) + Send,
 ) -> (BadRequestDisposition, UpstreamResponse) {
     use BadRequestUnclassifiableReason::*;
@@ -80,7 +89,13 @@ pub(in crate::api) async fn inspect_bad_request_response(
     )
     .await
     {
-        Ok(Ok(value)) if codex_transient_error(&value) => BadRequestDisposition::DefiniteTransient,
+        // Keep preview ownership across the asynchronous revision fence, so
+        // cancellation cannot discard the only copy of the original response.
+        Ok(Ok(value))
+            if transient_error(&value, policy) && (!policy.signed() || revision_current.await) =>
+        {
+            BadRequestDisposition::DefiniteTransient
+        }
         Ok(Ok(value)) => {
             observe_ordinary_bad_request(request_id, &value);
             crate::supplier_error::reason_from_value(&value).map_or(
@@ -584,7 +599,7 @@ async fn read_bounded_body(
     if content_length.is_some_and(|length| length != body.len() as u64) {
         return Err(ReadFailed);
     }
-    serde_json::from_slice(&body).map_err(|_| InvalidJson)
+    crate::api::sse::parse_unique_json(&body).map_err(|_| InvalidJson)
 }
 
 fn has_single_json_content_type(response: &UpstreamResponse) -> bool {
@@ -605,36 +620,34 @@ fn has_single_json_content_type(response: &UpstreamResponse) -> bool {
         })
 }
 
+#[cfg(test)]
 pub(super) fn codex_transient_error(value: &Value) -> bool {
+    transient_error(value, RetryPolicy::Legacy)
+}
+
+fn transient_error(value: &Value, policy: RetryPolicy<'_>) -> bool {
     let Some(error) = value.get("error").and_then(Value::as_object) else {
         return false;
     };
-    error
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(is_explicit_transient_error_type)
-        || error
-            .get("message")
-            .and_then(Value::as_str)
-            .is_some_and(is_known_high_demand_message)
-}
-
-fn is_explicit_transient_error_type(error_type: &str) -> bool {
-    matches!(
-        error_type,
-        "server_error"
-            | "internal_error"
-            | "temporarily_unavailable"
-            | "service_unavailable"
-            | "overloaded_error"
-            | "high_demand"
-            | "high_demand_error"
-    )
-}
-
-fn is_known_high_demand_message(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("high demand") || message.contains("high-demand")
+    value.as_object().is_some_and(|root| root.len() == 1)
+        && error.iter().all(|(field, value)| match field.as_str() {
+            "type" | "message" => value.is_string() || value.is_null(),
+            "param" => value.is_null() || (!policy.signed() && value.is_string()),
+            "code" => {
+                value.is_null()
+                    || value
+                        .as_str()
+                        .is_some_and(|code| !policy.signed() || policy.capacity(code))
+            }
+            _ => false,
+        })
+        && policy.transient(
+            error
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            error.get("message").and_then(Value::as_str),
+        )
 }
 
 #[cfg(test)]
@@ -643,6 +656,51 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
     use tracing::instrument::WithSubscriber;
+
+    #[test]
+    fn quota_and_auth_types_never_retry_even_with_high_demand_text() {
+        for kind in [
+            "usage_limit_reached",
+            "authentication_error",
+            "permission_error",
+        ] {
+            let rule = serde_json::from_value(json!({
+                "bad_request_types":[kind],
+                "capacity_codes":["server_is_overloaded"],
+                "rate_limit_codes":["rate_limit_exceeded"]
+            }))
+            .unwrap();
+            let body = json!({"error":{"type":kind,"message":"high demand"}});
+            for policy in [RetryPolicy::Legacy, RetryPolicy::Signed(Some(&rule))] {
+                assert!(!transient_error(&body, policy), "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_bad_request_needs_an_exact_type_and_an_error_only_document() {
+        let rule = serde_json::from_value(json!({
+            "bad_request_types":["temporarily_unavailable"],
+            "capacity_codes":["server_is_overloaded"],
+            "rate_limit_codes":["rate_limit_exceeded"]
+        }))
+        .unwrap();
+        let policy = RetryPolicy::Signed(Some(&rule));
+        let refusal = json!({"error":{"type":"temporarily_unavailable"}});
+        assert!(transient_error(&refusal, policy));
+        assert!(!transient_error(&refusal, RetryPolicy::Signed(None)));
+        for body in [
+            json!({"error":{"type":"server_error"}}),
+            json!({"error":{"message":"high demand"}}),
+            json!({"error":{"type":"temporarily_unavailable","code":"invalid_api_key"}}),
+            json!({"error":{"type":"temporarily_unavailable","message":"Quota exhausted"}}),
+            json!({"error":{"type":"temporarily_unavailable","message":"Invalid API key"}}),
+            json!({"error":{"type":"temporarily_unavailable","tool_calls":[{}]}}),
+            json!({"error":{"type":"temporarily_unavailable"},"output":[{}]}),
+        ] {
+            assert!(!transient_error(&body, policy), "{body}");
+        }
+    }
 
     #[derive(Clone, Default)]
     struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -938,9 +996,13 @@ mod tests {
                 }),
             )),
         };
-        let (disposition, response) = inspect_bad_request_response(response, Uuid::nil(), |_| {
-            panic!("a preview timeout returns ownership to the caller")
-        })
+        let (disposition, response) = inspect_bad_request_response(
+            response,
+            Uuid::nil(),
+            RetryPolicy::Legacy,
+            std::future::ready(true),
+            |_| panic!("a preview timeout returns ownership to the caller"),
+        )
         .await;
         assert_eq!(
             disposition,
@@ -951,6 +1013,48 @@ mod tests {
         assert_eq!(stream.next().await, Some(Ok(prefix)));
         assert_eq!(stream.next().await, Some(Err("upstream_stream_read_error")));
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_signed_revision_check_preserves_the_original_rejection() {
+        let rule = serde_json::from_value(json!({
+            "bad_request_types":["temporarily_unavailable"],
+            "capacity_codes":["server_is_overloaded"],
+            "rate_limit_codes":["rate_limit_exceeded"]
+        }))
+        .unwrap();
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        let body = bytes::Bytes::from_static(br#"{"error":{"type":"temporarily_unavailable"}}"#);
+        let response = UpstreamResponse::Prefetched {
+            status: http::StatusCode::BAD_REQUEST,
+            headers,
+            version: http::Version::HTTP_2,
+            content_length: Some(body.len() as u64),
+            stream: Box::pin(futures_util::stream::iter([Ok(body.clone())])),
+        };
+        let (capture, captured) = tokio::sync::oneshot::channel();
+        let mut inspection = Box::pin(inspect_bad_request_response(
+            response,
+            Uuid::nil(),
+            RetryPolicy::Signed(Some(&rule)),
+            std::future::pending(),
+            |response| assert!(capture.send(response).is_ok()),
+        ));
+        assert!(futures_util::poll!(&mut inspection).is_pending());
+        drop(inspection);
+        assert_eq!(
+            captured
+                .await
+                .unwrap()
+                .bytes_stream()
+                .collect::<Vec<_>>()
+                .await,
+            [Ok(body)]
+        );
     }
 
     #[tokio::test]
@@ -981,6 +1085,8 @@ mod tests {
         let mut inspection = Box::pin(inspect_bad_request_response(
             response,
             Uuid::nil(),
+            RetryPolicy::Legacy,
+            std::future::ready(true),
             |response| {
                 assert!(capture.send(response).is_ok());
             },

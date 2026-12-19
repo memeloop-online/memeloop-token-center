@@ -71,7 +71,6 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await oauthRow.getByRole('textbox').fill('101');
     assert.ok(await save.isDisabled());
     await oauthRow.getByRole('textbox').fill('75');
-    await runtime.locator('#runtime-group_routing_preparation_timeout_millis').fill('0');
     await save.click();
     await runtime.getByText('设置版本：9').waitFor();
     await oauthRow.getByText('生效值：75').waitFor();
@@ -79,7 +78,6 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await backupRow.getByText('界面设置').waitFor();
     await runtime.getByText('Helm 配置', { exact: true }).waitFor();
     await runtime.getByText('生效值：3601').waitFor();
-    await runtime.getByText('生效值：0', { exact: true }).waitFor();
     await runtime.getByText('工作进程：77 · 专用投影进程：77').waitFor();
     await batch.fill('81');
     await page.evaluate(() => { (window as FixtureWindow).requestConfigFixture.conflict = true; });

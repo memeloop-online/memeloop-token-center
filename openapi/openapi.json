@@ -33598,11 +33598,6 @@
             "minimum": 1,
             "maximum": 4294967295
           },
-          "group_routing_preparation_timeout_millis": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 4294967295
-          },
           "oauth_refresh_at_percent": {
             "type": "integer",
             "minimum": 1,

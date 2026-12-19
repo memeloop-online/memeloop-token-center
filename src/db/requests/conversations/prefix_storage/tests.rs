@@ -7,6 +7,46 @@ const OBSERVATIONS: usize = 96;
 const PEPPER: &[u8] = b"conversation prefix storage contract pepper";
 
 #[test]
+fn shared_tail_requires_a_complete_verified_batch() {
+    let mut paths = PrefixPaths::default();
+    let tail = crate::conversation::digest_parts(None, "base");
+    let mut roots = BTreeMap::new();
+    for atom in ["left", "right"] {
+        let head = crate::conversation::digest_parts(Some(&tail), atom);
+        roots.insert(head.clone(), 2);
+        paths.nodes.insert(
+            head,
+            StoredNode {
+                parent: Some(tail.clone()),
+                atom: atom.into(),
+                depth: 2,
+            },
+        );
+    }
+    assert!(paths.verify_batch(&roots).is_err());
+    paths.nodes.insert(
+        tail.clone(),
+        StoredNode {
+            parent: None,
+            atom: "base".into(),
+            depth: 2,
+        },
+    );
+    assert!(paths.verify_batch(&roots).is_err());
+    paths.nodes.get_mut(&tail).unwrap().depth = 1;
+    paths.verify_batch(&roots).unwrap();
+    for head in roots.keys() {
+        assert_eq!(paths.hashes(Some(head), Some(2)).unwrap()[0], "base");
+        assert!(paths.hashes(Some(head), Some(1)).is_err());
+        assert!(paths.ancestors(Some(head)).unwrap().contains(&tail));
+    }
+    paths.extend_rows(Vec::new()).unwrap();
+    paths.nodes.get_mut(&tail).unwrap().atom = "corrupt".into();
+    assert!(paths.verify_batch(&roots).is_err());
+    assert!(paths.hashes(Some(&tail), None).is_err());
+}
+
+#[test]
 fn reference_encoding_is_explicit_and_malformed_paths_are_rejected() {
     let empty = serde_json::to_string(&Fingerprint::from_hashes(&[])).unwrap();
     assert_eq!(empty, r#"{"context_prefix_v1":null,"atom_count":0}"#);

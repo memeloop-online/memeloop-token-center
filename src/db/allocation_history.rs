@@ -8,7 +8,7 @@ use crate::request_history::{
     allocation::{ALLOCATION_PAGE, AllocationContribution, AllocationCursor},
 };
 use sqlx::{Any, Row, Transaction};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const CAPTURE_MS: i64 = 600_000;
@@ -183,22 +183,17 @@ impl Database {
     pub(crate) async fn refresh_allocation_history(
         &self,
         tenant: Uuid,
-        account: Uuid,
+        _account: Uuid,
         now: i64,
+        deadline: tokio::time::Instant,
     ) -> Result<(), AppError> {
-        let reader = tokio::time::timeout(Duration::from_millis(100), self.history_reader())
-            .await
-            .map_err(|_| AppError::internal("allocation_history_source_timeout"))??;
-        if let Some(reader) = reader {
+        // The quota worker bounds the complete target, including source selection.
+        if let Some(reader) = self.history_reader().await? {
             self.refresh_allocation_clickhouse(&reader, tenant, now)
                 .await
         } else {
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                self.refresh_allocation_usage(tenant, account, now),
-            )
-            .await
-            .map_err(|_| AppError::internal("allocation_history_refresh_timeout"))?
+            self.refresh_allocation_usage_until(tenant, now, deadline)
+                .await
         }
     }
 

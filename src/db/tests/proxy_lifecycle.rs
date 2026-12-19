@@ -1513,7 +1513,7 @@ async fn postgres_online_stats_writers_share_stats_lock_before_session_and_budge
             .unwrap();
         let pending_key = key.clone();
         let pending_session_id = session_id.clone();
-        let pending_task = tokio::spawn(async move {
+        let mut pending_task = tokio::spawn(async move {
             let request_json = serde_json::json!({"input": "pending explicit session"});
             let hints = ConversationHints {
                 session_id: Some(pending_session_id),
@@ -1585,13 +1585,17 @@ async fn postgres_online_stats_writers_share_stats_lock_before_session_and_budge
                 .archive_claimed_conversation_task(owner, pending_request_id)
                 .await
         });
-        wait_for_postgres_blocker(
-            &database,
-            pending_pid,
-            pause_gate_pid,
-            "deferred conversation projector did not reach the post-session pause",
-        )
-        .await;
+        tokio::select! {
+            result = &mut pending_task => panic!(
+                "{contender_kind}: deferred projector exited before the post-session pause: {result:?}"
+            ),
+            () = wait_for_postgres_blocker(
+                &database,
+                pending_pid,
+                pause_gate_pid,
+                "deferred conversation projector did not reach the post-session pause",
+            ) => {}
+        }
 
         let contender_database =
             crate::db::test_support::connect_verified_archive_worker(&database_url, 1).await;

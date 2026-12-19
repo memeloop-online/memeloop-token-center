@@ -256,7 +256,7 @@ impl Database {
         }
         // The financial fact survives retirement of the source. Only an
         // existing, locked source can contribute statistics.
-        if matched == 1 {
+        if matched.is_some() {
             super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
                 &mut transaction,
                 &claim.request_id.to_string(),

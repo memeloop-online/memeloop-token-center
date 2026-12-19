@@ -2180,10 +2180,38 @@ async fn codex_retry_buffered_completion_requires_a_single_matching_response_id(
             json!({"model": fixture.model, "input": "buffered matching id", "stream": false}),
         )
         .await;
-        assert_eq!(response.status().is_success(), success, "{label}");
+        assert_eq!(
+            response.status(),
+            if success {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
+            "{label}"
+        );
+        let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
         if success {
+            let payload: Value = serde_json::from_slice(&delivered).unwrap();
+            assert_eq!(payload["id"], "resp-buffered", "{label}");
             wait_for_request_settlement(&fixture, 1).await;
         } else {
+            // Buffered delivery is independent of terminal persistence. Finish
+            // the only request owner before polling the unknown-usage receipt;
+            // the latter checks financial invariants, not dispatch progress.
+            let lifecycles = &fixture.state.proxy_lifecycles;
+            tokio::time::timeout(Duration::from_secs(15), async {
+                lifecycles.wait_for_idle().await;
+                fixture.state.pending_terminals.drain().await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{label}: terminal drain stalled, {} active request owners",
+                    lifecycles.active()
+                )
+            });
             let receipt = cancellation::single_unknown_receipt(&fixture).await;
             assert_eq!(receipt["status_code"], 502);
             assert!(receipt["error_code"].as_str().is_some());
@@ -2194,6 +2222,7 @@ async fn codex_retry_buffered_completion_requires_a_single_matching_response_id(
             .list_requests(fixture.key_id, 10)
             .await
             .unwrap();
+        assert_eq!(rows.len(), 1, "{label}");
         assert_eq!(rows[0].status_code, Some(if success { 200 } else { 502 }));
         if success {
             assert_exactly_once_side_effects(&fixture, rows[0].request_id, Some("resp-buffered"))

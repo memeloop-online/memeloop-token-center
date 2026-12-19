@@ -40,7 +40,8 @@ pub(crate) struct StoredNode {
 
 #[derive(Default)]
 pub(crate) struct PrefixPaths {
-    pub(crate) nodes: HashMap<String, StoredNode>,
+    nodes: HashMap<String, StoredNode>,
+    verified: bool,
     // Ordinary workers commit immutable inserts before reading pre-existing
     // nodes. Keep only the conflicting keys, never unverified node content.
     deferred_keys: Option<Vec<String>>,
@@ -53,6 +54,15 @@ fn invalid_path() -> AppError {
 }
 
 impl PrefixPaths {
+    pub(crate) fn atom_hashes(&self) -> impl Iterator<Item = &String> {
+        self.nodes.values().map(|node| &node.atom)
+    }
+
+    #[cfg(test)]
+    pub(super) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
     pub(super) fn for_worker() -> Self {
         Self {
             deferred_keys: Some(Vec::new()),
@@ -61,6 +71,7 @@ impl PrefixPaths {
     }
 
     pub(super) fn extend_rows(&mut self, rows: Vec<AnyRow>) -> Result<(), sqlx::Error> {
+        self.verified = false;
         for row in rows {
             self.nodes.insert(
                 row.try_get("node_hash")?,
@@ -96,7 +107,7 @@ impl PrefixPaths {
 
     async fn read_keys(
         &mut self,
-        transaction: &mut Transaction<'_, Any>,
+        connection: &mut sqlx::AnyConnection,
         tenant_id: &str,
         missing: &[&str],
     ) -> Result<(), ConversationContentError> {
@@ -108,32 +119,64 @@ impl PrefixPaths {
         for hash in missing {
             query = query.bind(*hash);
         }
-        self.extend_rows(query.fetch_all(&mut **transaction).await?)?;
+        self.extend_rows(query.fetch_all(connection).await?)?;
         if missing.iter().any(|hash| !self.nodes.contains_key(*hash)) {
             return Err(invalid_path().into());
         }
         Ok(())
     }
 
-    pub(crate) fn ancestors(&self, head: Option<&str>) -> Result<HashSet<String>, AppError> {
-        let mut result = HashSet::new();
-        let mut cursor = head;
-        let mut child_depth = None;
-        while let Some(hash) = cursor {
-            let node = self.nodes.get(hash).ok_or_else(invalid_path)?;
-            if child_depth.is_some_and(|depth| node.depth != depth - 1)
-                || node.depth < 1
-                || crate::conversation::digest_parts(node.parent.as_deref(), &node.atom) != hash
-                || !result.insert(hash.to_owned())
-            {
-                return Err(invalid_path());
-            }
-            child_depth = Some(node.depth);
-            cursor = node.parent.as_deref();
-        }
-        if child_depth.is_some_and(|depth| depth != 1) {
+    fn verify_node(&self, hash: &str, node: &StoredNode) -> Result<(), AppError> {
+        let parent_depth = match node.parent.as_deref() {
+            Some(parent) => self.nodes.get(parent).ok_or_else(invalid_path)?.depth,
+            None => 0,
+        };
+        if node.depth < 1
+            || parent_depth != node.depth - 1
+            || (node.depth == 1) != node.parent.is_none()
+            || crate::conversation::digest_parts(node.parent.as_deref(), &node.atom) != hash
+        {
             return Err(invalid_path());
         }
+        Ok(())
+    }
+
+    // Every edge decreases a positive depth by one and only depth one
+    // terminates. Checking each stored edge once proves all paths complete,
+    // including shared tails, without walking them again under the write gate.
+    fn verify_batch(&mut self, roots: &BTreeMap<String, usize>) -> Result<(), AppError> {
+        for hash in roots.keys() {
+            self.nodes.get(hash).ok_or_else(invalid_path)?;
+        }
+        for (hash, node) in &self.nodes {
+            self.verify_node(hash, node)?;
+        }
+        self.verified = true;
+        Ok(())
+    }
+
+    fn walk(
+        &self,
+        head: Option<&str>,
+        mut visit: impl FnMut(&str, &StoredNode),
+    ) -> Result<(), AppError> {
+        let mut cursor = head;
+        while let Some(hash) = cursor {
+            let node = self.nodes.get(hash).ok_or_else(invalid_path)?;
+            if !self.verified {
+                self.verify_node(hash, node)?;
+            }
+            visit(hash, node);
+            cursor = node.parent.as_deref();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ancestors(&self, head: Option<&str>) -> Result<HashSet<String>, AppError> {
+        let mut result = HashSet::new();
+        self.walk(head, |hash, _| {
+            result.insert(hash.to_owned());
+        })?;
         Ok(result)
     }
 
@@ -144,16 +187,10 @@ impl PrefixPaths {
         head: Option<&str>,
         count: Option<usize>,
     ) -> Result<Vec<String>, AppError> {
-        let ancestors = self.ancestors(head)?;
-        if count.is_some_and(|expected| expected != ancestors.len()) {
+        let mut hashes = Vec::new();
+        self.walk(head, |_, node| hashes.push(node.atom.clone()))?;
+        if count.is_some_and(|expected| expected != hashes.len()) {
             return Err(invalid_path());
-        }
-        let mut hashes = Vec::with_capacity(ancestors.len());
-        let mut cursor = head;
-        while let Some(hash) = cursor {
-            let node = self.nodes.get(hash).ok_or_else(invalid_path)?;
-            hashes.push(node.atom.clone());
-            cursor = node.parent.as_deref();
         }
         hashes.reverse();
         Ok(hashes)
@@ -186,7 +223,7 @@ pub(crate) struct PreparedCandidatePaths {
 }
 impl PreparedCandidatePaths {
     pub(crate) async fn load(
-        transaction: &mut Transaction<'_, Any>,
+        connection: &mut sqlx::AnyConnection,
         tenant_id: String,
         candidates: &[AnyRow],
         leaf: Option<&str>,
@@ -197,10 +234,10 @@ impl PreparedCandidatePaths {
             let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
             for batch in keys.chunks(budget) {
                 let missing: Vec<_> = batch.iter().map(String::as_str).collect();
-                paths.read_keys(transaction, &tenant_id, &missing).await?;
+                paths.read_keys(connection, &tenant_id, &missing).await?;
             }
         }
-        load_missing_paths(transaction, &tenant_id, &roots, &mut paths, true).await?;
+        load_missing_paths(connection, &tenant_id, &roots, &mut paths, true).await?;
         Ok(Self {
             tenant_id,
             roots,
@@ -282,7 +319,7 @@ fn select_nodes(count: usize) -> String {
 }
 
 async fn load_missing_paths(
-    transaction: &mut Transaction<'_, Any>,
+    connection: &mut sqlx::AnyConnection,
     tenant_id: &str,
     roots: &BTreeMap<String, usize>,
     paths: &mut PrefixPaths,
@@ -293,7 +330,7 @@ async fn load_missing_paths(
         .filter(|(hash, _)| !paths.nodes.contains_key(*hash))
         .map(|(hash, depth)| (hash.clone(), *depth))
         .collect();
-    let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+    let postgres = connection.backend_name() == "PostgreSQL";
     let missing_leaf = missing.values().any(|depth| *depth == 0);
     // A prepared body must already contain its entire leaf. Identity-only
     // readers have no leaf, but their fingerprints have the same known bounds.
@@ -353,7 +390,7 @@ async fn load_missing_paths(
             query = query.bind(root);
         }
         let started = std::time::Instant::now();
-        let rows = query.fetch_all(&mut **transaction).await?;
+        let rows = query.fetch_all(&mut *connection).await?;
         if paged {
             tracing::debug!(
                 stage = "prefix_branch_page",
@@ -381,9 +418,7 @@ async fn load_missing_paths(
         }
         paths.extend_rows(rows)?;
     }
-    for root in roots.keys() {
-        paths.ancestors(Some(root))?;
-    }
+    paths.verify_batch(roots)?;
     Ok(())
 }
 

@@ -4,6 +4,16 @@ use super::terminal_timings::{StatsWriteStage, TerminalStatsWriteTimings};
 
 mod queued_notification;
 
+pub(super) const TERMINAL_FACT_SELECT: &str =
+    "SELECT request_id, tenant_id, key_id, created_at, model, protocol,
+            CASE WHEN status_code BETWEEN 200 AND 399 AND error_code = '' THEN 'success' ELSE 'failure' END AS status_class,
+            error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens,
+            cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens,
+            generation_units, billing_unit, service_tier, currency,
+            CASE WHEN (status_code < 200 OR status_code >= 400 OR error_code <> '') AND usage_basis <> 'provider_reported'
+                 THEN 0 ELSE cost_micros END AS cost_micros, session_id
+       FROM terminal_projection_outbox WHERE request_id = $1";
+
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 // Bound the reverse index walk even when all recent requests failed. Older
 // successes remain eligible in the unbounded FIFO pass.
@@ -329,11 +339,16 @@ impl Database {
         };
         let candidates = if archives {
             format!(
-                "{candidates} UNION
+                "SELECT * FROM ({candidates} UNION
              SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
                 SELECT id, created_at, tenant_id, key_id FROM request_record_locators
                 WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) archive ORDER BY created_at,id LIMIT 32"
+             ) archive ORDER BY created_at,id LIMIT 32) backlog
+             UNION
+             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
+                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
+                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 32
+             ) recent ORDER BY created_at,id,generation"
             )
         } else if deferred {
             format!("{candidates} ORDER BY created_at,id LIMIT 32")
@@ -593,25 +608,48 @@ impl Database {
         Ok(())
     }
 
-    pub(crate) async fn recover_unknown_terminal_stats_writes(
-        &self,
-        after: Option<&str>,
-    ) -> Result<Option<String>, AppError> {
-        let rows = sqlx::query(
+    pub(in crate::db) const UNKNOWN_RECOVERY_PAGE: &str =
             "SELECT p.request_id, p.tenant_id, p.key_id, p.reservation_id,
-                    CAST(CASE WHEN p.state = 'pending' AND p.unknown_reason IS NOT NULL
-                         AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
+                    CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
                          THEN 1 ELSE 0 END AS BIGINT) AS missing
              FROM pending_proxy_settlements p
-             WHERE p.request_id > $1 ORDER BY p.request_id LIMIT 32",
-        )
-        .bind(after.unwrap_or(""))
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL
+               AND p.request_id > $1 AND p.request_id <= $2 ORDER BY p.request_id LIMIT 32";
+
+    pub(crate) async fn recover_unknown_terminal_stats_writes(
+        &self,
+        cursor: Option<(String, String)>,
+    ) -> Result<Option<(String, String)>, AppError> {
+        // Freeze the upper bound for a sweep. Otherwise continuous appends
+        // could starve rows that become unknown behind the cursor.
+        let (after, through) = match cursor {
+            Some(bounds) => bounds,
+            None => {
+                let Some(last) = sqlx::query_scalar::<_, String>(
+                    "SELECT request_id FROM pending_proxy_settlements
+                     WHERE state = 'pending' AND unknown_reason IS NOT NULL
+                     ORDER BY request_id DESC LIMIT 1",
+                )
+                .fetch_optional(&self.pool)
+                .await?
+                else {
+                    return Ok(None);
+                };
+                (String::new(), last)
+            }
+        };
+        // Projected candidates still advance the bounded page.
+        let rows = sqlx::query(Self::UNKNOWN_RECOVERY_PAGE)
+            .bind(after)
+            .bind(&through)
+            .fetch_all(&self.pool)
+            .await?;
         let next = if rows.len() == 32 {
             rows.last()
                 .map(|row| row.try_get::<String, _>("request_id"))
                 .transpose()?
+                .filter(|last| last != &through)
+                .map(|last| (last, through))
         } else {
             None
         };
@@ -631,7 +669,7 @@ impl Database {
                     (None, super::owner::TerminalLockScope::Pending),
                 )
                 .await?;
-            if matched == 1 {
+            if matched.is_some() {
                 enqueue_unknown_terminal_stats_write_in_transaction(
                     &mut transaction,
                     &request_id,
@@ -809,6 +847,7 @@ impl Database {
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
+        let mut daily_replaced = false;
         if notification_only {
             if matches!(mode, TerminalWriteMode::HistoricalStats) {
                 return Ok(false);
@@ -855,6 +894,11 @@ impl Database {
         }
         if !pruned {
             if replacing_unknown {
+                super::metered_usage_write::daily::replace_unknown(
+                    &mut transaction,
+                    &request_id,
+                ).await?;
+                daily_replaced = true;
                 super::metered_usage_write::write_metered_request_fact_in_transaction(
                     &mut transaction,
                     &request_id,
@@ -863,12 +907,12 @@ impl Database {
                 )
                 .await?;
             }
-            let inserted = sqlx::query(
+            static UPSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(
                 "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model, protocol, status_class, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, cost_micros, session_id)
-                 SELECT request_id, tenant_id, key_id, created_at, model, protocol, CASE WHEN status_code BETWEEN 200 AND 399 AND error_code = '' THEN 'success' ELSE 'failure' END, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, CASE WHEN (status_code < 200 OR status_code >= 400 OR error_code <> '') AND usage_basis <> 'provider_reported' THEN 0 ELSE cost_micros END, session_id
-                 FROM terminal_projection_outbox WHERE request_id = $1 ON CONFLICT(request_id) DO UPDATE SET status_class = excluded.status_class, error_code = excluded.error_code, upstream_account_id = excluded.upstream_account_id, model_route_id = excluded.model_route_id, duration_ms = excluded.duration_ms, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, cached_input_tokens = excluded.cached_input_tokens, cache_write_tokens = excluded.cache_write_tokens, cache_known_read_tokens = excluded.cache_known_read_tokens, cache_known_input_tokens = excluded.cache_known_input_tokens, generation_units = excluded.generation_units, billing_unit = excluded.billing_unit, service_tier = excluded.service_tier, cost_micros = excluded.cost_micros
+                 {TERMINAL_FACT_SELECT} ON CONFLICT(request_id) DO UPDATE SET status_class = excluded.status_class, error_code = excluded.error_code, upstream_account_id = excluded.upstream_account_id, model_route_id = excluded.model_route_id, duration_ms = excluded.duration_ms, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, cached_input_tokens = excluded.cached_input_tokens, cache_write_tokens = excluded.cache_write_tokens, cache_known_read_tokens = excluded.cache_known_read_tokens, cache_known_input_tokens = excluded.cache_known_input_tokens, generation_units = excluded.generation_units, billing_unit = excluded.billing_unit, service_tier = excluded.service_tier, cost_micros = excluded.cost_micros
                  WHERE request_stats_facts.tenant_id = excluded.tenant_id AND request_stats_facts.key_id = excluded.key_id AND request_stats_facts.currency = excluded.currency AND EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.request_id = excluded.request_id AND p.unknown_reason IS NOT NULL)",
-            )
+            ));
+            let inserted = sqlx::query(sqlx::AssertSqlSafe(UPSERT.as_str()))
             .bind(&request_id)
             .execute(&mut *transaction)
             .await?;
@@ -937,9 +981,12 @@ impl Database {
         // Snapshots read the individual fact, not its aggregates. Take shared
         // day/session locks only after preparing them, still before the cursor
         // and in the same transaction as the fact and its acknowledgement.
-        // Replacement must still subtract the old fact before overwriting it.
+        // Replacements already acquired both daily tables before session writes.
         if !notification_only && !pruned {
             timings.enter(StatsWriteStage::FactWrite);
+            if !daily_replaced {
+                super::metered_usage_write::daily::apply(&mut transaction, &request_id).await?;
+            }
             super::metered_usage_write::write_metered_request_fact_in_transaction(
                 &mut transaction,
                 &request_id,

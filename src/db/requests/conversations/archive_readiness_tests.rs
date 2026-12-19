@@ -113,6 +113,11 @@ async fn fair_archive_queue_contract(database_url: String) {
             .unwrap();
         assert_eq!(claimed.len(), 1);
         assert!(expected.contains(&claimed[0].request_id));
+        match turn {
+            0 => assert_eq!(claimed[0].request_id, fresh[0]),
+            1 => assert_eq!(claimed[0].request_id, fresh[30]),
+            _ => {}
+        }
         sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_owner END, lease_expires_at=CASE WHEN statistics_outcome='session_body' THEN 9223372036854775807 WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_expires_at END, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
             .bind(claimed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     }
@@ -2290,6 +2295,64 @@ fn archive_bodies() -> [(BufferedArchivePurpose, Bytes); 2] {
     ]
 }
 
+#[tokio::test]
+async fn rejected_raw_bind_yields_only_the_current_archive_claim() {
+    run_sqlite(rejected_raw_bind_contract).await;
+    run_postgres(None, rejected_raw_bind_contract).await;
+}
+
+async fn rejected_raw_bind_contract(url: String) {
+    for rejected_side in ["request", "response"] {
+        let fixture = Fixture::new(url.clone(), false).await;
+        let db = &fixture.state.db;
+        let archive = &fixture.state.archive;
+        let id = fixture.request_id;
+        let tenant = fixture.key.tenant_id;
+        let mut expected = None;
+        for (side, (_, bytes)) in ["request", "response"].into_iter().zip(archive_bodies()) {
+            let object = archive.put_tenant_content(tenant, bytes).await.unwrap();
+            archive
+                .publish_raw_capture(tenant, id, side, &object)
+                .await
+                .unwrap();
+            if side == rejected_side {
+                expected = Some(object.object_locator);
+            }
+        }
+        // A published capture cannot replace a different, unverified pointer.
+        // This is a bind refusal with a live owner, not a lost claim.
+        let changed = archive
+            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        let update = if rejected_side == "request" {
+            "UPDATE request_records SET request_object=$1 WHERE id=$2 AND request_object=$3"
+        } else {
+            "UPDATE request_records SET response_object=$1 WHERE id=$2 AND response_object=$3"
+        };
+        let replace = async |new: &str, old: &str| {
+            let result = sqlx::query(sqlx::AssertSqlSafe(update))
+                .bind(new)
+                .bind(id.to_string())
+                .bind(old)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+        };
+        replace(
+            &changed.object_locator,
+            &format!("gap://{id}/{rejected_side}"),
+        )
+        .await;
+        let stale = fixture.assert_deferred().await;
+        replace(&expected.unwrap(), &changed.object_locator).await;
+        let replacement = fixture.claim().await;
+        db.defer_session_body_archive(stale, id).await.unwrap();
+        fixture.assert_completed_by(replacement, true).await;
+    }
+}
+
 async fn terminal_archive_order_contract(database_url: String) {
     for archive_before_terminal in [
         ArchiveBeforeTerminal::Bound,
@@ -3867,6 +3930,57 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
 mod rebuild_partition_tests;
 
 #[tokio::test]
+async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let key = fixture.key.key_id.to_string();
+    let financial = fixture.projected_event_ids().await;
+    for session in [None, Some("busy-session")] {
+        let hints = ConversationHints {
+            session_id: session.map(str::to_owned),
+            ..Default::default()
+        };
+        sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1 WHERE request_id=$2")
+            .bind(serde_json::to_string(&hints).unwrap())
+            .bind(fixture.request_id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let owner = fixture.claim().await;
+        let _session = db.archive_writers.session(&key, "busy-session").await;
+        let _rebuild = db.archive_writers.rebuild.lock().await;
+        let completed = tokio::time::timeout(
+            crate::worker::WRITE_INTERVAL * 10,
+            crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
+        )
+        .await
+        .expect("a slow local owner must not retain a worker until lease expiry")
+        .unwrap();
+        assert!(!completed);
+        let pending: bool = sqlx::query_scalar(
+            "SELECT projected_at IS NULL AND lease_owner='terminal-v118'
+             AND terminal_lease_owner IS NULL AND terminal_lease_expires_at > $2
+             FROM conversation_projection_outbox WHERE request_id=$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .bind(unix_millis())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(pending);
+        assert_eq!(fixture.projected_event_ids().await, financial);
+    }
+    fixture.assert_completed(true).await;
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn postgres_independent_body_completes_alongside_online_writers() {
     independent_body_with_references(false).await;
     independent_body_with_references(true).await;
@@ -4069,7 +4183,27 @@ async fn independent_body_with_references(with_parent: bool) {
         );
     }
     same_session.rollback().await.unwrap();
-    fixture.assert_completed_by(owner, true).await;
+    // Hold just the session lock (not the source rows) from another backend.
+    // A confirmed rollback must leave the same prepared owner able to publish.
+    let mut sibling = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,$2))")
+        .bind(format!("{key}:independent-body"))
+        .bind(EXPLICIT_SESSION_LOCK_SEED)
+        .execute(&mut *sibling)
+        .await
+        .unwrap();
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let archive = archive_retry::FIRST_BUSY_ROLLBACK
+        .scope(gate.clone(), fixture.assert_completed_by(owner, true));
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(archive, async {
+            gate.wait().await;
+            sibling.rollback().await.unwrap();
+            gate.wait().await;
+        });
+    })
+    .await
+    .expect("a brief sibling conflict must resolve without another claim");
     online.rollback().await.unwrap();
     let row = sqlx::query("SELECT o.upstream_response_id,k.request_count FROM conversation_observations o JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id AND k.key_id=o.key_id WHERE o.request_id=$1")
         .bind(request).fetch_one(&db.pool).await.unwrap();
@@ -4879,7 +5013,7 @@ async fn exact_prefix_contract(url: String) {
     };
     let stored = store_body(&mut tx).await;
     tx.commit().await.unwrap();
-    assert_eq!(stored.nodes.len(), nodes.len());
+    assert_eq!(stored.node_count(), nodes.len());
     let mut read = db.pool.begin().await.unwrap();
     let fingerprint = prefix_storage::Fingerprint::from_hashes(&snapshot.atom_hashes);
     let candidates = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
@@ -4972,7 +5106,7 @@ async fn exact_prefix_contract(url: String) {
         sibling_hashes
     );
     let expected = branch.len() - shared + sibling.len() - fork_at;
-    assert_eq!(graph.nodes.len(), nodes.len() + expected);
+    assert_eq!(graph.node_count(), nodes.len() + expected);
     assert_eq!(graph.page_sizes.iter().sum::<usize>(), expected);
     let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
     assert!(graph.page_sizes.iter().all(|count| *count <= budget));
