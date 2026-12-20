@@ -62,18 +62,19 @@ function verifyDependencySecurity(job) {
     fail('dependency-security must not suppress RustSec advisories with --ignore');
   }
   if (serializedJob.includes('rustsec/audit-check@')) {
-    fail('dependency-security must use the lockfile-pinned cargo-audit installation');
+    fail('dependency-security must use the digest-pinned cargo-audit release');
   }
   findStep(
     job,
     (step) => typeof step.run === 'string'
-      && step.run.trim() === 'cargo install cargo-audit --version 0.22.2 --locked',
+      && /node \.github\/actions\/runner-tool\.ts cargo-audit\s+[a-f0-9]{64}\s/u.test(step.run.replaceAll('\\\n', ' '))
+      && step.run.includes('https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz'),
     'dependency-security cargo-audit installer',
   );
   findStep(
     job,
     (step) => typeof step.run === 'string'
-      && step.run.trim() === 'cargo audit --deny warnings',
+      && step.run.trim().endsWith('"$dir/cargo-audit" audit --deny warnings'),
     'dependency-security RustSec enforcement',
   );
 }
