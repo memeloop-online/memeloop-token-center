@@ -1,8 +1,13 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::{Host, Url};
@@ -856,14 +861,100 @@ async fn resolve_target(
     // Skip the pod search list for public DNS. Use the original spelling for
     // local overrides if lookup failed, never after receiving an address.
     if let Some(absolute) = public_dns_name(host, scope)
-        && let Ok(addresses) =
-            resolve_lookup(tokio::net::lookup_host((absolute.as_str(), port))).await
+        && let Ok(addresses) = resolve_host(&absolute, port).await
     {
         return Ok(addresses);
     }
-    resolve_lookup(tokio::net::lookup_host((host, port))).await
+    resolve_host(host, port).await
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DnsLookupError {
+    Resolution,
+    Empty,
+}
+
+impl DnsLookupError {
+    fn into_app_error(self) -> AppError {
+        let message = match self {
+            Self::Resolution => DNS_RESOLUTION_MESSAGE,
+            Self::Empty => DNS_EMPTY_MESSAGE,
+        };
+        AppError::BadRequest(message.into())
+    }
+}
+
+type DnsLookupResult = Result<Vec<SocketAddr>, DnsLookupError>;
+type SharedDnsLookup = Shared<BoxFuture<'static, DnsLookupResult>>;
+
+struct DnsFlight {
+    lookup: SharedDnsLookup,
+}
+
+static IN_FLIGHT_DNS: LazyLock<Mutex<HashMap<(String, u16), Weak<DnsFlight>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, AppError> {
+    let owned = host.to_owned();
+    coalesced_dns_lookup(host.to_owned(), port, async move {
+        let resolved = tokio::net::lookup_host((owned.as_str(), port))
+            .await
+            .map_err(|_| DnsLookupError::Resolution)?;
+        collect_dns_addresses(resolved)
+    })
+    .await
+    .map_err(DnsLookupError::into_app_error)
+}
+
+fn coalesced_dns_lookup<F>(
+    host: String,
+    port: u16,
+    lookup: F,
+) -> impl std::future::Future<Output = DnsLookupResult> + Send
+where
+    F: std::future::Future<Output = DnsLookupResult> + Send + 'static,
+{
+    let key = (host, port);
+    let flight = {
+        let mut in_flight = IN_FLIGHT_DNS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        in_flight.retain(|_, flight| flight.strong_count() > 0);
+        if let Some(flight) = in_flight.get(&key).and_then(Weak::upgrade) {
+            flight
+        } else {
+            let lookup: BoxFuture<'static, DnsLookupResult> = Box::pin(lookup);
+            let flight = Arc::new(DnsFlight {
+                lookup: lookup.shared(),
+            });
+            in_flight.insert(key, Arc::downgrade(&flight));
+            flight
+        }
+    };
+    async move {
+        let result = flight.lookup.clone().await;
+        // Keep the flight alive until this waiter has consumed the result.
+        // The weak table does not extend an abandoned lookup's lifetime.
+        drop(flight);
+        result
+    }
+}
+
+fn collect_dns_addresses<I>(resolved: I) -> DnsLookupResult
+where
+    I: Iterator<Item = SocketAddr>,
+{
+    let addresses = resolved
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err(DnsLookupError::Empty);
+    }
+    Ok(addresses)
+}
+
+#[cfg(test)]
 async fn resolve_lookup<F, I>(lookup: F) -> Result<Vec<SocketAddr>, AppError>
 where
     F: std::future::Future<Output = std::io::Result<I>>,
@@ -872,14 +963,7 @@ where
     let resolved = lookup
         .await
         .map_err(|_| AppError::BadRequest(DNS_RESOLUTION_MESSAGE.into()))?;
-    let addresses = resolved
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    if addresses.is_empty() {
-        return Err(AppError::BadRequest(DNS_EMPTY_MESSAGE.into()));
-    }
-    Ok(addresses)
+    collect_dns_addresses(resolved).map_err(DnsLookupError::into_app_error)
 }
 
 fn is_loopback_name(host: &str) -> bool {
@@ -1064,6 +1148,81 @@ mod tests {
         assert!(futures_util::poll!(resolution.as_mut()).is_pending());
         assert!(!answers.is_closed());
         drop(resolution);
+        assert!(answers.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_dns_resolutions_share_one_in_flight_lookup() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (answers, lookup) = oneshot::channel::<DnsLookupResult>();
+        let lookup_count = lookups.clone();
+        let mut first = Box::pin(coalesced_dns_lookup(
+            "shared-resolution.example".into(),
+            443,
+            async move {
+                lookup_count.fetch_add(1, Ordering::SeqCst);
+                lookup.await.expect("shared DNS sender")
+            },
+        ));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        let mut second = Box::pin(coalesced_dns_lookup(
+            "shared-resolution.example".into(),
+            443,
+            async { panic!("a concurrent waiter must reuse the owned lookup") },
+        ));
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        answers.send(Ok(vec![public])).unwrap();
+        assert_eq!(first.await.unwrap(), vec![public]);
+        assert_eq!(second.await.unwrap(), vec![public]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_dns_waiter_keeps_shared_lookup_alive_for_its_peer() {
+        let public: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let (answers, lookup) = oneshot::channel::<DnsLookupResult>();
+        let mut cancelled = Box::pin(coalesced_dns_lookup(
+            "partly-cancelled-resolution.example".into(),
+            443,
+            async move { lookup.await.expect("shared DNS sender") },
+        ));
+        assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+        let mut retained = Box::pin(coalesced_dns_lookup(
+            "partly-cancelled-resolution.example".into(),
+            443,
+            async { panic!("a concurrent waiter must reuse the owned lookup") },
+        ));
+        assert!(futures_util::poll!(retained.as_mut()).is_pending());
+
+        drop(cancelled);
+        assert!(!answers.is_closed());
+        answers.send(Ok(vec![public])).unwrap();
+        assert_eq!(retained.await.unwrap(), vec![public]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_last_dns_waiter_drops_the_shared_lookup() {
+        let (answers, lookup) = oneshot::channel::<DnsLookupResult>();
+        let mut first = Box::pin(coalesced_dns_lookup(
+            "fully-cancelled-resolution.example".into(),
+            443,
+            async move { lookup.await.expect("shared DNS sender") },
+        ));
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        let mut second = Box::pin(coalesced_dns_lookup(
+            "fully-cancelled-resolution.example".into(),
+            443,
+            async { panic!("a concurrent waiter must reuse the owned lookup") },
+        ));
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+
+        drop(first);
+        assert!(!answers.is_closed());
+        drop(second);
         assert!(answers.is_closed());
     }
 
