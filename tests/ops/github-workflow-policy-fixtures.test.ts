@@ -43,8 +43,9 @@ test('GitHub workflow policy rejects malicious fixtures', () => {
         case 'other-actions-write': payload.jobs.rust.permissions = { actions: 'write' }; break;
         case 'other-extra-scope': payload.jobs.rust.permissions = { contents: 'read', checks: 'read' }; break;
         case 'rustsec-folded-ignore': {
-          const audit = dependency.steps.find((step: Workflow) => String(step.run ?? '').includes('cargo audit'));
-          audit.run = 'cargo audit --deny warnings\n  --ignore RUSTSEC-2099-0001'; break;
+          const audit = dependency.steps.find((step: Workflow) => String(step.run ?? '').includes('audit --deny warnings'));
+          assert.ok(audit);
+          audit.run = `${audit.run.trimEnd()} \\\n  --ignore RUSTSEC-2099-0001`; break;
         }
         case 'exporter-downgrade': buildStep.with.outputs = 'type=image,push=true'; break;
         case 'push-shorthand-conflict': buildStep.with.push = true; break;
