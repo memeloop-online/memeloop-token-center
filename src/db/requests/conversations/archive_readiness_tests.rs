@@ -6307,3 +6307,486 @@ async fn exact_request_archive_case(
         assert_eq!(untouched, 1);
     }
 }
+
+async fn exact_request_projection_fixture(
+    fixture: &Fixture,
+) -> (crate::db::ExactRequestArchiveCopy, i64) {
+    use crate::archive_staging::{
+        ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
+        ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
+        BeginArchiveStagingResult,
+    };
+    use sha2::{Digest, Sha256};
+
+    let db = &fixture.state.db;
+    let archive = &fixture.state.archive;
+    let rid = fixture.request_id;
+    let id = rid.to_string();
+    let tenant = fixture.key.tenant_id;
+    let old = format!("staging/proxy/{id}/request/{id}/body.json");
+    let gap = format!("gap://{id}/response");
+    let payload =
+        Bytes::from_static(br#"{"messages":[{"role":"user","content":"reviewed request"}]}"#);
+    let staging = ArchiveStagingKey::new(
+        ArchiveStagingOwner::ProxyRequest(rid),
+        ArchiveStagingPurpose::Request,
+        rid,
+    )
+    .unwrap();
+    let BeginArchiveStagingResult::Created(lease) = db
+        .begin_archive_staging_attempt(BeginArchiveStagingInput {
+            key: staging,
+            intent_digest: ArchiveStagingIntentDigest::new("ab".repeat(32)).unwrap(),
+            lease_token: Uuid::now_v7(),
+            lease_owner: ArchiveStagingLeaseOwner::new("request-copy-regression").unwrap(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a new request staging fixture")
+    };
+    assert!(db.abandon_archive_staging_attempt(&lease).await.unwrap());
+    let candidate = archive
+        .put_tenant_content(tenant, payload.clone())
+        .await
+        .unwrap();
+    archive.put(&old, payload).await.unwrap();
+    let created_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id=$1")
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "UPDATE request_records SET request_object=$1,response_object=$2,completed_at=$3,
+         status_code=200,error_code=NULL WHERE id=$4 AND created_at=$3",
+    )
+    .bind(&old)
+    .bind(&gap)
+    .bind(created_at)
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let initial = serde_json::to_string(&archived_session_snapshot(&[], &[])).unwrap();
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET projected_at=NULL,
+         terminal_lease_owner=NULL,terminal_lease_expires_at=NULL,
+         lease_owner='terminal-v118',lease_expires_at=9223372036854775807,
+         semantic_snapshot_json=$1,semantic_payload_snapshot_json=NULL,attempts=7
+         WHERE request_id=$2",
+    )
+    .bind(&initial)
+    .bind(&id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    archive
+        .publish_raw_capture(tenant, rid, "request", &candidate)
+        .await
+        .unwrap();
+    let exact = crate::db::ExactRequestArchiveCopy {
+        tenant_id: tenant,
+        key_id: fixture.key.key_id,
+        request_id: rid,
+        created_at,
+        lease_owner: None,
+        semantic_snapshot_sha256: Some(format!("{:x}", Sha256::digest(initial.as_bytes()))),
+        expected_history_target: None,
+        old_locator: old,
+        response_gap: Some(gap),
+        request: candidate,
+    };
+    assert!(
+        db.bind_exact_request_archive_copy(&exact).await.unwrap(),
+        "reviewed request copy must bind before projection"
+    );
+    (exact, created_at)
+}
+
+async fn prepare_exact_request_body(
+    fixture: &Fixture,
+    exact: &crate::db::ExactRequestArchiveCopy,
+) -> crate::archive::PreparedSessionBody {
+    let db = &fixture.state.db;
+    let (_, hints, successful) = db
+        .conversation_object_context(exact.request_id)
+        .await
+        .unwrap();
+    assert!(successful);
+    fixture
+        .state
+        .archive
+        .prepare_session_body_with_exact_sources(
+            Some(db.clone()),
+            exact.tenant_id,
+            exact.request_id,
+            hints,
+            exact.request.object_locator.clone(),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn interrupted_request_prefix_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    let body = prepare_exact_request_body(&fixture, &exact).await;
+    let owner = Uuid::now_v7();
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
+         terminal_lease_expires_at=$2,attempts=attempts+1 WHERE request_id=$3",
+    )
+    .bind(owner.to_string())
+    .bind(unix_millis() + 60_000)
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        db.prepare_archived_body(
+            owner,
+            exact.request_id,
+            body.atoms,
+            &body.nodes,
+            &body.media,
+            true,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL,
+         terminal_lease_expires_at=NULL WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A retained prefix needs no content insert. This makes the recovery path
+    // fail if it silently reparses and writes the body again.
+    for statement in [
+        "CREATE FUNCTION reject_request_copy_prefix_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION USING ERRCODE='P0001', MESSAGE='request copy reparsed persisted prefix'; END $$",
+        "CREATE TRIGGER reject_request_copy_atom_insert BEFORE INSERT ON semantic_atoms
+         FOR EACH ROW EXECUTE FUNCTION reject_request_copy_prefix_insert()",
+        "CREATE TRIGGER reject_request_copy_node_insert BEFORE INSERT ON context_nodes
+         FOR EACH ROW EXECUTE FUNCTION reject_request_copy_prefix_insert()",
+    ] {
+        sqlx::query(statement).execute(&db.pool).await.unwrap();
+    }
+    let observations_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1")
+            .bind(exact.request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let attempts_before: i64 = sqlx::query_scalar(
+        "SELECT attempts FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    let observations_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1")
+            .bind(exact.request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let (attempts_after, snapshot): (i64, String) = sqlx::query_as(
+        "SELECT attempts,semantic_snapshot_json FROM conversation_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NOT NULL",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(observations_after, observations_before);
+    assert_eq!(attempts_after, attempts_before + 1);
+    let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+    assert!(snapshot["request_only_session_v1"].is_object());
+}
+
+async fn semantic_atom_lock_retry_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    for statement in [
+        "CREATE TABLE semantic_atom_lock_probe (id integer)",
+        "CREATE SEQUENCE semantic_atom_lock_attempts",
+        "CREATE FUNCTION contend_on_first_semantic_atom() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('semantic_atom_lock_attempts') = 1 THEN
+                 LOCK TABLE semantic_atom_lock_probe IN ACCESS EXCLUSIVE MODE NOWAIT;
+             END IF;
+             RETURN NEW;
+         END $$",
+        "CREATE TRIGGER contend_on_first_semantic_atom BEFORE INSERT ON semantic_atoms
+         FOR EACH ROW EXECUTE FUNCTION contend_on_first_semantic_atom()",
+    ] {
+        sqlx::query(statement).execute(&db.pool).await.unwrap();
+    }
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE semantic_atom_lock_probe IN ACCESS SHARE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        db.project_exact_request_copy(&exact),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    blocker.rollback().await.unwrap();
+    let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM semantic_atom_lock_attempts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        attempts, 2,
+        "one rolled-back insert and one successful retry"
+    );
+    let observations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1")
+            .bind(exact.request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(observations, 1);
+    assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+}
+
+async fn completed_request_copy_contract(database_url: String) {
+    let archive_directory = tempfile::tempdir().unwrap();
+    let mut config = Config::for_test(database_url);
+    config.archive_backend = crate::config::ArchiveBackend::Filesystem;
+    config.archive_path = Some(archive_directory.path().to_string_lossy().into_owned());
+    let fixture = Fixture::new_with_config(
+        config,
+        true,
+        None,
+        None,
+        ArchiveBeforeTerminal::Pending,
+        true,
+    )
+    .await;
+    let db = &fixture.state.db;
+    let archive = &fixture.state.archive;
+    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    let body = prepare_exact_request_body(&fixture, &exact).await;
+    let owner = fixture.claim().await;
+    let prefix = db
+        .prepare_archived_body(
+            owner,
+            exact.request_id,
+            body.atoms,
+            &body.nodes,
+            &body.media,
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.archive_prepared_conversation(owner, exact.request_id, prefix)
+            .await
+            .unwrap()
+    );
+    let receipt: String = sqlx::query_scalar(
+        "SELECT semantic_snapshot_json FROM conversation_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NOT NULL",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(receipt.len(), 99);
+    let receipt_value: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+    assert_eq!(receipt_value.as_object().unwrap().len(), 1);
+    assert_eq!(
+        receipt_value["completed_snapshot_digest_v1"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let outbox_before: (i64, i64, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT projected_at,attempts,semantic_snapshot_json,lease_owner,
+             terminal_lease_owner FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let observation_before: (String, String, Option<String>, String, i64) = sqlx::query_as(
+        "SELECT id,cluster_id,leaf_node_hash,atom_hashes_json,created_at
+         FROM conversation_observations WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let staging_before: (String, i64, Option<i64>, Option<i64>, i64) = sqlx::query_as(
+        "SELECT state,updated_at,empty_observed_at,next_cleanup_at,cleanup_failures
+         FROM archive_staging_attempts WHERE attempt_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    let outbox_after: (i64, i64, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT projected_at,attempts,semantic_snapshot_json,lease_owner,
+             terminal_lease_owner FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let observation_after: (String, String, Option<String>, String, i64) = sqlx::query_as(
+        "SELECT id,cluster_id,leaf_node_hash,atom_hashes_json,created_at
+         FROM conversation_observations WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let staging_after: (String, i64, Option<i64>, Option<i64>, i64) = sqlx::query_as(
+        "SELECT state,updated_at,empty_observed_at,next_cleanup_at,cleanup_failures
+         FROM archive_staging_attempts WHERE attempt_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(outbox_after, outbox_before);
+    assert_eq!(observation_after, observation_before);
+    assert_eq!(staging_after, staging_before);
+
+    let leaf = observation_before.2.clone().unwrap();
+    let authority = archive
+        .semantic_archive_authority(exact.tenant_id, exact.request_id, &leaf)
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest_locator = authority.publication.manifest.object_locator.clone();
+    let encoded_atom: String = sqlx::query_scalar(
+        "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 ORDER BY content_hash LIMIT 1",
+    )
+    .bind(exact.tenant_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let atom =
+        serde_json::from_str::<crate::archive::ConversationBodyReference>(&encoded_atom).unwrap();
+    let atom_locator = atom.conversation_body_v1.object_locator;
+
+    let mut digest_receipt = receipt_value.clone();
+    let original_digest = digest_receipt["completed_snapshot_digest_v1"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut changed = original_digest.into_bytes();
+    changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
+    digest_receipt["completed_snapshot_digest_v1"] =
+        serde_json::Value::String(String::from_utf8(changed).unwrap());
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2",
+    )
+    .bind(digest_receipt.to_string())
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(!db.request_copy_projection_matches(&exact).await.unwrap());
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2",
+    )
+    .bind(&receipt)
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut extra_receipt = receipt_value.clone();
+    extra_receipt["unexpected"] = serde_json::json!(true);
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2",
+    )
+    .bind(extra_receipt.to_string())
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(!db.request_copy_projection_matches(&exact).await.unwrap());
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1 WHERE request_id=$2",
+    )
+    .bind(&receipt)
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    sqlx::query("UPDATE conversation_observations SET leaf_node_hash=$1 WHERE request_id=$2")
+        .bind("0".repeat(64))
+        .bind(exact.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.request_copy_projection_matches(&exact).await.unwrap());
+    sqlx::query("UPDATE conversation_observations SET leaf_node_hash=$1 WHERE request_id=$2")
+        .bind(&leaf)
+        .bind(exact.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    for locator in [manifest_locator, atom_locator] {
+        let path = archive_directory.path().join(&locator);
+        let original = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"tampered archive object").unwrap();
+        assert!(!db.request_copy_projection_matches(&exact).await.unwrap());
+        std::fs::write(&path, original).unwrap();
+        assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn postgres_interrupted_request_copy_reuses_verified_prefix() {
+    run_postgres(
+        Some("interrupted request prefix regression requires PostgreSQL"),
+        interrupted_request_prefix_contract,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_request_copy_retries_semantic_atom_lock_conflict() {
+    run_postgres(
+        Some("semantic atom lock retry regression requires PostgreSQL"),
+        semantic_atom_lock_retry_contract,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn completed_request_copy_receipt_is_readable_without_reprocessing() {
+    run_sqlite(completed_request_copy_contract).await;
+    run_postgres(
+        Some("completed request copy regression requires PostgreSQL"),
+        completed_request_copy_contract,
+    )
+    .await;
+}
