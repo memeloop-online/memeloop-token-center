@@ -17,6 +17,18 @@ pub(crate) struct ProxyRequestOwner {
     pub(crate) token: Uuid,
 }
 
+impl ProxyRequestOwner {
+    pub(super) fn new(request: &NewRequest) -> Self {
+        Self {
+            request_id: request.request_id,
+            tenant_id: request.tenant_id,
+            key_id: request.key_id,
+            reservation_id: request.reservation_id,
+            token: Uuid::now_v7(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RenewalStatus {
     Active,
@@ -262,20 +274,11 @@ impl Database {
         request: &NewRequest,
         created_at: i64,
         defer_started: bool,
-        upstream_model: Option<&str>,
-        key: &AuthenticatedKey,
     ) -> Result<ProxyRequestOwner, AppError> {
         // Only the transaction that created this exact request may initialize
         // its owner. No acquisition retry may take over an existing request.
-        let thin_started = defer_started && matches!(self.backend, DatabaseBackend::PostgreSql);
-        let owner = ProxyRequestOwner {
-            request_id: request.request_id,
-            tenant_id: request.tenant_id,
-            key_id: request.key_id,
-            reservation_id: request.reservation_id,
-            token: Uuid::now_v7(),
-        };
-        let marker = if defer_started && !thin_started {
+        let owner = ProxyRequestOwner::new(request);
+        let marker = if defer_started {
             ",started_event_pending=1"
         } else {
             ""
@@ -296,10 +299,6 @@ impl Database {
             .await?;
         if updated.rows_affected() != 1 {
             return Err(AppError::Conflict("new request ownership changed".into()));
-        }
-        if thin_started {
-            super::started_duty::enqueue_proxy(tx, request, created_at, upstream_model, key)
-                .await?;
         }
         Ok(owner)
     }

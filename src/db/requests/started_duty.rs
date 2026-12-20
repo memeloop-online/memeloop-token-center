@@ -29,7 +29,8 @@ pub(super) async fn enqueue(
     request: &NewRequest,
     created_at: i64,
 ) -> Result<(), AppError> {
-    let legacy = mark_legacy(tx, request, created_at).await?;
+    let legacy = legacy_writers_active(tx).await?;
+    mark_legacy(tx, request, created_at, legacy).await?;
     insert_frozen(tx, request, created_at, legacy).await
 }
 
@@ -39,8 +40,9 @@ pub(super) async fn enqueue_proxy(
     created_at: i64,
     upstream_model: Option<&str>,
     key: &AuthenticatedKey,
+    legacy: bool,
 ) -> Result<(), AppError> {
-    let legacy = mark_legacy(tx, request, created_at).await?;
+    mark_legacy(tx, request, created_at, legacy).await?;
     let draft = frozen_draft(request, created_at);
     let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
     let mut credential = None;
@@ -85,22 +87,23 @@ pub(super) async fn enqueue_proxy(
 
 // Retirement is one-way. Only writers that can still create a legacy marker
 // need to synchronize with the handoff. Re-read under the lock if it races us.
-async fn legacy_writers_active(tx: &mut Transaction<'_, Any>) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+pub(super) const LEGACY_WRITERS_SQL: &str =
         "SELECT CASE WHEN legacy_writers_active THEN
             (SELECT legacy_writers_active FROM request_started_duty_receipt WHERE singleton=1 FOR SHARE)
-            ELSE false END FROM request_started_duty_receipt WHERE singleton=1",
-    )
-    .fetch_one(&mut **tx)
-    .await
+            ELSE false END FROM request_started_duty_receipt WHERE singleton=1";
+
+async fn legacy_writers_active(tx: &mut Transaction<'_, Any>) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(LEGACY_WRITERS_SQL)
+        .fetch_one(&mut **tx)
+        .await
 }
 
 async fn mark_legacy(
     tx: &mut Transaction<'_, Any>,
     request: &NewRequest,
     created_at: i64,
-) -> Result<bool, AppError> {
-    let legacy = legacy_writers_active(tx).await?;
+    legacy: bool,
+) -> Result<(), AppError> {
     if legacy {
         let changed=sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND reservation_id=$5")
             .bind(request.request_id.to_string()).bind(created_at).bind(request.tenant_id.to_string())
@@ -111,7 +114,7 @@ async fn mark_legacy(
             ));
         }
     }
-    Ok(legacy)
+    Ok(())
 }
 
 async fn insert_frozen(
