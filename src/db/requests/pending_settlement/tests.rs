@@ -260,7 +260,10 @@ async fn operational_recovery_cursor_survives_unknown_updates_and_bounds_each_pa
             .unwrap();
     }
 
-    let mut scan = PendingProxySettlementRecoveryScan::default();
+    let mut scan = PendingProxySettlementRecoveryScan {
+        after: None,
+        upper: Some(1_000),
+    };
     let first = f
         .database
         .pending_proxy_settlement_operational_recovery_page(1, &mut scan)
@@ -269,7 +272,6 @@ async fn operational_recovery_cursor_survives_unknown_updates_and_bounds_each_pa
     assert_eq!((first.scanned, first.candidates.len()), (1, 1));
     assert_eq!(first.candidates[0].claim.request_id, claims[0].request_id);
 
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     f.database
         .mark_pending_proxy_settlement_unknown(&claims[0])
         .await

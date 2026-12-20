@@ -273,36 +273,54 @@ async fn confirmed_non_execution_requires_explicit_transport_evidence_for_zero_s
 }
 
 #[tokio::test]
-async fn non_authoritative_499_remains_pending_with_reserved_capacity() {
-    let fixture = Fixture::new().await;
-    let snapshot = fixture.snapshot(
-        499,
-        Some("client_cancelled"),
-        Some(crate::model::RequestTerminalCause::ClientDisconnected),
-        crate::model::RequestUsageBasis::NotObserved,
-        TokenUsage::default(),
-        false,
-    );
-    fixture.record_operational(&snapshot).await;
-    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+async fn non_authoritative_unobserved_terminals_remain_pending_with_reserved_capacity() {
+    for (status, error, cause) in [
+        (
+            499,
+            "client_cancelled",
+            crate::model::RequestTerminalCause::ClientDisconnected,
+        ),
+        (
+            402,
+            "http_402",
+            crate::model::RequestTerminalCause::UpstreamHttpStatus,
+        ),
+        (
+            502,
+            "upstream_stream_read_error",
+            crate::model::RequestTerminalCause::StreamReadError,
+        ),
+    ] {
+        let fixture = Fixture::new().await;
+        let snapshot = fixture.snapshot(
+            status,
+            Some(error),
+            Some(cause),
+            crate::model::RequestUsageBasis::NotObserved,
+            TokenUsage::default(),
+            false,
+        );
+        fixture.record_operational(&snapshot).await;
+        fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
 
-    let (report, _) = fixture.recover_page().await;
-    assert_eq!((report.scanned, report.awaiting_evidence), (1, 1));
-    let financial = fixture.financial().await;
-    assert_eq!(financial.0, "pending");
-    assert_eq!(
-        financial.1.as_deref(),
-        Some("authoritative_usage_unavailable")
-    );
-    assert_eq!(financial.2, "reserved");
-    assert_eq!(financial.3, None);
-    assert_eq!((financial.4, financial.5), (0, 1));
-    assert!(fixture.completed_at().await.is_none());
+        let (report, _) = fixture.recover_page().await;
+        assert_eq!((report.scanned, report.awaiting_evidence), (1, 1));
+        let financial = fixture.financial().await;
+        assert_eq!(financial.0, "pending");
+        assert_eq!(
+            financial.1.as_deref(),
+            Some("authoritative_usage_unavailable")
+        );
+        assert_eq!(financial.2, "reserved");
+        assert_eq!(financial.3, None);
+        assert_eq!((financial.4, financial.5), (0, 1));
+        assert!(fixture.completed_at().await.is_none());
 
-    let (repeat, _) = fixture.recover_page().await;
-    assert_eq!(repeat.awaiting_evidence, 1);
-    let after = fixture.financial().await;
-    assert_eq!((after.4, after.5), (0, 1));
+        let (repeat, _) = fixture.recover_page().await;
+        assert_eq!(repeat.awaiting_evidence, 1);
+        let after = fixture.financial().await;
+        assert_eq!((after.4, after.5), (0, 1));
+    }
 }
 
 #[tokio::test]
