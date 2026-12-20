@@ -190,7 +190,11 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
         {
             return;
         }
-        inbox.active = None;
+        // Cancellation and early errors can exit dispatch after response.created.
+        // Keep only the failed acknowledgement, never the upstream sender.
+        if let Some(active) = inbox.active.take() {
+            inbox.completed = active.binding.control.map(|rule| (active.id, rule, false));
+        }
     }
 }
 
@@ -432,11 +436,9 @@ async fn dispatch(
         };
         acknowledge(writer, &rule, &id, accepted).await?;
     }
-    let delivered = inbox.active.take();
-    // Only a committed continuation may acknowledge a late interrupt.
-    inbox.completed = turn
-        .commit()
-        .map(|(id, rule)| (id, rule, true))
-        .or_else(|| delivered.and_then(|active| Some((active.id, active.binding.control?, false))));
+    inbox.completed = turn.commit().map(|(id, rule)| (id, rule, true));
+    if inbox.completed.is_some() {
+        inbox.active = None;
+    }
     Ok(())
 }

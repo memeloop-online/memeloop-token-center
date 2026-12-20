@@ -650,6 +650,8 @@ async fn websocket_interrupt_is_scoped_to_the_created_response_and_drains_late_a
 #[tokio::test]
 async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
     let fixture = codex_route_fixture("websocket-controls").await;
+    #[cfg(feature = "experimental-plugin-revisions")]
+    let (fixture, _) = super::codex_forward::bind(fixture).await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
     let peer = tokio::spawn(async move {
@@ -799,6 +801,24 @@ async fn websocket_warmup_transparent_control_and_cancel_do_not_replay() {
         assert_eq!(event["error"]["code"], code, "{event}");
     }
     drop(pressure);
+    #[cfg(feature = "experimental-plugin-revisions")]
+    for id in ["resp-cancel", "resp-usage-contract"] {
+        let interrupt =
+            json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"});
+        client
+            .send(Message::Text(interrupt.to_string().into()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.into_data()).unwrap(),
+            json!({"type":"response.interrupt.failed","response_id":id})
+        );
+    }
     tokio::time::timeout(Duration::from_secs(10), peer)
         .await
         .unwrap()
