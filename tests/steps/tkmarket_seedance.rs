@@ -236,11 +236,35 @@ async fn read_job(world: &TokenCenterWorld, job_id: Uuid) -> Value {
 #[then(expr = "the tkmarket job retains {string} usage and one independent customer settlement")]
 async fn settled(world: &mut TokenCenterWorld, terminal: String) {
     let job_id = world.generation_job_id.unwrap();
+    let unknown_ack_pool = if terminal == "unknown-ack" {
+        Some(
+            AnyPool::connect(&world.state.as_ref().unwrap().config.database_url)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let mut unknown_ack_released = false;
     let mut value = Value::Null;
     for _ in 0..160 {
         value = read_job(world, job_id).await;
+        unknown_ack_released = if terminal == "unknown-ack"
+            && value["error_code"] == "shutdown_delivery_unknown"
+        {
+            let released: i64 = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM generation_jobs WHERE id = $1 AND lease_owner IS NULL AND lease_expires_at IS NULL",
+            )
+            .bind(job_id.to_string())
+            .fetch_one(unknown_ack_pool.as_ref().unwrap())
+            .await
+            .unwrap();
+            released == 1
+        } else {
+            false
+        };
         if matches!(value["status"].as_str(), Some("succeeded" | "failed"))
-            || (terminal == "unknown-ack" && value["error_code"].is_string())
+            || unknown_ack_released
             // Submission can briefly report unknown delivery before the POST
             // returns. A wrong task ID is observed only when polling that job.
             || (terminal == "wrong-task"
@@ -346,17 +370,16 @@ async fn settled(world: &mut TokenCenterWorld, terminal: String) {
             assert_eq!(response.bytes().await.unwrap(), b"mtc-video".as_slice());
         }
     }
-    stop_test_worker(world).await;
     if terminal == "unknown-ack" {
-        // The worker records unknown delivery before releasing its lease. The
-        // release updates updated_at, so compare replay to the quiescent row.
+        assert!(
+            unknown_ack_released,
+            "unknown ACK job did not release its lease within the polling window"
+        );
+        value = read_job(world, job_id).await;
         assert_eq!(value["error_code"], "shutdown_delivery_unknown");
-        let released = read_job(world, job_id).await;
-        assert!(released["updated_at"].as_i64().unwrap() >= value["updated_at"].as_i64().unwrap());
-        value["updated_at"] = released["updated_at"].clone();
-        assert_eq!(released, value);
-        value = released;
+        unknown_ack_pool.unwrap().close().await;
     }
+    stop_test_worker(world).await;
     // Exercise the database's terminal replay path with exactly the delivered
     // metadata, then reject a different usage count. Neither can debit twice.
     if success {
