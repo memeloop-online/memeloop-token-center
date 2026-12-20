@@ -1333,10 +1333,11 @@ async fn route_parsed_request(
     }
     // Native plans can share the normalized tree while waiting for admission.
     let request_json = std::sync::Arc::new(request_json);
+    let app_state: &AppState = state;
     let mut strategy_candidates =
-        crate::group_routing::candidate_snapshot_if_enabled(state, &candidates);
+        crate::group_routing::candidate_snapshot_if_enabled(app_state, &candidates);
     let request_context = ProxyRequestContext {
-        state,
+        state: app_state,
         key: &key,
         model: &model,
         protocol,
@@ -1373,12 +1374,12 @@ async fn route_parsed_request(
         // change account transport settings, never replenish the request budget.
         let attempt_budget = routing::RequestAttemptBudget::from_primary(primary, request_id)?;
         let route_preparation_recovery_wait_deadline =
-            attempt_budget.recovery_wait_deadline(state.config.upstream_health);
+            attempt_budget.recovery_wait_deadline(app_state.config.upstream_health);
         if let Some(mut candidates) = strategy_candidates {
             let strategy =
                 proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
             Box::pin(crate::group_routing::prepare(
-                state,
+                app_state,
                 key.tenant_id,
                 selection_seed,
                 request_id,
@@ -1395,13 +1396,13 @@ async fn route_parsed_request(
             ))
             .await?;
             strategy.finish("completed", None, None);
-            if state.group_routing.is_some() {
+            if app_state.group_routing.is_some() {
                 // Release the previous plan before building its replacement.
                 drop(route_plan);
                 route_plan = Box::pin(prepare_authorized_proxy_routes(
                     AuthorizedProxyRoutesInput {
                         request: ProxyRequestContext {
-                            state,
+                            state: app_state,
                             key: &key,
                             model: &model,
                             protocol,
@@ -1422,12 +1423,11 @@ async fn route_parsed_request(
         Ok::<_, AppError>((route_plan, attempt_budget))
     });
     let prefetch_key = shared_upstream_model.clone();
-    let price_state: &AppState = state;
     let price_currency = key.currency.clone();
     let price_lookup = prefetch_key.clone().map(|model| {
         Box::pin(async move {
             load_model_price_for_admission(
-                price_state,
+                app_state,
                 &model,
                 &price_currency,
                 false,
@@ -1437,33 +1437,30 @@ async fn route_parsed_request(
             .map(|(price, _)| price)
         })
     });
-    let (mut route_plan, attempt_budget, prefetched_price) =
-        if let Some(price_lookup) = price_lookup {
-            match futures_util::future::select(route_planning, price_lookup).await {
-                futures_util::future::Either::Left((route_plan, price_lookup)) => {
-                    let (route_plan, attempt_budget) = route_plan?;
-                    let price = if prefetch_key
-                        .as_ref()
-                        .is_some_and(|model| model == &route_plan.primary_route().upstream_model)
-                    {
-                        Some(price_lookup.await)
-                    } else {
-                        None
-                    };
-                    (route_plan, attempt_budget, price)
-                }
-                futures_util::future::Either::Right((price, route_planning)) => {
-                    let (route_plan, attempt_budget) = route_planning.await?;
-                    (route_plan, attempt_budget, Some(price))
-                }
+    let (route_plan, attempt_budget, prefetched_price) = if let Some(price_lookup) = price_lookup {
+        match futures_util::future::select(route_planning, price_lookup).await {
+            futures_util::future::Either::Left((route_plan, price_lookup)) => {
+                let (route_plan, attempt_budget) = route_plan?;
+                let price = if prefetch_key
+                    .as_ref()
+                    .is_some_and(|model| model == &route_plan.primary_route().upstream_model)
+                {
+                    Some(price_lookup.await)
+                } else {
+                    None
+                };
+                (route_plan, attempt_budget, price)
             }
-        } else {
-            let (route_plan, attempt_budget) = route_planning.await?;
-            (route_plan, attempt_budget, None)
-        };
+            futures_util::future::Either::Right((price, route_planning)) => {
+                let (route_plan, attempt_budget) = route_planning.await?;
+                (route_plan, attempt_budget, Some(price))
+            }
+        }
+    } else {
+        let (route_plan, attempt_budget) = route_planning.await?;
+        (route_plan, attempt_budget, None)
+    };
     let primary = route_plan.primary_route();
-    let route_preparation_recovery_wait_deadline =
-        attempt_budget.recovery_wait_deadline(state.config.upstream_health);
     let upstream_account_id = Some(primary.account_id);
     let model_route_id = Some(primary.route_id);
     let dispatch_permit = if route_plan.primary.is_codex() {
