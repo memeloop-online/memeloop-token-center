@@ -1,22 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import test from 'node:test';
-import { chromium } from 'playwright';
-import { createServer } from 'vite';
+import type { Browser } from 'playwright';
 
 declare global { interface Window { timeFixture: { epoch: number; reads: () => number; chartLabels: () => string[] | undefined; chartTooltip: () => string | undefined; todayQuery: () => string | undefined } } }
-test('UTC bucket epochs display in the browser zone while local day queries keep their real boundaries', { timeout: 30000 }, async context => {
- const executablePath=process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH??chromium.executablePath();
- if(!existsSync(executablePath)){if(process.env.MTC_REQUIRE_BROWSER==='1')throw new Error('Chromium required');return context.skip('Chromium required');}
- const server=await createServer({root:fileURLToPath(new URL('..',import.meta.url)),configFile:false,logLevel:'silent',server:{host:'127.0.0.1',port:0}});await server.listen();
- const address=server.httpServer!.address();assert.ok(address&&typeof address!=='string');
- const browser=await chromium.launch({executablePath,headless:true});
- try{
-  for(const timezoneId of ['Asia/Shanghai','UTC']){
+export async function checkAnalyticsTimezone(browser: Browser, origin: string, timezoneId: string) {
    const page=await browser.newPage({timezoneId,locale:'zh-CN'});
+   try {
    await page.addInitScript(()=>localStorage.setItem('mtc-locale','zh-CN'));
-   await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/analytics-timezone.html`);
+   await page.goto(`${origin}/e2e/fixtures/analytics-timezone.html`);
    await page.waitForFunction(()=>Boolean(window.timeFixture?.chartLabels()?.length));
    const hour=timezoneId==='Asia/Shanghai'?'23:00':'15:00';
    const nextHour=timezoneId==='Asia/Shanghai'?'00:00':'16:00';
@@ -65,7 +55,7 @@ test('UTC bucket epochs display in the browser zone while local day queries keep
    assert.equal(await page.evaluate(()=>window.timeFixture.reads()),reads+1,'returning to the overview reuses the cached sections');
    const range=await page.evaluate(()=>{const params=new URLSearchParams(window.timeFixture.todayQuery());const start=Number(params.get('from_created_at'));const local=new Date(start);return {hour:local.getHours(),minute:local.getMinutes(),epoch:window.timeFixture.epoch};});
    assert.equal(range.hour,0);assert.equal(range.minute,0);assert.equal(range.epoch,497103*3600000);
-   await page.close();
-  }
- }finally{await browser.close();await server.close();}
-});
+   } finally {
+     await page.close();
+   }
+}
