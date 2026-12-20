@@ -8,9 +8,6 @@ use std::collections::BTreeSet;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestSessionReceipt {
-    // completed_receipt retains this object but compacts the outer snapshot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    retained_prefix_json_v1: Option<String>,
     prior_snapshot_sha256: String,
     response_gap: String,
     leaf: String,
@@ -48,9 +45,16 @@ struct VerifiedRequestPrefix {
     atom_count: usize,
 }
 
+enum PrefixPlan {
+    Reuse(Box<RetainedRequestCopy>),
+    Rebuild,
+    RebuildBound(String),
+    Reject,
+}
+
 enum ClaimedPrefix<'a> {
-    Rebuilt(&'a ConversationSemanticSnapshot, Option<&'a str>),
-    Retained(&'a str),
+    Rebuilt(&'a ConversationSemanticSnapshot),
+    Bound(&'a str),
 }
 
 impl RequestSessionReceipt {
@@ -209,51 +213,52 @@ impl Database {
         if self.request_copy_projection_matches(copy).await? {
             return Ok(true);
         }
-        let mut legacy = None;
-        if let Some(retained) = self
-            .retained_request_copy(copy, &review, gap, &mut legacy)
-            .await?
-        {
-            let Some((owner, claimed_hash)) = self
-                .claim_request_copy_projection(
-                    copy,
-                    &review,
-                    unix_millis(),
-                    ClaimedPrefix::Retained(&retained.prefix_sha256),
-                )
-                .await?
-            else {
-                return self.request_copy_projection_matches(copy).await;
-            };
-            let RetainedRequestCopy {
-                snapshot,
-                encoded,
-                stored_prefix,
-                ..
-            } = retained;
-            let archive_write = Box::pin(self.archive_claimed_conversation(
-                owner,
-                copy.request_id,
-                Some(ExactSecondaryWrite {
-                    source: ReviewedSource::Request(copy, &claimed_hash),
+        let bound = match self.retained_request_copy(copy, &review, gap).await? {
+            PrefixPlan::RebuildBound(hash) => Some(hash),
+            PrefixPlan::Rebuild => None,
+            PrefixPlan::Reject => return Ok(false),
+            PrefixPlan::Reuse(retained) => {
+                let Some((owner, claimed_hash)) = self
+                    .claim_request_copy_projection(
+                        copy,
+                        &review,
+                        unix_millis(),
+                        ClaimedPrefix::Bound(&retained.prefix_sha256),
+                    )
+                    .await?
+                else {
+                    return self.request_copy_projection_matches(copy).await;
+                };
+                let RetainedRequestCopy {
+                    snapshot,
+                    encoded,
                     stored_prefix,
-                    snapshot: &snapshot,
-                    encoded: &encoded,
-                }),
-                None,
-            ));
-            let result = self
-                .drive_session_body_archive_with_heartbeat_at_interval(
+                    ..
+                } = *retained;
+                let archive_write = Box::pin(self.archive_claimed_conversation(
                     owner,
                     copy.request_id,
-                    interval,
-                    archive_write,
-                )
-                .await;
-            return self
-                .finish_exact_request_copy_projection(copy, owner, result)
-                .await;
-        }
+                    Some(ExactSecondaryWrite {
+                        source: ReviewedSource::Request(copy, &claimed_hash),
+                        stored_prefix,
+                        snapshot: &snapshot,
+                        encoded: &encoded,
+                    }),
+                    None,
+                ));
+                let result = self
+                    .drive_session_body_archive_with_heartbeat_at_interval(
+                        owner,
+                        copy.request_id,
+                        interval,
+                        archive_write,
+                    )
+                    .await;
+                return self
+                    .finish_exact_request_copy_projection(copy, owner, result)
+                    .await;
+            }
+        };
         let archive = self.body_archive()?;
         let (tenant, hints, successful) = self.conversation_object_context(copy.request_id).await?;
         if tenant != copy.tenant_id || !successful {
@@ -279,7 +284,6 @@ impl Database {
             return Ok(false);
         };
         let receipt = RequestSessionReceipt {
-            retained_prefix_json_v1: legacy,
             prior_snapshot_sha256: review.semantic_snapshot_sha256.to_owned(),
             response_gap: gap.clone(),
             leaf,
@@ -301,7 +305,9 @@ impl Database {
                 copy,
                 &review,
                 now,
-                ClaimedPrefix::Rebuilt(&snapshot, receipt.retained_prefix_json_v1.as_deref()),
+                bound
+                    .as_deref()
+                    .map_or(ClaimedPrefix::Rebuilt(&snapshot), ClaimedPrefix::Bound),
             )
             .await?
         else {
@@ -357,8 +363,7 @@ impl Database {
         copy: &ExactRequestArchiveCopy,
         review: &ReviewedTerminalBody<'_>,
         gap: &str,
-        legacy: &mut Option<String>,
-    ) -> Result<Option<RetainedRequestCopy>, AppError> {
+    ) -> Result<PrefixPlan, AppError> {
         let previous = sqlx::query_scalar::<_, Option<String>>(
             "SELECT semantic_snapshot_json FROM conversation_projection_outbox
              WHERE request_id=$1 AND projected_at IS NULL AND semantic_payload_snapshot_json IS NULL
@@ -371,12 +376,12 @@ impl Database {
         .await?
         .flatten();
         let Some(previous) = previous else {
-            return Ok(None);
+            return Ok(PrefixPlan::Rebuild);
         };
         let empty = serde_json::to_string(&archived_session_snapshot(&[], &[]))
             .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
         if previous == empty || previous == "{}" {
-            return Ok(None);
+            return Ok(PrefixPlan::Rebuild);
         }
         use sha2::{Digest, Sha256};
         let claimed_hash = format!("{:x}", Sha256::digest(previous.as_bytes()));
@@ -384,48 +389,129 @@ impl Database {
         if claimed_hash != review.semantic_snapshot_sha256
             && empty_hash != review.semantic_snapshot_sha256
         {
-            return Ok(None);
+            return Ok(PrefixPlan::Reject);
         }
         let Some(snapshot) = retained_prefix_snapshot(&previous) else {
-            return Ok(None);
+            return Ok(PrefixPlan::Reject);
         };
         let leaf = snapshot.leaf.as_deref().unwrap_or_default();
         let Some(verified) = self
             .readable_request_prefix(copy, leaf, Some(&snapshot))
             .await?
         else {
-            return Ok(None);
+            // A snapshot can precede the first SQL insert. Only an identical
+            // rebuild can fill it; never reuse conflicting persisted atoms.
+            if sqlx::query(
+                "SELECT node_hash FROM context_nodes WHERE tenant_id=$1 AND node_hash=$2",
+            )
+            .bind(copy.tenant_id.to_string())
+            .bind(leaf)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_none()
+            {
+                return Ok(PrefixPlan::Rebuild);
+            }
+            return Ok(PrefixPlan::Reject);
         };
-        if verified.legacy {
-            *legacy = Some(previous);
-        }
         let archive = self.body_archive()?;
         let Some(authority) = archive
             .semantic_archive_authority(copy.tenant_id, copy.request_id, leaf)
             .await?
         else {
-            return Ok(None);
+            if !verified.legacy {
+                return Ok(PrefixPlan::Rebuild);
+            }
+            // A valid tenant graph is not a request binding. An empty review
+            // only authorizes a different graph after replaying this exact CAS
+            // request with the historical (pre media-substitution) serializer.
+            if claimed_hash != review.semantic_snapshot_sha256
+                && !self
+                    .legacy_request_matches(copy, &snapshot, &verified)
+                    .await?
+            {
+                return Ok(PrefixPlan::Reject);
+            }
+            return Ok(PrefixPlan::RebuildBound(claimed_hash));
         };
         let receipt = RequestSessionReceipt {
-            retained_prefix_json_v1: None,
             prior_snapshot_sha256: review.semantic_snapshot_sha256.to_owned(),
             response_gap: gap.to_owned(),
             leaf: leaf.to_owned(),
             publication: authority.publication,
         };
         if !self.request_session_readable(copy, &receipt).await? {
-            return Ok(None);
+            return Ok(PrefixPlan::Rebuild);
         }
         let mut encoded = serde_json::to_value(&snapshot)
             .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
         encoded["request_only_session_v1"] = serde_json::to_value(&receipt)
             .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
-        Ok(Some(RetainedRequestCopy {
+        Ok(PrefixPlan::Reuse(Box::new(RetainedRequestCopy {
             snapshot,
             encoded: encoded.to_string(),
             stored_prefix: verified.stored_prefix,
             prefix_sha256: claimed_hash,
-        }))
+        })))
+    }
+
+    async fn legacy_request_matches(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        snapshot: &ConversationSemanticSnapshot,
+        verified: &VerifiedRequestPrefix,
+    ) -> Result<bool, AppError> {
+        let archive = self.body_archive()?;
+        let (raw, _) = archive
+            .read_tenant_text_range(copy.tenant_id, &copy.request, 0..copy.request.size_bytes)
+            .await?;
+        let Ok(document) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(false);
+        };
+        drop(raw);
+        let mut body = crate::conversation::SessionBody::from_request_document(document);
+        if body.turns.len() != verified.atom_count {
+            return Ok(false);
+        }
+        let hashes = verified
+            .stored_prefix
+            .hashes(snapshot.leaf.as_deref(), Some(verified.atom_count))?;
+        // Media placement is part of the old turn identity. Authenticate the
+        // historical locator against bytes decoded from this request, never
+        // against a digest supplied only by the retained graph.
+        for (turn, part, bytes) in body.take_media_bytes() {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let size = bytes.len() as u64;
+            let locator: Option<String> = sqlx::query_scalar(
+                "SELECT object_locator FROM conversation_media_parts
+                 WHERE tenant_id=$1 AND turn_id=$2 AND part_index=$3
+                   AND content_blake3=$4 AND byte_length=$5",
+            )
+            .bind(copy.tenant_id.to_string())
+            .bind(&hashes[turn])
+            .bind(i64::from(body.turns[turn].parts[part].part_index))
+            .bind(&digest)
+            .bind(size as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(object_locator) = locator {
+                let object = crate::archive::CasArchiveObject {
+                    object_locator,
+                    blake3_digest: digest,
+                    size_bytes: size,
+                };
+                archive
+                    .verify_tenant_content(copy.tenant_id, &object)
+                    .await?;
+                body.set_media_locator(turn, part, object.object_locator);
+            }
+        }
+        let (atoms, nodes, _) = body.into_archive_parts();
+        Ok(archived_session_snapshot(&atoms, &nodes) == *snapshot
+            && atoms
+                .iter()
+                .map(|atom| &atom.content_hash)
+                .eq(hashes.iter()))
     }
 
     async fn claim_request_copy_projection(
@@ -459,17 +545,14 @@ impl Database {
         let empty_hash = format!("{:x}", Sha256::digest(empty.as_bytes()));
         let manifest_hash = review.semantic_snapshot_sha256;
         let accepted = match prefix {
-            ClaimedPrefix::Retained(expected) => {
+            ClaimedPrefix::Bound(expected) => {
                 claimed_hash == expected
                     && previous != empty
                     && previous != "{}"
                     && (claimed_hash == manifest_hash || empty_hash == manifest_hash)
             }
-            ClaimedPrefix::Rebuilt(snapshot, legacy) => {
-                if let Some(verified) = legacy {
-                    previous == verified
-                        && (claimed_hash == manifest_hash || empty_hash == manifest_hash)
-                } else if previous == empty || previous == "{}" {
+            ClaimedPrefix::Rebuilt(snapshot) => {
+                if previous == empty || previous == "{}" {
                     claimed_hash == manifest_hash
                 } else {
                     (claimed_hash == manifest_hash || empty_hash == manifest_hash)
