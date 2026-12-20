@@ -462,6 +462,9 @@ pub(super) fn prepare_with_rules(
 
     object.insert("model".to_owned(), Value::String(upstream_model.to_owned()));
     object.insert("stream".to_owned(), Value::Bool(true));
+    if let Some(rules) = rules {
+        rules.prepare_replay(object);
+    }
     if let Some(turn) = crate::api::responses_ws::current() {
         turn.apply_wire_fields(object)?;
         return Ok(PreparedCodexRequest {
@@ -498,8 +501,9 @@ pub(super) fn prepare_with_rules(
             ));
         }
     }
-    if let Some(crate::plugin::provider_forward::RequestRules::OmitResponseOptions { fields }) =
-        rules
+    if let Some(crate::plugin::provider_forward::RequestRules::OmitResponseOptions {
+        fields, ..
+    }) = rules
     {
         // Privacy and continuation boundaries cannot be relaxed by a package.
         for field in [
@@ -2458,9 +2462,16 @@ mod tests {
 
     #[test]
     fn signed_omissions_preserve_host_privacy_and_reservations() {
-        let mut body = json!({"input":"hi","temperature":0.5,"top_p":1,"metadata":{},"user":"user","previous_response_id":"a","store":true});
+        let mut body = json!({
+            "input":[
+                {"type":"reasoning","id":"r","content":[{"type":"reasoning_text","text":"prior"}],"summary":[],"encrypted_content":"opaque"},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}
+            ],
+            "temperature":0.5,"top_p":1,"metadata":{},"user":"user","previous_response_id":"a","store":true
+        });
         let rules = crate::plugin::provider_forward::RequestRules::OmitResponseOptions {
             fields: vec!["temperature".into()],
+            omit_reasoning_content: true,
         };
         let plan = prepare_with_rules(
             &mut body,
@@ -2474,6 +2485,11 @@ mod tests {
         assert_eq!(plan.output_token_ceiling, 65536);
         assert_eq!(body["store"], false);
         assert_eq!(body["top_p"], 1);
+        assert_eq!(
+            body["input"][0],
+            json!({"type":"reasoning","id":"r","summary":[],"encrypted_content":"opaque"})
+        );
+        assert_eq!(body["input"][1]["content"][0]["text"], "hi");
         for field in ["temperature", "metadata", "user", "previous_response_id"] {
             assert!(body.get(field).is_none());
         }

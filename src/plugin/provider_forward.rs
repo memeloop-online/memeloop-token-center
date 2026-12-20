@@ -84,6 +84,8 @@ impl QuotaWindows {
 pub(crate) enum RequestRules {
     OmitResponseOptions {
         fields: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_reasoning_content: bool,
     },
     RepairChatHistory {
         infer_unique_tool_id: bool,
@@ -93,9 +95,26 @@ pub(crate) enum RequestRules {
 }
 
 impl RequestRules {
+    pub(crate) fn prepare_replay(&self, body: &mut serde_json::Map<String, Value>) {
+        if let Self::OmitResponseOptions {
+            omit_reasoning_content: true,
+            ..
+        } = self
+            && let Some(Value::Array(items)) = body.get_mut("input")
+        {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                if item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && matches!(item.get("content"), Some(Value::Array(parts)) if !parts.is_empty())
+                {
+                    item.remove("content");
+                }
+            }
+        }
+    }
+
     fn validate(&self, provider: &str) -> Result<(), AppError> {
         match self {
-            Self::OmitResponseOptions { fields }
+            Self::OmitResponseOptions { fields, .. }
                 if provider == crate::oauth::codex_device::PROVIDER_DRIVER
                     && !fields.is_empty()
                     && fields.iter().enumerate().all(|(i, key)| {
