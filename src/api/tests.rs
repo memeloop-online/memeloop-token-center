@@ -735,6 +735,10 @@ async fn upstream_rate_limit_status_is_preserved_but_its_body_is_sanitized() {
         )
         .await
         .unwrap();
+    // Keep both lanes behind the response handoff so the lifecycle permit
+    // attaches before either writer can acknowledge the receipt.
+    let writer = state.pending_terminals.hold_writer_for_test().await;
+    let operational = state.pending_terminals.hold_operational_for_test().await;
     let response = router_for_role(state.clone(), RuntimeRole::Gateway)
         .oneshot(
             Request::post("/v1/chat/completions")
@@ -759,25 +763,27 @@ async fn upstream_rate_limit_status_is_preserved_but_its_body_is_sanitized() {
     assert!(body.contains("must-not-reach-client"));
     assert!(body.contains("provider-sensitive-token"));
 
-    let requests = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let requests = state.db.list_requests(issued.key_id, 10).await.unwrap();
-            if requests.len() == 1
-                && requests[0]
-                    .operational_terminal
-                    .as_ref()
-                    .is_some_and(|terminal| {
-                        terminal.financial_state == crate::model::RequestFinancialState::Unknown
-                    })
-            {
-                break requests;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    // With settlement blocked, only the operational write followed by the
+    // unknown annotation can release this request's lifecycle permit.
+    assert_eq!(state.proxy_lifecycles.active(), 1);
+    drop(operational);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        state.proxy_lifecycles.wait_for_idle(),
+    )
     .await
     .expect("upstream rejection must become operationally terminal without settling unknown usage");
+    let requests = state.db.list_requests(issued.key_id, 10).await.unwrap();
+    drop(writer);
     assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]
+            .operational_terminal
+            .as_ref()
+            .unwrap()
+            .financial_state,
+        crate::model::RequestFinancialState::Unknown
+    );
     assert_eq!(requests[0].status_code, Some(429));
     assert_eq!(requests[0].error_code.as_deref(), Some("http_429"));
     assert!(requests[0].completed_at.is_none());
