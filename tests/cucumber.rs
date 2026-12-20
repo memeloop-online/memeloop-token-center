@@ -8468,24 +8468,8 @@ async fn failed_responses_id_is_not_a_parent(world: &mut TokenCenterWorld) {
     // EOF precedes asynchronous terminal/write work. Wait for both
     // requests to be represented, not for the desired number of clusters:
     // an incorrect merged cluster must still fail the lineage assertion.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let clusters = loop {
-        let snapshot = own_conversation_clusters(world).await;
-        let represented = snapshot
-            .as_array()
-            .expect("conversation cluster array")
-            .iter()
-            .map(|cluster| cluster["request_count"].as_u64().expect("request count"))
-            .sum::<u64>();
-        if represented >= 2 {
-            break snapshot;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "both terminal requests must reach the conversation archive: {snapshot}"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    wait_for_projected_conversation_requests(world, 2).await;
+    let clusters = own_conversation_clusters(world).await;
     let clusters = clusters.as_array().expect("conversation cluster array");
     assert_eq!(clusters.len(), 2, "{clusters:?}");
     assert!(
