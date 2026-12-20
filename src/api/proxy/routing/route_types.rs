@@ -23,6 +23,7 @@ pub(in crate::api::proxy) struct PlannedProxyRoute {
     pub(super) request_workspace: Option<crate::gateway_body::memory::RequestRouteWorkspace>,
     pub(in crate::api::proxy) route: ResolvedUpstream,
     pub(super) forwarded_json: std::sync::Arc<Value>,
+    pub(super) forwarded_length: usize,
     pub(in crate::api::proxy) output_token_ceiling: i64,
     pub(in crate::api::proxy) output_token_limit: Option<i64>,
     pub(super) upstream_stream: bool,
@@ -45,15 +46,6 @@ impl PlannedProxyRoute {
 
     pub(in crate::api::proxy) fn is_component(&self) -> bool {
         self.component_context.is_some()
-    }
-
-    pub(in crate::api::proxy) fn request_body_ceiling(
-        &self,
-        original_body_length: usize,
-    ) -> Result<usize, AppError> {
-        let forwarded_length =
-            crate::gateway_body::memory::json_encoded_length(&self.forwarded_json)?;
-        Ok(original_body_length.max(forwarded_length))
     }
 }
 

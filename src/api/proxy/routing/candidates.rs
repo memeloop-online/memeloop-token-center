@@ -53,7 +53,7 @@ pub(in crate::api::proxy) fn candidate_reservation_bounds(
                     .into(),
             )
         })?;
-    let request_body_ceiling = planned.request_body_ceiling(original_body_length)?;
+    let request_body_ceiling = original_body_length.max(planned.forwarded_length);
     let candidate_ceiling = input_reservation_bound(&planned.route, request_body_ceiling)?;
     let output_token_limit = planned
         .output_token_limit
