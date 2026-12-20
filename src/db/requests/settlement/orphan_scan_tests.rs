@@ -457,6 +457,7 @@ async fn request_candidate_contract(database: &Database) {
             0
         );
         assert_eq!(scan.request_after, Some((tenant.clone(), request.clone())));
+        assert!(scan.has_more());
     }
     assert_eq!(
         database

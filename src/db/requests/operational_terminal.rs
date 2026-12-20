@@ -358,9 +358,9 @@ impl Database {
         let upper = *scan.upper.get_or_insert(now);
         // Bound work before looking up any partition or applying eligibility.
         let rows = match &scan.after {
-            Some((updated, id)) => sqlx::query("SELECT * FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4")
+            Some((updated, id)) => sqlx::query("SELECT p.*, o.request_id AS terminal_id FROM (SELECT * FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id ORDER BY p.updated_at, p.request_id")
                 .bind(upper).bind(updated).bind(id).bind(limit).fetch_all(&self.pool).await?,
-            None => sqlx::query("SELECT * FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2")
+            None => sqlx::query("SELECT p.*, o.request_id AS terminal_id FROM (SELECT * FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id ORDER BY p.updated_at, p.request_id")
                 .bind(upper).bind(limit).fetch_all(&self.pool).await?,
         };
         if rows.is_empty() {
@@ -371,6 +371,9 @@ impl Database {
         for row in rows {
             let request_id_text: String = row.try_get("request_id")?;
             scan.after = Some((row.try_get("updated_at")?, request_id_text.clone()));
+            if row.try_get::<Option<String>, _>("terminal_id")?.is_some() {
+                continue;
+            }
             let request_id = parse_uuid(request_id_text)?;
             let tenant: String = row.try_get("tenant_id")?;
             let key: String = row.try_get("key_id")?;

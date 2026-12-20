@@ -16,13 +16,14 @@ pub(crate) struct OrphanReservationScan {
     reservation_cutoff: Option<i64>,
     settled_request_after: Option<(i64, String, String, String)>,
     settled_request_cutoff: Option<i64>,
+    request_done: bool,
     reserved_done: bool,
     settled_done: bool,
 }
 
 impl OrphanReservationScan {
     pub(crate) fn has_more(&self) -> bool {
-        !(self.reserved_done && self.settled_done)
+        !(self.request_done && self.reserved_done && self.settled_done)
     }
 }
 
@@ -150,13 +151,18 @@ impl Database {
         // the absence of a terminal response.
         // Select a bounded index page before any correlated eligibility
         // checks. LIMIT on the old anti-join only bounded its output, not work.
+        if !scan.has_more() {
+            *scan = OrphanReservationScan::default();
+        }
         let request_page = match &scan.request_after {
+            _ if scan.request_done => Vec::new(),
             Some((tenant, id)) => sqlx::query("SELECT id, created_at, tenant_id FROM request_records WHERE submission_started_at IS NOT NULL AND completed_at IS NULL AND (tenant_id, id) > ($1, $2) ORDER BY tenant_id, id LIMIT $3")
                 .bind(tenant).bind(id).bind(limit).fetch_all(&self.pool).await?,
             None => sqlx::query("SELECT id, created_at, tenant_id FROM request_records WHERE submission_started_at IS NOT NULL AND completed_at IS NULL ORDER BY tenant_id, id LIMIT $1")
                 .bind(limit).fetch_all(&self.pool).await?,
         };
         if request_page.is_empty() {
+            scan.request_done = true;
             scan.request_after = None;
         }
         for candidate in request_page {
@@ -168,10 +174,6 @@ impl Database {
         }
         // Each lane gets an index-bounded page on every tick. Completed settled
         // history must never consume the reserved lane's candidate budget.
-        if !scan.has_more() {
-            scan.reserved_done = false;
-            scan.settled_done = false;
-        }
         let reserved_cutoff = *scan.reservation_cutoff.get_or_insert(cutoff);
         let reserved_page = match &scan.reservation_after {
             _ if scan.reserved_done => Vec::new(),
