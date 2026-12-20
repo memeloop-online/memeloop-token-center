@@ -12,14 +12,8 @@ use tokio_tungstenite::{
 };
 
 #[tokio::test]
-async fn unavailable_idle_websocket_records_missing_parent_without_standby_failover() {
+async fn unavailable_idle_websocket_records_local_missing_parent() {
     let fixture = codex_route_fixture("ws-missing-parent-stats").await;
-    add_codex_standby_route(
-        &fixture,
-        "codex-route-ws-missing-parent-stats",
-        "account-456",
-    )
-    .await;
 
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
@@ -113,6 +107,7 @@ async fn unavailable_idle_websocket_records_missing_parent_without_standby_failo
         .unwrap();
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["status"], 400, "{reply}");
+    assert_eq!(reply["error"]["type"], "invalid_request_error");
     assert_eq!(reply["error"]["code"], "previous_response_not_found");
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
@@ -131,6 +126,21 @@ async fn unavailable_idle_websocket_records_missing_parent_without_standby_failo
     assert_eq!(missing.status_code, Some(400));
     assert!(missing.completed_at.is_some());
     assert!(missing.operational_terminal.is_some());
+    let key = fixture
+        .state
+        .db
+        .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .state
+            .archive
+            .supplier_summary(key.tenant_id, missing.request_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let settled_zero_cost: i64 = sqlx::query_scalar(

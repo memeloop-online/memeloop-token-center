@@ -40,13 +40,17 @@ pub(super) fn current() -> Option<Turn> {
 
 type Writer = SplitSink<WebSocket, Message>;
 
+pub(super) fn error_event(status: u16, code: &str) -> String {
+    json!({"type":"error","status":status,
+        "error":{"type":if status >= 500 {"server_error"} else {"invalid_request_error"},
+            "code":code,"message":code}})
+    .to_string()
+}
+
 async fn error(writer: &mut Writer, status: u16, code: &str) -> Result<(), ()> {
     tracing::warn!(status, code, "gateway responses websocket error");
-    let message = json!({"type":"error","status":status,
-        "error":{"type":if status >= 500 {"server_error"} else {"invalid_request_error"},
-            "code":code,"message":code}});
     writer
-        .send(Message::Text(message.to_string().into()))
+        .send(Message::Text(error_event(status, code).into()))
         .await
         .map_err(|_| ())
 }

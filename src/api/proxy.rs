@@ -2240,11 +2240,17 @@ fn dispatch_admitted_proxy_request<'a>(
                     upstream_attempt
                         .complete(UpstreamAttemptTerminal::Inconclusive)
                         .await;
-                    return finish_proxy_failure_with_status_and_attribution(
+                    let code = "previous_response_not_found";
+                    return finish_local_buffered_error_with_upstream_attribution(
                         &buffered_request,
                         StatusCode::BAD_REQUEST,
-                        "previous_response_not_found",
-                        None,
+                        Bytes::from(crate::api::responses_ws::error_event(400, code)),
+                        "application/json",
+                        (
+                            TokenUsage::default(),
+                            crate::model::RequestUsageBasis::NotObserved,
+                        ),
+                        Some(code.to_owned()),
                         ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
                     )
                     .await;
@@ -3673,23 +3679,6 @@ async fn finish_proxy_failure_with_cause(
     error_code: &str,
     terminal_cause: Option<crate::model::RequestTerminalCause>,
 ) -> Result<Response, AppError> {
-    finish_proxy_failure_with_status_and_attribution(
-        request,
-        StatusCode::BAD_GATEWAY,
-        error_code,
-        terminal_cause,
-        ProxyRequestUpstreamAttribution::KeepSelected,
-    )
-    .await
-}
-
-async fn finish_proxy_failure_with_status_and_attribution(
-    request: &BufferedRequest<'_>,
-    status: StatusCode,
-    error_code: &str,
-    terminal_cause: Option<crate::model::RequestTerminalCause>,
-    upstream_attribution: ProxyRequestUpstreamAttribution,
-) -> Result<Response, AppError> {
     let memory_capacity = error_code == "upstream_response_memory_capacity";
     if memory_capacity {
         request
@@ -3712,7 +3701,7 @@ async fn finish_proxy_failure_with_status_and_attribution(
     ));
     finish_buffered_request_with_upstream_attribution_and_response_object(
         request,
-        status,
+        StatusCode::BAD_GATEWAY,
         body,
         "application/json",
         (
@@ -3721,7 +3710,7 @@ async fn finish_proxy_failure_with_status_and_attribution(
         ),
         Some(error_code.to_owned()),
         BufferedFinishPolicy {
-            upstream_attribution,
+            upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
             terminal_cause,
         },
     )
@@ -3988,7 +3977,9 @@ async fn finish_buffered_request_before_deadline(
         false,
         "buffered_response_ready",
     );
-    let snapshot = if request.state.body_backup_enabled() {
+    let snapshot = if request.state.body_backup_enabled()
+        && error_code.as_deref() != Some("previous_response_not_found")
+    {
         snapshot.with_supplier_summary(&body)
     } else {
         snapshot

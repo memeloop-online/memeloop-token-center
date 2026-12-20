@@ -872,7 +872,9 @@ fn record_codex_send_attempt_failure<T>(
     path: CodexEgressPath,
     result: &Result<T, ProxySendError>,
 ) {
-    if let Err(error) = result {
+    if let Err(error) = result
+        && !matches!(error, ProxySendError::ContinuationContextLost)
+    {
         metrics.record_codex_egress_send_failure(path, codex_egress_failure_stage(error));
     }
 }
