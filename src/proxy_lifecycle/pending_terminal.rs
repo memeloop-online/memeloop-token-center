@@ -551,7 +551,7 @@ pub(crate) struct PendingProxySettlementRecoveryReport {
 enum RecoveryReceipt {
     Missing,
     Incompatible,
-    Ready(Snapshot),
+    Ready(Box<Snapshot>),
 }
 
 struct ClaimState {
@@ -617,7 +617,7 @@ fn verified_recovery_snapshot(
         }
     }
     match selected {
-        Some(snapshot) => RecoveryReceipt::Ready(snapshot),
+        Some(snapshot) => RecoveryReceipt::Ready(Box::new(snapshot)),
         None => RecoveryReceipt::Incompatible,
     }
 }
@@ -2010,7 +2010,7 @@ impl Journal {
                             pending_settlement_evidence(&input, snapshot.transport_not_delivered)
                         })
                         .is_some();
-                    if self.recover_one(database, snapshot).await {
+                    if self.recover_one(database, *snapshot).await {
                         report.settled += 1;
                     } else if authoritative_evidence {
                         report.deferred += 1;

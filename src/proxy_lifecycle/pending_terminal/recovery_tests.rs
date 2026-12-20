@@ -183,21 +183,28 @@ impl Fixture {
     }
 
     async fn financial(&self) -> (String, Option<String>, String, Option<i64>, i64, i64) {
-        sqlx::query_as(
+        let mut transaction = self.database.begin_write_transaction().await.unwrap();
+        let financial = sqlx::query_as(
             "SELECT p.state,p.unknown_reason,r.status,r.actual_micros,(SELECT COUNT(*) FROM ledger_entries l WHERE l.source=p.reservation_id),(SELECT COUNT(*) FROM terminal_projection_outbox o WHERE o.request_id=p.request_id) FROM pending_proxy_settlements p JOIN usage_reservations r ON r.id=p.reservation_id WHERE p.request_id=$1",
         )
         .bind(self.claim.request_id.to_string())
-        .fetch_one(&self.database.pool)
+        .fetch_one(&mut *transaction)
         .await
-        .unwrap()
+        .unwrap();
+        transaction.commit().await.unwrap();
+        financial
     }
 
     async fn completed_at(&self) -> Option<i64> {
-        sqlx::query_scalar("SELECT completed_at FROM request_records WHERE id=$1")
-            .bind(self.claim.request_id.to_string())
-            .fetch_one(&self.database.pool)
-            .await
-            .unwrap()
+        let mut transaction = self.database.begin_write_transaction().await.unwrap();
+        let completed_at =
+            sqlx::query_scalar("SELECT completed_at FROM request_records WHERE id=$1")
+                .bind(self.claim.request_id.to_string())
+                .fetch_one(&mut *transaction)
+                .await
+                .unwrap();
+        transaction.commit().await.unwrap();
+        completed_at
     }
 }
 
@@ -348,22 +355,26 @@ async fn missing_or_conflicting_receipt_never_settles() {
     assert!(fixture.completed_at().await.is_none());
 
     fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    let mut transaction = fixture.database.begin_write_transaction().await.unwrap();
     sqlx::query("UPDATE proxy_operational_terminals SET operational_digest = 'mismatch' WHERE request_id = $1")
         .bind(fixture.claim.request_id.to_string())
-        .execute(&fixture.database.pool)
+        .execute(&mut *transaction)
         .await
         .unwrap();
+    transaction.commit().await.unwrap();
     let (digest, _) = fixture.recover_page().await;
     assert_eq!((digest.scanned, digest.incompatible_receipt), (1, 1));
     assert_eq!(fixture.financial().await.0, "pending");
+    let mut transaction = fixture.database.begin_write_transaction().await.unwrap();
     sqlx::query(
         "UPDATE proxy_operational_terminals SET operational_digest = $1 WHERE request_id = $2",
     )
     .bind(&operational_digest)
     .bind(fixture.claim.request_id.to_string())
-    .execute(&fixture.database.pool)
+    .execute(&mut *transaction)
     .await
     .unwrap();
+    transaction.commit().await.unwrap();
 
     let mut wrong_fence = snapshot.clone();
     wrong_fence.claim.as_mut().unwrap().fence = Uuid::now_v7();
