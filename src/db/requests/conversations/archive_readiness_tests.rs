@@ -5134,37 +5134,12 @@ async fn exact_prefix_contract(url: String) {
     read.commit().await.unwrap();
 
     let mut replay = db.pool.begin().await.unwrap();
+    // Any INSERT (even an all-conflict batch) would fail in this transaction.
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *replay)
+        .await
+        .unwrap();
     assert_eq!(store_body(&mut replay).await.node_count(), nodes.len());
-    // Even an INSERT that conflicts on every row takes RowExclusiveLock.
-    let writes: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pg_locks WHERE pid = pg_backend_pid() AND relation IN ('context_nodes'::regclass, 'semantic_atoms'::regclass) AND mode = 'RowExclusiveLock'",
-    )
-    .fetch_one(&mut *replay)
-    .await
-    .unwrap();
-    assert_eq!(writes, 0);
-    for (statement, hash) in [
-        (
-            "SELECT node_hash FROM context_nodes WHERE tenant_id=$1 AND node_hash=$2 FOR UPDATE NOWAIT",
-            &nodes[0].node_hash,
-        ),
-        (
-            "SELECT content_hash FROM semantic_atoms WHERE tenant_id=$1 AND content_hash=$2 FOR UPDATE NOWAIT",
-            &atoms[1].content_hash,
-        ),
-    ] {
-        let error = sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(&tenant)
-            .bind(hash)
-            .fetch_one(&db.pool)
-            .await
-            .err()
-            .expect("reused key must remain locked");
-        assert_eq!(
-            error.as_database_error().unwrap().code().as_deref(),
-            Some("55P03")
-        );
-    }
     replay.commit().await.unwrap();
 
     let mut repair = db.pool.begin().await.unwrap();

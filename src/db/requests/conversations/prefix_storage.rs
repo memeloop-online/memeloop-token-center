@@ -42,7 +42,7 @@ pub(crate) struct StoredNode {
 pub(crate) struct PrefixPaths {
     nodes: HashMap<String, StoredNode>,
     verified: bool,
-    // Only concurrent inserts missed by the locked lookup need a later read.
+    // Only concurrent inserts missed by the lookup need a later read.
     deferred_keys: Option<Vec<String>>,
     #[cfg(test)]
     pub(super) page_sizes: Vec<usize>,
@@ -53,22 +53,8 @@ fn invalid_path() -> AppError {
 }
 
 impl PrefixPaths {
-    pub(super) async fn missing_nodes<'a>(
-        &mut self,
-        transaction: &mut Transaction<'_, Any>,
-        tenant_id: &str,
-        batch: &'a [PrefixNode],
-    ) -> Result<Vec<&'a PrefixNode>, ConversationContentError> {
-        let statement = select_nodes(batch.len()) + " FOR KEY SHARE";
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
-        for node in batch {
-            query = query.bind(&node.node_hash);
-        }
-        self.extend_rows(query.fetch_all(&mut **transaction).await?)?;
-        Ok(batch
-            .iter()
-            .filter(|node| !self.nodes.contains_key(&node.node_hash))
-            .collect())
+    pub(super) fn contains_node(&self, hash: &str) -> bool {
+        self.nodes.contains_key(hash)
     }
 
     pub(crate) fn atom_hashes(&self) -> impl Iterator<Item = &String> {
@@ -122,21 +108,34 @@ impl PrefixPaths {
         self.read_keys(transaction, tenant_id, &missing).await
     }
 
+    // The writer repairs missing keys; conflict readers require every key.
+    pub(super) async fn query_keys<'a>(
+        &mut self,
+        connection: &mut sqlx::AnyConnection,
+        tenant_id: &str,
+        keys: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Result<usize, sqlx::Error> {
+        if keys.len() == 0 {
+            return Ok(0);
+        }
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(select_nodes(keys.len()))).bind(tenant_id);
+        for hash in keys {
+            query = query.bind(hash);
+        }
+        let rows = query.fetch_all(connection).await?;
+        let count = rows.len();
+        self.extend_rows(rows)?;
+        Ok(count)
+    }
+
     async fn read_keys(
         &mut self,
         connection: &mut sqlx::AnyConnection,
         tenant_id: &str,
         missing: &[&str],
     ) -> Result<(), ConversationContentError> {
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let mut query =
-            sqlx::query(sqlx::AssertSqlSafe(select_nodes(missing.len()))).bind(tenant_id);
-        for hash in missing {
-            query = query.bind(*hash);
-        }
-        self.extend_rows(query.fetch_all(connection).await?)?;
+        self.query_keys(connection, tenant_id, missing.iter().copied())
+            .await?;
         if missing.iter().any(|hash| !self.nodes.contains_key(*hash)) {
             return Err(invalid_path().into());
         }
@@ -332,18 +331,18 @@ fn placeholders(count: usize) -> String {
         .join(",")
 }
 
-pub(super) async fn existing_atoms(
+pub(super) async fn existing_atoms<'a>(
     transaction: &mut Transaction<'_, Any>,
     tenant_id: &str,
-    hashes: &[&str],
+    hashes: impl ExactSizeIterator<Item = &'a str>,
 ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
     let statement = format!(
-        "SELECT content_hash FROM semantic_atoms WHERE tenant_id = $1 AND content_hash IN ({}) FOR KEY SHARE",
+        "SELECT content_hash FROM semantic_atoms WHERE tenant_id = $1 AND content_hash IN ({})",
         placeholders(hashes.len())
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
     for hash in hashes {
-        query = query.bind(*hash);
+        query = query.bind(hash);
     }
     query
         .fetch_all(&mut **transaction)

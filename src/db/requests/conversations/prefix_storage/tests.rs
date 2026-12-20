@@ -619,7 +619,7 @@ async fn contract(url: &str) {
     let atoms = extract_atoms(&base_body);
     let nodes = build_prefix(&atoms);
     if matches!(database.backend, DatabaseBackend::PostgreSql) {
-        // The locked lookup supplies the actual durable path without a reread.
+        // The lookup supplies the actual durable path without a reread.
         let archived = database
             .archive_atom_bodies(first.tenant_id, atoms)
             .await
