@@ -77,6 +77,66 @@ impl RequestCopyCompletedDigest {
 }
 
 impl Database {
+    pub(crate) const ARCHIVE_HEARTBEAT_INTERVAL: std::time::Duration =
+        std::time::Duration::from_secs(30);
+
+    /// Drive a future holding an archive claim and renew the claim while it runs.
+    pub(crate) async fn drive_archive_with_heartbeat<A, R, F>(
+        lease_owner: Uuid,
+        request_id: Uuid,
+        archive: A,
+        mut renew: F,
+    ) -> Result<bool, AppError>
+    where
+        A: std::future::Future<Output = Result<bool, AppError>>,
+        R: std::future::Future<Output = Result<bool, AppError>>,
+        F: FnMut() -> R,
+    {
+        tokio::pin!(archive);
+        let mut heartbeat = tokio::time::interval(Self::ARCHIVE_HEARTBEAT_INTERVAL);
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut archive => return result,
+                _ = heartbeat.tick() => {
+                    // An archive write can hold the row lock needed by its
+                    // renewal. Keep polling the write while renewal waits so
+                    // it can commit and release that lock.
+                    tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation archive stage");
+                    tokio::select! {
+                        biased;
+                        result = &mut archive => return result,
+                        renewed = renew() => {
+                            tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation archive stage");
+                            if !renewed? { return Ok(false); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keep the session-body archive lease alive until the supplied write finishes.
+    pub(crate) async fn drive_session_body_archive_with_heartbeat<A>(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        archive: A,
+    ) -> Result<bool, AppError>
+    where
+        A: std::future::Future<Output = Result<bool, AppError>>,
+    {
+        Self::drive_archive_with_heartbeat(lease_owner, request_id, archive, || {
+            self.heartbeat_session_body_archive(
+                lease_owner,
+                request_id,
+                Self::ARCHIVE_HEARTBEAT_INTERVAL,
+            )
+        })
+        .await
+    }
+
     pub async fn project_exact_request_copy(
         &self,
         copy: &ExactRequestArchiveCopy,
@@ -114,18 +174,19 @@ impl Database {
                 stored_prefix,
                 ..
             } = retained;
+            let archive_write = self.archive_claimed_conversation(
+                owner,
+                copy.request_id,
+                Some(ExactSecondaryWrite {
+                    source: ReviewedSource::Request(copy, &claimed_hash),
+                    stored_prefix,
+                    snapshot: &snapshot,
+                    encoded: &encoded,
+                }),
+                None,
+            );
             let result = self
-                .archive_claimed_conversation(
-                    owner,
-                    copy.request_id,
-                    Some(ExactSecondaryWrite {
-                        source: ReviewedSource::Request(copy, &claimed_hash),
-                        stored_prefix,
-                        snapshot: &snapshot,
-                        encoded: &encoded,
-                    }),
-                    None,
-                )
+                .drive_session_body_archive_with_heartbeat(owner, copy.request_id, archive_write)
                 .await;
             if !matches!(result, Ok(true)) {
                 sqlx::query(
@@ -187,16 +248,18 @@ impl Database {
         else {
             return self.request_copy_projection_matches(copy).await;
         };
+        let encoded = encoded.to_string();
+        let archive_write = self.store_reviewed_body(
+            owner,
+            ReviewedSource::Request(copy, &claimed_hash),
+            body.atoms,
+            &body.nodes,
+            &body.media,
+            &snapshot,
+            &encoded,
+        );
         let result = self
-            .store_reviewed_body(
-                owner,
-                ReviewedSource::Request(copy, &claimed_hash),
-                body.atoms,
-                &body.nodes,
-                &body.media,
-                &snapshot,
-                &encoded.to_string(),
-            )
+            .drive_session_body_archive_with_heartbeat(owner, copy.request_id, archive_write)
             .await;
         if !matches!(result, Ok(true)) {
             sqlx::query(

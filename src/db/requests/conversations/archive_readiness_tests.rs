@@ -6432,8 +6432,7 @@ async fn prepare_exact_request_body(
         .unwrap()
 }
 
-async fn interrupted_request_prefix_contract(database_url: String) {
-    let fixture = Fixture::new(database_url, true).await;
+async fn retained_request_copy_fixture(fixture: &Fixture) -> crate::db::ExactRequestArchiveCopy {
     let db = &fixture.state.db;
     let (exact, _) = exact_request_projection_fixture(&fixture).await;
     let body = prepare_exact_request_body(&fixture, &exact).await;
@@ -6469,6 +6468,13 @@ async fn interrupted_request_prefix_contract(database_url: String) {
     .execute(&db.pool)
     .await
     .unwrap();
+    exact
+}
+
+async fn interrupted_request_prefix_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let exact = retained_request_copy_fixture(&fixture).await;
     // A retained prefix needs no content insert. This makes the recovery path
     // fail if it silently reparses and writes the body again.
     for statement in [
@@ -6544,14 +6550,25 @@ async fn semantic_atom_lock_retry_contract(database_url: String) {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        db.project_exact_request_copy(&exact),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let projection_db = db.clone();
+    let projection_exact = exact.clone();
+    let projection = tokio::spawn(async move {
+        projection_db
+            .project_exact_request_copy(&projection_exact)
+            .await
+    });
+    let owner = wait_for_claimed_terminal_lease(db, exact.request_id).await;
+    wait_for_sequence(db, "semantic_atom_lock_attempts").await;
+    tokio::time::pause();
+    assert_claimed_lease_is_renewed(db, exact.request_id, &owner).await;
     blocker.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), projection)
+            .await
+            .expect("request copy archive must resume after releasing its blocker")
+            .unwrap()
+            .unwrap()
+    );
     let attempts: i64 = sqlx::query_scalar("SELECT last_value FROM semantic_atom_lock_attempts")
         .fetch_one(&db.pool)
         .await
@@ -6568,6 +6585,127 @@ async fn semantic_atom_lock_retry_contract(database_url: String) {
             .unwrap();
     assert_eq!(observations, 1);
     assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+}
+
+#[tokio::test]
+async fn postgres_retained_request_copy_renews_claim_lease() {
+    run_postgres(
+        Some("request copy retained-prefix heartbeat regression requires PostgreSQL"),
+        retained_request_copy_heartbeat_contract,
+    )
+    .await;
+}
+
+async fn retained_request_copy_heartbeat_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let exact = retained_request_copy_fixture(&fixture).await;
+    let mut blocker = db.pool.begin().await.unwrap();
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut blocker)
+        .await
+        .unwrap();
+    let projection_db = db.clone();
+    let projection_exact = exact.clone();
+    let projection = tokio::spawn(async move {
+        projection_db
+            .project_exact_request_copy(&projection_exact)
+            .await
+    });
+    let owner = wait_for_claimed_terminal_lease(db, exact.request_id).await;
+    // The stats gate keeps the archive retrying after the claim. Give that
+    // future time to create its heartbeat before pausing virtual time.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    tokio::time::pause();
+    assert_claimed_lease_is_renewed(db, exact.request_id, &owner).await;
+    blocker.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), projection)
+            .await
+            .expect("retained request copy must resume after releasing the stats gate")
+            .unwrap()
+            .unwrap()
+    );
+    assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+}
+
+async fn wait_for_claimed_terminal_lease(db: &Database, request_id: Uuid) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(owner) = sqlx::query_scalar::<_, Option<String>>(
+                "SELECT terminal_lease_owner FROM conversation_projection_outbox
+                 WHERE request_id=$1 AND projected_at IS NULL",
+            )
+            .bind(request_id.to_string())
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap()
+            .flatten()
+            {
+                return owner;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("request copy did not claim a terminal lease")
+}
+
+async fn wait_for_sequence(db: &Database, sequence: &str) {
+    let statement = format!("SELECT is_called FROM {sequence}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let called: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(statement.clone()))
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            if called {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("request copy did not reach the blocked prefix write");
+}
+
+async fn assert_claimed_lease_is_renewed(db: &Database, request_id: Uuid, owner: &str) {
+    let expiring = unix_millis() + 60_000;
+    let updated = sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=$1
+         WHERE request_id=$2 AND terminal_lease_owner=$3 AND projected_at IS NULL",
+    )
+    .bind(expiring)
+    .bind(request_id.to_string())
+    .bind(owner)
+    .execute(&db.pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(updated, 1);
+    tokio::time::advance(Database::ARCHIVE_HEARTBEAT_INTERVAL + std::time::Duration::from_secs(1))
+        .await;
+    tokio::time::resume();
+    let renewed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let expiry: Option<i64> = sqlx::query_scalar(
+                "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+                 WHERE request_id=$1 AND terminal_lease_owner=$2 AND projected_at IS NULL",
+            )
+            .bind(request_id.to_string())
+            .bind(owner)
+            .fetch_optional(&db.pool)
+            .await
+            .unwrap()
+            .flatten();
+            if expiry.is_some_and(|expiry| expiry > expiring + 60_000) {
+                return expiry.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("claimed request copy lease was not renewed");
+    assert!(renewed >= expiring + 120_000);
 }
 
 async fn completed_request_copy_contract(database_url: String) {

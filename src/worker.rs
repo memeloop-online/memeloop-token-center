@@ -1788,8 +1788,6 @@ pub(crate) fn reviewed_archive_matches(
         && archive.get("response_object") == Some(&serde_json::json!(response))
 }
 
-const ARCHIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-
 async fn archive_session_body_with_lease(
     db: &crate::db::Database,
     archive: &crate::archive::ArchiveStore,
@@ -1812,46 +1810,8 @@ async fn archive_session_body_with_lease(
         report_deferred_error,
         exact,
     ));
-    drive_archive_with_heartbeat(lease_owner, request_id, archive_write, || {
-        db.heartbeat_session_body_archive(lease_owner, request_id, ARCHIVE_HEARTBEAT_INTERVAL)
-    })
-    .await
-}
-
-async fn drive_archive_with_heartbeat<A, R, F>(
-    lease_owner: Uuid,
-    request_id: Uuid,
-    archive: A,
-    mut renew: F,
-) -> Result<bool, AppError>
-where
-    A: std::future::Future<Output = Result<bool, AppError>>,
-    R: std::future::Future<Output = Result<bool, AppError>>,
-    F: FnMut() -> R,
-{
-    tokio::pin!(archive);
-    let mut heartbeat = tokio::time::interval(ARCHIVE_HEARTBEAT_INTERVAL);
-    heartbeat.tick().await;
-    loop {
-        tokio::select! {
-            biased;
-            result = &mut archive => return result,
-            _ = heartbeat.tick() => {
-                // The archive may hold the write lock needed by its renewal.
-                // Keep polling it while renewal waits, so it can commit and
-                // release that lock rather than waiting on itself until busy.
-                tracing::debug!(%request_id, %lease_owner, stage = "archive_heartbeat_renew_start", "conversation archive stage");
-                tokio::select! {
-                    biased;
-                    result = &mut archive => return result,
-                    renewed = renew() => {
-                        tracing::debug!(%request_id, %lease_owner, succeeded = renewed.is_ok(), stage = "archive_heartbeat_renew_done", "conversation archive stage");
-                        if !renewed? { return Ok(false); }
-                    }
-                }
-            }
-        }
-    }
+    db.drive_session_body_archive_with_heartbeat(lease_owner, request_id, archive_write)
+        .await
 }
 
 async fn archive_session_body_with_result(
@@ -2306,7 +2266,7 @@ mod tests {
         let mut renewal_connection = Some(renewal_connection);
         let renew_pending = pending.clone();
         tokio::time::pause();
-        let task = tokio::spawn(drive_archive_with_heartbeat(
+        let task = tokio::spawn(crate::db::Database::drive_archive_with_heartbeat(
             owner,
             Uuid::now_v7(),
             archive,
