@@ -84,6 +84,8 @@ impl QuotaWindows {
 pub(crate) enum RequestRules {
     OmitResponseOptions {
         fields: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_reasoning_content: bool,
     },
     RepairChatHistory {
         infer_unique_tool_id: bool,
@@ -93,9 +95,26 @@ pub(crate) enum RequestRules {
 }
 
 impl RequestRules {
+    pub(crate) fn prepare_replay(&self, body: &mut serde_json::Map<String, Value>) {
+        if let Self::OmitResponseOptions {
+            omit_reasoning_content: true,
+            ..
+        } = self
+            && let Some(Value::Array(items)) = body.get_mut("input")
+        {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                if item.get("type").and_then(Value::as_str) == Some("reasoning")
+                    && matches!(item.get("content"), Some(Value::Array(parts)) if !parts.is_empty())
+                {
+                    item.remove("content");
+                }
+            }
+        }
+    }
+
     fn validate(&self, provider: &str) -> Result<(), AppError> {
         match self {
-            Self::OmitResponseOptions { fields }
+            Self::OmitResponseOptions { fields, .. }
                 if provider == crate::oauth::codex_device::PROVIDER_DRIVER
                     && !fields.is_empty()
                     && fields.iter().enumerate().all(|(i, key)| {
@@ -363,6 +382,35 @@ impl<'a> ForwardBinding<'a> {
             })
             .transpose()
     }
+}
+
+#[test]
+fn replay_omission_matches_the_signed_manifest_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../schemas/plugin-manifest.schema.json")).unwrap();
+    let manifest = serde_json::json!({
+        "id":"codex-provider","version":"1.4.1","wit_version":"0.2.0","wasm":null,
+        "contributions":{"provider_forward":{
+            "provider_id":"openai-codex","api_version":"provider-forward-v1",
+            "method":"post","decision":"forward","path":"host","headers":{},
+            "request_rules":{"operation":"omit_response_options","fields":["temperature"],
+                "omit_reasoning_content":true}
+        }}
+    });
+    crate::schema::validate_instance(&schema, &manifest).unwrap();
+    let plan = serde_json::from_value::<ProviderForwardContribution>(
+        manifest["contributions"]["provider_forward"].clone(),
+    )
+    .unwrap()
+    .compile()
+    .unwrap();
+    assert!(matches!(
+        plan.request_rules,
+        Some(RequestRules::OmitResponseOptions {
+            omit_reasoning_content: true,
+            ..
+        })
+    ));
 }
 
 #[test]
