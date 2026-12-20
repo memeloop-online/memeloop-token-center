@@ -8,20 +8,14 @@ use super::{
     HistorySnapshot, query::BoundQuery,
 };
 
-// JSONEachRow parses one HTTP request into its input block. On the single-core
-// Stage collector a 500-row request grows the snapshot column through the
-// 4 MiB allocation step and exhausts the 768 MiB query threshold while a merge
-// is running. Bound the encoded request instead of lowering ClickHouse limits.
+// JSONEachRow parses one HTTP request into its input block. Keep each request
+// bounded instead of sending an entire 500-row page as one block, while still
+// packing rows together so ClickHouse receives batches rather than tiny parts.
 pub(super) const APPEND_BATCH_TARGET_BYTES: usize = 1024 * 1024;
 
 pub(super) struct AppendBatch {
     pub(super) snapshot_indices: Vec<usize>,
     pub(super) body: String,
-}
-
-pub(super) struct VerifiedSnapshot {
-    pub(super) snapshot: HistorySnapshot,
-    pub(super) hash: String,
 }
 
 // JSONEachRow may quote 64-bit integers. Parse only declared integer fields;
@@ -373,18 +367,18 @@ impl ClickHouse {
         acknowledged_revision: i64,
         acknowledged_hash: &str,
     ) -> Result<Option<HistorySnapshot>, HistoryError> {
-        let stored = self
-            .baseline_verified_snapshots(std::slice::from_ref(identity))
+        let snapshot = self
+            .baseline_snapshots(std::slice::from_ref(identity))
             .await?
             .pop()
             .flatten();
-        let Some(VerifiedSnapshot { snapshot, hash }) = stored else {
+        let Some(snapshot) = snapshot else {
             return Ok(None);
         };
         if &snapshot.identity != identity
             || snapshot.revision != acknowledged_revision
             || snapshot.statistics.is_none()
-            || hash.as_str() != acknowledged_hash
+            || super::canonical_hash(&snapshot)? != acknowledged_hash
         {
             return Ok(None);
         }
@@ -396,18 +390,6 @@ impl ClickHouse {
         &self,
         identities: &[super::HistoryIdentity],
     ) -> Result<Vec<Option<HistorySnapshot>>, HistoryError> {
-        Ok(self
-            .baseline_verified_snapshots(identities)
-            .await?
-            .into_iter()
-            .map(|stored| stored.map(|stored| stored.snapshot))
-            .collect())
-    }
-
-    pub(super) async fn baseline_verified_snapshots(
-        &self,
-        identities: &[super::HistoryIdentity],
-    ) -> Result<Vec<Option<VerifiedSnapshot>>, HistoryError> {
         if identities.is_empty() {
             return Ok(Vec::new());
         }
@@ -462,10 +444,7 @@ impl ClickHouse {
             {
                 return Err(HistoryError::Mismatch);
             }
-            result[position] = Some(VerifiedSnapshot {
-                snapshot,
-                hash: row.snapshot_hash,
-            });
+            result[position] = Some(snapshot);
         }
         Ok(result)
     }

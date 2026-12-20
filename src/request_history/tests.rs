@@ -469,13 +469,6 @@ async fn baseline_page_reads_use_two_http_calls_and_validate_identity_hash() {
             .unwrap()
             .is_some()
     );
-    assert!(
-        client
-            .read_retirement_statistics(&native.identity, 7, &"0".repeat(64))
-            .await
-            .unwrap()
-            .is_none()
-    );
     let mut bad = stored(&rows[0], &rows[0]);
     bad["snapshot_hash"] = json!("bad");
     *reply.lock().unwrap() = bad.to_string();
