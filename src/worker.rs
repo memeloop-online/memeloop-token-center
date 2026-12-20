@@ -33,6 +33,7 @@ const OAUTH_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const MODEL_CATALOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const PLUGIN_SERVICE_DATA_INTERVAL: Duration = Duration::from_secs(5);
 const MODEL_CATALOG_RETRY_MILLIS: i64 = 60 * 60 * 1_000;
+const PENDING_SETTLEMENT_RECOVERY_PAGE_LIMIT: i64 = 1_000;
 
 fn projection_batch_limit(state: &AppState, dedicated: bool) -> i64 {
     let default = if dedicated { 4 } else { 32 };
@@ -657,6 +658,50 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                 Ok(next) => *terminal_recovery_cursor.lock().unwrap() = next,
                 Err(error) => {
                     tracing::error!(%error, "worker failed to recover unknown terminal statistics write");
+                }
+            }
+        }
+    );
+    let pending_settlement_recovery_scan =
+        Mutex::new(crate::db::PendingProxySettlementRecoveryScan::default());
+    periodic!(
+        "pending_proxy_settlement_recovery",
+        MAINTENANCE_INTERVAL,
+        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
+            let mut scan = pending_settlement_recovery_scan
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            match state
+                .pending_terminals
+                .recover_pending_proxy_settlements_page(
+                    &state.db,
+                    PENDING_SETTLEMENT_RECOVERY_PAGE_LIMIT,
+                    &mut scan,
+                )
+                .await
+            {
+                Ok(report) => {
+                    *pending_settlement_recovery_scan
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = scan;
+                    if report.scanned > 0 {
+                        tracing::info!(
+                            scanned = report.scanned,
+                            settled = report.settled,
+                            awaiting_evidence = report.awaiting_evidence,
+                            missing_receipt = report.missing_receipt,
+                            incompatible_receipt = report.incompatible_receipt,
+                            deferred = report.deferred,
+                            "worker inspected pending proxy settlements from durable operational terminals"
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        error_category = error.diagnostic_category(),
+                        "worker failed to recover pending proxy settlements from durable operational terminals"
+                    );
                 }
             }
         }

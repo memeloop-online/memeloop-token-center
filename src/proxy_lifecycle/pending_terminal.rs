@@ -1956,7 +1956,6 @@ impl Journal {
     /// discovering receipts only by a process-local directory or namespace.
     /// The cursor advances after at most `limit` pending rows and remains
     /// stable while rows are marked unknown.
-    #[allow(dead_code)] // Worker scheduling is integrated separately.
     pub(crate) async fn recover_pending_proxy_settlements_page(
         &self,
         database: &Database,

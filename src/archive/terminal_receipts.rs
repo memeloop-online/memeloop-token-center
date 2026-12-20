@@ -11,7 +11,6 @@ use crate::error::AppError;
 type TerminalReceipt = (String, Option<[u8; 32]>);
 const TERMINAL_RECEIPT_ROOT: &str = "terminal-receipts/v1";
 const TERMINAL_RECEIPT_READ_LIMIT: usize = 16 * 1024 * 1024;
-const MAX_TERMINAL_RECEIPT_NAMESPACES: usize = 64;
 
 fn terminal_receipt_location(namespace: &str, receipt_id: Uuid) -> String {
     format!("{TERMINAL_RECEIPT_ROOT}/{namespace}/{receipt_id}.json")
@@ -68,11 +67,6 @@ impl ArchiveStore {
             };
             if valid_receipt_namespace(namespace) {
                 namespaces.insert(namespace.to_owned());
-            }
-            if namespaces.len() > MAX_TERMINAL_RECEIPT_NAMESPACES {
-                return Err(AppError::storage(
-                    "terminal_receipt_namespace_limit_exceeded",
-                ));
             }
         }
         Ok(namespaces.into_iter().collect())
@@ -237,5 +231,35 @@ mod tests {
             .unwrap();
         assert_eq!(candidate.0, matching);
         assert_eq!(candidate.1.as_ref(), b"first");
+    }
+
+    #[tokio::test]
+    async fn terminal_receipt_candidates_discover_the_sixty_fifth_namespace() {
+        let store = ArchiveStore::memory_for_test();
+        let receipt_id = Uuid::now_v7();
+        let namespaces = (0..65)
+            .map(|index| format!("{index:064x}"))
+            .collect::<Vec<_>>();
+        for (index, namespace) in namespaces.iter().enumerate() {
+            store
+                .put(
+                    &terminal_receipt_location(namespace, receipt_id),
+                    Bytes::from(index.to_string()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let discovered = store
+            .terminal_receipt_namespaces(&namespaces[0])
+            .await
+            .unwrap();
+        assert_eq!(discovered, namespaces);
+        let candidate = store
+            .terminal_receipt_at(&discovered[64], receipt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.1.as_ref(), b"64");
     }
 }
