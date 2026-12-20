@@ -4027,6 +4027,54 @@ async fn postgres_independent_body_completes_alongside_online_writers() {
     independent_body_with_references(true).await;
 }
 
+#[tokio::test]
+async fn postgres_unnamed_prepared_body_completes_alongside_online_writer() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let owner = fixture.claim().await;
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+
+    let projected = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
+    )
+    .await
+    .expect("an unnamed body archive must not wait for an exclusive statistics gap")
+    .unwrap();
+    assert!(projected);
+    online.rollback().await.unwrap();
+
+    let mapped = sqlx::query(
+        "SELECT o.leaf_node_hash IS NOT NULL,
+                r.conversation_cluster_id=o.cluster_id,
+                f.session_id=o.cluster_id,
+                k.request_count
+         FROM conversation_observations o
+         JOIN request_records r ON r.id=o.request_id
+         JOIN request_stats_facts f ON f.request_id=o.request_id
+         JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id
+         WHERE o.request_id=$1",
+    )
+    .bind(fixture.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(mapped.get::<bool, _>(0));
+    assert!(mapped.get::<bool, _>(1));
+    assert!(mapped.get::<bool, _>(2));
+    assert_eq!(mapped.get::<i64, _>(3), 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
 async fn independent_body_with_references(with_parent: bool) {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
     let isolated = PostgresTestDatabase::create(&url).await;

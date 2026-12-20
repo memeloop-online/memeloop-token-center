@@ -1,8 +1,9 @@
 use super::*;
 
 /// Permit same-session enrichment or the first move out of `unlinked`.
-/// The session lock serializes matching; merges and replacement aggregates
-/// require a fresh transaction under the exclusive gate.
+/// Explicit sessions share the key scope; an unnamed archive owns it while
+/// matching candidates. Merges and replacement aggregates still require a
+/// fresh transaction under the exclusive gate.
 pub(super) async fn try_lock(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
@@ -24,7 +25,8 @@ pub(super) async fn try_lock_membership(
     let request = request_id.to_string();
     let row = sqlx::query(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
-                  p.upstream_response_id,o.explicit_session_id,o.turn_id,o.parent_turn_id,
+                  p.upstream_response_id,o.id AS observation_id,
+                  o.explicit_session_id,o.turn_id,o.parent_turn_id,
                   t.session_id,t.created_at
            FROM conversation_projection_outbox p
            LEFT JOIN conversation_observations o ON o.request_id=p.request_id
@@ -52,12 +54,10 @@ pub(super) async fn try_lock_membership(
     let Some(row) = row else { return Ok(false) };
     let hints: ConversationHints = serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
         .map_err(|_| AppError::internal("conversation_prepare_hints"))?;
-    let Some(session) = hints.session_id.as_deref().filter(|s| !s.trim().is_empty()) else {
-        return Ok(false);
-    };
+    let session = hints.session_id.as_deref().filter(|s| !s.trim().is_empty());
     let attached = row.try_get::<Option<String>, _>("explicit_session_id")?;
     if let Some(attached) = attached.as_deref()
-        && (attached != session
+        && (Some(attached) != session
             || row.try_get::<Option<String>, _>("turn_id")? != hints.turn_id
             || row.try_get::<Option<String>, _>("parent_turn_id")? != hints.parent_turn_id)
     {
@@ -66,6 +66,21 @@ pub(super) async fn try_lock_membership(
     let tenant: String = row.try_get("tenant_id")?;
     let principal: String = row.try_get("principal_id")?;
     let key: String = row.try_get("key_id")?;
+    // Named writers share the key lock, while an unnamed writer needs it
+    // exclusively so its candidate scan has one consistent ordering point.
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT CASE WHEN $2 THEN pg_try_advisory_xact_lock_shared(hashtextextended($1,$3)) ELSE pg_try_advisory_xact_lock(hashtextextended($1,$3)) END",
+    )
+    .bind(&key)
+    .bind(session.is_some())
+    .bind(CONVERSATION_KEY_LOCK_SEED)
+    .fetch_one(&mut **tx)
+    .await?
+    {
+        return Err(ConversationContentError::WriterBusy(
+            "conversation_key_busy",
+        ));
+    }
     // Stabilize the exact amount before computing the membership delta.
     let fact_matches: Option<bool> = sqlx::query_scalar(
         "SELECT session_id=$2 AND tenant_id=$3 AND key_id=$4 AND created_at=$5
@@ -78,9 +93,26 @@ pub(super) async fn try_lock_membership(
     .bind(row.try_get::<i64, _>("created_at")?)
     .fetch_optional(&mut **tx)
     .await?;
-    if !fact_matches.unwrap_or(attached.is_some()) {
+    if fact_matches == Some(false)
+        || (fact_matches.is_none() && session.is_some() && attached.is_none())
+    {
         return Ok(false);
     }
+    let Some(session) = session else {
+        // Only a new isolated observation can enter the shared cohort. Any
+        // named/referenced shape, or an existing body, needs the exclusive
+        // replacement path. The key lock makes the subsequent candidate scan
+        // equivalent to the single writer previously supplied by that gate.
+        if hints.turn_id.is_some()
+            || hints.parent_turn_id.is_some()
+            || row
+                .try_get::<Option<String>, _>("observation_id")?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        return Ok(true);
+    };
     if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
         .bind(format!("{key}:{session}"))
         .bind(EXPLICIT_SESSION_LOCK_SEED)
