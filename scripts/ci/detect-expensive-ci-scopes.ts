@@ -87,11 +87,10 @@ if (eventName === 'pull_request' && !forceFull && changes.length === 0) {
 const memorySafe = /^(?:docs\/|web\/|charts\/|openapi\/|tests\/(?!load(?:\/|$))|README\.md$|LICENSE$|\.gitignore$|compose\.yaml$)/;
 const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
 const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0;
-// These modules are compiled under #[cfg(test)] in proxy.rs, db/mod.rs and
-// worker.rs. Keep Rust and signed-host coverage, including archive checks.
+// Worker unit modules are private to #[cfg(test)]. Proxy tests include
+// ignored cases run only against the release binary, so keep them in scope.
 const rustTestsOnly = verifiedPr && paths.every(path =>
-  /^src\/(?:api\/proxy|db)\/tests(?:\/\w+)*\.rs$/.test(path)
-  || /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
+  /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
