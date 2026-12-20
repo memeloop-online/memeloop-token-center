@@ -1491,9 +1491,8 @@ fn durable_writer(shared: Arc<SharedBody>) -> Option<impl Future<Output = ()>> {
                         } else {
                             None
                         };
-                        let acquire_permit = async {
-                            Some(database.request_source_completion().await)
-                        };
+                        let acquire_permit =
+                            async { Some(database.request_source_completion().await) };
                         let permit = if let Some((_, object)) = &settlement {
                             tokio::select! {
                                 biased;
