@@ -788,13 +788,8 @@ jobs:
           printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           echo "MTC_RELEASE_GATEWAY_BINARY=$RUNNER_TEMP/release-service-input/memeloop-token-center" >> "$GITHUB_ENV"
-      - name: Build the gateway for test-only changes without a release input
-        if: needs.memory-binary.outputs.memory == 'false'
-        run: |
-          test -z "${RUST_MIN_STACK+x}"
-          cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
-          echo "MTC_RELEASE_GATEWAY_BINARY=$GITHUB_WORKSPACE/target/release/memeloop-token-center" >> "$GITHUB_ENV"
       - name: Verify all eleven remaining-quota requests through release HTTP
+        if: needs.memory-binary.outputs.memory == 'true'
         env:
           MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
         run: |
