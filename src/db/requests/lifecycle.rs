@@ -26,28 +26,23 @@ static IN_FLIGHT_STAGE_TEST_GATES: std::sync::LazyLock<std::sync::Mutex<InFlight
 
 const SQLITE_IN_FLIGHT_STAGE_UPDATE: &str = "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery')";
 
-// Keep progress observations off the settlement lock path while retaining
-// the locator's exact partition key and the request ownership boundary. The
-// statement locks and updates only the selected row; a row already held by a
-// settlement or another writer is skipped instead of queued behind it.
-const POSTGRES_IN_FLIGHT_STAGE_UPDATE: &str = r#"
+// Keep the resolved partition timestamp as a literal in both halves of the
+// statement. That lets PostgreSQL prune unrelated leaves before planning
+// either relation scan, including under a generic plan, while the CTE skips
+// rows already held by settlement or another writer.
+fn postgres_in_flight_stage_update_sql(partition: &str) -> String {
+    format!(
+        r#"
 WITH stage_target AS MATERIALIZED (
     SELECT r.id, r.created_at
-    FROM request_record_locators AS locator
-    JOIN request_records AS r
-      ON r.id = locator.id
-     AND r.created_at = locator.created_at
-     AND r.tenant_id = locator.tenant_id
-     AND r.key_id = locator.key_id
+    FROM request_records AS r
     WHERE r.id = $2
-      AND locator.tenant_id = $3
-      AND locator.key_id = $4
       AND r.tenant_id = $3
       AND r.key_id = $4
       AND r.reservation_id = $5
       AND r.completed_at IS NULL
       AND (r.in_flight_stage IS NULL OR r.in_flight_stage <> $1)
-      AND ($1 <> 'upstream_response_body' OR COALESCE(r.in_flight_stage, '') <> 'response_delivery')
+      AND ($1 <> 'upstream_response_body' OR COALESCE(r.in_flight_stage, '') <> 'response_delivery'){partition}
     FOR NO KEY UPDATE OF r SKIP LOCKED
 )
 UPDATE request_records AS r
@@ -57,8 +52,17 @@ WHERE r.id = stage_target.id
   AND r.created_at = stage_target.created_at
   AND r.tenant_id = $3
   AND r.key_id = $4
-  AND r.reservation_id = $5
-"#;
+  AND r.reservation_id = $5{partition}
+"#
+    )
+}
+
+#[cfg(test)]
+impl Database {
+    pub(crate) fn postgres_in_flight_stage_update_sql_for_test(created_at: i64) -> String {
+        postgres_in_flight_stage_update_sql(&format!(" AND r.created_at = {created_at}"))
+    }
+}
 
 macro_rules! request_analysis_sql {
     ($table:literal, $bucket:literal, $divisor:literal) => {
@@ -1593,15 +1597,20 @@ impl Database {
                 gate.1.notified().await;
             }
         }
+        let request_id = request_id.to_string();
+        let partition = super::request_partition(&self.pool, self.backend, &request_id)
+            .await?
+            .qualified();
         let query = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                sqlx::query(POSTGRES_IN_FLIGHT_STAGE_UPDATE).persistent(false)
-            }
+            DatabaseBackend::PostgreSql => sqlx::query(sqlx::AssertSqlSafe(
+                postgres_in_flight_stage_update_sql(&partition),
+            ))
+            .persistent(false),
             DatabaseBackend::Sqlite => sqlx::query(SQLITE_IN_FLIGHT_STAGE_UPDATE).persistent(true),
         };
         query
             .bind(stage)
-            .bind(request_id.to_string())
+            .bind(request_id)
             .bind(tenant_id.to_string())
             .bind(key_id.to_string())
             .bind(reservation_id.to_string())

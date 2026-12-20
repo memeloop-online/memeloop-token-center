@@ -15,10 +15,11 @@ async fn postgres_open_request_keeps_a_recorded_stage_without_rewriting_settleme
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    assert_in_flight_stage_contract(&database_url).await;
+    let database = assert_in_flight_stage_contract(&database_url).await;
+    assert_postgres_in_flight_stage_prunes_unrelated_partitions(&database).await;
 }
 
-async fn assert_in_flight_stage_contract(database_url: &str) {
+async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
     let database = Database::connect(database_url).await.unwrap();
     database.migrate().await.unwrap();
     let unique = Uuid::now_v7();
@@ -295,4 +296,57 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
     assert_eq!(error_code.as_deref(), Some("http_502"));
     assert_eq!(stage.as_deref(), Some("response_delivery"));
     assert_eq!(status_code, Some(502));
+    database
+}
+
+async fn assert_postgres_in_flight_stage_prunes_unrelated_partitions(database: &Database) {
+    let mut connection = database.pool.acquire().await.unwrap();
+    for statement in [
+        "CREATE TEMP TABLE request_records (id TEXT, created_at BIGINT, tenant_id TEXT, key_id TEXT, reservation_id TEXT, completed_at BIGINT, in_flight_stage TEXT) PARTITION BY RANGE (created_at)",
+        "CREATE TEMP TABLE in_flight_stage_hot PARTITION OF request_records FOR VALUES FROM (1000) TO (2000)",
+        "CREATE TEMP TABLE in_flight_stage_unrelated PARTITION OF request_records FOR VALUES FROM (2000) TO (3000)",
+        "CREATE TEMP TABLE in_flight_stage_default PARTITION OF request_records DEFAULT",
+        "INSERT INTO request_records VALUES ('request', 1500, 'tenant', 'key', 'reservation', NULL, NULL), ('request', 2500, 'tenant', 'key', 'reservation', NULL, NULL), ('request', 3500, 'tenant', 'key', 'reservation', NULL, NULL)",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+    let mut transaction = connection.begin().await.unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let updated = sqlx::query(sqlx::AssertSqlSafe(
+        Database::postgres_in_flight_stage_update_sql_for_test(1500),
+    ))
+    .bind("upstream_response_body")
+    .bind("request")
+    .bind("tenant")
+    .bind("key")
+    .bind("reservation")
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let touched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+         WHERE l.pid = pg_backend_pid() AND c.relnamespace = pg_my_temp_schema()
+           AND (c.relname LIKE 'in_flight_stage_unrelated%' OR c.relname LIKE 'in_flight_stage_default%')",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap();
+    assert_eq!(touched, 0);
+    let stages: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT in_flight_stage FROM request_records ORDER BY created_at")
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap();
+    assert_eq!(
+        stages,
+        [Some("upstream_response_body".to_owned()), None, None]
+    );
+    transaction.rollback().await.unwrap();
 }
