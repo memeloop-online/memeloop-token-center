@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer } from 'vite';
-import { checkAnalyticsTimezone } from './analytics-timezone.ts';
+import { checkAnalyticsTimezone } from './analytics-timezone.js';
 
 test('analytics browser behavior', { timeout: 60000 }, async context => {
   const executablePath=process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH??chromium.executablePath();
