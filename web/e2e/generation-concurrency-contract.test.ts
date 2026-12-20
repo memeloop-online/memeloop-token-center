@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { GenerationActionRegistry, startCompletionPolling } from '../src/self/generationConcurrency.js';
+import { GenerationActionRegistry, hasPendingGenerationJobs, startCompletionPolling } from '../src/self/generationConcurrency.js';
+
+test('polling continues for every non-terminal generation status', () => {
+  for (const status of ['preparing', 'queued', 'submitting', 'running', 'cancelling']) {
+    assert.equal(hasPendingGenerationJobs([{ status }]), true, `${status} must keep polling active`);
+  }
+  for (const status of ['succeeded', 'failed', 'cancelled']) {
+    assert.equal(hasPendingGenerationJobs([{ status }]), false, `${status} must stop polling`);
+  }
+});
 
 test('polling schedules the next tick only after the current request completes', async () => {
   const callbacks = new Map<number, () => void>();

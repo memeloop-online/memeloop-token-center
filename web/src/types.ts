@@ -945,7 +945,7 @@ export interface GenerationJob {
   model: string;
   driver: string;
   billing_unit: 'job' | 'second' | 'image' | 'megapixel';
-  status: 'queued' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled';
+  status: 'preparing' | 'queued' | 'submitting' | 'running' | 'cancelling' | 'succeeded' | 'failed' | 'cancelled';
   upstream_job_id: string | null;
   estimated_units: number;
   billed_units: number | null;

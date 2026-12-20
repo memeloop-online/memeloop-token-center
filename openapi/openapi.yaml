@@ -13612,7 +13612,7 @@ components:
         model: { type: string }
         driver: { type: string }
         billing_unit: { type: string, enum: [job, second, image, megapixel, million_tokens] }
-        status: { type: string, enum: [queued, running, cancelling, succeeded, failed, cancelled] }
+        status: { type: string, enum: [preparing, queued, submitting, running, cancelling, succeeded, failed, cancelled] }
         upstream_job_id: { type: [string, 'null'] }
         estimated_units: { type: integer, format: int64 }
         billed_units: { type: [integer, 'null'], format: int64 }
