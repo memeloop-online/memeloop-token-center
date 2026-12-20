@@ -401,7 +401,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const manualRelease = parse(read('.github/workflows/manual-release.yml')) as Workflow;
   const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
-  assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ github.workspace }}/target/debug/memeloop-token-center');
+  assert.equal(cucumber?.env?.MTC_E2E_BINARY, "${{ env.MTC_RELEASE_GATEWAY_BINARY || format('{0}/target/debug/memeloop-token-center', github.workspace) }}");
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
   assert.ok(!workflow.includes('Dockerfile.importer'));
   assert.ok(!workflow.includes('memeloop-token-center-importer'));
@@ -509,7 +509,6 @@ test('release contains only runtime images and no retired migration delivery sur
     memory: '${{ steps.memory-scope.outputs.memory }}',
     gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
   });
-  const httpSteps = parsed.jobs?.['signed-host-contracts']?.steps ?? [];
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   const compressedGateway = '${{ runner.temp }}/http-gateway/memeloop-token-center.xz';
   assert.equal(gateway?.with?.path, compressedGateway);
@@ -518,12 +517,16 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(compressGateway?.if, "steps.memory-scope.outputs.memory == 'true'");
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
-  const gatewayDownload = httpSteps.find(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === gateway?.with?.name);
-  assert.equal(gatewayDownload?.with?.path, '${{ runner.temp }}/http-gateway');
-  const verifyGateway = httpSteps.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
-  assert.match(verifyGateway?.run ?? '', /xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
-  assert.match(verifyGateway?.run ?? '', /> "\$RUNNER_TEMP\/release-service-input\/memeloop-token-center"/);
-  assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
+  for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {
+    const job = parsed.jobs?.[name];
+    assert.deepEqual(job?.needs, ['changes', 'memory-binary']);
+    const download = job?.steps?.find(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === gateway?.with?.name);
+    assert.equal(download?.with?.path, '${{ runner.temp }}/http-gateway');
+    const restore = job?.steps?.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
+    assert.match(restore?.run ?? '', /xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
+    assert.match(restore?.run ?? '', /sha256sum --check --strict/);
+    assert.match(restore?.run ?? '', /MTC_RELEASE_GATEWAY_BINARY=.*memeloop-token-center.*GITHUB_ENV/);
+  }
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
