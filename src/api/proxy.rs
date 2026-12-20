@@ -1430,28 +1430,38 @@ async fn route_parsed_request(
                 app_state,
                 &model,
                 &price_currency,
-                false,
+                source_backed,
                 diagnostic_context,
             )
             .await
-            .map(|(price, _)| price)
         })
     });
     let (route_plan, attempt_budget, prefetched_price) = if let Some(price_lookup) = price_lookup {
         match futures_util::future::select(route_planning, price_lookup).await {
             futures_util::future::Either::Left((route_plan, price_lookup)) => {
                 let (route_plan, attempt_budget) = route_plan?;
-                let price = if prefetch_key
+                let prefetched_price = if prefetch_key
                     .as_ref()
                     .is_some_and(|model| model == &route_plan.primary_route().upstream_model)
                 {
-                    Some(price_lookup.await)
+                    Some(price_lookup.await.map(|(price, checkout)| {
+                        if route_plan.primary.is_codex() {
+                            drop(checkout);
+                            (price, None)
+                        } else {
+                            (price, checkout)
+                        }
+                    }))
                 } else {
                     None
                 };
-                (route_plan, attempt_budget, price)
+                (route_plan, attempt_budget, prefetched_price)
             }
             futures_util::future::Either::Right((price, route_planning)) => {
+                let price = price.map(|(price, checkout)| {
+                    drop(checkout);
+                    (price, None)
+                });
                 let (route_plan, attempt_budget) = route_planning.await?;
                 (route_plan, attempt_budget, Some(price))
             }
@@ -1505,7 +1515,7 @@ async fn route_parsed_request(
             .is_some_and(|model| model == &primary.upstream_model)
     });
     let (price, checkout) = match prefetched_price {
-        Some(price) => (price?, None),
+        Some(price) => price?,
         None => {
             load_model_price_for_admission(
                 state,
