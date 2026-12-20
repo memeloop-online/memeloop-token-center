@@ -976,7 +976,7 @@ impl Journal {
     }
 
     pub(crate) fn submit_cancelled(
-        &self,
+        self: &Arc<Self>,
         request_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
@@ -994,7 +994,7 @@ impl Journal {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_unobserved(
-        &self,
+        self: &Arc<Self>,
         request_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
@@ -1042,7 +1042,8 @@ impl Journal {
             false,
             stage,
         );
-        self.submit_with_preparation(snapshot, (), None, async { None });
+        let receipt_id = self.submit_with_preparation(snapshot, (), None, async { None });
+        self.start_operational_observation(receipt_id);
     }
 
     pub(crate) fn mark_unknown(&self, request_id: Uuid) {
