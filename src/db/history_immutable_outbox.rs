@@ -11,6 +11,8 @@ pub(crate) use event_capture::{
 };
 pub(super) use summary_batch::SummaryBatch;
 
+const PREPARATION_WINDOW_SIZE: usize = 4;
+
 // Run bounded preparation windows and finish every future in a window before
 // yielding results. A buffered successor can otherwise hold the last pool slot
 // while the consumer awaits work outside the polled stream.
@@ -19,9 +21,16 @@ fn preparation_windows<F: std::future::Future>(
 ) -> impl futures_util::Stream<Item = F::Output> {
     use futures_util::{StreamExt, stream};
     pending
-        .chunks(4)
+        .chunks(PREPARATION_WINDOW_SIZE)
         .then(futures_util::future::join_all)
         .flat_map(stream::iter)
+}
+
+struct PreparedHistoryDelivery {
+    identity: crate::request_history::HistoryIdentity,
+    revision: i64,
+    original: Option<String>,
+    delivery: String,
 }
 
 struct PendingHistoryCapture {
@@ -1418,7 +1427,12 @@ impl Database {
                     created_at: row.try_get("created_at")?,
                 };
                 if let Some(frozen) = row.try_get::<Option<String>, _>("delivery_snapshot")? {
-                    return Ok::<_, HistoryError>((identity, revision, None, frozen));
+                    return Ok::<_, HistoryError>(PreparedHistoryDelivery {
+                        identity,
+                        revision,
+                        original: None,
+                        delivery: frozen,
+                    });
                 }
                 let original: String = row.try_get("snapshot")?;
                 let envelope = decode_captured_envelope(&original, &identity, revision)?;
@@ -1440,42 +1454,190 @@ impl Database {
                     ));
                 }
                 let frozen = serde_json::to_string(&delivery)?;
-                Ok((identity, revision, Some(original), frozen))
+                Ok(PreparedHistoryDelivery {
+                    identity,
+                    revision,
+                    original: Some(original),
+                    delivery: frozen,
+                })
             }
         });
         let prepared = preparation_windows(prepared);
         futures_util::pin_mut!(prepared);
-        while let Some(result) = prepared.next().await {
-            let (identity, revision, original, frozen) = result?;
-            let stored = if let Some(original) = original {
-                // No row means the captured envelope changed/disappeared.
-                // A returned NULL means our bytes won or exactly match the
-                // concurrent winner. Otherwise use the winner's stored bytes.
-                sqlx::query_scalar::<_, Option<String>>(FREEZE_DELIVERY)
-                    .bind(&frozen)
-                    .bind(revision)
-                    .bind(original)
-                    .bind(&identity.source)
-                    .bind(identity.request_id.to_string())
-                    .bind(identity.tenant_id.to_string())
-                    .bind(identity.key_id.to_string())
-                    .bind(identity.created_at)
-                    .fetch_optional(&self.pool)
-                    .await?
-                    .map(|other| other.unwrap_or(frozen))
-            } else {
-                Some(frozen)
-            };
-            if let Some(stored) = stored {
-                let snapshot: HistorySnapshot = serde_json::from_str(&stored)?;
-                if snapshot.identity != identity || snapshot.revision != revision {
-                    return Err(HistoryError::Invalid("immutable frozen delivery identity"));
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            let mut window = Vec::with_capacity(PREPARATION_WINDOW_SIZE);
+            let mut prepared_in_window = 0;
+            while let Some(result) = prepared.next().await {
+                let delivery = match result {
+                    Ok(delivery) => delivery,
+                    Err(error) => {
+                        if !window.is_empty() {
+                            self.freeze_prepared_history_window_postgres(
+                                std::mem::take(&mut window),
+                                &mut snapshots,
+                            )
+                            .await?;
+                        }
+                        return Err(error);
+                    }
+                };
+                window.push(delivery);
+                prepared_in_window += 1;
+                if prepared_in_window == PREPARATION_WINDOW_SIZE {
+                    self.freeze_prepared_history_window_postgres(
+                        std::mem::take(&mut window),
+                        &mut snapshots,
+                    )
+                    .await?;
+                    prepared_in_window = 0;
                 }
-                snapshots.push(snapshot);
+            }
+            if !window.is_empty() {
+                self.freeze_prepared_history_window_postgres(window, &mut snapshots)
+                    .await?;
+            }
+        } else {
+            while let Some(result) = prepared.next().await {
+                let PreparedHistoryDelivery {
+                    identity,
+                    revision,
+                    original,
+                    delivery,
+                } = result?;
+                let stored = if let Some(original) = original {
+                    // No row means the captured envelope changed/disappeared.
+                    // A returned NULL means our bytes won or exactly match the
+                    // concurrent winner. Otherwise use the winner's stored bytes.
+                    sqlx::query_scalar::<_, Option<String>>(FREEZE_DELIVERY)
+                        .bind(&delivery)
+                        .bind(revision)
+                        .bind(original)
+                        .bind(&identity.source)
+                        .bind(identity.request_id.to_string())
+                        .bind(identity.tenant_id.to_string())
+                        .bind(identity.key_id.to_string())
+                        .bind(identity.created_at)
+                        .fetch_optional(&self.pool)
+                        .await?
+                        .map(|other| other.unwrap_or(delivery))
+                } else {
+                    Some(delivery)
+                };
+                if let Some(stored) = stored {
+                    let snapshot: HistorySnapshot = serde_json::from_str(&stored)?;
+                    if snapshot.identity != identity || snapshot.revision != revision {
+                        return Err(HistoryError::Invalid("immutable frozen delivery identity"));
+                    }
+                    snapshots.push(snapshot);
+                }
             }
         }
         Ok(snapshots)
     }
+
+    async fn freeze_prepared_history_window_postgres(
+        &self,
+        deliveries: Vec<PreparedHistoryDelivery>,
+        snapshots: &mut Vec<crate::request_history::HistorySnapshot>,
+    ) -> Result<(), crate::request_history::HistoryError> {
+        use crate::request_history::{HistoryError, HistorySnapshot};
+        use std::collections::HashMap;
+
+        let update_count = deliveries
+            .iter()
+            .filter(|delivery| delivery.original.is_some())
+            .count();
+        let mut stored_by_revision = HashMap::with_capacity(update_count);
+        if update_count > 0 {
+            let sql = postgres_freeze_delivery_sql(update_count);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            for delivery in deliveries
+                .iter()
+                .filter(|delivery| delivery.original.is_some())
+            {
+                query = query
+                    .bind(delivery.revision)
+                    .bind(&delivery.delivery)
+                    .bind(
+                        delivery
+                            .original
+                            .as_deref()
+                            .expect("filtered freeze delivery has an original"),
+                    )
+                    .bind(&delivery.identity.source)
+                    .bind(delivery.identity.request_id.to_string())
+                    .bind(delivery.identity.tenant_id.to_string())
+                    .bind(delivery.identity.key_id.to_string())
+                    .bind(delivery.identity.created_at);
+            }
+            for row in query.fetch_all(&self.pool).await? {
+                let revision: i64 = row.try_get(0)?;
+                let winner: Option<String> = row.try_get(1)?;
+                stored_by_revision.insert(revision, winner);
+            }
+        }
+
+        // Iterate in prepared-page order. A missing returning row means the
+        // captured envelope or identity changed, or the row was deleted; skip
+        // it exactly as the scalar FREEZE_DELIVERY path does. NULL means our
+        // bytes won or matched the concurrent winner; otherwise retain theirs.
+        for PreparedHistoryDelivery {
+            identity,
+            revision,
+            original,
+            delivery,
+        } in deliveries
+        {
+            let stored = if original.is_some() {
+                match stored_by_revision.remove(&revision) {
+                    Some(winner) => winner.unwrap_or(delivery),
+                    None => continue,
+                }
+            } else {
+                delivery
+            };
+            let snapshot: HistorySnapshot = serde_json::from_str(&stored)?;
+            if snapshot.identity != identity || snapshot.revision != revision {
+                return Err(HistoryError::Invalid("immutable frozen delivery identity"));
+            }
+            snapshots.push(snapshot);
+        }
+        Ok(())
+    }
+}
+
+fn postgres_freeze_delivery_sql(row_count: usize) -> String {
+    use std::fmt::Write;
+
+    let mut values = String::new();
+    for index in 0..row_count {
+        if index > 0 {
+            values.push(',');
+        }
+        let base = index * 8 + 1;
+        write!(
+            values,
+            "(${base}::BIGINT,${}::TEXT,${}::TEXT,${}::TEXT,${}::TEXT,${}::TEXT,${}::TEXT,${}::BIGINT)",
+            base + 1,
+            base + 2,
+            base + 3,
+            base + 4,
+            base + 5,
+            base + 6,
+            base + 7,
+        )
+        .expect("writing to a String cannot fail");
+    }
+    format!(
+        "UPDATE request_history_immutable_outbox AS target
+         SET delivery_snapshot=COALESCE(target.delivery_snapshot,incoming.delivery)
+         FROM (VALUES {values}) AS incoming(revision,delivery,original,source,request_id,tenant_id,key_id,created_at)
+         WHERE target.revision=incoming.revision AND target.snapshot=incoming.original
+           AND target.source=incoming.source AND target.request_id=incoming.request_id
+           AND target.tenant_id=incoming.tenant_id AND target.key_id=incoming.key_id
+           AND target.created_at=incoming.created_at
+         RETURNING target.revision,NULLIF(target.delivery_snapshot,incoming.delivery)"
+    )
 }
 
 pub(super) const FREEZE_DELIVERY: &str = "UPDATE request_history_immutable_outbox
@@ -1512,6 +1674,194 @@ mod tests {
 
     use super::*;
     use crate::request_history::{HistoryIdentity, HistorySnapshot};
+
+    fn test_history_identity(source: &str, revision: i64) -> HistoryIdentity {
+        HistoryIdentity {
+            source: source.to_owned(),
+            request_id: Uuid::now_v7(),
+            tenant_id: Uuid::now_v7(),
+            key_id: Uuid::now_v7(),
+            created_at: revision,
+        }
+    }
+
+    fn test_capture_envelope(identity: &HistoryIdentity, revision: i64) -> String {
+        serde_json::json!({
+            "version": 1,
+            "source": identity.source.clone(),
+            "revision": revision,
+            "request_id": identity.request_id.to_string(),
+            "tenant_id": identity.tenant_id.to_string(),
+            "key_id": identity.key_id.to_string(),
+            "created_at": identity.created_at,
+            "payload": null,
+            "read_model": null,
+            "statistics": null,
+            "filter_cost_micros": null,
+        })
+        .to_string()
+    }
+
+    fn test_delivery(
+        identity: &HistoryIdentity,
+        revision: i64,
+        filter_cost_micros: Option<i64>,
+    ) -> String {
+        serde_json::to_string(&HistorySnapshot {
+            identity: identity.clone(),
+            revision,
+            payload: None,
+            read_model: Value::Null,
+            statistics: None,
+            filter_cost_micros,
+        })
+        .unwrap()
+    }
+
+    async fn insert_test_outbox_row(
+        db: &Database,
+        identity: &HistoryIdentity,
+        revision: i64,
+        snapshot: &str,
+        delivery: Option<&str>,
+    ) {
+        sqlx::query("INSERT INTO request_history_immutable_outbox (revision,source,request_id,tenant_id,key_id,created_at,snapshot,delivery_snapshot) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(revision)
+            .bind(&identity.source)
+            .bind(identity.request_id.to_string())
+            .bind(identity.tenant_id.to_string())
+            .bind(identity.key_id.to_string())
+            .bind(identity.created_at)
+            .bind(snapshot)
+            .bind(delivery)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn postgres_freeze_delivery_values_match_the_preparation_window() {
+        let sql = postgres_freeze_delivery_sql(PREPARATION_WINDOW_SIZE);
+        assert_eq!(sql.matches("::BIGINT").count(), PREPARATION_WINDOW_SIZE * 2);
+        assert_eq!(sql.matches("::TEXT").count(), PREPARATION_WINDOW_SIZE * 6);
+        assert!(sql.contains("$32::BIGINT"));
+        assert!(!sql.contains("$33"));
+    }
+
+    #[tokio::test]
+    async fn postgres_freeze_delivery_batch_preserves_concurrent_and_missing_rows() {
+        let Ok(postgres) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        let fixture = crate::db::test_support::PostgresTestDatabase::create(&postgres).await;
+        let db = Database::connect_with_max(fixture.url(), 4).await.unwrap();
+        db.migrate().await.unwrap();
+
+        let frozen_identity = test_history_identity("event", 25);
+        let frozen = test_delivery(&frozen_identity, 25, Some(25));
+        insert_test_outbox_row(&db, &frozen_identity, 25, "{}", Some(&frozen)).await;
+
+        let winner_identity = test_history_identity("event", 23);
+        let original23 = test_capture_envelope(&winner_identity, 23);
+        let winner = test_delivery(&winner_identity, 23, Some(7));
+        insert_test_outbox_row(&db, &winner_identity, 23, &original23, Some(&winner)).await;
+
+        let changed_identity = test_history_identity("event", 21);
+        let original21 = test_capture_envelope(&changed_identity, 21);
+        insert_test_outbox_row(&db, &changed_identity, 21, &original21, None).await;
+
+        let identity22 = test_history_identity("event", 22);
+        let original22 = test_capture_envelope(&identity22, 22);
+        insert_test_outbox_row(&db, &identity22, 22, &original22, None).await;
+        let mut wrong_identity22 = identity22.clone();
+        wrong_identity22.key_id = Uuid::now_v7();
+
+        let mut snapshots = Vec::new();
+        db.freeze_prepared_history_window_postgres(
+            vec![
+                PreparedHistoryDelivery {
+                    identity: frozen_identity.clone(),
+                    revision: 25,
+                    original: None,
+                    delivery: frozen.clone(),
+                },
+                PreparedHistoryDelivery {
+                    identity: winner_identity.clone(),
+                    revision: 23,
+                    original: Some(original23),
+                    delivery: test_delivery(&winner_identity, 23, Some(23)),
+                },
+                PreparedHistoryDelivery {
+                    identity: changed_identity.clone(),
+                    revision: 21,
+                    original: Some("changed".into()),
+                    delivery: test_delivery(&changed_identity, 21, Some(21)),
+                },
+                PreparedHistoryDelivery {
+                    identity: wrong_identity22.clone(),
+                    revision: 22,
+                    original: Some(original22),
+                    delivery: test_delivery(&wrong_identity22, 22, Some(22)),
+                },
+            ],
+            &mut snapshots,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot.revision)
+                .collect::<Vec<_>>(),
+            vec![25, 23]
+        );
+        assert_eq!(snapshots[0].filter_cost_micros, Some(25));
+        assert_eq!(snapshots[1].filter_cost_micros, Some(7));
+        let unchanged: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT delivery_snapshot FROM request_history_immutable_outbox WHERE revision IN (21,22) ORDER BY revision",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, vec![None, None]);
+
+        let identity20 = test_history_identity("event", 20);
+        let original20 = test_capture_envelope(&identity20, 20);
+        insert_test_outbox_row(&db, &identity20, 20, &original20, None).await;
+        let deleted_identity = test_history_identity("event", 24);
+        db.freeze_prepared_history_window_postgres(
+            vec![
+                PreparedHistoryDelivery {
+                    identity: identity20.clone(),
+                    revision: 20,
+                    original: Some(original20),
+                    delivery: test_delivery(&identity20, 20, Some(20)),
+                },
+                PreparedHistoryDelivery {
+                    identity: deleted_identity.clone(),
+                    revision: 24,
+                    original: Some("deleted".into()),
+                    delivery: test_delivery(&deleted_identity, 24, None),
+                },
+            ],
+            &mut snapshots,
+        )
+        .await
+        .unwrap();
+        assert_eq!(snapshots.last().unwrap().revision, 20);
+        assert_eq!(snapshots.len(), 3);
+        let stored: Option<String> = sqlx::query_scalar(
+            "SELECT delivery_snapshot FROM request_history_immutable_outbox WHERE revision=20",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let expected = serde_json::to_string(&snapshots[2]).unwrap();
+        assert_eq!(stored.as_deref(), Some(expected.as_str()));
+
+        db.close().await;
+        fixture.cleanup().await;
+    }
 
     #[test]
     fn pending_history_capture_groups_keep_identity_revision_order() {
