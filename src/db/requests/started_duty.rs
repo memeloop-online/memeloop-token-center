@@ -526,13 +526,12 @@ mod tests {
             }
         }
         assert!(observed, "active legacy publishers retain their duty");
-        let marker: i64 = sqlx::query_scalar(
-            "SELECT started_event_pending FROM request_records WHERE id=$1",
-        )
-        .bind(pending)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+        let marker: i64 =
+            sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id=$1")
+                .bind(pending)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
         assert_eq!(marker, 1);
         sqlx::query("UPDATE request_records SET started_event_pending=0 WHERE id=$1")
             .bind(pending)
@@ -577,17 +576,20 @@ mod tests {
             }
         }
         assert!(complete);
-        let advances: i64 =
-            sqlx::query_scalar("SELECT advances FROM started_duty_scan_advances")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
+        let advances: i64 = sqlx::query_scalar("SELECT advances FROM started_duty_scan_advances")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
         assert_eq!(advances, 2, "two 32-row pages commit one range each");
 
         // A busy pending row stops the checkpoint just before itself. Once the
         // lock clears, the next pass freezes and clears it without skipping it.
-        sqlx::query("UPDATE request_started_duty_receipt SET legacy_sweep_complete=false WHERE singleton=1")
-            .execute(&db.pool).await.unwrap();
+        sqlx::query(
+            "UPDATE request_started_duty_receipt SET legacy_sweep_complete=false WHERE singleton=1",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE request_started_duty_scan SET leaf_oid=0,after_id='',after_at=0 WHERE singleton=1")
             .execute(&db.pool).await.unwrap();
         sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1")
