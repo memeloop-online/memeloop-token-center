@@ -16,6 +16,14 @@ pub(crate) struct OrphanReservationScan {
     reservation_cutoff: Option<i64>,
     settled_request_after: Option<(i64, String, String, String)>,
     settled_request_cutoff: Option<i64>,
+    reserved_done: bool,
+    settled_done: bool,
+}
+
+impl OrphanReservationScan {
+    pub(crate) fn has_more(&self) -> bool {
+        !(self.reserved_done && self.settled_done)
+    }
 }
 
 impl Database {
@@ -160,14 +168,20 @@ impl Database {
         }
         // Each lane gets an index-bounded page on every tick. Completed settled
         // history must never consume the reserved lane's candidate budget.
+        if !scan.has_more() {
+            scan.reserved_done = false;
+            scan.settled_done = false;
+        }
         let reserved_cutoff = *scan.reservation_cutoff.get_or_insert(cutoff);
         let reserved_page = match &scan.reservation_after {
+            _ if scan.reserved_done => Vec::new(),
             Some((created, id)) => sqlx::query("SELECT id, created_at FROM usage_reservations WHERE status = 'reserved' AND created_at < $1 AND (created_at, id) > ($2, $3) ORDER BY created_at, id LIMIT $4")
                 .bind(reserved_cutoff).bind(created).bind(id).bind(limit).fetch_all(&self.pool).await?,
             None => sqlx::query("SELECT id, created_at FROM usage_reservations WHERE status = 'reserved' AND created_at < $1 ORDER BY created_at, id LIMIT $2")
                 .bind(reserved_cutoff).bind(limit).fetch_all(&self.pool).await?,
         };
         if reserved_page.is_empty() {
+            scan.reserved_done = true;
             scan.reservation_after = None;
             scan.reservation_cutoff = None;
         }
@@ -180,12 +194,14 @@ impl Database {
         }
         let settled_cutoff = *scan.settled_request_cutoff.get_or_insert(cutoff);
         let settled_page = match &scan.settled_request_after {
+            _ if scan.settled_done => Vec::new(),
             Some((created, tenant, key, id)) => sqlx::query("SELECT created_at, tenant_id, key_id, id, reservation_id FROM request_records WHERE completed_at IS NULL AND submission_started_at IS NULL AND created_at < $1 AND (created_at, tenant_id, key_id, id) > ($2, $3, $4, $5) ORDER BY created_at, tenant_id, key_id, id LIMIT $6")
                 .bind(settled_cutoff).bind(created).bind(tenant).bind(key).bind(id).bind(limit).fetch_all(&self.pool).await?,
             None => sqlx::query("SELECT created_at, tenant_id, key_id, id, reservation_id FROM request_records WHERE completed_at IS NULL AND submission_started_at IS NULL AND created_at < $1 ORDER BY created_at, tenant_id, key_id, id LIMIT $2")
                 .bind(settled_cutoff).bind(limit).fetch_all(&self.pool).await?,
         };
         if settled_page.is_empty() {
+            scan.settled_done = true;
             scan.settled_request_after = None;
             scan.settled_request_cutoff = None;
         }

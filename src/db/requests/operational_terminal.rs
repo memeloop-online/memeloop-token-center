@@ -36,6 +36,12 @@ pub(crate) struct ExpiredProxyOwnerScan {
     upper: Option<i64>,
 }
 
+impl ExpiredProxyOwnerScan {
+    pub(crate) fn has_more(&self) -> bool {
+        self.after.is_some()
+    }
+}
+
 fn conflict() -> AppError {
     AppError::Conflict("operational terminal authority or receipt mismatch".into())
 }

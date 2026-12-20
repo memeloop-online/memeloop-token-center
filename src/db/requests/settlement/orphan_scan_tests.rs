@@ -79,6 +79,7 @@ async fn settled_history_does_not_starve_reserved_contract(database: &Database) 
         1,
         "completed settled history must not consume the reserved page"
     );
+    assert!(scan.has_more());
     let finance = finance_snapshot(database, reserved.id).await;
     assert_eq!(
         database
@@ -89,6 +90,7 @@ async fn settled_history_does_not_starve_reserved_contract(database: &Database) 
     );
     assert_eq!(finance_snapshot(database, reserved.id).await, finance);
 
+    assert!(!scan.has_more());
     // A legacy split writer can have settled finance without a terminal request.
     let settled = database.reserve_usage(&key, &price, 0, 1).await.unwrap();
     let request_id = Uuid::now_v7();
