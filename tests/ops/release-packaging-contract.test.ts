@@ -143,11 +143,10 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.match(job.env!.MTC_FIXTURE_INSTALLER_REVISION!, /^[0-9a-f]{40}$/);
   const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
   const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
-  const gatewayDownload = job.steps!.findIndex(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === 'http-gateway-${{ github.sha }}');
-  const gatewayVerify = job.steps!.findIndex(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
+  const gatewayVerify = job.steps!.findIndex(step => step.uses === './.github/actions/restore-gateway');
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
   assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
-  assert.ok(gatewayDownload >= 0 && gatewayVerify > gatewayDownload && http > gatewayVerify);
+  assert.ok(gatewayVerify >= 0 && http > gatewayVerify);
   const prepare = read('.github/actions/prepare-signed-host/action.yml');
   assert.match(prepare, /sha256sum --check --strict[\s\S]*crane config[\s\S]*org\.opencontainers\.image\.revision[\s\S]*crane export[\s\S]*--mtc-cosign-runtime-check/);
   const install = read('.github/actions/install-signed-host-fixture/action.yml');
@@ -180,7 +179,7 @@ test('real object storage runs once and partitioned tests keep their full proxy 
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
-  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
   assert.deepEqual(env?.CI_SOURCE_PATHS?.trim().split('\n'), [
     '/*', '!/vendor/oci-client/tests/fixtures/blob.tar.gz', '!/docs/screenshots/', '!/docs/public/images/',
   ]);
@@ -207,7 +206,7 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
 });
 
 test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
-  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
   type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
   const optional = (step: SnapshotStep) => {
     assert.equal(step['continue-on-error'], true);
@@ -520,13 +519,18 @@ test('release contains only runtime images and no retired migration delivery sur
   for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {
     const job = parsed.jobs?.[name];
     assert.deepEqual(job?.needs, ['changes', 'memory-binary']);
-    const download = job?.steps?.find(step => step.uses?.startsWith('actions/download-artifact@') && step.with?.name === gateway?.with?.name);
-    assert.equal(download?.with?.path, '${{ runner.temp }}/http-gateway');
-    const restore = job?.steps?.find(step => step.env?.GATEWAY_SHA256 === '${{ needs.memory-binary.outputs.gateway_sha256 }}');
-    assert.match(restore?.run ?? '', /xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
-    assert.match(restore?.run ?? '', /sha256sum --check --strict/);
-    assert.match(restore?.run ?? '', /MTC_RELEASE_GATEWAY_BINARY=.*memeloop-token-center.*GITHUB_ENV/);
+    const action: WorkflowStep | undefined = job?.steps?.find(step => step.uses === './.github/actions/restore-gateway');
+    assert.equal(action?.if, "needs.memory-binary.outputs.memory == 'true'");
+    assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   }
+  const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  const [downloadGateway, verifyGateway] = restoreGateway.steps;
+  assert.equal(downloadGateway?.with?.name, gateway?.with?.name);
+  assert.equal(downloadGateway?.with?.path, '${{ runner.temp }}/http-gateway');
+  assert.equal(verifyGateway?.env?.GATEWAY_SHA256, '${{ inputs.sha256 }}');
+  assert.match(verifyGateway?.run ?? '', /xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
+  assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
+  assert.match(verifyGateway?.run ?? '', /MTC_RELEASE_GATEWAY_BINARY=.*memeloop-token-center.*GITHUB_ENV/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
