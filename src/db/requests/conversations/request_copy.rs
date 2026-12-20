@@ -223,7 +223,7 @@ impl Database {
                 stored_prefix,
                 ..
             } = retained;
-            let archive_write = self.archive_claimed_conversation(
+            let archive_write = Box::pin(self.archive_claimed_conversation(
                 owner,
                 copy.request_id,
                 Some(ExactSecondaryWrite {
@@ -233,7 +233,7 @@ impl Database {
                     encoded: &encoded,
                 }),
                 None,
-            );
+            ));
             let result = self
                 .drive_session_body_archive_with_heartbeat_at_interval(
                     owner,
@@ -294,7 +294,7 @@ impl Database {
             return self.request_copy_projection_matches(copy).await;
         };
         let encoded = encoded.to_string();
-        let archive_write = self.store_reviewed_body(
+        let archive_write = Box::pin(self.store_reviewed_body(
             owner,
             ReviewedSource::Request(copy, &claimed_hash),
             body.atoms,
@@ -302,7 +302,7 @@ impl Database {
             &body.media,
             &snapshot,
             &encoded,
-        );
+        ));
         let result = self
             .drive_session_body_archive_with_heartbeat_at_interval(
                 owner,
