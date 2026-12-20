@@ -2993,11 +2993,10 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     );
     assert_eq!(live_claim().await, first, "the live owner must not change");
 
-    // This body has no declared session, so its write needs the exclusive
-    // stats gate. Force a real rollback and observe the released lease before
-    // letting the next claim succeed, rather than inferring overlap from attempts.
+    // Ordinary writers can now overlap a new unnamed body. Hold a rebuild
+    // to force a real conflict and observe the released lease before retry.
     let mut online = fresh.state.db.pool.begin().await.unwrap();
-    lock_request_stats_writer_in_transaction(&mut online)
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut online)
         .await
         .unwrap();
     fresh_gate.1.notify_one();
@@ -3993,8 +3992,10 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
             .await
             .unwrap();
         let owner = fixture.claim().await;
-        let _session = db.archive_writers.session(&key, "busy-session").await;
-        let _rebuild = db.archive_writers.rebuild.lock().await;
+        let _busy = match session {
+            Some(id) => db.archive_writers.session(&key, id).await,
+            None => db.archive_writers.key(&key).await,
+        };
         let completed = tokio::time::timeout(
             crate::worker::WRITE_INTERVAL * 10,
             crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
