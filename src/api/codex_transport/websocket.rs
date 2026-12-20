@@ -374,22 +374,44 @@ impl Turn {
         };
         let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
         let mut downstream = self.downstream.clone();
-        let reusable = if let Some(Idle::Native(mut idle)) = idle
-            && idle.identity == identity
-            && self.previous.as_ref().is_none_or(|id| id == &idle.response)
-        {
-            let ready = tokio::select! {
-                biased;
-                _ = downstream.changed() => return Err("downstream_disconnected"),
-                ready = upstream::reusable(&mut idle.socket) => ready,
-            };
-            if !ready {
-                tracing::warn!(request_id = %handshake.request_id, continuation = self.previous.is_some(),
-                    "discarding unavailable idle websocket before create");
+        let reusable = match idle {
+            Some(Idle::Native(mut idle))
+                if idle.identity == identity
+                    && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
+            {
+                let ready = tokio::select! {
+                    biased;
+                    _ = downstream.changed() => return Err("downstream_disconnected"),
+                    ready = upstream::reusable(&mut idle.socket) => ready,
+                };
+                if !ready {
+                    tracing::warn!(request_id = %handshake.request_id, continuation = self.previous.is_some(),
+                        "discarding unavailable idle websocket before create");
+                }
+                ready.then_some(idle.socket)
             }
-            ready.then_some(idle.socket)
-        } else {
-            None
+            prior if self.previous.is_some() => {
+                let old = match &prior {
+                    Some(Idle::Native(old)) => Some(&old.identity),
+                    _ => None,
+                };
+                tracing::warn!(
+                    request_id = %handshake.request_id,
+                    stage = "websocket_continuation",
+                    socket_present = old.is_some(),
+                    account_changed = old.is_some_and(|v| v.account != identity.account),
+                    route_changed = old.is_some_and(|v| v.route != identity.route),
+                    credential_changed = old.is_some_and(|v| v.credential != identity.credential),
+                    transport_changed = old.is_some_and(|v| v.transport != identity.transport),
+                    session_changed = old.is_some_and(|v| v.session != identity.session),
+                    model_changed = old.is_some_and(|v| v.model != identity.model),
+                    protocol_changed = old.is_some_and(|v| v.protocol != identity.protocol),
+                    response_changed = matches!(&prior, Some(Idle::Native(v)) if self.previous.as_ref() != Some(&v.response)),
+                    "WebSocket continuation requires a fresh request"
+                );
+                None
+            }
+            _ => None,
         };
         let mut socket = match reusable {
             Some(socket) => socket,
