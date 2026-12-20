@@ -213,44 +213,74 @@ async fn read_unknown_receipt(
     request_id: Uuid,
     active_owners: usize,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(3), async {
-      assert_unknown_request(fixture, request_id, active_owners).await;
-      loop {
-        if let Some(receipt) = fixture
-            .state
-            .pending_terminals
-            .receipt_jsons_for_test()
-            .into_iter()
-            .find(|receipt| receipt["request_id"] == request_id.to_string())
-        {
-        assert_eq!(receipt["usage_basis"], "not_observed");
-        assert_eq!(receipt["claim"]["request_id"], receipt["request_id"]);
-        assert_eq!(receipt["claim"]["tenant_id"], receipt["tenant_id"]);
-        assert_eq!(receipt["claim"]["key_id"], fixture.key_id.to_string());
-        assert_eq!(
-            receipt["claim"]["reservation_id"],
-            receipt["reservation"]["id"]
-        );
-        assert!(receipt["claim"]["fence"].as_str().is_some());
-        assert!(
-            receipt["claim"]["contract_digest"]
-                .as_str()
-                .is_some_and(|digest| !digest.is_empty())
-        );
-        let detail = fixture.state.db.request_archive_refs(fixture.key_id, request_id)
-            .await.unwrap();
-        let operational = detail.view.operational_terminal.as_ref().unwrap();
-        assert_eq!(json!(detail.view.status_code), receipt["operational_terminal"]["status_code"]);
-        assert_eq!(json!(detail.view.error_code), receipt["operational_terminal"]["error_code"]);
-        assert_eq!(json!(detail.view.terminal_cause_code), receipt["operational_terminal"]["terminal_cause"]);
-        assert_eq!(json!(operational.completed_at), receipt["operational_terminal"]["completed_at"]);
-        assert_eq!(json!(operational.stage), receipt["operational_terminal"]["stage"]);
-        return receipt;
-        }
-        // This probe reads the journal directory synchronously.
-        tokio::time::sleep(OBSERVATION_INTERVAL).await;
-      }
-    }).await.expect("unknown terminal evidence and visible runtime failure must converge within the original budget")
+    let receipt = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            assert_unknown_request(fixture, request_id, active_owners),
+            async {
+                loop {
+                    if let Some(receipt) = fixture
+                        .state
+                        .pending_terminals
+                        .receipt_jsons_for_test()
+                        .into_iter()
+                        .find(|receipt| receipt["request_id"] == request_id.to_string())
+                    {
+                        return receipt;
+                    }
+                    // This probe reads the journal directory synchronously.
+                    tokio::time::sleep(OBSERVATION_INTERVAL).await;
+                }
+            }
+        )
+        .await
+        .1
+    })
+    .await
+    .expect(
+        "unknown terminal evidence and visible runtime failure must converge within the original budget",
+    );
+    assert_eq!(receipt["usage_basis"], "not_observed");
+    assert_eq!(receipt["claim"]["request_id"], receipt["request_id"]);
+    assert_eq!(receipt["claim"]["tenant_id"], receipt["tenant_id"]);
+    assert_eq!(receipt["claim"]["key_id"], fixture.key_id.to_string());
+    assert_eq!(
+        receipt["claim"]["reservation_id"],
+        receipt["reservation"]["id"]
+    );
+    assert!(receipt["claim"]["fence"].as_str().is_some());
+    assert!(
+        receipt["claim"]["contract_digest"]
+            .as_str()
+            .is_some_and(|digest| !digest.is_empty())
+    );
+    let detail = fixture
+        .state
+        .db
+        .request_archive_refs(fixture.key_id, request_id)
+        .await
+        .unwrap();
+    let operational = detail.view.operational_terminal.as_ref().unwrap();
+    assert_eq!(
+        json!(detail.view.status_code),
+        receipt["operational_terminal"]["status_code"]
+    );
+    assert_eq!(
+        json!(detail.view.error_code),
+        receipt["operational_terminal"]["error_code"]
+    );
+    assert_eq!(
+        json!(detail.view.terminal_cause_code),
+        receipt["operational_terminal"]["terminal_cause"]
+    );
+    assert_eq!(
+        json!(operational.completed_at),
+        receipt["operational_terminal"]["completed_at"]
+    );
+    assert_eq!(
+        json!(operational.stage),
+        receipt["operational_terminal"]["stage"]
+    );
+    receipt
 }
 
 async fn cancel_before_headers(stream: bool) {
