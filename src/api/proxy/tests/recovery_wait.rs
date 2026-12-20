@@ -51,7 +51,7 @@ async fn sixty_five_production_recovery_waiters_reach_the_database_without_count
         waiters.push(waiting);
     }
     drop(held);
-    for waiting in waiters {
+    futures_util::future::join_all(waiters.into_iter().map(|waiting| async move {
         let (route, admission, mut guard) = tokio::time::timeout_at(deadline, waiting)
             .await
             .unwrap()
@@ -62,7 +62,8 @@ async fn sixty_five_production_recovery_waiters_reach_the_database_without_count
         assert_eq!(route.transport_revision, candidate.transport_revision);
         assert!(admission.is_healthy());
         guard.abandon_without_observe().await;
-    }
+    }))
+    .await;
 }
 
 #[tokio::test]

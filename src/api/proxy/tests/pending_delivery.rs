@@ -917,33 +917,46 @@ async fn provider_reported_authority_arbitration_keeps_durable_bytes_and_release
                 .await
                 .unwrap();
         }
-        drain_archive_capture(&fixture).await;
+        drain_completed_response_archive(&fixture).await;
         assert!(fixture.state.proxy_memory_budget.snapshot().0 > 0);
+        let journal = &fixture.state.pending_terminals;
+        let publication = journal.hold_publication_for_test().await;
+        // The snapshot identifies the receipt but does not prove durability.
+        let (receipt_id, _) = wait_for_receipt(&fixture).await;
         drop(held);
-        let (receipt_id, receipt) = wait_for_receipt(&fixture).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !journal.awaiting_arbitration_publication_for_test(receipt_id) {
+                tokio::task::yield_now().await;
+            }
+            assert!(!journal.contains_receipt_for_test(receipt_id));
+            drop(publication);
+            loop {
+                let (used, _, retained, _) = fixture.state.proxy_memory_budget.snapshot();
+                if !journal.resident_for_test(receipt_id) && used == 0 && retained == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "arbitration timeout: already_finished={already_finished}, resident={}, awaiting_publication={}, durable={}, memory={:?}",
+                journal.resident_for_test(receipt_id),
+                journal.awaiting_arbitration_publication_for_test(receipt_id),
+                journal.contains_receipt_for_test(receipt_id),
+                fixture.state.proxy_memory_budget.snapshot(),
+            )
+        });
+        let path = journal
+            .directory_for_test()
+            .join(format!("{receipt_id}.json"));
+        let receipt: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+        assert_eq!(receipt["reconciliation_required"], true);
         assert_eq!(receipt["usage_basis"], "provider_reported");
         assert_eq!(receipt["usage"]["input_tokens"], 3);
         assert_eq!(receipt["usage"]["output_tokens"], 2);
         assert!(receipt["conversation"].is_object());
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if fixture.state.pending_terminals.requires_arbitration_for_test(receipt_id)
-                    && fixture.state.pending_terminals.idle_conversation_retained_for_test(receipt_id).await == Some(false)
-                {
-                    let (used, _, retained, _) = fixture.state.proxy_memory_budget.snapshot();
-                    if used == 0 && retained == 0 {
-                        break;
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
-        }).await.expect("durable authority arbitration must release payload and memory without retiring evidence");
-        assert!(
-            fixture
-                .state
-                .pending_terminals
-                .contains_receipt_for_test(receipt_id)
-        );
         let financial: (String, Option<String>, String, Option<i64>, i64) = sqlx::query_as(
             "SELECT p.state, p.receipt_id, r.status, r.actual_micros, \
              (SELECT COUNT(*) FROM ledger_entries WHERE source = r.id) \

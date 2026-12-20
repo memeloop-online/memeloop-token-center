@@ -33,6 +33,7 @@ async fn component_body_preparation_retains_only_the_dispatched_prepared_body() 
         config_json: "{}".into(),
     };
     let planned = PlannedProxyRoute {
+        forwarded_length: source_length,
         request_workspace: None,
         route: ResolvedUpstream {
             route_id: Uuid::now_v7(),

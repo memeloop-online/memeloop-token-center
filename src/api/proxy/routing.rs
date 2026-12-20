@@ -329,7 +329,15 @@ pub(super) fn plan_proxy_route(
         && (matches!(protocol, Protocol::OpenAiResponsesCompact)
             || (matches!(protocol, Protocol::OpenAiResponses)
                 && crate::api::new_api_transport::has_compaction_trigger(request_json)));
+    // The forwarded tree is final. Size it before dispatch revalidation so
+    // neither reservation nor materialization counts JSON on a DB checkout.
+    let forwarded_length = if Arc::ptr_eq(&forwarded_json, request_json) {
+        request_bytes
+    } else {
+        crate::gateway_body::memory::json_encoded_length(&forwarded_json)?
+    };
     Ok(PlannedProxyRoute {
+        forwarded_length,
         request_workspace,
         wait_for_compaction,
         route,
@@ -480,7 +488,7 @@ pub(super) async fn load_proxy_route(
     state: &AppState,
     planned: PlannedProxyRoute,
 ) -> Result<PreparedProxyRoute, AppError> {
-    let encoded_length = crate::gateway_body::memory::json_encoded_length(&planned.forwarded_json)?;
+    let encoded_length = planned.forwarded_length;
     // Allocate temporary serialization/adapter work before cloning any payload.
     let temporary_bytes = if planned.component_context.is_some() {
         encoded_length.saturating_mul(6)
