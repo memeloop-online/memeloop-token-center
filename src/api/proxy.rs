@@ -3960,7 +3960,7 @@ async fn finish_buffered_request_before_deadline(
     } else {
         snapshot
     };
-    request.state.pending_terminals.submit_with_preparation(
+    let receipt_id = request.state.pending_terminals.submit_with_preparation(
         snapshot,
         (),
         conversation
@@ -3974,18 +3974,10 @@ async fn finish_buffered_request_before_deadline(
             archive_deadline,
         ),
     );
-    if let Err(error) = request
+    request
         .state
         .pending_terminals
-        .record_operational_observation(&request.state.db, request_id)
-        .await
-    {
-        tracing::error!(
-            %request_id,
-            error_category = error.diagnostic_category(),
-            "runtime terminal was not durable before the client response returned"
-        );
-    }
+        .start_operational_observation(receipt_id);
     if !request.original_response_capture {
         // Local transport/validation errors are delivery artifacts, not
         // supplier responses. Preserve their safe summary separately and

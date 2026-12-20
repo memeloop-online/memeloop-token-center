@@ -607,6 +607,78 @@ async fn buffered_result_does_not_wait_for_journal_ack_or_terminal_sql() {
     upstream.verify().await;
 }
 
+#[tokio::test]
+async fn buffered_delivery_queues_operational_observation_without_waiting_for_its_writer() {
+    assert_operational_observation_is_background("buffered-operational-background", false).await;
+}
+
+#[tokio::test]
+async fn streaming_delivery_queues_operational_observation_without_waiting_for_its_writer() {
+    assert_operational_observation_is_background("streaming-operational-background", true).await;
+}
+
+async fn assert_operational_observation_is_background(label: &str, stream: bool) {
+    let fixture = codex_route_fixture(label).await;
+    let held = fixture
+        .state
+        .pending_terminals
+        .hold_operational_for_test()
+        .await;
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            completed_codex_sse("delivery precedes operational observation"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_codex_route(
+            &fixture,
+            &upstream,
+            "/v1/responses",
+            json!({
+                "model": fixture.model,
+                "input": "operational observation stays in the background",
+                "stream": stream
+            }),
+        ),
+    )
+    .await
+    .expect("delivery must not wait for the operational observation writer");
+    assert_eq!(response.status(), StatusCode::OK);
+    let delivered = tokio::time::timeout(
+        Duration::from_secs(2),
+        to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY),
+    )
+    .await
+    .expect("response body must not wait for the operational observation writer")
+    .unwrap();
+    assert!(
+        String::from_utf8_lossy(&delivered).contains("delivery precedes operational observation")
+    );
+    let records = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(
+        records[0].operational_terminal.is_none(),
+        "the response path must not write the operational observation directly"
+    );
+    drop(held);
+    let record = wait_for_operational(&fixture).await;
+    assert_eq!(record.status_code, Some(200));
+    wait_for_request_settlement(&fixture, 1).await;
+    assert_financial_settled_once(&fixture, record.request_id).await;
+    upstream.verify().await;
+}
+
 async fn assert_streaming_faults(terminal_only: bool) {
     let fixture = codex_route_fixture(if terminal_only {
         "pending-terminal-only"
