@@ -58,17 +58,15 @@ pub(crate) async fn deliver_page(
     // independently match the exact FINAL snapshot, including its statistics.
     for chunk in scopes.chunks(16) {
         let identities: Vec<_> = chunk.iter().map(|scope| scope.identity.clone()).collect();
-        let stored = reader.baseline_verified_snapshots(&identities).await?;
-        for (scope, stored) in chunk.iter().zip(stored) {
-            let stored = stored.ok_or(HistoryError::Mismatch)?;
-            let snapshot = stored.snapshot;
-            let hash = stored.hash;
+        let stored = reader.baseline_snapshots(&identities).await?;
+        for (scope, snapshot) in chunk.iter().zip(stored) {
+            let snapshot = snapshot.ok_or(HistoryError::Mismatch)?;
             let receipt = head(database, &scope.identity).await?;
             if !scope.matches(&snapshot)
                 || snapshot.statistics.is_none()
                 || receipt.revision != scope.revision
                 || receipt.acknowledged_revision != Some(scope.revision)
-                || receipt.acknowledged_hash.as_deref() != Some(hash.as_str())
+                || receipt.acknowledged_hash != Some(super::canonical_hash(&snapshot)?)
             {
                 return Err(HistoryError::Mismatch);
             }

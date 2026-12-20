@@ -270,7 +270,7 @@ impl ClickHouse {
         let mut batches: Vec<AppendBatch> = Vec::new();
         let mut body = String::new();
         let mut current_indices = Vec::new();
-        let mut identities = std::collections::BTreeMap::new();
+        let mut identities = std::collections::BTreeMap::<_, (String, usize)>::new();
         for (snapshot_index, snapshot) in snapshots.iter().enumerate() {
             if snapshot.revision <= 0 {
                 return Err(HistoryError::Invalid("durable revision is required"));

@@ -41,7 +41,7 @@ fn append_preparation_bounds_requests_and_deduplicates_exact_rows() {
     assert!(
         batches
             .iter()
-            .all(|batch| batch.body.len() <= APPEND_BATCH_TARGET_BYTES)
+            .all(|batch| batch.body.len() <= clickhouse::APPEND_BATCH_TARGET_BYTES)
     );
     assert_eq!(
         batches
