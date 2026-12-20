@@ -1398,6 +1398,7 @@ pub(crate) async fn expired_owner_page_contract() {
         0
     );
     assert_eq!(scan.after.as_ref().unwrap().0, 1);
+    assert!(scan.has_more());
     assert_eq!(
         db.close_expired_proxy_owners_page(1, &mut scan)
             .await
@@ -1413,6 +1414,7 @@ pub(crate) async fn expired_owner_page_contract() {
         0
     );
     assert!(scan.after.is_none());
+    assert!(!scan.has_more());
     // Scan-time expiry is not authority: a renewed owner is rechecked under lock.
     let terminal = live.operational(502);
     assert!(matches!(

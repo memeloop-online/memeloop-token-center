@@ -559,45 +559,59 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     periodic!(
         "orphaned_reservations",
         reaper_period,
-        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
+        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
             let mut scan = orphan_reservation_scan.lock().unwrap().clone();
-            let result = state
-                .db
-                .release_orphaned_reservations_page(100, &mut scan)
-                .await;
+            let mut released = 0;
+            while !*shutdown.borrow() {
+                match state
+                    .db
+                    .release_orphaned_reservations_page(100, &mut scan)
+                    .await
+                {
+                    Ok(count) => released += count,
+                    Err(error) => {
+                        tracing::error!(%error, "worker failed to release orphaned usage reservations");
+                        break;
+                    }
+                }
+                if !scan.has_more() {
+                    break;
+                }
+            }
             *orphan_reservation_scan.lock().unwrap() = scan;
-            match result {
-                Ok(released) if released > 0 => {
-                    tracing::warn!(released, "worker released orphaned usage reservations");
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(%error, "worker failed to release orphaned usage reservations");
-                }
+            if released > 0 {
+                tracing::warn!(released, "worker released orphaned usage reservations");
             }
         }
     );
     periodic!(
         "expired_proxy_owners",
         reaper_period,
-        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
+        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
             let mut scan = expired_proxy_owner_scan.lock().unwrap().clone();
-            let result = state
-                .db
-                .close_expired_proxy_owners_page(100, &mut scan)
-                .await;
+            let mut closed = 0;
+            while !*shutdown.borrow() {
+                match state
+                    .db
+                    .close_expired_proxy_owners_page(100, &mut scan)
+                    .await
+                {
+                    Ok(count) => closed += count,
+                    Err(error) => {
+                        tracing::error!(%error, "worker failed to close expired proxy owners");
+                        break;
+                    }
+                }
+                if !scan.has_more() {
+                    break;
+                }
+            }
             *expired_proxy_owner_scan.lock().unwrap() = scan;
-            match result {
-                Ok(closed) if closed > 0 => {
-                    tracing::warn!(
-                        closed,
-                        "worker closed proxy requests whose owner lease expired"
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::error!(%error, "worker failed to close expired proxy owners");
-                }
+            if closed > 0 {
+                tracing::warn!(
+                    closed,
+                    "worker closed proxy requests whose owner lease expired"
+                );
             }
         }
     );
