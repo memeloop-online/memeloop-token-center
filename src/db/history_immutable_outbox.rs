@@ -466,27 +466,231 @@ async fn capture_event_envelope_in_transaction(
     identity: &crate::request_history::HistoryIdentity,
     revision: i64,
 ) -> Result<(), AppError> {
-    // Read the immutable event once. The same row owns its original fields,
-    // payload draft and archive identity; the helper column is not provenance.
-    let event = sqlx::query("SELECT e.*, CASE WHEN EXISTS(SELECT 1 FROM generation_jobs g WHERE g.id=e.request_id AND g.tenant_id=e.tenant_id AND g.key_id=e.key_id) THEN 'generation' ELSE 'native' END AS capture_archive_source FROM request_events e WHERE e.event_id=$1 AND e.tenant_id=$2 AND e.key_id=$3 AND e.event_at=$4")
-        .bind(identity.request_id.to_string()).bind(identity.tenant_id.to_string())
-        .bind(identity.key_id.to_string()).bind(identity.created_at)
-        .fetch_optional(&mut **transaction).await?;
-    let (payload, archive_identity, original_event) = if let Some(event) = event {
-        let draft = EventDraft::from_row(&event)?;
-        let payload = Database::history_draft_event_in_transaction(transaction, &draft).await?;
-        let archive_identity = serde_json::json!({"tenant_id":identity.tenant_id,"request_id":draft.request_id,"source":event.try_get::<String,_>("capture_archive_source")?});
-        let mut original = original_row(&event)?;
-        original
-            .as_object_mut()
-            .expect("original_row returns an object")
-            .remove("capture_archive_source");
-        (payload, Some(archive_identity), original)
-    } else {
-        (None, None, Value::Null)
-    };
-    let envelope = serde_json::json!({"originals":{"event":original_event},"version":1,"source":"event","revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":payload,"read_model":null,"statistics":null,"filter_cost_micros":null,"archive_identity":archive_identity});
-    insert_envelope_in_transaction(transaction, identity, revision, &envelope).await?;
+    capture_event_envelopes_in_transaction(transaction, &[(revision, identity.clone())]).await
+}
+
+struct LoadedEventCapture {
+    revision: i64,
+    identity: crate::request_history::HistoryIdentity,
+    event: Option<(EventDraft, String, Option<i64>, Value)>,
+}
+
+async fn capture_event_envelopes_in_transaction(
+    transaction: &mut Transaction<'_, Any>,
+    rows: &[(i64, crate::request_history::HistoryIdentity)],
+) -> Result<(), AppError> {
+    use std::collections::{BTreeMap, HashMap};
+
+    if rows.is_empty() {
+        return Ok(());
+    }
+    const DAY_MS: i64 = 86_400_000;
+    let mut days: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (index, (_, identity)) in rows.iter().enumerate() {
+        days.entry(identity.created_at.div_euclid(DAY_MS))
+            .or_default()
+            .push(index);
+    }
+    let mut loaded = rows
+        .iter()
+        .map(|(revision, identity)| LoadedEventCapture {
+            revision: *revision,
+            identity: identity.clone(),
+            event: None,
+        })
+        .collect::<Vec<_>>();
+
+    for (day, indexes) in days {
+        let mut wanted = HashMap::with_capacity(indexes.len());
+        for index in &indexes {
+            let identity = &rows[*index].1;
+            wanted.insert(
+                (
+                    identity.request_id.to_string(),
+                    identity.tenant_id.to_string(),
+                    identity.key_id.to_string(),
+                    identity.created_at,
+                ),
+                *index,
+            );
+        }
+        let mut sql = format!(
+            "SELECT e.*,locator.created_at AS capture_parent_created_at,CASE WHEN EXISTS(SELECT 1 FROM generation_jobs g WHERE g.id=e.request_id AND g.tenant_id=e.tenant_id AND g.key_id=e.key_id) THEN 'generation' ELSE 'native' END AS capture_archive_source FROM request_events e LEFT JOIN request_record_locators locator ON locator.id=e.request_id AND locator.tenant_id=e.tenant_id AND locator.key_id=e.key_id WHERE e.event_at >= {} AND e.event_at < {} AND e.event_id IN (",
+            day * DAY_MS,
+            (day + 1) * DAY_MS
+        );
+        for offset in 0..indexes.len() {
+            if offset > 0 {
+                sql.push(',');
+            }
+            sql.push_str(&format!("${}", offset + 1));
+        }
+        sql.push(')');
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for index in indexes {
+            query = query.bind(rows[index].1.request_id.to_string());
+        }
+        let source_rows = query.fetch_all(&mut **transaction).await?;
+        for row in source_rows {
+            let key = (
+                row.try_get::<String, _>("event_id")?,
+                row.try_get::<String, _>("tenant_id")?,
+                row.try_get::<String, _>("key_id")?,
+                row.try_get::<i64, _>("event_at")?,
+            );
+            let Some(index) = wanted.get(&key).copied() else {
+                continue;
+            };
+            let draft = EventDraft::from_row(&row)?;
+            let archive_source: String = row.try_get("capture_archive_source")?;
+            let parent_created_at: Option<i64> = row.try_get("capture_parent_created_at")?;
+            let mut original = original_row(&row)?;
+            if let Some(fields) = original.as_object_mut() {
+                fields.remove("capture_parent_created_at");
+                fields.remove("capture_archive_source");
+            }
+            loaded[index].event = Some((draft, archive_source, parent_created_at, original));
+        }
+    }
+
+    let drafts = loaded
+        .iter()
+        .filter_map(|row| {
+            row.event
+                .as_ref()
+                .map(|(draft, _, parent_created_at, _)| (draft.clone(), *parent_created_at))
+        })
+        .collect::<Vec<_>>();
+    let payloads = Database::history_draft_events_in_transaction(transaction, &drafts).await?;
+    let mut payloads = payloads.into_iter();
+    let mut envelopes = Vec::with_capacity(loaded.len());
+    for row in loaded {
+        let (payload, archive_identity, original_event) =
+            if let Some((draft, archive_source, _, original_event)) = row.event {
+                let payload = payloads.next().flatten();
+                (
+                    payload,
+                    Some(serde_json::json!({
+                        "tenant_id": row.identity.tenant_id,
+                        "request_id": draft.request_id,
+                        "source": archive_source,
+                    })),
+                    original_event,
+                )
+            } else {
+                (None, None, Value::Null)
+            };
+        let envelope = serde_json::json!({
+            "originals": {"event": original_event},
+            "version": 1,
+            "source": "event",
+            "revision": row.revision,
+            "request_id": row.identity.request_id,
+            "tenant_id": row.identity.tenant_id,
+            "key_id": row.identity.key_id,
+            "created_at": row.identity.created_at,
+            "payload": payload,
+            "read_model": null,
+            "statistics": null,
+            "filter_cost_micros": null,
+            "archive_identity": archive_identity,
+        });
+        envelopes.push((row.identity, row.revision, envelope));
+    }
+    if envelopes.len() == 1 {
+        let (identity, revision, envelope) = &envelopes[0];
+        return insert_envelope_in_transaction(transaction, identity, *revision, envelope).await;
+    }
+    insert_envelopes_in_transaction(transaction, &envelopes).await
+}
+
+async fn insert_envelopes_in_transaction(
+    transaction: &mut Transaction<'_, Any>,
+    envelopes: &[(crate::request_history::HistoryIdentity, i64, Value)],
+) -> Result<(), AppError> {
+    use std::collections::HashSet;
+
+    let mut identity_rows = String::new();
+    for index in 0..envelopes.len() {
+        if index > 0 {
+            identity_rows.push(',');
+        }
+        let offset = index * 6;
+        identity_rows.push_str(&format!(
+            "(${0},${1},${2},${3},${4},${5})",
+            offset + 1,
+            offset + 2,
+            offset + 3,
+            offset + 4,
+            offset + 5,
+            offset + 6
+        ));
+    }
+    let mut identity_query = sqlx::query(sqlx::AssertSqlSafe(identity_upsert_sql(&identity_rows)));
+    for (identity, revision, _) in envelopes {
+        identity_query = identity_query
+            .bind(&identity.source)
+            .bind(identity.request_id.to_string())
+            .bind(identity.tenant_id.to_string())
+            .bind(identity.key_id.to_string())
+            .bind(identity.created_at)
+            .bind(*revision);
+    }
+    let changed = identity_query.execute(&mut **transaction).await?;
+    if changed.rows_affected() != envelopes.len() as u64 {
+        return Err(AppError::storage("history_identity_changed"));
+    }
+
+    let frozen = envelopes
+        .iter()
+        .map(|(_, _, envelope)| {
+            serde_json::to_string(envelope)
+                .map_err(|_| AppError::storage("history_envelope_serialization"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut envelope_rows = String::new();
+    for index in 0..envelopes.len() {
+        if index > 0 {
+            envelope_rows.push(',');
+        }
+        let offset = index * 7;
+        envelope_rows.push_str(&format!(
+            "(${},${},${},${},${},${},${})",
+            offset + 1,
+            offset + 2,
+            offset + 3,
+            offset + 4,
+            offset + 5,
+            offset + 6,
+            offset + 7
+        ));
+    }
+    let sql = format!(
+        "{} RETURNING revision",
+        immutable_envelope_insert_from(&envelope_rows)
+    );
+    let mut insert = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for ((identity, revision, _), snapshot) in envelopes.iter().zip(&frozen) {
+        insert = insert
+            .bind(revision)
+            .bind(&identity.source)
+            .bind(identity.request_id.to_string())
+            .bind(identity.tenant_id.to_string())
+            .bind(identity.key_id.to_string())
+            .bind(identity.created_at)
+            .bind(snapshot);
+    }
+    let inserted = insert
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .map(|row| row.try_get::<i64, _>("revision"))
+        .collect::<Result<HashSet<_>, _>>()?;
+    for ((identity, revision, _), snapshot) in envelopes.iter().zip(&frozen) {
+        if !inserted.contains(revision) {
+            verify_envelope_retry(transaction, identity, *revision, snapshot).await?;
+        }
+    }
     Ok(())
 }
 
@@ -898,10 +1102,50 @@ impl Database {
         let groups = group_pending_history_captures(pending);
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
             use futures_util::{StreamExt, stream};
+            enum CaptureTask {
+                Event(Vec<PendingHistoryCapture>),
+                Group(Vec<PendingHistoryCapture>),
+            }
             let database = self;
-            let capture = preparation_windows(stream::iter(groups).map(move |group| {
+            let mut event_rows = Vec::new();
+            let mut sequential_groups = Vec::new();
+            for group in groups {
+                if group.len() == 1 && group[0].identity.source == "event" {
+                    event_rows.push(group.into_iter().next().expect("single row"));
+                } else {
+                    sequential_groups.push(group);
+                }
+            }
+            const EVENT_CAPTURE_BATCH: usize = 64;
+            let mut event_batches: Vec<Vec<PendingHistoryCapture>> = Vec::new();
+            for row in event_rows {
+                if event_batches
+                    .last()
+                    .is_none_or(|batch| batch.len() == EVENT_CAPTURE_BATCH)
+                {
+                    event_batches.push(Vec::with_capacity(EVENT_CAPTURE_BATCH));
+                }
+                event_batches
+                    .last_mut()
+                    .expect("event batch was just allocated")
+                    .push(row);
+            }
+            let tasks = event_batches
+                .into_iter()
+                .map(CaptureTask::Event)
+                .chain(sequential_groups.into_iter().map(CaptureTask::Group));
+            let capture = preparation_windows(stream::iter(tasks).map(move |task| {
                 let database = database;
-                async move { database.capture_history_group(group, lock).await }
+                async move {
+                    match task {
+                        CaptureTask::Event(batch) => {
+                            database.capture_event_batch(batch, lock).await
+                        }
+                        CaptureTask::Group(group) => {
+                            database.capture_history_group(group, lock).await
+                        }
+                    }
+                }
             }));
             futures_util::pin_mut!(capture);
             while let Some(result) = capture.next().await {
@@ -914,6 +1158,103 @@ impl Database {
         for group in groups {
             self.capture_history_group(group, lock).await?;
         }
+        Ok(())
+    }
+
+    async fn capture_event_batch(
+        &self,
+        rows: Vec<PendingHistoryCapture>,
+        lock: &str,
+    ) -> Result<(), AppError> {
+        use std::collections::HashMap;
+
+        let mut identities = HashMap::with_capacity(rows.len());
+        for row in rows {
+            if let Some(frozen) = &row.captured {
+                decode_captured_envelope(frozen, &row.identity, row.revision)
+                    .map_err(AppError::from)?;
+                continue;
+            }
+            identities.insert(row.revision, row.identity);
+        }
+        if identities.is_empty() {
+            return Ok(());
+        }
+        let mut revisions = identities.keys().copied().collect::<Vec<_>>();
+        revisions.sort_unstable();
+        let placeholders = (1..=revisions.len())
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut transaction = self.pool.begin().await?;
+        let lock_sql = format!(
+            "SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export WHERE source='event' AND snapshot IS NULL AND revision IN ({placeholders}) ORDER BY revision{lock}"
+        );
+        let mut lock_query = sqlx::query(sqlx::AssertSqlSafe(lock_sql));
+        for revision in &revisions {
+            lock_query = lock_query.bind(revision);
+        }
+        let locked_rows = lock_query.fetch_all(&mut *transaction).await?;
+        let mut locked = Vec::with_capacity(locked_rows.len());
+        for row in locked_rows {
+            let revision: i64 = row.try_get("revision")?;
+            let identity = crate::request_history::HistoryIdentity {
+                source: row.try_get("source")?,
+                request_id: parse_uuid(row.try_get("request_id")?)?,
+                tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                key_id: parse_uuid(row.try_get("key_id")?)?,
+                created_at: row.try_get("created_at")?,
+            };
+            if identities.get(&revision) == Some(&identity) {
+                locked.push((revision, identity));
+            }
+        }
+        if locked.is_empty() {
+            transaction.commit().await?;
+            return Ok(());
+        }
+
+        let revisions = locked
+            .iter()
+            .map(|(revision, _)| *revision)
+            .collect::<Vec<_>>();
+        let placeholders = (1..=revisions.len())
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let captured_sql = format!(
+            "SELECT revision,source,request_id,tenant_id,key_id,created_at,snapshot FROM request_history_immutable_outbox WHERE revision IN ({placeholders})"
+        );
+        let mut captured_query = sqlx::query(sqlx::AssertSqlSafe(captured_sql));
+        for revision in &revisions {
+            captured_query = captured_query.bind(revision);
+        }
+        let mut captured = HashMap::new();
+        for row in captured_query.fetch_all(&mut *transaction).await? {
+            captured.insert(row.try_get::<i64, _>("revision")?, row);
+        }
+
+        let mut remaining = Vec::new();
+        for (revision, identity) in locked {
+            if let Some(row) = captured.get(&revision) {
+                let stored_identity = crate::request_history::HistoryIdentity {
+                    source: row.try_get("source")?,
+                    request_id: parse_uuid(row.try_get("request_id")?)?,
+                    tenant_id: parse_uuid(row.try_get("tenant_id")?)?,
+                    key_id: parse_uuid(row.try_get("key_id")?)?,
+                    created_at: row.try_get("created_at")?,
+                };
+                if stored_identity != identity {
+                    return Err(AppError::storage("immutable_history_capture_identity"));
+                }
+                let frozen: String = row.try_get("snapshot")?;
+                decode_captured_envelope(&frozen, &identity, revision).map_err(AppError::from)?;
+            } else {
+                remaining.push((revision, identity));
+            }
+        }
+        capture_event_envelopes_in_transaction(&mut transaction, &remaining).await?;
+        transaction.commit().await?;
         Ok(())
     }
 
