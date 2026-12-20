@@ -372,7 +372,7 @@ impl Database {
                 ),
                 None => (if postgres { "ONLY " } else { "" }, "AND 1 = 0".to_owned()),
             };
-            let sql = request_events_projection_sql(&events, only, &parent_partition);
+            let sql = request_events_projection_sql(&events, only, &parent_partition, "");
             let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
             for index in bucket {
                 let draft = &drafts[index].0;
@@ -2274,17 +2274,25 @@ fn request_session_context_from_row(
 /// Enrich one already-bounded event batch, never one lookup per event. Locator
 /// ownership and receipt time constrain the partitioned history join.
 fn enriched_request_events_sql(events: &str) -> String {
-    request_events_projection_sql(events, "", "")
+    request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ")
 }
 
 fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
     // Only an i64 from the scoped locator is interpolated; identifiers and
     // event contents remain parameters. Never cache per-timestamp statements.
     match created_at {
-        Some(at) => request_events_projection_sql(events, "", &format!("AND r.created_at = {at}")),
-        None => {
-            request_events_projection_sql(events, if postgres { "ONLY " } else { "" }, "AND 1 = 0")
-        }
+        Some(at) => request_events_projection_sql(
+            events,
+            "",
+            &format!("AND r.created_at = {at}"),
+            "e.protocol = 'generation' AND ",
+        ),
+        None => request_events_projection_sql(
+            events,
+            if postgres { "ONLY " } else { "" },
+            "AND 1 = 0",
+            "e.protocol = 'generation' AND ",
+        ),
     }
 }
 
@@ -2326,7 +2334,12 @@ fn batch_event_drafts_sql(
     format!("SELECT * FROM ({rows}) AS event_batch")
 }
 
-fn request_events_projection_sql(events: &str, only: &str, native_partition: &str) -> String {
+fn request_events_projection_sql(
+    events: &str,
+    only: &str,
+    native_partition: &str,
+    generation_protocol: &str,
+) -> String {
     expand_request_read_model_sql(&format!(
         r#"WITH events AS MATERIALIZED ({events})
 SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
@@ -2389,7 +2402,7 @@ SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
     ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id
    AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id
   LEFT JOIN generation_jobs g
-    ON r.id IS NULL AND e.protocol = 'generation' AND g.id = e.request_id
+    ON r.id IS NULL AND {generation_protocol}g.id = e.request_id
    AND g.tenant_id = e.tenant_id AND g.key_id = e.key_id
   LEFT JOIN generation_stats_facts facts
     ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id
