@@ -369,7 +369,7 @@ async fn snapshot_contract(database: &Database, metered: bool) {
         .upsert_model_price(&first_model, "USD", Decimal::ONE, Decimal::from(3))
         .await
         .unwrap();
-    let second_price = database
+    database
         .upsert_model_price(&second_model, "USD", Decimal::from(3), Decimal::ONE)
         .await
         .unwrap();
