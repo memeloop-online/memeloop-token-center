@@ -1492,16 +1492,7 @@ fn durable_writer(shared: Arc<SharedBody>) -> Option<impl Future<Output = ()>> {
                             None
                         };
                         let acquire_permit = async {
-                            if matches!(
-                                settlement.as_ref().map(|(settlement, _)| settlement),
-                                Some(crate::archive::RawPublicationSettlement::Retired { .. })
-                            ) {
-                                Some(database.request_source_completion().await)
-                            } else if success {
-                                database.try_request_source_completion()
-                            } else {
-                                Some(database.request_source_completion().await)
-                            }
+                            Some(database.request_source_completion().await)
                         };
                         let permit = if let Some((_, object)) = &settlement {
                             tokio::select! {
