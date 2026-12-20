@@ -6468,9 +6468,44 @@ async fn prepare_exact_request_body(
 }
 
 async fn retained_request_copy_fixture(fixture: &Fixture) -> crate::db::ExactRequestArchiveCopy {
+    request_copy_prefix_fixture(fixture, false).await
+}
+
+async fn request_copy_prefix_fixture(
+    fixture: &Fixture,
+    legacy: bool,
+) -> crate::db::ExactRequestArchiveCopy {
     let db = &fixture.state.db;
     let (exact, _) = exact_request_projection_fixture(fixture).await;
-    let body = prepare_exact_request_body(fixture, &exact).await;
+    let mut body = prepare_exact_request_body(fixture, &exact).await;
+    if legacy {
+        for inline in [true, false] {
+            let mut turn = serde_json::json!({
+                "role": "user", "parts": [{"text": if inline { "first" } else { "second" }}]
+            });
+            let hash = blake3::hash(turn.to_string().as_bytes())
+                .to_hex()
+                .to_string();
+            turn["origin"] = serde_json::json!("request");
+            let content = if inline {
+                turn
+            } else {
+                let reference = db
+                    .store_body_reference(exact.tenant_id, turn.to_string())
+                    .await
+                    .unwrap();
+                serde_json::from_str(&reference).unwrap()
+            };
+            body.atoms.push(SemanticAtom {
+                role: "user".into(),
+                kind: "turn".into(),
+                content,
+                instance_hash: hash.clone(),
+                content_hash: hash,
+            });
+        }
+        body.nodes = crate::conversation::build_prefix(&body.atoms);
+    }
     let owner = Uuid::now_v7();
     sqlx::query(
         "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
@@ -6504,6 +6539,70 @@ async fn retained_request_copy_fixture(fixture: &Fixture) -> crate::db::ExactReq
     .await
     .unwrap();
     exact
+}
+
+#[tokio::test]
+async fn postgres_request_copy_preserves_mixed_legacy_prefix() {
+    run_postgres(
+        Some("legacy prefix regression requires PostgreSQL"),
+        mixed_legacy_request_copy_contract,
+    )
+    .await;
+}
+
+async fn mixed_legacy_request_copy_contract(url: String) {
+    let fixture = Fixture::new(url, true).await;
+    let db = &fixture.state.db;
+    let exact = request_copy_prefix_fixture(&fixture, true).await;
+    let id = exact.request_id.to_string();
+    let snapshot =
+        "SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1";
+    let previous: String = sqlx::query_scalar(snapshot)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let prefix: ConversationSemanticSnapshot = serde_json::from_str(&previous).unwrap();
+    let hash = &prefix.atom_hashes[prefix.atom_hashes.len() - 2];
+    let tenant = exact.tenant_id.to_string();
+    let inline: String = sqlx::query_scalar(
+        "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 AND content_hash=$2",
+    )
+    .bind(&tenant)
+    .bind(hash)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let update = "UPDATE semantic_atoms SET content_json=$3 WHERE tenant_id=$1 AND content_hash=$2";
+    sqlx::query(update)
+        .bind(&tenant)
+        .bind(hash)
+        .bind(inline.replace("first", "changed"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+    sqlx::query(update)
+        .bind(&tenant)
+        .bind(hash)
+        .bind(&inline)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    let current: String = sqlx::query_scalar(snapshot)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&current).unwrap();
+    let session = &receipt["request_only_session_v1"];
+    assert_eq!(
+        session["retained_prefix_json_v1"].as_str(),
+        Some(previous.as_str())
+    );
+    assert_ne!(session["leaf"].as_str(), prefix.leaf.as_deref());
 }
 
 async fn interrupted_request_prefix_contract(database_url: String) {
