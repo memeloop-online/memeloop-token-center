@@ -490,6 +490,7 @@ struct Pending {
     publication_retry_after: tokio::time::Instant,
     snapshot_revision: u64,
     published_revision: Option<u64>,
+    release_on_publication: Option<u64>,
     retiring: bool,
 }
 
@@ -961,6 +962,7 @@ impl Journal {
                 publication_retry_after: tokio::time::Instant::now(),
                 snapshot_revision: 0,
                 published_revision: None,
+                release_on_publication: None,
                 retiring: false,
             },
         );
@@ -1302,6 +1304,20 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) fn awaiting_arbitration_publication_for_test(&self, id: Uuid) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|entry| entry.release_on_publication == Some(entry.snapshot_revision))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_for_test(&self, id: Uuid) -> bool {
+        self.pending.lock().unwrap().contains_key(&id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn requires_arbitration_for_test(&self, receipt_id: Uuid) -> bool {
         let in_memory = self
             .pending
@@ -1617,6 +1633,7 @@ impl Journal {
                 && tokio::time::Instant::now() >= entry.retry_after
         }) {
             entry.running = true;
+            entry.release_on_publication = None;
             let journal = self.clone();
             let database = database.clone();
             let snapshot = entry.snapshot.clone();
@@ -1662,12 +1679,8 @@ impl Journal {
                 #[cfg(test)]
                 let _publication = journal.publication_gate.acquire().await.unwrap();
                 let published = journal.publish_receipt(&snapshot, Some(revision)).await;
-                if let Some(entry) = journal
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&receipt_id)
-                {
+                let mut pending = journal.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = pending.get_mut(&receipt_id) {
                     entry.publication_running = false;
                     entry.publication_retry_after = tokio::time::Instant::now()
                         + if published {
@@ -1675,7 +1688,16 @@ impl Journal {
                         } else {
                             RETRY_INTERVAL
                         };
+                    // Arbitration finished first. Only its exact revision can
+                    // release ownership, without replaying the financial write.
+                    if published
+                        && entry.snapshot_revision == revision
+                        && entry.release_on_publication == Some(revision)
+                    {
+                        pending.remove(&receipt_id);
+                    }
                 }
+                drop(pending);
                 journal.wake.notify_one();
             });
             self.tasks
@@ -1890,6 +1912,7 @@ impl Journal {
                 publication_retry_after: tokio::time::Instant::now(),
                 snapshot_revision: 0,
                 published_revision: Some(0),
+                release_on_publication: None,
                 retiring: false,
             });
         }
@@ -2346,13 +2369,13 @@ impl Journal {
                 && !entry.publication_running
                 && entry.published_revision == Some(entry.snapshot_revision)
         });
-        let evict_unknown = compact_published
-            && summary_published
+        let ready_to_release = summary_published
             && (reconcile || applied)
             && operational_acknowledged
             && (conversation_complete
                 || preparation_failed
                 || (reconcile && source_durable && !snapshot.financial_evidence_unavailable()));
+        let evict_unknown = compact_published && ready_to_release;
         if removed || evict_unknown {
             if evict_unknown
                 && !removed
@@ -2379,6 +2402,9 @@ impl Journal {
             }
         } else if let Some(entry) = pending.get_mut(&receipt_id) {
             entry.running = false;
+            if ready_to_release && reconcile && !applied && !entry.recovered {
+                entry.release_on_publication = Some(entry.snapshot_revision);
+            }
             entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
             if (entry.durable || applied) && conversation_complete {
                 entry.retained = None;
