@@ -172,6 +172,7 @@ impl TransportFailureKind {
 pub(in crate::api::proxy) enum ProxySendError {
     RetryableConnection(&'static str),
     CandidateUnavailable,
+    ContinuationContextLost,
     AmbiguousResponse(&'static str),
     NonRetryableTransport(TransportFailureKind),
     CredentialUnavailable,

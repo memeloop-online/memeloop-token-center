@@ -2027,7 +2027,9 @@ fn dispatch_admitted_proxy_request<'a>(
             );
             let consumed_outbound_attempt = !matches!(
                 &result,
-                Err(ProxySendError::CandidateUnavailable | ProxySendError::CredentialUnavailable)
+                Err(ProxySendError::CandidateUnavailable
+                    | ProxySendError::ContinuationContextLost
+                    | ProxySendError::CredentialUnavailable)
             );
             // Only the transport's pre-delivery classification proves that an
             // attempted send did not execute. Preserve uncertainty from any prior
@@ -2036,6 +2038,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 &result,
                 Err(ProxySendError::RetryableConnection(_)
                     | ProxySendError::CandidateUnavailable
+                    | ProxySendError::ContinuationContextLost
                     | ProxySendError::CredentialUnavailable)
             ));
             outbound_attempts += preexecution_recovery
@@ -2230,6 +2233,19 @@ fn dispatch_admitted_proxy_request<'a>(
                         &buffered_request,
                         "upstream_connection",
                         last_dispatch,
+                    )
+                    .await;
+                }
+                Err(ProxySendError::ContinuationContextLost) => {
+                    upstream_attempt
+                        .complete(UpstreamAttemptTerminal::Inconclusive)
+                        .await;
+                    return finish_proxy_failure_with_status_and_attribution(
+                        &buffered_request,
+                        StatusCode::BAD_REQUEST,
+                        "previous_response_not_found",
+                        None,
+                        ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
                     )
                     .await;
                 }
@@ -3657,6 +3673,23 @@ async fn finish_proxy_failure_with_cause(
     error_code: &str,
     terminal_cause: Option<crate::model::RequestTerminalCause>,
 ) -> Result<Response, AppError> {
+    finish_proxy_failure_with_status_and_attribution(
+        request,
+        StatusCode::BAD_GATEWAY,
+        error_code,
+        terminal_cause,
+        ProxyRequestUpstreamAttribution::KeepSelected,
+    )
+    .await
+}
+
+async fn finish_proxy_failure_with_status_and_attribution(
+    request: &BufferedRequest<'_>,
+    status: StatusCode,
+    error_code: &str,
+    terminal_cause: Option<crate::model::RequestTerminalCause>,
+    upstream_attribution: ProxyRequestUpstreamAttribution,
+) -> Result<Response, AppError> {
     let memory_capacity = error_code == "upstream_response_memory_capacity";
     if memory_capacity {
         request
@@ -3679,7 +3712,7 @@ async fn finish_proxy_failure_with_cause(
     ));
     finish_buffered_request_with_upstream_attribution_and_response_object(
         request,
-        StatusCode::BAD_GATEWAY,
+        status,
         body,
         "application/json",
         (
@@ -3688,7 +3721,7 @@ async fn finish_proxy_failure_with_cause(
         ),
         Some(error_code.to_owned()),
         BufferedFinishPolicy {
-            upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
+            upstream_attribution,
             terminal_cause,
         },
     )

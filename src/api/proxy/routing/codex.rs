@@ -646,6 +646,11 @@ async fn send_codex_attempt_once(
                 turn.execute(handshake, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
                     .await.map_err(|code| {
                         let ambiguous = turn.send_failure(code);
+                        let error = classify_websocket_send_failure(
+                            code,
+                            ambiguous,
+                            turn.failure(),
+                        );
                         tracing::warn!(
                             %request_id,
                             stage = "websocket_send_failure",
@@ -654,11 +659,7 @@ async fn send_codex_attempt_once(
                             client_cache_hit = transport_identity.cache_hit,
                             "WebSocket send failed"
                         );
-                        if ambiguous {
-                            ProxySendError::AmbiguousResponse(code)
-                        } else {
-                            ProxySendError::CandidateUnavailable
-                        }
+                        error
                     })?
             } else {
                 client.execute(request).await.map_err(|error| {
@@ -720,6 +721,27 @@ async fn send_codex_attempt_once(
             Ok((response, upstream_activity, egress_selection))
         }
         Err(error) => Err(error),
+    }
+}
+
+fn classify_websocket_send_failure(
+    code: &'static str,
+    delivery_unknown: bool,
+    recorded_failure: Option<(u16, &'static str)>,
+) -> ProxySendError {
+    if recorded_failure
+        == Some((
+            StatusCode::BAD_REQUEST.as_u16(),
+            "previous_response_not_found",
+        ))
+    {
+        ProxySendError::ContinuationContextLost
+    } else if delivery_unknown {
+        ProxySendError::AmbiguousResponse(code)
+    } else {
+        // Keep local candidate and real connection failures on the existing
+        // pre-delivery path so their replay and health policy stays unchanged.
+        ProxySendError::CandidateUnavailable
     }
 }
 
@@ -1008,6 +1030,34 @@ mod timeout_tests {
         ] {
             assert_eq!(codex_egress_failure_stage(&error), stage);
         }
+    }
+
+    #[test]
+    fn missing_parent_is_context_loss_while_transport_failures_keep_their_policy() {
+        assert_eq!(
+            classify_websocket_send_failure(
+                "previous_response_not_found",
+                false,
+                Some((400, "previous_response_not_found")),
+            ),
+            ProxySendError::ContinuationContextLost
+        );
+        assert_eq!(
+            classify_websocket_send_failure(
+                "websocket_upgrade_failed",
+                false,
+                Some((502, "websocket_upgrade_failed")),
+            ),
+            ProxySendError::CandidateUnavailable
+        );
+        assert_eq!(
+            classify_websocket_send_failure(
+                "websocket_delivery_unknown",
+                true,
+                Some((502, "websocket_delivery_unknown")),
+            ),
+            ProxySendError::AmbiguousResponse("websocket_delivery_unknown")
+        );
     }
 
     #[tokio::test(start_paused = true)]

@@ -75,6 +75,7 @@ mod source_r2;
 mod sse_delivery;
 mod supplier_quota;
 mod upstream_error_details;
+mod ws_missing_parent_stats;
 
 fn pinned_request_envelope_changed(
     pinned_route: Option<Uuid>,
