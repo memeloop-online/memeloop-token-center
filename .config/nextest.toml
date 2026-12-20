@@ -15,6 +15,20 @@ threads-required = 4
 filter = 'binary(=proxy_atomic_postgres) and test(=postgres_proxy_terminal_owner_is_exactly_once)'
 threads-required = 4
 
+# Reserve the entire shard during real filesystem + SQLite handoffs and the
+# 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
+# and all concurrent writers inside each test.
+# This must precede the broader memory_admission override (first match).
+[[profile.default.overrides]]
+filter = '''
+test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
+or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
+or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
+or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
+or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_preserve_prepaid_finance_and_recovery)
+'''
+threads-required = 4
+
 # These fixtures drive background SQLite writers under short real-time
 # settlement deadlines. Limit competing fixtures, not their internal traffic.
 [[profile.default.overrides]]

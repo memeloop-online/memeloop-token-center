@@ -4,7 +4,7 @@ use tokio::io::AsyncReadExt;
 
 // Inspect the outbound socket, not the server's unrelated accepted socket.
 // The request is held before response headers while this descriptor is read.
-fn outbound_tcp_user_timeout(local: SocketAddr, remote: SocketAddr) -> u32 {
+fn outbound_option(local: SocketAddr, remote: SocketAddr, level: i32, option: i32) -> u32 {
     let address = |port| format!("0100007F:{port:04X}");
     let local = address(local.port());
     let remote = address(remote.port());
@@ -35,9 +35,9 @@ fn outbound_tcp_user_timeout(local: SocketAddr, remote: SocketAddr) -> u32 {
     let mut value = 0_u32;
     let mut length = std::mem::size_of_val(&value) as u32;
     // SAFETY: both pointers reference initialized, writable u32 values and the
-    // Linux TCP_USER_TIMEOUT option writes one u32. No descriptor ownership is
+    // Linux socket options below write one u32. No descriptor ownership is
     // taken. The in-flight client and accepted peer remain alive throughout.
-    let result = unsafe { getsockopt(descriptor, 6, 18, &mut value, &mut length) };
+    let result = unsafe { getsockopt(descriptor, level, option, &mut value, &mut length) };
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
     assert_eq!(length as usize, std::mem::size_of_val(&value));
     value
@@ -53,13 +53,18 @@ async fn read_headers(socket: &mut tokio::net::TcpStream) {
 #[tokio::test]
 async fn actual_clients_inherit_os_tcp_recovery_and_cancel_unsent_responses() {
     let factory = Arc::new(HttpClientFactory::default());
-    for purpose in HttpPurpose::ALL {
+    for (purpose, is_inference) in HttpPurpose::ALL
+        .into_iter()
+        .map(|purpose| (purpose, false))
+        .chain([(HttpPurpose::General, true)])
+    {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let source = factory.handle(purpose);
         let client = source
             .http_client(ClientOptions {
                 no_retry: true,
+                inference: is_inference,
                 ..Default::default()
             })
             .unwrap();
@@ -67,7 +72,11 @@ async fn actual_clients_inherit_os_tcp_recovery_and_cancel_unsent_responses() {
             tokio::spawn(async move { client.get(format!("http://{address}/")).send().await });
         let (mut socket, peer) = listener.accept().await.unwrap();
         read_headers(&mut socket).await;
-        assert_eq!(outbound_tcp_user_timeout(peer, address), 0, "{purpose:?}");
+        // SOL_SOCKET/SO_KEEPALIVE and IPPROTO_TCP/TCP_USER_TIMEOUT.
+        if is_inference || purpose == HttpPurpose::Codex {
+            assert_eq!(outbound_option(peer, address, 1, 9), 1, "{purpose:?}");
+        }
+        assert_eq!(outbound_option(peer, address, 6, 18), 0, "{purpose:?}");
         send.abort();
         assert!(send.await.unwrap_err().is_cancelled());
         assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0, "{purpose:?}");
@@ -94,7 +103,7 @@ async fn explicit_600_second_request_deadline_survives_old_tcp_window_and_still_
     });
     let (mut socket, peer) = listener.accept().await.unwrap();
     read_headers(&mut socket).await;
-    assert_eq!(outbound_tcp_user_timeout(peer, address), 0);
+    assert_eq!(outbound_option(peer, address, 6, 18), 0);
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(31)).await;
     assert!(!send.is_finished());

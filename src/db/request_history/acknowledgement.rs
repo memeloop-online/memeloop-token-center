@@ -1,5 +1,56 @@
 use super::*;
 
+// Only the compact receipt is latest-only. Every revision still needs its
+// own delivery proof and participates in allocation accounting.
+pub(super) async fn record_receipts(
+    tx: &mut Transaction<'_, Any>,
+    acknowledged: &[HistorySnapshot],
+) -> Result<(), HistoryError> {
+    let mut latest = std::collections::BTreeMap::new();
+    for snapshot in acknowledged {
+        let id = &snapshot.identity;
+        let winner = latest
+            .entry((&id.source, id.request_id))
+            .or_insert(snapshot);
+        if winner.identity != *id {
+            return Err(AppError::storage("history_identity_changed").into());
+        }
+        if snapshot.revision > winner.revision {
+            *winner = snapshot;
+        }
+    }
+    for snapshot in latest.into_values() {
+        let id = &snapshot.identity;
+        let result = sqlx::query(
+            "INSERT INTO request_history_identities AS i
+                (source,request_id,tenant_id,key_id,created_at,head_revision,acknowledged_revision,acknowledged_hash)
+             VALUES ($1,$2,$3,$4,$5,$6,$6,$7)
+             ON CONFLICT(source,request_id) DO UPDATE SET
+                head_revision=CASE WHEN excluded.head_revision>i.head_revision
+                    THEN excluded.head_revision ELSE i.head_revision END,
+                acknowledged_revision=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
+                    THEN i.acknowledged_revision ELSE excluded.acknowledged_revision END,
+                acknowledged_hash=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
+                    THEN i.acknowledged_hash ELSE excluded.acknowledged_hash END
+             WHERE i.tenant_id=excluded.tenant_id AND i.key_id=excluded.key_id
+                AND i.created_at=excluded.created_at",
+        )
+        .bind(&id.source)
+        .bind(id.request_id.to_string())
+        .bind(id.tenant_id.to_string())
+        .bind(id.key_id.to_string())
+        .bind(id.created_at)
+        .bind(snapshot.revision)
+        .bind(crate::request_history::canonical_hash(snapshot)?)
+        .execute(&mut **tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(AppError::storage("history_identity_changed").into());
+        }
+    }
+    Ok(())
+}
+
 // Lock the legacy row before the immutable one, as older workers do. The
 // materialized input is also how both deletes share one delivery parameter.
 // A NULL legacy row needs proof from the actual immutable DELETE, not merely
@@ -157,6 +208,24 @@ mod tests {
         assert!(!remove_delivery(&mut tx, &stale).await.unwrap());
         assert!(remove_delivery(&mut tx, &snapshot).await.unwrap());
         assert!(!remove_delivery(&mut tx, &snapshot).await.unwrap());
+
+        record_receipts(&mut tx, &[snapshot.clone(), stale.clone()])
+            .await
+            .unwrap();
+        record_receipts(&mut tx, &[stale]).await.unwrap();
+        let receipt = sqlx::query("SELECT head_revision,acknowledged_revision,acknowledged_hash FROM request_history_identities WHERE source=$1 AND request_id=$2")
+            .bind(&id.source).bind(id.request_id.to_string()).fetch_one(&mut *tx).await.unwrap();
+        assert_eq!(receipt.get::<i64, _>(0), snapshot.revision);
+        assert_eq!(receipt.get::<i64, _>(1), snapshot.revision);
+        assert_eq!(
+            receipt.get::<String, _>(2),
+            crate::request_history::canonical_hash(&snapshot).unwrap()
+        );
+        assert!(
+            record_receipts(&mut tx, &[snapshot.clone(), wrong])
+                .await
+                .is_err()
+        );
 
         // A correction with different content must survive a matching
         // immutable ACK, even if it reused the same journal revision.

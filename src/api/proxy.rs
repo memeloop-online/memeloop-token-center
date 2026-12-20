@@ -883,27 +883,23 @@ pub(super) fn proxy(
     proxy_gateway_request(state, headers, body, memory, None, protocol)
 }
 
-pub(super) async fn proxy_gateway_request(
+pub(super) fn proxy_gateway_request(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
     spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
     protocol: Protocol,
-) -> Result<Response, AppError> {
-    // Revalidate after upload, but do not keep the SQLx authentication
-    // frame in every handler waiting for policy, routing or delivery.
-    let key = Box::pin(authenticate_downstream(&headers, &state)).await?;
+) -> impl std::future::Future<Output = Result<Response, AppError>> {
     proxy_with_identity_and_conversation_spool(
-        state, headers, body, protocol, key, None, None, memory, spool,
+        state, headers, body, protocol, None, None, None, memory, spool,
     )
-    .await
 }
 
 /// Internal callers must establish an explicit billing identity. A pinned route
 /// or account narrows normal grants; it never grants access or falls back.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::api) async fn proxy_with_identity(
+pub(in crate::api) fn proxy_with_identity(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
@@ -912,19 +908,18 @@ pub(in crate::api) async fn proxy_with_identity(
     pinned_route: Option<Uuid>,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
     pinned_account: Option<Uuid>,
-) -> Result<Response, AppError> {
+) -> impl std::future::Future<Output = Result<Response, AppError>> {
     proxy_with_identity_and_conversation_spool(
         state,
         headers,
         body,
         protocol,
-        key,
+        Some(key),
         pinned_route,
         pinned_account,
         memory,
         None,
     )
-    .await
 }
 
 /// The billing key and route grant still decide access. The account pin only
@@ -971,12 +966,18 @@ async fn proxy_with_identity_and_conversation_spool(
     headers: HeaderMap,
     body: Bytes,
     protocol: Protocol,
-    key: AuthenticatedKey,
+    internal_identity: Option<AuthenticatedKey>,
     pinned_route: Option<Uuid>,
     pinned_account: Option<Uuid>,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
     conversation_spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
 ) -> Result<Response, AppError> {
+    // Revalidate external requests after upload. Keep authentication in this
+    // frame so the caller need not embed a second state/headers/body tuple.
+    let key = match internal_identity {
+        Some(key) => key,
+        None => Box::pin(authenticate_downstream(&headers, &state)).await?,
+    };
     let mut cancellation = lifecycle::CancellationGuard::default();
     let state = state.pin_body_backup();
     let result = crate::REQUEST_BODY_BACKUP
@@ -1050,7 +1051,8 @@ async fn proxy_with_cancellation_guard(
         .memory_usage(crate::metrics::MemoryComponent::RequestBuffer, body.len());
     let plugin_snapshot =
         proxy_diagnostics::Phase::new(diagnostic_context, "application_plugin_snapshot");
-    let mut state = state.pin_application_plugins().await?;
+    // Release snapshot lookup state before policy, admission and delivery.
+    let mut state = Box::pin(state.pin_application_plugins()).await?;
     plugin_snapshot.finish("completed", None, None);
     let proxy_lifecycle_permit = state.proxy_lifecycles.start();
     if !streamed_source

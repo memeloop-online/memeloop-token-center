@@ -149,6 +149,16 @@ const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(p
   || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
 const migration = rust && !migrationUnchanged;
 
+// CNPG backup contracts exercise Docker, pinned fixture images and deployment
+// preparations. Keep verified PRs on the full path for backup, deployment, CI
+// and Node toolchain changes; unrelated verified PRs can skip the fixtures.
+const backupRoots = [
+  '.github/actions/', '.github/workflows/', 'charts/', 'scripts/ci/', 'scripts/deploy/', 'tests/deployment/',
+];
+const backupFiles = new Set(['package.json', 'package-lock.json', 'tsconfig.scripts.json']);
+const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) =>
+  backupFiles.has(path) || backupRoots.some((root) => path.startsWith(root)));
+
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
 if (eventName === 'pull_request' && verifiedMergeMode) {
@@ -171,7 +181,7 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
 
 appendFileSync(
   outputValue,
-  `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nplugin_installer=${String(pluginInstaller)}\n`,
+  `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nbackup=${String(backup)}\nplugin_installer=${String(pluginInstaller)}\n`,
   'utf8',
 );
-console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, browser_contracts: browserContracts, migration, memory, plugin_installer: pluginInstaller }));
+console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, rust, web, browser_contracts: browserContracts, migration, memory, backup, plugin_installer: pluginInstaller }));

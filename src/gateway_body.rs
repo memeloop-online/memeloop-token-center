@@ -265,15 +265,20 @@ pub(crate) async fn admit_request_body(
 // Inference uploads can contain an entire conversation. Wait for completion or
 // cancellation regardless of elapsed time; only explicit control/webhook readers
 // impose a deadline. Dropping this future still drops all body/spool guards.
-async fn read_with_deadline<F: std::future::Future>(
+// Construct only one copy of F. An async wrapper would also reserve its
+// unpolled argument slot alongside the active timeout/capture state.
+fn read_with_deadline<F: std::future::Future>(
     deadline: Option<Duration>,
     read: F,
-) -> Result<F::Output, GatewayBodyAdmissionError> {
+) -> impl std::future::Future<Output = Result<F::Output, GatewayBodyAdmissionError>> {
+    use futures_util::{FutureExt, future::Either};
+
     match deadline {
-        Some(deadline) => tokio::time::timeout(deadline, read)
-            .await
-            .map_err(|_| GatewayBodyAdmissionError::Timeout),
-        None => Ok(read.await),
+        Some(deadline) => Either::Left(
+            tokio::time::timeout(deadline, read)
+                .map(|result| result.map_err(|_| GatewayBodyAdmissionError::Timeout)),
+        ),
+        None => Either::Right(read.map(Ok)),
     }
 }
 
@@ -340,7 +345,7 @@ async fn admit_request_body_for_route(
         let body_key = parts
             .extensions
             .get::<request_spool::RequestBodyObjectKey>()
-            .map(|key| key.0.clone());
+            .map(|key| key.0.as_str());
         let spool = read_with_deadline(
             deadline,
             request_spool.capture_with_memory(
@@ -359,7 +364,7 @@ async fn admit_request_body_for_route(
                             .saturating_add(name.as_str().len())
                             .saturating_add(value.as_bytes().len())
                     })),
-                body_key.as_deref(),
+                body_key,
             ),
         )
         .await?
@@ -381,10 +386,7 @@ async fn admit_request_body_for_route(
             ),
         })?;
         let spool = Arc::new(spool);
-        if let Some(request_id) = body_key
-            .as_deref()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-        {
+        if let Some(request_id) = body_key.and_then(|id| uuid::Uuid::parse_str(id).ok()) {
             request_spool.register_source(request_id, &spool);
         }
         if let Some(reservation) = reservation {
@@ -506,6 +508,22 @@ mod tests {
 
     fn test_request_spool() -> request_spool::RequestSpoolAdmission {
         request_spool::RequestSpoolAdmission::new(std::env::temp_dir())
+    }
+
+    #[tokio::test]
+    async fn deadline_wrapper_stores_only_one_capture_frame() {
+        let spool = test_request_spool();
+        let capture = || spool.capture_with_memory(Body::empty(), 1024, None, None, 0, None);
+        let bytes = std::mem::size_of_val(&capture());
+        let wrapped = read_with_deadline(None, capture());
+        let total = std::mem::size_of_val(&wrapped);
+        let read = capture();
+        let nested = async move { tokio::time::timeout(Duration::from_secs(1), read).await };
+        let previous = std::mem::size_of_val(&nested);
+        eprintln!("capture={bytes} nested={previous} deadline_wrapper_total={total}");
+        assert!(total < bytes + 1024, "capture={bytes} total={total}");
+        assert!(previous >= total + 4096, "nested={previous} total={total}");
+        wrapped.await.unwrap().unwrap();
     }
 
     #[tokio::test]

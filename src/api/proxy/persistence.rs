@@ -151,7 +151,13 @@ impl Persistence {
     pub(crate) async fn drain_for_test(&self) {
         tokio::time::timeout(Duration::from_secs(5), self.drain())
             .await
-            .expect("all accepted archive bodies must finish their handoff");
+            .unwrap_or_else(|_| {
+                panic!(
+                    "archive handoff stalled: pending={}, available_jobs={}/{JOBS}",
+                    self.pending_archives_for_test(),
+                    self.jobs.available_permits(),
+                )
+            });
     }
 
     #[cfg(test)]
