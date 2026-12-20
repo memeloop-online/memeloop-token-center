@@ -595,6 +595,20 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) async fn conversation_source_archived(
+        &self,
+        request_id: Uuid,
+    ) -> Result<bool, AppError> {
+        let mut tx = self.pool.begin().await?;
+        let archived = crate::db::archive_staging::conversation_archive_committed(
+            &mut tx,
+            &request_id.to_string(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(archived)
+    }
+
     pub(in crate::db) async fn lock_reviewed_terminal_body(
         &self,
         tx: &mut Transaction<'_, Any>,
