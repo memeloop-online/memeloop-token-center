@@ -5194,6 +5194,36 @@ async fn exact_prefix_contract(url: String) {
     let stored = store_body(&mut tx).await;
     let hashes = bounded_atom_hashes(&branch);
     let sibling_hashes = bounded_atom_hashes(&sibling);
+    // A known prefix wins before an unrelated long branch. A fresh reorder
+    // must request preparation of that branch before selection can proceed.
+    let mut ordered = sqlx::query(
+        "SELECT CAST($1 AS TEXT) AS atom_hashes_json UNION ALL SELECT CAST($2 AS TEXT)",
+    )
+    .bind(serde_json::to_string(&fingerprint).unwrap())
+    .bind(serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&hashes)).unwrap())
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    let known = store_body(&mut tx).await;
+    let pruned = prefix_storage::PreparedCandidatePaths::load(
+        &mut tx,
+        tenant.clone(),
+        &ordered,
+        leaf,
+        known,
+    )
+    .await
+    .unwrap();
+    let graph = pruned
+        .for_fresh_candidates(&tenant, &ordered, leaf)
+        .unwrap();
+    assert!(graph.page_sizes.is_empty());
+    assert_eq!(graph.node_count(), nodes.len());
+    ordered.reverse();
+    assert!(matches!(
+        pruned.for_fresh_candidates(&tenant, &ordered, leaf),
+        Err(ConversationContentError::CandidatesChanged)
+    ));
     let candidates = sqlx::query(
         "SELECT CAST($1 AS TEXT) AS atom_hashes_json UNION ALL SELECT CAST($2 AS TEXT)",
     )
@@ -5227,6 +5257,23 @@ async fn exact_prefix_contract(url: String) {
     let expected = branch.len() - shared + sibling.len() - fork_at;
     assert_eq!(graph.node_count(), nodes.len() + expected);
     assert_eq!(graph.page_sizes.iter().sum::<usize>(), expected);
+    // A loaded sibling is not an ancestor of the current leaf.
+    let unseen = sqlx::query("SELECT CAST($1 AS TEXT) AS atom_hashes_json")
+        .bind(
+            serde_json::to_string(&prefix_storage::Fingerprint::from_hashes(&[
+                "unseen".to_owned()
+            ]))
+            .unwrap(),
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let mut changed = candidates;
+    changed.push(unseen);
+    assert!(matches!(
+        prepared.for_fresh_candidates(&tenant, &changed, leaf),
+        Err(ConversationContentError::CandidatesChanged)
+    ));
     let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
     assert!(graph.page_sizes.iter().all(|count| *count <= budget));
     assert!(graph.page_sizes.len() > 1);
