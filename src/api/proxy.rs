@@ -180,6 +180,47 @@ async fn load_model_price_for_admission(
     result
 }
 
+fn matches_prepared_primary(c: &AuthorizedUpstreamCandidate, primary: &ResolvedUpstream) -> bool {
+    c.route_id == primary.route_id
+        && c.account_id == primary.account_id
+        && c.credential_generation == primary.credential_generation
+        && c.transport_revision == primary.transport_revision
+        && c.driver == primary.driver
+        && c.upstream_model == primary.upstream_model
+}
+
+#[test]
+fn prepared_primary_is_fenced_by_generation_transport_and_mapping() {
+    let primary = ResolvedUpstream {
+        route_id: Uuid::nil(),
+        account_id: Uuid::nil(),
+        transport_revision: 4,
+        credential_generation: 7,
+        driver: "driver".into(),
+        upstream_model: "model".into(),
+        base_url: String::new(),
+        config: serde_json::Value::Null,
+        credential: crate::provider::UpstreamCredential::None,
+    };
+    let mut candidate = AuthorizedUpstreamCandidate {
+        route_id: primary.route_id,
+        account_id: primary.account_id,
+        transport_revision: 4,
+        credential_generation: 7,
+        driver: primary.driver.clone(),
+        upstream_model: primary.upstream_model.clone(),
+    };
+    assert!(matches_prepared_primary(&candidate, &primary));
+    candidate.credential_generation += 1;
+    assert!(!matches_prepared_primary(&candidate, &primary));
+    candidate.credential_generation -= 1;
+    candidate.transport_revision += 1;
+    assert!(!matches_prepared_primary(&candidate, &primary));
+    candidate.transport_revision -= 1;
+    candidate.upstream_model.push('2');
+    assert!(!matches_prepared_primary(&candidate, &primary));
+}
+
 struct AuthorizedProxyRoutes {
     // One request-owned metadata snapshot; never contains decrypted secrets.
     refreshed_candidates: Option<Vec<AuthorizedUpstreamCandidate>>,
@@ -1357,7 +1398,15 @@ async fn route_parsed_request(
     });
     let mut snapshot_refresh_used = false;
     let route_planning = Box::pin(async {
-        let mut route_plan = Box::pin(prepare_authorized_proxy_routes(
+        let mut bindings = strategy_candidates.as_deref().map(|batch| {
+            crate::group_routing::binding_snapshot(
+                state.db.clone(),
+                key.tenant_id,
+                request_id,
+                batch,
+            )
+        });
+        let mut first_plan = Box::pin(prepare_authorized_proxy_routes(
             AuthorizedProxyRoutesInput {
                 request: ProxyRequestContext {
                     state: &*state,
@@ -1374,12 +1423,23 @@ async fn route_parsed_request(
                 selection: route_selection,
                 snapshot_refresh_used: &mut snapshot_refresh_used,
             },
-        ))
-        .await?;
+        ));
+        // Poll both in this request. Only the primary gates budget creation;
+        // unfinished binding work remains subject to the frozen deadline.
+        let mut route_plan = if let Some(read) = bindings.as_mut() {
+            tokio::select! {
+                result = &mut first_plan => result,
+                () = read => first_plan.as_mut().await,
+            }
+        } else {
+            first_plan.as_mut().await
+        }?;
+        drop(first_plan);
         if strategy_candidates.is_some()
             && let Some(refreshed) = route_plan.refreshed_candidates.take()
         {
             strategy_candidates = Some(refreshed);
+            bindings = None;
         }
         let primary = route_plan.primary_route();
         // Freeze before reservation and archive work: later candidates/reloads may
@@ -1390,13 +1450,13 @@ async fn route_parsed_request(
         if let Some(mut candidates) = strategy_candidates {
             let strategy =
                 proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
-            Box::pin(crate::group_routing::prepare(
+            Box::pin(crate::group_routing::prepare_with_snapshot(
                 state,
                 key.tenant_id,
                 selection_seed,
                 request_id,
                 route_preparation_recovery_wait_deadline,
-                &mut candidates,
+                (&mut candidates, bindings),
                 conversation_hints.session_id.as_deref().map(|session| {
                     crate::db::allocation::AllocationSession {
                         key: &key,
@@ -1408,7 +1468,17 @@ async fn route_parsed_request(
             ))
             .await?;
             strategy.finish("completed", None, None);
-            if state.group_routing.is_some() {
+            if state.group_routing.is_some()
+                && candidates
+                    .first()
+                    .is_some_and(|c| matches_prepared_primary(c, primary))
+            {
+                // The primary plan is request-local. Keep the session/plugin
+                // order for every fallback; send-time fences still apply.
+                let mut remaining = candidates.into_iter();
+                remaining.next();
+                route_plan.remaining_candidates = remaining;
+            } else if state.group_routing.is_some() {
                 // Release the previous plan before building its replacement.
                 drop(route_plan);
                 route_plan = Box::pin(prepare_authorized_proxy_routes(

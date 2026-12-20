@@ -346,6 +346,78 @@ pub(crate) async fn prepare(
     candidates: &mut [AuthorizedUpstreamCandidate],
     session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
 ) -> Result<(), AppError> {
+    prepare_with_snapshot(
+        state,
+        tenant_id,
+        selection_seed,
+        request_id,
+        deadline,
+        (candidates, None),
+        session_identity,
+    )
+    .await
+}
+
+pub(crate) struct Binding {
+    id: String,
+    priority: i32,
+    version: i64,
+    strategy: crate::db::GroupRoutingStrategy,
+    health: String,
+}
+
+type BindingRead =
+    futures_util::future::BoxFuture<'static, Result<BTreeMap<CandidateKey, Binding>, AppError>>;
+pub(crate) type BindingSnapshot = futures_util::future::MaybeDone<BindingRead>;
+
+pub(crate) fn binding_snapshot(
+    db: crate::db::Database,
+    tenant_id: Uuid,
+    request_id: Uuid,
+    candidates: &[AuthorizedUpstreamCandidate],
+) -> BindingSnapshot {
+    let ids = (candidates.len() <= 1024).then(|| {
+        candidates
+            .iter()
+            .map(|c| (c.route_id, c.account_id, c.credential_generation))
+            .collect::<Vec<_>>()
+    });
+    let read: BindingRead = Box::pin(async move {
+        let Some(ids) = ids else {
+            tracing::warn!(%request_id, stage="group_routing_native_fallback", "candidate set exceeds bounded group protocol");
+            return Ok(BTreeMap::new());
+        };
+        let phase = SnapshotPhase::new(request_id, "group_routing_candidate_snapshot");
+        let result = db.candidate_group_strategies(tenant_id, &ids).await;
+        phase.finish(if result.is_ok() { "returned" } else { "error" });
+        Ok(result?
+            .into_iter()
+            .map(|(route, account, b)| {
+                (
+                    (route, account, b.generation),
+                    Binding {
+                        id: b.id,
+                        priority: b.priority,
+                        version: b.version,
+                        strategy: b.strategy,
+                        health: b.health,
+                    },
+                )
+            })
+            .collect())
+    });
+    futures_util::future::maybe_done(read)
+}
+
+pub(crate) async fn prepare_with_snapshot(
+    state: &mut AppState,
+    tenant_id: Uuid,
+    selection_seed: Uuid,
+    request_id: Uuid,
+    deadline: tokio::time::Instant,
+    input: (&mut [AuthorizedUpstreamCandidate], Option<BindingSnapshot>),
+    session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
+) -> Result<(), AppError> {
     state.group_routing = None;
     if deadline <= tokio::time::Instant::now() {
         return Ok(());
@@ -358,7 +430,7 @@ pub(crate) async fn prepare(
             selection_seed,
             request_id,
             deadline,
-            candidates,
+            input,
             session_identity,
         ),
     )
@@ -382,43 +454,24 @@ async fn prepare_inner(
     selection_seed: Uuid,
     request_id: Uuid,
     deadline: tokio::time::Instant,
-    candidates: &mut [AuthorizedUpstreamCandidate],
+    input: (&mut [AuthorizedUpstreamCandidate], Option<BindingSnapshot>),
     session_identity: Option<crate::db::allocation::AllocationSession<'_>>,
 ) -> Result<(), AppError> {
     let started = tokio::time::Instant::now();
     let seed = u64::from_le_bytes(selection_seed.as_bytes()[..8].try_into().unwrap());
     let mut buckets = StrategyBuckets::new();
-    if candidates.len() > 1024 {
-        tracing::warn!(%request_id, stage="group_routing_native_fallback", "candidate set exceeds bounded group protocol");
-        return Ok(());
-    }
-    let candidate_ids = candidates
-        .iter()
-        .map(|candidate| {
-            (
-                candidate.route_id,
-                candidate.account_id,
-                candidate.credential_generation,
-            )
-        })
-        .collect::<Vec<_>>();
-    // The authorized candidate batch already returns no bindings for native
-    // groups. A tenant-wide existence preflight would add a serial DB round
-    // trip without authorizing data.
-    let binding_snapshot = SnapshotPhase::new(request_id, "group_routing_candidate_snapshot");
-    let bindings = state
-        .db
-        .candidate_group_strategies(tenant_id, &candidate_ids)
-        .await;
-    binding_snapshot.finish(if bindings.is_ok() {
-        "returned"
-    } else {
-        "error"
-    });
-    let bindings = bindings?
-        .into_iter()
-        .map(|(route, account, binding)| ((route, account, binding.generation), binding))
-        .collect::<BTreeMap<_, _>>();
+    let (candidates, snapshot) = input;
+    let mut snapshot = std::pin::pin!(snapshot.unwrap_or_else(|| binding_snapshot(
+        state.db.clone(),
+        tenant_id,
+        request_id,
+        candidates
+    )));
+    snapshot.as_mut().await;
+    let bindings = snapshot
+        .as_mut()
+        .take_output()
+        .expect("binding read completed")?;
     if bindings.is_empty() {
         return Ok(());
     }
