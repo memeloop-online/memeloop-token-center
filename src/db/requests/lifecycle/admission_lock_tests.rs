@@ -829,6 +829,53 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         dispatch_stage().await,
         (Some("upstream_response_headers".to_owned()), None)
     );
+    let initial = fixture
+        .contender
+        .claim_pending_proxy_settlement(&owner, 10, 20, None)
+        .await
+        .unwrap();
+    let mut switch = fixture.database.pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *switch)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE request_records SET upstream_model='next-model' WHERE id=$1")
+        .bind(request_id.to_string())
+        .execute(&mut *switch)
+        .await
+        .unwrap();
+    // Change the raw contract snapshot without changing the effective price.
+    sqlx::query(
+        "UPDATE usage_reservations SET price_snapshot_json=price_snapshot_json || ' ' WHERE id=$1",
+    )
+    .bind(owner.reservation_id.to_string())
+    .execute(&mut *switch)
+    .await
+    .unwrap();
+    let contender = fixture.contender.clone();
+    let waiting_owner = owner.clone();
+    let waiting = tokio::spawn(async move {
+        contender
+            .claim_pending_proxy_settlement_with(
+                &waiting_owner,
+                10,
+                20,
+                None,
+                Some(request_created_at),
+                None,
+            )
+            .await
+    });
+    fixture.wait_until_blocked_by(blocker_pid).await;
+    switch.commit().await.unwrap();
+    let switched = waiting.await.unwrap().unwrap();
+    assert_ne!(initial.fence, switched.fence);
+    let replay = fixture
+        .contender
+        .claim_pending_proxy_settlement(&owner, 10, 20, None)
+        .await
+        .unwrap();
+    assert_eq!(switched, replay);
     assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
     fixture.close().await;
 }

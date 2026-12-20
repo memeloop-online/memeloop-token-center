@@ -241,7 +241,25 @@ impl Database {
         let lock_query = format!(
             "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
         );
-        let owned = sqlx::query(sqlx::AssertSqlSafe(lock_query))
+        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let projection = format!(
+            "r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,{} AS owner_now",
+            self.request_owner_clock_sql()
+        );
+        // A plain join could see the pre-reassignment reservation if the UPDATE
+        // waited for another writer. Lock the matching reservation only after
+        // the request UPDATE emits a row, following its latest committed version.
+        let query = if postgres {
+            format!(
+                "WITH owned AS ({lock_query})
+                 SELECT owned.*, {projection} FROM owned CROSS JOIN usage_reservations r
+                 WHERE r.id = $4 AND r.key_id = $3 AND r.status = 'reserved'
+                 FOR SHARE OF r"
+            )
+        } else {
+            lock_query
+        };
+        let owned = sqlx::query(sqlx::AssertSqlSafe(query))
             .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
             .bind(owner.request_id.to_string())
             .bind(owner.tenant_id.to_string())
@@ -251,19 +269,22 @@ impl Database {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(conflict)?;
-        // The private request row is already locked. Read the database clock,
-        // immutable reservation contract and any existing claim in one snapshot.
-        let query = format!(
-            "SELECT r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,{} AS owner_now,p.request_id AS existing_request_id,p.owner_token AS existing_owner_token,p.fence AS existing_fence,p.contract_digest AS existing_contract_digest,p.state AS existing_state,p.receipt_id AS existing_receipt_id FROM usage_reservations r LEFT JOIN pending_proxy_settlements p ON p.request_id = $3 WHERE r.id = $1 AND r.key_id = $2 AND r.status = 'reserved'",
-            self.request_owner_clock_sql()
-        );
-        let reservation = sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(owner.reservation_id.to_string())
-            .bind(owner.key_id.to_string())
-            .bind(owner.request_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(conflict)?;
+        // SQLite cannot use UPDATE RETURNING as a CTE.
+        let sqlite_reservation;
+        let reservation = if postgres {
+            &owned
+        } else {
+            let query = format!(
+                "SELECT {projection} FROM usage_reservations r WHERE r.id = $1 AND r.key_id = $2 AND r.status = 'reserved'"
+            );
+            sqlite_reservation = sqlx::query(sqlx::AssertSqlSafe(query))
+                .bind(owner.reservation_id.to_string())
+                .bind(owner.key_id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(conflict)?;
+            &sqlite_reservation
+        };
         let now: i64 = reservation.try_get("owner_now")?;
         if owned
             .try_get::<Option<i64>, _>("proxy_owner_expires_at")?
@@ -274,40 +295,34 @@ impl Database {
         let account_id = parse_uuid(reservation.try_get("account_id")?)?;
         let contract = contract(
             owner,
-            &reservation,
+            reservation,
             &owned,
             input_token_ceiling,
             output_token_ceiling,
             tier,
         )?;
         let contract_digest = digest(&contract)?;
-        let fence = if reservation
-            .try_get::<Option<String>, _>("existing_request_id")?
-            .is_some()
-        {
-            if reservation.try_get::<String, _>("existing_owner_token")? != owner.token.to_string()
-                || reservation.try_get::<String, _>("existing_state")? != "pending"
-                || reservation
-                    .try_get::<Option<String>, _>("existing_receipt_id")?
-                    .is_some()
-            {
-                return Err(conflict());
-            }
-            if reservation.try_get::<String, _>("existing_contract_digest")? == contract_digest {
-                parse_uuid(reservation.try_get("existing_fence")?)?
-            } else {
-                // A newly selected candidate has a different immutable contract.
-                // Its old receipt is fenced; this is not another provider send.
-                Uuid::now_v7()
-            }
-        } else {
-            Uuid::now_v7()
-        };
-        sqlx::query("INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10) ON CONFLICT(request_id) DO UPDATE SET fence = excluded.fence, contract_digest = excluded.contract_digest, contract_json = excluded.contract_json, updated_at = excluded.updated_at")
+        // Decide against the current conflicting row, not the CTE's earlier
+        // snapshot. Only a changed contract fences the previous candidate.
+        let fence = sqlx::query_scalar::<_, String>(
+            "INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10)
+             ON CONFLICT(request_id) DO UPDATE SET
+               fence = CASE WHEN pending_proxy_settlements.contract_digest = excluded.contract_digest
+                            THEN pending_proxy_settlements.fence ELSE excluded.fence END,
+               contract_digest = excluded.contract_digest, contract_json = excluded.contract_json,
+               updated_at = excluded.updated_at
+             WHERE pending_proxy_settlements.owner_token = excluded.owner_token
+               AND pending_proxy_settlements.state = 'pending'
+               AND pending_proxy_settlements.receipt_id IS NULL
+             RETURNING fence",
+        )
             .bind(owner.request_id.to_string()).bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string()).bind(account_id.to_string()).bind(owner.reservation_id.to_string())
-            .bind(owner.token.to_string()).bind(fence.to_string()).bind(&contract_digest)
-            .bind(contract.to_string()).bind(now).execute(&mut *tx).await?;
+            .bind(owner.token.to_string()).bind(Uuid::now_v7().to_string()).bind(&contract_digest)
+            .bind(contract.to_string()).bind(now).fetch_optional(&mut *tx).await?
+            .ok_or_else(conflict)?;
+        let fence = parse_uuid(fence)?;
         // Do not write delivery_prepared/started: registration is neither
         // downstream delivery evidence nor a prohibition on route failover.
         tx.commit().await?;
