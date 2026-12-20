@@ -6432,11 +6432,10 @@ async fn prepare_exact_request_body(
         .unwrap()
 }
 
-async fn interrupted_request_prefix_contract(database_url: String) {
-    let fixture = Fixture::new(database_url, true).await;
+async fn retained_request_copy_fixture(fixture: &Fixture) -> crate::db::ExactRequestArchiveCopy {
     let db = &fixture.state.db;
-    let (exact, _) = exact_request_projection_fixture(&fixture).await;
-    let body = prepare_exact_request_body(&fixture, &exact).await;
+    let (exact, _) = exact_request_projection_fixture(fixture).await;
+    let body = prepare_exact_request_body(fixture, &exact).await;
     let owner = Uuid::now_v7();
     sqlx::query(
         "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
@@ -6469,6 +6468,13 @@ async fn interrupted_request_prefix_contract(database_url: String) {
     .execute(&db.pool)
     .await
     .unwrap();
+    exact
+}
+
+async fn interrupted_request_prefix_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let exact = retained_request_copy_fixture(&fixture).await;
     // A retained prefix needs no content insert. This makes the recovery path
     // fail if it silently reparses and writes the body again.
     for statement in [
@@ -6568,6 +6574,340 @@ async fn semantic_atom_lock_retry_contract(database_url: String) {
             .unwrap();
     assert_eq!(observations, 1);
     assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+}
+
+const REQUEST_COPY_HEARTBEAT_TEST_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+#[tokio::test]
+async fn postgres_retained_request_copy_heartbeats_while_gated() {
+    run_postgres(
+        Some("request copy retained-prefix heartbeat regression requires PostgreSQL"),
+        retained_request_copy_heartbeat_contract,
+    )
+    .await;
+}
+
+async fn retained_request_copy_heartbeat_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let exact = retained_request_copy_fixture(&fixture).await;
+    install_request_copy_heartbeat_observer(db, exact.request_id).await;
+    let mut blocker = db.pool.begin().await.unwrap();
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut blocker)
+        .await
+        .unwrap();
+    let projection_db = db.clone();
+    let projection_exact = exact.clone();
+    let projection = tokio::spawn(async move {
+        projection_db
+            .project_exact_request_copy_at_interval(
+                &projection_exact,
+                REQUEST_COPY_HEARTBEAT_TEST_INTERVAL,
+            )
+            .await
+    });
+    let owners = wait_for_request_copy_heartbeat_cycles(db, exact.request_id, 3).await;
+    assert_eq!(owners.len(), 1, "one owner must own every renewal");
+    let active_owner: String = sqlx::query_scalar(
+        "SELECT terminal_lease_owner FROM conversation_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NULL",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(active_owner, owners[0]);
+    blocker.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), projection)
+            .await
+            .expect("retained request copy must resume after releasing the stats gate")
+            .unwrap()
+            .unwrap()
+    );
+    assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+    let (projected, owner, expires): (Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT projected_at,terminal_lease_owner,terminal_lease_expires_at
+             FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(projected.is_some());
+    assert!(owner.is_none());
+    assert!(expires.is_none());
+}
+
+#[tokio::test]
+async fn postgres_rebuilt_request_copy_heartbeats_while_blocked() {
+    run_postgres(
+        Some("request copy rebuild heartbeat regression requires PostgreSQL"),
+        rebuilt_request_copy_heartbeat_contract,
+    )
+    .await;
+}
+
+async fn rebuilt_request_copy_heartbeat_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    let body = prepare_exact_request_body(&fixture, &exact).await;
+    let mut expected_atoms: Vec<String> = body
+        .atoms
+        .iter()
+        .map(|atom| atom.content_hash.clone())
+        .collect();
+    expected_atoms.sort();
+    expected_atoms.dedup();
+    install_request_copy_heartbeat_observer(db, exact.request_id).await;
+
+    let probe_lock = Uuid::now_v7().as_u128() as i64;
+    let tenant = exact.tenant_id.to_string();
+    for statement in [
+        "CREATE SEQUENCE exact_request_copy_write_attempts".to_owned(),
+        format!(
+            "CREATE FUNCTION block_exact_request_copy_write() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+                 IF NEW.tenant_id = '{tenant}'
+                    AND current_setting('mtc.exact_request_copy_blocked', true) IS DISTINCT FROM '1' THEN
+                     PERFORM set_config('mtc.exact_request_copy_blocked', '1', true);
+                     PERFORM nextval('exact_request_copy_write_attempts');
+                     PERFORM pg_advisory_xact_lock({probe_lock});
+                 END IF;
+                 RETURN NEW;
+             END $body$"
+        ),
+        "CREATE TRIGGER block_exact_request_copy_write BEFORE INSERT ON semantic_atoms
+         FOR EACH ROW EXECUTE FUNCTION block_exact_request_copy_write()".to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(probe_lock)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+
+    let projection_db = db.clone();
+    let projection_exact = exact.clone();
+    let projection = tokio::spawn(async move {
+        projection_db
+            .project_exact_request_copy_at_interval(
+                &projection_exact,
+                REQUEST_COPY_HEARTBEAT_TEST_INTERVAL,
+            )
+            .await
+    });
+    wait_for_sequence_call(db, "exact_request_copy_write_attempts").await;
+    let owners = wait_for_request_copy_heartbeat_cycles(db, exact.request_id, 3).await;
+    assert_eq!(owners.len(), 1, "one owner must own every renewal");
+    let active_owner: String = sqlx::query_scalar(
+        "SELECT terminal_lease_owner FROM conversation_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NULL",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(active_owner, owners[0]);
+
+    blocker.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), projection)
+            .await
+            .expect("rebuilt request copy must resume after releasing its blocker")
+            .unwrap()
+            .unwrap()
+    );
+    let (attempts, called): (i64, bool) =
+        sqlx::query_as("SELECT last_value,is_called FROM exact_request_copy_write_attempts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!((attempts, called), (1, true));
+    let mut actual_atoms: Vec<String> = sqlx::query_scalar(
+        "SELECT content_hash FROM semantic_atoms WHERE tenant_id=$1 ORDER BY content_hash",
+    )
+    .bind(&tenant)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    actual_atoms.sort();
+    assert_eq!(actual_atoms, expected_atoms);
+    let observations: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversation_observations WHERE request_id=$1")
+            .bind(exact.request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(observations, 1);
+    assert!(db.request_copy_projection_matches(&exact).await.unwrap());
+}
+
+#[tokio::test]
+async fn exact_request_copy_false_after_commit_is_readable() {
+    run_sqlite(exact_request_copy_commit_confirmation_contract).await;
+    run_postgres(
+        Some("request copy commit-confirmation race regression requires PostgreSQL"),
+        exact_request_copy_commit_confirmation_contract,
+    )
+    .await;
+}
+
+async fn exact_request_copy_commit_confirmation_contract(database_url: String) {
+    let fixture = Fixture::new(database_url, true).await;
+    let db = &fixture.state.db;
+    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    let losing_owner = Uuid::now_v7();
+    sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
+         terminal_lease_expires_at=$2 WHERE request_id=$3",
+    )
+    .bind(losing_owner.to_string())
+    .bind(unix_millis() + 60_000)
+    .bind(exact.request_id.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(
+        !db.finish_exact_request_copy_projection(&exact, losing_owner, Ok(false))
+            .await
+            .unwrap()
+    );
+    let (owner, expires): (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT terminal_lease_owner,terminal_lease_expires_at
+         FROM conversation_projection_outbox WHERE request_id=$1",
+    )
+    .bind(exact.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(owner.is_none());
+    assert!(expires.is_none());
+
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    // The final transaction can commit the projection and clear its owner before the
+    // archive task observes the acknowledgement. A concurrently failing
+    // heartbeat returns Ok(false) in that state; the committed row is final.
+    let request_id = exact.request_id;
+    let lost_ack_owner = Uuid::now_v7();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    tokio::time::pause();
+    let archive_result = tokio::spawn(async move {
+        Database::drive_archive_with_heartbeat(
+            lost_ack_owner,
+            request_id,
+            async move {
+                started_tx.send(()).unwrap();
+                std::future::pending::<Result<bool, AppError>>().await
+            },
+            || async { Ok::<bool, AppError>(false) },
+        )
+        .await
+    });
+    started_rx.await.unwrap();
+    tokio::time::advance(Database::ARCHIVE_HEARTBEAT_INTERVAL).await;
+    tokio::time::resume();
+    let archive_result = tokio::time::timeout(std::time::Duration::from_secs(5), archive_result)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!archive_result);
+    assert!(
+        db.finish_exact_request_copy_projection(&exact, lost_ack_owner, Ok(false))
+            .await
+            .unwrap()
+    );
+}
+
+async fn install_request_copy_heartbeat_observer(db: &Database, request_id: Uuid) {
+    let id = request_id.to_string();
+    for statement in [
+        "CREATE TABLE exact_request_copy_heartbeat_events (
+             request_id TEXT NOT NULL,
+             owner TEXT NOT NULL,
+             expires_at BIGINT NOT NULL
+         )"
+        .to_owned(),
+        format!(
+            "CREATE FUNCTION record_exact_request_copy_heartbeat() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+                 IF NEW.request_id = '{id}'
+                    AND OLD.terminal_lease_owner IS NOT NULL
+                    AND NEW.terminal_lease_owner = OLD.terminal_lease_owner
+                    AND NEW.terminal_lease_expires_at > OLD.terminal_lease_expires_at
+                    AND NEW.projected_at IS NULL THEN
+                     INSERT INTO exact_request_copy_heartbeat_events
+                     VALUES (NEW.request_id, NEW.terminal_lease_owner, NEW.terminal_lease_expires_at);
+                 END IF;
+                 RETURN NEW;
+             END $body$"
+        ),
+        "CREATE TRIGGER record_exact_request_copy_heartbeat
+         AFTER UPDATE OF terminal_lease_expires_at ON conversation_projection_outbox
+         FOR EACH ROW EXECUTE FUNCTION record_exact_request_copy_heartbeat()".to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+}
+
+async fn wait_for_sequence_call(db: &Database, sequence: &str) {
+    let statement = format!("SELECT is_called FROM {sequence}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let called: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(statement.clone()))
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            if called {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request copy did not reach the blocked write");
+}
+
+async fn wait_for_request_copy_heartbeat_cycles(
+    db: &Database,
+    request_id: Uuid,
+    expected: i64,
+) -> Vec<String> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM exact_request_copy_heartbeat_events WHERE request_id=$1",
+            )
+            .bind(request_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if count >= expected {
+                return sqlx::query_scalar(
+                    "SELECT DISTINCT owner FROM exact_request_copy_heartbeat_events
+                     WHERE request_id=$1 ORDER BY owner",
+                )
+                .bind(request_id.to_string())
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request copy did not renew its claimed lease for multiple cycles")
 }
 
 async fn completed_request_copy_contract(database_url: String) {
