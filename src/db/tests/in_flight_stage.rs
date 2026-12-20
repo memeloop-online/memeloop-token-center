@@ -78,6 +78,87 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
     let admitted = database.list_requests(key.key_id, 20).await.unwrap();
     assert_eq!(stage_of(&admitted), Some((None, None, None)));
 
+    for (tenant_id, key_id, reservation_id) in [
+        (Uuid::now_v7(), key.key_id, reservation.id),
+        (key.tenant_id, Uuid::now_v7(), reservation.id),
+        (key.tenant_id, key.key_id, Uuid::now_v7()),
+    ] {
+        database
+            .record_proxy_in_flight_stage(
+                request_id,
+                tenant_id,
+                key_id,
+                reservation_id,
+                "upstream_response_headers",
+            )
+            .await
+            .unwrap();
+    }
+    database
+        .record_proxy_in_flight_stage(
+            Uuid::now_v7(),
+            key.tenant_id,
+            key.key_id,
+            reservation.id,
+            "upstream_response_headers",
+        )
+        .await
+        .unwrap();
+    let untouched: Option<String> =
+        sqlx::query_scalar("SELECT in_flight_stage FROM request_records WHERE id = $1")
+            .bind(request_id.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(untouched, None);
+
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        let request_id_bind = request_id.to_string();
+        let created_at: i64 = sqlx::query_scalar(
+            "SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3",
+        )
+        .bind(&request_id_bind)
+        .bind(key.tenant_id.to_string())
+        .bind(key.key_id.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        let mut row_lock = database.pool.begin().await.unwrap();
+        let locked: i32 = sqlx::query_scalar(
+            "SELECT 1 FROM request_records WHERE id = $1 AND created_at = $2 FOR NO KEY UPDATE",
+        )
+        .bind(&request_id_bind)
+        .bind(created_at)
+        .fetch_one(&mut *row_lock)
+        .await
+        .unwrap();
+        assert_eq!(locked, 1);
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            database.record_proxy_in_flight_stage(
+                request_id,
+                key.tenant_id,
+                key.key_id,
+                reservation.id,
+                "upstream_response_headers",
+            ),
+        )
+        .await
+        .expect("progress observation waited for a locked request row")
+        .unwrap();
+        let skipped: Option<String> = sqlx::query_scalar(
+            "SELECT in_flight_stage FROM request_records WHERE id = $1 AND created_at = $2",
+        )
+        .bind(&request_id_bind)
+        .bind(created_at)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(skipped, None);
+        row_lock.rollback().await.unwrap();
+    }
+
     for stage in [
         "upstream_response_headers",
         "upstream_response_body",

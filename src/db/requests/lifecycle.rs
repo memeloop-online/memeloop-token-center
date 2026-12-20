@@ -24,6 +24,42 @@ type InFlightStageTestGates =
 static IN_FLIGHT_STAGE_TEST_GATES: std::sync::LazyLock<std::sync::Mutex<InFlightStageTestGates>> =
     std::sync::LazyLock::new(Default::default);
 
+const SQLITE_IN_FLIGHT_STAGE_UPDATE: &str = "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery')";
+
+// Keep progress observations off the settlement lock path while retaining
+// the locator's exact partition key and the request ownership boundary. The
+// statement locks and updates only the selected row; a row already held by a
+// settlement or another writer is skipped instead of queued behind it.
+const POSTGRES_IN_FLIGHT_STAGE_UPDATE: &str = r#"
+WITH stage_target AS MATERIALIZED (
+    SELECT r.id, r.created_at
+    FROM request_record_locators AS locator
+    JOIN request_records AS r
+      ON r.id = locator.id
+     AND r.created_at = locator.created_at
+     AND r.tenant_id = locator.tenant_id
+     AND r.key_id = locator.key_id
+    WHERE r.id = $2
+      AND locator.tenant_id = $3
+      AND locator.key_id = $4
+      AND r.tenant_id = $3
+      AND r.key_id = $4
+      AND r.reservation_id = $5
+      AND r.completed_at IS NULL
+      AND (r.in_flight_stage IS NULL OR r.in_flight_stage <> $1)
+      AND ($1 <> 'upstream_response_body' OR COALESCE(r.in_flight_stage, '') <> 'response_delivery')
+    FOR NO KEY UPDATE OF r SKIP LOCKED
+)
+UPDATE request_records AS r
+SET in_flight_stage = $1
+FROM stage_target
+WHERE r.id = stage_target.id
+  AND r.created_at = stage_target.created_at
+  AND r.tenant_id = $3
+  AND r.key_id = $4
+  AND r.reservation_id = $5
+"#;
+
 macro_rules! request_analysis_sql {
     ($table:literal, $bucket:literal, $divisor:literal) => {
         concat!(
@@ -1529,7 +1565,8 @@ impl Database {
     /// Stores the stage a still-open proxy request has actually reached.
     /// This is operator evidence for the request list. It is not delivery
     /// preparation, not a settlement claim, and not a terminal cause.
-    /// A missing row or an already finished request is left unchanged.
+    /// A missing row, an already finished request, or a row currently held by
+    /// a settlement is left unchanged.
     pub(crate) async fn record_proxy_in_flight_stage(
         &self,
         request_id: Uuid,
@@ -1556,19 +1593,20 @@ impl Database {
                 gate.1.notified().await;
             }
         }
-        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
-            .await?
-            .predicate();
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE request_records SET in_flight_stage = $1 WHERE id = $2 AND tenant_id = $3 AND key_id = $4 AND reservation_id = $5 AND completed_at IS NULL AND (in_flight_stage IS NULL OR in_flight_stage <> $1) AND ($1 <> 'upstream_response_body' OR COALESCE(in_flight_stage, '') <> 'response_delivery'){partition}",
-        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
-        .bind(stage)
-        .bind(request_id.to_string())
-        .bind(tenant_id.to_string())
-        .bind(key_id.to_string())
-        .bind(reservation_id.to_string())
-        .execute(&self.pool)
-        .await?;
+        let query = match self.backend {
+            DatabaseBackend::PostgreSql => {
+                sqlx::query(POSTGRES_IN_FLIGHT_STAGE_UPDATE).persistent(false)
+            }
+            DatabaseBackend::Sqlite => sqlx::query(SQLITE_IN_FLIGHT_STAGE_UPDATE).persistent(true),
+        };
+        query
+            .bind(stage)
+            .bind(request_id.to_string())
+            .bind(tenant_id.to_string())
+            .bind(key_id.to_string())
+            .bind(reservation_id.to_string())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
