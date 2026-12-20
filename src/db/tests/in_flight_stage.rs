@@ -1,5 +1,4 @@
 use super::super::*;
-use sqlx::Connection;
 
 #[tokio::test]
 async fn sqlite_open_request_keeps_a_recorded_stage_without_rewriting_settlement() {
