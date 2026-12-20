@@ -318,6 +318,130 @@ impl Database {
         .await
     }
 
+    /// Build sparse event payloads in bounded SQL batches. Parent locator
+    /// times come from the caller's fenced source read, so this projection
+    /// never rescans the locator table per event. Events are grouped by their
+    /// parent's UTC day to retain PostgreSQL partition pruning while sharing
+    /// one projection and one egress lookup across each page.
+    pub(crate) async fn history_draft_events_in_transaction(
+        transaction: &mut Transaction<'_, Any>,
+        drafts: &[(
+            super::super::history_immutable_outbox::EventDraft,
+            Option<i64>,
+        )],
+    ) -> Result<Vec<Option<RequestEventView>>, AppError> {
+        use std::collections::{BTreeMap, HashMap};
+
+        if drafts.is_empty() {
+            return Ok(Vec::new());
+        }
+        const DAY_MS: i64 = 86_400_000;
+        let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+        let mut indexes = HashMap::with_capacity(drafts.len());
+        let mut buckets: BTreeMap<Option<i64>, Vec<usize>> = BTreeMap::new();
+        for (index, (draft, parent_created_at)) in drafts.iter().enumerate() {
+            indexes.insert(
+                (
+                    draft.event_id.clone(),
+                    draft.tenant_id.clone(),
+                    draft.key_id.clone(),
+                    draft.event_at,
+                ),
+                index,
+            );
+            buckets
+                .entry(parent_created_at.map(|at| at.div_euclid(DAY_MS)))
+                .or_default()
+                .push(index);
+        }
+
+        let mut captured = Vec::with_capacity(drafts.len());
+        captured.resize_with(drafts.len(), || None);
+        let mut native_request_ids = std::collections::BTreeSet::new();
+        let mut native_events = Vec::new();
+        for (day, bucket) in buckets {
+            let events = batch_event_drafts_sql(drafts, &bucket);
+            let (only, parent_partition) = match day {
+                Some(day) => (
+                    "",
+                    format!(
+                        "AND r.created_at >= {} AND r.created_at < {}",
+                        day * DAY_MS,
+                        (day + 1) * DAY_MS
+                    ),
+                ),
+                None => (if postgres { "ONLY " } else { "" }, "AND 1 = 0".to_owned()),
+            };
+            let sql = request_events_projection_sql(&events, only, &parent_partition, "");
+            let mut statement = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
+            for index in bucket {
+                let draft = &drafts[index].0;
+                statement = draft.bind(statement);
+            }
+            let rows = statement.fetch_all(&mut **transaction).await?;
+            for row in rows {
+                let key = (
+                    row.try_get::<String, _>("event_id")?,
+                    row.try_get::<String, _>("tenant_id")?,
+                    row.try_get::<String, _>("key_id")?,
+                    row.try_get::<i64, _>("event_at")?,
+                );
+                let Some(index) = indexes.get(&key).copied() else {
+                    continue;
+                };
+                let native = row.try_get::<i64, _>("native_terminal")? == 1;
+                let generation = row.try_get::<i64, _>("history_generation_parent")? == 1;
+                let generation_error_code: Option<String> =
+                    row.try_get("history_generation_error_code")?;
+                let generation_cost_micros: Option<i64> = row.try_get("current_cost_micros")?;
+                let mut event = request_event_views(vec![row])?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| AppError::internal("history_event_projection_missing"))?;
+                if generation {
+                    // The event stream keeps a sparse event's duration/error as
+                    // fallback. Historical capture has always used the bound
+                    // generation row's canonical values.
+                    event.duration_ms = event
+                        .completed_at
+                        .zip(event.created_at)
+                        .map(|(completed, created)| completed - created);
+                    event.error_code = generation_error_code;
+                    event.supplier_error = None;
+                    let cost = generation_cost_micros
+                        .map(|value| {
+                            effective_displayed_cost_micros(
+                                value,
+                                None,
+                                event.error_code.as_deref(),
+                                None,
+                            )
+                        })
+                        .map(micros_to_decimal_string);
+                    event.cost = cost.clone().unwrap_or_else(|| "0".to_owned());
+                    event.billing.cost = cost;
+                }
+                if native && event.created_at.is_some() {
+                    let request_id = event.request_id;
+                    native_request_ids.insert(request_id.to_string());
+                    native_events.push((index, request_id));
+                }
+                captured[index] = Some(event);
+            }
+        }
+        if !native_request_ids.is_empty() {
+            let ids = native_request_ids.into_iter().collect::<Vec<_>>();
+            let observations =
+                egress::request_list_egress_in_transaction(transaction, &ids).await?;
+            for (index, request_id) in native_events {
+                if let Some(event) = captured[index].as_mut() {
+                    event.egress = observations.get(&request_id).cloned();
+                }
+            }
+        }
+        Ok(captured)
+    }
+
     async fn enrich_history_event_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         rows: Vec<AnyRow>,
@@ -2150,21 +2274,72 @@ fn request_session_context_from_row(
 /// Enrich one already-bounded event batch, never one lookup per event. Locator
 /// ownership and receipt time constrain the partitioned history join.
 fn enriched_request_events_sql(events: &str) -> String {
-    request_events_projection_sql(events, "", "")
+    request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ")
 }
 
 fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
     // Only an i64 from the scoped locator is interpolated; identifiers and
     // event contents remain parameters. Never cache per-timestamp statements.
     match created_at {
-        Some(at) => request_events_projection_sql(events, "", &format!("AND r.created_at = {at}")),
-        None => {
-            request_events_projection_sql(events, if postgres { "ONLY " } else { "" }, "AND 1 = 0")
-        }
+        Some(at) => request_events_projection_sql(
+            events,
+            "",
+            &format!("AND r.created_at = {at}"),
+            "e.protocol = 'generation' AND ",
+        ),
+        None => request_events_projection_sql(
+            events,
+            if postgres { "ONLY " } else { "" },
+            "AND 1 = 0",
+            "e.protocol = 'generation' AND ",
+        ),
     }
 }
 
-fn request_events_projection_sql(events: &str, only: &str, native_partition: &str) -> String {
+fn batch_event_drafts_sql(
+    drafts: &[(
+        super::super::history_immutable_outbox::EventDraft,
+        Option<i64>,
+    )],
+    indexes: &[usize],
+) -> String {
+    use std::fmt::Write;
+
+    let mut rows = String::from(
+        "SELECT CAST($1 AS TEXT) AS event_id, CAST($2 AS TEXT) AS tenant_id, CAST($3 AS TEXT) AS key_id, CAST($4 AS TEXT) AS request_id, CAST($5 AS BIGINT) AS event_at, CAST($6 AS TEXT) AS event_kind, CAST($7 AS TEXT) AS protocol, CAST($8 AS TEXT) AS model, CAST($9 AS BIGINT) AS status_code, CAST($10 AS BIGINT) AS duration_ms, CAST($11 AS BIGINT) AS input_tokens, CAST($12 AS BIGINT) AS output_tokens, CAST($13 AS BIGINT) AS cost_micros, CAST($14 AS TEXT) AS error_code",
+    );
+    for row in 1..indexes.len() {
+        let offset = row * 14;
+        write!(
+            rows,
+            " UNION ALL SELECT CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS BIGINT),CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS BIGINT),CAST(${} AS BIGINT),CAST(${} AS BIGINT),CAST(${} AS BIGINT),CAST(${} AS BIGINT),CAST(${} AS TEXT)",
+            offset + 1,
+            offset + 2,
+            offset + 3,
+            offset + 4,
+            offset + 5,
+            offset + 6,
+            offset + 7,
+            offset + 8,
+            offset + 9,
+            offset + 10,
+            offset + 11,
+            offset + 12,
+            offset + 13,
+            offset + 14,
+        )
+        .expect("writing SQL to String cannot fail");
+    }
+    debug_assert!(indexes.iter().all(|index| *index < drafts.len()));
+    format!("SELECT * FROM ({rows}) AS event_batch")
+}
+
+fn request_events_projection_sql(
+    events: &str,
+    only: &str,
+    native_partition: &str,
+    generation_protocol: &str,
+) -> String {
     expand_request_read_model_sql(&format!(
         r#"WITH events AS MATERIALIZED ({events})
 SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
@@ -2173,6 +2348,8 @@ SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
        CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state,
        COALESCE(r.completed_at, g.completed_at) AS completed_at,
        CAST(NULL AS BIGINT) AS source_completed_at,
+       CAST(CASE WHEN g.id IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS history_generation_parent,
+       g.error_code AS history_generation_error_code,
        __REQUEST_FIRST_OUTPUT_MS__ AS first_output_ms,
        __REQUEST_GENERATION_DURATION_MS__ AS generation_duration_ms, r.usage_basis,
        g.status AS generation_status,
@@ -2225,7 +2402,7 @@ SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
     ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id
    AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id
   LEFT JOIN generation_jobs g
-    ON r.id IS NULL AND e.protocol = 'generation' AND g.id = e.request_id
+    ON r.id IS NULL AND {generation_protocol}g.id = e.request_id
    AND g.tenant_id = e.tenant_id AND g.key_id = e.key_id
   LEFT JOIN generation_stats_facts facts
     ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id
@@ -2249,124 +2426,124 @@ SELECT e.*, COALESCE(r.created_at, g.created_at) AS created_at,
 
 fn request_event_views(rows: Vec<AnyRow>) -> Result<Vec<RequestEventView>, AppError> {
     rows.into_iter()
-        .map(|row| {
-            let protocol: String = row.try_get("protocol")?;
-            let audio_transcription = protocol == "audio-transcription";
-            let generation_status: Option<String> = row.try_get("generation_status")?;
-            let persisted_status_code: Option<i64> = row.try_get("current_status_code")?;
-            let error_code: Option<String> = row.try_get("current_error_code")?;
-            let (lifecycle_state, status_code) = request_lifecycle_fields(
-                generation_status.as_deref(),
+        .map(|row| request_event_view_from_row(&row))
+        .collect()
+}
+
+fn request_event_view_from_row(row: &AnyRow) -> Result<RequestEventView, AppError> {
+    let protocol: String = row.try_get("protocol")?;
+    let audio_transcription = protocol == "audio-transcription";
+    let generation_status: Option<String> = row.try_get("generation_status")?;
+    let persisted_status_code: Option<i64> = row.try_get("current_status_code")?;
+    let error_code: Option<String> = row.try_get("current_error_code")?;
+    let (lifecycle_state, status_code) = request_lifecycle_fields(
+        generation_status.as_deref(),
+        persisted_status_code,
+        error_code.as_deref(),
+    )?;
+    let input_tokens: Option<i64> = row.try_get("current_input_tokens")?;
+    let cached_input_tokens: Option<i64> = row.try_get("cached_input_tokens")?;
+    let cache_write_tokens: Option<i64> = row.try_get("cache_write_tokens")?;
+    let output_tokens: Option<i64> = row.try_get("current_output_tokens")?;
+    let billed_units: Option<i64> = row.try_get("billed_units")?;
+    let billing_unit: Option<String> = row.try_get("billing_unit")?;
+    let cost_micros: Option<i64> = row.try_get("current_cost_micros")?;
+    let terminal_cause_code: Option<String> = row.try_get("current_terminal_cause_code")?;
+    let usage_basis = request_usage_basis_from_row(row)?;
+    let cost = cost_micros
+        .map(|value| {
+            effective_displayed_cost_micros(
+                value,
                 persisted_status_code,
                 error_code.as_deref(),
-            )?;
-            let input_tokens: Option<i64> = row.try_get("current_input_tokens")?;
-            let cached_input_tokens: Option<i64> = row.try_get("cached_input_tokens")?;
-            let cache_write_tokens: Option<i64> = row.try_get("cache_write_tokens")?;
-            let output_tokens: Option<i64> = row.try_get("current_output_tokens")?;
-            let billed_units: Option<i64> = row.try_get("billed_units")?;
-            let billing_unit: Option<String> = row.try_get("billing_unit")?;
-            let cost_micros: Option<i64> = row.try_get("current_cost_micros")?;
-            let terminal_cause_code: Option<String> = row.try_get("current_terminal_cause_code")?;
-            let usage_basis = request_usage_basis_from_row(&row)?;
-            let cost = cost_micros
-                .map(|value| {
-                    effective_displayed_cost_micros(
-                        value,
-                        persisted_status_code,
-                        error_code.as_deref(),
-                        usage_basis.as_ref().map(|value| value.as_str()),
-                    )
-                })
-                .map(micros_to_decimal_string);
-            let currency: Option<String> = row.try_get("currency")?;
-            let tokens = (generation_status.is_none()
-                && !audio_transcription
-                && (input_tokens.is_some()
-                    || cached_input_tokens.is_some()
-                    || cache_write_tokens.is_some()
-                    || output_tokens.is_some()))
-            .then_some(RequestTokenUsageView {
-                input_tokens,
-                cached_input_tokens,
-                cache_write_tokens,
-                output_tokens,
-            });
-            let generation = (generation_status.is_some() || audio_transcription).then_some(
-                RequestGenerationUsageView {
-                    billed_units,
-                    billing_unit,
-                },
-            );
-            Ok(RequestEventView {
-                operational_terminal: operational_terminal_view(&row)?,
-                egress: None,
-                usage_basis,
-                compaction: row
-                    .try_get::<Option<i64>, _>("compaction")?
-                    .filter(|value| *value == 1)
-                    .map(|_| true),
-                first_output_ms: row.try_get("first_output_ms")?,
-                generation_duration_ms: row.try_get("generation_duration_ms")?,
-                event_id: parse_uuid(row.try_get("event_id")?)?,
-                request_id: parse_uuid(row.try_get("request_id")?)?,
-                event_at: row.try_get("event_at")?,
-                event_kind: row.try_get("event_kind")?,
-                created_at: row.try_get("created_at")?,
-                completed_at: row.try_get("completed_at")?,
-                source_completed_at: None,
-                lifecycle_state,
-                upstream_account_id: row
-                    .try_get::<Option<String>, _>("upstream_account_id")?
-                    .map(parse_uuid)
-                    .transpose()?,
-                route_id: row
-                    .try_get::<Option<String>, _>("route_id")?
-                    .map(parse_uuid)
-                    .transpose()?,
-                currency: currency.clone(),
-                cached_input_tokens: cached_input_tokens.unwrap_or_default(),
-                cache_write_tokens: cache_write_tokens.unwrap_or_default(),
-                session_context: request_session_context_from_row(&row)?,
-                key_id: parse_uuid(row.try_get("key_id")?)?,
-                protocol,
-                model: row.try_get("model")?,
-                upstream_model: row.try_get("upstream_model")?,
-                status_code,
-                duration_ms: row.try_get("current_duration_ms")?,
-                input_tokens: if audio_transcription {
-                    0
-                } else {
-                    input_tokens.unwrap_or_default()
-                },
-                output_tokens: if audio_transcription {
-                    0
-                } else {
-                    output_tokens.unwrap_or_default()
-                },
-                cost: cost.clone().unwrap_or_else(|| "0".to_owned()),
-                usage: RequestUsageView { tokens, generation },
-                billing: RequestBillingView {
-                    billable: terminal_cause_code.as_deref() != Some("gateway_pre_admission"),
-                    cost,
-                    currency,
-                },
-                error_code: error_code.clone(),
-                terminal_cause_code,
-                in_flight_stage: crate::model::recorded_in_flight_stage(
-                    row.try_get("in_flight_stage")?,
-                ),
-                supplier_error: crate::supplier_error::supplier_error_from_record(
-                    row.try_get::<Option<String>, _>("supplier_error_inline_json")?
-                        .as_deref(),
-                    status_code,
-                    error_code.as_deref(),
-                ),
-                archive_state: request_archive_state(row.try_get("archive_state")?)?,
-                credential_identity: request_credential_identity_from_row(&row)?,
-            })
+                usage_basis.as_ref().map(|value| value.as_str()),
+            )
         })
-        .collect()
+        .map(micros_to_decimal_string);
+    let currency: Option<String> = row.try_get("currency")?;
+    let tokens = (generation_status.is_none()
+        && !audio_transcription
+        && (input_tokens.is_some()
+            || cached_input_tokens.is_some()
+            || cache_write_tokens.is_some()
+            || output_tokens.is_some()))
+    .then_some(RequestTokenUsageView {
+        input_tokens,
+        cached_input_tokens,
+        cache_write_tokens,
+        output_tokens,
+    });
+    let generation = (generation_status.is_some() || audio_transcription).then_some(
+        RequestGenerationUsageView {
+            billed_units,
+            billing_unit,
+        },
+    );
+    Ok(RequestEventView {
+        operational_terminal: operational_terminal_view(row)?,
+        egress: None,
+        usage_basis,
+        compaction: row
+            .try_get::<Option<i64>, _>("compaction")?
+            .filter(|value| *value == 1)
+            .map(|_| true),
+        first_output_ms: row.try_get("first_output_ms")?,
+        generation_duration_ms: row.try_get("generation_duration_ms")?,
+        event_id: parse_uuid(row.try_get("event_id")?)?,
+        request_id: parse_uuid(row.try_get("request_id")?)?,
+        event_at: row.try_get("event_at")?,
+        event_kind: row.try_get("event_kind")?,
+        created_at: row.try_get("created_at")?,
+        completed_at: row.try_get("completed_at")?,
+        source_completed_at: None,
+        lifecycle_state,
+        upstream_account_id: row
+            .try_get::<Option<String>, _>("upstream_account_id")?
+            .map(parse_uuid)
+            .transpose()?,
+        route_id: row
+            .try_get::<Option<String>, _>("route_id")?
+            .map(parse_uuid)
+            .transpose()?,
+        currency: currency.clone(),
+        cached_input_tokens: cached_input_tokens.unwrap_or_default(),
+        cache_write_tokens: cache_write_tokens.unwrap_or_default(),
+        session_context: request_session_context_from_row(row)?,
+        key_id: parse_uuid(row.try_get("key_id")?)?,
+        protocol,
+        model: row.try_get("model")?,
+        upstream_model: row.try_get("upstream_model")?,
+        status_code,
+        duration_ms: row.try_get("current_duration_ms")?,
+        input_tokens: if audio_transcription {
+            0
+        } else {
+            input_tokens.unwrap_or_default()
+        },
+        output_tokens: if audio_transcription {
+            0
+        } else {
+            output_tokens.unwrap_or_default()
+        },
+        cost: cost.clone().unwrap_or_else(|| "0".to_owned()),
+        usage: RequestUsageView { tokens, generation },
+        billing: RequestBillingView {
+            billable: terminal_cause_code.as_deref() != Some("gateway_pre_admission"),
+            cost,
+            currency,
+        },
+        error_code: error_code.clone(),
+        terminal_cause_code,
+        in_flight_stage: crate::model::recorded_in_flight_stage(row.try_get("in_flight_stage")?),
+        supplier_error: crate::supplier_error::supplier_error_from_record(
+            row.try_get::<Option<String>, _>("supplier_error_inline_json")?
+                .as_deref(),
+            status_code,
+            error_code.as_deref(),
+        ),
+        archive_state: request_archive_state(row.try_get("archive_state")?)?,
+        credential_identity: request_credential_identity_from_row(row)?,
+    })
 }
 
 fn request_archive_refs_from_row(row: AnyRow) -> Result<RequestArchiveRefs, AppError> {

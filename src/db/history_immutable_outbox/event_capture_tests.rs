@@ -123,6 +123,56 @@ async fn event_single_source_capture_matches_original_envelopes() {
 }
 
 #[tokio::test]
+async fn event_generation_parent_preserves_original_event_protocol() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Database::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        root.path().join("generation-protocol.db").display()
+    ))
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let tenant = Uuid::now_v7();
+    let key = Uuid::now_v7();
+    let principal = Uuid::now_v7();
+    let job = Uuid::now_v7();
+    let event = Uuid::now_v7();
+    sqlx::query("INSERT INTO tenants(id,external_id,created_at) VALUES($1,$1,1)")
+        .bind(tenant.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO principals(id,tenant_id,external_id,created_at) VALUES($1,$2,$1,1)")
+        .bind(principal.to_string())
+        .bind(tenant.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,status,credential_generation,created_at,updated_at) VALUES($1,$2,$3,$1,'fixture','USD','{}','active',1,1,1)").bind(key.to_string()).bind(tenant.to_string()).bind(principal.to_string()).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO generation_jobs(id,tenant_id,key_id,upstream_account_id,reservation_id,public_model,upstream_model,driver,status,request_object,estimated_units,next_attempt_at,created_at,updated_at) VALUES($1,$2,$3,$4,$5,'generation-model','upstream-model','http-json','queued','gap://fixture/request',1,1,1,1)").bind(job.to_string()).bind(tenant.to_string()).bind(key.to_string()).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO request_events(event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,status_code,duration_ms,input_tokens,output_tokens,cost_micros,error_code) VALUES($1,$2,$3,$4,42,'started','openai','original-event-model',NULL,NULL,0,0,0,NULL)").bind(event.to_string()).bind(tenant.to_string()).bind(key.to_string()).bind(job.to_string()).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO request_history_export(revision,source,request_id,tenant_id,key_id,created_at) VALUES(1,'event',$1,$2,$3,42)").bind(event.to_string()).bind(tenant.to_string()).bind(key.to_string()).execute(&db.pool).await.unwrap();
+
+    db.history_capture_pending(64).await.unwrap();
+    let frozen: String = sqlx::query_scalar(
+        "SELECT snapshot FROM request_history_immutable_outbox WHERE revision=1",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let envelope: Value = serde_json::from_str(&frozen).unwrap();
+    assert_eq!(envelope["payload"]["protocol"], "openai");
+    assert_eq!(envelope["payload"]["model"], "original-event-model");
+    assert_eq!(envelope["payload"]["created_at"], 1);
+    assert_eq!(envelope["payload"]["lifecycle_state"], "queued");
+    assert_eq!(envelope["archive_identity"]["source"], "generation");
+}
+
+#[tokio::test]
 #[ignore = "requires the CI PostgreSQL and ClickHouse services"]
 async fn postgres_clickhouse_event_single_source_capture_matches_original_envelopes() {
     let postgres = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
