@@ -82,6 +82,7 @@ impl ApplicationPlugins {
                 })
                 && contributions.managed_oauth_refresh.is_empty()
                 && contributions.provider_forward.is_none()
+                && contributions.client_compaction.is_none()
                 && contributions.upstream_read.is_none()
                 // Provider selection remains explicit, but baseline providers
                 // must never silently replace an installed provider override.

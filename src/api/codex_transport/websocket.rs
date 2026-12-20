@@ -129,6 +129,7 @@ impl Session {
         downstream: tokio::sync::watch::Receiver<()>,
         official_codex: bool,
     ) -> Result<Turn, &'static str> {
+        crate::api::new_api_transport::detach_checkpoint_parent(request);
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
         if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
             return Err("invalid_websocket_message");
@@ -176,6 +177,25 @@ impl Session {
             official_codex,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn self_contained_checkpoint_replaces_only_its_own_previous_response() {
+    let session = Session::default();
+    let (_, downstream) = tokio::sync::watch::channel(());
+    let checkpoint =
+        crate::api::kimi_transport::responses::compaction_item("cmp_resp_test", "earlier history");
+    let mut request = serde_json::json!({"type":"response.create","input":[checkpoint],"previous_response_id":"resp_test"});
+    let mut unrelated = request.clone();
+    unrelated["previous_response_id"] = serde_json::json!("other");
+    assert!(
+        session
+            .prepare(&mut unrelated, downstream.clone(), true)
+            .is_err()
+    );
+    session.prepare(&mut request, downstream, true).unwrap();
+    assert!(request.get("previous_response_id").is_none());
 }
 
 impl Turn {
@@ -353,12 +373,22 @@ impl Turn {
             model: route.upstream_model.clone(),
         };
         let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
-        let mut socket = match idle {
-            Some(Idle::Native(idle))
+        let mut downstream = self.downstream.clone();
+        let reusable = match idle {
+            Some(Idle::Native(mut idle))
                 if idle.identity == identity
                     && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
             {
-                idle.socket
+                let ready = tokio::select! {
+                    biased;
+                    _ = downstream.changed() => return Err("downstream_disconnected"),
+                    ready = upstream::reusable(&mut idle.socket) => ready,
+                };
+                if !ready {
+                    tracing::warn!(request_id = %handshake.request_id, continuation = self.previous.is_some(),
+                        "discarding unavailable idle websocket before create");
+                }
+                ready.then_some(idle.socket)
             }
             prior if self.previous.is_some() => {
                 let old = match &prior {
@@ -379,9 +409,15 @@ impl Turn {
                     response_changed = matches!(&prior, Some(Idle::Native(v)) if self.previous.as_ref() != Some(&v.response)),
                     "WebSocket continuation requires a fresh request"
                 );
-                return Err(MISSING);
+                None
             }
-            _ => {
+            _ => None,
+        };
+        let mut socket = match reusable {
+            Some(socket) => socket,
+            // A delta cannot reconstruct the state of a lost native session.
+            None if self.previous.is_some() => return Err(MISSING),
+            None => {
                 request.headers_mut().insert(
                     "openai-beta",
                     session.protocol.map_or_else(
@@ -389,7 +425,6 @@ impl Turn {
                         |rule| rule.beta.clone(),
                     ),
                 );
-                let mut downstream = self.downstream.clone();
                 let result = tokio::select! {
                     biased;
                     _ = downstream.changed() => return Err("downstream_disconnected"),

@@ -84,7 +84,9 @@ jobs:
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
+      archive: ${{ steps.scope.outputs.archive }}
       memory: ${{ steps.scope.outputs.memory }}
+      backup: ${{ steps.scope.outputs.backup }}
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
       version_tag: ${{ steps.release.outputs.version_tag }}
@@ -94,6 +96,10 @@ jobs:
         id: scratch
         if: ${{ !cancelled() }}
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
+      # Prepare Node while the parallel build publishes the source snapshot.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24.18.0
       - id: source-download
         if: runner.environment == 'self-hosted'
         continue-on-error: true
@@ -150,9 +156,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 24.18.0
       - name: Resolve fail-closed CI scopes including both sides of renames
         id: scope
         env:
@@ -222,6 +225,33 @@ jobs:
           exit-code: 1
           format: table
           skip-dirs: target,web/node_modules
+
+  archive-contract:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false' }}
+    # Match pre-admission-started: local-postgres uses the bundled PostgreSQL 16.
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - id: source-download
+        if: runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 8
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/ci-source
+      - id: source-restore
+        if: steps.source-download.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.RESTORE_CI_SOURCE }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: steps.source-restore.outcome != 'success'
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: ./.github/actions/archive-contract
 
   dependency-security:
     needs: changes
@@ -758,13 +788,8 @@ jobs:
           printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           echo "MTC_RELEASE_GATEWAY_BINARY=$RUNNER_TEMP/release-service-input/memeloop-token-center" >> "$GITHUB_ENV"
-      - name: Build the gateway for test-only changes without a release input
-        if: needs.memory-binary.outputs.memory == 'false'
-        run: |
-          test -z "${RUST_MIN_STACK+x}"
-          cargo build --locked --release --features experimental-plugin-revisions,plugin-distribution --bin memeloop-token-center
-          echo "MTC_RELEASE_GATEWAY_BINARY=$GITHUB_WORKSPACE/target/release/memeloop-token-center" >> "$GITHUB_ENV"
       - name: Verify all eleven remaining-quota requests through release HTTP
+        if: needs.memory-binary.outputs.memory == 'true'
         env:
           MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
         run: |
@@ -953,6 +978,9 @@ jobs:
       - name: Run ${{ matrix.name }} of the locked test suite
         run: |
           set -euo pipefail
+          # Keep file-backed SQLite fixtures and their WALs on the runner's
+          # job volume instead of the container writable layer.
+          export TMPDIR="$RUNNER_TEMP"
           if [ "${{ matrix.name }}" = "cucumber" ]; then
             cargo test --locked --all-features --test archive_s3
             # cucumber's harness rejects nextest's --list probe.
@@ -1312,6 +1340,18 @@ jobs:
             git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
               awk '$1 == "160000" { exit 1 } { print $2 }'
           done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+      - name: Share the same-run Git snapshot with isolated checks
+        if: steps.source-pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: ci-source-${{ github.sha }}
+          path: ${{ runner.temp }}/source.pack
+          overwrite: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
       - name: Fetch the latest RustSec main commit before running repository code
         id: rustsec
         continue-on-error: true
@@ -1334,18 +1374,6 @@ jobs:
           path: ${{ runner.temp }}/rustsec
           overwrite: true
           compression-level: 0
-          retention-days: 1
-      - name: Share the same-run Git snapshot with isolated checks
-        if: steps.source-pack.outcome == 'success'
-        continue-on-error: true
-        timeout-minutes: 2
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: ci-source-${{ github.sha }}
-          path: ${{ runner.temp }}/source.pack
-          overwrite: true
-          compression-level: 0
-          if-no-files-found: error
           retention-days: 1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -1868,45 +1896,56 @@ jobs:
           KUBECONFORM_BIN: /tmp/kubeconform
         run: node --test tests/ops/helm-packaging-contract.test.ts tests/ops/archive-budget-rollout.test.ts
       - name: Validate pinned backup egress preparation and safety counterexamples
+        if: needs.changes.outputs.backup == 'true'
         env:
           KUBECONFORM_BIN: /tmp/kubeconform
         run: node --test tests/deployment/backup-egress/contract.test.ts
       - name: Exercise bounded CNPG export, interrupted copy and isolated full restore
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 12
         run: node --test tests/deployment/cnpg-backup/contract.test.ts
       - name: Exercise aggregate CNPG capacity exhaustion and fail-closed restore receipts
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 12
         run: node --test tests/deployment/cnpg-backup/hard-capacity.test.ts tests/deployment/cnpg-backup/export-supervisor.test.ts tests/deployment/cnpg-backup/storage-preflight.test.ts tests/deployment/cnpg-backup/source-space.test.ts tests/deployment/cnpg-backup/source-filesystem.test.ts tests/deployment/cnpg-backup/source-collector.test.ts tests/deployment/cnpg-backup/volume-identity.test.ts tests/deployment/cnpg-backup/prepare-artifact.test.ts
       - name: Render suspended CNPG preparation only (never deploy)
+        if: needs.changes.outputs.backup == 'true'
         env:
           BACKUP_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node tests/deployment/cnpg-backup/prepare-artifact.ts "$RUNNER_TEMP/cnpg-hard-capacity-preparation"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.changes.outputs.backup == 'true'
         with:
           name: cnpg-hard-capacity-preparation
           path: ${{ runner.temp }}/cnpg-hard-capacity-preparation
           if-no-files-found: error
       - name: Exercise rootless offhost CSI leases and independent copy bundle
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 5
         run: node --test tests/deployment/cnpg-backup/copy-guard.test.ts tests/deployment/cnpg-backup/prepare-copy-artifact.test.ts
       - name: Render independently traceable suspended copy preparation (never deploy)
+        if: needs.changes.outputs.backup == 'true'
         env:
           BACKUP_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node tests/deployment/cnpg-backup/prepare-copy-artifact.ts "$RUNNER_TEMP/cnpg-copy-preparation"
       - name: Upload standalone copy preparation with upload-artifact v4
+        if: needs.changes.outputs.backup == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: cnpg-copy-preparation
           path: ${{ runner.temp }}/cnpg-copy-preparation
           if-no-files-found: error
       - name: Exercise independent rootless restore CSI collectors and receipt contracts
+        if: needs.changes.outputs.backup == 'true'
         timeout-minutes: 5
         run: node --test tests/deployment/cnpg-backup/restore-guard.test.ts
       - name: Render independently traceable suspended restore preparation (never deploy)
+        if: needs.changes.outputs.backup == 'true'
         env:
           BACKUP_SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: node tests/deployment/cnpg-backup/prepare-restore-artifact.ts "$RUNNER_TEMP/cnpg-restore-preparation"
       - name: Upload standalone restore preparation with upload-artifact v4
+        if: needs.changes.outputs.backup == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: cnpg-restore-preparation

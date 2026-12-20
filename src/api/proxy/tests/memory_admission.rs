@@ -1,5 +1,38 @@
 use super::*;
 
+#[test]
+fn gateway_entry_reuses_the_identity_frame() {
+    fn frame<F: std::future::Future>(_: impl FnOnce(AppState) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+    let gateway = frame(|state| {
+        let memory = state.proxy_memory_budget.reservation();
+        proxy_gateway_request(
+            state,
+            HeaderMap::new(),
+            Bytes::new(),
+            memory,
+            None,
+            Protocol::OpenAiResponses,
+        )
+    });
+    let identity = frame(|state| {
+        let memory = state.proxy_memory_budget.reservation();
+        proxy_with_identity_and_conversation_spool(
+            state,
+            HeaderMap::new(),
+            Bytes::new(),
+            Protocol::OpenAiResponses,
+            None,
+            None,
+            None,
+            memory,
+            None,
+        )
+    });
+    assert_eq!(gateway, identity);
+}
+
 #[tokio::test]
 async fn routing_queue_does_not_embed_the_billing_transaction() {
     fn billing_frame<'a, F: std::future::Future>(

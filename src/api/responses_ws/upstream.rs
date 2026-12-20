@@ -1,5 +1,5 @@
 //! RFC 6455 over the account's existing HTTP/1 TLS and proxy transport.
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use http::{StatusCode, header};
 use tokio_tungstenite::{
     WebSocketStream,
@@ -116,6 +116,24 @@ fn validate_upgrade(response: &reqwest::Response, expected: &str) -> Result<(), 
     Ok(())
 }
 
+// Inspect only already available input. A quiet socket is not proof of liveness:
+// once send starts, even a write error must remain delivery-unknown.
+pub(in crate::api) async fn reusable<S>(socket: &mut WebSocketStream<S>) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    loop {
+        match socket.next().now_or_never() {
+            None => return socket.flush().await.is_ok(),
+            Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                tokio::task::yield_now().await;
+            }
+            // Unclaimed data must not be attributed to the next turn either.
+            Some(_) => return false,
+        }
+    }
+}
+
 pub(in crate::api) async fn send(
     socket: &mut (impl futures_util::Sink<Message> + Unpin),
     frame: bytes::Bytes,
@@ -139,5 +157,51 @@ pub(in crate::api) async fn read<E>(
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             _ => return Err(std::io::Error::other("websocket_stream_interrupted")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{DuplexStream, duplex};
+
+    async fn pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+        let (client, server) = duplex(1024);
+        (
+            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(server, Role::Server, None).await,
+        )
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_probe_drains_controls_and_detects_queued_close() {
+        let (mut client, mut server) = pair().await;
+        server.send(Message::Ping("probe".into())).await.unwrap();
+        assert!(reusable(&mut client).await);
+        assert_eq!(
+            server.next().await.unwrap().unwrap(),
+            Message::Pong("probe".into())
+        );
+        server
+            .send(Message::Pong(Default::default()))
+            .await
+            .unwrap();
+        server.close(None).await.unwrap();
+        assert!(!reusable(&mut client).await);
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_failure_is_distinct_from_send_race() {
+        let (mut client, server) = pair().await;
+        drop(server);
+        assert!(!reusable(&mut client).await);
+
+        let (mut client, server) = pair().await;
+        assert!(reusable(&mut client).await);
+        drop(server);
+        assert_eq!(
+            send(&mut client, "{}".into()).await,
+            Err("websocket_delivery_unknown")
+        );
     }
 }

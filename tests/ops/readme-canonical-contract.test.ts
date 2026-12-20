@@ -5,7 +5,6 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 import { repository } from './contract-helpers.ts';
 
-const readme = readFileSync(resolve(repository, 'README.md'), 'utf8');
 const contractPath = 'tests/ops/readme-canonical-contract.test.ts';
 
 function trackedTextFiles(): Array<{ path: string; text: string }> {
@@ -18,12 +17,6 @@ function trackedTextFiles(): Array<{ path: string; text: string }> {
     return contents.includes(0) ? [] : [{ path, text: contents.toString('utf8') }];
   });
 }
-
-test('README contains no credential-retrieval commands', () => {
-  const blocks = [...readme.matchAll(/```([^\n]+)\n([\s\S]*?)\n```/gu)];
-  assert.deepEqual(blocks, []);
-  assert.doesNotMatch(readme, /kubectl|\bget secret\b|base64|service-token|jsonpath/u);
-});
 
 test('tracked sources omit private deployment markers, trial topology, and credential retrieval commands', () => {
   const forbiddenLiterals = [
@@ -39,6 +32,9 @@ test('tracked sources omit private deployment markers, trial topology, and crede
   );
 
   for (const { path, text } of trackedTextFiles()) {
+    if (path === 'README.md' || path === 'README.zh-CN.md') {
+      assert.doesNotMatch(text, /kubectl|\bget secret\b|base64|service-token|jsonpath/iu, `${path} contains credential retrieval instructions`);
+    }
     for (const [label, literal] of forbiddenLiterals) {
       assert.equal(text.includes(literal), false, `${path} exposes ${label}`);
     }

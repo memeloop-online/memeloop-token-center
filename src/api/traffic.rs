@@ -387,20 +387,16 @@ pub(super) async fn apply_traffic_policy(
     protocols: TrafficPolicyProtocols<'_>,
     original_request_json: Value,
 ) -> Result<AppliedTraffic, AppError> {
-    apply_traffic_policy_inner(state, key, protocols, original_request_json, None).await
+    let applied =
+        prepare_dispatch_traffic(state, key, protocols, original_request_json, None).await?;
+    authorize_traffic_model(state, key, protocols.routing, &applied.model).await?;
+    Ok(applied)
 }
 
-pub(super) async fn apply_traffic_policy_with_memory(
-    state: &AppState,
-    key: &AuthenticatedKey,
-    protocols: TrafficPolicyProtocols<'_>,
-    original_request_json: Value,
-    memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
-) -> Result<AppliedTraffic, AppError> {
-    apply_traffic_policy_inner(state, key, protocols, original_request_json, Some(memory)).await
-}
-
-async fn apply_traffic_policy_inner(
+/// The effective model is NOT authorized yet. The proxy must call
+/// `authorize_proxy_dispatch` before using it; standalone callers use
+/// `apply_traffic_policy` above. Always check the input before invoking a guest.
+pub(super) async fn prepare_dispatch_traffic(
     state: &AppState,
     key: &AuthenticatedKey,
     protocols: TrafficPolicyProtocols<'_>,
@@ -408,7 +404,6 @@ async fn apply_traffic_policy_inner(
     memory: Option<std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>>,
 ) -> Result<AppliedTraffic, AppError> {
     let requested_model = requested_traffic_model(&original_request_json)?;
-    authorize_traffic_model(state, key, protocols.routing, &requested_model).await?;
     let plugins = state.plugins.clone();
     if !plugins.has_traffic_hooks() {
         return Ok(AppliedTraffic::unchanged(
@@ -416,9 +411,8 @@ async fn apply_traffic_policy_inner(
             requested_model,
         ));
     }
-    // Configuration resolution and plugin execution are not live during
-    // either grant lookup. Allocate their state only between those checks.
-    let applied = Box::pin(apply_traffic_plugin(
+    authorize_traffic_model(state, key, protocols.routing, &requested_model).await?;
+    Box::pin(apply_traffic_plugin(
         plugins,
         state,
         key,
@@ -427,9 +421,7 @@ async fn apply_traffic_policy_inner(
         requested_model,
         memory,
     ))
-    .await?;
-    authorize_traffic_model(state, key, protocols.routing, &applied.model).await?;
-    Ok(applied)
+    .await
 }
 
 /// Replays must reproduce the same plugin rewrite before comparing the

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-const MAX_ACCUMULATED_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::api) const MAX_ACCUMULATED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ITEMS: usize = 512;
 
 pub(in crate::api) use crate::provider::ResponsesViaChatDialect;
@@ -127,7 +127,7 @@ pub(in crate::api) fn compaction_item(id: &str, text: &str) -> Value {
     json!({"id":id,"type":"compaction","encrypted_content":compaction_blob(text)})
 }
 
-pub(super) fn compaction_text(item: &Value) -> Result<Option<String>, super::AppError> {
+pub(in crate::api) fn compaction_text(item: &Value) -> Result<Option<String>, super::AppError> {
     use base64::Engine as _;
     let Some(encoded) = item["encrypted_content"]
         .as_str()

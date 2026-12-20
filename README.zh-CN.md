@@ -23,6 +23,29 @@ Memeloop Token Center（MTC）是面向团队的开源 AI 网关。应用和编�
 
 拿到网关地址和客户端凭据后，调用 `GET /v1/models` 查看可用模型。[接入客户端并发送第一个请求](https://memeloop-online.github.io/memeloop-token-center/zh/guide/getting-started)。
 
+### 示例：汇总测试结果
+
+在受控的 Bash 环境中，将 `MTC_URL` 设为测试网关的根地址，不带 `/v1` 或末尾斜杠。通过密钥管理工具提供 `MTC_CLIENT_KEY`，使用 MTC 签发的客户端凭据，不要填入上游密钥。
+
+```bash
+curl -fsS "${MTC_URL:?}/v1/models" \
+  -H "Authorization: Bearer ${MTC_CLIENT_KEY:?}"
+```
+
+从返回的 `data` 中选择支持 Chat Completions 的模型 ID，替换下方的 `example-chat`。若列表为空，先请管理员核对路由授权。第二次请求可能产生费用。
+
+```bash
+curl -fsS "${MTC_URL:?}/v1/chat/completions" \
+  -H "Authorization: Bearer ${MTC_CLIENT_KEY:?}" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "example-chat",
+    "messages": [{"role": "user", "content": "请用一句话概括：8 项演示测试中 7 项通过，1 项超时。"}]
+  }'
+```
+
+在 `choices[0].message.content` 查看摘要。要核对本次请求的模型和用量，可查看[请求记录](https://memeloop-online.github.io/memeloop-token-center/zh/guide/requests/)，或用同一凭据调用 `GET /self/v1/requests?limit=5`。完整接口定义见 [OpenAPI](openapi/openapi.yaml)。
+
 ## 产品文档
 
 - [上游账号](https://memeloop-online.github.io/memeloop-token-center/zh/guide/upstreams) · [模型路由](https://memeloop-online.github.io/memeloop-token-center/zh/guide/routing) · [客户端凭据](https://memeloop-online.github.io/memeloop-token-center/zh/guide/credentials)

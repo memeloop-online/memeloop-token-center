@@ -1342,6 +1342,64 @@ async fn runtime_management_rejects_scoped_credentials_and_forged_candidate_fiel
 }
 
 #[tokio::test]
+async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("inventory");
+    let package = root.join("client-fixture");
+    std::fs::create_dir_all(&package).unwrap();
+    let manifest = json!({
+        "id":"client-fixture","version":"1.0.0","wit_version":"0.2.0","wasm":null,
+        "contributions":{"client_compaction":{
+            "protocol":"responses_v2","summary_instruction":"Summarize the conversation."
+        }}
+    });
+    std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        package.join(".mtc-oci-install.json"),
+        json!({
+            "format_version":1,"source":"ghcr.io/example/client-fixture",
+            "digest":format!("sha256:{}", "b".repeat(64)),"signature_policy":"cosign-public-key"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let db = Database::connect(&format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("client.db").display()
+    ))
+    .await
+    .unwrap();
+    db.migrate().await.unwrap();
+    let runtime = PluginRuntime::load(root.to_str(), db.clone()).unwrap();
+    let trusted = inventory(&db, &[("signed", root)]);
+    let authority = Arc::new(ApplicationPlugins::new(db, trusted, &runtime).unwrap());
+    authority
+        .publish(
+            PublishApplicationPlugin {
+                inventory_id: "signed".into(),
+                expected_revision: 0,
+            },
+            "client-fixture-publish",
+        )
+        .await
+        .unwrap();
+    let snapshot = authority.request_snapshot().await.unwrap().unwrap();
+    let config = json!({"responses_summary_plugin":"client-fixture"});
+    assert_eq!(
+        ProviderCatalog::builtins().client_summary_instruction(&config),
+        None
+    );
+    assert_eq!(
+        snapshot.providers.client_summary_instruction(&config),
+        Some("Summarize the conversation.")
+    );
+    assert_eq!(
+        snapshot.providers.client_summary_instruction(&json!({})),
+        None
+    );
+}
+
+#[tokio::test]
 async fn signed_refresh_recipe_is_loaded_only_after_grants_and_pinned_to_package_and_account() {
     use crate::oauth::{
         codex_device::{OAUTH_DRIVER, PROVIDER_DRIVER},

@@ -240,7 +240,11 @@ async fn settled(world: &mut TokenCenterWorld, terminal: String) {
     for _ in 0..160 {
         value = read_job(world, job_id).await;
         if matches!(value["status"].as_str(), Some("succeeded" | "failed"))
-            || (matches!(terminal.as_str(), "unknown-ack" | "wrong-task")
+            || (terminal == "unknown-ack" && value["error_code"].is_string())
+            // Submission can briefly report unknown delivery before the POST
+            // returns. A wrong task ID is observed only when polling that job.
+            || (terminal == "wrong-task"
+                && value["upstream_job_id"] == "tk-task-1"
                 && value["error_code"].is_string())
         {
             break;
@@ -249,6 +253,10 @@ async fn settled(world: &mut TokenCenterWorld, terminal: String) {
     }
     let success = terminal == "success";
     if matches!(terminal.as_str(), "unknown-ack" | "wrong-task") {
+        if terminal == "wrong-task" {
+            assert_eq!(value["upstream_job_id"], "tk-task-1");
+            assert!(value["error_code"].is_string());
+        }
         assert_ne!(value["status"], "succeeded");
         assert_eq!(value["cost"], "0");
         assert!(value["result"].is_null());

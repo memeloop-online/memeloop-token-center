@@ -883,27 +883,23 @@ pub(super) fn proxy(
     proxy_gateway_request(state, headers, body, memory, None, protocol)
 }
 
-pub(super) async fn proxy_gateway_request(
+pub(super) fn proxy_gateway_request(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
     spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
     protocol: Protocol,
-) -> Result<Response, AppError> {
-    // Revalidate after upload, but do not keep the SQLx authentication
-    // frame in every handler waiting for policy, routing or delivery.
-    let key = Box::pin(authenticate_downstream(&headers, &state)).await?;
+) -> impl std::future::Future<Output = Result<Response, AppError>> {
     proxy_with_identity_and_conversation_spool(
-        state, headers, body, protocol, key, None, None, memory, spool,
+        state, headers, body, protocol, None, None, None, memory, spool,
     )
-    .await
 }
 
 /// Internal callers must establish an explicit billing identity. A pinned route
 /// or account narrows normal grants; it never grants access or falls back.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::api) async fn proxy_with_identity(
+pub(in crate::api) fn proxy_with_identity(
     state: AppState,
     headers: HeaderMap,
     body: Bytes,
@@ -912,19 +908,18 @@ pub(in crate::api) async fn proxy_with_identity(
     pinned_route: Option<Uuid>,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
     pinned_account: Option<Uuid>,
-) -> Result<Response, AppError> {
+) -> impl std::future::Future<Output = Result<Response, AppError>> {
     proxy_with_identity_and_conversation_spool(
         state,
         headers,
         body,
         protocol,
-        key,
+        Some(key),
         pinned_route,
         pinned_account,
         memory,
         None,
     )
-    .await
 }
 
 /// The billing key and route grant still decide access. The account pin only
@@ -971,12 +966,18 @@ async fn proxy_with_identity_and_conversation_spool(
     headers: HeaderMap,
     body: Bytes,
     protocol: Protocol,
-    key: AuthenticatedKey,
+    internal_identity: Option<AuthenticatedKey>,
     pinned_route: Option<Uuid>,
     pinned_account: Option<Uuid>,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
     conversation_spool: Option<std::sync::Arc<crate::gateway_body::request_spool::RequestSpool>>,
 ) -> Result<Response, AppError> {
+    // Revalidate external requests after upload. Keep authentication in this
+    // frame so the caller need not embed a second state/headers/body tuple.
+    let key = match internal_identity {
+        Some(key) => key,
+        None => Box::pin(authenticate_downstream(&headers, &state)).await?,
+    };
     let mut cancellation = lifecycle::CancellationGuard::default();
     let state = state.pin_body_backup();
     let result = crate::REQUEST_BODY_BACKUP
@@ -1050,7 +1051,8 @@ async fn proxy_with_cancellation_guard(
         .memory_usage(crate::metrics::MemoryComponent::RequestBuffer, body.len());
     let plugin_snapshot =
         proxy_diagnostics::Phase::new(diagnostic_context, "application_plugin_snapshot");
-    let mut state = state.pin_application_plugins().await?;
+    // Release snapshot lookup state before policy, admission and delivery.
+    let mut state = Box::pin(state.pin_application_plugins()).await?;
     plugin_snapshot.finish("completed", None, None);
     let proxy_lifecycle_permit = state.proxy_lifecycles.start();
     if !streamed_source
@@ -1069,9 +1071,21 @@ async fn proxy_with_cancellation_guard(
         return Err(AppError::capacity_error("proxy_memory_json"));
     }
     let json_parse = proxy_diagnostics::Phase::new(diagnostic_context, "request_json_parse");
+    // Keep the parser independent of ingress leases so a queued original
+    // can return its entire tree without releasing the durable source.
+    let parser = conversation_spool
+        .as_ref()
+        .filter(|_| {
+            streamed_source && pinned_route.is_none() && memory.request_json_reserved_bytes() == 0
+        })
+        .map(|source| (source, state.proxy_memory_budget.reservation()));
+    let parse_memory = parser.as_ref().map_or(&memory, |(_, credit)| credit);
     let original_request_json: Value = if streamed_source {
-        match request_source::parse(conversation_spool.as_ref().unwrap().clone(), memory.clone())
-            .await
+        match request_source::parse(
+            conversation_spool.as_ref().unwrap().clone(),
+            parse_memory.clone(),
+        )
+        .await
         {
             Ok(value) => value,
             Err(error) => {
@@ -1102,12 +1116,12 @@ async fn proxy_with_cancellation_guard(
     let traffic_policy =
         proxy_diagnostics::Phase::new(diagnostic_context, "request_traffic_policy");
     let (policy_input, pinned_envelope) = traffic_policy_input(original_request_json, pinned_route);
-    let applied = Box::pin(super::traffic::apply_traffic_policy_with_memory(
+    let applied = Box::pin(super::traffic::prepare_dispatch_traffic(
         &state,
         &key,
         TrafficPolicyProtocols::same(protocol.name()),
         policy_input,
-        memory.clone(),
+        Some(parse_memory.clone()),
     ))
     .await?;
     traffic_policy.finish("completed", None, None);
@@ -1126,12 +1140,28 @@ async fn proxy_with_cancellation_guard(
     }
     let request_json = applied.request_json;
     let model = applied.model;
-    super::early_request::observe_model(Some(&Value::String(model.clone())));
-    let codex_multi_agent_v2_request = matches!(protocol, Protocol::OpenAiResponses)
-        && official_codex_client
-        && crate::api::request_normalization::has_codex_multi_agent_v2_shape(&request_json);
     preparation.finish("completed", None, Some(request_body_length));
     let route_preparation = proxy_diagnostics::Phase::new(diagnostic_context, "route_preparation");
+    let candidate_query =
+        proxy_diagnostics::Phase::new(diagnostic_context, "authorized_candidate_query");
+    let request_endpoint = Some(protocol.path());
+    let queued = request_source::QueuedJson::park(
+        request_json,
+        parser,
+        applied.request_rewrite_supplied,
+        &memory,
+    )?;
+    let snapshot = Box::pin(state.db.authorize_proxy_dispatch(
+        key.key_id,
+        key.tenant_id,
+        &model,
+        protocol.name(),
+        request_endpoint,
+    ))
+    .await?;
+    // Session lookups can schedule background reads. Only touch the effective
+    // model's routing state after the candidate snapshot has proved the grant.
+    super::early_request::observe_model(Some(&Value::String(model.clone())));
     let avoid_route_account = session_route_account_to_avoid(
         &state,
         &key,
@@ -1141,10 +1171,8 @@ async fn proxy_with_cancellation_guard(
         protocol.name(),
         applied.upstream_account_hint,
     );
-    let candidate_query =
-        proxy_diagnostics::Phase::new(diagnostic_context, "authorized_candidate_query");
     let route_selection = RouteSelectionOptions {
-        request_endpoint: Some(protocol.path()),
+        request_endpoint,
         upstream_account_hint: applied.upstream_account_hint,
         avoid_route_account,
         // Native weighted rendezvous balances requests, including within
@@ -1152,16 +1180,12 @@ async fn proxy_with_cancellation_guard(
         // its stable seed is still passed to group_routing::prepare.
         selection_seed: request_id,
     };
-    let candidates = Box::pin(state.db.list_upstream_candidates_for_dispatch(
-        key.key_id,
-        key.tenant_id,
-        &model,
-        protocol.name(),
-        route_selection,
-        pinned_account.is_some(),
-    ))
-    .await?;
+    let candidates = snapshot.select(route_selection, pinned_account.is_some())?;
     candidate_query.finish("completed", None, None);
+    let request_json = Box::pin(queued.resume(memory.clone())).await?;
+    let codex_multi_agent_v2_request = matches!(protocol, Protocol::OpenAiResponses)
+        && official_codex_client
+        && crate::api::request_normalization::has_codex_multi_agent_v2_shape(&request_json);
     // Allocate the admission and settlement future only once both policy
     // and candidate lookups have returned. Neither queue needs that state.
     Box::pin(route_parsed_request(

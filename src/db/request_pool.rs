@@ -4,7 +4,6 @@
 //! RequestConnection, while fully consumed operations use normal pool reuse.
 use std::{
     fmt,
-    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -345,38 +344,20 @@ impl<'pool> Executor<'pool> for &'pool RequestPool {
         'pool: 'e,
         E: 'q + Execute<'q, Any>,
     {
-        // This bounded channel is polled on the consumer's own task. It only
-        // bridges SQLx's borrowing stream to its owned connection; no task can
-        // keep running after the consumer drops the stream.
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let mut producer = Some(Box::pin(async move {
-            let result = async {
-                let mut connection = self.acquire_for_executor().await?;
-                connection.query_phase(true);
-                {
-                    let mut rows = (&mut *connection).fetch_many(query);
-                    while let Some(row) = rows.try_next().await? {
-                        if sender.send(Ok(row)).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                }
-                connection.finish();
-                Ok::<(), sqlx::Error>(())
-            }
-            .await;
-            if let Err(error) = result {
-                let _ = sender.send(Err(error)).await;
-            }
-        }));
-        Box::pin(futures_util::stream::poll_fn(move |context| {
-            if let Some(future) = producer.as_mut()
-                && future.as_mut().poll(context).is_ready()
+        // Yield directly like SQLx's pool executor. The stream owns the
+        // checkout until EOF; cancellation drops the unfinished connection.
+        Box::pin(sqlx_core::try_stream! {
+            let mut connection = self.acquire_for_executor().await?;
+            connection.query_phase(true);
             {
-                producer = None;
+                let mut rows = (&mut *connection).fetch_many(query);
+                while let Some(row) = rows.try_next().await? {
+                    r#yield!(row);
+                }
             }
-            receiver.poll_recv(context)
-        }))
+            connection.finish();
+            Ok(())
+        })
     }
 
     fn fetch_optional<'e, 'q: 'e, E>(

@@ -145,9 +145,18 @@ pub struct PluginManifest {
     pub contributions: PluginContributions,
 }
 
+/// Client protocol policy, independent of the provider that serves a turn.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "protocol", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ClientCompaction {
+    ResponsesV2 { summary_instruction: String },
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginContributions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_compaction: Option<ClientCompaction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_proxy_strategy: Option<network_proxy_strategy::NetworkProxyStrategyContribution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2771,6 +2780,15 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     }
     if let Some(forward) = &manifest.contributions.provider_forward {
         forward.compile()?;
+    }
+    if let Some(ClientCompaction::ResponsesV2 {
+        summary_instruction,
+    }) = &manifest.contributions.client_compaction
+        && summary_instruction.trim().is_empty()
+    {
+        return Err(AppError::BadRequest(
+            "empty client summary instruction".into(),
+        ));
     }
     validate_operator_ui_contributions(manifest)?;
     validate_service_data_contributions(manifest)?;

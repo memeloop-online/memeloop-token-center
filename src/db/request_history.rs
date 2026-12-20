@@ -1215,17 +1215,7 @@ impl Database {
                 acknowledged.push(snapshot.clone());
             }
         }
-        for snapshot in &acknowledged {
-            super::history_immutable_outbox::capture_identity_in_transaction(
-                &mut transaction,
-                &snapshot.identity,
-                snapshot.revision,
-            )
-            .await?;
-            let hash = crate::request_history::canonical_hash(snapshot)?;
-            sqlx::query("UPDATE request_history_identities SET acknowledged_revision=$1,acknowledged_hash=$2 WHERE source=$3 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7 AND head_revision >= $1 AND (acknowledged_revision IS NULL OR acknowledged_revision < $1)")
-                .bind(snapshot.revision).bind(hash).bind(&snapshot.identity.source).bind(snapshot.identity.request_id.to_string()).bind(snapshot.identity.tenant_id.to_string()).bind(snapshot.identity.key_id.to_string()).bind(snapshot.identity.created_at).execute(&mut *transaction).await?;
-        }
+        acknowledgement::record_receipts(&mut transaction, &acknowledged).await?;
         self.allocation_history_acknowledged(&mut transaction, &acknowledged)
             .await?;
         transaction.commit().await?;

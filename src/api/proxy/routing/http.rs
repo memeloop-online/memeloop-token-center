@@ -1,3 +1,4 @@
+use super::compact_file::CompactOutput;
 use super::*;
 use crate::gateway_body::carrier::{BodyCarrier, CarrierCapture};
 use bytes::Bytes;
@@ -453,7 +454,10 @@ where
             let response = if route.compact_v2_bridge {
                 translate_compact_carrier(
                     response,
-                    route.wrap_compact_as_sse,
+                    CompactOutput {
+                        sse: route.wrap_compact_as_sse,
+                        summary: route.upstream_path == Protocol::OpenAiResponses.path(),
+                    },
                     request_id,
                     state.archive.clone(),
                     Some(state.db.clone()),
@@ -607,12 +611,13 @@ fn classify_reqwest_send_error(error: reqwest::Error) -> ProxySendError {
 
 async fn translate_compact_carrier(
     response: UpstreamResponse,
-    wrap_as_sse: bool,
+    format: CompactOutput,
     request_id: Uuid,
     scratch_archive: crate::archive::ArchiveStore,
     scratch_database: Option<crate::db::Database>,
     capture: CarrierCapture,
 ) -> Result<UpstreamResponse, ProxySendError> {
+    let wrap_as_sse = format.sse;
     let status = response.status();
     // Only successful compact payloads require translation. Preserve an
     // upstream rejection as a live response so ordinary error handling owns
@@ -698,7 +703,7 @@ async fn translate_compact_carrier(
                 sender,
                 position: 0,
             },
-            wrap_as_sse,
+            format,
             cancelled,
             runtime,
             wake,
@@ -893,7 +898,10 @@ async fn translate_new_api_compact_v2(
     let archive = crate::archive::ArchiveStore::memory_for_test();
     translate_compact_carrier(
         response,
-        sse,
+        CompactOutput {
+            sse,
+            summary: false,
+        },
         Uuid::new_v4(),
         archive.clone(),
         None,
@@ -1529,7 +1537,10 @@ mod tests {
             Duration::from_secs(2),
             translate_compact_carrier(
                 response.into(),
-                false,
+                CompactOutput {
+                    sse: false,
+                    summary: false,
+                },
                 request_id,
                 archive.clone(),
                 Some(database),

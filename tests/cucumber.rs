@@ -8544,11 +8544,8 @@ async fn failed_responses_id_is_not_a_parent(world: &mut TokenCenterWorld) {
 #[then("the delivered invalid stream is an unobserved failure without response lineage")]
 async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
     assert_eq!(world.status, Some(StatusCode::OK));
-    let mut progress = json!("connecting");
-    let requests = tokio::time::timeout(Duration::from_secs(2), async {
-        // EOF can precede both commits. Poll one snapshot off the service pool
-        // instead of repeatedly authenticating and listing both histories while
-        // the SQLite writers are still working. Keep both HTTP reads in-budget.
+    // The gateway owns the terminal deadline. The worker can retry after EOF.
+    tokio::time::timeout(Duration::from_secs(2), async {
         let state = world.state.as_ref().expect("invalid stream state");
         let key_id = world.stable_key_id.expect("invalid stream key").to_string();
         let mut inspection = AnyConnection::connect(&state.config.database_url)
@@ -8556,50 +8553,35 @@ async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
             .expect("connect invalid stream observer");
         let mut delay = Duration::from_millis(10);
         loop {
-            let row = sqlx::query(
-                "SELECT COUNT(op.request_id) AS terminals, COUNT(f.unknown_reason) AS unknowns,
-                        COUNT(o.request_id) AS observations, MAX(c.attempts) AS attempts,
-                        COUNT(t.request_id) AS stats_queued, COUNT(t.projected_at) AS stats_committed,
-                        MAX(t.attempts) AS stats_attempts, COUNT(c.projected_at) AS archive_committed
-                 FROM request_records r
-                 LEFT JOIN proxy_operational_terminals op ON op.request_id=r.id AND op.key_id=r.key_id
-                 LEFT JOIN pending_proxy_settlements f ON f.request_id=r.id AND f.key_id=r.key_id
-                 LEFT JOIN conversation_observations o ON o.request_id=r.id AND o.key_id=r.key_id
-                 LEFT JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.key_id=r.key_id
-                 LEFT JOIN terminal_projection_outbox t ON t.request_id=r.id AND t.key_id=r.key_id
-                 WHERE r.key_id=$1",
+            let ready = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM request_records r
+                 JOIN proxy_operational_terminals op ON op.request_id=r.id AND op.key_id=r.key_id
+                 JOIN pending_proxy_settlements f ON f.request_id=r.id AND f.key_id=r.key_id
+                 WHERE r.key_id=$1 AND f.unknown_reason IS NOT NULL",
             )
             .bind(&key_id)
             .fetch_one(&mut inspection)
             .await
             .expect("invalid stream readiness");
-            let terminals = row.get::<i64, _>("terminals");
-            let unknowns = row.get::<i64, _>("unknowns");
-            let observations = row.get::<i64, _>("observations");
-            progress = json!({
-                "terminals": terminals, "unknowns": unknowns, "observations": observations,
-                "archive_attempts": row.get::<Option<i64>, _>("attempts"),
-                "archive_committed": row.get::<i64, _>("archive_committed"),
-                "stats_queued": row.get::<i64, _>("stats_queued"),
-                "stats_attempts": row.get::<Option<i64>, _>("stats_attempts"),
-                "stats_committed": row.get::<i64, _>("stats_committed")
-            });
-            if terminals > 0 && unknowns > 0 && observations > 0 {
+            if ready > 0 {
                 break;
             }
             pause_archive_poll(&mut delay).await;
         }
-        progress = json!("reading request history and conversation clusters");
-        let (requests, clusters) = tokio::join!(
-            invalid_stream_terminal_request(world),
-            own_conversation_clusters(world)
-        );
-        assert_eq!(clusters.as_array().map(Vec::len), Some(1), "{clusters}");
-        assert_eq!(clusters[0]["request_count"], 1, "{clusters}");
-        requests
     })
     .await
-    .unwrap_or_else(|_| panic!("invalid stream terminal and archive exceeded 2s: {progress}"));
+    .expect("invalid stream terminal exceeded 2s");
+    wait_for_projected_conversation_requests(world, 1).await;
+    let (requests, clusters) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            invalid_stream_terminal_request(world),
+            own_conversation_clusters(world)
+        )
+    })
+    .await
+    .expect("invalid stream history reads exceeded 2s");
+    assert_eq!(clusters.as_array().map(Vec::len), Some(1), "{clusters}");
+    assert_eq!(clusters[0]["request_count"], 1, "{clusters}");
     assert_eq!(requests.as_array().map(Vec::len), Some(1), "{requests}");
     assert_eq!(requests[0]["status_code"], 502, "{requests}");
     assert_eq!(

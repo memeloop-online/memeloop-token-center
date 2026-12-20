@@ -121,6 +121,15 @@
         }
       },
       "properties": {
+        "client_compaction": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["protocol", "summary_instruction"],
+          "properties": {
+            "protocol": { "const": "responses_v2" },
+            "summary_instruction": { "type": "string", "pattern": "\\S" }
+          }
+        },
         "traffic_policy": { "type": "boolean", "default": false },
         "post_auth_input": {
           "const": "context_only",

@@ -79,7 +79,9 @@ impl HttpSnapshot {
             ValueSource::SourceDefault => read_timeout_ms,
             _ => effective.read_timeout_ms.value,
         };
-        let codex = purpose == HttpPurpose::Codex;
+        // A quiet inference can be healthy. Probe the connection, not the
+        // model's response time, including on compatible HTTP routes.
+        let probe = inference || purpose == HttpPurpose::Codex;
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -90,15 +92,13 @@ impl HttpSnapshot {
                     .map(Duration::from_millis),
             )
             .pool_max_idle_per_host(effective.pool_max_idle_per_host.value)
-            // Preserve Codex's TCP liveness probes from the shared transport.
-            // These do not impose an HTTP request or read deadline.
-            .tcp_keepalive(codex.then_some(Duration::from_secs(60)))
-            .tcp_keepalive_interval(codex.then_some(Duration::from_secs(30)))
-            .tcp_keepalive_retries(codex.then_some(3));
+            .tcp_keepalive(probe.then_some(Duration::from_secs(60)))
+            .tcp_keepalive_interval(probe.then_some(Duration::from_secs(30)))
+            .tcp_keepalive_retries(probe.then_some(3));
         // Reqwest 0.13.4 otherwise installs TCP_USER_TIMEOUT=30s on Linux.
         // Let the OS handle unacknowledged TCP data rather than silently
         // shortening the operator's HTTP deadline during a network outage.
-        // Explicit HTTP deadlines, caller cancellation and Codex keepalive
+        // Explicit HTTP deadlines, caller cancellation and TCP keepalive
         // still reclaim requests/connections; None does not disable OS retries.
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         {
