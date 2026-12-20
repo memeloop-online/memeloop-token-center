@@ -5133,6 +5133,60 @@ async fn exact_prefix_contract(url: String) {
     assert_eq!(accesses, 0, "neither root should reread the stored path");
     read.commit().await.unwrap();
 
+    let mut replay = db.pool.begin().await.unwrap();
+    assert_eq!(store_body(&mut replay).await.node_count(), nodes.len());
+    // Even an INSERT that conflicts on every row takes RowExclusiveLock.
+    let writes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks WHERE pid = pg_backend_pid() AND relation IN ('context_nodes'::regclass, 'semantic_atoms'::regclass) AND mode = 'RowExclusiveLock'",
+    )
+    .fetch_one(&mut *replay)
+    .await
+    .unwrap();
+    assert_eq!(writes, 0);
+    for (statement, hash) in [
+        (
+            "SELECT node_hash FROM context_nodes WHERE tenant_id=$1 AND node_hash=$2 FOR UPDATE NOWAIT",
+            &nodes[0].node_hash,
+        ),
+        (
+            "SELECT content_hash FROM semantic_atoms WHERE tenant_id=$1 AND content_hash=$2 FOR UPDATE NOWAIT",
+            &atoms[1].content_hash,
+        ),
+    ] {
+        let error = sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(&tenant)
+            .bind(hash)
+            .fetch_one(&db.pool)
+            .await
+            .err()
+            .expect("reused key must remain locked");
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+    }
+    replay.commit().await.unwrap();
+
+    let mut repair = db.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM context_nodes WHERE tenant_id=$1 AND node_hash=$2")
+        .bind(&tenant)
+        .bind(&nodes[0].node_hash)
+        .execute(&mut *repair)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM semantic_atoms WHERE tenant_id=$1 AND content_hash=$2")
+        .bind(&tenant)
+        .bind(&atoms[1].content_hash)
+        .execute(&mut *repair)
+        .await
+        .unwrap();
+    assert_eq!(store_body(&mut repair).await.node_count(), nodes.len());
+    let repaired: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM context_nodes n JOIN semantic_atoms a ON a.tenant_id=n.tenant_id AND a.content_hash=n.atom_hash WHERE n.tenant_id=$1",
+    ).bind(&tenant).fetch_one(&mut *repair).await.unwrap();
+    assert_eq!(repaired, nodes.len() as i64);
+    repair.commit().await.unwrap();
+
     let mut tx = db.pool.begin().await.unwrap();
     let mut branch = atoms[..=split].to_vec();
     let shared = 40;

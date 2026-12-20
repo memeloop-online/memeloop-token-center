@@ -619,8 +619,7 @@ async fn contract(url: &str) {
     let atoms = extract_atoms(&base_body);
     let nodes = build_prefix(&atoms);
     if matches!(database.backend, DatabaseBackend::PostgreSql) {
-        // The durable prefix is already present. The ordinary worker must
-        // reread conflicts by key after commit, not recursively from the leaf.
+        // The locked lookup supplies the actual durable path without a reread.
         let archived = database
             .archive_atom_bodies(first.tenant_id, atoms)
             .await
@@ -630,8 +629,8 @@ async fn contract(url: &str) {
             .await
             .unwrap()
             .unwrap();
-        assert!(prefix.paths.nodes.is_empty());
-        assert_eq!(prefix.paths.deferred_keys.as_ref().unwrap().len(), PREFIX);
+        assert_eq!(prefix.paths.node_count(), PREFIX);
+        assert!(prefix.paths.deferred_keys.as_ref().unwrap().is_empty());
         let mut read = database.pool.begin().await.unwrap();
         let prepared = PreparedCandidatePaths::load(
             &mut read,

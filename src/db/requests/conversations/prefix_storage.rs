@@ -42,8 +42,7 @@ pub(crate) struct StoredNode {
 pub(crate) struct PrefixPaths {
     nodes: HashMap<String, StoredNode>,
     verified: bool,
-    // Ordinary workers commit immutable inserts before reading pre-existing
-    // nodes. Keep only the conflicting keys, never unverified node content.
+    // Only concurrent inserts missed by the locked lookup need a later read.
     deferred_keys: Option<Vec<String>>,
     #[cfg(test)]
     pub(super) page_sizes: Vec<usize>,
@@ -54,6 +53,24 @@ fn invalid_path() -> AppError {
 }
 
 impl PrefixPaths {
+    pub(super) async fn missing_nodes<'a>(
+        &mut self,
+        transaction: &mut Transaction<'_, Any>,
+        tenant_id: &str,
+        batch: &'a [PrefixNode],
+    ) -> Result<Vec<&'a PrefixNode>, ConversationContentError> {
+        let statement = select_nodes(batch.len()) + " FOR KEY SHARE";
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
+        for node in batch {
+            query = query.bind(&node.node_hash);
+        }
+        self.extend_rows(query.fetch_all(&mut **transaction).await?)?;
+        Ok(batch
+            .iter()
+            .filter(|node| !self.nodes.contains_key(&node.node_hash))
+            .collect())
+    }
+
     pub(crate) fn atom_hashes(&self) -> impl Iterator<Item = &String> {
         self.nodes.values().map(|node| &node.atom)
     }
@@ -308,11 +325,36 @@ pub(crate) async fn load_paths(
     Ok(paths)
 }
 
-fn select_nodes(count: usize) -> String {
-    let placeholders = (2..count + 2)
+fn placeholders(count: usize) -> String {
+    (2..count + 2)
         .map(|index| format!("${index}"))
         .collect::<Vec<_>>()
-        .join(",");
+        .join(",")
+}
+
+pub(super) async fn existing_atoms(
+    transaction: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    hashes: &[&str],
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let statement = format!(
+        "SELECT content_hash FROM semantic_atoms WHERE tenant_id = $1 AND content_hash IN ({}) FOR KEY SHARE",
+        placeholders(hashes.len())
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).bind(tenant_id);
+    for hash in hashes {
+        query = query.bind(*hash);
+    }
+    query
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .map(|row| row.try_get("content_hash"))
+        .collect()
+}
+
+fn select_nodes(count: usize) -> String {
+    let placeholders = placeholders(count);
     format!(
         "SELECT node_hash, parent_hash, atom_hash, depth FROM context_nodes WHERE tenant_id = $1 AND node_hash IN ({placeholders})"
     )
