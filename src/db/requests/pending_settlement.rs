@@ -238,52 +238,69 @@ impl Database {
             // supplying a constant for plan-time partition pruning.
             partition.push_str(" AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)");
         }
-        let lock_query = format!(
-            "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
-        );
+        let lock_query = |version: &str| {
+            format!(
+                "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} {version} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
+            )
+        };
         let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
         let projection = format!(
             "r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,{} AS owner_now",
             self.request_owner_clock_sql()
         );
-        // A plain join could see the pre-reassignment reservation if the UPDATE
-        // waited for another writer. Lock the matching reservation only after
-        // the request UPDATE emits a row, following its latest committed version.
-        let query = if postgres {
-            format!(
-                "WITH owned AS ({lock_query})
+        // Candidate resize/repricing always updates the request first, even
+        // when the route fields stay unchanged. READ COMMITTED rechecks this
+        // predicate on the latest tuple after a wait; the subquery still sees
+        // the statement snapshot. Never pair a newer request with older prices.
+        let combined = if postgres {
+            // Keep the version comparison a rechecked filter, not a TID scan key.
+            let version = format!(
+                "AND (tableoid, ctid::text) = (SELECT tableoid, ctid::text FROM request_records WHERE id = $1 {partition})"
+            );
+            let update = lock_query(&version);
+            Some(format!(
+                "WITH owned AS ({update})
                  SELECT owned.*, {projection} FROM owned CROSS JOIN usage_reservations r
-                 WHERE r.id = $4 AND r.key_id = $3 AND r.status = 'reserved'
-                 FOR SHARE OF r"
-            )
+                 WHERE r.id = $4 AND r.key_id = $3 AND r.status = 'reserved'"
+            ))
         } else {
-            lock_query
+            None
         };
-        let owned = sqlx::query(sqlx::AssertSqlSafe(query))
-            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
-            .bind(owner.request_id.to_string())
-            .bind(owner.tenant_id.to_string())
-            .bind(owner.key_id.to_string())
-            .bind(owner.reservation_id.to_string())
-            .bind(owner.token.to_string())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(conflict)?;
-        // SQLite cannot use UPDATE RETURNING as a CTE.
-        let sqlite_reservation;
-        let reservation = if postgres {
-            &owned
+        let update = |query: String| {
+            sqlx::query(sqlx::AssertSqlSafe(query))
+                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+                .bind(owner.request_id.to_string())
+                .bind(owner.tenant_id.to_string())
+                .bind(owner.key_id.to_string())
+                .bind(owner.reservation_id.to_string())
+                .bind(owner.token.to_string())
+        };
+        let snapshot = if let Some(query) = combined {
+            update(query).fetch_optional(&mut *tx).await?
         } else {
+            None
+        };
+        // SQLite and a missed version guard use the original two statements:
+        // recheck all owner predicates and read a fresh snapshot after locking.
+        let locked;
+        let refreshed;
+        let (owned, reservation) = if let Some(row) = snapshot.as_ref() {
+            (row, row)
+        } else {
+            locked = update(lock_query(""))
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(conflict)?;
             let query = format!(
                 "SELECT {projection} FROM usage_reservations r WHERE r.id = $1 AND r.key_id = $2 AND r.status = 'reserved'"
             );
-            sqlite_reservation = sqlx::query(sqlx::AssertSqlSafe(query))
+            refreshed = sqlx::query(sqlx::AssertSqlSafe(query))
                 .bind(owner.reservation_id.to_string())
                 .bind(owner.key_id.to_string())
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(conflict)?;
-            &sqlite_reservation
+            (&locked, &refreshed)
         };
         let now: i64 = reservation.try_get("owner_now")?;
         if owned
@@ -296,7 +313,7 @@ impl Database {
         let contract = contract(
             owner,
             reservation,
-            &owned,
+            owned,
             input_token_ceiling,
             output_token_ceiling,
             tier,

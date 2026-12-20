@@ -811,35 +811,40 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .execute(&fixture.contender.pool)
         .await
         .unwrap();
-    assert!(
-        fixture
-            .contender
-            .claim_pending_proxy_settlement_with(
-                &owner,
-                10,
-                20,
-                None,
-                Some(request_created_at),
-                None,
-            )
-            .await
-            .is_ok()
-    );
+    // A reservation-only writer must not block the first dispatch while it
+    // holds the request lock. Keep the independent lock through claim commit.
+    let mut independent = fixture.database.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM usage_reservations WHERE id=$1 FOR UPDATE")
+        .bind(owner.reservation_id.to_string())
+        .fetch_one(&mut *independent)
+        .await
+        .unwrap();
+    let initial = tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.contender.claim_pending_proxy_settlement_with(
+            &owner,
+            10,
+            20,
+            None,
+            Some(request_created_at),
+            None,
+        ),
+    )
+    .await
+    .expect("dispatch waited on an independent reservation lock")
+    .unwrap();
+    independent.rollback().await.unwrap();
     assert_eq!(
         dispatch_stage().await,
         (Some("upstream_response_headers".to_owned()), None)
     );
-    let initial = fixture
-        .contender
-        .claim_pending_proxy_settlement(&owner, 10, 20, None)
-        .await
-        .unwrap();
     let mut switch = fixture.database.pool.begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *switch)
         .await
         .unwrap();
-    sqlx::query("UPDATE request_records SET upstream_model='next-model' WHERE id=$1")
+    // A candidate can reprice without changing any visible route fields.
+    sqlx::query("UPDATE request_records SET upstream_model=upstream_model WHERE id=$1")
         .bind(request_id.to_string())
         .execute(&mut *switch)
         .await
