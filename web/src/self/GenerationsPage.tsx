@@ -6,7 +6,7 @@ import { useI18n } from '../i18n';
 import type { GenerationAsset, GenerationJob, KeyView } from '../types';
 import { selfErrorMessage } from './errors';
 import { GenerationDrawer } from './SelfDrawers';
-import { GenerationActionRegistry, startCompletionPolling } from './generationConcurrency';
+import { GenerationActionRegistry, hasPendingGenerationJobs, startCompletionPolling } from './generationConcurrency';
 import { Notice, Button, LoadingState } from '../design-system';
 import './generationPages.css';
 
@@ -74,7 +74,7 @@ export function GenerationsPage({ credential, credentialView, onError }: {
     };
   }, [credential, refresh]);
 
-  const pending = jobs.some((job) => job.status === 'queued' || job.status === 'running' || job.status === 'cancelling');
+  const pending = hasPendingGenerationJobs(jobs);
   useEffect(() => {
     if (!pending) return;
     return startCompletionPolling(refresh, 1_000);
