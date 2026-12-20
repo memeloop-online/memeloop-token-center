@@ -271,10 +271,28 @@ async fn oauth_worker_applies_live_override_and_restores_inherited_percent() {
             let (account_id, generation) = first_candidates[0];
             let first_blocking = BlockingTasks::new();
             let second_blocking = BlockingTasks::new();
-            tokio::join!(
+            let (first_result, second_result) = tokio::join!(
                 refresh_expiring_oauth(&f.state, account_id, generation, &first_blocking),
                 refresh_expiring_oauth(&f.state, account_id, generation, &second_blocking),
             );
+            assert!(
+                first_result.is_ok() || second_result.is_ok(),
+                "one concurrent Worker must complete the refresh: {first_result:?}, {second_result:?}"
+            );
+            for result in [&first_result, &second_result] {
+                if let Err(error) = result {
+                    assert!(
+                        matches!(
+                            error,
+                            crate::error::AppError::Conflict(message)
+                                if message == "OAuth refresh is already in progress for this credential generation"
+                                    || message == "OAuth credential changed after automatic refresh was scheduled"
+                                    || message == "The authorization refresh outcome is unknown. You can authorize this account again to restore access."
+                        ),
+                        "unexpected concurrent refresh error: {error}"
+                    );
+                }
+            }
         }
         assert_eq!(f.exchanges().await, 1);
         let generation: i64 =
