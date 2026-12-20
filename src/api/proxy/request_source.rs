@@ -154,6 +154,13 @@ async fn parse_replay_with_shape(
                 .ok_or_else(|| AppError::capacity_error("proxy_memory_json"))?
         }
     };
+    if let Some(page) = source.carrier().and_then(|carrier| carrier.resident_page()) {
+        // The page is already resident and verified by the carrier. Releasing
+        // the unused scratch reservation avoids copying and hashing it again.
+        drop(working);
+        return super::super::sse::parse_unique_json(&page)
+            .map_err(|_| AppError::BadRequest("request body must be valid JSON".into()));
+    }
     if source.carrier().is_some() && source.len() <= working.capacity() {
         // A bounded replay needs neither a second carrier lease nor a blocking
         // thread waiting for object storage. Keep the scratch charge until the
@@ -222,6 +229,12 @@ pub(super) async fn parse_normalized(
     let length =
         usize::try_from(source.len()).map_err(|_| AppError::capacity_error("proxy_memory_json"))?;
     let bytes = bytes.max(length);
+    if let Some(page) = source.resident_page()
+        && memory.try_reserve_resident_json(bytes, nodes)
+    {
+        return super::super::sse::parse_unique_json(&page)
+            .map_err(|_| AppError::internal("normalized_parser_invalid"));
+    }
     let working = match memory.try_reserve_source_json(bytes, nodes) {
         Some(permit) => permit,
         None => {
@@ -240,6 +253,13 @@ async fn parse_normalized_replay(
     memory: Arc<ProxyMemoryReservation>,
     working: crate::gateway_body::memory::ArchiveOutputMemory,
 ) -> Result<Value, AppError> {
+    if let Some(page) = source.resident_page() {
+        // Normalized requests normally still fit in one paid resident page.
+        // Parse that page directly instead of copying and hashing it again.
+        drop(working);
+        return super::super::sse::parse_unique_json(&page)
+            .map_err(|_| AppError::internal("normalized_parser_invalid"));
+    }
     if source.len() <= working.capacity() as u64 {
         let digest = blake3::Hash::from_hex(source.digest())
             .map_err(|_| AppError::internal("normalized_parser_invalid"))?;
@@ -278,9 +298,9 @@ mod tests {
 
     #[tokio::test]
     async fn candidate_wait_revokes_only_originals_and_never_replays_rewrites() {
-        let budget = ProxyMemoryBudget::gateway(256 * 1024);
+        let budget = ProxyMemoryBudget::gateway(1024 * 1024);
         let admission = RequestSpoolAdmission::new(std::env::temp_dir());
-        let original = serde_json::json!({"model":"original", "input":"x".repeat(16 * 1024)});
+        let original = serde_json::json!({"model":"original", "input":"x".repeat(70 * 1024)});
         let wire = Bytes::from(serde_json::to_vec(&original).unwrap());
         let ingress = budget.reservation();
         let source = Arc::new(
@@ -334,6 +354,69 @@ mod tests {
         let queued = QueuedJson::park(value, Some((&source, credit)), false, &ingress).unwrap();
         drop((queued, source, ingress));
         assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn small_candidate_wait_reuses_the_charged_parse_under_full_budget() {
+        for rewritten in [false, true] {
+            let budget = ProxyMemoryBudget::gateway(256 * 1024);
+            let admission = RequestSpoolAdmission::new(std::env::temp_dir());
+            let original = serde_json::json!({"model":"original", "input":"x".repeat(4096)});
+            let wire = Bytes::from(serde_json::to_vec(&original).unwrap());
+            let ingress = budget.reservation();
+            let source = Arc::new(
+                admission
+                    .capture_with_memory(
+                        axum::body::Body::from(wire.clone()),
+                        wire.len(),
+                        None,
+                        Some(&ingress),
+                        0,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let credit = budget.reservation();
+            let mut value = parse(source.clone(), credit.clone()).await.unwrap();
+            let charge = credit.request_json_reserved_bytes();
+            if rewritten {
+                value["model"] = Value::String("changed".into());
+            }
+            let target = budget.reservation();
+            let (used, capacity, _, _) = budget.snapshot();
+            let held = budget.try_reserve_ingress_bytes(capacity - used).unwrap();
+            assert_eq!(budget.snapshot().0, capacity);
+
+            let queued =
+                QueuedJson::park(value, Some((&source, credit)), rewritten, &target).unwrap();
+            assert!(
+                budget.try_reserve_ingress_bytes(1).is_none(),
+                "pressure must not revoke a charged single-page result"
+            );
+            assert_eq!(budget.snapshot().0, capacity);
+            let restored = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                queued.resume(target.clone()),
+            )
+            .await
+            .expect("a charged single-page result resumes without waiting for another permit")
+            .unwrap();
+            assert_eq!(budget.snapshot().0, capacity);
+            assert_eq!(target.request_json_reserved_bytes(), charge);
+            assert_eq!(restored["input"], original["input"]);
+            assert_eq!(
+                restored["model"],
+                if rewritten { "changed" } else { "original" }
+            );
+            assert_eq!(
+                admission.read_count_for_test(),
+                0,
+                "neither unchanged parking nor policy rewriting rereads the source"
+            );
+            drop((restored, target, held, source, ingress));
+            assert_eq!(budget.snapshot().0, 0);
+        }
     }
 
     #[tokio::test]
@@ -391,6 +474,49 @@ mod tests {
         assert_eq!(results.0, value);
         assert_eq!(results.1, value);
         drop((results, a, b, held));
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn resident_normalized_page_is_parsed_without_a_second_read_or_copy() {
+        use crate::archive_staging::{
+            ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose,
+        };
+        use crate::gateway_body::carrier::{BodyCarrier, CarrierCapture};
+        let budget = Arc::new(ProxyMemoryBudget::gateway(1024 * 1024));
+        let archive = crate::archive::ArchiveStore::single_put_memory_transport_for_test();
+        let value = serde_json::json!({"input": "z".repeat(4096)});
+        let wire = serde_json::to_vec(&value).unwrap();
+        let nodes = crate::gateway_body::memory::JsonMemoryScanner::default().observe(&wire);
+        let previous = budget.reservation();
+        assert!(previous.try_reserve_json(&wire));
+        let key = ArchiveStagingKey::new(
+            ArchiveStagingOwner::ProxyRequest(uuid::Uuid::now_v7()),
+            ArchiveStagingPurpose::Request,
+            uuid::Uuid::now_v7(),
+        )
+        .unwrap();
+        let Ok(source) = BodyCarrier::encode_normalized_prepaid(
+            value.clone(),
+            &previous,
+            CarrierCapture::new(budget.clone(), Some(archive), key),
+        )
+        .unwrap() else {
+            panic!("normalized encoding should fit");
+        };
+        previous.release_unretained_json();
+        assert!(source.resident_page().is_some());
+
+        let memory = budget.reservation();
+        let working = memory.try_reserve_source_json(wire.len(), nodes).unwrap();
+        let retained = source.clone();
+        let parsed = parse_normalized_replay(source, memory.clone(), working)
+            .await
+            .unwrap();
+        assert_eq!(parsed, value);
+        assert!(retained.resident_page().is_some());
+        assert!(memory.request_json_reserved_bytes() > 0);
+        drop((parsed, memory, retained, previous));
         assert_eq!(budget.snapshot().0, 0);
     }
 
