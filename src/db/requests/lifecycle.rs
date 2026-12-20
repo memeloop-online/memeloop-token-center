@@ -1034,31 +1034,6 @@ impl Database {
         } else if prepared_request_batch.is_some() {
             return Err(AppError::internal("lifecycle_site_3"));
         }
-        // Finish private archive writes before taking any financial hold.
-        // Admission remains one atomic commit, but a slow archive batch cannot
-        // hold the shared key/account rows against another request.
-        BudgetHold::set_phase(&mut hold, "key_account_reservation");
-        let reservation_span = tracing::info_span!("archive_budget_reservation", request_id = %input.request_id,
-            backend_pid = ?hold.as_ref().and_then(BudgetHold::backend_pid));
-        let reservation = precommit!(
-            super::settlement::reserve_usage_with_snapshot_in_transaction(
-                &mut transaction,
-                input.key,
-                input.price,
-                input.input_token_ceiling,
-                input.output_token_ceiling,
-                now,
-                reservation_id,
-                price_snapshot_json,
-            )
-            .instrument(reservation_span)
-            .await
-            .map_err(|error| admission_failure(
-                input.request_id,
-                "financial_reserve",
-                error
-            ))
-        );
         // Acquire the globally serialized event cursor only after all archive
         // batches are inserted. The event and admission remain one commit,
         // without holding the cross-tenant cursor during compression/inserts.
@@ -1107,6 +1082,31 @@ impl Database {
         } else {
             None
         };
+        // Every private request, history and owner write is complete before the
+        // shared key/account rows are touched. The financial reservation and
+        // commit form the only serialized tail of this admission transaction.
+        BudgetHold::set_phase(&mut hold, "key_account_reservation");
+        let reservation_span = tracing::info_span!("archive_budget_reservation", request_id = %input.request_id,
+            backend_pid = ?hold.as_ref().and_then(BudgetHold::backend_pid));
+        let reservation = precommit!(
+            super::settlement::reserve_usage_with_snapshot_in_transaction(
+                &mut transaction,
+                input.key,
+                input.price,
+                input.input_token_ceiling,
+                input.output_token_ceiling,
+                now,
+                reservation_id,
+                price_snapshot_json,
+            )
+            .instrument(reservation_span)
+            .await
+            .map_err(|error| admission_failure(
+                input.request_id,
+                "financial_reserve",
+                error
+            ))
+        );
         // No cancellation deadline: only a positively observed COMMIT permits
         // dispatch. Unknown COMMIT returns unavailable, leaving orphan recovery
         // to settle any admission which actually committed without dispatch.

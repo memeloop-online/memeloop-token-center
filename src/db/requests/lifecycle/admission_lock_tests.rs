@@ -252,6 +252,78 @@ async fn postgres_blocked_request_insert_does_not_hold_shared_key_budget() {
 }
 
 #[tokio::test]
+async fn postgres_started_duty_work_does_not_hold_shared_key_budget() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let mut blocker = fixture.admin.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE {}.request_started_event_duties IN SHARE MODE",
+        fixture.schema
+    )))
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+
+    let request_id = Uuid::now_v7();
+    let contender = fixture.contender.clone();
+    let key = fixture.key.clone();
+    let price = fixture.price.clone();
+    let pending = tokio::spawn(async move {
+        contender
+            .start_proxy_forwarding_admission(
+                StartProxyRequest {
+                    request_id,
+                    key: &key,
+                    price: &price,
+                    input_token_ceiling: 10,
+                    output_token_ceiling: 20,
+                    protocol: "openai",
+                    model: "admission-model",
+                    request_object: &format!("gap://{request_id}/request"),
+                    upstream_account_id: None,
+                    model_route_id: None,
+                },
+                None,
+                None,
+                AdmissionOwner::Initialize(None),
+            )
+            .await
+    });
+    fixture.wait_until_blocked_by(blocker_pid).await;
+
+    // Started-history preparation and owner initialization are private request
+    // work. They must finish before another request queues on the shared key.
+    let other = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .database
+            .reserve_usage(&fixture.key, &fixture.price, 10, 20),
+    )
+    .await
+    .expect("started duty work must not monopolize the shared key budget")
+    .unwrap();
+    assert_eq!(fixture.amounts().await, (999_970, 30, 0, 30));
+
+    blocker.rollback().await.unwrap();
+    let admission = pending.await.unwrap().unwrap();
+    assert_ne!(other.id, admission.reservation.id);
+    assert_eq!(fixture.amounts().await, (999_940, 60, 0, 60));
+
+    let (first, second) = tokio::join!(
+        fixture.database.settle_usage(&other, 3, 5),
+        fixture.contender.settle_usage(&admission.reservation, 3, 5)
+    );
+    assert_eq!((first.unwrap(), second.unwrap()), (8, 8));
+    assert_eq!(fixture.amounts().await, (999_984, 0, 16, 0));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_rejected_admission_rolls_back_private_request_and_all_budget_changes() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
@@ -768,19 +840,20 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
         .await
         .expect("PostgreSQL fixture required");
     let request_id = Uuid::now_v7();
-    // Fail once *after* the budget writes. PostgreSQL sequences survive
-    // rollback, so a successful retry must still leave exactly one hold.
+    // Fail once inside the combined financial statement after its key and
+    // account updates. PostgreSQL sequences survive rollback, so a successful
+    // retry must still leave exactly one reservation and hold.
     sqlx::raw_sql(
         "CREATE SEQUENCE admission_attempt;
-         CREATE FUNCTION fail_first_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+         CREATE FUNCTION fail_first_admission() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
             IF nextval('admission_attempt') = 1 THEN
                 RAISE EXCEPTION 'synthetic memory pressure' USING ERRCODE='53200';
             END IF;
             RETURN NEW;
          END $$;
-         CREATE TRIGGER fail_first_owner BEFORE UPDATE OF proxy_owner_token ON request_records
-         FOR EACH ROW EXECUTE FUNCTION fail_first_owner();",
+         CREATE TRIGGER fail_first_admission BEFORE INSERT ON usage_reservations
+         FOR EACH ROW EXECUTE FUNCTION fail_first_admission();",
     )
     .execute(&fixture.database.pool)
     .await
