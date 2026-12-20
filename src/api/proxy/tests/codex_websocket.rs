@@ -730,16 +730,28 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query(
-        "DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id = $3",
-    )
-    .bind(tenant)
-    .bind(fixture.key_id.to_string())
-    .bind(standby_route_id.to_string())
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
+    sqlx::query("DELETE FROM routing_grants WHERE key_id = $1 AND model_route_id = $2")
+        .bind(fixture.key_id.to_string())
+        .bind(standby_route_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let switch_route = |from: Uuid, to: Uuid| {
+        let pool = &pool;
+        let key = fixture.key_id;
+        async move {
+            let result = sqlx::query(
+                "UPDATE routing_grants SET model_route_id = $1 WHERE key_id = $2 AND model_route_id = $3",
+            )
+            .bind(to.to_string())
+            .bind(key.to_string())
+            .bind(from.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+            assert_eq!(result.rows_affected(), 1);
+        }
+    };
 
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -813,28 +825,7 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     assert_eq!(event["type"], "response.completed", "{event}");
     assert_eq!(event["response"]["id"], "resp-native-0");
 
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    sqlx::query(
-        "DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id = $3",
-    )
-    .bind(tenant)
-    .bind(fixture.key_id.to_string())
-    .bind(fixture.route_id.to_string())
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO routing_grants (tenant_id, key_id, model_route_id, route_group_id, created_at)
-         VALUES ($1, $2, $3, NULL, $4)",
-    )
-    .bind(tenant)
-    .bind(fixture.key_id.to_string())
-    .bind(standby_route_id.to_string())
-    .bind(crate::db::unix_millis())
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
+    switch_route(fixture.route_id, standby_route_id).await;
 
     client
         .send(Message::Text(
@@ -864,27 +855,7 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     let event = next_terminal(&mut client).await;
     assert_eq!(event["type"], "response.completed", "{event}");
 
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    sqlx::query(
-        "DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id = $3",
-    )
-    .bind(tenant)
-    .bind(fixture.key_id.to_string())
-    .bind(standby_route_id.to_string())
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO routing_grants (tenant_id, key_id, model_route_id, route_group_id, created_at)
-         VALUES ($1, $2, $3, NULL, $4)",
-    )
-    .bind(tenant)
-    .bind(fixture.key_id.to_string())
-    .bind(fixture.route_id.to_string())
-    .bind(crate::db::unix_millis())
-    .execute(&pool)
-    .await
-    .unwrap();
+    switch_route(standby_route_id, fixture.route_id).await;
     pool.close().await;
 
     client
