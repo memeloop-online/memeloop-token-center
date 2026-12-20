@@ -703,7 +703,7 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: http-gateway-${{ github.sha }}
-          path: ${{ runner.temp }}/release-service-input
+          path: ${{ runner.temp }}/http-gateway
       - uses: ./.github/actions/prepare-signed-host
         env:
           MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
@@ -792,6 +792,9 @@ jobs:
         env:
           GATEWAY_SHA256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
         run: |
+          mkdir -p "$RUNNER_TEMP/release-service-input"
+          xz -dc "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" \
+            > "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           cd "$RUNNER_TEMP/release-service-input"
           printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
           chmod 0755 "$RUNNER_TEMP/release-service-input/memeloop-token-center"
@@ -1456,12 +1459,19 @@ jobs:
           cd "$RUNNER_TEMP/memory-binary"
           chmod 0644 memeloop-token-center
           jq -er --arg rev "$GITHUB_SHA" 'select(.revision == $rev) | .files["memeloop-token-center"] | select(test("^[a-f0-9]{64}$")) | "sha256=\(.)"' release-service-input.json >> "$GITHUB_OUTPUT"
-      - name: Export just the gateway for the signed HTTP test
+      - name: Compress the gateway for artifact transport
+        if: steps.memory-scope.outputs.memory == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/http-gateway"
+          xz -6 -c "$RUNNER_TEMP/memory-binary/memeloop-token-center" \
+            > "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"
+      - name: Export the compressed gateway for the signed HTTP test
         if: steps.memory-scope.outputs.memory == 'true'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: http-gateway-${{ github.sha }}
-          path: ${{ runner.temp }}/memory-binary/memeloop-token-center
+          path: ${{ runner.temp }}/http-gateway/memeloop-token-center.xz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
       - name: Upload the exact-revision memory acceptance binary
