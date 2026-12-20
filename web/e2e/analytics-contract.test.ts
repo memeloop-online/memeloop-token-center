@@ -2,19 +2,32 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { chromium, type Page } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { createServer } from 'vite';
+import { checkAnalyticsTimezone } from './analytics-timezone.ts';
 
-test('analytics background exposes actual indexed buckets through pointer, keyboard and touch', { timeout: 30000 }, async context => {
+test('analytics browser behavior', { timeout: 60000 }, async context => {
   const executablePath=process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH??chromium.executablePath();
   if(!existsSync(executablePath)){if(process.env.MTC_REQUIRE_BROWSER==='1')throw new Error('Chromium required');return context.skip('Chromium required');}
-  const server=await createServer({root:fileURLToPath(new URL('..',import.meta.url)),configFile:false,logLevel:'silent',server:{host:'127.0.0.1',port:0}});await server.listen();
+  const server=await createServer({root:fileURLToPath(new URL('..',import.meta.url)),configFile:false,logLevel:'silent',server:{host:'127.0.0.1',port:0}});
+  context.after(() => server.close());
+  await server.listen();
   const address=server.httpServer!.address();assert.ok(address&&typeof address!=='string');
   const browser=await chromium.launch({executablePath,headless:true});
-  try{
-    const origin = `http://127.0.0.1:${address.port}/e2e/fixtures/analytics-interaction.html`;
-    const page=await browser.newPage();
-    const touchPage=await browser.newPage({hasTouch:true});
+  context.after(() => browser.close());
+  const origin = `http://127.0.0.1:${address.port}`;
+  await context.test('analytics background exposes actual indexed buckets through pointer, keyboard and touch',
+    { timeout: 30000 }, () => checkAnalyticsInteraction(browser, `${origin}/e2e/fixtures/analytics-interaction.html`));
+  await context.test('UTC bucket epochs display in the browser zone while local day queries keep their real boundaries',
+    { timeout: 30000 }, async () => {
+      for (const zone of ['Asia/Shanghai', 'UTC']) await checkAnalyticsTimezone(browser, origin, zone);
+    });
+});
+
+async function checkAnalyticsInteraction(browser: Browser, origin: string) {
+  const page=await browser.newPage();
+  const touchPage=await browser.newPage({hasTouch:true});
+  try {
     await Promise.all([page.goto(origin), touchPage.goto(origin)]);
     const metric=page.getByRole('slider',{name:'Requests'});await metric.waitFor();
     const touchMetric=touchPage.getByRole('slider',{name:'Requests'});await touchMetric.waitFor();
@@ -93,5 +106,7 @@ test('analytics background exposes actual indexed buckets through pointer, keybo
     await assertSettlementDetail(page, 'pointer');
     await assertSettlementDetail(page, 'keyboard');
     await assertSettlementDetail(touchPage, 'touch');
-  }finally{await browser.close();await server.close();}
-});
+  } finally {
+    await Promise.all([page.close(), touchPage.close()]);
+  }
+}

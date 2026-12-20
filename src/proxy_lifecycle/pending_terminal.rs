@@ -490,6 +490,7 @@ struct Pending {
     publication_retry_after: tokio::time::Instant,
     snapshot_revision: u64,
     published_revision: Option<u64>,
+    release_on_publication: Option<u64>,
     retiring: bool,
 }
 
@@ -961,6 +962,7 @@ impl Journal {
                 publication_retry_after: tokio::time::Instant::now(),
                 snapshot_revision: 0,
                 published_revision: None,
+                release_on_publication: None,
                 retiring: false,
             },
         );
@@ -1302,6 +1304,20 @@ impl Journal {
     }
 
     #[cfg(test)]
+    pub(crate) fn awaiting_arbitration_publication_for_test(&self, id: Uuid) -> bool {
+        self.pending
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|entry| entry.release_on_publication == Some(entry.snapshot_revision))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_for_test(&self, id: Uuid) -> bool {
+        self.pending.lock().unwrap().contains_key(&id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn requires_arbitration_for_test(&self, receipt_id: Uuid) -> bool {
         let in_memory = self
             .pending
@@ -1607,6 +1623,9 @@ impl Journal {
         for entry in pending.values_mut().filter(|entry| {
             !entry.running
                 && !entry.recovered
+                // Only publication is outstanding for this revision. Its own
+                // retry clock remains active even after a failed PUT.
+                && entry.release_on_publication != Some(entry.snapshot_revision)
                 // Give the runtime receipt first use of the owner row, but
                 // do not require a successful runtime ACK to settle finance.
                 && (entry.snapshot.claim.is_none()
@@ -1662,12 +1681,8 @@ impl Journal {
                 #[cfg(test)]
                 let _publication = journal.publication_gate.acquire().await.unwrap();
                 let published = journal.publish_receipt(&snapshot, Some(revision)).await;
-                if let Some(entry) = journal
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&receipt_id)
-                {
+                let mut pending = journal.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = pending.get_mut(&receipt_id) {
                     entry.publication_running = false;
                     entry.publication_retry_after = tokio::time::Instant::now()
                         + if published {
@@ -1675,7 +1690,16 @@ impl Journal {
                         } else {
                             RETRY_INTERVAL
                         };
+                    // Arbitration finished first. Only its exact revision can
+                    // release ownership, without replaying the financial write.
+                    if published
+                        && entry.snapshot_revision == revision
+                        && entry.release_on_publication == Some(revision)
+                    {
+                        pending.remove(&receipt_id);
+                    }
                 }
+                drop(pending);
                 journal.wake.notify_one();
             });
             self.tasks
@@ -1890,6 +1914,7 @@ impl Journal {
                 publication_retry_after: tokio::time::Instant::now(),
                 snapshot_revision: 0,
                 published_revision: Some(0),
+                release_on_publication: None,
                 retiring: false,
             });
         }
@@ -2346,13 +2371,13 @@ impl Journal {
                 && !entry.publication_running
                 && entry.published_revision == Some(entry.snapshot_revision)
         });
-        let evict_unknown = compact_published
-            && summary_published
+        let ready_to_release = summary_published
             && (reconcile || applied)
             && operational_acknowledged
             && (conversation_complete
                 || preparation_failed
                 || (reconcile && source_durable && !snapshot.financial_evidence_unavailable()));
+        let evict_unknown = compact_published && ready_to_release;
         if removed || evict_unknown {
             if evict_unknown
                 && !removed
@@ -2379,6 +2404,9 @@ impl Journal {
             }
         } else if let Some(entry) = pending.get_mut(&receipt_id) {
             entry.running = false;
+            if ready_to_release && reconcile && !applied && !entry.recovered {
+                entry.release_on_publication = Some(entry.snapshot_revision);
+            }
             entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
             if (entry.durable || applied) && conversation_complete {
                 entry.retained = None;
@@ -2448,19 +2476,7 @@ mod tests {
         assert!(!cache.entries.contains_key(&Uuid::from_u128(u128::MAX)));
     }
 
-    #[tokio::test]
-    async fn unavailable_journal_never_acknowledges_memory_as_durable_or_hot_loops() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("retry.db").display()
-        ))
-        .await
-        .unwrap();
-        let unavailable = directory.path().join("journal-is-a-file");
-        std::fs::write(&unavailable, b"not a directory").unwrap();
-        let journal = Journal::new(unavailable, database.clone());
-        journal.stop_for_test().await;
+    fn retry_snapshot() -> Snapshot {
         let reservation = UsageReservation {
             id: Uuid::now_v7(),
             account_id: Uuid::now_v7(),
@@ -2473,7 +2489,7 @@ mod tests {
             rate_window_start: 0,
             reserved_tokens: 16,
         };
-        let snapshot = Snapshot::capture(
+        Snapshot::capture(
             FinishProxyRequest {
                 request_id: Uuid::now_v7(),
                 tenant_id: Uuid::now_v7(),
@@ -2502,7 +2518,80 @@ mod tests {
             None,
             false,
             "buffered_response_ready",
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn arbitration_waits_across_slow_and_failed_publication_without_replaying_finance() {
+        async fn finish_only_publication(journal: &Journal, id: Uuid) {
+            let mut tasks = std::mem::take(&mut *journal.tasks.lock().unwrap());
+            assert_eq!(tasks.len(), 1);
+            let (work, task) = tasks.pop().unwrap();
+            assert!(matches!(work, Work::Publication(receipt) if receipt == id));
+            task.await.unwrap();
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("arbitration.db").display()
+        ))
+        .await
+        .unwrap();
+        let path = directory.path().join("journal");
+        std::fs::write(&path, b"not a directory").unwrap();
+        let journal = Journal::new(path.clone(), database.clone());
+        journal.stop_for_test().await;
+        let gate = journal.hold_publication_for_test().await;
+        tokio::time::pause();
+        let id = journal.submit_with_preparation(retry_snapshot(), (), None, async { None });
+        // Start at the handoff exercised by the provider authority route test.
+        {
+            let mut pending = journal.pending.lock().unwrap();
+            let entry = pending.get_mut(&id).unwrap();
+            entry.preparation = None;
+            entry.conversation_pending = false;
+            entry.reconcile = true;
+            Arc::make_mut(&mut entry.snapshot).reconciliation_required = true;
+            entry.release_on_publication = Some(entry.snapshot_revision);
+            entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
+        }
+        journal.start_pending(&database);
+        tokio::time::advance(RETRY_INTERVAL * 2).await;
+        journal.start_pending(&database);
+        assert!(journal.awaiting_arbitration_publication_for_test(id));
+        assert!(!journal.pending.lock().unwrap()[&id].running);
+        drop(gate);
+        finish_only_publication(&journal, id).await;
+        assert_eq!(journal.failed_publications_for_test(), 1);
+        assert!(journal.awaiting_arbitration_publication_for_test(id));
+        journal.start_pending(&database);
+        assert!(journal.tasks.lock().unwrap().is_empty());
+
+        std::fs::rename(&path, directory.path().join("blocked")).unwrap();
+        tokio::time::advance(RETRY_INTERVAL).await;
+        journal.start_pending(&database);
+        finish_only_publication(&journal, id).await;
+        assert!(!journal.resident_for_test(id));
+        assert!(journal.contains_receipt_for_test(id));
+        tokio::time::resume();
+        database.close().await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_journal_never_acknowledges_memory_as_durable_or_hot_loops() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("retry.db").display()
+        ))
+        .await
+        .unwrap();
+        let unavailable = directory.path().join("journal-is-a-file");
+        std::fs::write(&unavailable, b"not a directory").unwrap();
+        let journal = Journal::new(unavailable, database.clone());
+        journal.stop_for_test().await;
+        let snapshot = retry_snapshot();
         // Keep paused time fixed while SQLite/filesystem blocking I/O completes.
         // Otherwise auto-advance can legitimately expire an earlier publication
         // retry while the independent receipt attempt is still finishing.

@@ -1357,7 +1357,15 @@ async fn route_parsed_request(
     });
     let mut snapshot_refresh_used = false;
     let route_planning = Box::pin(async {
-        let mut route_plan = Box::pin(prepare_authorized_proxy_routes(
+        let mut bindings = strategy_candidates.as_deref().map(|batch| {
+            crate::group_routing::binding_snapshot(
+                state.db.clone(),
+                key.tenant_id,
+                request_id,
+                batch,
+            )
+        });
+        let mut first_plan = Box::pin(prepare_authorized_proxy_routes(
             AuthorizedProxyRoutesInput {
                 request: ProxyRequestContext {
                     state: &*state,
@@ -1374,12 +1382,23 @@ async fn route_parsed_request(
                 selection: route_selection,
                 snapshot_refresh_used: &mut snapshot_refresh_used,
             },
-        ))
-        .await?;
+        ));
+        // Poll both in this request. Only the primary gates budget creation;
+        // unfinished binding work remains subject to the frozen deadline.
+        let mut route_plan = if let Some(read) = bindings.as_mut() {
+            tokio::select! {
+                result = &mut first_plan => result,
+                () = read => first_plan.as_mut().await,
+            }
+        } else {
+            first_plan.as_mut().await
+        }?;
+        drop(first_plan);
         if strategy_candidates.is_some()
             && let Some(refreshed) = route_plan.refreshed_candidates.take()
         {
             strategy_candidates = Some(refreshed);
+            bindings = None;
         }
         let primary = route_plan.primary_route();
         // Freeze before reservation and archive work: later candidates/reloads may
@@ -1390,13 +1409,13 @@ async fn route_parsed_request(
         if let Some(mut candidates) = strategy_candidates {
             let strategy =
                 proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
-            Box::pin(crate::group_routing::prepare(
+            Box::pin(crate::group_routing::prepare_with_snapshot(
                 state,
                 key.tenant_id,
                 selection_seed,
                 request_id,
                 route_preparation_recovery_wait_deadline,
-                &mut candidates,
+                (&mut candidates, bindings),
                 conversation_hints.session_id.as_deref().map(|session| {
                     crate::db::allocation::AllocationSession {
                         key: &key,
@@ -1409,6 +1428,8 @@ async fn route_parsed_request(
             .await?;
             strategy.finish("completed", None, None);
             if state.group_routing.is_some() {
+                // Policy execution may outlive route eligibility or a model
+                // mapping, even when the same account still ranks first.
                 // Release the previous plan before building its replacement.
                 drop(route_plan);
                 route_plan = Box::pin(prepare_authorized_proxy_routes(

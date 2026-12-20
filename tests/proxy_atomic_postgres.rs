@@ -1396,6 +1396,13 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
     let target_atom = atoms_a
         .first()
         .expect("the request must store one semantic atom");
+    // An uncommitted new atom is invisible to A's lookup, but its unique
+    // key blocks A's INSERT until we roll back the competing writer.
+    let mut blocker = inspection.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO semantic_atoms (tenant_id, content_hash, instance_hash, role, kind, content_json, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
@@ -1406,25 +1413,9 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
     .bind(&target_atom.kind)
     .bind(serde_json::to_string(&target_atom.content).unwrap())
     .bind(unix_millis())
-    .execute(&inspection)
+    .execute(&mut *blocker)
     .await
     .unwrap();
-
-    // Deleting the conflicting unique-key row without committing makes PostgreSQL's
-    // `INSERT .. ON CONFLICT DO NOTHING` wait for this transaction's outcome.
-    let mut blocker = inspection.begin().await.unwrap();
-    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *blocker)
-        .await
-        .unwrap();
-    let deleted =
-        sqlx::query("DELETE FROM semantic_atoms WHERE tenant_id = $1 AND content_hash = $2")
-            .bind(key.tenant_id.to_string())
-            .bind(&target_atom.content_hash)
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-    assert_eq!(deleted.rows_affected(), 1);
 
     let finish_a_database = database.clone();
     let finish_a_key = key.clone();
@@ -1726,8 +1717,6 @@ async fn postgres_proxy_conversation_content_wait_does_not_hold_session_lock() {
                     .unwrap();
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
             } else {
-                // The row-lock fixture deliberately pre-seeds legacy atoms.
-                // Their exact existing content must also survive archive.
                 stored
             };
             assert_eq!(restored, atom.content);

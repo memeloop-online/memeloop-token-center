@@ -4641,14 +4641,29 @@ async fn store_conversation_content_with_statement_error<
     observed_at: i64,
     mut stored_prefix: Option<&mut prefix_storage::PrefixPaths>,
 ) -> Result<(), ConversationContentError> {
+    // Archive rows are immutable and not concurrently deleted. Probe each
+    // table independently and keep ON CONFLICT for concurrent fills.
+    let reuse = transaction.as_mut().backend_name() == "PostgreSQL";
     let mut atoms = atoms.into_iter();
     loop {
-        let atom_batch: Vec<_> = atoms
+        let mut atom_batch: Vec<_> = atoms
             .by_ref()
             .take(CONVERSATION_INSERT_BATCH_BIND_LIMIT / SEMANTIC_ATOM_INSERT_BIND_COUNT)
             .collect();
         if atom_batch.is_empty() {
             break;
+        }
+        if reuse {
+            let hashes = atom_batch
+                .iter()
+                .map(|atom| atom.borrow().content_hash.as_str());
+            let existing = prefix_storage::existing_atoms(transaction, tenant_id, hashes).await?;
+            if !existing.is_empty() {
+                atom_batch.retain(|atom| !existing.contains(&atom.borrow().content_hash));
+            }
+            if atom_batch.is_empty() {
+                continue;
+            }
         }
         let statement = conversation_batch_insert_statement(
             "INSERT INTO semantic_atoms (tenant_id, content_hash, instance_hash, role, kind, content_json, created_at) VALUES ",
@@ -4678,16 +4693,40 @@ async fn store_conversation_content_with_statement_error<
         }
         query.execute(&mut **transaction).await?;
     }
-    for node_batch in
-        nodes.chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT)
+    let retain = stored_prefix.is_some();
+    for batch in nodes.chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT)
     {
+        let mut scratch = prefix_storage::PrefixPaths::default();
+        let paths = stored_prefix.as_deref_mut().unwrap_or(&mut scratch);
+        let hits = if reuse {
+            paths
+                .query_keys(
+                    transaction,
+                    tenant_id,
+                    batch.iter().map(|node| node.node_hash.as_str()),
+                )
+                .await?
+        } else {
+            0
+        };
+        let node_batch = batch
+            .iter()
+            .filter(|node| hits == 0 || !paths.contains_node(&node.node_hash));
+        let count = match hits {
+            0 => batch.len(),
+            n if n == batch.len() => 0,
+            _ => node_batch.clone().count(),
+        };
+        if count == 0 {
+            continue;
+        }
         let mut statement = conversation_batch_insert_statement(
             "INSERT INTO context_nodes (tenant_id, node_hash, parent_hash, atom_hash, depth, created_at) VALUES ",
-            node_batch.len(),
+            count,
             CONTEXT_NODE_INSERT_BIND_COUNT,
             " ON CONFLICT(tenant_id, node_hash) DO NOTHING",
         );
-        if stored_prefix.is_some() {
+        if retain {
             statement.push_str(" RETURNING node_hash, parent_hash, atom_hash, depth");
         }
         let mut query = sqlx::query(sqlx::AssertSqlSafe(statement));
@@ -4700,11 +4739,13 @@ async fn store_conversation_content_with_statement_error<
                 .bind(node.depth as i64)
                 .bind(observed_at);
         }
-        if let Some(prefix) = &mut stored_prefix {
-            prefix.extend_rows(query.fetch_all(&mut **transaction).await?)?;
-            prefix
-                .load_conflicts(transaction, tenant_id, node_batch)
-                .await?;
+        if retain {
+            let rows = query.fetch_all(&mut **transaction).await?;
+            let conflicts = rows.len() != count;
+            paths.extend_rows(rows)?;
+            if conflicts {
+                paths.load_conflicts(transaction, tenant_id, batch).await?;
+            }
         } else {
             query.execute(&mut **transaction).await?;
         }
