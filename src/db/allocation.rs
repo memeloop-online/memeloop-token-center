@@ -196,7 +196,8 @@ impl Database {
         let (account, generation) = selected;
         let mut tx = self.begin_write_transaction().await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
-            sqlx::query("SELECT set_config('lock_timeout','5ms',true),set_config('statement_timeout','20ms',true)")
+            // Contention needs a quick retry; normal work uses the connection's statement timeout.
+            sqlx::query("SET LOCAL lock_timeout = '5ms'")
                 .execute(&mut *tx)
                 .await?;
         }
