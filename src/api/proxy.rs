@@ -149,6 +149,37 @@ fn requires_strict_openai_chat_usage(
             == Some(true)
 }
 
+fn shared_candidate_upstream_model(candidates: &[AuthorizedUpstreamCandidate]) -> Option<String> {
+    let first = candidates.first()?;
+    candidates
+        .iter()
+        .all(|candidate| candidate.upstream_model == first.upstream_model)
+        .then(|| first.upstream_model.clone())
+}
+
+async fn load_model_price_for_admission(
+    database: &crate::db::Database,
+    model: &str,
+    currency: &str,
+    retain_checkout: bool,
+    diagnostic_context: proxy_diagnostics::Context,
+) -> Result<
+    (
+        crate::model::ModelPrice,
+        Option<crate::db::AdmissionConnection>,
+    ),
+    AppError,
+> {
+    let phase = proxy_diagnostics::Phase::new(diagnostic_context, "model_price_lookup");
+    let result = database
+        .model_price_for_admission(model, currency, retain_checkout)
+        .await;
+    if result.is_ok() {
+        phase.finish("completed", None, None);
+    }
+    result
+}
+
 struct AuthorizedProxyRoutes {
     // One request-owned metadata snapshot; never contains decrypted secrets.
     refreshed_candidates: Option<Vec<AuthorizedUpstreamCandidate>>,
@@ -1303,83 +1334,140 @@ async fn route_parsed_request(
     let request_json = std::sync::Arc::new(request_json);
     let mut strategy_candidates =
         crate::group_routing::candidate_snapshot_if_enabled(state, &candidates);
-    let request_context = ProxyRequestContext {
-        state,
-        key: &key,
-        model: &model,
-        protocol,
-        request_id,
-        request_json: &request_json,
-        request_memory: Some(&memory),
-        codex_multi_agent_v2_request,
-    };
+    // A shared upstream model makes this the request's only price read even
+    // before group selection. A stale refresh can still change the model; the
+    // final exact-key check below then falls back to a fresh lookup.
+    let source_backed = conversation_spool.is_some();
+    let shared_upstream_model =
+        shared_candidate_upstream_model(strategy_candidates.as_deref().unwrap_or(&candidates));
+    let prefetch_key = shared_upstream_model.clone();
+    let price_currency = key.currency.clone();
+    let price_database = state.db.clone();
+    let price_lookup = prefetch_key.clone().map(|model| {
+        Box::pin(async move {
+            load_model_price_for_admission(
+                &price_database,
+                &model,
+                &price_currency,
+                source_backed,
+                diagnostic_context,
+            )
+            .await
+        })
+    });
     let mut snapshot_refresh_used = false;
-    let mut route_plan = Box::pin(prepare_authorized_proxy_routes(
-        AuthorizedProxyRoutesInput {
-            request: request_context,
-            original_body_length: request_body_length,
-            candidates,
-            selection: route_selection,
-            snapshot_refresh_used: &mut snapshot_refresh_used,
-        },
-    ))
-    .await?;
-    if strategy_candidates.is_some()
-        && let Some(refreshed) = route_plan.refreshed_candidates.take()
-    {
-        strategy_candidates = Some(refreshed);
-    }
-    let primary = route_plan.primary_route();
-    // Freeze before reservation and archive work: later candidates/reloads may
-    // change account transport settings, never replenish the request budget.
-    let attempt_budget = routing::RequestAttemptBudget::from_primary(primary, request_id)?;
-    let route_preparation_recovery_wait_deadline =
-        attempt_budget.recovery_wait_deadline(state.config.upstream_health);
-    if let Some(mut candidates) = strategy_candidates {
-        let strategy =
-            proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
-        Box::pin(crate::group_routing::prepare(
-            state,
-            key.tenant_id,
-            selection_seed,
-            request_id,
-            route_preparation_recovery_wait_deadline,
-            &mut candidates,
-            conversation_hints.session_id.as_deref().map(|session| {
-                crate::db::allocation::AllocationSession {
+    let route_planning = Box::pin(async {
+        let mut route_plan = Box::pin(prepare_authorized_proxy_routes(
+            AuthorizedProxyRoutesInput {
+                request: ProxyRequestContext {
+                    state: &*state,
                     key: &key,
-                    session,
                     model: &model,
-                    protocol: protocol.name(),
-                }
-            }),
+                    protocol,
+                    request_id,
+                    request_json: &request_json,
+                    request_memory: Some(&memory),
+                    codex_multi_agent_v2_request,
+                },
+                original_body_length: request_body_length,
+                candidates,
+                selection: route_selection,
+                snapshot_refresh_used: &mut snapshot_refresh_used,
+            },
         ))
         .await?;
-        strategy.finish("completed", None, None);
-        if state.group_routing.is_some() {
-            // Release the previous plan before building its replacement.
-            drop(route_plan);
-            route_plan = Box::pin(prepare_authorized_proxy_routes(
-                AuthorizedProxyRoutesInput {
-                    request: ProxyRequestContext {
-                        state,
+        if strategy_candidates.is_some()
+            && let Some(refreshed) = route_plan.refreshed_candidates.take()
+        {
+            strategy_candidates = Some(refreshed);
+        }
+        let primary = route_plan.primary_route();
+        // Freeze before reservation and archive work: later candidates/reloads may
+        // change account transport settings, never replenish the request budget.
+        let attempt_budget = routing::RequestAttemptBudget::from_primary(primary, request_id)?;
+        let route_preparation_recovery_wait_deadline =
+            attempt_budget.recovery_wait_deadline(state.config.upstream_health);
+        if let Some(mut candidates) = strategy_candidates {
+            let strategy =
+                proxy_diagnostics::Phase::new(diagnostic_context, "group_routing_preparation");
+            Box::pin(crate::group_routing::prepare(
+                state,
+                key.tenant_id,
+                selection_seed,
+                request_id,
+                route_preparation_recovery_wait_deadline,
+                &mut candidates,
+                conversation_hints.session_id.as_deref().map(|session| {
+                    crate::db::allocation::AllocationSession {
                         key: &key,
+                        session,
                         model: &model,
-                        protocol,
-                        request_id,
-                        request_json: &request_json,
-                        request_memory: Some(&memory),
-                        codex_multi_agent_v2_request,
-                    },
-                    original_body_length: request_body_length,
-                    candidates,
-                    selection: route_selection,
-                    snapshot_refresh_used: &mut snapshot_refresh_used,
-                },
+                        protocol: protocol.name(),
+                    }
+                }),
             ))
             .await?;
+            strategy.finish("completed", None, None);
+            if state.group_routing.is_some() {
+                // Release the previous plan before building its replacement.
+                drop(route_plan);
+                route_plan = Box::pin(prepare_authorized_proxy_routes(
+                    AuthorizedProxyRoutesInput {
+                        request: ProxyRequestContext {
+                            state: &*state,
+                            key: &key,
+                            model: &model,
+                            protocol,
+                            request_id,
+                            request_json: &request_json,
+                            request_memory: Some(&memory),
+                            codex_multi_agent_v2_request,
+                        },
+                        original_body_length: request_body_length,
+                        candidates,
+                        selection: route_selection,
+                        snapshot_refresh_used: &mut snapshot_refresh_used,
+                    },
+                ))
+                .await?;
+            }
         }
-    }
+        Ok::<_, AppError>((route_plan, attempt_budget))
+    });
+    let (route_plan, attempt_budget, prefetched_price) = if let Some(price_lookup) = price_lookup {
+        match futures_util::future::select(route_planning, price_lookup).await {
+            futures_util::future::Either::Left((route_plan, price_lookup)) => {
+                let (route_plan, attempt_budget) = route_plan?;
+                let prefetched_price = if prefetch_key
+                    .as_ref()
+                    .is_some_and(|model| model == &route_plan.primary_route().upstream_model)
+                {
+                    Some(price_lookup.await.map(|(price, checkout)| {
+                        if route_plan.primary.is_codex() {
+                            drop(checkout);
+                            (price, None)
+                        } else {
+                            (price, checkout)
+                        }
+                    }))
+                } else {
+                    None
+                };
+                (route_plan, attempt_budget, prefetched_price)
+            }
+            futures_util::future::Either::Right((price, route_planning)) => {
+                let price = price.map(|(price, checkout)| {
+                    drop(checkout);
+                    (price, None)
+                });
+                let (route_plan, attempt_budget) = route_planning.await?;
+                (route_plan, attempt_budget, Some(price))
+            }
+        }
+    } else {
+        let (route_plan, attempt_budget) = route_planning.await?;
+        (route_plan, attempt_budget, None)
+    };
     let primary = route_plan.primary_route();
     let upstream_account_id = Some(primary.account_id);
     let model_route_id = Some(primary.route_id);
@@ -1417,17 +1505,26 @@ async fn route_parsed_request(
                 | Protocol::OpenAiAlphaSearch
                 | Protocol::AnthropicMessages
         );
-    let price_lookup = proxy_diagnostics::Phase::new(diagnostic_context, "model_price_lookup");
     // Capturing a missing source may wait for memory or storage. Only hand off
     // the price checkout when the next database operation is admission.
-    let source_backed = conversation_spool.is_some();
-    let (price, checkout) = Box::pin(state.db.model_price_for_admission(
-        &primary.upstream_model,
-        &key.currency,
-        source_backed,
-    ))
-    .await?;
-    price_lookup.finish("completed", None, None);
+    let prefetched_price = prefetched_price.filter(|_| {
+        prefetch_key
+            .as_ref()
+            .is_some_and(|model| model == &primary.upstream_model)
+    });
+    let (price, checkout) = match prefetched_price {
+        Some(price) => price?,
+        None => {
+            load_model_price_for_admission(
+                &state.db,
+                &primary.upstream_model,
+                &key.currency,
+                source_backed,
+                diagnostic_context,
+            )
+            .await?
+        }
+    };
     let input_token_ceiling = route_plan.input_token_ceiling;
     let output_token_ceiling = route_plan.output_token_ceiling;
     let output_token_limit = route_plan.output_token_limit;
