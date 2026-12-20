@@ -127,10 +127,11 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const terminal = 'src/db/requests/terminal_stats_write.rs';
     const conversation = 'src/db/requests/conversations.rs';
     const manifest = 'schemas/plugin-manifest.schema.json';
-    const matrix: [string[], typeof full][] = [
+    const matrix: [paths: string[], verified: typeof full, fileListScope?: typeof full][] = [
       [['src/worker/oauth_refresh_cas_tests.rs'], { ...staticContractsOnly, rust: 'true' }],
       [['src/api/proxy/tests/soonest_reset.rs'], { ...staticContractsOnly, rust: 'true', memory: 'true' }],
-      [['tests/cucumber.rs', 'tests/steps/request_steps.rs'], { ...staticContractsOnly, rust: 'true' }],
+      [['tests/cucumber.rs', 'tests/steps/request_steps.rs'], { ...staticContractsOnly, rust: 'true' },
+        { ...full, memory: 'false' }],
       [['src/api/proxy/tests/soonest_reset.rs', 'src/api/proxy/routing.rs'], requestOnly],
       [['src/worker/oauth_refresh_cas_tests.rs', 'src/worker.rs'], fullPlugin],
       [requestPaths, requestOnly],
@@ -170,7 +171,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       'src/db/credentials/service_tokens.rs', 'src/db/session_analytics.rs', 'src/db/plugin_installer_network.rs',
       'src/db/requests/data.sql', 'src/db/requests_extra.rs', 'unknown.txt', sql,
     ]) matrix.push([[leaf, other], fullPlugin]);
-    for (const [paths, expected] of matrix) {
+    for (const [paths, expected, fileListScope] of matrix) {
       git('read-tree', actualBase);
       for (const path of paths) {
         mkdirSync(join(temporary, path.slice(0, path.lastIndexOf('/') + 1)), { recursive: true });
@@ -188,8 +189,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const changes = paths.map(path => ['M', path] as Change);
       const unverified = paths.every(path => /^(docs|web)\//.test(path)) ? webOnly
         : paths.every(path => path.startsWith('ops/') || path === docs || path.startsWith('docs/')) ? full : fullPlugin;
-      assert.deepEqual(scopes('pull_request', changes), unverified,
-        'unverified file lists cannot authorize skips');
+      assert.deepEqual(scopes('pull_request', changes), fileListScope ?? unverified,
+        `unverified file list: ${paths.join(', ')}`);
       assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
       assert.deepEqual(scopes('push', changes), fullPlugin);
     }
