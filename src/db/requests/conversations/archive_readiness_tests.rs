@@ -6510,7 +6510,11 @@ async fn interrupted_request_prefix_contract(database_url: String) {
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert_eq!(observations_after, observations_before);
+    assert_eq!(
+        observations_after,
+        observations_before + 1,
+        "interrupted recovery publishes one observation, and the repeat is idempotent"
+    );
     assert_eq!(attempts_after, attempts_before + 1);
     let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
     assert!(snapshot["request_only_session_v1"].is_object());
