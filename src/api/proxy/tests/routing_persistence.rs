@@ -363,16 +363,23 @@ async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
         },
         None,
     );
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        guard.complete(UpstreamAttemptTerminal::Failed {
+    guard
+        .complete(UpstreamAttemptTerminal::Failed {
             kind: UpstreamFailureKind::RateLimited,
             reason: UpstreamHealthReason::RateLimited,
             failure_stage: "upstream_status",
-        }),
-    )
-    .await
-    .expect("mandatory quota fence must not wait for optional plugin observation");
+        })
+        .now_or_never()
+        .expect("quota response must return before diagnostic persistence");
+    fixture.state.routing_persistence.drain_for_test().await;
+    let diagnostics = fixture
+        .state
+        .db
+        .request_upstream_transport_diagnostics(request_id)
+        .await
+        .unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].failure_kind, "rate_limited");
     let failure: Option<String> = sqlx::query_scalar(
         "SELECT last_failure_kind FROM upstream_account_health WHERE upstream_account_id=$1",
     )
@@ -384,7 +391,6 @@ async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
         failure.is_none(),
         "a customer 429 is not an account health sample"
     );
-    fixture.state.routing_persistence.drain_for_test().await;
     pool.close().await;
 }
 

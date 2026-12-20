@@ -878,28 +878,13 @@ impl UpstreamAttemptGuard {
                     ..
                 }
             );
-        if mandatory {
-            // 持久化永远不允许阻塞请求通行。认证/限流这类必须落库的终态也只给一个
-            // 很小的有界预算；超时就放弃本次同步写入，交给后台队列与后续配额读取
-            // 重新收敛，而不是让请求排在连接池后面。
-            if tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                self.finish_delivery_recovery(),
-            )
-            .await
-            .is_err()
-            {
-                tracing::warn!(
-                    "delivery recovery persistence exceeded the request budget; continuing"
-                );
-            }
-        }
-        // 认证/限流终态的持久化一律交给后台队列，请求路径完全不等它。
-        // 落库晚几毫秒只影响熔断/配额收敛的速度，不应该反过来卡住请求本身。
+        // take_completion owns the delivery acknowledgement and preserves
+        // ordering without making the request wait for a database connection.
         if let Some(completion) = self.take_completion(terminal, !mandatory) {
             queue.submit(4096, async move {
-                let _ = tokio::time::timeout(ROUTING_WRITE_TIMEOUT, completion).await;
-                Ok(())
+                tokio::time::timeout(ROUTING_WRITE_TIMEOUT, completion)
+                    .await
+                    .map_err(|_| AppError::internal("routing_completion_timeout"))
             });
         }
     }
@@ -1031,20 +1016,6 @@ async fn record_terminal(record: UpstreamAttemptRecord, terminal: UpstreamAttemp
         observe_only,
         recovered_on_delivery,
     } = record;
-    use crate::plugin::routing::GroupRoutingOutcome;
-    let outcome = match terminal {
-        UpstreamAttemptTerminal::Succeeded => GroupRoutingOutcome::Success,
-        UpstreamAttemptTerminal::Inconclusive => GroupRoutingOutcome::Cancelled,
-        UpstreamAttemptTerminal::Failed {
-            kind: UpstreamFailureKind::RateLimited | UpstreamFailureKind::RateLimitedUntil { .. },
-            ..
-        } => GroupRoutingOutcome::HardQuota,
-        UpstreamAttemptTerminal::Failed {
-            kind: UpstreamFailureKind::Authentication,
-            ..
-        } => GroupRoutingOutcome::Authentication,
-        UpstreamAttemptTerminal::Failed { .. } => GroupRoutingOutcome::TransientFailure,
-    };
     let transient_health_scope = state.group_routing.as_ref().and_then(|snapshot| {
         snapshot
             .transient_health_scope(route_id, upstream_account_id, credential_generation)
@@ -1053,10 +1024,6 @@ async fn record_terminal(record: UpstreamAttemptRecord, terminal: UpstreamAttemp
     let _ = transient_health_scope;
     let signal: Option<crate::plugin::routing::GroupRoutingTransientSignal> = None;
     let directive: Option<crate::plugin::routing::GroupRoutingExecutionDirective> = None;
-    let mandatory_failure = matches!(
-        outcome,
-        GroupRoutingOutcome::HardQuota | GroupRoutingOutcome::Authentication
-    );
     let health = terminal_health_config(state.config.upstream_health, directive.as_ref(), terminal);
     if observe_only {
         // The customer already has its result. Keep the transport diagnostic.
@@ -1145,31 +1112,23 @@ async fn record_terminal(record: UpstreamAttemptRecord, terminal: UpstreamAttemp
             } else {
                 kind.as_str()
             };
-            let diagnostic_db = state.routing_persistence_db.clone();
-            let diagnostic_identity = gateway_identity.clone();
-            let diagnostic = async move {
-                diagnostic_db
-                    .record_upstream_transport_diagnostic(crate::db::UpstreamTransportDiagnostic {
-                        request_id,
-                        route_id,
-                        upstream_account_id,
-                        credential_generation,
-                        transport_revision,
-                        failure_kind: diagnostic_kind,
-                        failure_stage,
-                        gateway_pod: &diagnostic_identity.pod,
-                        gateway_node: diagnostic_identity.node.as_deref(),
-                        failure_domain: &diagnostic_identity.failure_domain,
-                    })
-                    .await
-            };
-            if mandatory_failure {
-                state.routing_persistence.submit(4096, async move {
-                    tokio::time::timeout(ROUTING_WRITE_TIMEOUT, diagnostic)
-                        .await
-                        .map_err(|_| AppError::internal("probe_site_1"))?
-                });
-            } else if let Err(error) = diagnostic.await {
+            // A nested submission can lose the diagnostic during queue drain.
+            if let Err(error) = state
+                .routing_persistence_db
+                .record_upstream_transport_diagnostic(crate::db::UpstreamTransportDiagnostic {
+                    request_id,
+                    route_id,
+                    upstream_account_id,
+                    credential_generation,
+                    transport_revision,
+                    failure_kind: diagnostic_kind,
+                    failure_stage,
+                    gateway_pod: &gateway_identity.pod,
+                    gateway_node: gateway_identity.node.as_deref(),
+                    failure_domain: &gateway_identity.failure_domain,
+                })
+                .await
+            {
                 state.routing_persistence.record_failure_gap();
                 tracing::warn!(%request_id, %upstream_account_id, error_category=error.diagnostic_category(), stage="transport_diagnostic_persist", "failed to persist upstream transport diagnostic");
             }
