@@ -8,6 +8,11 @@ const root = process.env.ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE || '/opt/runner-act
 const cached = join(root, 'tools', `${tool}.tar.gz`);
 const matches = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex') === sha;
 
+if (lstatSync(destination, { throwIfNoEntry: false })?.isFile() && matches(readFileSync(destination))) {
+  console.log(`Using restored archive for ${tool}`);
+  process.exit(0);
+}
+
 try {
   if (lstatSync(cached, { throwIfNoEntry: false })?.isFile()) {
     const bytes = readFileSync(cached);
@@ -23,5 +28,6 @@ try {
 // Crane uses the same-run artifact when the mounted archive is unavailable.
 if (!url) process.exit(1);
 execFileSync('curl', ['--fail', '--location', '--retry', '3', '--retry-all-errors',
-  '--max-time', '120', url, '--output', destination], { stdio: 'inherit' });
+  '--connect-timeout', '30', '--speed-limit', '1', '--speed-time', '120',
+  '--silent', '--show-error', url, '--output', destination], { stdio: 'inherit' });
 if (!matches(readFileSync(destination))) throw new Error(`Digest mismatch for ${tool}`);
