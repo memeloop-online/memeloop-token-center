@@ -213,8 +213,8 @@ async fn read_unknown_receipt(
     request_id: Uuid,
     active_owners: usize,
 ) -> Value {
-    let ((), receipt) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(
+    let (receipt, detail) = tokio::time::timeout(Duration::from_secs(3), async {
+        let ((), receipt) = tokio::join!(
             assert_unknown_request(fixture, request_id, active_owners),
             async {
                 loop {
@@ -231,7 +231,14 @@ async fn read_unknown_receipt(
                     tokio::time::sleep(OBSERVATION_INTERVAL).await;
                 }
             }
-        )
+        );
+        let detail = fixture
+            .state
+            .db
+            .request_archive_refs(fixture.key_id, request_id)
+            .await
+            .unwrap();
+        (receipt, detail)
     })
     .await
     .expect(
@@ -251,12 +258,6 @@ async fn read_unknown_receipt(
             .as_str()
             .is_some_and(|digest| !digest.is_empty())
     );
-    let detail = fixture
-        .state
-        .db
-        .request_archive_refs(fixture.key_id, request_id)
-        .await
-        .unwrap();
     let operational = detail.view.operational_terminal.as_ref().unwrap();
     assert_eq!(
         json!(detail.view.status_code),
