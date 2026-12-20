@@ -432,6 +432,116 @@ async fn postgres_gc_skips_a_locked_oldest_spool_and_cleans_the_next_one() {
 }
 
 #[tokio::test]
+async fn postgres_generation_174_gc_does_not_deadlock_with_gateway_owner() {
+    let Some(fixture) = PgFixture::new().await else {
+        return;
+    };
+    let request_id = fixture.id.request_id.to_string();
+    let tenant_id = fixture.id.tenant_id.to_string();
+    let reservation_id = fixture.id.reservation_id.to_string();
+    let locator = format!("gap://{request_id}/request");
+    sqlx::query(
+        "UPDATE response_archive_spool_budget SET cipher_bytes = $1, request_cipher_bytes = $1 WHERE singleton = 1",
+    )
+    .bind(SPOOL_OVERHEAD)
+    .execute(&fixture.db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO request_archive_spools (request_id, tenant_id, reservation_id, state, chunk_count, byte_count, cipher_bytes, next_attempt_at, created_at, updated_at, expires_at) VALUES ($1, $2, $3, 'capturing', 0, 0, $4, 0, 0, 0, 0)",
+    )
+    .bind(&request_id)
+    .bind(&tenant_id)
+    .bind(&reservation_id)
+    .bind(SPOOL_OVERHEAD)
+    .execute(&fixture.db.pool)
+    .await
+    .unwrap();
+
+    let mut cleanup_db = fixture.db.clone();
+    cleanup_db.deferred_operational_events_test = (true, false);
+    cleanup_db.schema_track = std::sync::Arc::new(std::sync::OnceLock::new());
+    cleanup_db
+        .schema_track
+        .set(crate::db::capability::SchemaTrack::StartedDuty { generation: 174 })
+        .unwrap();
+
+    // Match the gateway source writer: own the request record first, then
+    // upsert the request spool for the same identity.
+    let mut gateway = fixture.db.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT id FROM request_records WHERE id = $1 AND created_at = 1 FOR NO KEY UPDATE",
+    )
+    .bind(&request_id)
+    .fetch_one(&mut *gateway)
+    .await
+    .unwrap();
+    let cleanup = tokio::spawn(async move {
+        cleanup_db
+            .cleanup_response_archive_spools_for(1, Duration::from_secs(2))
+            .await
+    });
+
+    // Give the legacy generation-174 path time to take the spool lock and
+    // reach the started-duty source lock. A fixed path finishes immediately.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if cleanup.is_finished() {
+                break;
+            }
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock' AND query LIKE 'SELECT reservation_id,protocol,model,request_object,started_event_pending%'",
+            )
+            .bind(&fixture.schema)
+            .fetch_one(&fixture.admin)
+            .await
+            .unwrap();
+            if blocked != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let digest = "0".repeat(64);
+    let inserted = sqlx::query(
+        "INSERT INTO request_archive_spools (request_id, tenant_id, reservation_id, state, chunk_count, byte_count, cipher_bytes, attempts, next_attempt_at, created_at, updated_at, expires_at, cleaned_at, last_error_code, bound_locator, body_byte_count, body_blake3) VALUES ($1, $2, $3, $4, 0, 0, 0, 0, $5, $5, $5, $10, $5, $6, $7, $8, $9) ON CONFLICT(request_id) DO UPDATE SET state = excluded.state, bound_locator = excluded.bound_locator, last_error_code = excluded.last_error_code, updated_at = excluded.updated_at, body_byte_count = COALESCE(excluded.body_byte_count, request_archive_spools.body_byte_count), body_blake3 = COALESCE(excluded.body_blake3, request_archive_spools.body_blake3) WHERE request_archive_spools.tenant_id = excluded.tenant_id AND request_archive_spools.reservation_id = excluded.reservation_id AND request_archive_spools.cipher_bytes = 0 AND ((request_archive_spools.state = 'capturing' AND excluded.state IN ('bound', 'gap')) OR (request_archive_spools.state = 'gap' AND excluded.state = 'bound'))",
+    )
+    .bind(&request_id)
+    .bind(&tenant_id)
+    .bind(&reservation_id)
+    .bind("bound")
+    .bind(2_i64)
+    .bind(Option::<String>::None)
+    .bind(Some(locator))
+    .bind(Some(0_i64))
+    .bind(Some(digest))
+    .bind(i64::MAX)
+    .execute(&mut *gateway)
+    .await;
+    let gateway_result = match inserted {
+        Ok(_) => gateway.commit().await,
+        Err(error) => {
+            let _ = gateway.rollback().await;
+            Err(error)
+        }
+    };
+    let cleaned = tokio::time::timeout(Duration::from_secs(5), cleanup)
+        .await
+        .expect("cleanup must not wait on a deadlock")
+        .expect("cleanup task must finish")
+        .expect("cleanup must not receive PostgreSQL 40P01");
+
+    assert!(
+        gateway_result.is_ok(),
+        "gateway write failed: {gateway_result:?}"
+    );
+    assert_eq!(cleaned, 0);
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn postgres_cancelled_cleanup_caller_leaves_batch_owned_until_commit_finishes() {
     let Some(fixture) = PgFixture::new().await else {
         return;
