@@ -167,13 +167,13 @@ impl Database {
     }
 
     /// Called after the exporter has successfully appended these exact snapshots.
-    pub(super) async fn allocation_history_acknowledged(
+    pub(super) async fn allocation_history_acknowledged<'a>(
         &self,
         tx: &mut Transaction<'_, Any>,
-        snapshots: &[HistorySnapshot],
+        snapshots: impl IntoIterator<Item = &'a HistorySnapshot>,
     ) -> Result<(), AppError> {
         let compact = snapshots
-            .iter()
+            .into_iter()
             .filter_map(AllocationContribution::from_snapshot)
             .collect::<Vec<_>>();
         receipts(tx, &compact, super::unix_millis(), false).await

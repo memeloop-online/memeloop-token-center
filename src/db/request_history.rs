@@ -1208,15 +1208,23 @@ impl Database {
         &self,
         snapshots: &[HistorySnapshot],
     ) -> Result<usize, HistoryError> {
+        let snapshots = snapshots.iter().collect::<Vec<_>>();
+        self.history_acknowledge_refs(&snapshots).await
+    }
+
+    pub(crate) async fn history_acknowledge_refs(
+        &self,
+        snapshots: &[&HistorySnapshot],
+    ) -> Result<usize, HistoryError> {
         let mut transaction = self.pool.begin().await?;
         let mut acknowledged = Vec::new();
         for snapshot in snapshots {
             if acknowledgement::remove_delivery(&mut transaction, snapshot).await? {
-                acknowledged.push(snapshot.clone());
+                acknowledged.push(*snapshot);
             }
         }
-        acknowledgement::record_receipts(&mut transaction, &acknowledged).await?;
-        self.allocation_history_acknowledged(&mut transaction, &acknowledged)
+        acknowledgement::record_receipts(&mut transaction, acknowledged.iter().copied()).await?;
+        self.allocation_history_acknowledged(&mut transaction, acknowledged.iter().copied())
             .await?;
         transaction.commit().await?;
         Ok(acknowledged.len())

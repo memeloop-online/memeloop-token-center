@@ -2,9 +2,9 @@ use super::*;
 
 // Only the compact receipt is latest-only. Every revision still needs its
 // own delivery proof and participates in allocation accounting.
-pub(super) async fn record_receipts(
+pub(super) async fn record_receipts<'a>(
     tx: &mut Transaction<'_, Any>,
-    acknowledged: &[HistorySnapshot],
+    acknowledged: impl IntoIterator<Item = &'a HistorySnapshot>,
 ) -> Result<(), HistoryError> {
     let mut latest = std::collections::BTreeMap::new();
     for snapshot in acknowledged {
@@ -209,10 +209,8 @@ mod tests {
         assert!(remove_delivery(&mut tx, &snapshot).await.unwrap());
         assert!(!remove_delivery(&mut tx, &snapshot).await.unwrap());
 
-        record_receipts(&mut tx, &[snapshot.clone(), stale.clone()])
-            .await
-            .unwrap();
-        record_receipts(&mut tx, &[stale]).await.unwrap();
+        record_receipts(&mut tx, [&snapshot, &stale]).await.unwrap();
+        record_receipts(&mut tx, [&stale]).await.unwrap();
         let receipt = sqlx::query("SELECT head_revision,acknowledged_revision,acknowledged_hash FROM request_history_identities WHERE source=$1 AND request_id=$2")
             .bind(&id.source).bind(id.request_id.to_string()).fetch_one(&mut *tx).await.unwrap();
         assert_eq!(receipt.get::<i64, _>(0), snapshot.revision);
@@ -221,11 +219,7 @@ mod tests {
             receipt.get::<String, _>(2),
             crate::request_history::canonical_hash(&snapshot).unwrap()
         );
-        assert!(
-            record_receipts(&mut tx, &[snapshot.clone(), wrong])
-                .await
-                .is_err()
-        );
+        assert!(record_receipts(&mut tx, [&snapshot, &wrong]).await.is_err());
 
         // A correction with different content must survive a matching
         // immutable ACK, even if it reused the same journal revision.

@@ -8,6 +8,22 @@ use super::{
     HistorySnapshot, query::BoundQuery,
 };
 
+// JSONEachRow parses one HTTP request into its input block. On the single-core
+// Stage collector a 500-row request grows the snapshot column through the
+// 4 MiB allocation step and exhausts the 768 MiB query threshold while a merge
+// is running. Bound the encoded request instead of lowering ClickHouse limits.
+pub(super) const APPEND_BATCH_TARGET_BYTES: usize = 1024 * 1024;
+
+pub(super) struct AppendBatch {
+    pub(super) snapshot_indices: Vec<usize>,
+    pub(super) body: String,
+}
+
+pub(super) struct VerifiedSnapshot {
+    pub(super) snapshot: HistorySnapshot,
+    pub(super) hash: String,
+}
+
 // JSONEachRow may quote 64-bit integers. Parse only declared integer fields;
 // numeric-looking identities and snapshot strings must remain byte-for-byte intact.
 #[derive(Deserialize)]
@@ -245,12 +261,23 @@ impl ClickHouse {
     }
 
     pub async fn append(&self, snapshots: &[HistorySnapshot]) -> Result<(), HistoryError> {
-        if snapshots.is_empty() {
-            return Ok(());
+        for batch in Self::prepare_append(snapshots)? {
+            self.append_prepared(batch).await?;
         }
+        Ok(())
+    }
+
+    /// Encode and validate one complete page once, then split it into bounded
+    /// JSONEachRow requests. Validation covers the whole page before any write;
+    /// exact duplicate rows are sent once, while conflicts are still rejected.
+    pub(super) fn prepare_append(
+        snapshots: &[HistorySnapshot],
+    ) -> Result<Vec<AppendBatch>, HistoryError> {
+        let mut batches: Vec<AppendBatch> = Vec::new();
         let mut body = String::new();
+        let mut current_indices = Vec::new();
         let mut identities = std::collections::BTreeMap::new();
-        for snapshot in snapshots {
+        for (snapshot_index, snapshot) in snapshots.iter().enumerate() {
             if snapshot.revision <= 0 {
                 return Err(HistoryError::Invalid("durable revision is required"));
             }
@@ -259,15 +286,55 @@ impl ClickHouse {
                 snapshot.identity.request_id,
                 snapshot.revision,
             );
-            let hash = super::canonical_hash(snapshot)?;
-            if identities
-                .insert(identity, hash.clone())
-                .is_some_and(|prior| prior != hash)
-            {
-                return Err(HistoryError::Mismatch);
+            let row = snapshot.row()?;
+            let hash = row["snapshot_hash"]
+                .as_str()
+                .ok_or(HistoryError::Mismatch)?;
+            if let Some((prior, batch_index)) = identities.get(&identity) {
+                if prior != hash {
+                    return Err(HistoryError::Mismatch);
+                }
+                if *batch_index == batches.len() {
+                    current_indices.push(snapshot_index);
+                } else {
+                    batches[*batch_index].snapshot_indices.push(snapshot_index);
+                }
+                continue;
             }
-            body.push_str(&serde_json::to_string(&snapshot.row()?)?);
-            body.push('\n');
+            let mut line = serde_json::to_string(&row)?;
+            line.push('\n');
+            // A single oversized row remains its own request; smaller rows are
+            // packed up to the target so ClickHouse does not receive per-row parts.
+            if !body.is_empty() && body.len() + line.len() > APPEND_BATCH_TARGET_BYTES {
+                batches.push(AppendBatch {
+                    snapshot_indices: std::mem::take(&mut current_indices),
+                    body: std::mem::take(&mut body),
+                });
+            }
+            let batch_index = batches.len();
+            body.push_str(&line);
+            current_indices.push(snapshot_index);
+            identities.insert(identity, (hash.to_owned(), batch_index));
+        }
+        if !body.is_empty() {
+            batches.push(AppendBatch {
+                snapshot_indices: current_indices,
+                body,
+            });
+        }
+        Ok(batches)
+    }
+
+    pub(super) async fn append_prepared(
+        &self,
+        batch: AppendBatch,
+    ) -> Result<Vec<usize>, HistoryError> {
+        let AppendBatch {
+            snapshot_indices,
+            body,
+        } = batch;
+        if body.is_empty() {
+            return Ok(snapshot_indices);
         }
         let response = self
             .execute(
@@ -281,7 +348,7 @@ impl ClickHouse {
         if !response.iter().all(u8::is_ascii_whitespace) {
             return Err(HistoryError::Unavailable);
         }
-        Ok(())
+        Ok(snapshot_indices)
     }
 
     /// Maintenance proof lookup by the entire physical identity. Unlike public
@@ -306,18 +373,18 @@ impl ClickHouse {
         acknowledged_revision: i64,
         acknowledged_hash: &str,
     ) -> Result<Option<HistorySnapshot>, HistoryError> {
-        let snapshot = self
-            .baseline_snapshots(std::slice::from_ref(identity))
+        let stored = self
+            .baseline_verified_snapshots(std::slice::from_ref(identity))
             .await?
             .pop()
             .flatten();
-        let Some(snapshot) = snapshot else {
+        let Some(VerifiedSnapshot { snapshot, hash }) = stored else {
             return Ok(None);
         };
         if &snapshot.identity != identity
             || snapshot.revision != acknowledged_revision
             || snapshot.statistics.is_none()
-            || super::canonical_hash(&snapshot)? != acknowledged_hash
+            || hash.as_str() != acknowledged_hash
         {
             return Ok(None);
         }
@@ -329,6 +396,18 @@ impl ClickHouse {
         &self,
         identities: &[super::HistoryIdentity],
     ) -> Result<Vec<Option<HistorySnapshot>>, HistoryError> {
+        Ok(self
+            .baseline_verified_snapshots(identities)
+            .await?
+            .into_iter()
+            .map(|stored| stored.map(|stored| stored.snapshot))
+            .collect())
+    }
+
+    pub(super) async fn baseline_verified_snapshots(
+        &self,
+        identities: &[super::HistoryIdentity],
+    ) -> Result<Vec<Option<VerifiedSnapshot>>, HistoryError> {
         if identities.is_empty() {
             return Ok(Vec::new());
         }
@@ -383,7 +462,10 @@ impl ClickHouse {
             {
                 return Err(HistoryError::Mismatch);
             }
-            result[position] = Some(snapshot);
+            result[position] = Some(VerifiedSnapshot {
+                snapshot,
+                hash: row.snapshot_hash,
+            });
         }
         Ok(result)
     }

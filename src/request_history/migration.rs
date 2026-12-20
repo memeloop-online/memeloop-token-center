@@ -540,10 +540,10 @@ pub(super) async fn export_batch_scoped(
         page
     };
     let build_envelope_ms = phase.elapsed().as_millis() as u64;
-    let failure = |stage, error| ExportFailure {
+    let failure = |stage, acked, error| ExportFailure {
         stage,
         attempted: snapshots.len(),
-        acked: Some(0),
+        acked,
         source: snapshots.first().map(|row| row.identity.source.clone()),
         revision: snapshots.first().map(|row| row.revision),
         error,
@@ -554,30 +554,37 @@ pub(super) async fn export_batch_scoped(
     let lease = lease_database
         .history_delivery_lease(ceiling)
         .await
-        .map_err(|error| failure("lease_validate", error))?;
+        .map_err(|error| failure("lease_validate", Some(0), error))?;
     let lease_ms = phase.elapsed().as_millis() as u64;
-    let phase = std::time::Instant::now();
-    client
-        .append(&snapshots)
-        .await
-        .map_err(|error| failure("append", error))?;
-    let append_ms = phase.elapsed().as_millis() as u64;
-    let phase = std::time::Instant::now();
-    let acked = database
-        .history_acknowledge_count(&snapshots)
-        .await
-        .map_err(|error| {
-            let mut failure = failure("acknowledge", error);
-            failure.acked = None;
-            failure
-        })?;
-    let acknowledge_ms = phase.elapsed().as_millis() as u64;
+    let prepared = ClickHouse::prepare_append(&snapshots)
+        .map_err(|error| failure("append", Some(0), error))?;
+    let append_batches = prepared.len();
+    let mut append_ms = 0_u64;
+    let mut acknowledge_ms = 0_u64;
+    let mut acked = 0_usize;
+    for batch in prepared {
+        let phase = std::time::Instant::now();
+        let indices = client
+            .append_prepared(batch)
+            .await
+            .map_err(|error| failure("append", Some(acked), error))?;
+        append_ms += phase.elapsed().as_millis() as u64;
+        let phase = std::time::Instant::now();
+        let acknowledged = indices
+            .into_iter()
+            .map(|index| &snapshots[index])
+            .collect::<Vec<_>>();
+        acked += database
+            .history_acknowledge_refs(&acknowledged)
+            .await
+            .map_err(|error| failure("acknowledge", None, error))?;
+        acknowledge_ms += phase.elapsed().as_millis() as u64;
+    }
     if let Some(lease) = lease {
-        lease.rollback().await.map_err(|error| {
-            let mut failure = failure("lease_release", error.into());
-            failure.acked = Some(acked);
-            failure
-        })?;
+        lease
+            .rollback()
+            .await
+            .map_err(|error| failure("lease_release", Some(acked), error.into()))?;
     }
     if !snapshots.is_empty() {
         tracing::info!(
@@ -586,6 +593,7 @@ pub(super) async fn export_batch_scoped(
             selection_ms,
             lease_ms,
             build_envelope_ms,
+            append_batches,
             append_ms,
             acknowledge_ms,
             total_ms = started.elapsed().as_millis() as u64,
