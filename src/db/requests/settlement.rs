@@ -499,13 +499,22 @@ pub(crate) async fn lock_key_budget_state(
     now: i64,
 ) -> Result<(i64, i64), AppError> {
     let key_id = key_id.to_string();
-    let row = sqlx::query(
-        "UPDATE key_budget_state SET updated_at = $1 WHERE key_id = $2 RETURNING settled_lifetime_micros, reserved_micros",
-    )
+    let row = if tx.as_mut().backend_name() == "PostgreSQL" {
+        sqlx::query(
+            "SELECT settled_lifetime_micros, reserved_micros FROM key_budget_state WHERE key_id = $1 FOR NO KEY UPDATE",
+        )
+        .bind(&key_id)
+        .fetch_optional(&mut **tx)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE key_budget_state SET updated_at = $1 WHERE key_id = $2 RETURNING settled_lifetime_micros, reserved_micros",
+        )
         .bind(now)
         .bind(&key_id)
         .fetch_optional(&mut **tx)
-        .await?;
+        .await?
+    };
     // Key creation and the budget-rollup migration establish this row as one
     // invariant. Fail closed if it is absent. A speculative INSERT on every
     // request makes PostgreSQL wait on a concurrent updater merely to prove
@@ -803,6 +812,128 @@ async fn reserve_usage_contract_with_id_in_transaction(
             retry_after_seconds: Some(retry_after_until(now / 60_000 * 60_000 + 60_000, now)),
         });
     }
+    // The common admission path only needs the key lifetime counter and the
+    // account balance. PostgreSQL can reserve both and publish the private
+    // reservation row in one conditional statement, so there is no no-op key
+    // UPDATE or multi-round-trip lock hold between concurrent admissions.
+    if tx.as_mut().backend_name() == "PostgreSQL"
+        && rpm_limit.is_none()
+        && tpm_limit.is_none()
+        && key.policy.max_concurrency.is_none()
+        && key.policy.daily_budget.is_none()
+        && key.policy.weekly_budget.is_none()
+    {
+        let lifetime_budget_micros = key
+            .policy
+            .lifetime_budget
+            .as_deref()
+            .map(|budget| {
+                decimal_to_micros(Decimal::from_str_exact(budget).map_err(|_| {
+                    AppError::internal("settlement_reserve_usage_contract_with_id_in_transaction_1")
+                })?)
+            })
+            .transpose()?;
+        let status = sqlx::query(
+            r#"WITH key_updated AS (
+                 UPDATE key_budget_state
+                 SET reserved_micros = reserved_micros + $1, updated_at = $2
+                 WHERE key_id = $3
+                   AND (CAST($4 AS BIGINT) IS NULL
+                     OR CAST(settled_lifetime_micros AS NUMERIC)
+                       + CAST(reserved_micros AS NUMERIC) + $1 <= $4)
+                 RETURNING key_id
+               ), account_updated AS (
+                 UPDATE credit_accounts
+                 SET available_micros = available_micros - $1,
+                     reserved_micros = reserved_micros + $1,
+                     updated_at = $2
+                 WHERE id = $6 AND currency = $15 AND available_micros >= $1
+                   AND EXISTS (SELECT 1 FROM key_updated)
+                 RETURNING id
+               ), reservation_inserted AS (
+                 INSERT INTO usage_reservations (
+                     id, account_id, key_id, price_id, reserved_micros,
+                     reserved_tokens, reserved_units, billing_unit, micros_per_unit,
+                     rate_window_start, status, created_at, price_snapshot_json,
+                     enforcement_mode, tpm_window_applied
+                 )
+                 SELECT $5, $6, $3, $7, $1, $8, $9, $10, $11, $12,
+                        'reserved', $2, $13, $14, 0
+                 FROM account_updated
+                 RETURNING id
+               )
+               SELECT
+                 (SELECT COUNT(*) FROM key_updated) AS key_updated,
+                 (SELECT COUNT(*) FROM account_updated) AS account_updated,
+                 (SELECT COUNT(*) FROM reservation_inserted) AS reservation_inserted"#,
+        )
+        .bind(reserved_micros)
+        .bind(now)
+        .bind(key.key_id.to_string())
+        .bind(lifetime_budget_micros)
+        .bind(id.to_string())
+        .bind(key.account_id.to_string())
+        .bind(price_id.to_string())
+        .bind(reserved_tokens)
+        .bind(reserved_units)
+        .bind(billing_unit)
+        .bind(micros_per_unit)
+        .bind(window_start)
+        .bind(&price_snapshot_json)
+        .bind(key.policy.enforcement_mode.as_str())
+        .bind(&key.currency)
+        .fetch_one(&mut **tx)
+        .await?;
+        let key_updated: i64 = status.try_get("key_updated")?;
+        let account_updated: i64 = status.try_get("account_updated")?;
+        let reservation_inserted: i64 = status.try_get("reservation_inserted")?;
+        if key_updated == 0 {
+            let current = sqlx::query(
+                "SELECT settled_lifetime_micros, reserved_micros FROM key_budget_state WHERE key_id = $1",
+            )
+            .bind(key.key_id.to_string())
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(AppError::NotFound)?;
+            let settled: i64 = current.try_get("settled_lifetime_micros")?;
+            let active: i64 = current.try_get("reserved_micros")?;
+            if lifetime_budget_micros.is_some_and(|budget| {
+                i128::from(settled) + i128::from(active) + i128::from(reserved_micros)
+                    > i128::from(budget)
+            }) {
+                return Err(AppError::LimitExceeded {
+                    reason: LimitReason::LifetimeBudgetExhausted,
+                    retry_after_seconds: None,
+                });
+            }
+            return Err(AppError::internal(
+                "settlement_reserve_usage_simple_key_update",
+            ));
+        }
+        if account_updated == 0 {
+            return Err(AppError::LimitExceeded {
+                reason: LimitReason::BalanceExhausted,
+                retry_after_seconds: None,
+            });
+        }
+        if reservation_inserted != 1 {
+            return Err(AppError::internal(
+                "settlement_reserve_usage_simple_reservation_insert",
+            ));
+        }
+        return Ok(UsageReservation {
+            id,
+            account_id: key.account_id,
+            key_id: key.key_id,
+            enforcement_mode: key.policy.enforcement_mode,
+            reserved_micros,
+            input_micros_per_million,
+            output_micros_per_million,
+            price_tiers,
+            rate_window_start: window_start,
+            reserved_tokens,
+        });
+    }
     let (settled_lifetime_micros, active_reserved) =
         lock_key_budget_state(tx, key.key_id, now).await?;
 
@@ -927,31 +1058,64 @@ async fn reserve_usage_contract_with_id_in_transaction(
         }
     }
 
-    let balance_result = sqlx::query(
-        "UPDATE credit_accounts SET available_micros = available_micros - $1, reserved_micros = reserved_micros + $2, updated_at = $3 WHERE id = $4 AND currency = $5 AND available_micros >= $6",
-    )
-    .bind(reserved_micros)
-    .bind(reserved_micros)
-    .bind(now)
-    .bind(key.account_id.to_string())
-    .bind(&key.currency)
-    .bind(reserved_micros)
-    .execute(&mut **tx)
-    .await?;
-    if balance_result.rows_affected() == 0 {
-        return Err(AppError::LimitExceeded {
-            reason: LimitReason::BalanceExhausted,
-            retry_after_seconds: None,
-        });
+    if tx.as_mut().backend_name() == "PostgreSQL" {
+        // The key row is already locked above. Update both shared counters in
+        // one statement while preserving the key -> account lock order.
+        let updated = sqlx::query(
+            r#"WITH account_updated AS (
+                 UPDATE credit_accounts
+                 SET available_micros = available_micros - $1,
+                     reserved_micros = reserved_micros + $1,
+                     updated_at = $2
+                 WHERE id = $4 AND currency = $5 AND available_micros >= $1
+                 RETURNING id
+               )
+               UPDATE key_budget_state AS budget
+               SET reserved_micros = budget.reserved_micros + $1, updated_at = $2
+               FROM account_updated
+               WHERE budget.key_id = $3
+               RETURNING budget.key_id"#,
+        )
+        .bind(reserved_micros)
+        .bind(now)
+        .bind(key.key_id.to_string())
+        .bind(key.account_id.to_string())
+        .bind(&key.currency)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if updated.is_none() {
+            return Err(AppError::LimitExceeded {
+                reason: LimitReason::BalanceExhausted,
+                retry_after_seconds: None,
+            });
+        }
+    } else {
+        let balance_result = sqlx::query(
+            "UPDATE credit_accounts SET available_micros = available_micros - $1, reserved_micros = reserved_micros + $2, updated_at = $3 WHERE id = $4 AND currency = $5 AND available_micros >= $6",
+        )
+        .bind(reserved_micros)
+        .bind(reserved_micros)
+        .bind(now)
+        .bind(key.account_id.to_string())
+        .bind(&key.currency)
+        .bind(reserved_micros)
+        .execute(&mut **tx)
+        .await?;
+        if balance_result.rows_affected() == 0 {
+            return Err(AppError::LimitExceeded {
+                reason: LimitReason::BalanceExhausted,
+                retry_after_seconds: None,
+            });
+        }
+        sqlx::query(
+            "UPDATE key_budget_state SET reserved_micros = reserved_micros + $1, updated_at = $2 WHERE key_id = $3",
+        )
+        .bind(reserved_micros)
+        .bind(now)
+        .bind(key.key_id.to_string())
+        .execute(&mut **tx)
+        .await?;
     }
-    sqlx::query(
-        "UPDATE key_budget_state SET reserved_micros = reserved_micros + $1, updated_at = $2 WHERE key_id = $3",
-    )
-    .bind(reserved_micros)
-    .bind(now)
-    .bind(key.key_id.to_string())
-    .execute(&mut **tx)
-    .await?;
     sqlx::query(
         "INSERT INTO usage_reservations (id, account_id, key_id, price_id, reserved_micros, reserved_tokens, reserved_units, billing_unit, micros_per_unit, rate_window_start, status, created_at, price_snapshot_json, enforcement_mode, tpm_window_applied) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'reserved', $11, $12, $13, $14)",
     )
