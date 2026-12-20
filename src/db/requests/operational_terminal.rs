@@ -222,35 +222,102 @@ impl Database {
             {
                 return Err(conflict());
             }
-            if let Some(existing) = sqlx::query(
-            "SELECT receipt_id, operational_digest FROM proxy_operational_terminals WHERE request_id = $1",
-        )
+            let existing = sqlx::query(if self.can_drain_deferred_terminal_events() {
+                "SELECT receipt_id, operational_digest, status_code, error_code, stage, finished_event_pending FROM proxy_operational_terminals WHERE request_id = $1"
+            } else {
+                "SELECT receipt_id, operational_digest, status_code, error_code, stage, CAST(NULL AS BIGINT) AS finished_event_pending FROM proxy_operational_terminals WHERE request_id = $1"
+            })
         .bind(claim.request_id.to_string())
         .fetch_optional(&mut *tx)
-        .await?
-        {
-            if existing.try_get::<String, _>("receipt_id")? != receipt_id.to_string()
-                || existing.try_get::<String, _>("operational_digest")? != operational_digest
+        .await?;
+            if let Some(row) = existing.as_ref()
+                && row.try_get::<String, _>("receipt_id")? == receipt_id.to_string()
             {
-                return Err(conflict());
-            }
-            super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
-                &mut tx, &claim.request_id.to_string(), Some(created_at),
-            ).await?;
-        } else {
-            // Use the frozen contract, not a mutable request/candidate lookup,
-            // so recovery has identical attribution after financial completion.
-            let ids = match upstream_attribution {
-                ProxyRequestUpstreamAttribution::KeepSelected => (
-                    contract["upstream_account_id"].as_str().map(str::to_owned),
-                    contract["model_route_id"].as_str().map(str::to_owned),
-                ),
-                ProxyRequestUpstreamAttribution::LastDispatched(ids) => (
-                    ids.map(|pair| pair.0.to_string()),
-                    ids.map(|pair| pair.1.to_string()),
-                ),
-            };
-            sqlx::query(
+                if row.try_get::<String, _>("operational_digest")? != operational_digest {
+                    return Err(conflict());
+                }
+                super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
+                    &mut tx,
+                    &claim.request_id.to_string(),
+                    Some(created_at),
+                )
+                .await?;
+            } else {
+                // Use the frozen contract, not a mutable request/candidate lookup,
+                // so recovery has identical attribution after financial completion.
+                let ids = match upstream_attribution {
+                    ProxyRequestUpstreamAttribution::KeepSelected => (
+                        contract["upstream_account_id"].as_str().map(str::to_owned),
+                        contract["model_route_id"].as_str().map(str::to_owned),
+                    ),
+                    ProxyRequestUpstreamAttribution::LastDispatched(ids) => (
+                        ids.map(|pair| pair.0.to_string()),
+                        ids.map(|pair| pair.1.to_string()),
+                    ),
+                };
+                if let Some(row) = existing {
+                    // Expiry closes a connection, not the financial claim. Only
+                    // the subsequently applied receipt can supersede that marker.
+                    if require_expired
+                        || row.try_get::<i64, _>("status_code")? != 502
+                        || row.try_get::<Option<String>, _>("error_code")?.as_deref()
+                            != Some("gateway_owner_lost")
+                        || row.try_get::<Option<String>, _>("stage")?.as_deref()
+                            != Some("response_delivery")
+                        || terminal.error_code.as_deref() == Some("gateway_owner_lost")
+                    {
+                        return Err(conflict());
+                    }
+                    // Conflict is terminal for the journal. Retry while finance
+                    // or the immutable event for the old observation is pending.
+                    if authority.try_get::<String, _>("state")? == "pending"
+                        || row.try_get::<Option<i64>, _>("finished_event_pending")? == Some(1)
+                    {
+                        return Err(AppError::NotFound);
+                    }
+                    let updated = sqlx::query(
+                    "UPDATE proxy_operational_terminals AS o SET receipt_id=$1, operational_digest=$2,
+                     status_code=$3,error_code=$4,terminal_cause_code=$5,stage=$6,completed_at=$7,
+                     duration_ms=$8,first_output_ms=$9,generation_duration_ms=$10,response_object=$11,
+                     upstream_account_id=$12,model_route_id=$13,recorded_at=$14
+                     WHERE request_id=$15 AND request_created_at=$16 AND receipt_id=$17
+                     AND status_code=502 AND error_code='gateway_owner_lost' AND stage='response_delivery'
+                     AND EXISTS (SELECT 1 FROM pending_proxy_settlements p
+                       WHERE p.request_id=o.request_id AND p.tenant_id=o.tenant_id AND p.key_id=o.key_id
+                         AND p.account_id=o.account_id AND p.reservation_id=o.reservation_id
+                         AND p.owner_token=o.owner_token AND p.fence=o.fence AND p.contract_digest=o.contract_digest
+                         AND p.state='applied' AND p.receipt_id=$1 AND p.status_code=$3
+                         AND COALESCE(p.error_code,'')=COALESCE($4,'') AND p.response_object=$11)",
+                )
+                .bind(receipt_id.to_string()).bind(&operational_digest)
+                .bind(terminal.status_code).bind(&terminal.error_code).bind(&terminal.terminal_cause)
+                .bind(&terminal.stage).bind(terminal.completed_at).bind(terminal.duration_ms)
+                .bind(terminal.first_output_ms).bind(terminal.generation_duration_ms)
+                .bind(&terminal.response_object).bind(&ids.0).bind(&ids.1).bind(unix_millis())
+                .bind(claim.request_id.to_string()).bind(created_at).bind(row.try_get::<String, _>("receipt_id")?)
+                .execute(&mut *tx).await?;
+                    if updated.rows_affected() != 1 {
+                        return Err(conflict());
+                    }
+                    // Keep the account ACK. The ordinary projector replaces the
+                    // previous contribution and publishes the corrected result.
+                    sqlx::query(
+                    "UPDATE terminal_projection_outbox SET status_code=$1,error_code=$2,
+                     terminal_cause_code=$3,completed_at=$4,duration_ms=$5,response_object=$6,
+                     upstream_account_id=$7,model_route_id=$8,projected_at=NULL,statistics_outcome=NULL,
+                     lease_owner=NULL,lease_expires_at=NULL
+                     WHERE request_id=$9 AND created_at=$10 AND tenant_id=$11 AND key_id=$12
+                       AND reservation_id=$13 AND account_id=$14 AND status_code=502
+                       AND error_code='gateway_owner_lost' AND COALESCE(statistics_outcome,'') <> 'pruned'",
+                )
+                .bind(terminal.status_code).bind(terminal.error_code.as_deref().unwrap_or(""))
+                .bind(&terminal.terminal_cause).bind(terminal.completed_at).bind(terminal.duration_ms)
+                .bind(&terminal.response_object).bind(ids.0.unwrap_or_default()).bind(ids.1.unwrap_or_default())
+                .bind(claim.request_id.to_string()).bind(created_at).bind(claim.tenant_id.to_string())
+                .bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string()).bind(claim.account_id.to_string())
+                .execute(&mut *tx).await?;
+                } else {
+                    sqlx::query(
                 "INSERT INTO proxy_operational_terminals (request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,receipt_id,operational_digest,status_code,error_code,terminal_cause_code,stage,completed_at,duration_ms,first_output_ms,generation_duration_ms,response_object,upstream_account_id,model_route_id,recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)",
             )
             .bind(claim.request_id.to_string())
@@ -278,56 +345,84 @@ impl Database {
             .bind(unix_millis())
             .execute(&mut *tx)
             .await?;
-            // Publish the execution receipt atomically, independently of archive
-            // permits and financial fields. Legacy storage requires numeric
-            // placeholders; the shared read model emits unknown usage until the
-            // authoritative financial source is complete.
-        super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
+                    // Publish the execution receipt atomically, independently of archive
+                    // permits and financial fields. Legacy storage requires numeric
+                    // placeholders; the shared read model emits unknown usage until the
+                    // authoritative financial source is complete.
+                    super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
             &mut tx,
             &claim.request_id.to_string(),
             Some(created_at),
         )
         .await?;
-            let draft_cursor = crate::db::RequestEventCursor { event_id: Uuid::nil().to_string(), event_at: terminal.completed_at };
-            let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut tx, &claim.request_id.to_string(), !self.legacy163_mode()?).await?;
-            let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST($3 AS BIGINT) AS status_code, CAST($4 AS BIGINT) AS duration_ms, CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(0 AS BIGINT) AS cost_micros, CAST($5 AS TEXT) AS error_code FROM request_records WHERE id = $6 AND created_at = $7 AND created_at = {created_at} AND tenant_id = $8 AND key_id = $9"#)))
+                    let draft_cursor = crate::db::RequestEventCursor {
+                        event_id: Uuid::nil().to_string(),
+                        event_at: terminal.completed_at,
+                    };
+                    let pending_started = super::lifecycle::prepare_pending_started_in_transaction(
+                        &mut tx,
+                        &claim.request_id.to_string(),
+                        !self.legacy163_mode()?,
+                    )
+                    .await?;
+                    let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST($3 AS BIGINT) AS status_code, CAST($4 AS BIGINT) AS duration_ms, CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(0 AS BIGINT) AS cost_micros, CAST($5 AS TEXT) AS error_code FROM request_records WHERE id = $6 AND created_at = $7 AND created_at = {created_at} AND tenant_id = $8 AND key_id = $9"#)))
                 .persistent(false)
                 .bind(&draft_cursor.event_id).bind(draft_cursor.event_at).bind(terminal.status_code)
                 .bind(terminal.duration_ms).bind(&terminal.error_code)
                 .bind(claim.request_id.to_string()).bind(created_at)
                 .bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
                 .fetch_optional(&mut *tx).await?;
-            let prepared = match draft_row.as_ref() {
-                Some(row) => Some(crate::db::history_immutable_outbox::EventDraft::from_row(row)?.prepare(&mut tx).await?),
-                None => None,
-            };
-            if self.defer_terminal_events_for_request(&mut tx, &claim.request_id.to_string()).await? {
-                let finished = prepared.ok_or_else(conflict)?;
-                let envelope = crate::db::history_immutable_outbox::FrozenOperationalEvents::freeze(
-                    &mut tx, pending_started, finished,
-                )
-                .await?;
-                // The exact owner row already serializes with ordinary request
-                // settlement. The locator also fences archive acceptance.
-                if self.should_defer_archive_events() && matches!(self.backend, DatabaseBackend::PostgreSql) {
-                    sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE")
+                    let prepared = match draft_row.as_ref() {
+                        Some(row) => Some(
+                            crate::db::history_immutable_outbox::EventDraft::from_row(row)?
+                                .prepare(&mut tx)
+                                .await?,
+                        ),
+                        None => None,
+                    };
+                    if self
+                        .defer_terminal_events_for_request(&mut tx, &claim.request_id.to_string())
+                        .await?
+                    {
+                        let finished = prepared.ok_or_else(conflict)?;
+                        let envelope =
+                            crate::db::history_immutable_outbox::FrozenOperationalEvents::freeze(
+                                &mut tx,
+                                pending_started,
+                                finished,
+                            )
+                            .await?;
+                        // The exact owner row already serializes with ordinary request
+                        // settlement. The locator also fences archive acceptance.
+                        if self.should_defer_archive_events()
+                            && matches!(self.backend, DatabaseBackend::PostgreSql)
+                        {
+                            sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE")
                         .bind(claim.request_id.to_string()).bind(created_at)
                         .bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
                         .fetch_one(&mut *tx).await?;
-                }
-                let queued = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=1, finished_event_envelope_json=$1 WHERE request_id=$2 AND receipt_id=$3 AND finished_event_pending IS NULL")
+                        }
+                        let queued = sqlx::query("UPDATE proxy_operational_terminals SET finished_event_pending=1, finished_event_envelope_json=$1 WHERE request_id=$2 AND receipt_id=$3 AND finished_event_pending IS NULL")
                     .bind(envelope)
                     .bind(claim.request_id.to_string())
                     .bind(receipt_id.to_string())
                     .execute(&mut *tx)
                     .await?;
-                if queued.rows_affected() != 1 {
-                    return Err(conflict());
+                        if queued.rows_affected() != 1 {
+                            return Err(conflict());
+                        }
+                    } else {
+                        crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
+                            &mut tx,
+                            pending_started,
+                            prepared,
+                            terminal.completed_at,
+                            terminal.completed_at,
+                        )
+                        .await?;
+                    }
                 }
-            } else {
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(&mut tx, pending_started, prepared, terminal.completed_at, terminal.completed_at).await?;
             }
-        }
             tx.commit().await?;
             Ok(PendingProxyOperationalTerminalAck {
                 request_id: claim.request_id,

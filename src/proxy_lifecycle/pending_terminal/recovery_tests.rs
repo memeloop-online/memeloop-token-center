@@ -8,7 +8,6 @@ struct Fixture {
     directory: tempfile::TempDir,
     database: Database,
     archive: crate::archive::ArchiveStore,
-    key: AuthenticatedKey,
     reservation: UsageReservation,
     claim: crate::db::PendingProxySettlementClaim,
 }
@@ -79,7 +78,6 @@ impl Fixture {
             directory,
             database,
             archive: crate::archive::ArchiveStore::memory_for_test(),
-            key,
             reservation,
             claim,
         }
@@ -216,79 +214,6 @@ fn provider_usage() -> TokenUsage {
         output_tokens: 7,
         ..TokenUsage::default()
     }
-}
-
-#[tokio::test]
-async fn late_conversation_receipt_after_settlement_only_restores_the_missing_task() {
-    let fixture = Fixture::new().await;
-    let mut snapshot = fixture.snapshot(
-        200,
-        None,
-        None,
-        crate::model::RequestUsageBasis::ProviderReported,
-        provider_usage(),
-        false,
-    );
-    snapshot.conversation_state = ConversationState::Pending;
-    snapshot.conversation = Some(OwnedConversation::capture_owned(
-        &fixture.key,
-        serde_json::json!({}),
-        &crate::conversation::ConversationHints {
-            session_id: Some("late-session".into()),
-            ..Default::default()
-        },
-        None,
-        None,
-    ));
-    fixture.record_operational(&snapshot).await;
-    fixture
-        .database
-        .finish_pending_proxy_settlement(
-            &fixture.claim,
-            snapshot.receipt_id,
-            crate::db::PendingProxySettlementEvidence::ProviderReported,
-            snapshot.terminal().unwrap(),
-            snapshot.attribution(),
-        )
-        .await
-        .unwrap();
-    let before = fixture.financial().await;
-    let journal = Journal::with_archive(
-        fixture.directory.path().join(CURRENT_NAMESPACE),
-        fixture.database.clone(),
-        fixture.archive.clone(),
-    );
-    journal.stop_for_test().await;
-    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
-    for expected in [0, 1, 0] {
-        if expected == 1 {
-            fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
-        }
-        assert_eq!(
-            journal
-                .recover_applied_conversations_page(&fixture.database, 2, &mut scan)
-                .await
-                .unwrap(),
-            expected
-        );
-    }
-    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
-    let hints: String = sqlx::query_scalar(
-        "SELECT hints_json FROM conversation_projection_outbox WHERE request_id=$1",
-    )
-    .bind(fixture.claim.request_id.to_string())
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(
-        serde_json::from_str::<crate::conversation::ConversationHints>(&hints)
-            .unwrap()
-            .session_id
-            .as_deref(),
-        Some("late-session")
-    );
-    assert_eq!(fixture.financial().await, before);
 }
 
 #[tokio::test]

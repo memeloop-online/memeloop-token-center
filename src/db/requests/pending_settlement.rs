@@ -413,49 +413,6 @@ impl Database {
                 .await?
             }
         };
-        Self::recovery_page(rows, limit, scan)
-    }
-
-    /// Settlement and conversation publication have independent acknowledgements.
-    /// Page the applied index before checking for missing work, so a healthy
-    /// backlog cannot turn one recovery tick into an unbounded anti-join.
-    pub(crate) async fn applied_conversation_recovery_page(
-        &self,
-        limit: i64,
-        scan: &mut PendingProxySettlementRecoveryScan,
-    ) -> Result<PendingProxySettlementRecoveryPage, AppError> {
-        let limit = limit.clamp(1, 1_000);
-        let (before, id) = scan.after.clone().unwrap_or((i64::MAX, String::new()));
-        let rows = sqlx::query(
-            "SELECT p.*, o.receipt_id AS recovery_receipt_id,
-                    o.operational_digest AS recovery_operational_digest
-             FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,
-                          owner_token,fence,contract_digest,contract_json,unknown_reason,receipt_id
-                   FROM pending_proxy_settlements
-                   WHERE state='applied' AND (updated_at,request_id) < ($1,$2)
-                   ORDER BY updated_at DESC,request_id DESC LIMIT $3) p
-             LEFT JOIN proxy_operational_terminals o
-               ON o.request_id=p.request_id AND o.receipt_id=p.receipt_id
-              AND o.tenant_id=p.tenant_id AND o.key_id=p.key_id AND o.account_id=p.account_id
-              AND o.reservation_id=p.reservation_id AND o.owner_token=p.owner_token
-              AND o.fence=p.fence AND o.contract_digest=p.contract_digest
-              AND NOT EXISTS (SELECT 1 FROM conversation_projection_outbox c WHERE c.request_id=p.request_id)
-              AND NOT EXISTS (SELECT 1 FROM conversation_observations a WHERE a.request_id=p.request_id)
-             ORDER BY p.updated_at DESC,p.request_id DESC",
-        )
-        .bind(before)
-        .bind(id)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Self::recovery_page(rows, limit, scan)
-    }
-
-    fn recovery_page(
-        rows: Vec<sqlx::any::AnyRow>,
-        limit: i64,
-        scan: &mut PendingProxySettlementRecoveryScan,
-    ) -> Result<PendingProxySettlementRecoveryPage, AppError> {
         let scanned = rows.len() as u64;
         let complete = rows.len() < limit as usize;
         let mut candidates = Vec::with_capacity(rows.len());
