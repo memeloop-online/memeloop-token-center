@@ -18,6 +18,9 @@ use crate::{
     model::{AuthenticatedKey, TokenUsage, UsageReservation},
 };
 
+#[cfg(test)]
+mod recovery_tests;
+
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const RECOVERY_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const RECOVERY_MAX_INTERVAL: Duration = Duration::from_secs(300);
@@ -36,6 +39,19 @@ fn confirmed_not_executed(input: &FinishProxyRequest<'_>, transport_not_delivere
         && input.usage == TokenUsage::default()
         && input.usage_basis == Some(RequestUsageBasis::NotObserved)
         && (400..=599).contains(&input.status_code)
+}
+
+fn pending_settlement_evidence(
+    input: &FinishProxyRequest<'_>,
+    transport_not_delivered: bool,
+) -> Option<crate::db::PendingProxySettlementEvidence> {
+    if input.usage_basis == Some(crate::model::RequestUsageBasis::ProviderReported) {
+        Some(crate::db::PendingProxySettlementEvidence::ProviderReported)
+    } else if confirmed_not_executed(input, transport_not_delivered) {
+        Some(crate::db::PendingProxySettlementEvidence::ConfirmedNotExecuted)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -341,6 +357,19 @@ impl Snapshot {
         Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 
+    fn operational_fields_match(&self) -> bool {
+        let Some(terminal) = self.operational_terminal.as_ref() else {
+            return false;
+        };
+        self.status_code == terminal.status_code
+            && self.error_code == terminal.error_code
+            && self.terminal_cause == terminal.terminal_cause
+            && self.duration_ms == terminal.duration_ms
+            && self.first_output_ms == terminal.first_output_ms
+            && self.generation_duration_ms == terminal.generation_duration_ms
+            && self.response_object == terminal.response_object
+    }
+
     fn terminal(&self) -> Result<FinishProxyRequest<'_>, crate::error::AppError> {
         use crate::model::RequestTerminalCause::*;
         let terminal_cause = self
@@ -512,6 +541,22 @@ pub(crate) struct Journal {
     preparation_gate: Arc<tokio::sync::Semaphore>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingProxySettlementRecoveryReport {
+    pub scanned: u64,
+    pub settled: u64,
+    pub awaiting_evidence: u64,
+    pub missing_receipt: u64,
+    pub incompatible_receipt: u64,
+    pub deferred: u64,
+}
+
+enum RecoveryReceipt {
+    Missing,
+    Incompatible,
+    Ready(Box<Snapshot>),
+}
+
 struct ClaimState {
     claim: crate::db::PendingProxySettlementClaim,
     body_backup: bool,
@@ -526,6 +571,58 @@ enum Work {
     Unknown(Uuid),
     Preparation(Uuid),
     Publication(Uuid),
+}
+
+fn recovery_snapshot_matches(
+    snapshot: &Snapshot,
+    candidate: &crate::db::PendingProxySettlementRecovery,
+) -> bool {
+    snapshot.receipt_id == candidate.receipt_id
+        && snapshot.request_id == candidate.claim.request_id
+        && snapshot.tenant_id == candidate.claim.tenant_id
+        && snapshot.claim.as_ref() == Some(&candidate.claim)
+        && snapshot.operational_fields_match()
+        && snapshot.terminal().is_ok()
+        && snapshot.operational_digest().ok().as_deref()
+            == Some(candidate.operational_digest.as_str())
+}
+
+fn verified_recovery_snapshot(
+    sources: Vec<Vec<u8>>,
+    candidate: &crate::db::PendingProxySettlementRecovery,
+) -> RecoveryReceipt {
+    if sources.is_empty() {
+        return RecoveryReceipt::Missing;
+    }
+    let mut selected = None;
+    let mut selected_value = None;
+    for bytes in sources {
+        let Ok(mut snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
+            continue;
+        };
+        if !recovery_snapshot_matches(&snapshot, candidate) {
+            continue;
+        }
+        // The database says this settlement is still pending. A receipt-local
+        // ACK is historical bookkeeping and must never suppress the guarded
+        // financial transaction.
+        snapshot.financial_ack = None;
+        let Ok(value) = serde_json::to_value(&snapshot) else {
+            return RecoveryReceipt::Incompatible;
+        };
+        if let Some(existing) = &selected_value {
+            if existing != &value {
+                return RecoveryReceipt::Incompatible;
+            }
+        } else {
+            selected = Some(snapshot);
+            selected_value = Some(value);
+        }
+    }
+    match selected {
+        Some(snapshot) => RecoveryReceipt::Ready(Box::new(snapshot)),
+        None => RecoveryReceipt::Incompatible,
+    }
 }
 
 impl Journal {
@@ -1830,6 +1927,123 @@ impl Journal {
         completed && financial_applied
     }
 
+    async fn recovery_receipt_sources(
+        &self,
+        receipt_id: Uuid,
+        archive_namespaces: Option<&[String]>,
+    ) -> Result<Vec<Vec<u8>>, crate::error::AppError> {
+        if let (Some(archive), Some(namespaces)) = (&self.archive, archive_namespaces) {
+            let mut sources = Vec::new();
+            for namespace in namespaces {
+                if let Some((_, bytes)) = archive.terminal_receipt_at(namespace, receipt_id).await?
+                {
+                    sources.push(bytes.to_vec());
+                }
+            }
+            if !sources.is_empty() {
+                return Ok(sources);
+            }
+        }
+        match tokio::fs::read(self.directory.join(format!("{receipt_id}.json"))).await {
+            Ok(bytes) => Ok(vec![bytes]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => {
+                tracing::error!(%receipt_id, io_error_kind = ?error.kind(), "pending terminal receipt cannot be read; recovery deferred");
+                Err(crate::error::AppError::storage(
+                    "terminal_receipt_read_failed",
+                ))
+            }
+        }
+    }
+
+    async fn annotate_recovery_unknown(
+        &self,
+        database: &Database,
+        candidate: &crate::db::PendingProxySettlementRecovery,
+    ) {
+        if candidate.unknown_reason.is_some() {
+            return;
+        }
+        if let Err(error) = database
+            .mark_pending_proxy_settlement_unknown(&candidate.claim)
+            .await
+        {
+            tracing::error!(request_id = %candidate.claim.request_id, receipt_id = %candidate.receipt_id,
+                error_category = error.diagnostic_category(), "pending terminal receipt is unavailable or conflicts; unknown annotation deferred");
+        }
+    }
+
+    /// Recover terminal settlements from durable database authority instead of
+    /// discovering receipts only by a process-local directory or namespace.
+    /// The cursor advances after at most `limit` pending rows and remains
+    /// stable while rows are marked unknown.
+    pub(crate) async fn recover_pending_proxy_settlements_page(
+        &self,
+        database: &Database,
+        limit: i64,
+        scan: &mut crate::db::PendingProxySettlementRecoveryScan,
+    ) -> Result<PendingProxySettlementRecoveryReport, crate::error::AppError> {
+        let page = database
+            .pending_proxy_settlement_operational_recovery_page(limit, scan)
+            .await?;
+        let mut report = PendingProxySettlementRecoveryReport {
+            scanned: page.scanned,
+            ..Default::default()
+        };
+        let archive_namespaces = match (&self.archive, page.candidates.is_empty()) {
+            (Some(archive), false) => match archive
+                .terminal_receipt_namespaces(self.receipt_namespace())
+                .await
+            {
+                Ok(namespaces) => Some(namespaces),
+                Err(_) => {
+                    report.deferred += page.candidates.len() as u64;
+                    return Ok(report);
+                }
+            },
+            _ => None,
+        };
+        for candidate in page.candidates {
+            let sources = match self
+                .recovery_receipt_sources(candidate.receipt_id, archive_namespaces.as_deref())
+                .await
+            {
+                Ok(sources) => sources,
+                Err(_) => {
+                    report.deferred += 1;
+                    continue;
+                }
+            };
+            match verified_recovery_snapshot(sources, &candidate) {
+                RecoveryReceipt::Missing => {
+                    report.missing_receipt += 1;
+                    self.annotate_recovery_unknown(database, &candidate).await;
+                }
+                RecoveryReceipt::Incompatible => {
+                    report.incompatible_receipt += 1;
+                    self.annotate_recovery_unknown(database, &candidate).await;
+                }
+                RecoveryReceipt::Ready(snapshot) => {
+                    let authoritative_evidence = snapshot
+                        .terminal()
+                        .ok()
+                        .and_then(|input| {
+                            pending_settlement_evidence(&input, snapshot.transport_not_delivered)
+                        })
+                        .is_some();
+                    if self.recover_one(database, *snapshot).await {
+                        report.settled += 1;
+                    } else if authoritative_evidence {
+                        report.deferred += 1;
+                    } else {
+                        report.awaiting_evidence += 1;
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
     async fn attempt(
         &self,
         database: Database,
@@ -1850,21 +2064,8 @@ impl Journal {
             let result = match snapshot.terminal() {
                 Ok(input) => {
                     if let Some(claim) = snapshot.claim.as_ref() {
-                        let evidence = match input.usage_basis {
-                            Some(crate::model::RequestUsageBasis::ProviderReported) => {
-                                Some(crate::db::PendingProxySettlementEvidence::ProviderReported)
-                            }
-                            _ if confirmed_not_executed(
-                                &input,
-                                snapshot.transport_not_delivered,
-                            ) =>
-                            {
-                                Some(
-                                    crate::db::PendingProxySettlementEvidence::ConfirmedNotExecuted,
-                                )
-                            }
-                            _ => None,
-                        };
+                        let evidence =
+                            pending_settlement_evidence(&input, snapshot.transport_not_delivered);
                         if let Some(evidence) = evidence {
                             database
                                 .finish_pending_proxy_settlement(
@@ -2102,24 +2303,30 @@ impl Journal {
                 false
             };
         if removed {
-            if let Some(archive) = &self.archive
-                && archive
-                    .delete(&self.receipt_location(receipt_id))
-                    .await
-                    .is_err()
-            {
-                // Keep the already acknowledged receipt for safe idempotent retry.
-                if let Some(entry) = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&receipt_id)
-                {
-                    entry.running = false;
-                    entry.applied = true;
-                    entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
+            if let Some(archive) = &self.archive {
+                let location = self.receipt_location(receipt_id);
+                // Recovery may have found this exact receipt in an older
+                // database-URL namespace. Its absence from the current one is
+                // already retired and must not pin acknowledged work forever.
+                let removed_or_absent = match archive.source_object_exists(&location).await {
+                    Ok(true) => archive.delete(&location).await.is_ok(),
+                    Ok(false) => true,
+                    Err(_) => false,
+                };
+                if !removed_or_absent {
+                    // Keep the already acknowledged receipt for safe idempotent retry.
+                    if let Some(entry) = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&receipt_id)
+                    {
+                        entry.running = false;
+                        entry.applied = true;
+                        entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
+                    }
+                    return applied;
                 }
-                return applied;
             }
             let _ = tokio::fs::remove_file(self.directory.join(format!("{receipt_id}.json"))).await;
         }
