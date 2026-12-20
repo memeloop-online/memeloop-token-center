@@ -49,6 +49,12 @@ pub(crate) struct PendingProxySettlementRecoveryScan {
     upper: Option<i64>,
 }
 
+impl PendingProxySettlementRecoveryScan {
+    pub(crate) fn has_more(&self) -> bool {
+        self.after.is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PendingProxySettlementRecovery {
     pub(crate) claim: PendingProxySettlementClaim,
