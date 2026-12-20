@@ -729,9 +729,8 @@ Then('上游短期签名只保存在受保护引用中且不出现在公开响�
   assert.ok(!JSON.stringify(detail).includes(canary), 'provider canary leaked through self-service generation detail');
 
   const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
-  const persistenceResponse = await fetch(`http://127.0.0.1:${mockPort}/__e2e/never-persist-state`, {
-    signal: AbortSignal.timeout(1_000),
-  });
+  // The fixture scans the database and archive tree within the Cucumber step deadline.
+  const persistenceResponse = await fetch(`http://127.0.0.1:${mockPort}/__e2e/never-persist-state`);
   assert.equal(persistenceResponse.status, 200);
   const persistence = await persistenceResponse.json() as {
     database: boolean; archive: boolean;
