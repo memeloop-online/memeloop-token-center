@@ -12,6 +12,7 @@ use super::{Database, request_connection::RequestConnection};
 pub(super) struct ReadSlot<V> {
     sender: watch::Sender<V>,
     accepting: bool,
+    next: Option<watch::Sender<V>>,
 }
 
 #[cfg(test)]
@@ -63,7 +64,14 @@ impl<K: Eq + Hash, V> ReadSender<K, V> {
 
 impl<K: Eq + Hash, V> Drop for ReadSender<K, V> {
     fn drop(&mut self) {
-        self.reads.lock().unwrap().remove(&self.key);
+        let mut queue = self.reads.lock().unwrap();
+        let slot = queue.get_mut(&self.key).expect("active read");
+        if let Some(next) = slot.next.take() {
+            slot.sender = next;
+            slot.accepting = true;
+        } else {
+            queue.remove(&self.key);
+        }
     }
 }
 
@@ -102,7 +110,14 @@ impl<K: Eq + Hash, V> Drop for Pending<'_, K, V> {
         let Some(key) = self.key.take() else {
             return;
         };
-        self.reads.lock().unwrap().remove(&key);
+        let mut queue = self.reads.lock().unwrap();
+        let slot = queue.get_mut(&key).expect("pending read");
+        if slot.accepting {
+            queue.remove(&key);
+        } else {
+            // Cancelled before promotion: leave the running SQL intact.
+            slot.next = None;
+        }
     }
 }
 
@@ -122,10 +137,30 @@ impl Database {
         reads: &Reads<K, V>,
         key: K,
     ) -> Result<Read<K, V>, sqlx::Error> {
-        let sender = loop {
+        self.queue_generation(reads, key, false).await
+    }
+
+    pub(super) async fn queue_generation<K: Eq + Hash + Clone, V: Clone + Default>(
+        &self,
+        reads: &Reads<K, V>,
+        key: K,
+        reserve_next: bool,
+    ) -> Result<Read<K, V>, sqlx::Error> {
+        let (sender, previous) = loop {
             let (mut receiver, accepting) = {
                 let mut queue = reads.lock().unwrap();
-                match queue.get(&key) {
+                match queue.get_mut(&key) {
+                    // Register late price readers together before waking them.
+                    // Otherwise a fast checkout can seal the next generation
+                    // before other already-queued readers are polled again.
+                    Some(slot) if reserve_next && !slot.accepting => match &slot.next {
+                        Some(next) => (next.subscribe(), true),
+                        None => {
+                            let (sender, _) = watch::channel(V::default());
+                            slot.next = Some(sender.clone());
+                            break (sender, Some(slot.sender.subscribe()));
+                        }
+                    },
                     Some(slot) => (slot.sender.subscribe(), slot.accepting),
                     None => {
                         let (sender, _) = watch::channel(V::default());
@@ -134,9 +169,10 @@ impl Database {
                             ReadSlot {
                                 sender: sender.clone(),
                                 accepting: true,
+                                next: None,
                             },
                         );
-                        break sender;
+                        break (sender, None);
                     }
                 }
             };
@@ -155,6 +191,9 @@ impl Database {
             reads,
             key: Some(key.clone()),
         };
+        if let Some(mut previous) = previous {
+            while previous.changed().await.is_ok() {}
+        }
         let connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
         reads
             .lock()
@@ -175,6 +214,39 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_price_readers_share_one_fresh_checkout_even_when_polled_apart() {
+        let db = Database::connect_with_max("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        let reads: Reads<u8, Option<u8>> = Reads::default();
+        let read = || Box::pin(db.queue_generation(&reads, 1, true));
+        let Read::Query(connection, active) = read().await.unwrap() else {
+            panic!("expected initial checkout");
+        };
+        let mut cancelled = read();
+        let mut leader = read();
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        drop(cancelled);
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        let mut follower = read();
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        connection.finish();
+        active.send(Some(1)).unwrap();
+        drop(active);
+
+        let Read::Query(connection, fresh) = leader.await.unwrap() else {
+            panic!("expected a fresh checkout");
+        };
+        connection.finish();
+        fresh.send(Some(2)).unwrap();
+        drop(fresh);
+        assert!(matches!(follower.await.unwrap(), Read::Shared(Some(2))));
+        assert!(reads.lock().unwrap().is_empty());
+        db.close().await;
+    }
 
     #[tokio::test]
     async fn readers_after_sql_start_receive_a_fresh_generation() {
