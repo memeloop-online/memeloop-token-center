@@ -104,6 +104,7 @@ pub(in crate::api::proxy) fn classify_attempt_failure(
         Err(
             ProxySendError::AmbiguousResponse(_)
             | ProxySendError::CandidateUnavailable
+            | ProxySendError::ContinuationContextLost
             | ProxySendError::CredentialUnavailable
             | ProxySendError::Credential,
         ) => None,
@@ -116,6 +117,7 @@ pub(in crate::api::proxy) fn attempt_failure_stage(
     match result {
         Err(ProxySendError::RetryableConnection(stage)) => stage,
         Err(ProxySendError::NonRetryableTransport(kind)) => kind.failure_stage(),
+        Err(ProxySendError::ContinuationContextLost) => "continuation_context_lost",
         Err(ProxySendError::AmbiguousResponse(_)) | Ok(_) => "upstream_response",
         Err(
             ProxySendError::CandidateUnavailable
@@ -208,6 +210,18 @@ mod tests {
             classify_response_failure(StatusCode::SERVICE_UNAVAILABLE, None),
             Some((UpstreamFailureKind::Unavailable, _))
         ));
+    }
+
+    #[test]
+    fn continuation_context_loss_stops_failover_without_connection_health() {
+        let result: Result<ProxyRouteResponse, ProxySendError> =
+            Err(ProxySendError::ContinuationContextLost);
+        assert_eq!(
+            failover_disposition(None, result.as_ref().err(), None),
+            FailoverDisposition::Stop
+        );
+        assert!(classify_attempt_failure(&result, None).is_none());
+        assert_eq!(attempt_failure_stage(&result), "continuation_context_lost");
     }
 
     #[test]

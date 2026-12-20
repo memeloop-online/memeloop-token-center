@@ -8,6 +8,7 @@ fn classification(status: Option<StatusCode>, error: Option<&ProxySendError>) ->
         (None, Some(ProxySendError::NonRetryableTransport(kind))) => kind.diagnostic_outcome(),
         (None, Some(ProxySendError::AmbiguousResponse(_))) => "response_delivery_unknown",
         (None, Some(ProxySendError::CandidateUnavailable)) => "local_candidate_unavailable",
+        (None, Some(ProxySendError::ContinuationContextLost)) => "continuation_context_lost",
         (None, Some(ProxySendError::CredentialUnavailable | ProxySendError::Credential)) => {
             "local_credential"
         }
@@ -172,6 +173,10 @@ mod tests {
             (
                 ProxySendError::CandidateUnavailable,
                 "local_candidate_unavailable",
+            ),
+            (
+                ProxySendError::ContinuationContextLost,
+                "continuation_context_lost",
             ),
             (ProxySendError::CredentialUnavailable, "local_credential"),
             (

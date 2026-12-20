@@ -2124,7 +2124,9 @@ fn dispatch_admitted_proxy_request<'a>(
             );
             let consumed_outbound_attempt = !matches!(
                 &result,
-                Err(ProxySendError::CandidateUnavailable | ProxySendError::CredentialUnavailable)
+                Err(ProxySendError::CandidateUnavailable
+                    | ProxySendError::ContinuationContextLost
+                    | ProxySendError::CredentialUnavailable)
             );
             // Only the transport's pre-delivery classification proves that an
             // attempted send did not execute. Preserve uncertainty from any prior
@@ -2133,6 +2135,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 &result,
                 Err(ProxySendError::RetryableConnection(_)
                     | ProxySendError::CandidateUnavailable
+                    | ProxySendError::ContinuationContextLost
                     | ProxySendError::CredentialUnavailable)
             ));
             outbound_attempts += preexecution_recovery
@@ -2327,6 +2330,25 @@ fn dispatch_admitted_proxy_request<'a>(
                         &buffered_request,
                         "upstream_connection",
                         last_dispatch,
+                    )
+                    .await;
+                }
+                Err(ProxySendError::ContinuationContextLost) => {
+                    upstream_attempt
+                        .complete(UpstreamAttemptTerminal::Inconclusive)
+                        .await;
+                    let code = "previous_response_not_found";
+                    return finish_local_buffered_error_with_upstream_attribution(
+                        &buffered_request,
+                        StatusCode::BAD_REQUEST,
+                        Bytes::from(crate::api::responses_ws::error_event(400, code)),
+                        "application/json",
+                        (
+                            TokenUsage::default(),
+                            crate::model::RequestUsageBasis::NotObserved,
+                        ),
+                        Some(code.to_owned()),
+                        ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
                     )
                     .await;
                 }
@@ -4052,7 +4074,9 @@ async fn finish_buffered_request_before_deadline(
         false,
         "buffered_response_ready",
     );
-    let snapshot = if request.state.body_backup_enabled() {
+    let snapshot = if request.state.body_backup_enabled()
+        && error_code.as_deref() != Some("previous_response_not_found")
+    {
         snapshot.with_supplier_summary(&body)
     } else {
         snapshot
