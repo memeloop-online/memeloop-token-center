@@ -2,6 +2,69 @@ use super::*;
 use serde_json::json;
 use uuid::Uuid;
 
+fn batchable_snapshot(revision: i64, payload_bytes: usize) -> HistorySnapshot {
+    let id = Uuid::from_u128(revision as u128);
+    HistorySnapshot {
+        identity: HistoryIdentity {
+            source: "native".into(),
+            tenant_id: Uuid::from_u128(1),
+            key_id: Uuid::from_u128(2),
+            request_id: id,
+            created_at: revision,
+        },
+        revision,
+        filter_cost_micros: None,
+        payload: Some(json!({
+            "model": "test",
+            "billing": {"cost": "0", "currency": "USD"},
+            "body": "x".repeat(payload_bytes),
+        })),
+        statistics: None,
+        read_model: json!({"fact": {}, "archive": {"view": null}}),
+    }
+}
+
+#[test]
+fn append_preparation_bounds_requests_and_deduplicates_exact_rows() {
+    let snapshots = (1..=8)
+        .map(|revision| batchable_snapshot(revision, 250_000))
+        .collect::<Vec<_>>();
+    let batches = ClickHouse::prepare_append(&snapshots).unwrap();
+    assert!(batches.len() > 1);
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| batch.snapshot_indices.len())
+            .sum::<usize>(),
+        snapshots.len()
+    );
+    assert!(
+        batches
+            .iter()
+            .all(|batch| batch.body.len() <= clickhouse::APPEND_BATCH_TARGET_BYTES)
+    );
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| batch.body.lines().count())
+            .sum::<usize>(),
+        snapshots.len()
+    );
+
+    let duplicate =
+        ClickHouse::prepare_append(&[snapshots[0].clone(), snapshots[0].clone()]).unwrap();
+    assert_eq!(duplicate.len(), 1);
+    assert_eq!(duplicate[0].snapshot_indices, vec![0, 1]);
+    assert_eq!(duplicate[0].body.lines().count(), 1);
+
+    let mut conflicting = snapshots[0].clone();
+    conflicting.payload.as_mut().unwrap()["body"] = json!("different");
+    assert!(matches!(
+        ClickHouse::prepare_append(&[snapshots[0].clone(), conflicting]),
+        Err(HistoryError::Mismatch)
+    ));
+}
+
 #[tokio::test]
 async fn maintenance_retries_only_the_overloaded_read() {
     use axum::http::StatusCode;
