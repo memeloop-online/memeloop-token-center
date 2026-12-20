@@ -447,10 +447,10 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
 }
 
 #[tokio::test]
-async fn websocket_queued_continuations_keep_an_earlier_native_parent() {
+async fn websocket_queued_old_native_parent_requires_full_replay() {
     let release = std::sync::Arc::new(tokio::sync::Notify::new());
     let queued = release.clone();
-    let fixture = codex_route_fixture("websocket-parent-history").await;
+    let fixture = codex_route_fixture("websocket-old-native-parent").await;
     #[cfg(feature = "experimental-plugin-revisions")]
     let (fixture, _) = super::codex_forward::bind(fixture).await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -464,29 +464,31 @@ async fn websocket_queued_continuations_keep_an_earlier_native_parent() {
             let request: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(request["model"], upstream_model);
             let id = format!("resp-{index}");
+            match index {
+                0 => {
+                    assert!(request.get("previous_response_id").is_none());
+                    assert_eq!(request["input"][0]["content"], "first");
+                }
+                1 => {
+                    assert_eq!(request["previous_response_id"], "resp-0");
+                    assert_eq!(request["input"][0]["content"], "branch-1");
+                }
+                _ => {
+                    assert!(request.get("previous_response_id").is_none());
+                    assert_eq!(request["input"][0]["content"], "first");
+                    assert_eq!(request["input"][1]["content"], "branch-2");
+                }
+            }
+            socket
+                .send(Message::Text(
+                    json!({"type":"response.created","response":{"id":id}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
             if index == 0 {
-                assert!(request.get("previous_response_id").is_none());
-                assert_eq!(request["input"][0]["content"], "first");
-                socket
-                    .send(Message::Text(
-                        json!({"type":"response.created","response":{"id":id}})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await
-                    .unwrap();
                 queued.notified().await;
-            } else {
-                assert_eq!(request["previous_response_id"], "resp-0");
-                assert_eq!(request["input"][0]["content"], format!("branch-{index}"));
-                socket
-                    .send(Message::Text(
-                        json!({"type":"response.created","response":{"id":id}})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await
-                    .unwrap();
             }
             let mut response = completed_response_with_usage(3, 7);
             response["id"] = id.into();
@@ -526,10 +528,12 @@ async fn websocket_queued_continuations_keep_an_earlier_native_parent() {
             "resp-0"
         );
 
-        for index in 1..=2 {
-            let frame = json!({"type":"response.create","model":fixture.model,
-                "previous_response_id":"resp-0",
-                "input":[{"role":"user","content":format!("branch-{index}")}]});
+        let branch = json!({"type":"response.create","model":fixture.model,
+            "previous_response_id":"resp-0",
+            "input":[{"role":"user","content":"branch-2"}]});
+        for content in ["branch-1", "branch-2"] {
+            let mut frame = branch.clone();
+            frame["input"][0]["content"] = content.into();
             client
                 .send(Message::Text(frame.to_string().into()))
                 .await
@@ -542,21 +546,33 @@ async fn websocket_queued_continuations_keep_an_earlier_native_parent() {
         assert!(matches!(client.next().await.unwrap(), Ok(Message::Pong(_))));
         release.notify_one();
 
-        for index in 0..3 {
-            let mut terminal = false;
-            while !terminal {
-                let message = client.next().await.unwrap().unwrap().into_text().unwrap();
-                let event: Value = serde_json::from_str(&message).unwrap();
-                if event["type"] == "response.created" {
-                    assert_eq!(event["response"]["id"], format!("resp-{index}"));
-                }
-                if event["type"] == "response.completed" {
-                    assert_eq!(event["response"]["id"], format!("resp-{index}"));
-                    terminal = true;
-                } else {
-                    assert_ne!(event["type"], "error", "{event}");
-                }
-            }
+        let completed = client.next().await.unwrap().unwrap().into_text().unwrap();
+        let completed: Value = serde_json::from_str(&completed).unwrap();
+        assert_eq!(completed["type"], "response.completed");
+        assert_eq!(completed["response"]["id"], "resp-0");
+
+        for expected in ["response.created", "response.completed"] {
+            let message = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let event: Value = serde_json::from_str(&message).unwrap();
+            assert_eq!(event["type"], expected, "{event}");
+            assert_eq!(event["response"]["id"], "resp-1");
+        }
+
+        let message = client.next().await.unwrap().unwrap().into_text().unwrap();
+        let event: Value = serde_json::from_str(&message).unwrap();
+        assert_eq!(event["error"]["code"], "previous_response_not_found");
+
+        let replay = json!({"type":"response.create","model":fixture.model,
+            "input":[{"role":"user","content":"first"},{"role":"user","content":"branch-2"}]});
+        client
+            .send(Message::Text(replay.to_string().into()))
+            .await
+            .unwrap();
+        for expected in ["response.created", "response.completed"] {
+            let message = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let event: Value = serde_json::from_str(&message).unwrap();
+            assert_eq!(event["type"], expected, "{event}");
+            assert_eq!(event["response"]["id"], "resp-2");
         }
     })
     .await
@@ -566,11 +582,48 @@ async fn websocket_queued_continuations_keep_an_earlier_native_parent() {
     gateway.abort();
 }
 
+fn non_native_chat_wire(upstream_model: &str) -> String {
+    [
+        json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}),
+    ]
+    .into_iter()
+    .map(|mut chunk| {
+        chunk["id"] = "chat-warmup".into();
+        chunk["model"] = upstream_model.into();
+        chunk["object"] = "chat.completion.chunk".into();
+        format!("data: {chunk}\n\n")
+    })
+    .collect::<String>()
+        + "data: [DONE]\n\n"
+}
+
+async fn next_terminal<S>(client: &mut S) -> Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let message = client.next().await.unwrap().unwrap().into_text().unwrap();
+            let event: Value = serde_json::from_str(&message).unwrap();
+            if matches!(
+                event["type"].as_str(),
+                Some("response.completed" | "response.failed" | "error")
+            ) {
+                return event;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
-async fn websocket_non_native_empty_prewarms_keep_each_session_local_prefix() {
+async fn websocket_non_native_empty_prewarm_is_bounded_and_session_local() {
     let upstream = MockServer::start().await;
     let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
-        "websocket-warmup-history",
+        "websocket-empty-prewarm",
         upstream.uri(),
         0,
         Some("openai-chat-usage-only"),
@@ -579,26 +632,15 @@ async fn websocket_non_native_empty_prewarms_keep_each_session_local_prefix() {
         json!({"responses_transport":"chat_completions"}),
     )
     .await;
-    let wire = [
-        json!({"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}),
-        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
-        json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}),
-    ]
-    .into_iter()
-    .map(|mut chunk| {
-        chunk["id"] = "chat-warmup".into();
-        chunk["model"] = fixture.upstream_model.clone().into();
-        chunk["object"] = "chat.completion.chunk".into();
-        format!("data: {chunk}\n\n")
-    })
-    .collect::<String>()
-        + "data: [DONE]\n\n";
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(body_partial_json(
             json!({"stream":true,"model":fixture.upstream_model}),
         ))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            non_native_chat_wire(&fixture.upstream_model),
+            "text/event-stream",
+        ))
         .expect(1)
         .mount(&upstream)
         .await;
@@ -624,42 +666,36 @@ async fn websocket_non_native_empty_prewarms_keep_each_session_local_prefix() {
             .send(Message::Text(frame.to_string().into()))
             .await
             .unwrap();
-        let message = client.next().await.unwrap().unwrap().into_text().unwrap();
-        let event: Value = serde_json::from_str(&message).unwrap();
+        let event = next_terminal(&mut client).await;
         assert_eq!(event["type"], "response.completed", "{event}");
         warmups.push(event["response"]["id"].as_str().unwrap().to_owned());
     }
     assert!(upstream.received_requests().await.unwrap().is_empty());
 
+    let superseded = json!({"type":"response.create","model":fixture.model,
+        "previous_response_id":warmups[0],"input":[{"role":"user","content":"old"}]});
+    client
+        .send(Message::Text(superseded.to_string().into()))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["error"]["code"], "previous_response_not_found");
+
     let continuation = json!({"type":"response.create","model":fixture.model,
-        "previous_response_id":warmups[0],"input":[{"role":"user","content":"next"}]});
+        "previous_response_id":warmups[1],"input":[{"role":"user","content":"next"}]});
     client
         .send(Message::Text(continuation.to_string().into()))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let message = client.next().await.unwrap().unwrap().into_text().unwrap();
-            let event: Value = serde_json::from_str(&message).unwrap();
-            if matches!(
-                event["type"].as_str(),
-                Some("response.completed" | "response.failed" | "error")
-            ) {
-                assert_eq!(event["type"], "response.completed", "{event}");
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
 
     let (mut other, _) = connect_async(handshake).await.unwrap();
     other
         .send(Message::Text(continuation.to_string().into()))
         .await
         .unwrap();
-    let message = other.next().await.unwrap().unwrap().into_text().unwrap();
-    let event: Value = serde_json::from_str(&message).unwrap();
+    let event = next_terminal(&mut other).await;
     assert_eq!(event["error"]["code"], "previous_response_not_found");
 
     upstream.verify().await;
@@ -669,6 +705,285 @@ async fn websocket_non_native_empty_prewarms_keep_each_session_local_prefix() {
     assert!(forwarded.get("previous_response_id").is_none());
     assert!(forwarded.get("generate").is_none());
     assert_eq!(forwarded["messages"][0]["role"], "user");
+    wait_for_request_settlement(&fixture, 1).await;
+    gateway.abort();
+}
+
+#[tokio::test]
+async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
+    let fixture = codex_route_fixture("websocket-native-idle").await;
+    let standby = MockServer::start().await;
+    let tenant = "codex-route-websocket-native-idle";
+    let (standby_account_id, standby_route_id) =
+        add_native_chat_standby_route(&fixture, tenant, &standby.uri()).await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query("UPDATE upstream_accounts SET config_json = $1 WHERE id = $2")
+        .bind(
+            json!({
+                "base_url": standby.uri(),
+                "network_scope": "public",
+                "responses_transport": "chat_completions"
+            })
+            .to_string(),
+        )
+        .bind(standby_account_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id = $3",
+    )
+    .bind(tenant)
+    .bind(fixture.key_id.to_string())
+    .bind(standby_route_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(
+            json!({"stream":true,"model":"native-chat-model"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            non_native_chat_wire("native-chat-model"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&standby)
+        .await;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+    let upstream_model = fixture.upstream_model.clone();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = upstream.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        for (previous, input, id) in [
+            (None, "native-first", "resp-native-0"),
+            (Some("resp-native-0"), "native-next", "resp-native-1"),
+        ] {
+            let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let request: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(request["model"], upstream_model);
+            assert_eq!(request["input"][0]["content"], input);
+            if let Some(previous) = previous {
+                assert_eq!(request["previous_response_id"], previous);
+            } else {
+                assert!(request.get("previous_response_id").is_none());
+            }
+            let mut response = completed_response_with_usage(3, 7);
+            response["id"] = id.into();
+            response["output"] = json!([]);
+            for event in [
+                json!({"type":"response.created","response":{"id":id}}),
+                json!({"type":"response.completed","response":response}),
+            ] {
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
+        crate::api::responses_ws::TestEndpoint(endpoint),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    let (mut client, _) = connect_async(handshake).await.unwrap();
+
+    client
+        .send(Message::Text(
+            json!({"type":"response.create","model":fixture.model,
+                "input":[{"role":"user","content":"native-first"}]})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
+    assert_eq!(event["response"]["id"], "resp-native-0");
+
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id = $3",
+    )
+    .bind(tenant)
+    .bind(fixture.key_id.to_string())
+    .bind(fixture.route_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO routing_grants (tenant_id, key_id, model_route_id, route_group_id, created_at)
+         VALUES ($1, $2, $3, NULL, $4)",
+    )
+    .bind(tenant)
+    .bind(fixture.key_id.to_string())
+    .bind(standby_route_id.to_string())
+    .bind(crate::db::unix_millis())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    client
+        .send(Message::Text(
+            json!({"type":"response.create","model":fixture.model,
+                "generate":false,"input":[]})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
+    assert!(
+        standby.received_requests().await.unwrap().is_empty(),
+        "an empty non-native prewarm must stay local"
+    );
+
+    client
+        .send(Message::Text(
+            json!({"type":"response.create","model":fixture.model,
+                "input":[{"role":"user","content":"stateless"}]})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
+
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id = $3",
+    )
+    .bind(tenant)
+    .bind(fixture.key_id.to_string())
+    .bind(standby_route_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO routing_grants (tenant_id, key_id, model_route_id, route_group_id, created_at)
+         VALUES ($1, $2, $3, NULL, $4)",
+    )
+    .bind(tenant)
+    .bind(fixture.key_id.to_string())
+    .bind(fixture.route_id.to_string())
+    .bind(crate::db::unix_millis())
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    client
+        .send(Message::Text(
+            json!({"type":"response.create","model":fixture.model,
+                "previous_response_id":"resp-native-0",
+                "input":[{"role":"user","content":"native-next"}]})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
+    assert_eq!(event["response"]["id"], "resp-native-1");
+
+    peer.await.unwrap();
+    standby.verify().await;
+    gateway.abort();
+}
+
+#[tokio::test]
+async fn websocket_non_native_history_prewarm_requires_full_replay() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
+        "websocket-history-prewarm",
+        upstream.uri(),
+        0,
+        Some("openai-chat-usage-only"),
+        "http-json",
+        "deepseek-compatible-model",
+        json!({"responses_transport":"chat_completions"}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(
+            json!({"stream":true,"model":fixture.upstream_model}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            non_native_chat_wire(&fixture.upstream_model),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    handshake
+        .headers_mut()
+        .insert(header::USER_AGENT, "codex_exec/0.154.0".parse().unwrap());
+    let (mut client, _) = connect_async(handshake).await.unwrap();
+
+    let warmup = json!({"type":"response.create","model":fixture.model,
+        "generate":false,"input":[{"role":"user","content":"history"}]});
+    client
+        .send(Message::Text(warmup.to_string().into()))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
+    let warmup_id = event["response"]["id"].as_str().unwrap().to_owned();
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+
+    let continuation = json!({"type":"response.create","model":fixture.model,
+        "previous_response_id":warmup_id,"input":[{"role":"user","content":"next"}]});
+    client
+        .send(Message::Text(continuation.to_string().into()))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["error"]["code"], "previous_response_not_found");
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+
+    let replay = json!({"type":"response.create","model":fixture.model,
+        "input":[{"role":"user","content":"history"},{"role":"user","content":"next"}]});
+    client
+        .send(Message::Text(replay.to_string().into()))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.completed", "{event}");
+
+    upstream.verify().await;
+    let received = upstream.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let forwarded: Value = received[0].body_json().unwrap();
+    assert!(forwarded.get("previous_response_id").is_none());
+    assert!(forwarded.get("generate").is_none());
+    let messages = forwarded["messages"].to_string();
+    assert!(messages.contains("history"), "{forwarded}");
+    assert!(messages.contains("next"), "{forwarded}");
     wait_for_request_settlement(&fixture, 1).await;
     gateway.abort();
 }
