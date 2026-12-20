@@ -891,8 +891,9 @@ struct DnsFlight {
     lookup: SharedDnsLookup,
 }
 
-static IN_FLIGHT_DNS: LazyLock<Mutex<HashMap<(String, u16), Weak<DnsFlight>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type InFlightDns = HashMap<(String, u16), Weak<DnsFlight>>;
+
+static IN_FLIGHT_DNS: LazyLock<Mutex<InFlightDns>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, AppError> {
     let owned = host.to_owned();
