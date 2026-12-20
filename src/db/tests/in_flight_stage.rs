@@ -1,4 +1,5 @@
 use super::super::*;
+use sqlx::Connection;
 
 #[tokio::test]
 async fn sqlite_open_request_keeps_a_recorded_stage_without_rewriting_settlement() {
@@ -313,7 +314,7 @@ async fn assert_postgres_in_flight_stage_prunes_unrelated_partitions(database: &
             .await
             .unwrap();
     }
-    let mut transaction = connection.begin().await.unwrap();
+    let mut transaction = sqlx::Connection::begin(&mut *connection).await.unwrap();
     sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
         .execute(&mut *transaction)
         .await
