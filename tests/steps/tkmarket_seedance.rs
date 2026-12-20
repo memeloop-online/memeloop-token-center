@@ -245,10 +245,11 @@ async fn settled(world: &mut TokenCenterWorld, terminal: String) {
     } else {
         None
     };
+    let mut unknown_ack_released = false;
     let mut value = Value::Null;
     for _ in 0..160 {
         value = read_job(world, job_id).await;
-        let unknown_ack_released = if terminal == "unknown-ack"
+        unknown_ack_released = if terminal == "unknown-ack"
             && value["error_code"] == "shutdown_delivery_unknown"
         {
             let released: i64 = sqlx::query_scalar::<_, i64>(
@@ -370,6 +371,10 @@ async fn settled(world: &mut TokenCenterWorld, terminal: String) {
         }
     }
     if terminal == "unknown-ack" {
+        assert!(
+            unknown_ack_released,
+            "unknown ACK job did not release its lease within the polling window"
+        );
         value = read_job(world, job_id).await;
         assert_eq!(value["error_code"], "shutdown_delivery_unknown");
         unknown_ack_pool.unwrap().close().await;
