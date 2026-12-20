@@ -163,16 +163,17 @@ impl Reservation {
         self,
         state: &AppState,
         selected: &GroupRoutingCandidate,
+        deadline: tokio::time::Instant,
     ) -> Result<crate::db::allocation::AllocationOutcome, AppError> {
         state
             .db
-            .allocation_reserve(
+            .allocation_reserve_until(
                 self.tenant,
                 self.preferred.is_none().then_some(self.revision),
-                self.request,
-                self.session,
+                (self.request, self.session),
                 (&selected.account_id, selected.generation),
                 self.now,
+                deadline,
             )
             .await
     }

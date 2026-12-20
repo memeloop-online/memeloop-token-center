@@ -807,14 +807,14 @@ async fn prepare_inner(
                     // known revision conflict still invalidates the guest input.
                     use crate::db::allocation::AllocationOutcome;
                     let outcome = if reservation.requires_binding() {
-                        reservation.commit(state, selected).await?
+                        reservation.commit(state, selected, deadline).await?
                     } else {
                         let established = reservation.preferred.is_some();
                         let count_deadline =
                             deadline.min(tokio::time::Instant::now() + Duration::from_millis(5));
                         match tokio::time::timeout_at(
                             count_deadline,
-                            reservation.commit(state, selected),
+                            reservation.commit(state, selected, count_deadline),
                         )
                         .await
                         {
