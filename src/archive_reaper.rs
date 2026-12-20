@@ -6,7 +6,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use futures_util::{StreamExt, stream::BoxStream};
+use futures_util::StreamExt;
 use tokio::sync::watch;
 
 use crate::{
@@ -23,7 +23,6 @@ use crate::{
 pub const ARCHIVE_REAPER_INTERVAL: Duration = Duration::from_secs(10);
 pub const ARCHIVE_REAPER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const ARCHIVE_REAPER_CLAIM_BATCH: usize = 4;
-type SourceScan = BoxStream<'static, Result<String, AppError>>;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ArchiveReaperPass {
@@ -46,7 +45,6 @@ pub struct ArchiveReaper {
     database: Database,
     archive: Arc<dyn ArchiveStagingObjectStore>,
     owner: ArchiveStagingLeaseOwner,
-    source_cursor: Arc<tokio::sync::Mutex<Option<SourceScan>>>,
 }
 
 impl ArchiveReaper {
@@ -65,7 +63,6 @@ impl ArchiveReaper {
             database,
             archive,
             owner,
-            source_cursor: Arc::default(),
         }
     }
 
@@ -186,12 +183,6 @@ impl ArchiveReaper {
                 "semantic raw retirement remains pending"
             );
         }
-        if let Err(error) = self.replay_source_batch().await {
-            tracing::warn!(
-                error_category = error.diagnostic_category(),
-                "request original recovery inbox deferred"
-            );
-        }
         Ok(pass)
     }
 
@@ -213,55 +204,61 @@ impl ArchiveReaper {
         Ok(pass)
     }
 
-    pub(crate) async fn replay_source_batch(&self) -> Result<(), AppError> {
-        let mut cursor = self.source_cursor.lock().await;
+    pub(crate) async fn replay_source_scan(&self) -> Result<(), AppError> {
         let archive = self.database.body_archive()?;
-        for _ in 0..ARCHIVE_REAPER_CLAIM_BATCH {
-            match cursor
-                .get_or_insert_with(|| archive.source_recovery_scan())
-                .next()
-                .await
-            {
-                None => {
-                    *cursor = None;
-                    break;
+        let concurrency = self.database.auxiliary_pool_max_connections() as usize;
+        archive
+            .source_recovery_scan()
+            .for_each_concurrent(concurrency.max(1), |entry| async move {
+                let replay = async {
+                    let key = entry?;
+                    self.database.replay_source_receipt(&key).await
+                };
+                match tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, replay).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(
+                        error_category = error.diagnostic_category(),
+                        "request original retained for recovery"
+                    ),
+                    Err(_) => tracing::warn!(
+                        "request original recovery attempt timed out; inbox retained"
+                    ),
                 }
-                Some(Err(error)) => {
-                    *cursor = None;
-                    return Err(error);
-                }
-                Some(Ok(key)) => {
-                    match tokio::time::timeout(
-                        ARCHIVE_REAPER_OPERATION_TIMEOUT,
-                        self.database.replay_source_receipt(&key),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(
-                            error_category = error.diagnostic_category(),
-                            "request original retained for recovery"
-                        ),
-                        Err(_) => {
-                            tracing::warn!(
-                                "request original recovery attempt timed out; inbox retained"
-                            )
-                        }
-                    }
-                }
-            }
-        }
+            })
+            .await;
         Ok(())
+    }
+
+    // Finish the listing before revisiting conflicts. Cleanup leases and the
+    // periodic scan delay never sit between two pages of pending receipts.
+    async fn run_source_replay(&self) {
+        loop {
+            if let Err(error) = self.replay_source_scan().await {
+                tracing::warn!(
+                    error_category = error.diagnostic_category(),
+                    "request original recovery inbox deferred"
+                );
+            }
+            tokio::time::sleep(ARCHIVE_REAPER_INTERVAL).await;
+        }
     }
 
     /// Runs independently from generation processing until shutdown is
     /// requested. Shutdown cancels the current pass; a claimed row remains
     /// durably leased for later recovery and cannot be incorrectly finalized.
     /// No in-memory SQL transaction spans the cancellable object-store I/O.
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) {
+    pub async fn run(&self, shutdown: watch::Receiver<bool>) {
         if *shutdown.borrow() {
             return;
         }
+        tokio::select! {
+            biased;
+            _ = self.run_cleanup(shutdown) => {}
+            _ = self.run_source_replay() => {}
+        }
+    }
+
+    async fn run_cleanup(&self, mut shutdown: watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(ARCHIVE_REAPER_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
