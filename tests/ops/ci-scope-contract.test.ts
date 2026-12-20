@@ -129,7 +129,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const manifest = 'schemas/plugin-manifest.schema.json';
     const matrix: [string[], typeof full][] = [
       [['src/worker/oauth_refresh_cas_tests.rs'], { ...staticContractsOnly, rust: 'true' }],
-      [['src/api/proxy/tests/soonest_reset.rs'], requestOnly],
+      [['src/api/proxy/tests/soonest_reset.rs'], { ...staticContractsOnly, rust: 'true', memory: 'true' }],
+      [['tests/cucumber.rs', 'tests/steps/request_steps.rs'], { ...staticContractsOnly, rust: 'true' }],
+      [['src/api/proxy/tests/soonest_reset.rs', 'src/api/proxy/routing.rs'], requestOnly],
       [['src/worker/oauth_refresh_cas_tests.rs', 'src/worker.rs'], fullPlugin],
       [requestPaths, requestOnly],
       [['src/db/migrations/mod.rs', 'src/db/migrations/online173_tests.rs', 'src/db/migrations/terminal_order.rs',
