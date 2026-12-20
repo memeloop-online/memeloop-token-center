@@ -31701,7 +31701,9 @@
           "status": {
             "type": "string",
             "enum": [
+              "preparing",
               "queued",
+              "submitting",
               "running",
               "cancelling",
               "succeeded",
