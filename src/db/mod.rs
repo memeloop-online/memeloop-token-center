@@ -71,6 +71,7 @@ mod failed_request_cost_backfill;
 mod filter_assistant;
 mod generation;
 mod group_routing;
+pub(crate) use group_routing::CandidateGroupStrategy;
 mod groups;
 mod history_delivery;
 mod history_source_snapshot;

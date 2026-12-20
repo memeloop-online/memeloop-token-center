@@ -6,6 +6,7 @@ mod quota;
 use crate::plugin::routing::{GroupRoutingObserveInput, GroupRoutingOutcome};
 use crate::{
     AppState,
+    db::CandidateGroupStrategy,
     error::AppError,
     plugin::routing::{
         GROUP_ROUTING_V2_VERSION, GroupRoutingCandidate, GroupRoutingDirective, GroupRoutingHealth,
@@ -358,16 +359,10 @@ pub(crate) async fn prepare(
     .await
 }
 
-pub(crate) struct Binding {
-    id: String,
-    priority: i32,
-    version: i64,
-    strategy: crate::db::GroupRoutingStrategy,
-    health: String,
-}
-
-type BindingRead =
-    futures_util::future::BoxFuture<'static, Result<BTreeMap<CandidateKey, Binding>, AppError>>;
+type BindingRead = futures_util::future::BoxFuture<
+    'static,
+    Result<BTreeMap<CandidateKey, CandidateGroupStrategy>, AppError>,
+>;
 pub(crate) type BindingSnapshot = futures_util::future::MaybeDone<BindingRead>;
 
 pub(crate) fn binding_snapshot(
@@ -392,18 +387,7 @@ pub(crate) fn binding_snapshot(
         phase.finish(if result.is_ok() { "returned" } else { "error" });
         Ok(result?
             .into_iter()
-            .map(|(route, account, b)| {
-                (
-                    (route, account, b.generation),
-                    Binding {
-                        id: b.id,
-                        priority: b.priority,
-                        version: b.version,
-                        strategy: b.strategy,
-                        health: b.health,
-                    },
-                )
-            })
+            .map(|(route, account, b)| ((route, account, b.generation), b))
             .collect())
     });
     futures_util::future::maybe_done(read)
