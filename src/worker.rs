@@ -676,6 +676,28 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
             }
         }
     );
+    let applied_conversation_scan =
+        Mutex::new(crate::db::PendingProxySettlementRecoveryScan::default());
+    periodic!(
+        "applied_conversation_recovery",
+        WRITE_INTERVAL,
+        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
+            let mut scan = applied_conversation_scan.lock().unwrap().clone();
+            match state
+                .pending_terminals
+                .recover_applied_conversations_page(&state.db, 100, &mut scan)
+                .await
+            {
+                Ok(0) => {}
+                Ok(recovered) => tracing::info!(recovered, "restored settled conversation tasks"),
+                Err(error) => tracing::warn!(
+                    error_category = error.diagnostic_category(),
+                    "settled conversation recovery deferred"
+                ),
+            }
+            *applied_conversation_scan.lock().unwrap() = scan;
+        }
+    );
     let pending_settlement_recovery_scan =
         Mutex::new(crate::db::PendingProxySettlementRecoveryScan::default());
     periodic!(

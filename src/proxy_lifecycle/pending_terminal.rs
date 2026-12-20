@@ -158,6 +158,16 @@ pub(crate) struct OwnedConversation {
 }
 
 impl OwnedConversation {
+    fn input(&self) -> crate::db::ProxyConversationInput<'_> {
+        crate::db::ProxyConversationInput {
+            key: &self.key,
+            request_json: &self.request_json,
+            hints: &self.hints,
+            client_name: self.client_name.as_deref(),
+            upstream_response_id: self.upstream_response_id.as_deref(),
+        }
+    }
+
     pub(crate) fn capture(input: crate::db::ProxyConversationInput<'_>) -> Self {
         Self::capture_owned(
             input.key,
@@ -434,13 +444,7 @@ impl Snapshot {
                 .conversation
                 .as_ref()
                 .filter(|_| !self.separate_conversation || self.claim.is_none())
-                .map(|conversation| crate::db::ProxyConversationInput {
-                    key: &conversation.key,
-                    request_json: &conversation.request_json,
-                    hints: &conversation.hints,
-                    client_name: conversation.client_name.as_deref(),
-                    upstream_response_id: conversation.upstream_response_id.as_deref(),
-                }),
+                .map(OwnedConversation::input),
         })
     }
 }
@@ -451,9 +455,27 @@ impl Snapshot {
 struct ReceiptWrites {
     operational: tokio::sync::OnceCell<()>,
     unknown: tokio::sync::OnceCell<()>,
+    identity: tokio::sync::OnceCell<()>,
 }
 
 impl ReceiptWrites {
+    async fn enqueue_identity(
+        &self,
+        database: &Database,
+        claim: &crate::db::PendingProxySettlementClaim,
+        receipt_id: Uuid,
+        seed: &OwnedConversation,
+    ) -> Result<(), crate::error::AppError> {
+        self.identity
+            .get_or_try_init(|| async {
+                database
+                    .enqueue_operational_conversation_archive(claim, receipt_id, &seed.input())
+                    .await
+            })
+            .await
+            .copied()
+    }
+
     async fn mark_unknown(
         &self,
         database: &Database,
@@ -604,9 +626,7 @@ fn verified_recovery_snapshot(
         if !recovery_snapshot_matches(&snapshot, candidate) {
             continue;
         }
-        // The database says this settlement is still pending. A receipt-local
-        // ACK is historical bookkeeping and must never suppress the guarded
-        // financial transaction.
+        // Only database authority decides whether finance needs replay.
         snapshot.financial_ack = None;
         let Ok(value) = serde_json::to_value(&snapshot) else {
             return RecoveryReceipt::Incompatible;
@@ -1515,6 +1535,19 @@ impl Journal {
             }
             .await;
             let acknowledged = result.is_ok();
+            // Once the operational receipt exists, identity no longer needs
+            // to wait for the financial writer. Its retry shares the same ACK.
+            if acknowledged
+                && snapshot.separate_conversation
+                && snapshot.conversation_state == ConversationState::Pending
+                && let (Some(claim), Some(seed)) = (&snapshot.claim, &snapshot.conversation)
+            {
+                journal.wake.notify_one();
+                if let Err(error) = writes.enqueue_identity(&database, claim, receipt_id, seed).await {
+                    tracing::warn!(%request_id, %receipt_id, error_category = error.diagnostic_category(),
+                        "conversation enqueue deferred after operational acknowledgement");
+                }
+            }
             let mut pending = journal
                 .pending
                 .lock()
@@ -1998,6 +2031,70 @@ impl Journal {
         }
     }
 
+    /// Recover only the metadata duty. Never replay finance, annotate unknown,
+    /// or retire the source receipt on behalf of its journal.
+    pub(crate) async fn recover_applied_conversations_page(
+        &self,
+        database: &Database,
+        limit: i64,
+        scan: &mut crate::db::PendingProxySettlementRecoveryScan,
+    ) -> Result<u64, crate::error::AppError> {
+        let page = database
+            .applied_conversation_recovery_page(limit, scan)
+            .await?;
+        if page.candidates.is_empty() {
+            return Ok(0);
+        }
+        let namespaces = match &self.archive {
+            Some(archive) => Some(
+                archive
+                    .terminal_receipt_namespaces(self.receipt_namespace())
+                    .await?,
+            ),
+            None => None,
+        };
+        let mut recovered = 0;
+        for candidate in page.candidates {
+            let sources = match self
+                .recovery_receipt_sources(candidate.receipt_id, namespaces.as_deref())
+                .await
+            {
+                Ok(sources) => sources,
+                Err(error) => {
+                    tracing::warn!(request_id = %candidate.claim.request_id,
+                        error_category = error.diagnostic_category(), "conversation receipt read deferred");
+                    continue;
+                }
+            };
+            let RecoveryReceipt::Ready(snapshot) = verified_recovery_snapshot(sources, &candidate)
+            else {
+                tracing::debug!(request_id = %candidate.claim.request_id, "no verified conversation receipt");
+                continue;
+            };
+            if !snapshot.separate_conversation
+                || snapshot.conversation_state != ConversationState::Pending
+            {
+                continue;
+            }
+            let Some(seed) = snapshot.conversation.as_ref() else {
+                continue;
+            };
+            match database
+                .enqueue_operational_conversation_archive(
+                    &candidate.claim,
+                    candidate.receipt_id,
+                    &seed.input(),
+                )
+                .await
+            {
+                Ok(()) => recovered += 1,
+                Err(error) => tracing::warn!(request_id = %candidate.claim.request_id,
+                    error_category = error.diagnostic_category(), "conversation receipt enqueue deferred"),
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Recover terminal settlements from durable database authority instead of
     /// discovering receipts only by a process-local directory or namespace.
     /// The cursor advances after at most `limit` pending rows and remains
@@ -2215,19 +2312,12 @@ impl Journal {
             } else {
                 match (&pending_write.claim, &pending_write.conversation) {
                     (Some(claim), Some(conversation)) => {
-                        let input = crate::db::ProxyConversationInput {
-                            key: &conversation.key,
-                            request_json: &conversation.request_json,
-                            hints: &conversation.hints,
-                            client_name: conversation.client_name.as_deref(),
-                            upstream_response_id: conversation.upstream_response_id.as_deref(),
-                        };
                         // Identity is bounded receipt metadata, not archive
                         // content. Publish it even while the durable source is
                         // pending, without acknowledging conversation completion
                         // or releasing receipt/body ownership below.
-                        let identity_enqueued = database
-                            .enqueue_operational_conversation_archive(claim, receipt_id, &input)
+                        let identity_enqueued = writes
+                            .enqueue_identity(&database, claim, receipt_id, conversation)
                             .await;
                         let source = crate::gateway_body::request_spool::request_body_object_key(
                             &request_id.to_string(),
