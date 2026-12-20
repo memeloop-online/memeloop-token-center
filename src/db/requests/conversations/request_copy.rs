@@ -80,10 +80,31 @@ impl Database {
     pub(crate) const ARCHIVE_HEARTBEAT_INTERVAL: std::time::Duration =
         std::time::Duration::from_secs(30);
 
-    /// Drive a future holding an archive claim and renew the claim while it runs.
     pub(crate) async fn drive_archive_with_heartbeat<A, R, F>(
         lease_owner: Uuid,
         request_id: Uuid,
+        archive: A,
+        renew: F,
+    ) -> Result<bool, AppError>
+    where
+        A: std::future::Future<Output = Result<bool, AppError>>,
+        R: std::future::Future<Output = Result<bool, AppError>>,
+        F: FnMut() -> R,
+    {
+        Self::drive_archive_with_heartbeat_at_interval(
+            lease_owner,
+            request_id,
+            Self::ARCHIVE_HEARTBEAT_INTERVAL,
+            archive,
+            renew,
+        )
+        .await
+    }
+
+    async fn drive_archive_with_heartbeat_at_interval<A, R, F>(
+        lease_owner: Uuid,
+        request_id: Uuid,
+        interval: std::time::Duration,
         archive: A,
         mut renew: F,
     ) -> Result<bool, AppError>
@@ -93,7 +114,7 @@ impl Database {
         F: FnMut() -> R,
     {
         tokio::pin!(archive);
-        let mut heartbeat = tokio::time::interval(Self::ARCHIVE_HEARTBEAT_INTERVAL);
+        let mut heartbeat = tokio::time::interval(interval);
         heartbeat.tick().await;
         loop {
             tokio::select! {
@@ -117,7 +138,6 @@ impl Database {
         }
     }
 
-    /// Keep the session-body archive lease alive until the supplied write finishes.
     pub(crate) async fn drive_session_body_archive_with_heartbeat<A>(
         &self,
         lease_owner: Uuid,
@@ -137,9 +157,38 @@ impl Database {
         .await
     }
 
+    async fn drive_session_body_archive_with_heartbeat_at_interval<A>(
+        &self,
+        lease_owner: Uuid,
+        request_id: Uuid,
+        interval: std::time::Duration,
+        archive: A,
+    ) -> Result<bool, AppError>
+    where
+        A: std::future::Future<Output = Result<bool, AppError>>,
+    {
+        Self::drive_archive_with_heartbeat_at_interval(
+            lease_owner,
+            request_id,
+            interval,
+            archive,
+            || self.heartbeat_session_body_archive(lease_owner, request_id, interval),
+        )
+        .await
+    }
+
     pub async fn project_exact_request_copy(
         &self,
         copy: &ExactRequestArchiveCopy,
+    ) -> Result<bool, AppError> {
+        self.project_exact_request_copy_at_interval(copy, Self::ARCHIVE_HEARTBEAT_INTERVAL)
+            .await
+    }
+
+    pub(super) async fn project_exact_request_copy_at_interval(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        interval: std::time::Duration,
     ) -> Result<bool, AppError> {
         self.verify_reviewed_session_archive_schema().await?;
         let Some(review) = copy.terminal_review(&copy.request.object_locator) else {
@@ -186,20 +235,16 @@ impl Database {
                 None,
             );
             let result = self
-                .drive_session_body_archive_with_heartbeat(owner, copy.request_id, archive_write)
-                .await;
-            if !matches!(result, Ok(true)) {
-                sqlx::query(
-                    "UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL,
-                    terminal_lease_expires_at=NULL WHERE request_id=$1 AND terminal_lease_owner=$2
-                    AND projected_at IS NULL",
+                .drive_session_body_archive_with_heartbeat_at_interval(
+                    owner,
+                    copy.request_id,
+                    interval,
+                    archive_write,
                 )
-                .bind(copy.request_id.to_string())
-                .bind(owner.to_string())
-                .execute(&self.pool)
-                .await?;
-            }
-            return Ok(result? && self.request_copy_projection_matches(copy).await?);
+                .await;
+            return self
+                .finish_exact_request_copy_projection(copy, owner, result)
+                .await;
         }
         let archive = self.body_archive()?;
         let (tenant, hints, successful) = self.conversation_object_context(copy.request_id).await?;
@@ -259,8 +304,23 @@ impl Database {
             &encoded,
         );
         let result = self
-            .drive_session_body_archive_with_heartbeat(owner, copy.request_id, archive_write)
+            .drive_session_body_archive_with_heartbeat_at_interval(
+                owner,
+                copy.request_id,
+                interval,
+                archive_write,
+            )
             .await;
+        self.finish_exact_request_copy_projection(copy, owner, result)
+            .await
+    }
+
+    pub(super) async fn finish_exact_request_copy_projection(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        owner: Uuid,
+        result: Result<bool, AppError>,
+    ) -> Result<bool, AppError> {
         if !matches!(result, Ok(true)) {
             sqlx::query(
                 "UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL,
@@ -272,7 +332,10 @@ impl Database {
             .execute(&self.pool)
             .await?;
         }
-        Ok(result? && self.request_copy_projection_matches(copy).await?)
+        match result {
+            Ok(_) => self.request_copy_projection_matches(copy).await,
+            Err(error) => Err(error),
+        }
     }
 
     async fn retained_request_copy(
