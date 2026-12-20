@@ -238,29 +238,30 @@ impl ArchiveStore {
         let mut cleaned = 0;
         for (store, identity) in stores {
             let mut listed = store.list(Some(&prefix));
-            let mut observed = 0;
             while let Some(item) = listed.next().await {
-                if observed >= 4 {
-                    break;
-                }
-                observed += 1;
-                let meta = item?;
-                let bytes = read_metadata(&store, &meta.location).await?;
-                let owner: CarrierObjectOwner =
-                    serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-                let key = owner.key()?;
-                if owner.backend_identity != identity || owner.path(RELEASES)? != meta.location {
-                    return Err(invalid());
-                }
-                if let Some(database) = database
-                    && database.historical_staging_retirement_held(key).await?
-                {
-                    continue;
-                }
-                match self.finish_carrier_release(&store, &owner).await {
-                    Ok(()) => cleaned += 1,
-                    Err(_) => tracing::warn!(
+                let release = async {
+                    let meta = item?;
+                    let bytes = read_metadata(&store, &meta.location).await?;
+                    let owner: CarrierObjectOwner =
+                        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                    let key = owner.key()?;
+                    if owner.backend_identity != identity || owner.path(RELEASES)? != meta.location
+                    {
+                        return Err(invalid());
+                    }
+                    if let Some(database) = database
+                        && database.historical_staging_retirement_held(key).await?
+                    {
+                        return Ok(false);
+                    }
+                    self.finish_carrier_release(&store, &owner).await?;
+                    Ok(true)
+                };
+                match release.await {
+                    Ok(done) => cleaned += u64::from(done),
+                    Err(error) => tracing::warn!(
                         stage = "carrier_cleanup",
+                        error_category = error.diagnostic_category(),
                         "durable carrier cleanup deferred"
                     ),
                 }
@@ -306,6 +307,13 @@ mod tests {
         assert_eq!(archive.get(&locator).await.unwrap(), bytes);
         // Model a crash after release intent, before body deletion. A fresh
         // pass recovers from remote metadata without the original RAM owner.
+        // Unreadable earlier receipts must not starve the valid release.
+        for i in 0..5 {
+            archive
+                .put(&format!("{RELEASES}/-bad-{i}"), Bytes::from_static(b"bad"))
+                .await
+                .unwrap();
+        }
         immutable_metadata(
             &archive.inner,
             &owner.path(RELEASES).unwrap(),

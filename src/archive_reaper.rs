@@ -155,22 +155,26 @@ impl ArchiveReaper {
         })
     }
 
-    /// Runs one bounded promote-and-claim pass. Per-attempt failures are
-    /// persisted and do not prevent another candidate in the batch from being
-    /// claimed.
-    pub async fn reap_once(&self) -> Result<ArchiveReaperPass, AppError> {
-        // Retry persisted releases with current historical retention authority.
-        if self
+    async fn retry_carrier_releases(&self) {
+        if let Err(error) = self
             .archive
             .reap_released_carrier_objects(&self.database)
             .await
-            .is_err()
         {
             tracing::warn!(
                 stage = "carrier_cleanup",
+                error_category = error.diagnostic_category(),
                 "released carrier cleanup deferred"
             );
         }
+    }
+
+    pub async fn reap_once(&self) -> Result<ArchiveReaperPass, AppError> {
+        let (_, pass) = tokio::join!(self.retry_carrier_releases(), self.promote_and_clean());
+        pass
+    }
+
+    async fn promote_and_clean(&self) -> Result<ArchiveReaperPass, AppError> {
         let promoted = self
             .database
             .promote_stale_archive_staging_attempts()
@@ -255,6 +259,12 @@ impl ArchiveReaper {
             biased;
             _ = self.run_cleanup(shutdown) => {}
             _ = self.run_source_replay() => {}
+            _ = async {
+                loop {
+                    self.retry_carrier_releases().await;
+                    tokio::time::sleep(ARCHIVE_REAPER_INTERVAL).await;
+                }
+            } => {}
         }
     }
 
@@ -280,7 +290,7 @@ impl ArchiveReaper {
                     }
                 }
                 result = async {
-                    if full_pass { self.reap_once().await } else { self.cleanup_batch().await }
+                    if full_pass { self.promote_and_clean().await } else { self.cleanup_batch().await }
                 } => {
                     drain = matches!(result, Ok(pass) if pass.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64 && pass.cleaned > 0);
                     if result.is_err() {
