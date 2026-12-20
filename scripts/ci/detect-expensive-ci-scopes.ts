@@ -87,6 +87,11 @@ if (eventName === 'pull_request' && !forceFull && changes.length === 0) {
 const memorySafe = /^(?:docs\/|web\/|charts\/|openapi\/|tests\/(?!load(?:\/|$))|README\.md$|LICENSE$|\.gitignore$|compose\.yaml$)/;
 const fullCoverage = forceFull || (eventName === 'push' && !verifiedMergeMode);
 const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.length > 0;
+// These modules are compiled under #[cfg(test)] in proxy.rs, db/mod.rs and
+// worker.rs. Keep Rust and signed-host coverage, including archive checks.
+const rustTestsOnly = verifiedPr && paths.every(path =>
+  /^src\/(?:api\/proxy|db)\/tests(?:\/\w+)*\.rs$/.test(path)
+  || /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
@@ -97,7 +102,7 @@ const postgresOpsInputs = new Set([
 // Docs has its own site build and Chromium preview. Keep release builds on push.
 const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
 const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
-const memory = eventName === 'push' || fullCoverage || (!staticPr && paths.some((path) => !memorySafe.test(path)));
+const memory = eventName === 'push' || fullCoverage || (!staticPr && !rustTestsOnly && paths.some((path) => !memorySafe.test(path)));
 // Both sides of rename/copy records participate, so a move to or from any
 // executable path stays full. Documentation and the browser application have
 // no service-binary inputs; treating that combined presentation-only surface
@@ -110,7 +115,7 @@ const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const staticOnly = staticContractsOnly || staticPr;
-const web = fullCoverage || !staticOnly;
+const web = fullCoverage || !(staticOnly || rustTestsOnly);
 const rust = fullCoverage || !(staticOnly || presentationOnly);
 // Narrow individual jobs only for verified PRs, including both sides of moves.
 // Service E2E, Rust and memory coverage do not depend on these exclusions.
@@ -127,7 +132,7 @@ const runtimeInputs = new Set([
 // database migrations. Keep schema and plugin code on its image-build path.
 const serviceOnly = (path: string) => runtimeInputs.has(path) || requestModule.test(path)
   || /^src\/db\/migrations(?:\/\w+)*\.rs$/.test(path);
-const installerUnchanged = verifiedPr && paths.every(serviceOnly);
+const installerUnchanged = rustTestsOnly || (verifiedPr && paths.every(serviceOnly));
 const pluginInstaller = fullCoverage || (!installerUnchanged && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
 
 const forwardingInputs = new Set([
@@ -147,7 +152,7 @@ const browserContracts = web && !browserUnchanged;
 // observation_prefix migration code uses conversations::prefix_storage.
 const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(path) || forwardingInputs.has(path)
   || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
-const migration = rust && !migrationUnchanged;
+const migration = rust && !rustTestsOnly && !migrationUnchanged;
 
 // CNPG backup contracts exercise Docker, pinned fixture images and deployment
 // preparations. Keep verified PRs on the full path for backup, deployment, CI
