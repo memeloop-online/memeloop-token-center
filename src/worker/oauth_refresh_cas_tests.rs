@@ -241,11 +241,39 @@ async fn oauth_worker_applies_live_override_and_restores_inherited_percent() {
             assert_eq!(f.exchanges().await, 0);
             publish(3, Some(55));
         }
-        // Both Workers scan generation 1 at the same time. The shared claim
-        // permits one remote exchange and installs one new generation.
-        let ((), ()) = tokio::join!(
-            Box::pin(run_oauth_batch_for_test(&f.state)),
-            Box::pin(run_oauth_batch_for_test(&f.state)),
+        let refresh_at_percent = f.state.runtime_settings.resolve(
+            crate::runtime_settings::RuntimeSettings::OAUTH_REFRESH_AT_PERCENT,
+            f.state.config.oauth_refresh_at_percent.into(),
+        ) as i64;
+        let scan = |mut cursor| {
+            let state = &f.state;
+            async move {
+                state
+                    .db
+                    .oauth_refresh_candidates_for_catalog(
+                        crate::db::unix_millis(),
+                        refresh_at_percent,
+                        &mut cursor,
+                        20,
+                        &state.providers,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let first_candidates = scan(crate::db::OAuthScanCursor::default()).await;
+        let second_candidates = scan(crate::db::OAuthScanCursor::default()).await;
+        assert_eq!(first_candidates, vec![(f.account, 1)]);
+        assert_eq!(second_candidates, first_candidates);
+
+        // Both Workers process the independently scanned generation 1. The
+        // shared claim permits one remote exchange and one new generation.
+        let (account_id, generation) = first_candidates[0];
+        let first_blocking = BlockingTasks::new();
+        let second_blocking = BlockingTasks::new();
+        tokio::join!(
+            refresh_expiring_oauth(&f.state, account_id, generation, &first_blocking),
+            refresh_expiring_oauth(&f.state, account_id, generation, &second_blocking),
         );
         assert_eq!(f.exchanges().await, 1);
         let generation: i64 =
