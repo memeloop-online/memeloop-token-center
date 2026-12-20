@@ -315,8 +315,11 @@ impl Database {
         if !matches!(self.backend, DatabaseBackend::PostgreSql) {
             return Ok(());
         }
-        let scan:bool=sqlx::query_scalar("SELECT legacy_column AND NOT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1")
-            .fetch_one(&self.pool).await?;
+        let (scan, active): (bool, bool) = sqlx::query_as(
+            "SELECT legacy_column AND NOT legacy_sweep_complete, legacy_writers_active FROM request_started_duty_receipt WHERE singleton=1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         if !scan {
             return Ok(());
         }
@@ -357,7 +360,7 @@ impl Database {
         // Relation text comes exclusively from quote_ident(catalog names).
         // The existing (id,created_at) PK bounds this page even without 164.
         let statement = format!(
-            "SELECT id,created_at,tenant_id,key_id FROM ONLY {relation} WHERE (id,created_at)>($1,$2) ORDER BY id,created_at LIMIT 32"
+            "SELECT id,created_at,tenant_id,key_id,started_event_pending FROM ONLY {relation} WHERE (id,created_at)>($1,$2) ORDER BY id,created_at LIMIT 32"
         );
         let mut reader = self.pool.begin().await?;
         sqlx::query("SET LOCAL statement_timeout='500ms'")
@@ -374,21 +377,63 @@ impl Database {
                 .bind(oid).bind(&after_id).bind(after_at).bind(oid+1).execute(&self.pool).await?;
             return Ok(());
         }
+        struct Candidate {
+            id: String,
+            created_at: i64,
+            tenant_id: String,
+            key_id: String,
+            pending: i64,
+        }
+        let rows: Vec<Candidate> = rows
+            .into_iter()
+            .map(|row| {
+                Ok(Candidate {
+                    id: row.try_get("id")?,
+                    created_at: row.try_get("created_at")?,
+                    tenant_id: row.try_get("tenant_id")?,
+                    key_id: row.try_get("key_id")?,
+                    pending: row.try_get("started_event_pending")?,
+                })
+            })
+            .collect::<Result<_, sqlx::Error>>()?;
         let started = std::time::Instant::now();
-        for row in rows {
+        let mut index = 0;
+        while index < rows.len() {
             if started.elapsed() >= std::time::Duration::from_millis(500) {
                 break;
             }
-            let id: String = row.try_get("id")?;
-            let at: i64 = row.try_get("created_at")?;
-            let tenant: String = row.try_get("tenant_id")?;
-            let key: String = row.try_get("key_id")?;
+            let row = &rows[index];
+            if !active && row.pending == 0 {
+                // No legacy writer can set this marker after handoff. Advance a
+                // whole contiguous cleared range without touching its rows or
+                // committing once per row.
+                let mut end = index + 1;
+                while end < rows.len() && rows[end].pending == 0 {
+                    end += 1;
+                }
+                let last = &rows[end - 1];
+                let mut tx = self.begin_write_transaction().await?;
+                sqlx::query("SET LOCAL statement_timeout='500ms'")
+                    .execute(&mut *tx)
+                    .await?;
+                let advanced = sqlx::query("UPDATE request_started_duty_scan SET after_id=$4,after_at=$5 WHERE singleton=1 AND leaf_oid=$1 AND after_id=$2 AND after_at=$3")
+                    .bind(oid).bind(&after_id).bind(after_at).bind(&last.id).bind(last.created_at).execute(&mut *tx).await?;
+                if advanced.rows_affected() != 1 {
+                    tx.rollback().await?;
+                    break;
+                }
+                tx.commit().await?;
+                after_id.clone_from(&last.id);
+                after_at = last.created_at;
+                index = end;
+                continue;
+            }
             let mut tx = self.begin_write_transaction().await?;
             sqlx::query("SET LOCAL statement_timeout='500ms'")
                 .execute(&mut *tx)
                 .await?;
             let source=sqlx::query("SELECT reservation_id,protocol,model,request_object,started_event_pending FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
-                .bind(&id).bind(at).bind(&tenant).bind(&key).fetch_optional(&mut *tx).await?;
+                .bind(&row.id).bind(row.created_at).bind(&row.tenant_id).bind(&row.key_id).fetch_optional(&mut *tx).await?;
             let Some(source) = source else {
                 tx.rollback().await?;
                 break;
@@ -397,9 +442,9 @@ impl Database {
                 // Do not transfer a stale snapshot after an old publisher has
                 // cleared the marker. This check holds the same source mutex.
                 let request = NewRequest {
-                    request_id: parse_uuid(id.clone())?,
-                    tenant_id: parse_uuid(tenant)?,
-                    key_id: parse_uuid(key)?,
+                    request_id: parse_uuid(row.id.clone())?,
+                    tenant_id: parse_uuid(row.tenant_id.clone())?,
+                    key_id: parse_uuid(row.key_id.clone())?,
                     reservation_id: parse_uuid(source.try_get("reservation_id")?)?,
                     protocol: source.try_get("protocol")?,
                     model: source.try_get("model")?,
@@ -407,25 +452,26 @@ impl Database {
                     upstream_account_id: None,
                     model_route_id: None,
                 };
-                let active = legacy_writers_active(&mut tx).await?;
-                insert_frozen(&mut tx, &request, at, active).await?;
-                if !active {
+                let writers_active = active && legacy_writers_active(&mut tx).await?;
+                insert_frozen(&mut tx, &request, row.created_at, writers_active).await?;
+                if !writers_active {
                     // After the explicit old-publisher handoff, move the real
                     // marker once. Frozen publication can now outlive its source.
                     sqlx::query("UPDATE request_records SET started_event_pending=0 WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND started_event_pending=1")
-                        .bind(&id).bind(at).bind(request.tenant_id.to_string()).bind(request.key_id.to_string())
+                        .bind(&row.id).bind(row.created_at).bind(request.tenant_id.to_string()).bind(request.key_id.to_string())
                         .execute(&mut *tx).await?;
                 }
             }
             let advanced=sqlx::query("UPDATE request_started_duty_scan SET after_id=$4,after_at=$5 WHERE singleton=1 AND leaf_oid=$1 AND after_id=$2 AND after_at=$3")
-                .bind(oid).bind(&after_id).bind(after_at).bind(&id).bind(at).execute(&mut *tx).await?;
+                .bind(oid).bind(&after_id).bind(after_at).bind(&row.id).bind(row.created_at).execute(&mut *tx).await?;
             if advanced.rows_affected() != 1 {
                 tx.rollback().await?;
                 break;
             }
             tx.commit().await?;
-            after_id = id;
-            after_at = at;
+            after_id.clone_from(&row.id);
+            after_at = row.created_at;
+            index += 1;
         }
         Ok(())
     }
@@ -434,6 +480,176 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn exercise_legacy_started_duty_scan(db: &Database) {
+        sqlx::query("DELETE FROM request_records")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let tenant_id = Uuid::now_v7();
+        let key_id = Uuid::now_v7();
+        let reservation_id = Uuid::now_v7();
+        let ids: Vec<String> = (1..=40)
+            .map(|value| Uuid::from_u128(value).to_string())
+            .collect();
+        for id in &ids {
+            sqlx::query("INSERT INTO request_records(id,created_at,tenant_id,key_id,reservation_id,protocol,model,request_object,started_event_pending) VALUES($1,1,$2,$3,$4,'openai','frozen-model','legacy://scan',$5)")
+                .bind(id).bind(tenant_id.to_string()).bind(key_id.to_string()).bind(reservation_id.to_string())
+                .bind(0_i64).execute(&db.pool).await.unwrap();
+        }
+
+        // Before handoff an old publisher still owns the source mutex. The
+        // sweep may freeze a legacy duty but must leave the marker for it.
+        let pending = &ids[33];
+        sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1")
+            .bind(pending)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE request_started_duty_receipt SET legacy_column=true,legacy_writers_active=true,legacy_sweep_complete=false WHERE singleton=1")
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE request_started_duty_scan SET leaf_oid=0,after_id='',after_at=0 WHERE singleton=1")
+            .execute(&db.pool).await.unwrap();
+        let mut observed = false;
+        for _ in 0..256 {
+            db.recover_legacy_started_duty_page().await.unwrap();
+            let frozen: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM request_started_event_duties WHERE request_id=$1 AND legacy_marker)",
+            )
+            .bind(pending)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if frozen {
+                observed = true;
+                break;
+            }
+        }
+        assert!(observed, "active legacy publishers retain their duty");
+        let marker: i64 = sqlx::query_scalar(
+            "SELECT started_event_pending FROM request_records WHERE id=$1",
+        )
+        .bind(pending)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marker, 1);
+        sqlx::query("UPDATE request_records SET started_event_pending=0 WHERE id=$1")
+            .bind(pending)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let mut tx = db.pool.begin().await.unwrap();
+        assert!(take(&mut tx, pending).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+
+        // After handoff a cleared page advances its checkpoint once. A trigger
+        // makes per-row checkpoint commits visible even when row counts match.
+        db.retire_legacy_started_publishers().await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE started_duty_scan_advances(advances BIGINT NOT NULL);
+             INSERT INTO started_duty_scan_advances VALUES (0);
+             CREATE FUNCTION count_started_duty_scan_advance() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF OLD.leaf_oid = NEW.leaf_oid THEN
+                     UPDATE started_duty_scan_advances SET advances = advances + 1;
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER count_started_duty_scan_advance AFTER UPDATE
+             ON request_started_duty_scan FOR EACH ROW
+             EXECUTE FUNCTION count_started_duty_scan_advance();",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let mut complete = false;
+        for _ in 0..256 {
+            db.recover_legacy_started_duty_page().await.unwrap();
+            complete = sqlx::query_scalar(
+                "SELECT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if complete {
+                break;
+            }
+        }
+        assert!(complete);
+        let advances: i64 =
+            sqlx::query_scalar("SELECT advances FROM started_duty_scan_advances")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(advances, 2, "two 32-row pages commit one range each");
+
+        // A busy pending row stops the checkpoint just before itself. Once the
+        // lock clears, the next pass freezes and clears it without skipping it.
+        sqlx::query("UPDATE request_started_duty_receipt SET legacy_sweep_complete=false WHERE singleton=1")
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE request_started_duty_scan SET leaf_oid=0,after_id='',after_at=0 WHERE singleton=1")
+            .execute(&db.pool).await.unwrap();
+        sqlx::query("UPDATE request_records SET started_event_pending=1 WHERE id=$1")
+            .bind(pending)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let mut blocker = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(pending)
+            .fetch_one(&mut *blocker)
+            .await
+            .unwrap();
+        let mut stopped_before_pending = false;
+        for _ in 0..256 {
+            db.recover_legacy_started_duty_page().await.unwrap();
+            let after_id: String = sqlx::query_scalar(
+                "SELECT after_id FROM request_started_duty_scan WHERE singleton=1",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if after_id == ids[32] {
+                stopped_before_pending = true;
+                break;
+            }
+        }
+        assert!(stopped_before_pending);
+        let frozen: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM request_started_event_duties WHERE request_id=$1)",
+        )
+        .bind(pending)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!frozen, "a locked pending row must not be skipped");
+        blocker.rollback().await.unwrap();
+
+        complete = false;
+        for _ in 0..256 {
+            db.recover_legacy_started_duty_page().await.unwrap();
+            complete = sqlx::query_scalar(
+                "SELECT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if complete {
+                break;
+            }
+        }
+        assert!(complete);
+        let (legacy, marker): (bool, i64) = sqlx::query_as(
+            "SELECT d.legacy_marker,r.started_event_pending FROM request_started_event_duties d JOIN request_records r ON r.id=d.request_id WHERE d.request_id=$1",
+        )
+        .bind(pending)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!legacy);
+        assert_eq!(marker, 0);
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL"]
@@ -480,6 +696,7 @@ mod tests {
                     assert!(take(&mut tx,&request.request_id.to_string()).await.unwrap().is_none());
                     tx.commit().await.unwrap();
                     let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM request_started_event_duties").fetch_one(&db.pool).await.unwrap(); assert_eq!(count,0);
+                    exercise_legacy_started_duty_scan(&db).await;
                 }
                 let mut tx=db.pool.begin().await.unwrap();
                 sqlx::query("DELETE FROM request_started_duty_receipt").execute(&mut *tx).await.unwrap();
