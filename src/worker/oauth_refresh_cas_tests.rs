@@ -271,9 +271,16 @@ async fn oauth_worker_applies_live_override_and_restores_inherited_percent() {
         let (account_id, generation) = first_candidates[0];
         let first_blocking = BlockingTasks::new();
         let second_blocking = BlockingTasks::new();
+        let refresh_barrier = tokio::sync::Barrier::new(2);
         tokio::join!(
-            refresh_expiring_oauth(&f.state, account_id, generation, &first_blocking),
-            refresh_expiring_oauth(&f.state, account_id, generation, &second_blocking),
+            async {
+                refresh_barrier.wait().await;
+                refresh_expiring_oauth(&f.state, account_id, generation, &first_blocking).await
+            },
+            async {
+                refresh_barrier.wait().await;
+                refresh_expiring_oauth(&f.state, account_id, generation, &second_blocking).await
+            },
         );
         assert_eq!(f.exchanges().await, 1);
         let generation: i64 =
