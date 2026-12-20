@@ -70,12 +70,16 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   const browser = jobs['web-browser']!;
   assert.equal(browser.strategy?.matrix, undefined);
   assert.equal(browser.env?.BROWSER_EVIDENCE_ARTIFACT, 'browser-contracts-${{ github.sha }}');
+  const browserContracts = browser.steps!.find(step => step.name === 'Run browser-backed web contracts');
+  assert.ok(browserContracts);
+  assert.equal(browserContracts['continue-on-error'], undefined);
   const uploads = browser.steps!.filter(step => step.uses?.startsWith('actions/upload-artifact@'));
   assert.equal(uploads.length, 1);
   assert.equal(uploads[0]?.with?.name, '${{ env.BROWSER_EVIDENCE_ARTIFACT }}');
   assert.equal(uploads[0]?.with?.path, 'web/e2e-artifacts/');
   assert.equal(uploads[0]?.with?.['retention-days'], 14);
   assert.equal(uploads[0]?.if, '${{ !cancelled() }}');
+  assert.equal(uploads[0]?.['continue-on-error'], true);
 });
 
 test('both web checks reuse only the locked Playwright Chromium installation on isolated runners', async () => {
