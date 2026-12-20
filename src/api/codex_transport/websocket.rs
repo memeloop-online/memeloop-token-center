@@ -14,21 +14,102 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub(in crate::api) struct Session {
     key: String,
-    idle: Arc<Mutex<Option<Idle>>>,
+    state: Arc<Mutex<State>>,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self {
             key: Uuid::now_v7().to_string(),
-            idle: Arc::default(),
+            state: Arc::default(),
         }
     }
 }
 
-enum Idle {
+#[derive(Default)]
+struct State {
+    idle: Option<Box<Native>>,
+    empty_warmup: Option<String>,
+    stateless: Option<Stateless>,
+}
+
+struct Stateless {
+    response: String,
+    source: MissingSource,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MissingSource {
+    NoCommittedParent,
+    NativeParentMismatch,
+    UnknownInSession,
+    StatelessAdapter,
+    HistoryWarmup,
+    StateUnavailable,
+    PinnedRouteUnavailable,
+    IdentityChanged,
+    IdleSocketUnavailable,
+    ConnectionLost,
+    UpstreamRejected,
+}
+
+impl MissingSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NoCommittedParent => "no_committed_parent",
+            Self::NativeParentMismatch => "native_parent_mismatch",
+            Self::UnknownInSession => "unknown_in_session",
+            Self::StatelessAdapter => "stateless_adapter",
+            Self::HistoryWarmup => "history_warmup",
+            Self::StateUnavailable => "state_unavailable",
+            Self::PinnedRouteUnavailable => "pinned_route_unavailable",
+            Self::IdentityChanged => "identity_changed",
+            Self::IdleSocketUnavailable => "idle_socket_unavailable",
+            Self::ConnectionLost => "connection_lost",
+            Self::UpstreamRejected => "upstream_rejected",
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ParentLookup {
+    Native(Uuid, Uuid),
+    EmptyWarmup,
+    Missing(MissingSource),
+}
+
+impl State {
+    fn resolve_parent(&self, response_id: &str) -> ParentLookup {
+        if let Some(native) = &self.idle
+            && native.response == response_id
+        {
+            return ParentLookup::Native(native.identity.account, native.identity.route);
+        }
+        if self.empty_warmup.as_deref() == Some(response_id) {
+            return ParentLookup::EmptyWarmup;
+        }
+        if let Some(stateless) = &self.stateless
+            && stateless.response == response_id
+        {
+            return ParentLookup::Missing(stateless.source);
+        }
+        if self.idle.is_some() {
+            ParentLookup::Missing(MissingSource::NativeParentMismatch)
+        } else if self.empty_warmup.is_some() || self.stateless.is_some() {
+            ParentLookup::Missing(MissingSource::UnknownInSession)
+        } else {
+            ParentLookup::Missing(MissingSource::NoCommittedParent)
+        }
+    }
+}
+
+enum Pending {
     Native(Box<Native>),
     EmptyWarmup(String),
+    Stateless {
+        response: String,
+        source: MissingSource,
+    },
 }
 
 struct Native {
@@ -53,7 +134,7 @@ struct Identity {
 pub(in crate::api) struct Turn {
     session: Session,
     previous: Option<String>,
-    pending: Arc<Mutex<Option<Idle>>>,
+    pending: Arc<Mutex<Option<Pending>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
     downstream: tokio::sync::watch::Receiver<()>,
     native: Arc<Mutex<Option<Binding>>>,
@@ -102,6 +183,15 @@ impl ControlWrite {
 
 const MISSING: &str = "previous_response_not_found";
 
+fn warn_missing_parent(request_id: Uuid, stage: &'static str, source: MissingSource) {
+    tracing::warn!(
+        %request_id,
+        stage,
+        missing_source = source.as_str(),
+        "WebSocket parent response unavailable"
+    );
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::api) struct WireSession<'a> {
     pub(in crate::api) id: &'a str,
@@ -148,18 +238,30 @@ impl Session {
             object.remove("generate");
         }
         let pin = if let Some(id) = &previous {
-            let guard = self.idle.lock().map_err(|_| MISSING)?;
-            match guard.as_ref() {
-                Some(Idle::Native(idle)) if idle.response == *id => {
-                    Some((idle.identity.account, idle.identity.route))
-                }
-                Some(Idle::EmptyWarmup(response)) if response == id => {
+            let state = self.state.lock().map_err(|_| {
+                warn_missing_parent(
+                    crate::api::proxy_diagnostics::Context::current().request_id,
+                    "websocket_parent_resolution",
+                    MissingSource::StateUnavailable,
+                );
+                MISSING
+            })?;
+            match state.resolve_parent(id) {
+                ParentLookup::Native(account, route) => Some((account, route)),
+                ParentLookup::EmptyWarmup => {
                     // An empty local prewarm contributed no history to this input.
                     object.remove("previous_response_id");
                     previous = None;
                     None
                 }
-                _ => return Err(MISSING),
+                ParentLookup::Missing(source) => {
+                    warn_missing_parent(
+                        crate::api::proxy_diagnostics::Context::current().request_id,
+                        "websocket_parent_resolution",
+                        source,
+                    );
+                    return Err(MISSING);
+                }
             }
         } else {
             None
@@ -198,6 +300,57 @@ fn self_contained_checkpoint_replaces_only_its_own_previous_response() {
     assert!(request.get("previous_response_id").is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn parent_state_keeps_one_recent_value_per_non_native_source() {
+    let mut state = State::default();
+    assert_eq!(
+        state.resolve_parent("resp_missing"),
+        ParentLookup::Missing(MissingSource::NoCommittedParent)
+    );
+
+    state.empty_warmup = Some("resp_warm_a".into());
+    assert_eq!(
+        state.resolve_parent("resp_warm_a"),
+        ParentLookup::EmptyWarmup
+    );
+
+    state.empty_warmup = Some("resp_warm_b".into());
+    assert_eq!(
+        state.resolve_parent("resp_warm_b"),
+        ParentLookup::EmptyWarmup
+    );
+    assert_eq!(
+        state.resolve_parent("resp_warm_a"),
+        ParentLookup::Missing(MissingSource::UnknownInSession)
+    );
+
+    state.stateless = Some(Stateless {
+        response: "resp_http".into(),
+        source: MissingSource::StatelessAdapter,
+    });
+    assert_eq!(
+        state.resolve_parent("resp_http"),
+        ParentLookup::Missing(MissingSource::StatelessAdapter)
+    );
+    state.stateless = Some(Stateless {
+        response: "resp_history_warmup".into(),
+        source: MissingSource::HistoryWarmup,
+    });
+    assert_eq!(
+        state.resolve_parent("resp_http"),
+        ParentLookup::Missing(MissingSource::UnknownInSession)
+    );
+    assert_eq!(
+        state.resolve_parent("resp_history_warmup"),
+        ParentLookup::Missing(MissingSource::HistoryWarmup)
+    );
+    assert_eq!(
+        State::default().resolve_parent("resp_warm_a"),
+        ParentLookup::Missing(MissingSource::NoCommittedParent)
+    );
+}
+
 impl Turn {
     pub(in crate::api) fn binding(&self) -> Option<Binding> {
         self.native.lock().ok()?.clone()
@@ -206,7 +359,7 @@ impl Turn {
     // The completion may win the race with its acknowledgement. Consume the
     // outstanding control reply before reusing this socket for another turn.
     pub(in crate::api) async fn finish_control(&self, id: &str, rule: &WebSocketControl) -> bool {
-        let Some(Idle::Native(mut native)) = self.pending.lock().ok().and_then(|mut p| p.take())
+        let Some(Pending::Native(mut native)) = self.pending.lock().ok().and_then(|mut p| p.take())
         else {
             return false;
         };
@@ -242,7 +395,7 @@ impl Turn {
             native.awaiting_ack = false;
         }
         if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some(Idle::Native(native));
+            *pending = Some(Pending::Native(native));
             return true;
         }
         false
@@ -279,12 +432,26 @@ impl Turn {
 
     pub(in crate::api) fn commit(&self) -> Option<(String, Arc<WebSocketControl>)> {
         if let Ok(mut pending) = self.pending.lock()
-            && let Ok(mut idle) = self.session.idle.lock()
+            && let Ok(mut state) = self.session.state.lock()
         {
-            *idle = pending.take();
-            if let Some(Idle::Native(native)) = idle.as_ref() {
-                let rule = native.identity.protocol.as_ref()?.control.clone()?;
-                return Some((native.response.clone(), rule));
+            match pending.take() {
+                Some(Pending::Native(native)) => {
+                    let response = native.response.clone();
+                    let rule = native
+                        .identity
+                        .protocol
+                        .as_ref()
+                        .and_then(|protocol| protocol.control.clone());
+                    state.idle = Some(native);
+                    return rule.map(|rule| (response, rule));
+                }
+                Some(Pending::EmptyWarmup(response)) => {
+                    state.empty_warmup = Some(response);
+                }
+                Some(Pending::Stateless { response, source }) => {
+                    state.stateless = Some(Stateless { response, source });
+                }
+                None => {}
             }
         }
         None
@@ -308,6 +475,11 @@ impl Turn {
             candidates.retain(|c| super::is_driver(&c.driver) && pin == (c.account_id, c.route_id));
             if candidates.is_empty() {
                 self.send_failure(MISSING);
+                warn_missing_parent(
+                    crate::api::proxy_diagnostics::Context::current().request_id,
+                    "websocket_parent_resolution",
+                    MissingSource::PinnedRouteUnavailable,
+                );
                 return Err(crate::error::AppError::BadRequest(MISSING.into()));
             }
         }
@@ -321,12 +493,19 @@ impl Turn {
         // HTTP adapters cannot honor generate:false. Acknowledge the authorized
         // prewarm before admission, without dispatching a billable completion.
         let id = format!("resp_{}", Uuid::now_v7().simple());
-        if request
-            .get("input")
-            .is_none_or(|input| input.as_array().is_some_and(Vec::is_empty))
-            && let Ok(mut pending) = self.pending.lock()
-        {
-            *pending = Some(Idle::EmptyWarmup(id.clone()));
+        if let Ok(mut pending) = self.pending.lock() {
+            let empty_prefix = self.previous.is_none()
+                && request
+                    .get("input")
+                    .is_none_or(|input| input.as_array().is_some_and(Vec::is_empty));
+            *pending = Some(if empty_prefix {
+                Pending::EmptyWarmup(id.clone())
+            } else {
+                Pending::Stateless {
+                    response: id.clone(),
+                    source: MissingSource::HistoryWarmup,
+                }
+            });
         }
         let event = serde_json::json!({"type":"response.completed","response":{
             "id":id,"object":"response","status":"completed","output":[],
@@ -342,7 +521,7 @@ impl Turn {
     }
 
     pub(in crate::api) fn observe(&self, value: &Value) -> bool {
-        matches!(
+        let terminal = matches!(
             value.get("type").and_then(Value::as_str),
             Some(
                 "response.completed"
@@ -351,7 +530,23 @@ impl Turn {
                     | "error"
                     | "response.error"
             )
-        )
+        );
+        if terminal
+            && value["type"] == "response.completed"
+            && let Some(id) = value
+                .pointer("/response/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            && self.native.lock().is_ok_and(|native| native.is_none())
+            && let Ok(mut pending) = self.pending.lock()
+            && pending.is_none()
+        {
+            *pending = Some(Pending::Stateless {
+                response: id.to_owned(),
+                source: MissingSource::StatelessAdapter,
+            });
+        }
+        terminal
     }
 
     pub(in crate::api) async fn execute(
@@ -372,10 +567,23 @@ impl Turn {
             protocol: session.protocol.cloned(),
             model: route.upstream_model.clone(),
         };
-        let idle = self.session.idle.lock().map_err(|_| MISSING)?.take();
+        let idle = self
+            .session
+            .state
+            .lock()
+            .map_err(|_| {
+                warn_missing_parent(
+                    handshake.request_id,
+                    "websocket_parent_resolution",
+                    MissingSource::StateUnavailable,
+                );
+                MISSING
+            })?
+            .idle
+            .take();
         let mut downstream = self.downstream.clone();
         let reusable = match idle {
-            Some(Idle::Native(mut idle))
+            Some(mut idle)
                 if idle.identity == identity
                     && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
             {
@@ -385,38 +593,60 @@ impl Turn {
                     ready = upstream::reusable(&mut idle.socket) => ready,
                 };
                 if !ready {
-                    tracing::warn!(request_id = %handshake.request_id, continuation = self.previous.is_some(),
-                        "discarding unavailable idle websocket before create");
+                    tracing::warn!(
+                        request_id = %handshake.request_id,
+                        continuation = self.previous.is_some(),
+                        missing_source = self
+                            .previous
+                            .is_some()
+                            .then_some(MissingSource::IdleSocketUnavailable.as_str()),
+                        "discarding unavailable idle websocket before create"
+                    );
+                    if self.previous.is_some() {
+                        let _ = self.failure.set((400, MISSING));
+                        return Err(MISSING);
+                    }
                 }
                 ready.then_some(idle.socket)
             }
-            prior if self.previous.is_some() => {
-                let old = match &prior {
-                    Some(Idle::Native(old)) => Some(&old.identity),
-                    _ => None,
+            Some(old) if self.previous.is_some() => {
+                let old = &old.identity;
+                let source = if old != &identity {
+                    MissingSource::IdentityChanged
+                } else {
+                    MissingSource::NativeParentMismatch
                 };
                 tracing::warn!(
                     request_id = %handshake.request_id,
                     stage = "websocket_continuation",
-                    socket_present = old.is_some(),
-                    account_changed = old.is_some_and(|v| v.account != identity.account),
-                    route_changed = old.is_some_and(|v| v.route != identity.route),
-                    credential_changed = old.is_some_and(|v| v.credential != identity.credential),
-                    transport_changed = old.is_some_and(|v| v.transport != identity.transport),
-                    session_changed = old.is_some_and(|v| v.session != identity.session),
-                    model_changed = old.is_some_and(|v| v.model != identity.model),
-                    protocol_changed = old.is_some_and(|v| v.protocol != identity.protocol),
-                    response_changed = matches!(&prior, Some(Idle::Native(v)) if self.previous.as_ref() != Some(&v.response)),
+                    missing_source = source.as_str(),
+                    socket_present = true,
+                    account_changed = old.account != identity.account,
+                    route_changed = old.route != identity.route,
+                    credential_changed = old.credential != identity.credential,
+                    transport_changed = old.transport != identity.transport,
+                    session_changed = old.session != identity.session,
+                    model_changed = old.model != identity.model,
+                    protocol_changed = old.protocol != identity.protocol,
                     "WebSocket continuation requires a fresh request"
                 );
-                None
+                let _ = self.failure.set((400, MISSING));
+                return Err(MISSING);
             }
             _ => None,
         };
         let mut socket = match reusable {
             Some(socket) => socket,
             // A delta cannot reconstruct the state of a lost native session.
-            None if self.previous.is_some() => return Err(MISSING),
+            None if self.previous.is_some() => {
+                warn_missing_parent(
+                    handshake.request_id,
+                    "websocket_continuation",
+                    MissingSource::ConnectionLost,
+                );
+                let _ = self.failure.set((400, MISSING));
+                return Err(MISSING);
+            }
             None => {
                 request.headers_mut().insert(
                     "openai-beta",
@@ -518,6 +748,11 @@ impl Turn {
                         .and_then(Value::as_str)
                         == Some(missing)
                 {
+                    warn_missing_parent(
+                        crate::api::proxy_diagnostics::Context::current().request_id,
+                        "websocket_continuation",
+                        MissingSource::UpstreamRejected,
+                    );
                     let _ = turn.failure.set((400, MISSING));
                 }
                 let next = if turn.observe(&event) {
@@ -533,7 +768,7 @@ impl Turn {
                             .filter(|id| !id.is_empty())
                         && let Ok(mut idle) = turn.pending.lock()
                     {
-                        *idle = Some(Idle::Native(Box::new(Native {
+                        *idle = Some(Pending::Native(Box::new(Native {
                             socket,
                             identity,
                             response: id.to_owned(),

@@ -487,6 +487,7 @@ impl AwaitingEvidence {
 
 pub(crate) struct Journal {
     directory: PathBuf,
+    database: Database,
     archive: Option<crate::archive::ArchiveStore>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     awaiting_evidence: Mutex<AwaitingEvidence>,
@@ -501,6 +502,8 @@ pub(crate) struct Journal {
     publication_failures: AtomicU64,
     #[cfg(test)]
     writer_gate: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    operational_gate: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     publication_gate: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
@@ -557,6 +560,7 @@ impl Journal {
     ) -> Arc<Self> {
         let journal = Arc::new(Self {
             directory,
+            database: database.clone(),
             archive,
             pending: Mutex::new(HashMap::new()),
             awaiting_evidence: Mutex::new(AwaitingEvidence::default()),
@@ -574,6 +578,8 @@ impl Journal {
             #[cfg(test)]
             writer_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
+            operational_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(test)]
             publication_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             retirement_gate: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -588,7 +594,7 @@ impl Journal {
         let worker = tokio::spawn(async move {
             while let Some(journal) = weak.upgrade() {
                 journal.reap().await;
-                journal.start_operational(&database);
+                journal.start_operational();
                 journal.start_preparations();
                 journal.start_pending(&database);
                 journal.start_unknown(&database);
@@ -795,7 +801,7 @@ impl Journal {
         retained: impl Send + 'static,
         conversation_seed: Option<OwnedConversation>,
         preparation: impl std::future::Future<Output = Option<PreparedConversation>> + Send + 'static,
-    ) {
+    ) -> Uuid {
         snapshot.conversation_state = if conversation_seed.is_some() {
             ConversationState::Pending
         } else {
@@ -863,28 +869,7 @@ impl Journal {
         );
         tracing::info!(%request_id, %receipt_id, financial_state = "pending_unacknowledged", "terminal responsibility accepted in memory; journal durability not acknowledged");
         self.wake.notify_one();
-    }
-
-    /// Persist the runtime outcome before the caller returns it to the client.
-    /// Financial settlement and receipt publication stay asynchronous. Legacy
-    /// claimless requests retain their combined background finish path.
-    pub(crate) async fn record_operational_observation(
-        &self,
-        database: &Database,
-        request_id: Uuid,
-    ) -> Result<(), crate::error::AppError> {
-        let receipt_id = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .find(|entry| entry.snapshot.request_id == request_id)
-            .map(|entry| entry.snapshot.receipt_id);
-        if let Some(receipt_id) = receipt_id {
-            self.record_operational_receipt(database, receipt_id).await
-        } else {
-            Ok(())
-        }
+        receipt_id
     }
 
     async fn record_operational_receipt(
@@ -991,7 +976,7 @@ impl Journal {
     }
 
     pub(crate) fn submit_cancelled(
-        &self,
+        self: &Arc<Self>,
         request_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
@@ -1009,7 +994,7 @@ impl Journal {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_unobserved(
-        &self,
+        self: &Arc<Self>,
         request_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
@@ -1057,7 +1042,8 @@ impl Journal {
             false,
             stage,
         );
-        self.submit_with_preparation(snapshot, (), None, async { None });
+        let receipt_id = self.submit_with_preparation(snapshot, (), None, async { None });
+        self.start_operational_observation(receipt_id);
     }
 
     pub(crate) fn mark_unknown(&self, request_id: Uuid) {
@@ -1134,6 +1120,11 @@ impl Journal {
     #[cfg(test)]
     pub(crate) async fn hold_writer_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.writer_gate.clone().acquire_owned().await.unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_operational_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.operational_gate.clone().acquire_owned().await.unwrap()
     }
 
     #[cfg(test)]
@@ -1367,76 +1358,106 @@ impl Journal {
         progressed
     }
 
-    fn start_operational(self: &Arc<Self>, database: &Database) {
+    fn start_operational_entry(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        database: &Database,
+        entry: &mut Pending,
+    ) {
+        if entry.snapshot.claim.is_none()
+            || entry.operational_running
+            || entry.operational_reconcile
+            || (entry.writes.operational.initialized()
+                && (!entry.snapshot.financial_evidence_unavailable()
+                    || entry.writes.unknown.initialized()))
+        {
+            return;
+        }
+        entry.operational_running = true;
+        let journal = self.clone();
+        let database = database.clone();
+        let snapshot = entry.snapshot.clone();
+        let writes = entry.writes.clone();
+        let first_attempt = !entry.operational_attempted;
+        let receipt_id = snapshot.receipt_id;
+        let task = runtime.spawn(async move {
+            #[cfg(test)]
+            let _operational = journal.operational_gate.acquire().await.unwrap();
+            let request_id = snapshot.request_id;
+            let result = async {
+                let claim = snapshot
+                    .claim
+                    .as_ref()
+                    .ok_or(crate::error::AppError::internal(
+                        "pending_terminal_start_operational_1",
+                    ))?;
+                writes
+                    .operational
+                    .get_or_try_init(|| Self::write_operational(&database, &snapshot))
+                    .await?;
+                if snapshot.financial_evidence_unavailable() {
+                    writes.mark_unknown(&database, claim).await?;
+                }
+                Ok(())
+            }
+            .await;
+            let acknowledged = result.is_ok();
+            let mut pending = journal
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(entry) = pending.get_mut(&receipt_id) {
+                entry.operational_running = false;
+                entry.operational_attempted = true;
+                match result {
+                    Ok(()) => {
+                        if snapshot.financial_evidence_unavailable() {
+                            entry.activity = None;
+                        }
+                    }
+                    Err(crate::error::AppError::Conflict(_)) => {
+                        entry.operational_reconcile = true;
+                        tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), financial_state = "unknown", "terminal observation authority conflict; receipt retained for arbitration");
+                    }
+                    Err(error) => {
+                        tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), error_category = error.diagnostic_category(), "runtime terminal or unknown annotation requires supervised retry");
+                    }
+                }
+            }
+            if acknowledged || first_attempt {
+                journal.wake.notify_one();
+            }
+        });
+        self.tasks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((Work::Operational(receipt_id), task));
+    }
+
+    /// Queue the shared background operational writer for one receipt without
+    /// waiting for its database acknowledgement on the calling task.
+    pub(crate) fn start_operational_observation(self: &Arc<Self>, receipt_id: Uuid) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.wake.notify_one();
+            return;
+        };
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        for entry in pending.values_mut().filter(|entry| {
-            entry.snapshot.claim.is_some()
-                && !entry.operational_running
-                && !entry.operational_reconcile
-                && (!entry.writes.operational.initialized()
-                    || (entry.snapshot.financial_evidence_unavailable()
-                        && !entry.writes.unknown.initialized()))
-        }) {
-            entry.operational_running = true;
-            let journal = self.clone();
-            let database = database.clone();
-            let snapshot = entry.snapshot.clone();
-            let writes = entry.writes.clone();
-            let first_attempt = !entry.operational_attempted;
-            let receipt_id = snapshot.receipt_id;
-            let task = tokio::spawn(async move {
-                let request_id = snapshot.request_id;
-                let result = async {
-                    let claim = snapshot
-                        .claim
-                        .as_ref()
-                        .ok_or(crate::error::AppError::internal(
-                            "pending_terminal_start_operational_1",
-                        ))?;
-                    writes
-                        .operational
-                        .get_or_try_init(|| Self::write_operational(&database, &snapshot))
-                        .await?;
-                    if snapshot.financial_evidence_unavailable() {
-                        writes.mark_unknown(&database, claim).await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                let acknowledged = result.is_ok();
-                let mut pending = journal
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if let Some(entry) = pending.get_mut(&receipt_id) {
-                    entry.operational_running = false;
-                    entry.operational_attempted = true;
-                    match result {
-                        Ok(()) => {
-                            if snapshot.financial_evidence_unavailable() {
-                                entry.activity = None;
-                            }
-                        }
-                        Err(crate::error::AppError::Conflict(_)) => {
-                            entry.operational_reconcile = true;
-                            tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), financial_state = "unknown", "terminal observation authority conflict; receipt retained for arbitration");
-                        }
-                        Err(error) => {
-                            tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), error_category = error.diagnostic_category(), "runtime terminal or unknown annotation requires supervised retry");
-                        }
-                    }
-                }
-                if acknowledged || first_attempt {
-                    journal.wake.notify_one();
-                }
-            });
-            self.tasks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push((Work::Operational(receipt_id), task));
+        if let Some(entry) = pending.get_mut(&receipt_id) {
+            self.start_operational_entry(&runtime, &self.database, entry);
+        }
+    }
+
+    fn start_operational(self: &Arc<Self>) {
+        let runtime = tokio::runtime::Handle::current();
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for entry in pending.values_mut() {
+            self.start_operational_entry(&runtime, &self.database, entry);
         }
     }
 

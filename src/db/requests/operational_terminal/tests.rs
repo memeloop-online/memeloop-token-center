@@ -786,7 +786,7 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
 }
 
 #[tokio::test]
-async fn concurrent_delivery_and_journal_share_one_operational_owner_acquisition() {
+async fn background_operational_observations_share_one_owner_acquisition() {
     use crate::proxy_lifecycle::pending_terminal::{Journal, Snapshot};
 
     let f = Fixture::sqlite().await;
@@ -808,7 +808,7 @@ async fn concurrent_delivery_and_journal_share_one_operational_owner_acquisition
     );
     let hold = journal.hold_writer_for_test().await;
     journal.register_claim(f.claim.clone());
-    journal.submit_with_preparation(
+    let receipt_id = journal.submit_with_preparation(
         Snapshot::capture(
             f.financial(),
             ProxyRequestUpstreamAttribution::KeepSelected,
@@ -820,18 +820,24 @@ async fn concurrent_delivery_and_journal_share_one_operational_owner_acquisition
         None,
         async { None },
     );
+    journal.start_operational_observation(receipt_id);
+    journal.start_operational_observation(receipt_id);
     let id = f.claim.request_id;
-    tokio::try_join!(
-        journal.record_operational_observation(db, id),
-        journal.record_operational_observation(db, id),
-    )
-    .unwrap();
-    let acquisitions: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM owner_acquisitions WHERE id=$1")
-            .bind(id.to_string())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let acquisitions: i64 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let count = sqlx::query_scalar("SELECT COUNT(*) FROM owner_acquisitions WHERE id=$1")
+                .bind(id.to_string())
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            if count > 0 {
+                break count;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background operational observation must acquire its owner");
     assert_eq!(acquisitions, 1);
     f.assert_unsettled().await;
     drop(hold);

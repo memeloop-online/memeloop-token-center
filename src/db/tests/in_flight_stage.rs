@@ -15,10 +15,11 @@ async fn postgres_open_request_keeps_a_recorded_stage_without_rewriting_settleme
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    assert_in_flight_stage_contract(&database_url).await;
+    let database = assert_in_flight_stage_contract(&database_url).await;
+    assert_postgres_in_flight_stage_prunes_unrelated_partitions(&database).await;
 }
 
-async fn assert_in_flight_stage_contract(database_url: &str) {
+async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
     let database = Database::connect(database_url).await.unwrap();
     database.migrate().await.unwrap();
     let unique = Uuid::now_v7();
@@ -77,6 +78,87 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
     };
     let admitted = database.list_requests(key.key_id, 20).await.unwrap();
     assert_eq!(stage_of(&admitted), Some((None, None, None)));
+
+    for (tenant_id, key_id, reservation_id) in [
+        (Uuid::now_v7(), key.key_id, reservation.id),
+        (key.tenant_id, Uuid::now_v7(), reservation.id),
+        (key.tenant_id, key.key_id, Uuid::now_v7()),
+    ] {
+        database
+            .record_proxy_in_flight_stage(
+                request_id,
+                tenant_id,
+                key_id,
+                reservation_id,
+                "upstream_response_headers",
+            )
+            .await
+            .unwrap();
+    }
+    database
+        .record_proxy_in_flight_stage(
+            Uuid::now_v7(),
+            key.tenant_id,
+            key.key_id,
+            reservation.id,
+            "upstream_response_headers",
+        )
+        .await
+        .unwrap();
+    let untouched: Option<String> =
+        sqlx::query_scalar("SELECT in_flight_stage FROM request_records WHERE id = $1")
+            .bind(request_id.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(untouched, None);
+
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        let request_id_bind = request_id.to_string();
+        let created_at: i64 = sqlx::query_scalar(
+            "SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3",
+        )
+        .bind(&request_id_bind)
+        .bind(key.tenant_id.to_string())
+        .bind(key.key_id.to_string())
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        let mut row_lock = database.pool.begin().await.unwrap();
+        let locked: i32 = sqlx::query_scalar(
+            "SELECT 1 FROM request_records WHERE id = $1 AND created_at = $2 FOR NO KEY UPDATE",
+        )
+        .bind(&request_id_bind)
+        .bind(created_at)
+        .fetch_one(&mut *row_lock)
+        .await
+        .unwrap();
+        assert_eq!(locked, 1);
+
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            database.record_proxy_in_flight_stage(
+                request_id,
+                key.tenant_id,
+                key.key_id,
+                reservation.id,
+                "upstream_response_headers",
+            ),
+        )
+        .await
+        .expect("progress observation waited for a locked request row")
+        .unwrap();
+        let skipped: Option<String> = sqlx::query_scalar(
+            "SELECT in_flight_stage FROM request_records WHERE id = $1 AND created_at = $2",
+        )
+        .bind(&request_id_bind)
+        .bind(created_at)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(skipped, None);
+        row_lock.rollback().await.unwrap();
+    }
 
     for stage in [
         "upstream_response_headers",
@@ -214,4 +296,57 @@ async fn assert_in_flight_stage_contract(database_url: &str) {
     assert_eq!(error_code.as_deref(), Some("http_502"));
     assert_eq!(stage.as_deref(), Some("response_delivery"));
     assert_eq!(status_code, Some(502));
+    database
+}
+
+async fn assert_postgres_in_flight_stage_prunes_unrelated_partitions(database: &Database) {
+    let mut connection = database.pool.acquire().await.unwrap();
+    for statement in [
+        "CREATE TEMP TABLE request_records (id TEXT, created_at BIGINT, tenant_id TEXT, key_id TEXT, reservation_id TEXT, completed_at BIGINT, in_flight_stage TEXT) PARTITION BY RANGE (created_at)",
+        "CREATE TEMP TABLE in_flight_stage_hot PARTITION OF request_records FOR VALUES FROM (1000) TO (2000)",
+        "CREATE TEMP TABLE in_flight_stage_unrelated PARTITION OF request_records FOR VALUES FROM (2000) TO (3000)",
+        "CREATE TEMP TABLE in_flight_stage_default PARTITION OF request_records DEFAULT",
+        "INSERT INTO request_records VALUES ('request', 1500, 'tenant', 'key', 'reservation', NULL, NULL), ('request', 2500, 'tenant', 'key', 'reservation', NULL, NULL), ('request', 3500, 'tenant', 'key', 'reservation', NULL, NULL)",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+    }
+    let mut transaction = sqlx::Connection::begin(&mut *connection).await.unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    let updated = sqlx::query(sqlx::AssertSqlSafe(
+        Database::postgres_in_flight_stage_update_sql_for_test(1500),
+    ))
+    .bind("upstream_response_body")
+    .bind("request")
+    .bind("tenant")
+    .bind("key")
+    .bind("reservation")
+    .execute(&mut *transaction)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let touched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+         WHERE l.pid = pg_backend_pid() AND c.relnamespace = pg_my_temp_schema()
+           AND (c.relname LIKE 'in_flight_stage_unrelated%' OR c.relname LIKE 'in_flight_stage_default%')",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    .unwrap();
+    assert_eq!(touched, 0);
+    let stages: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT in_flight_stage FROM request_records ORDER BY created_at")
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap();
+    assert_eq!(
+        stages,
+        [Some("upstream_response_body".to_owned()), None, None]
+    );
+    transaction.rollback().await.unwrap();
 }

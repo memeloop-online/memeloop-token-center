@@ -149,30 +149,44 @@ struct ParsedJson {
     digest: [u8; 32],
 }
 
+enum CapturedJsonStorage {
+    /// A small single-page request is needed again as soon as routing completes.
+    /// Keep its already charged tree in place instead of registering and replaying it.
+    Retained(ParsedJson),
+    Revocable {
+        slot: Arc<super::memory::pressure::RevocableSlot<ParsedJson>>,
+        _registration: super::memory::pressure::Registration,
+    },
+}
+
 pub(crate) struct CapturedJson {
-    slot: Arc<super::memory::pressure::RevocableSlot<ParsedJson>>,
-    _registration: super::memory::pressure::Registration,
+    storage: CapturedJsonStorage,
 }
 
 impl CapturedJson {
     /// Only an unchanged value from this exact spool can be reconstructed
-    /// after revocation. The parser's independent credit moves with the tree.
+    /// after revocation. Single-page values remain directly retained under
+    /// their existing charge until routing resumes; larger values stay
+    /// revocable so memory pressure can reclaim them during the wait.
     pub(crate) fn park(
         value: Value,
         credit: Arc<ProxyMemoryReservation>,
         source: &super::request_spool::RequestSpool,
     ) -> Option<Self> {
-        Self::register(
-            &credit.shared_budget(),
-            ParsedJson {
-                value: Ok(value),
-                credit,
-                length: source.len(),
-                nodes: source.json_nodes(),
-                digest: source.digest(),
-            },
-            None,
-        )
+        let parsed = ParsedJson {
+            value: Ok(value),
+            credit,
+            length: source.len(),
+            nodes: source.json_nodes(),
+            digest: source.digest(),
+        };
+        if source.len() <= PAGE_BYTES {
+            return Some(Self {
+                storage: CapturedJsonStorage::Retained(parsed),
+            });
+        }
+        let budget = parsed.credit.shared_budget();
+        Self::register(&budget, parsed, None)
     }
 
     fn register(
@@ -187,8 +201,10 @@ impl CapturedJson {
             None => budget.register_snapshot(&erased),
         }?;
         budget.snapshot_epoch_live(&registration).then_some(Self {
-            slot,
-            _registration: registration,
+            storage: CapturedJsonStorage::Revocable {
+                slot,
+                _registration: registration,
+            },
         })
     }
 
@@ -200,7 +216,10 @@ impl CapturedJson {
         required_bytes: usize,
         required_nodes: usize,
     ) -> Option<Result<Value, serde_json::Error>> {
-        let parsed = self.slot.take()?;
+        let parsed = match self.storage {
+            CapturedJsonStorage::Retained(parsed) => parsed,
+            CapturedJsonStorage::Revocable { slot, .. } => slot.take()?,
+        };
         if parsed.length != length
             || parsed.digest != digest
             || required_bytes > parsed.length
@@ -586,6 +605,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parked_single_page_json_moves_its_charge_without_a_revocable_slot() {
+        let budget = ProxyMemoryBudget::gateway(1024 * 1024);
+        let admission =
+            crate::gateway_body::request_spool::RequestSpoolAdmission::new(std::env::temp_dir());
+        let value = serde_json::json!({"input": "x".repeat(1024)});
+        let wire = Bytes::from(serde_json::to_vec(&value).unwrap());
+        assert!(wire.len() <= PAGE_BYTES);
+        let source = admission
+            .capture(
+                axum::body::Body::from(wire.clone()),
+                wire.len(),
+                Some(wire.len()),
+            )
+            .await
+            .unwrap();
+        let credit = budget.reservation();
+        assert!(credit.try_reserve_json(&wire));
+        let used = budget.snapshot().0;
+        let parked = CapturedJson::park(value.clone(), credit, &source).unwrap();
+        assert!(matches!(&parked.storage, CapturedJsonStorage::Retained(_)));
+        assert_eq!(budget.snapshot().0, used);
+
+        let target = budget.reservation();
+        let restored = parked
+            .into_value(&target, source.len(), source.digest(), 0, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored, value);
+        assert_eq!(budget.snapshot().0, used);
+        assert!(target.covers_json_shape(wire.len(), source.json_nodes()));
+        drop((restored, target, source));
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn parked_multi_page_json_remains_revocable() {
+        let budget = ProxyMemoryBudget::gateway(2 * 1024 * 1024);
+        let admission =
+            crate::gateway_body::request_spool::RequestSpoolAdmission::new(std::env::temp_dir());
+        let value = serde_json::json!({"input": "x".repeat(PAGE_BYTES)});
+        let wire = Bytes::from(serde_json::to_vec(&value).unwrap());
+        assert!(wire.len() > PAGE_BYTES);
+        let source = admission
+            .capture(
+                axum::body::Body::from(wire.clone()),
+                wire.len(),
+                Some(wire.len()),
+            )
+            .await
+            .unwrap();
+        let credit = budget.reservation();
+        assert!(credit.try_reserve_json(&wire));
+        let parked = CapturedJson::park(value, credit, &source).unwrap();
+        assert!(matches!(
+            &parked.storage,
+            CapturedJsonStorage::Revocable { .. }
+        ));
+        drop((parked, source));
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test]
     async fn actual_shape_credit_moves_once_and_rejects_a_released_request() {
         for (bytes, rejected) in [
             (PAGE_BYTES, false),
@@ -618,7 +699,10 @@ mod tests {
                 .finish(wire.len() as u64, blake3::hash(&wire).to_hex().as_str())
                 .await;
             let parsed = result.await.unwrap();
-            let donor = parsed.slot.lock().unwrap().as_ref().unwrap().credit.clone();
+            let CapturedJsonStorage::Revocable { slot, .. } = &parsed.storage else {
+                panic!("the initial capture result must remain revocable");
+            };
+            let donor = slot.lock().unwrap().as_ref().unwrap().credit.clone();
             let target = budget.reservation();
             if rejected {
                 target.release_rejected_request();
