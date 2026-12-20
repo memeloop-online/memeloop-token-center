@@ -2154,9 +2154,15 @@ async fn lost_source_writer_contract(database_url: String) {
             if live == 1 {
                 break;
             }
-            tokio::task::yield_now().await;
+            // Leave the SQLite writer a scheduling window between reads.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.unwrap();
+    }).await.unwrap_or_else(|_| {
+        panic!(
+            "source writer did not register: {}",
+            fixture.state.db.gateway_persistence_metrics()
+        )
+    });
     sqlx::query("UPDATE request_records SET completed_at = $1 WHERE id = $2")
         .bind(unix_millis() - 24 * 60 * 60 * 1000)
         .bind(fixture.request_id.to_string())
@@ -2306,7 +2312,7 @@ async fn source_failure_contract(database_url: String) {
     lost_source_writer_contract(database_url).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_source_failed_state_write_retries_and_lost_writer_converges() {
     run_sqlite(source_failure_contract).await;
 }

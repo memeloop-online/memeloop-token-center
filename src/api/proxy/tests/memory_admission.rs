@@ -295,7 +295,8 @@ async fn source_backed_conversation_releases_all_raw_request_permits() {
     assert_eq!(budget.snapshot().0, 0);
 }
 
-#[tokio::test]
+// Let the first upload progress while the second 8 MiB body is encoded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     let fixture = std::sync::Arc::new(codex_route_fixture("large-stream-admission").await);
     // The gateway conservatively reserves input bytes as tokens. Admit both
@@ -402,7 +403,12 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
         fixture.state.responses_request_spool.drain_uploads(),
     )
     .await
-    .expect("both original request writers finish their durable handoff");
+    .unwrap_or_else(|_| {
+        panic!(
+            "original request writers did not drain: {}",
+            fixture.state.db.gateway_persistence_metrics()
+        )
+    });
     assert_eq!(
         fixture.state.proxy_memory_budget.snapshot().0,
         retained_partition
