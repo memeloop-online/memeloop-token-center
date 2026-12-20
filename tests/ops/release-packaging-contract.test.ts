@@ -180,7 +180,7 @@ test('real object storage runs once and partitioned tests keep their full proxy 
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
-  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
   assert.deepEqual(env?.CI_SOURCE_PATHS?.trim().split('\n'), [
     '/*', '!/vendor/oci-client/tests/fixtures/blob.tar.gz', '!/docs/screenshots/', '!/docs/public/images/',
   ]);
@@ -207,7 +207,7 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
 });
 
 test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
-  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
+  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
   type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
   const optional = (step: SnapshotStep) => {
     assert.equal(step['continue-on-error'], true);
