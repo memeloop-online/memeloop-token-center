@@ -306,17 +306,21 @@ async fn next_sendable_proxy_route(
         && openai_chat_choice_count(request.request_json)? != 1;
     let mut summary = CandidatePreparationSummary::default();
     let transient_candidate = None;
-    while let Some(mut planned) = match planned_candidate.take() {
-        Some(planned) => Some(planned),
-        None => {
-            next_planned_proxy_candidate(
-                request,
-                candidates,
-                strict_choice_count_is_incompatible,
-                &mut summary,
-            )
-            .await?
-        }
+    // The primary route was planned before request admission and needs its
+    // send-time revalidation. A fallback is loaded immediately before this
+    // loop by next_planned_proxy_candidate; that diagnostic read already
+    // checks the exact route, account, revision, and credential generation, so
+    // refreshing it again would only add a serial database wait.
+    while let Some((mut planned, snapshot_validated)) = match planned_candidate.take() {
+        Some(planned) => Some((planned, false)),
+        None => next_planned_proxy_candidate(
+            request,
+            candidates,
+            strict_choice_count_is_incompatible,
+            &mut summary,
+        )
+        .await?
+        .map(|planned| (planned, true)),
     } {
         *candidate_rank = (*candidate_rank).saturating_add(1);
         let rank = *candidate_rank;
@@ -332,9 +336,13 @@ async fn next_sendable_proxy_route(
             );
             continue;
         }
-        let (readiness, checkout) = planned
-            .refresh_for_dispatch(state, rank == 1 && outbound_attempts == 0)
-            .await?;
+        let (readiness, checkout) = if snapshot_validated {
+            (PreparedRouteReadiness::Ready, None)
+        } else {
+            planned
+                .refresh_for_dispatch(state, rank == 1 && outbound_attempts == 0)
+                .await?
+        };
         if readiness != PreparedRouteReadiness::Ready {
             drop(checkout);
             tracing::warn!(
