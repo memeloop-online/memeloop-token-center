@@ -1344,12 +1344,14 @@ impl Database {
         let now: i64 = row.try_get("db_now")?;
         let previous_state: String = row.try_get("state")?;
         let may_continue_events = self.can_drain_archive_events();
-        if may_continue_events
+        if self.can_drain_deferred_terminal_events()
             && matches!(self.backend, DatabaseBackend::PostgreSql)
             && !matches!(previous_state.as_str(), "bound" | "gap")
         {
-            // GC already owns s. Never wait for q behind that lock, and never
-            // acquire q or its event anchor after the shared budget row.
+            // GC already owns s. A synchronous archive event can prepare the
+            // legacy started duty at generation 174, before archive event
+            // deferral becomes available. Never wait for q behind s; skip a
+            // busy owner before mutating the spool or its event anchor.
             let partition = super::requests::request_partition(&mut *tx, self.backend, &id)
                 .await?
                 .qualified();
@@ -1357,15 +1359,17 @@ impl Database {
                 &format!("SELECT r.id, r.tenant_id, r.key_id FROM request_records r JOIN response_archive_spools s ON s.request_id=r.id AND s.tenant_id=r.tenant_id AND s.reservation_id=r.reservation_id WHERE s.request_id=$1{partition} FOR UPDATE OF r SKIP LOCKED")))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
                 .bind(&id).fetch_optional(&mut *tx).await?;
             if let Some(owner) = owner.as_ref() {
-                let tenant: String = owner.try_get("tenant_id")?;
-                let key: String = owner.try_get("key_id")?;
-                let anchor = sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3 FOR UPDATE SKIP LOCKED")
-                    .bind(&id).bind(&tenant).bind(&key).fetch_optional(&mut *tx).await?;
-                if anchor.is_none() {
-                    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3")
-                        .bind(&id).bind(&tenant).bind(&key).fetch_one(&mut *tx).await?;
-                    if exists != 0 {
-                        return Ok(None);
+                if may_continue_events {
+                    let tenant: String = owner.try_get("tenant_id")?;
+                    let key: String = owner.try_get("key_id")?;
+                    let anchor = sqlx::query("SELECT id FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3 FOR UPDATE SKIP LOCKED")
+                        .bind(&id).bind(&tenant).bind(&key).fetch_optional(&mut *tx).await?;
+                    if anchor.is_none() {
+                        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_record_locators WHERE id=$1 AND tenant_id=$2 AND key_id=$3")
+                            .bind(&id).bind(&tenant).bind(&key).fetch_one(&mut *tx).await?;
+                        if exists != 0 {
+                            return Ok(None);
+                        }
                     }
                 }
             } else {
