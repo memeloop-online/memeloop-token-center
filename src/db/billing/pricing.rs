@@ -409,12 +409,13 @@ impl Database {
     ) -> Result<(ModelPrice, Option<crate::db::AdmissionConnection>), AppError> {
         let currency = currency.to_uppercase();
         let key = (model.to_owned(), currency.clone());
-        let (mut connection, sender) = match self.queued_read(&self.price_reads, key).await? {
-            queued_reads::Read::Query(connection, sender) => (connection, sender),
-            queued_reads::Read::Shared(price) => {
-                return Ok((price.ok_or(AppError::UnpricedModel)?, None));
-            }
-        };
+        let (mut connection, sender) =
+            match self.queue_generation(&self.price_reads, key, true).await? {
+                queued_reads::Read::Query(connection, sender) => (connection, sender),
+                queued_reads::Read::Shared(price) => {
+                    return Ok((price.ok_or(AppError::UnpricedModel)?, None));
+                }
+            };
         connection.query_phase(true);
         let rows = sqlx::query(
             "SELECT p.id, p.input_micros_per_million, p.output_micros_per_million, t.service_tier, t.input_micros_per_million AS tier_input_micros_per_million, t.cached_input_micros_per_million, t.cache_write_micros_per_million, t.output_micros_per_million AS tier_output_micros_per_million, t.source FROM model_prices p LEFT JOIN model_price_tiers t ON t.model = p.model AND t.currency = p.currency WHERE p.model = $1 AND p.currency = $2 ORDER BY CASE WHEN t.service_tier = 'default' THEN 0 ELSE 1 END, t.service_tier",
