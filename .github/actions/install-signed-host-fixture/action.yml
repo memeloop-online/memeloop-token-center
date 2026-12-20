@@ -33,6 +33,24 @@ runs:
             --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER")
           plugins=/plugins
         fi
-        "${installer[@]}" "$FIXTURE_SOURCE@$FIXTURE_DIGEST" "${proxy[@]}" --plugin-dir "$plugins" --allowed-source "$FIXTURE_SOURCE" \
-          --cosign-certificate-identity "https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/$FIXTURE_WORKFLOW@refs/heads/master" \
+        install=(
+          "${installer[@]}" "$FIXTURE_SOURCE@$FIXTURE_DIGEST" "${proxy[@]}" --plugin-dir "$plugins"
+          --allowed-source "$FIXTURE_SOURCE"
+          --cosign-certificate-identity "https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/$FIXTURE_WORKFLOW@refs/heads/master"
           --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
+        )
+        for attempt in 1 2; do
+          log="$RUNNER_TEMP/install-signed-host-fixture-$attempt.log"
+          set +e
+          "${install[@]}" 2>&1 | tee "$log"
+          status="${PIPESTATUS[0]}"
+          set -e
+          if [[ "$status" -eq 0 ]]; then
+            exit 0
+          fi
+          if [[ "$attempt" -eq 2 ]] ||
+             ! jq -e -R 'fromjson? == {"category":"registry","mtc_plugin_install":1,"stage":"install"}' "$log" >/dev/null; then
+            exit "$status"
+          fi
+          echo '::warning::Registry download failed while installing the signed fixture; retrying once with the original command'
+        done
