@@ -107,6 +107,7 @@ const CONVERSATION_INSERT_BATCH_BYTES: usize = 256 * 1024;
 const CONTEXT_NODE_INSERT_BIND_COUNT: usize = 6;
 const EXPLICIT_SESSION_LOCK_SEED: i64 = 734_627_102_948_338;
 const CONVERSATION_REFERENCE_LOCK_SEED: i64 = 734_627_102_948_339;
+const CONVERSATION_KEY_LOCK_SEED: i64 = 734_627_102_948_340;
 
 #[derive(Clone, Debug)]
 pub struct ConversationListFilter {
@@ -1791,7 +1792,14 @@ impl Database {
         // committed content-only prefix retryable rather than user-visible.
         let mut prepared_payload = None;
         let mut rebuilt_snapshot = None;
-        let (prepared_snapshot, prepared_paths, mut independent, _session_guard, deadline) = {
+        let (
+            prepared_snapshot,
+            prepared_paths,
+            mut independent,
+            _key_guard,
+            _session_guard,
+            deadline,
+        ) = {
             let prepare_now = unix_millis();
             let prepare = sqlx::query(
                 "SELECT tenant_id, key_id, principal_id, request_json, hints_json, observed_at, lease_owner, COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json, CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required, statistics_outcome FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $2 AND COALESCE(terminal_lease_expires_at, lease_expires_at) >= $3",
@@ -1965,6 +1973,25 @@ impl Database {
             // All ordinary queue waits and retry sleeps share one worker tick.
             // An uncontended first write may still proceed after a long read.
             let deadline = tokio::time::Instant::now() + crate::worker::WRITE_INTERVAL;
+            // Unnamed sessions use the same key to infer a cluster. Queue one
+            // such writer per key before reading candidates or checking out a
+            // database connection. Named sessions remain concurrent because
+            // they already serialize on the explicit session scope.
+            let key_guard = match (self.backend, hints.session_id.as_deref()) {
+                (DatabaseBackend::PostgreSql, None)
+                    if exact.is_none() && !key.trim().is_empty() =>
+                {
+                    let Ok(guard) =
+                        tokio::time::timeout_at(deadline, self.archive_writers.key(&key)).await
+                    else {
+                        self.defer_busy_session_body_archive(lease_owner, request_id)
+                            .await?;
+                        return Ok(false);
+                    };
+                    Some(guard)
+                }
+                _ => None,
+            };
             let session_guard = match (self.backend, hints.session_id.as_deref()) {
                 (DatabaseBackend::PostgreSql, Some(id))
                     if exact.is_none() && !id.trim().is_empty() =>
@@ -2029,11 +2056,19 @@ impl Database {
             let independent = matches!(self.backend, DatabaseBackend::PostgreSql)
                 && leaf.is_some()
                 && (rebuilt_snapshot.is_some() || snapshot.is_some())
-                && hints
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty());
-            (snapshot, paths, independent, session_guard, deadline)
+                && (exact.is_none()
+                    || hints
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|id| !id.trim().is_empty()));
+            (
+                snapshot,
+                paths,
+                independent,
+                key_guard,
+                session_guard,
+                deadline,
+            )
         };
 
         // Keep streamed objects and prepared paths across transient contention.
@@ -2759,7 +2794,7 @@ impl Database {
         for row in candidates {
             let candidate_session: Option<String> = row.try_get("explicit_session_id")?;
             if independent {
-                if candidate_session.is_none() {
+                if hints.session_id.is_some() && candidate_session.is_none() {
                     return Err(ConversationContentError::RequiresRebuild);
                 }
                 if candidate_session == hints.session_id

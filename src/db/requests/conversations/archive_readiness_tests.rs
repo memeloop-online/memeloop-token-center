@@ -2993,11 +2993,10 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     );
     assert_eq!(live_claim().await, first, "the live owner must not change");
 
-    // This body has no declared session, so its write needs the exclusive
-    // stats gate. Force a real rollback and observe the released lease before
-    // letting the next claim succeed, rather than inferring overlap from attempts.
+    // Ordinary writers can now overlap a new unnamed body. Hold a rebuild
+    // to force a real conflict and observe the released lease before retry.
     let mut online = fresh.state.db.pool.begin().await.unwrap();
-    lock_request_stats_writer_in_transaction(&mut online)
+    crate::db::stats_lock::lock_request_stats_rebuild_in_transaction(&mut online)
         .await
         .unwrap();
     fresh_gate.1.notify_one();
@@ -3993,8 +3992,10 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
             .await
             .unwrap();
         let owner = fixture.claim().await;
-        let _session = db.archive_writers.session(&key, "busy-session").await;
-        let _rebuild = db.archive_writers.rebuild.lock().await;
+        let _busy = match session {
+            Some(id) => db.archive_writers.session(&key, id).await,
+            None => db.archive_writers.key(&key).await,
+        };
         let completed = tokio::time::timeout(
             crate::worker::WRITE_INTERVAL * 10,
             crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
@@ -4025,6 +4026,54 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
 async fn postgres_independent_body_completes_alongside_online_writers() {
     independent_body_with_references(false).await;
     independent_body_with_references(true).await;
+}
+
+#[tokio::test]
+async fn postgres_unnamed_prepared_body_completes_alongside_online_writer() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let owner = fixture.claim().await;
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+
+    let projected = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
+    )
+    .await
+    .expect("an unnamed body archive must not wait for an exclusive statistics gap")
+    .unwrap();
+    assert!(projected);
+    online.rollback().await.unwrap();
+
+    let mapped = sqlx::query(
+        "SELECT o.leaf_node_hash IS NOT NULL,
+                r.conversation_cluster_id=o.cluster_id,
+                f.session_id=o.cluster_id,
+                k.request_count
+         FROM conversation_observations o
+         JOIN request_records r ON r.id=o.request_id
+         JOIN request_stats_facts f ON f.request_id=o.request_id
+         JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id
+         WHERE o.request_id=$1",
+    )
+    .bind(fixture.request_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(mapped.get::<bool, _>(0));
+    assert!(mapped.get::<bool, _>(1));
+    assert!(mapped.get::<bool, _>(2));
+    assert_eq!(mapped.get::<i64, _>(3), 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
 }
 
 async fn independent_body_with_references(with_parent: bool) {

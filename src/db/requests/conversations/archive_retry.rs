@@ -13,17 +13,29 @@ tokio::task_local! {
 #[derive(Default)]
 pub(crate) struct ArchiveWriters {
     sessions: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    keys: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     pub(super) rebuild: AsyncMutex<()>,
 }
 
 impl ArchiveWriters {
     pub(super) async fn session(&self, key: &str, session: &str) -> OwnedMutexGuard<()> {
+        Self::queue(&self.sessions, format!("{key}:{session}")).await
+    }
+
+    pub(super) async fn key(&self, key: &str) -> OwnedMutexGuard<()> {
+        Self::queue(&self.keys, key.to_owned()).await
+    }
+
+    async fn queue(
+        queues: &Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+        identity: String,
+    ) -> OwnedMutexGuard<()> {
         let queue = {
-            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queues = queues.lock().unwrap_or_else(|e| e.into_inner());
             // Weak entries keep cancellation cheap and bound the map to the
             // active worker set plus at most the last completed batch.
-            sessions.retain(|_, queue| queue.strong_count() != 0);
-            let slot = sessions.entry(format!("{key}:{session}")).or_default();
+            queues.retain(|_, queue| queue.strong_count() != 0);
+            let slot = queues.entry(identity).or_default();
             slot.upgrade().unwrap_or_else(|| {
                 let queue = Arc::new(AsyncMutex::new(()));
                 *slot = Arc::downgrade(&queue);
