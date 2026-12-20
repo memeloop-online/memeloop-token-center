@@ -798,6 +798,10 @@ mod tests {
             assert!(planned.responses_chat.is_none(), "{driver}");
             assert!(planned.responses_anthropic.is_none(), "{driver}");
             assert_eq!(*planned.forwarded_json, expected, "{driver}");
+            assert_eq!(
+                planned.forwarded_length,
+                serde_json::to_vec(&expected).unwrap().len()
+            );
             assert_eq!(request["model"], "public-model");
             let mut unchanged = route(driver);
             unchanged.upstream_model = "public-model".into();
@@ -811,6 +815,10 @@ mod tests {
                 &passthrough.forwarded_json,
                 &request
             ));
+            assert_eq!(
+                passthrough.forwarded_length,
+                serde_json::to_vec(request.as_ref()).unwrap().len()
+            );
         }
     }
 
