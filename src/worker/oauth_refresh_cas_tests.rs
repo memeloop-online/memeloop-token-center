@@ -236,13 +236,25 @@ async fn oauth_worker_applies_live_override_and_restores_inherited_percent() {
         Box::pin(run_oauth_batch_for_test(&f.state)).await;
         assert_eq!(f.exchanges().await, 0);
         publish(2, None);
-        Box::pin(run_oauth_batch_for_test(&f.state)).await;
         if helm.is_some() {
+            Box::pin(run_oauth_batch_for_test(&f.state)).await;
             assert_eq!(f.exchanges().await, 0);
             publish(3, Some(55));
-            Box::pin(run_oauth_batch_for_test(&f.state)).await;
         }
+        // Both Workers scan generation 1 at the same time. The shared claim
+        // permits one remote exchange and installs one new generation.
+        let ((), ()) = tokio::join!(
+            Box::pin(run_oauth_batch_for_test(&f.state)),
+            Box::pin(run_oauth_batch_for_test(&f.state)),
+        );
         assert_eq!(f.exchanges().await, 1);
+        let generation: i64 =
+            sqlx::query_scalar("SELECT credential_generation FROM upstream_accounts WHERE id=$1")
+                .bind(f.account.to_string())
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(generation, 2);
     }
 }
 
