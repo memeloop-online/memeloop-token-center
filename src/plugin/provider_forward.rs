@@ -385,6 +385,35 @@ impl<'a> ForwardBinding<'a> {
 }
 
 #[test]
+fn replay_omission_matches_the_signed_manifest_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../schemas/plugin-manifest.schema.json")).unwrap();
+    let manifest = serde_json::json!({
+        "id":"codex-provider","version":"1.4.1","wit_version":"0.2.0","wasm":null,
+        "contributions":{"provider_forward":{
+            "provider_id":"openai-codex","api_version":"provider-forward-v1",
+            "method":"post","decision":"forward","path":"host","headers":{},
+            "request_rules":{"operation":"omit_response_options","fields":["temperature"],
+                "omit_reasoning_content":true}
+        }}
+    });
+    crate::schema::validate_instance(&schema, &manifest).unwrap();
+    let plan = serde_json::from_value::<ProviderForwardContribution>(
+        manifest["contributions"]["provider_forward"].clone(),
+    )
+    .unwrap()
+    .compile()
+    .unwrap();
+    assert!(matches!(
+        plan.request_rules,
+        Some(RequestRules::OmitResponseOptions {
+            omit_reasoning_content: true,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn signed_operations_cannot_target_unrelated_providers_or_protected_fields() {
     let compile = |provider: &str, fields: Value| {
         serde_json::from_value::<ProviderForwardContribution>(serde_json::json!({
