@@ -5092,7 +5092,7 @@ async fn exact_prefix_contract(url: String) {
             tx,
             &tenant,
             2,
-            atoms.clone(),
+            &atoms,
             &nodes,
             &[],
             Some(&mut stored),
