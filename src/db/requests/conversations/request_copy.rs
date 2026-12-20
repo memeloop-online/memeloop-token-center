@@ -458,11 +458,16 @@ impl Database {
                     encoded_atoms.push(content_json);
                 }
             }
-            Ok::<_, AppError>(Some((paths, bounded_atom_hashes, encoded_atoms)))
+            Ok::<_, AppError>(Some((
+                paths,
+                atom_count,
+                bounded_atom_hashes,
+                encoded_atoms,
+            )))
         }
         .await;
         let rollback = tx.rollback().await;
-        let Some((paths, bounded_atom_hashes, mut encoded_atoms)) = loaded? else {
+        let Some((paths, atom_count, bounded_atom_hashes, mut encoded_atoms)) = loaded? else {
             rollback?;
             return Ok(None);
         };
