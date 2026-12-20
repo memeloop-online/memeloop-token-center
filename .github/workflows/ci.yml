@@ -687,10 +687,18 @@ jobs:
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
         run: |
-          # The foreground test step reuses these targets and reports any build failure.
-          cargo test --locked --all-features --no-run --lib --test plugin_product \
-            --test first_party_model_guard --test first_party_preferred_account \
-            --test first_party_soonest_reset </dev/null >"$RUNNER_TEMP/host-build.log" 2>&1 &
+          # Build both feature sets serially so the foreground tests reuse these
+          # required targets without starting parallel Cargo builds. The
+          # foreground may wait for Cargo's build lock when downloads finish
+          # first; if it acquires the lock first, these commands reuse the
+          # completed target.
+          (
+            set -e
+            cargo test --locked --all-features --no-run --lib --test plugin_product \
+              --test first_party_model_guard --test first_party_preferred_account \
+              --test first_party_soonest_reset
+            cargo test --locked --no-default-features --no-run --test plugin_product
+          ) </dev/null >"$RUNNER_TEMP/host-build.log" 2>&1 &
       - if: needs.memory-binary.outputs.memory == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -735,14 +743,14 @@ jobs:
           "$RUNNER_TEMP/component-tools/wasm-tools" component wit "$planner" > "$RUNNER_TEMP/planner.wit"
           if grep -Eq '^[[:space:]]*import ' "$RUNNER_TEMP/planner.wit"; then exit 1; fi
           grep -E '^[[:space:]]*export memeloop:background-actions/planner@0[.]1[.]0;' "$RUNNER_TEMP/planner.wit"
+      - name: Verify default plugin loader compatibility without revision feature
+        run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Run the signed model-guard through the real host
         env:
           MTC_MODEL_GUARD_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-model-guard
         run: |
           cargo test --locked --all-features --test plugin_product signed_model_guard_denies_only_configured_models -- --ignored
           cargo test --locked --all-features --test first_party_model_guard -- --ignored
-      - name: Verify default plugin loader compatibility without revision feature
-        run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Verify reset-credit worker, authorization and durable recovery on both databases
         env:
           MTC_CODEX_EXPIRING_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-codex-expiring-reset
