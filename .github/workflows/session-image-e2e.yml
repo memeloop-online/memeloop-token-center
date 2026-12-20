@@ -10,6 +10,9 @@ on:
     paths:
       - .github/workflows/session-image-e2e.yml
       - tests/ops/session-image-e2e/**
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
