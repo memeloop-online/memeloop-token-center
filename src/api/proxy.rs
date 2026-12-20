@@ -157,6 +157,30 @@ fn shared_candidate_upstream_model(candidates: &[AuthorizedUpstreamCandidate]) -
         .then(|| first.upstream_model.clone())
 }
 
+async fn load_model_price_for_admission(
+    state: &AppState,
+    model: &str,
+    currency: &str,
+    retain_checkout: bool,
+    diagnostic_context: proxy_diagnostics::Context,
+) -> Result<
+    (
+        crate::model::ModelPrice,
+        Option<crate::db::AdmissionConnection>,
+    ),
+    AppError,
+> {
+    let phase = proxy_diagnostics::Phase::new(diagnostic_context, "model_price_lookup");
+    let result = state
+        .db
+        .model_price_for_admission(model, currency, retain_checkout)
+        .await;
+    if result.is_ok() {
+        phase.finish("completed", None, None);
+    }
+    result
+}
+
 struct AuthorizedProxyRoutes {
     // One request-owned metadata snapshot; never contains decrypted secrets.
     refreshed_candidates: Option<Vec<AuthorizedUpstreamCandidate>>,
@@ -1395,58 +1419,51 @@ async fn route_parsed_request(
                 .await?;
             }
         }
-        Ok::<_, AppError>(route_plan)
+        Ok::<_, AppError>((route_plan, attempt_budget))
     });
     let prefetch_key = shared_upstream_model.clone();
     let price_state: &AppState = state;
     let price_currency = key.currency.clone();
-    let price_lookup = shared_upstream_model.map(|model| {
+    let price_lookup = prefetch_key.clone().map(|model| {
         Box::pin(async move {
-            // Route preparation may wait for a connection of its own. A
-            // completed checkout is kept only when route preparation is
-            // already complete and the next database step is admission.
-            let result = price_state
-                .db
-                .model_price_for_admission(&model, &price_currency, source_backed)
-                .await;
-            (model, result)
+            load_model_price_for_admission(
+                price_state,
+                &model,
+                &price_currency,
+                false,
+                diagnostic_context,
+            )
+            .await
+            .map(|(price, _)| price)
         })
     });
-    let (mut route_plan, prefetched_price) = if let Some(price_lookup) = price_lookup {
-        match futures_util::future::select(route_planning, price_lookup).await {
-            futures_util::future::Either::Left((route_plan, price_lookup)) => {
-                let route_plan = route_plan?;
-                if prefetch_key
-                    .as_ref()
-                    .is_some_and(|model| model == &route_plan.primary_route().upstream_model)
-                {
-                    let (model, price) = price_lookup.await;
-                    let price = price.map(|(price, checkout)| {
-                        if route_plan.primary.is_codex() {
-                            drop(checkout);
-                            (price, None)
-                        } else {
-                            (price, checkout)
-                        }
-                    });
-                    (route_plan, Some((model, price)))
-                } else {
-                    (route_plan, None)
+    let (mut route_plan, attempt_budget, prefetched_price) =
+        if let Some(price_lookup) = price_lookup {
+            match futures_util::future::select(route_planning, price_lookup).await {
+                futures_util::future::Either::Left((route_plan, price_lookup)) => {
+                    let (route_plan, attempt_budget) = route_plan?;
+                    let price = if prefetch_key
+                        .as_ref()
+                        .is_some_and(|model| model == &route_plan.primary_route().upstream_model)
+                    {
+                        Some(price_lookup.await)
+                    } else {
+                        None
+                    };
+                    (route_plan, attempt_budget, price)
+                }
+                futures_util::future::Either::Right((price, route_planning)) => {
+                    let (route_plan, attempt_budget) = route_planning.await?;
+                    (route_plan, attempt_budget, Some(price))
                 }
             }
-            futures_util::future::Either::Right(((model, price), route_planning)) => {
-                let price = price.map(|(price, checkout)| {
-                    drop(checkout);
-                    (price, None)
-                });
-                let route_plan = route_planning.await?;
-                (route_plan, Some((model, price)))
-            }
-        }
-    } else {
-        (route_planning.await?, None)
-    };
+        } else {
+            let (route_plan, attempt_budget) = route_planning.await?;
+            (route_plan, attempt_budget, None)
+        };
     let primary = route_plan.primary_route();
+    let route_preparation_recovery_wait_deadline =
+        attempt_budget.recovery_wait_deadline(state.config.upstream_health);
     let upstream_account_id = Some(primary.account_id);
     let model_route_id = Some(primary.route_id);
     let dispatch_permit = if route_plan.primary.is_codex() {
@@ -1483,24 +1500,26 @@ async fn route_parsed_request(
                 | Protocol::OpenAiAlphaSearch
                 | Protocol::AnthropicMessages
         );
-    let price_lookup = proxy_diagnostics::Phase::new(diagnostic_context, "model_price_lookup");
     // Capturing a missing source may wait for memory or storage. Only hand off
     // the price checkout when the next database operation is admission.
+    let prefetched_price = prefetched_price.filter(|_| {
+        prefetch_key
+            .as_ref()
+            .is_some_and(|model| model == &primary.upstream_model)
+    });
     let (price, checkout) = match prefetched_price {
-        Some((model, Ok((price, checkout)))) if model == primary.upstream_model => {
-            (price, checkout)
-        }
-        Some((model, Err(error))) if model == primary.upstream_model => return Err(error),
-        _ => {
-            Box::pin(state.db.model_price_for_admission(
+        Some(price) => (price?, None),
+        None => {
+            load_model_price_for_admission(
+                state,
                 &primary.upstream_model,
                 &key.currency,
                 source_backed,
-            ))
+                diagnostic_context,
+            )
             .await?
         }
     };
-    price_lookup.finish("completed", None, None);
     let input_token_ceiling = route_plan.input_token_ceiling;
     let output_token_ceiling = route_plan.output_token_ceiling;
     let output_token_limit = route_plan.output_token_limit;
