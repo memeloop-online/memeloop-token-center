@@ -43,6 +43,26 @@ pub(crate) struct PendingProxySettlementAck {
     pub cost_micros: i64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PendingProxySettlementRecoveryScan {
+    after: Option<(i64, String)>,
+    upper: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingProxySettlementRecovery {
+    pub(crate) claim: PendingProxySettlementClaim,
+    pub(crate) receipt_id: Uuid,
+    pub(crate) operational_digest: String,
+    pub(crate) unknown_reason: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PendingProxySettlementRecoveryPage {
+    pub(crate) scanned: u64,
+    pub(crate) candidates: Vec<PendingProxySettlementRecovery>,
+}
+
 pub(super) struct Receipt<'a> {
     pub claim: &'a PendingProxySettlementClaim,
     pub id: Uuid,
@@ -57,6 +77,66 @@ fn digest(value: &Value) -> Result<String, AppError> {
     let bytes =
         serde_json::to_vec(value).map_err(|_| AppError::internal("pending_settlement_digest_1"))?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn recovery_claim(row: &sqlx::any::AnyRow) -> Result<PendingProxySettlementClaim, AppError> {
+    let request_id = parse_uuid(row.try_get("request_id")?)?;
+    let tenant_id = parse_uuid(row.try_get("tenant_id")?)?;
+    let key_id = parse_uuid(row.try_get("key_id")?)?;
+    let account_id = parse_uuid(row.try_get("account_id")?)?;
+    let reservation_id = parse_uuid(row.try_get("reservation_id")?)?;
+    let owner_token = parse_uuid(row.try_get("owner_token")?)?;
+    let fence = parse_uuid(row.try_get("fence")?)?;
+    let contract_digest: String = row.try_get("contract_digest")?;
+    let contract_json: String = row.try_get("contract_json")?;
+    let contract: Value = serde_json::from_str(&contract_json).map_err(|_| conflict())?;
+    let encoded = serde_json::to_vec(&contract).map_err(|_| conflict())?;
+    if blake3::hash(&encoded).to_hex().as_str() != contract_digest {
+        return Err(conflict());
+    }
+    let contract_uuid = |field: &str| {
+        contract
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+    };
+    if contract_uuid("request_id") != Some(request_id)
+        || contract_uuid("tenant_id") != Some(tenant_id)
+        || contract_uuid("key_id") != Some(key_id)
+        || contract_uuid("account_id") != Some(account_id)
+        || contract_uuid("reservation_id") != Some(reservation_id)
+    {
+        return Err(conflict());
+    }
+    let input_token_ceiling = contract
+        .get("input_ceiling")
+        .and_then(Value::as_i64)
+        .ok_or_else(conflict)?;
+    let output_token_ceiling = contract
+        .get("output_ceiling")
+        .and_then(Value::as_i64)
+        .ok_or_else(conflict)?;
+    let requested_service_tier = contract
+        .get("tier")
+        .and_then(Value::as_str)
+        .ok_or_else(conflict)?
+        .to_owned();
+    if input_token_ceiling < 0 || output_token_ceiling < 0 {
+        return Err(conflict());
+    }
+    Ok(PendingProxySettlementClaim {
+        request_id,
+        tenant_id,
+        key_id,
+        account_id,
+        reservation_id,
+        owner_token,
+        fence,
+        contract_digest,
+        input_token_ceiling,
+        output_token_ceiling,
+        requested_service_tier,
+    })
 }
 
 fn contract(
@@ -255,12 +335,27 @@ impl Database {
                 (None, super::owner::TerminalLockScope::Any),
             )
             .await?;
-        let marked = sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = 'authoritative_usage_unavailable', updated_at = $7 WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND fence = $5 AND contract_digest = $6 AND state = 'pending'")
+        let marked = sqlx::query("UPDATE pending_proxy_settlements SET unknown_reason = 'authoritative_usage_unavailable', updated_at = $7 WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND fence = $5 AND contract_digest = $6 AND state = 'pending' AND (unknown_reason IS NULL OR unknown_reason <> 'authoritative_usage_unavailable')")
             .bind(claim.request_id.to_string()).bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
             .bind(claim.reservation_id.to_string()).bind(claim.fence.to_string()).bind(&claim.contract_digest)
             .bind(unix_millis()).execute(&mut *transaction).await?;
-        if marked.rows_affected() != 1 {
-            return Err(conflict());
+        if marked.rows_affected() == 0 {
+            let already_unknown = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM pending_proxy_settlements WHERE request_id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND fence = $5 AND contract_digest = $6 AND state = 'pending' AND unknown_reason = 'authoritative_usage_unavailable'",
+            )
+            .bind(claim.request_id.to_string())
+            .bind(claim.tenant_id.to_string())
+            .bind(claim.key_id.to_string())
+            .bind(claim.reservation_id.to_string())
+            .bind(claim.fence.to_string())
+            .bind(&claim.contract_digest)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            if already_unknown.is_none() {
+                return Err(conflict());
+            }
+            transaction.commit().await?;
+            return Ok(());
         }
         // The financial fact survives retirement of the source. Only an
         // existing, locked source can contribute statistics.
@@ -274,6 +369,83 @@ impl Database {
         }
         transaction.commit().await?;
         Ok(())
+    }
+
+    /// Bounded, stable-key scan of pending settlements that already have an
+    /// operational terminal. The page boundary advances for every matching
+    /// pending row, including rows whose terminal cannot yet be recovered, so
+    /// one unavailable receipt cannot starve later work.
+    pub(crate) async fn pending_proxy_settlement_operational_recovery_page(
+        &self,
+        limit: i64,
+        scan: &mut PendingProxySettlementRecoveryScan,
+    ) -> Result<PendingProxySettlementRecoveryPage, AppError> {
+        let limit = limit.clamp(1, 1_000);
+        let mut connection = self.pool.acquire().await?;
+        let now = self.request_owner_now(&mut connection).await?;
+        connection.finish();
+        let upper = *scan.upper.get_or_insert(now);
+        let rows = match &scan.after {
+            Some((updated_at, request_id)) => {
+                sqlx::query(
+                    "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ORDER BY p.updated_at, p.request_id",
+                )
+                .bind(upper)
+                .bind(updated_at)
+                .bind(request_id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ORDER BY p.updated_at, p.request_id",
+                )
+                .bind(upper)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        let scanned = rows.len() as u64;
+        let complete = rows.len() < limit as usize;
+        let mut candidates = Vec::with_capacity(rows.len());
+        let mut last = None;
+        for row in rows {
+            let request_id: String = row.try_get("request_id")?;
+            let updated_at: i64 = row.try_get("updated_at")?;
+            last = Some((updated_at, request_id));
+            let Some(receipt_id) = row.try_get::<Option<String>, _>("recovery_receipt_id")? else {
+                continue;
+            };
+            let Ok(receipt_id) = Uuid::parse_str(&receipt_id) else {
+                continue;
+            };
+            let Ok(claim) = recovery_claim(&row) else {
+                continue;
+            };
+            let Some(operational_digest) =
+                row.try_get::<Option<String>, _>("recovery_operational_digest")?
+            else {
+                continue;
+            };
+            candidates.push(PendingProxySettlementRecovery {
+                claim,
+                receipt_id,
+                operational_digest,
+                unknown_reason: row.try_get("unknown_reason")?,
+            });
+        }
+        if complete {
+            scan.after = None;
+            scan.upper = None;
+        } else {
+            scan.after = last;
+        }
+        Ok(PendingProxySettlementRecoveryPage {
+            scanned,
+            candidates,
+        })
     }
 
     pub(crate) async fn finish_pending_proxy_settlement(

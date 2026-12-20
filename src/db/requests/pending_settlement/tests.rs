@@ -90,6 +90,48 @@ impl Fixture {
             .unwrap()
     }
 
+    async fn additional_claim(&self) -> PendingProxySettlementClaim {
+        let price = self
+            .database
+            .upsert_model_price("receipt-model", "USD", Decimal::ONE, Decimal::ONE)
+            .await
+            .unwrap();
+        let request_id = Uuid::now_v7();
+        let reservation = self
+            .database
+            .start_proxy_request(StartProxyRequest {
+                request_id,
+                key: &self.key,
+                price: &price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 20,
+                protocol: "openai",
+                model: "receipt-model",
+                request_object: "gap://receipt/additional-request",
+                upstream_account_id: None,
+                model_route_id: None,
+            })
+            .await
+            .unwrap();
+        let owner = ProxyRequestOwner {
+            request_id,
+            tenant_id: self.key.tenant_id,
+            key_id: self.key.key_id,
+            reservation_id: reservation.id,
+            token: Uuid::now_v7(),
+        };
+        assert!(
+            self.database
+                .acquire_proxy_request_owner(&owner)
+                .await
+                .unwrap()
+        );
+        self.database
+            .claim_pending_proxy_settlement(&owner, 10, 20, None)
+            .await
+            .unwrap()
+    }
+
     fn terminal(&self) -> FinishProxyRequest<'_> {
         FinishProxyRequest {
             terminal_cause: None,
@@ -173,6 +215,102 @@ impl Fixture {
         self.database.close().await;
         self.isolated.cleanup().await;
     }
+}
+
+fn recovery_terminal() -> PendingProxyOperationalTerminal {
+    PendingProxyOperationalTerminal {
+        status_code: 499,
+        error_code: Some("client_cancelled".into()),
+        terminal_cause: Some("client_disconnected".into()),
+        stage: Some("response_delivery".into()),
+        completed_at: unix_millis(),
+        duration_ms: 0,
+        first_output_ms: None,
+        generation_duration_ms: None,
+        response_object: "gap://recovery-page/response".into(),
+    }
+}
+
+#[tokio::test]
+async fn operational_recovery_cursor_survives_unknown_updates_and_bounds_each_page() {
+    let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
+        return;
+    };
+    let claims = [
+        f.claim().await,
+        f.additional_claim().await,
+        f.additional_claim().await,
+    ];
+    let terminal = recovery_terminal();
+    for (index, claim) in claims.iter().enumerate() {
+        f.database
+            .record_pending_proxy_operational_terminal(
+                claim,
+                Uuid::now_v7(),
+                &terminal,
+                ProxyRequestUpstreamAttribution::KeepSelected,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pending_proxy_settlements SET updated_at = $1 WHERE request_id = $2")
+            .bind((index + 1) as i64)
+            .bind(claim.request_id.to_string())
+            .execute(&f.database.pool)
+            .await
+            .unwrap();
+    }
+
+    let mut scan = PendingProxySettlementRecoveryScan::default();
+    let first = f
+        .database
+        .pending_proxy_settlement_operational_recovery_page(1, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((first.scanned, first.candidates.len()), (1, 1));
+    assert_eq!(first.candidates[0].claim.request_id, claims[0].request_id);
+
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    f.database
+        .mark_pending_proxy_settlement_unknown(&claims[0])
+        .await
+        .unwrap();
+    let marked_at: i64 = sqlx::query_scalar(
+        "SELECT updated_at FROM pending_proxy_settlements WHERE request_id = $1",
+    )
+    .bind(claims[0].request_id.to_string())
+    .fetch_one(&f.database.pool)
+    .await
+    .unwrap();
+    f.database
+        .mark_pending_proxy_settlement_unknown(&claims[0])
+        .await
+        .unwrap();
+    let unchanged: i64 = sqlx::query_scalar(
+        "SELECT updated_at FROM pending_proxy_settlements WHERE request_id = $1",
+    )
+    .bind(claims[0].request_id.to_string())
+    .fetch_one(&f.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(unchanged, marked_at);
+
+    for expected in &claims[1..] {
+        let page = f
+            .database
+            .pending_proxy_settlement_operational_recovery_page(1, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!((page.scanned, page.candidates.len()), (1, 1));
+        assert_eq!(page.candidates[0].claim.request_id, expected.request_id);
+    }
+    let exhausted = f
+        .database
+        .pending_proxy_settlement_operational_recovery_page(1, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(exhausted.scanned, 0);
+    assert!(exhausted.candidates.is_empty());
+    f.close().await;
 }
 
 // Exercise the non-deferred caller separately: pending receipts deliberately

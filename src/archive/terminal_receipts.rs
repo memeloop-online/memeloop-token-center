@@ -1,9 +1,30 @@
+use std::collections::BTreeSet;
+
+use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
+use object_store::ObjectStoreExt;
+use uuid::Uuid;
 
 use super::{ArchiveStore, path::archive_path};
 use crate::error::AppError;
 
 type TerminalReceipt = (String, Option<[u8; 32]>);
+const TERMINAL_RECEIPT_ROOT: &str = "terminal-receipts/v1";
+const TERMINAL_RECEIPT_READ_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_TERMINAL_RECEIPT_NAMESPACES: usize = 64;
+
+fn terminal_receipt_location(namespace: &str, receipt_id: Uuid) -> String {
+    format!("{TERMINAL_RECEIPT_ROOT}/{namespace}/{receipt_id}.json")
+}
+
+fn valid_receipt_namespace(namespace: &str) -> bool {
+    !namespace.is_empty()
+        && namespace.len() <= 128
+        && !namespace.contains('/')
+        && namespace
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
 
 impl ArchiveStore {
     /// Stream only the internal receipt namespace; never enumerate request bodies.
@@ -24,6 +45,67 @@ impl ArchiveStore {
                 }
             }
         }))
+    }
+
+    /// Configured database strings have changed historically, so receipt
+    /// recovery must discover namespace roots once without enumerating every
+    /// receipt. Individual identities are then fetched with exact GETs.
+    pub(crate) async fn terminal_receipt_namespaces(
+        &self,
+        current_namespace: &str,
+    ) -> Result<Vec<String>, AppError> {
+        let root = archive_path(TERMINAL_RECEIPT_ROOT)?;
+        let listed = self.inner.list_with_delimiter(Some(&root)).await?;
+        let root_prefix = format!("{TERMINAL_RECEIPT_ROOT}/");
+        let mut namespaces = BTreeSet::new();
+        if valid_receipt_namespace(current_namespace) {
+            namespaces.insert(current_namespace.to_owned());
+        }
+        for common in listed.common_prefixes {
+            let common = common.to_string();
+            let Some(namespace) = common.strip_prefix(&root_prefix) else {
+                continue;
+            };
+            if valid_receipt_namespace(namespace) {
+                namespaces.insert(namespace.to_owned());
+            }
+            if namespaces.len() > MAX_TERMINAL_RECEIPT_NAMESPACES {
+                return Err(AppError::storage(
+                    "terminal_receipt_namespace_limit_exceeded",
+                ));
+            }
+        }
+        Ok(namespaces.into_iter().collect())
+    }
+
+    pub(crate) async fn terminal_receipt_at(
+        &self,
+        namespace: &str,
+        receipt_id: Uuid,
+    ) -> Result<Option<(String, Bytes)>, AppError> {
+        if !valid_receipt_namespace(namespace) {
+            return Ok(None);
+        }
+        let location = terminal_receipt_location(namespace, receipt_id);
+        let path = archive_path(&location)?;
+        let mut result = match self.inner.get(&path).await {
+            Ok(result) => result,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if result.meta.size > TERMINAL_RECEIPT_READ_LIMIT as u64 {
+            return Err(AppError::storage("terminal_receipt_exceeds_read_limit"));
+        }
+        let mut bytes = BytesMut::with_capacity(result.meta.size as usize);
+        let mut stream = result.into_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if bytes.len().saturating_add(chunk.len()) > TERMINAL_RECEIPT_READ_LIMIT {
+                return Err(AppError::storage("terminal_receipt_exceeds_read_limit"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some((location, bytes.freeze())))
     }
 }
 
@@ -127,5 +209,33 @@ mod tests {
         metadata.e_tag = None;
         metadata.version = Some("versioned-object".into());
         assert!(receipt_version(&metadata).is_some());
+    }
+
+    #[tokio::test]
+    async fn terminal_receipt_candidates_find_exact_id_across_namespaces() {
+        let store = ArchiveStore::memory_for_test();
+        let receipt_id = Uuid::now_v7();
+        let first = "a".repeat(64);
+        let second = "b".repeat(64);
+        let matching = format!("{TERMINAL_RECEIPT_ROOT}/{first}/{receipt_id}.json");
+        let other = format!("{TERMINAL_RECEIPT_ROOT}/{second}/{}.json", Uuid::now_v7());
+        store
+            .put(&matching, Bytes::from_static(b"first"))
+            .await
+            .unwrap();
+        store
+            .put(&other, Bytes::from_static(b"other"))
+            .await
+            .unwrap();
+
+        let namespaces = store.terminal_receipt_namespaces(&second).await.unwrap();
+        assert_eq!(namespaces, vec![first, second]);
+        let candidate = store
+            .terminal_receipt_at(&namespaces[0], receipt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.0, matching);
+        assert_eq!(candidate.1.as_ref(), b"first");
     }
 }
