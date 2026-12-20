@@ -256,9 +256,7 @@ async fn request_recovery_releases_temporary_owner_only_after_metadata_ack() {
         state.archive.clone(),
         crate::archive_staging::ArchiveStagingLeaseOwner::new("request-recovery-scan").unwrap(),
     );
-    for _ in 0..3 {
-        reaper.replay_source_batch().await.unwrap();
-    }
+    reaper.replay_source_scan().await.unwrap();
     let remaining = state.archive.source_recovery_keys().await.unwrap();
     assert_eq!(remaining.len(), 9);
     assert!(
