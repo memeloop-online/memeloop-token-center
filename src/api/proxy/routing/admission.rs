@@ -94,16 +94,17 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
         || *input_token_ceiling != next_input_token_ceiling
         || *output_token_ceiling != next_output_token_ceiling
         || *output_token_limit != next_output_token_limit;
-    if resize {
+    let (candidate_price, mut switch_checkout) = if reassigned {
+        // The refreshed route checkout cannot span the price read. Keep the
+        // same one-checkout handoff on the price read so the switch transaction
+        // does not queue for a second connection.
         drop(checkout.take());
-    }
-    let candidate_price = if reassigned {
         match state
             .db
-            .model_price(&planned.route.upstream_model, &request.key.currency)
+            .model_price_for_admission(&planned.route.upstream_model, &request.key.currency, true)
             .await
         {
-            Ok(price) => Some(price),
+            Ok((price, checkout)) => (Some(price), checkout),
             Err(error) => {
                 upstream_attempt
                     .complete(UpstreamAttemptTerminal::Inconclusive)
@@ -112,24 +113,28 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
             }
         }
     } else {
-        None
+        (None, None)
     };
     if resize {
+        let switch_checkout = switch_checkout.take().or_else(|| checkout.take());
         let resized = match state
             .db
-            .switch_pending_proxy_candidate(SwitchProxyCandidateInput {
-                request_id,
-                tenant_id: request.key.tenant_id,
-                key: request.key,
-                price: candidate_price.as_ref().unwrap_or(price),
-                reservation,
-                input_token_ceiling: next_input_token_ceiling,
-                output_token_ceiling: next_output_token_ceiling,
-                output_token_limit: next_output_token_limit,
-                upstream_model: &planned.route.upstream_model,
-                expected_assignment: *assigned_route,
-                next_assignment,
-            })
+            .switch_pending_proxy_candidate_with_checkout(
+                SwitchProxyCandidateInput {
+                    request_id,
+                    tenant_id: request.key.tenant_id,
+                    key: request.key,
+                    price: candidate_price.as_ref().unwrap_or(price),
+                    reservation,
+                    input_token_ceiling: next_input_token_ceiling,
+                    output_token_ceiling: next_output_token_ceiling,
+                    output_token_limit: next_output_token_limit,
+                    upstream_model: &planned.route.upstream_model,
+                    expected_assignment: *assigned_route,
+                    next_assignment,
+                },
+                switch_checkout,
+            )
             .await
         {
             Ok(resized) => resized,

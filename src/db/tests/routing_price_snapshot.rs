@@ -369,7 +369,7 @@ async fn snapshot_contract(database: &Database, metered: bool) {
         .upsert_model_price(&first_model, "USD", Decimal::ONE, Decimal::from(3))
         .await
         .unwrap();
-    let second_price = database
+    database
         .upsert_model_price(&second_model, "USD", Decimal::from(3), Decimal::ONE)
         .await
         .unwrap();
@@ -416,20 +416,28 @@ async fn snapshot_contract(database: &Database, metered: bool) {
         .unwrap()
         .reservation;
     database.drain_gateway_persistence_for_test().await;
+    let (second_price, switch_checkout) = database
+        .model_price_for_admission(&second_model, "USD", true)
+        .await
+        .unwrap();
+    assert!(switch_checkout.is_some());
     let switched = database
-        .switch_pending_proxy_candidate(SwitchProxyCandidateInput {
-            request_id,
-            tenant_id: key.tenant_id,
-            key: &key,
-            price: &second_price,
-            reservation: &original,
-            input_token_ceiling: 10,
-            output_token_ceiling: 10,
-            output_token_limit: Some(10),
-            upstream_model: &second_model,
-            expected_assignment: first_assignment,
-            next_assignment: second_assignment,
-        })
+        .switch_pending_proxy_candidate_with_checkout(
+            SwitchProxyCandidateInput {
+                request_id,
+                tenant_id: key.tenant_id,
+                key: &key,
+                price: &second_price,
+                reservation: &original,
+                input_token_ceiling: 10,
+                output_token_ceiling: 10,
+                output_token_limit: Some(10),
+                upstream_model: &second_model,
+                expected_assignment: first_assignment,
+                next_assignment: second_assignment,
+            },
+            switch_checkout,
+        )
         .await
         .unwrap();
     assert_eq!(original.id, switched.id);

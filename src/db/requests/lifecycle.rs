@@ -1208,7 +1208,16 @@ impl Database {
         &self,
         input: SwitchProxyCandidateInput<'_>,
     ) -> Result<UsageReservation, AppError> {
-        let mut transaction = self.begin_write_transaction().await?;
+        self.switch_pending_proxy_candidate_with_checkout(input, None)
+            .await
+    }
+
+    pub(crate) async fn switch_pending_proxy_candidate_with_checkout(
+        &self,
+        input: SwitchProxyCandidateInput<'_>,
+        checkout: Option<crate::db::AdmissionConnection>,
+    ) -> Result<UsageReservation, AppError> {
+        let mut transaction = Box::pin(self.begin_write_transaction_with(checkout)).await?;
         let (expected_upstream_account_id, expected_model_route_id) = input.expected_assignment;
         let (next_upstream_account_id, next_model_route_id) = input.next_assignment;
         let partition = super::request_partition(
