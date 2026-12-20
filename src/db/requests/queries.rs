@@ -2449,7 +2449,7 @@ fn request_event_view_from_row(row: &AnyRow) -> Result<RequestEventView, AppErro
     let billing_unit: Option<String> = row.try_get("billing_unit")?;
     let cost_micros: Option<i64> = row.try_get("current_cost_micros")?;
     let terminal_cause_code: Option<String> = row.try_get("current_terminal_cause_code")?;
-    let usage_basis = request_usage_basis_from_row(&row)?;
+    let usage_basis = request_usage_basis_from_row(row)?;
     let cost = cost_micros
         .map(|value| {
             effective_displayed_cost_micros(
@@ -2480,7 +2480,7 @@ fn request_event_view_from_row(row: &AnyRow) -> Result<RequestEventView, AppErro
         },
     );
     Ok(RequestEventView {
-        operational_terminal: operational_terminal_view(&row)?,
+        operational_terminal: operational_terminal_view(row)?,
         egress: None,
         usage_basis,
         compaction: row
@@ -2508,7 +2508,7 @@ fn request_event_view_from_row(row: &AnyRow) -> Result<RequestEventView, AppErro
         currency: currency.clone(),
         cached_input_tokens: cached_input_tokens.unwrap_or_default(),
         cache_write_tokens: cache_write_tokens.unwrap_or_default(),
-        session_context: request_session_context_from_row(&row)?,
+        session_context: request_session_context_from_row(row)?,
         key_id: parse_uuid(row.try_get("key_id")?)?,
         protocol,
         model: row.try_get("model")?,
@@ -2542,7 +2542,7 @@ fn request_event_view_from_row(row: &AnyRow) -> Result<RequestEventView, AppErro
             error_code.as_deref(),
         ),
         archive_state: request_archive_state(row.try_get("archive_state")?)?,
-        credential_identity: request_credential_identity_from_row(&row)?,
+        credential_identity: request_credential_identity_from_row(row)?,
     })
 }
 
