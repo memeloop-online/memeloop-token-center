@@ -610,7 +610,7 @@ async fn insert_envelopes_in_transaction(
 ) -> Result<(), AppError> {
     use std::collections::HashSet;
 
-    let mut identity_rows = String::new();
+    let mut identity_rows = String::from("VALUES ");
     for index in 0..envelopes.len() {
         if index > 0 {
             identity_rows.push(',');
@@ -648,7 +648,7 @@ async fn insert_envelopes_in_transaction(
                 .map_err(|_| AppError::storage("history_envelope_serialization"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut envelope_rows = String::new();
+    let mut envelope_rows = String::from("VALUES ");
     for index in 0..envelopes.len() {
         if index > 0 {
             envelope_rows.push(',');
