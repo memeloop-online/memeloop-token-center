@@ -479,6 +479,7 @@ jobs:
         run: MTC_REQUIRE_BROWSER=1 node --import tsx --test --test-concurrency=3 e2e/*-contract.test.ts e2e/live/*-contract.test.ts
       - name: Retain browser evidence
         if: ${{ !cancelled() }}
+        continue-on-error: true
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: ${{ env.BROWSER_EVIDENCE_ARTIFACT }}
