@@ -213,7 +213,7 @@ async fn read_unknown_receipt(
     request_id: Uuid,
     active_owners: usize,
 ) -> Value {
-    let receipt = tokio::time::timeout(Duration::from_secs(3), async {
+    let ((), receipt) = tokio::time::timeout(Duration::from_secs(3), async {
         tokio::join!(
             assert_unknown_request(fixture, request_id, active_owners),
             async {
@@ -232,8 +232,6 @@ async fn read_unknown_receipt(
                 }
             }
         )
-        .await
-        .1
     })
     .await
     .expect(
