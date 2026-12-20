@@ -8,6 +8,23 @@ pub(crate) const HOUR_MS: i64 = 3_600_000;
 pub(crate) const DAY_MS: i64 = 24 * HOUR_MS;
 pub(crate) const REFRESH_BUDGET: Duration = Duration::from_secs(2);
 
+// Probe from the small per-tenant reservation set through each primary key.
+// Scalar one-row subqueries stay correlated and preserve the fact timestamp
+// used to prune request_records; EXISTS lets PostgreSQL flatten the joins.
+const RECONCILE: &str = "DELETE FROM group_allocation_reservations AS allocation
+    WHERE allocation.tenant_id=$1 AND (
+        SELECT 1 FROM request_stats_facts f
+        WHERE f.tenant_id=allocation.tenant_id AND f.request_id=allocation.request_id
+        AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t
+            WHERE t.request_id=f.request_id AND t.projected_at IS NULL
+            AND t.statistics_outcome IS DISTINCT FROM 'applied')
+        AND (SELECT 1 FROM request_records r
+            WHERE r.tenant_id=f.tenant_id AND r.id=f.request_id AND r.created_at=f.created_at
+            AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox m
+                WHERE m.reservation_id=r.reservation_id AND m.projected_at IS NULL)
+            LIMIT 1)=1
+        LIMIT 1)=1";
+
 // Dropping the worker future cannot interrupt a running PostgreSQL statement.
 // Re-arm the server from the same deadline before each potentially blocking phase.
 async fn bound_refresh_statement(
@@ -341,16 +358,6 @@ impl Database {
 
         // A deferred notification does not make an already aggregated request
         // pending again. The independent metered receipt must still be complete.
-        const RECONCILE: &str = "DELETE FROM group_allocation_reservations
-            WHERE tenant_id=$1 AND request_id IN (
-                SELECT a.request_id FROM group_allocation_reservations a
-                JOIN request_stats_facts f ON f.tenant_id=a.tenant_id AND f.request_id=a.request_id
-                JOIN request_records r ON r.tenant_id=f.tenant_id AND r.id=f.request_id AND r.created_at=f.created_at
-                WHERE a.tenant_id=$1
-                AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id=f.request_id
-                    AND t.projected_at IS NULL AND t.statistics_outcome IS DISTINCT FROM 'applied')
-                AND NOT EXISTS (SELECT 1 FROM metered_usage_projection_outbox m
-                    WHERE m.reservation_id=r.reservation_id AND m.projected_at IS NULL))";
         const USAGE: &str = "INSERT INTO group_allocation_usage(tenant_id,account_id,hour_bucket,requests,tokens)
             SELECT tenant_id,upstream_account_id,hour_bucket,CAST(SUM(requests) AS BIGINT),CAST(SUM(input_tokens+output_tokens) AS BIGINT)
             FROM usage_analysis_hourly WHERE tenant_id=$1 AND hour_bucket>=$2
