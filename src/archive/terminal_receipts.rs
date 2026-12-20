@@ -88,7 +88,7 @@ impl ArchiveStore {
         }
         let location = terminal_receipt_location(namespace, receipt_id);
         let path = archive_path(&location)?;
-        let mut result = match self.inner.get(&path).await {
+        let result = match self.inner.get(&path).await {
             Ok(result) => result,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
