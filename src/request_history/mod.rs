@@ -1,4 +1,6 @@
 pub(crate) mod allocation;
+#[cfg(test)]
+mod archive_view_tests;
 mod clickhouse;
 mod contract;
 pub(crate) mod delivery;

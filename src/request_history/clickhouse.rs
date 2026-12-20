@@ -42,6 +42,11 @@ pub(super) fn nullable_integer<'de, D: Deserializer<'de>>(
         .transpose()
 }
 
+pub(super) struct VerifiedSnapshot {
+    pub(super) snapshot: HistorySnapshot,
+    pub(super) hash: String,
+}
+
 #[derive(Clone)]
 pub struct ClickHouse {
     client: Arc<dyn HttpClientSource>,
@@ -259,15 +264,23 @@ impl ClickHouse {
                 snapshot.identity.request_id,
                 snapshot.revision,
             );
-            let hash = super::canonical_hash(snapshot)?;
-            if identities
-                .insert(identity, hash.clone())
-                .is_some_and(|prior| prior != hash)
-            {
-                return Err(HistoryError::Mismatch);
+            let row = snapshot.storage_row(true)?;
+            let hash = row["snapshot_hash"]
+                .as_str()
+                .ok_or(HistoryError::Mismatch)?;
+            match identities.insert(identity, hash.to_owned()) {
+                Some(prior) if prior != hash => return Err(HistoryError::Mismatch),
+                // A retried page can contain the same immutable revision more
+                // than once. It is already idempotent by identity and hash, so
+                // avoid making ClickHouse parse and merge it twice.
+                Some(_) => continue,
+                None => {}
             }
-            body.push_str(&serde_json::to_string(&snapshot.row()?)?);
+            body.push_str(&serde_json::to_string(&row)?);
             body.push('\n');
+        }
+        if body.is_empty() {
+            return Ok(());
         }
         let response = self
             .execute(
@@ -306,18 +319,18 @@ impl ClickHouse {
         acknowledged_revision: i64,
         acknowledged_hash: &str,
     ) -> Result<Option<HistorySnapshot>, HistoryError> {
-        let snapshot = self
-            .baseline_snapshots(std::slice::from_ref(identity))
+        let stored = self
+            .baseline_verified_snapshots(std::slice::from_ref(identity))
             .await?
             .pop()
             .flatten();
-        let Some(snapshot) = snapshot else {
+        let Some(VerifiedSnapshot { snapshot, hash }) = stored else {
             return Ok(None);
         };
         if &snapshot.identity != identity
             || snapshot.revision != acknowledged_revision
             || snapshot.statistics.is_none()
-            || super::canonical_hash(&snapshot)? != acknowledged_hash
+            || hash != acknowledged_hash
         {
             return Ok(None);
         }
@@ -329,6 +342,18 @@ impl ClickHouse {
         &self,
         identities: &[super::HistoryIdentity],
     ) -> Result<Vec<Option<HistorySnapshot>>, HistoryError> {
+        Ok(self
+            .baseline_verified_snapshots(identities)
+            .await?
+            .into_iter()
+            .map(|stored| stored.map(|stored| stored.snapshot))
+            .collect())
+    }
+
+    pub(super) async fn baseline_verified_snapshots(
+        &self,
+        identities: &[super::HistoryIdentity],
+    ) -> Result<Vec<Option<VerifiedSnapshot>>, HistoryError> {
         if identities.is_empty() {
             return Ok(Vec::new());
         }
@@ -361,7 +386,7 @@ impl ClickHouse {
         let rows = self.maintenance_rows::<Stored>(query).await?;
         let mut result = vec![None; identities.len()];
         for row in rows {
-            let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+            let snapshot = HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
             let physical = super::HistoryIdentity {
                 tenant_id: row.tenant_id,
                 key_id: row.key_id,
@@ -379,11 +404,13 @@ impl ClickHouse {
                 .iter()
                 .position(|identity| *identity == snapshot.identity)
                 .ok_or(HistoryError::Mismatch)?;
-            if result[position].is_some() || super::canonical_hash(&snapshot)? != row.snapshot_hash
-            {
+            if result[position].is_some() {
                 return Err(HistoryError::Mismatch);
             }
-            result[position] = Some(snapshot);
+            result[position] = Some(VerifiedSnapshot {
+                snapshot,
+                hash: row.snapshot_hash,
+            });
         }
         Ok(result)
     }
@@ -426,7 +453,7 @@ impl ClickHouse {
             .await?
             .into_iter()
             .map(|row| {
-                let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+                let snapshot = HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
                 let allowed = match query.scope {
                     HistoryScope::EmptyTenant => false,
                     HistoryScope::Key { tenant_id, key_id } => {
@@ -436,7 +463,7 @@ impl ClickHouse {
                     HistoryScope::Tenant(tenant_id) => snapshot.identity.tenant_id == tenant_id,
                     HistoryScope::GlobalOperator => true,
                 };
-                if !allowed || super::canonical_hash(&snapshot)? != row.snapshot_hash {
+                if !allowed {
                     return Err(HistoryError::Mismatch);
                 }
                 Ok(snapshot)
@@ -507,7 +534,7 @@ impl ClickHouse {
             .await?
             .into_iter()
             .map(|row| {
-                let snapshot: HistorySnapshot = serde_json::from_str(&row.snapshot)?;
+                let snapshot = HistorySnapshot::from_clickhouse(&row.snapshot, &row.snapshot_hash)?;
                 let allowed = match scope {
                     HistoryScope::EmptyTenant => false,
                     HistoryScope::Key { tenant_id, key_id } => {
@@ -517,10 +544,7 @@ impl ClickHouse {
                     HistoryScope::Tenant(tenant_id) => snapshot.identity.tenant_id == tenant_id,
                     HistoryScope::GlobalOperator => true,
                 };
-                if !allowed
-                    || snapshot.identity.source != "event"
-                    || super::canonical_hash(&snapshot)? != row.snapshot_hash
-                {
+                if !allowed || snapshot.identity.source != "event" {
                     return Err(HistoryError::Mismatch);
                 }
                 Ok(snapshot)

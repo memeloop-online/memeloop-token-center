@@ -114,8 +114,37 @@ pub struct HistoryStatistics {
     pub currency: Option<String>,
 }
 
+// The reference occupies a slot whose legacy value is a RequestView object.
+// It is a ClickHouse wire detail, never part of the logical snapshot or hash.
+const PAYLOAD_VIEW: &str = "@mtc:payload:v1";
+
 impl HistorySnapshot {
+    pub(super) fn from_clickhouse(raw: &str, hash: &str) -> Result<Self, HistoryError> {
+        let mut snapshot: Self = serde_json::from_str(raw)?;
+        if snapshot.read_model["archive"]["view"] == PAYLOAD_VIEW {
+            let payload = snapshot
+                .payload
+                .as_ref()
+                .filter(|payload| payload.is_object())
+                .ok_or(HistoryError::Mismatch)?;
+            if snapshot.identity.source != "native" {
+                return Err(HistoryError::Mismatch);
+            }
+            snapshot.read_model["archive"]["view"] = payload.clone();
+        }
+        // Receipts and idempotency always describe the complete logical
+        // snapshot, even when its redundant archive view is stored once.
+        if canonical_hash(&snapshot)? != hash {
+            return Err(HistoryError::Mismatch);
+        }
+        Ok(snapshot)
+    }
+
     pub fn row(&self) -> Result<Value, HistoryError> {
+        self.storage_row(false)
+    }
+
+    pub(super) fn storage_row(&self, compact: bool) -> Result<Value, HistoryError> {
         let payload = self.payload.as_ref().unwrap_or(&Value::Null);
         let cost = payload["billing"]["cost"]
             .as_str()
@@ -159,6 +188,23 @@ impl HistorySnapshot {
                 value
             }
         };
+        // Native snapshots carry the complete RequestView twice: once as
+        // payload and once as read_model.archive.view. Keep one copy on the
+        // ClickHouse wire when their exact JSON bytes match, while hashing the
+        // complete logical snapshot first so receipts remain unchanged.
+        let (hash, encoded) = if compact
+            && self.identity.source == "native"
+            && payload.is_object()
+            && serde_json::to_vec(&self.read_model["archive"]["view"])?
+                == serde_json::to_vec(payload)?
+        {
+            let mut canonical = serde_json::to_value(self)?;
+            let hash = hash_value(&canonical)?;
+            canonical["read_model"]["archive"]["view"] = Value::String(PAYLOAD_VIEW.into());
+            (hash, serde_json::to_string(&canonical)?)
+        } else {
+            (canonical_hash(self)?, serde_json::to_string(self)?)
+        };
         Ok(json!({
             "tenant_id": self.identity.tenant_id,
             "key_id": self.identity.key_id,
@@ -167,7 +213,7 @@ impl HistorySnapshot {
             "source": self.identity.source,
             "revision": self.revision,
             "deleted": u8::from(self.payload.is_none()),
-            "snapshot_hash": canonical_hash(self)?,
+            "snapshot_hash": hash,
             "stats_status": self.statistics.as_ref().map(|value| value.status.as_str()).unwrap_or("pending"),
             "model": payload["model"].as_str().unwrap_or_default(),
             "protocol": payload["protocol"].as_str().unwrap_or_default(),
@@ -199,14 +245,17 @@ impl HistorySnapshot {
             "principal": payload["credential_identity"]["principal_external_id"],
             "session_id": payload["session_context"]["session_id"],
             "task_kind": payload["session_context"]["task_kind"],
-            "snapshot": serde_json::to_string(self)?,
+            "snapshot": encoded,
         }))
     }
 }
 
 pub(crate) fn canonical_hash(value: &impl Serialize) -> Result<String, HistoryError> {
-    let value = serde_json::to_value(value)?;
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+    hash_value(&serde_json::to_value(value)?)
+}
+
+fn hash_value(value: &Value) -> Result<String, HistoryError> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
