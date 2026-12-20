@@ -1507,7 +1507,7 @@ impl Database {
         nodes: &[PrefixNode],
         media: &[crate::conversation::SessionMediaLocator],
         stored_prefix: Option<&mut prefix_storage::PrefixPaths>,
-    ) -> Result<(), AppError> {
+    ) -> Result<(), ConversationContentError> {
         store_conversation_content_with_statement_error(
             transaction,
             tenant_id,
