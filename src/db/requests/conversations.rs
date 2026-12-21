@@ -1665,81 +1665,84 @@ impl Database {
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(CONVERSATION_ARCHIVE_LEASE_MILLIS as u64);
         let mut retries = 0_u64;
-        let stored_prefix = loop {
-            // Reviewed archive rows are immutable and are never retired by a
-            // concurrent cleanup. Probe the committed tenant rows before the
-            // write transaction; each retry refreshes the probe after rollback.
-            let mut stored_prefix = prefix_storage::PrefixPaths::default();
-            if matches!(self.backend, DatabaseBackend::PostgreSql) {
-                let mut connection = self.pool.acquire().await?;
-                stored_prefix
-                    .probe_committed(&mut connection, &tenant_id, &atoms, nodes)
-                    .await?;
-                connection.finish();
-            }
-            let mut transaction = self.begin_write_transaction().await?;
-            let result: Result<Option<prefix_storage::PrefixPaths>, ConversationContentError> =
-                async {
-                    let row = sqlx::query_scalar::<_, i64>(
-                        "SELECT observed_at FROM conversation_projection_outbox
+        let stored_prefix = 'prepare: loop {
+            let (error, safe_to_retry) = 'attempt: {
+                // Reviewed archive rows are immutable and are never retired by a
+                // concurrent cleanup. Probe the committed tenant rows before the
+                // write transaction; each retry refreshes the probe after rollback.
+                let mut stored_prefix = prefix_storage::PrefixPaths::default();
+                if matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    let mut connection = self.pool.acquire().await?;
+                    let probe = stored_prefix
+                        .probe_committed(&mut connection, &tenant_id, &atoms, nodes)
+                        .await;
+                    if let Err(error) = probe {
+                        // No write transaction exists yet.
+                        break 'attempt (ConversationContentError::from(error), true);
+                    }
+                    connection.finish();
+                }
+                let mut transaction = self.begin_write_transaction().await?;
+                let result: Result<Option<prefix_storage::PrefixPaths>, ConversationContentError> =
+                    async {
+                        let row = sqlx::query_scalar::<_, i64>(
+                            "SELECT observed_at FROM conversation_projection_outbox
                         WHERE request_id=$1 AND tenant_id=$2 AND terminal_lease_owner=$3
                         AND projected_at IS NULL AND terminal_lease_expires_at >= $4",
-                    )
-                    .bind(&request_id_text)
-                    .bind(&tenant_id)
-                    .bind(owner.to_string())
-                    .bind(unix_millis())
-                    .fetch_optional(&mut *transaction)
-                    .await?;
-                    let Some(observed_at) = row else {
-                        return Ok(None);
-                    };
-                    Self::store_archived_session_body_in_transaction(
-                        &mut transaction,
-                        &tenant_id,
-                        observed_at,
-                        &atoms,
-                        nodes,
-                        media,
-                        Some(&mut stored_prefix),
-                    )
-                    .await?;
-                    Ok(Some(stored_prefix))
-                }
-                .await;
-            match result {
-                Ok(Some(prefix)) => {
-                    transaction.commit().await?;
-                    break prefix;
-                }
-                Ok(None) => {
-                    transaction.rollback().await?;
-                    return Ok(false);
-                }
-                Err(error) => {
-                    let retryable_sqlstate = error.retryable_sqlstate();
-                    let rollback_confirmed = transaction.rollback().await.is_ok();
-                    let delay = archive_retry::prepared_retry_delay(request_id, retries);
-                    let now = tokio::time::Instant::now();
-                    let retry = rollback_confirmed
-                        && retryable_sqlstate.is_some()
-                        && delay.is_some_and(|delay| now + delay < deadline);
-                    tracing::warn!(
-                        %request_id,
-                        rollback_confirmed,
-                        sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
-                        retries,
-                        retry,
-                        "conversation content transaction failed"
-                    );
-                    if !retry {
-                        return Err(error.into());
+                        )
+                        .bind(&request_id_text)
+                        .bind(&tenant_id)
+                        .bind(owner.to_string())
+                        .bind(unix_millis())
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                        let Some(observed_at) = row else {
+                            return Ok(None);
+                        };
+                        Self::store_archived_session_body_in_transaction(
+                            &mut transaction,
+                            &tenant_id,
+                            observed_at,
+                            &atoms,
+                            nodes,
+                            media,
+                            Some(&mut stored_prefix),
+                        )
+                        .await?;
+                        Ok(Some(stored_prefix))
                     }
-                    retries += 1;
-                    tokio::time::sleep_until((now + delay.unwrap()).min(deadline)).await;
-                    continue;
+                    .await;
+                match result {
+                    Ok(Some(prefix)) => {
+                        transaction.commit().await?;
+                        break 'prepare prefix;
+                    }
+                    Ok(None) => {
+                        transaction.rollback().await?;
+                        return Ok(false);
+                    }
+                    Err(error) => (error, transaction.rollback().await.is_ok()),
                 }
+            };
+            let retryable_sqlstate = error.retryable_sqlstate();
+            let delay = archive_retry::prepared_retry_delay(request_id, retries);
+            let now = tokio::time::Instant::now();
+            let retry = safe_to_retry
+                && retryable_sqlstate.is_some()
+                && delay.is_some_and(|delay| now + delay < deadline);
+            tracing::warn!(
+                %request_id,
+                safe_to_retry,
+                sqlstate = retryable_sqlstate.unwrap_or("unclassified"),
+                retries,
+                retry,
+                "conversation content preparation failed"
+            );
+            if !retry {
+                return Err(error.into());
             }
+            retries += 1;
+            tokio::time::sleep_until((now + delay.unwrap()).min(deadline)).await;
         };
         self.archive_claimed_conversation(
             owner,
