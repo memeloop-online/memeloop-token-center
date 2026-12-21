@@ -511,21 +511,10 @@ fn strict_capacity_event(
     let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
         return false;
     };
-    let (event_index, response_id) = prefix.map_or((0, None), |prefix| {
-        (
-            u64::from(prefix.in_progress) + 1,
-            Some(prefix.response_id.as_str()),
-        )
-    });
-    let sequence_number = match prefix {
-        None => valid_capacity_sequence_number(root, None),
-        Some(prefix) if prefix.sequenced => valid_capacity_sequence_number(root, Some(event_index)),
-        Some(_) => root.get("sequence_number").is_none(),
-    };
     if !capacity_error(error, policy)
-        || !sequence_number
-        || response_id.is_some_and(|id| {
-            value.pointer("/response/id").and_then(Value::as_str) != Some(id)
+        || !valid_capacity_sequence_number(root, prefix)
+        || prefix.is_some_and(|meta| {
+            value.pointer("/response/id").and_then(Value::as_str) != Some(meta.response_id.as_str())
                 || !value
                     .pointer("/response/output")
                     .is_some_and(|field| field.as_array().is_some_and(Vec::is_empty))
@@ -541,8 +530,7 @@ fn strict_capacity_event(
         "response" if matches!(event, Some("response.failed" | "response.error")) => {
             field.as_object().is_some_and(|response| {
                 response.iter().all(|(key, field)| match key.as_str() {
-                    "id" => response_id.is_none_or(|id| field.as_str() == Some(id)),
-                    "error" => true,
+                    "id" | "error" => true,
                     "object" => field.as_str() == Some("response"),
                     "status" => field.as_str() == Some("failed"),
                     "usage" => field.is_null(),
@@ -563,11 +551,15 @@ struct CapacityPrefix {
 
 fn valid_capacity_sequence_number(
     root: &serde_json::Map<String, Value>,
-    expected: Option<u64>,
+    previous: Option<&CapacityPrefix>,
 ) -> bool {
-    match root.get("sequence_number") {
-        None => expected.is_none(),
-        Some(field) => field.as_u64() == Some(expected.unwrap_or(0)),
+    match (previous, root.get("sequence_number")) {
+        (None, None) => true,
+        (None, Some(field)) => field.as_u64() == Some(0),
+        (Some(meta), None) => !meta.sequenced,
+        (Some(meta), Some(field)) => {
+            meta.sequenced && field.as_u64() == Some(1 + u64::from(meta.in_progress))
+        }
     }
 }
 
@@ -591,17 +583,8 @@ fn strict_capacity_metadata(
         }
         _ => return None,
     };
-    let sequenced = existing.map_or_else(
-        || root.contains_key("sequence_number"),
-        |prefix| prefix.sequenced,
-    );
-    let sequence_number = match existing {
-        None => valid_capacity_sequence_number(root, sequenced.then_some(0)),
-        Some(prefix) if prefix.sequenced => {
-            valid_capacity_sequence_number(root, Some(u64::from(in_progress)))
-        }
-        Some(_) => root.get("sequence_number").is_none(),
-    };
+    let sequenced = root.contains_key("sequence_number");
+    let sequence_number = valid_capacity_sequence_number(root, existing);
     let strict_fields = root
         .keys()
         .all(|key| matches!(key.as_str(), "type" | "sequence_number" | "response"))
@@ -1494,17 +1477,17 @@ mod tests {
             };
             let body = Bytes::from(format!("{prefix}{}{suffix}", event(&failure)));
             let split_at = if prefix.is_empty() { 3 } else { prefix.len() };
-            let split_chunks = vec![Ok(body.slice(..split_at)), Ok(body.slice(split_at..))];
+            let split_chunks = vec![body.slice(..split_at), body.slice(split_at..)];
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream"),
             );
-            for chunks in [vec![Ok(body.clone())], split_chunks] {
+            for chunks in [vec![body.clone()], split_chunks] {
                 let response = UpstreamResponse::for_test(
                     headers.clone(),
                     http::Version::HTTP_2,
-                    chunks.clone(),
+                    chunks.iter().cloned().map(Ok).collect(),
                 );
                 let (original, quota, can_replay) = classify_stream_quota_with_replay(
                     response,
@@ -1514,36 +1497,42 @@ mod tests {
                 .await;
                 assert!(quota.is_none());
                 assert_eq!(can_replay, replay, "{body:?}");
-                assert_eq!(original.bytes_stream().collect::<Vec<_>>().await, chunks);
+                assert_eq!(
+                    original.bytes_stream().collect::<Vec<_>>().await,
+                    chunks.into_iter().map(Ok).collect::<Vec<_>>()
+                );
             }
         }
 
-        let created = Bytes::from(created);
-        let response = UpstreamResponse::Prefetched {
-            status: StatusCode::OK,
-            headers: HeaderMap::from_iter([(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            )]),
-            version: http::Version::HTTP_2,
-            content_length: None,
-            stream: Box::pin(
-                stream::iter([Ok::<_, std::io::Error>(created.clone())]).chain(stream::pending()),
-            ),
-        };
-        let inspect = classify_stream_quota_with_replay(
-            response,
-            crate::provider::SseFramingLimits::default(),
-            &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
-        );
-        tokio::pin!(inspect);
-        assert!(futures_util::poll!(&mut inspect).is_ready());
-        let (original, quota, can_replay) = inspect.await;
-        assert!(quota.is_none());
-        assert!(!can_replay);
-        let mut raw = original.bytes_stream();
-        assert_eq!(raw.next().await, Some(Ok(created)));
-        assert!(futures_util::poll!(raw.next()).is_pending());
+        let mut failure = failure;
+        failure["response"]["output"] = json!([]);
+        for bytes in [
+            Bytes::from(created),
+            Bytes::from(format!("{created}{}", event(&failure))),
+        ] {
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::OK,
+                headers: HeaderMap::from_iter([(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                )]),
+                version: http::Version::HTTP_2,
+                content_length: None,
+                stream: Box::pin(stream::iter([Ok(bytes.clone())]).chain(stream::pending())),
+            };
+            let (original, quota, can_replay) = classify_stream_quota_with_replay(
+                response,
+                crate::provider::SseFramingLimits::default(),
+                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+            )
+            .now_or_never()
+            .expect("metadata must not wait for another chunk or EOF");
+            assert!(quota.is_none());
+            assert!(!can_replay);
+            let mut raw = original.bytes_stream();
+            assert_eq!(raw.next().await, Some(Ok(bytes)));
+            assert!(futures_util::poll!(raw.next()).is_pending());
+        }
     }
 
     #[tokio::test]
