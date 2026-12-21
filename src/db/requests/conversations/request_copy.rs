@@ -57,6 +57,19 @@ enum ClaimedPrefix<'a> {
     Bound(&'a str),
 }
 
+// A capped fingerprint can omit the tail. Use it as a lookup plan only
+// when it reconstructs the reviewed leaf; never synthesize stored rows.
+fn complete_prefix_keys(leaf: &str, atoms: &[String]) -> Option<Vec<String>> {
+    let mut keys = Vec::<String>::with_capacity(atoms.len());
+    for atom in atoms {
+        keys.push(crate::conversation::digest_parts(
+            keys.last().map(String::as_str),
+            atom,
+        ));
+    }
+    (keys.last()?.as_str() == leaf).then_some(keys)
+}
+
 impl RequestSessionReceipt {
     fn matches(&self, copy: &ExactRequestArchiveCopy, leaf: &str) -> bool {
         self.publication.tenant_id == copy.tenant_id
@@ -419,16 +432,21 @@ impl Database {
             .semantic_archive_authority(copy.tenant_id, copy.request_id, leaf)
             .await?
         else {
+            // The review binds the exact previous graph independently of
+            // its atom encoding. Rebuild only from the bound raw request;
+            // the claim rechecks the previous bytes after storage I/O.
+            if claimed_hash == review.semantic_snapshot_sha256 {
+                return Ok(PrefixPlan::RebuildBound(claimed_hash));
+            }
             if !verified.legacy {
                 return Ok(PrefixPlan::Rebuild);
             }
             // A valid tenant graph is not a request binding. An empty review
             // only authorizes a different graph after replaying this exact CAS
             // request with the historical (pre media-substitution) serializer.
-            if claimed_hash != review.semantic_snapshot_sha256
-                && !self
-                    .legacy_request_matches(copy, &snapshot, &verified)
-                    .await?
+            if !self
+                .legacy_request_matches(copy, &snapshot, &verified)
+                .await?
             {
                 return Ok(PrefixPlan::Reject);
             }
@@ -611,17 +629,32 @@ impl Database {
         if !valid_lower_hex_digest(leaf) {
             return Ok(None);
         }
-        let mut tx = self.pool.begin().await?;
-        let loaded = async {
-            let mut roots = BTreeSet::new();
-            roots.insert(leaf.to_owned());
-            let paths =
-                match prefix_storage::load_paths(&mut tx, &copy.tenant_id.to_string(), roots).await
-                {
+        let tenant = copy.tenant_id.to_string();
+        let (paths, atom_count, bounded_atom_hashes, mut encoded_atoms, legacy) = {
+            let paths = if let Some(keys) =
+                expected.and_then(|snapshot| complete_prefix_keys(leaf, &snapshot.atom_hashes))
+            {
+                let mut paths = prefix_storage::PrefixPaths::default();
+                let mut conn = self.pool.acquire().await?;
+                for batch in keys.chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1) {
+                    paths
+                        .query_keys(&mut conn, &tenant, batch.iter().map(String::as_str))
+                        .await?;
+                }
+                paths
+            } else {
+                let mut tx = self.pool.begin().await?;
+                let result =
+                    prefix_storage::load_paths(&mut tx, &tenant, BTreeSet::from([leaf.to_owned()]))
+                        .await;
+                tx.rollback().await?;
+                match result {
                     Ok(paths) => paths,
                     Err(ConversationContentError::Database(error)) => return Err(error.into()),
                     Err(_) => return Ok(None),
-                };
+                }
+            };
+            // hashes walks the stored edges, checking parent, depth and digest.
             let Ok(all_atom_hashes) = paths.hashes(Some(leaf), None) else {
                 return Ok(None);
             };
@@ -665,7 +698,7 @@ impl Database {
                 for digest in chunk {
                     query = query.bind(digest);
                 }
-                let rows = query.fetch_all(&mut *tx).await?;
+                let rows = query.fetch_all(&self.pool).await?;
                 if rows.len() != chunk.len() {
                     return Ok(None);
                 }
@@ -699,22 +732,14 @@ impl Database {
                     }
                 }
             }
-            Ok::<_, AppError>(Some((
+            (
                 paths,
                 atom_count,
                 bounded_atom_hashes,
                 encoded_atoms,
                 legacy,
-            )))
-        }
-        .await;
-        let rollback = tx.rollback().await;
-        let Some((paths, atom_count, bounded_atom_hashes, mut encoded_atoms, legacy)) = loaded?
-        else {
-            rollback?;
-            return Ok(None);
+            )
         };
-        rollback?;
         encoded_atoms.sort();
         for batch in encoded_atoms.chunks(32) {
             let verified = futures_util::future::try_join_all(batch.iter().map(

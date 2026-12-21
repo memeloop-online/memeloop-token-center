@@ -6572,6 +6572,15 @@ async fn request_copy_prefix_fixture(
         body.nodes = nodes;
         body.media = media;
     }
+    persist_request_copy_prefix(db, &exact, body).await;
+    exact
+}
+
+async fn persist_request_copy_prefix(
+    db: &Database,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    body: crate::archive::PreparedSessionBody,
+) {
     let owner = Uuid::now_v7();
     sqlx::query(
         "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
@@ -6604,7 +6613,52 @@ async fn request_copy_prefix_fixture(
     .execute(&db.pool)
     .await
     .unwrap();
-    exact
+}
+
+#[tokio::test]
+async fn postgres_request_copy_rebuilds_exactly_reviewed_nonlegacy_prefix() {
+    run_postgres(
+        Some("reviewed prefix regression requires PostgreSQL"),
+        reviewed_nonlegacy_prefix_contract,
+    )
+    .await;
+}
+
+async fn reviewed_nonlegacy_prefix_contract(url: String) {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new(url, true).await;
+    let db = &fixture.state.db;
+    let (mut exact, _) = exact_request_projection_with_payload(
+        &fixture,
+        Bytes::from_static(br#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}]}"#),
+    ).await;
+    let mut body = prepare_exact_request_body(&fixture, &exact).await;
+    let full = archived_session_snapshot(&body.atoms, &body.nodes);
+    assert_eq!(full.atom_hashes.len(), 2);
+    body.atoms.truncate(1);
+    body.nodes.truncate(1);
+    persist_request_copy_prefix(db, &exact, body).await;
+    let read =
+        "SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1";
+    let id = exact.request_id.to_string();
+    let prior: String = sqlx::query_scalar(read)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    // An empty review cannot replace this shorter, otherwise valid SQL graph.
+    assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+    exact.semantic_snapshot_sha256 = Some(format!("{:x}", Sha256::digest(prior.as_bytes())));
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    let current: String = sqlx::query_scalar(read)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(&current).unwrap();
+    assert_eq!(value["leaf"], serde_json::json!(full.leaf));
+    assert_eq!(value["atom_hashes"], serde_json::json!(full.atom_hashes));
 }
 
 #[tokio::test]
