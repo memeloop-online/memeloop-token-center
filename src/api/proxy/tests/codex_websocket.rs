@@ -25,7 +25,7 @@ async fn websocket_session_turn(
     };
     let wire = WireSession::resolve("websocket-age-session", Some(&approved), true).unwrap();
     let (_downstream_sender, downstream) = tokio::sync::watch::channel(());
-    let turn = session
+    let (turn, replay) = session
         .prepare(&mut request, downstream, true)
         .map_err(|code| (code, None))?;
     request["type"] = json!("response.create");
@@ -62,7 +62,7 @@ async fn websocket_session_turn(
             terminal = Some(event);
         }
     }
-    assert!(turn.commit().is_none());
+    assert!(turn.commit(replay).is_none());
     Ok(terminal.expect("completed WebSocket response"))
 }
 
@@ -157,7 +157,7 @@ async fn websocket_native_http_responses_preserves_tool_history_and_model_alias(
 }
 
 #[tokio::test]
-async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
+async fn websocket_http_bridge_prewarms_locally_and_rebuilds_tool_history() {
     let upstream = MockServer::start().await;
     let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
         "websocket-chat-bridge",
@@ -237,8 +237,7 @@ async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockSe
         "reasoning":{"effort":"high"},"text":{"verbosity":"low"}});
     let user = json!({"role":"user","content":"next"});
     let output = json!({"type":"function_call_output","call_id":"call-shell","output":"hello"});
-    let mut call = Value::Null;
-    for index in 0..4 {
+    for index in 0..3 {
         client
             .send(Message::Text(frame.to_string().into()))
             .await
@@ -257,17 +256,6 @@ async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockSe
         })
         .await
         .unwrap();
-        if index == 2 {
-            assert_eq!(terminal["status"], 400, "{terminal}");
-            assert_eq!(terminal["error"]["code"], "previous_response_not_found");
-            assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
-            frame
-                .as_object_mut()
-                .unwrap()
-                .remove("previous_response_id");
-            frame["input"] = json!([user, call, output]);
-            continue;
-        }
         assert_eq!(terminal["type"], "response.completed", "{terminal}");
         let response = &terminal["response"];
         if index == 0 {
@@ -276,7 +264,7 @@ async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockSe
             frame.as_object_mut().unwrap().remove("generate");
             frame["input"] = json!([user]);
         } else if index == 1 {
-            call = response["output"][0].clone();
+            let call = &response["output"][0];
             assert_eq!(call["type"], "function_call");
             assert_eq!(call["name"], "shell");
             assert_eq!(call["call_id"], "call-shell");
@@ -1115,8 +1103,109 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     gateway.abort();
 }
 
+#[test]
+fn websocket_replay_slow_disk_cancel_and_close_never_dispatch() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(slow_replay_controls());
+}
+
+async fn slow_replay_controls() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
+        "websocket-slow-replay",
+        upstream.uri(),
+        0,
+        Some("openai-chat-usage-only"),
+        "http-json",
+        "deepseek-compatible-model",
+        json!({"responses_transport":"chat_completions"}),
+    )
+    .await;
+    let state = fixture.state.clone();
+    let (closed, mut exits) = tokio::sync::mpsc::unbounded_channel();
+    let handler = move |upgrade: axum::extract::WebSocketUpgrade,
+                        headers: axum::http::HeaderMap| async move {
+        upgrade.on_upgrade(move |socket| async move {
+            crate::api::responses_ws::serve(socket, state, headers).await;
+            closed.send(()).unwrap();
+        })
+    };
+    let app = axum::Router::new().route("/", axum::routing::get(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for cancel in [true, false] {
+        let mut handshake = url.clone().into_client_request().unwrap();
+        handshake
+            .headers_mut()
+            .insert(header::USER_AGENT, "codex_exec/0.154.0".parse().unwrap());
+        handshake.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", fixture.key).parse().unwrap(),
+        );
+        let (mut client, _) = connect_async(handshake).await.unwrap();
+        let warmup = json!({"type":"response.create","model":fixture.model,"generate":false,
+            "input":[{"role":"user","content":"history"}]});
+        client
+            .send(Message::Text(warmup.to_string().into()))
+            .await
+            .unwrap();
+        let event = next_terminal(&mut client).await;
+        let id = event["response"]["id"].as_str().unwrap();
+        // Hold the sole blocking worker until the connection has exited.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        ready.await.unwrap();
+        let delta = json!({"type":"response.create","model":fixture.model,"previous_response_id":id,"input":"next"});
+        client
+            .send(Message::Text(delta.to_string().into()))
+            .await
+            .unwrap();
+        if cancel {
+            client
+                .send(Message::Text(
+                    json!({"type":"response.cancel"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                next_terminal(&mut client).await["error"]["code"],
+                "response_cancelled"
+            );
+        }
+        client.close(None).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), exits.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        release.send(()).unwrap();
+        busy.await.unwrap();
+    }
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    assert!(
+        fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    gateway.abort();
+}
+
 #[tokio::test]
-async fn websocket_non_native_history_prewarm_requires_full_replay() {
+async fn websocket_non_native_history_prewarm_and_output_replay() {
     let upstream = MockServer::start().await;
     let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
         "websocket-history-prewarm",
@@ -1137,7 +1226,7 @@ async fn websocket_non_native_history_prewarm_requires_full_replay() {
             non_native_chat_wire(&fixture.upstream_model),
             "text/event-stream",
         ))
-        .expect(1)
+        .expect(2)
         .mount(&upstream)
         .await;
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
@@ -1172,11 +1261,11 @@ async fn websocket_non_native_history_prewarm_requires_full_replay() {
         .await
         .unwrap();
     let event = next_terminal(&mut client).await;
-    assert_eq!(event["error"]["code"], "previous_response_not_found");
-    assert!(upstream.received_requests().await.unwrap().is_empty());
-
+    assert_eq!(event["type"], "response.completed", "{event}");
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     let replay = json!({"type":"response.create","model":fixture.model,
-        "input":[{"role":"user","content":"history"},{"role":"user","content":"next"}]});
+        "previous_response_id":event["response"]["id"].as_str().unwrap(),
+        "input":[{"role":"user","content":"last"}]});
     client
         .send(Message::Text(replay.to_string().into()))
         .await
@@ -1186,14 +1275,19 @@ async fn websocket_non_native_history_prewarm_requires_full_replay() {
 
     upstream.verify().await;
     let received = upstream.received_requests().await.unwrap();
-    assert_eq!(received.len(), 1);
+    assert_eq!(received.len(), 2);
+    let second: Value = received[1].body_json().unwrap();
+    assert!(second.get("previous_response_id").is_none());
+    let messages = second["messages"].to_string();
+    let positions = ["history", "next", "hello", "last"].map(|text| messages.find(text).unwrap());
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     let forwarded: Value = received[0].body_json().unwrap();
     assert!(forwarded.get("previous_response_id").is_none());
     assert!(forwarded.get("generate").is_none());
     let messages = forwarded["messages"].to_string();
     assert!(messages.contains("history"), "{forwarded}");
     assert!(messages.contains("next"), "{forwarded}");
-    wait_for_request_settlement(&fixture, 1).await;
+    wait_for_request_settlement(&fixture, 2).await;
     gateway.abort();
 }
 

@@ -1,5 +1,5 @@
-//! Codex v2 continuation state is per downstream connection. Never retain the
-//! conversation here: Codex sends either a full first input or the exact delta.
+//! Codex v2 continuation state is per downstream connection.
+use crate::api::responses_ws::replay::Replay;
 use crate::{
     api::responses_ws::upstream::{self, Socket},
     plugin::provider_forward::{ForwardRequest, WebSocketControl, WebSocketPlan},
@@ -13,6 +13,50 @@ use std::{
 };
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
+
+#[derive(Default)]
+pub(in crate::api) struct DeliveredOutput {
+    done: std::collections::BTreeMap<usize, Value>,
+    required: usize,
+}
+
+impl DeliveredOutput {
+    // Called only after the corresponding event was sent downstream.
+    pub(in crate::api) fn observe(&mut self, event: &mut Value) -> Option<()> {
+        let done = event["type"] == "response.output_item.done";
+        if done
+            || event["type"] == "response.output_item.added"
+            || event.get("output_index").is_some()
+        {
+            let index = usize::try_from(event["output_index"].as_u64()?).ok()?;
+            if index >= super::MAX_OUTPUT_ITEMS {
+                return None;
+            }
+            self.required = self.required.max(index + 1);
+            if done {
+                let item = event.get_mut("item")?.take();
+                if !item.is_object() || self.done.insert(index, item).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub(in crate::api) fn finish(self, response: &mut Value) -> Option<Value> {
+        super::restore_completed_output(
+            response,
+            self.done,
+            super::CompletedOutputCoverage::ObservedSubset,
+        )
+        .ok()?;
+        let output = response["output"].as_array()?;
+        if output.len() < self.required || output.iter().any(|item| !item.is_object()) {
+            return None;
+        }
+        Some(response["output"].take())
+    }
+}
 
 #[derive(Clone)]
 pub(in crate::api) struct Session {
@@ -39,6 +83,7 @@ struct State {
 struct Stateless {
     response: String,
     source: MissingSource,
+    replay: Option<Replay>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -226,7 +271,7 @@ impl Session {
         request: &mut Value,
         downstream: tokio::sync::watch::Receiver<()>,
         official_codex: bool,
-    ) -> Result<Turn, &'static str> {
+    ) -> Result<(Turn, Option<Replay>), &'static str> {
         crate::api::new_api_transport::detach_checkpoint_parent(request);
         let object = request.as_object_mut().ok_or("invalid_websocket_message")?;
         if object.remove("type").as_ref().and_then(Value::as_str) != Some("response.create") {
@@ -245,6 +290,7 @@ impl Session {
             // Generation is the default; HTTP Responses has no such wire field.
             object.remove("generate");
         }
+        let mut replay = None;
         let pin = if let Some(id) = &previous {
             let state = self.state.lock().map_err(|_| {
                 warn_missing_parent(
@@ -263,29 +309,46 @@ impl Session {
                     None
                 }
                 ParentLookup::Missing(source) => {
-                    warn_missing_parent(
-                        crate::api::proxy_diagnostics::Context::current().request_id,
-                        "websocket_parent_resolution",
-                        source,
-                    );
-                    return Err(MISSING);
+                    if let Some(parent) = state
+                        .stateless
+                        .as_ref()
+                        .filter(|s| s.response == *id)
+                        .and_then(|s| s.replay.as_ref())
+                        && object.get("model").and_then(Value::as_str)
+                            == Some(parent.model.as_str())
+                    {
+                        replay = Some(parent.clone());
+                        object.remove("previous_response_id");
+                        previous = None;
+                        None
+                    } else {
+                        warn_missing_parent(
+                            crate::api::proxy_diagnostics::Context::current().request_id,
+                            "websocket_parent_resolution",
+                            source,
+                        );
+                        return Err(MISSING);
+                    }
                 }
             }
         } else {
             None
         };
         object.insert("stream".into(), Value::Bool(true));
-        Ok(Turn {
-            session: self.clone(),
-            previous,
-            pending: Arc::default(),
-            failure: Arc::default(),
-            downstream,
-            native: Arc::default(),
-            pin,
-            warmup,
-            official_codex,
-        })
+        Ok((
+            Turn {
+                session: self.clone(),
+                previous,
+                pending: Arc::default(),
+                failure: Arc::default(),
+                downstream,
+                native: Arc::default(),
+                pin,
+                warmup,
+                official_codex,
+            },
+            replay,
+        ))
     }
 }
 
@@ -306,6 +369,102 @@ fn self_contained_checkpoint_replaces_only_its_own_previous_response() {
     );
     session.prepare(&mut request, downstream, true).unwrap();
     assert!(request.get("previous_response_id").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn websocket_replay_restores_only_complete_delivered_output() {
+    use serde_json::json;
+    let message = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]});
+    let tool = json!({"type":"function_call","call_id":"c","name":"f","arguments":"{}"});
+    let done = |index: usize, item: &Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
+    let expected = json!([message, tool]);
+    for output in [json!([]), expected.clone()] {
+        let mut delivered = DeliveredOutput::default();
+        delivered.observe(&mut done(1, &tool)).unwrap();
+        delivered.observe(&mut done(0, &message)).unwrap();
+        assert_eq!(
+            delivered.finish(&mut json!({"output":output})),
+            Some(expected.clone())
+        );
+    }
+    let mut gap = DeliveredOutput::default();
+    gap.observe(&mut done(1, &tool)).unwrap();
+    assert!(gap.finish(&mut json!({"output":[]})).is_none());
+    let mut partial = DeliveredOutput::default();
+    partial.observe(&mut done(0, &message)).unwrap();
+    partial
+        .observe(&mut json!({"type":"response.output_item.added","output_index":1}))
+        .unwrap();
+    assert!(partial.finish(&mut json!({"output":[]})).is_none());
+    let mut conflict = DeliveredOutput::default();
+    conflict.observe(&mut done(0, &message)).unwrap();
+    assert!(conflict.finish(&mut json!({"output":[tool]})).is_none());
+    let mut duplicate = DeliveredOutput::default();
+    duplicate.observe(&mut done(0, &message)).unwrap();
+    assert!(duplicate.observe(&mut done(0, &tool)).is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn websocket_stateless_replay_measures_wire_and_rebuilt_bytes() {
+    use crate::{api::responses_ws::replay, gateway_body::memory::ProxyMemoryBudget};
+    use serde_json::json;
+    let budget = Arc::new(ProxyMemoryBudget::gateway(8 << 20));
+    let session = Session::default();
+    let (_tx, rx) = tokio::sync::watch::channel(());
+    let mut first = json!({"type":"response.create","model":"m","input":"x".repeat(65536),"instructions":"old"});
+    let (turn, _) = session.prepare(&mut first, rx.clone(), false).unwrap();
+    let input = replay::input(
+        serde_json::to_vec(&first).unwrap().into(),
+        budget.reservation(),
+    );
+    let output = json!([{"type":"function_call","call_id":"c","name":"f","arguments":"{}"}]);
+    assert!(
+        turn.observe(&json!({"type":"response.completed","response":{"id":"r","output":output}}))
+    );
+    let frame = json!({"type":"response.create","model":"m","previous_response_id":"r","instructions":"new",
+        "input":[{"type":"function_call_output","call_id":"c","output":"ok"}]}).to_string();
+    let mut request: Value = serde_json::from_str(&frame).unwrap();
+    assert!(session.prepare(&mut request, rx.clone(), false).is_err());
+    turn.commit(Some(Replay::new(
+        "m".into(),
+        input,
+        output.clone(),
+        budget.reservation(),
+    )));
+    let mut wrong: Value = serde_json::from_str(&frame).unwrap();
+    wrong["model"] = "other".into();
+    assert!(session.prepare(&mut wrong, rx.clone(), false).is_err());
+    let mut request: Value = serde_json::from_str(&frame).unwrap();
+    let (_, parent) = session.prepare(&mut request, rx, false).unwrap();
+    let parent = parent.unwrap();
+    assert!(
+        parent
+            .clone()
+            .merge(&mut request, budget.reservation(), budget.reservation(), 32)
+            .await
+            .is_none()
+    );
+    parent
+        .merge(
+            &mut request,
+            budget.reservation(),
+            budget.reservation(),
+            budget.snapshot().1,
+        )
+        .await
+        .unwrap();
+    let rebuilt = serde_json::to_vec(&request).unwrap().len();
+    eprintln!(
+        "ws_frame_bytes={} rebuilt_request_bytes={rebuilt}",
+        frame.len()
+    );
+    assert!(rebuilt > frame.len() + 65536);
+    assert_eq!(request["instructions"], "new");
+    assert!(request.get("previous_response_id").is_none());
+    assert_eq!(request["input"][1], output[0]);
+    assert_eq!(request["input"][2]["type"], "function_call_output");
 }
 
 #[cfg(test)]
@@ -335,6 +494,7 @@ fn parent_state_keeps_one_recent_value_per_non_native_source() {
 
     state.stateless = Some(Stateless {
         response: "resp_http".into(),
+        replay: None,
         source: MissingSource::StatelessAdapter,
     });
     assert_eq!(
@@ -343,6 +503,7 @@ fn parent_state_keeps_one_recent_value_per_non_native_source() {
     );
     state.stateless = Some(Stateless {
         response: "resp_history_warmup".into(),
+        replay: None,
         source: MissingSource::HistoryWarmup,
     });
     assert_eq!(
@@ -438,7 +599,14 @@ impl Turn {
         Ok(())
     }
 
-    pub(in crate::api) fn commit(&self) -> Option<(String, Arc<WebSocketControl>)> {
+    pub(in crate::api) fn needs_replay(&self) -> bool {
+        self.pin.is_none() && self.native.lock().is_ok_and(|n| n.is_none())
+    }
+
+    pub(in crate::api) fn commit(
+        &self,
+        replay: Option<Replay>,
+    ) -> Option<(String, Arc<WebSocketControl>)> {
         if let Ok(mut pending) = self.pending.lock()
             && let Ok(mut state) = self.session.state.lock()
         {
@@ -457,7 +625,11 @@ impl Turn {
                     state.empty_warmup = Some(response);
                 }
                 Some(Pending::Stateless { response, source }) => {
-                    state.stateless = Some(Stateless { response, source });
+                    state.stateless = Some(Stateless {
+                        response,
+                        source,
+                        replay,
+                    });
                 }
                 None => {}
             }
