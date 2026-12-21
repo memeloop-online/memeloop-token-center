@@ -523,21 +523,26 @@ pub(super) async fn export_batch_scoped(
     } else {
         let mut page = Vec::with_capacity(scopes.len());
         let mut native = Vec::new();
-        for scope in scopes {
-            let rows = database
-                .history_pending_scoped(1, ceiling, Some(scope))
-                .await
-                .map_err(|error| failure("capture_materialize", error))?;
-            if rows.iter().any(|row| !scope.matches(row)) {
-                return Err(failure("scope", HistoryError::Mismatch));
-            }
-            if scope.identity.source == "native" {
-                if rows.iter().any(|row| row.statistics.is_none()) {
-                    return Err(failure("scope", HistoryError::Changed));
+        // Multi-request pages have distinct native request IDs. Finish each
+        // window before checking receipts so no future holds a pool slot.
+        for window in scopes.chunks(database.exact_history_window()) {
+            let reads = window
+                .iter()
+                .map(|scope| database.history_pending_scoped(1, ceiling, Some(scope)));
+            let prepared = futures_util::future::join_all(reads).await;
+            for (scope, rows) in window.iter().zip(prepared) {
+                let rows = rows.map_err(|error| failure("capture_materialize", error))?;
+                if rows.iter().any(|row| !scope.matches(row)) {
+                    return Err(failure("scope", HistoryError::Mismatch));
                 }
-                native.push((scope, !rows.is_empty()));
+                if scope.identity.source == "native" {
+                    if rows.iter().any(|row| row.statistics.is_none()) {
+                        return Err(failure("scope", HistoryError::Changed));
+                    }
+                    native.push((scope, !rows.is_empty()));
+                }
+                page.extend(rows);
             }
-            page.extend(rows);
         }
         super::exact_native::validate_prepared(database, &native)
             .await

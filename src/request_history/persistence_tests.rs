@@ -1585,10 +1585,15 @@ async fn exercise_reviewed_native_page(
             .await
             .is_err()
     );
+    // A retried page can mix a durable receipt with a pending request.
+    let first = deliver_page(database, writer, reader, &scopes[..1])
+        .await
+        .unwrap();
+    assert_eq!(first["acked"], 1);
     let result = deliver_page(database, writer, reader, &scopes)
         .await
         .unwrap();
-    assert_eq!(result["acked"], 2);
+    assert_eq!(result["acked"], 1);
     assert_eq!(result["verified"], 2);
     let replay = deliver_page(database, writer, reader, &scopes)
         .await
