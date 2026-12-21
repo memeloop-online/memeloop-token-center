@@ -165,29 +165,41 @@ pub(super) async fn take(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
 ) -> Result<Option<PreparedEventCapture>, AppError> {
-    let candidate=sqlx::query("SELECT created_at,tenant_id,key_id,legacy_marker FROM request_started_event_duties WHERE request_id=$1")
-        .bind(request_id).fetch_optional(&mut **tx).await?;
-    let Some(candidate) = candidate else {
+    let candidate = sqlx::query(
+        "SELECT d.created_at,d.tenant_id,d.key_id,d.legacy_marker,
+                r.legacy_column AND NOT r.legacy_sweep_complete AS take_legacy
+         FROM (SELECT 1) AS singleton
+         LEFT JOIN request_started_event_duties d ON d.request_id=$1
+         LEFT JOIN request_started_duty_receipt r ON r.singleton=1
+         WHERE d.request_id IS NOT NULL OR r.singleton IS NOT NULL",
+    )
+    .bind(request_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let at: Option<i64> = candidate.try_get("created_at")?;
+    let Some(at) = at else {
+        if !candidate.try_get::<bool, _>("take_legacy")? {
+            return Ok(None);
+        }
         return take_legacy(tx, request_id).await;
     };
-    let at: i64 = candidate.try_get("created_at")?;
     let tenant: String = candidate.try_get("tenant_id")?;
     let key: String = candidate.try_get("key_id")?;
     // Native duties never consult the old source, even if it no longer exists.
     // Legacy candidates alone preserve source -> duty lock order.
-    let source_present = if candidate.try_get::<bool, _>("legacy_marker")? {
-        let locked = sqlx::query("SELECT id FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
-            .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_optional(&mut **tx).await?.is_some();
-        if !locked {
+    let source_marker: Option<i64> = if candidate.try_get::<bool, _>("legacy_marker")? {
+        let marker: Option<i64> = sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
+            .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_optional(&mut **tx).await?;
+        if marker.is_none() {
             let live: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4)")
                 .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_one(&mut **tx).await?;
             if live {
                 return Ok(None);
             }
         }
-        locked
+        marker
     } else {
-        false
+        None
     };
     let row=sqlx::query("SELECT legacy_marker,event_envelope_json FROM request_started_event_duties WHERE request_id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 FOR UPDATE SKIP LOCKED")
         .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_optional(&mut **tx).await?;
@@ -196,13 +208,11 @@ pub(super) async fn take(
     };
     let legacy: bool = row.try_get("legacy_marker")?;
     let consumed = if legacy {
-        if !source_present {
+        let Some(marker) = source_marker else {
             return Err(AppError::Conflict(
                 "legacy started duty source unavailable".into(),
             ));
-        }
-        let marker:i64=sqlx::query_scalar("SELECT started_event_pending FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
-            .bind(request_id).bind(at).bind(&tenant).bind(&key).fetch_one(&mut **tx).await?;
+        };
         marker == 0
     } else {
         false
@@ -270,11 +280,6 @@ async fn take_legacy(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
 ) -> Result<Option<PreparedEventCapture>, AppError> {
-    let legacy:bool=sqlx::query_scalar("SELECT legacy_column AND NOT legacy_sweep_complete FROM request_started_duty_receipt WHERE singleton=1")
-        .fetch_one(&mut **tx).await?;
-    if !legacy {
-        return Ok(None);
-    }
     let locator =
         sqlx::query("SELECT created_at,tenant_id,key_id FROM request_record_locators WHERE id=$1")
             .bind(request_id)
