@@ -5,12 +5,10 @@ import { pathToFileURL } from 'node:url';
 
 type ObjectValue = Record<string, unknown>;
 export const REQUIRED_CANDIDATE_JOBS = [
-  'changes', 'repository-security', 'dependency-security', 'web', 'rust',
-  'rust-suite (suite-1, --partition hash:1/4 -E \'not binary(cucumber)\')',
-  'rust-suite (suite-2, --partition hash:2/4 -E \'not binary(cucumber)\')',
-  'rust-suite (suite-3, --partition hash:3/4 -E \'not binary(cucumber)\')',
-  'rust-suite (suite-4, --partition hash:4/4 -E \'not binary(cucumber)\')',
-  'rust-suite (cucumber, -E \'binary(cucumber)\')',
+  'changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser',
+  'rust', 'signed-host-contracts',
+  'rust-suite (suite)',
+  'rust-suite (cucumber)',
   'migration-smoke', 'api-contract', 'packaging', 'memory-binary',
   'release-input-assembly (Dockerfile.release, service)',
   'release-input-assembly (Dockerfile.plugin-installer.release, plugin-installer)',
