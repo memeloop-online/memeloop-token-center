@@ -878,7 +878,7 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
 }
 
 #[tokio::test]
-async fn websocket_non_native_history_prewarm_requires_full_replay() {
+async fn websocket_non_native_history_prewarm_and_output_replay() {
     let upstream = MockServer::start().await;
     let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
         "websocket-history-prewarm",
@@ -899,7 +899,7 @@ async fn websocket_non_native_history_prewarm_requires_full_replay() {
             non_native_chat_wire(&fixture.upstream_model),
             "text/event-stream",
         ))
-        .expect(1)
+        .expect(2)
         .mount(&upstream)
         .await;
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway);
@@ -934,11 +934,11 @@ async fn websocket_non_native_history_prewarm_requires_full_replay() {
         .await
         .unwrap();
     let event = next_terminal(&mut client).await;
-    assert_eq!(event["error"]["code"], "previous_response_not_found");
-    assert!(upstream.received_requests().await.unwrap().is_empty());
-
+    assert_eq!(event["type"], "response.completed", "{event}");
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     let replay = json!({"type":"response.create","model":fixture.model,
-        "input":[{"role":"user","content":"history"},{"role":"user","content":"next"}]});
+        "previous_response_id":event["response"]["id"].as_str().unwrap(),
+        "input":[{"role":"user","content":"last"}]});
     client
         .send(Message::Text(replay.to_string().into()))
         .await
@@ -948,14 +948,19 @@ async fn websocket_non_native_history_prewarm_requires_full_replay() {
 
     upstream.verify().await;
     let received = upstream.received_requests().await.unwrap();
-    assert_eq!(received.len(), 1);
+    assert_eq!(received.len(), 2);
+    let second: Value = received[1].body_json().unwrap();
+    assert!(second.get("previous_response_id").is_none());
+    let messages = second["messages"].to_string();
+    let positions = ["history", "next", "hello", "last"].map(|text| messages.find(text).unwrap());
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     let forwarded: Value = received[0].body_json().unwrap();
     assert!(forwarded.get("previous_response_id").is_none());
     assert!(forwarded.get("generate").is_none());
     let messages = forwarded["messages"].to_string();
     assert!(messages.contains("history"), "{forwarded}");
     assert!(messages.contains("next"), "{forwarded}");
-    wait_for_request_settlement(&fixture, 1).await;
+    wait_for_request_settlement(&fixture, 2).await;
     gateway.abort();
 }
 

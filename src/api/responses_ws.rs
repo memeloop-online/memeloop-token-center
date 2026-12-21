@@ -25,6 +25,7 @@ use futures_util::{
 };
 use serde_json::json;
 use std::{collections::VecDeque, sync::Arc};
+pub(super) mod replay;
 pub(super) mod upstream;
 #[cfg(test)]
 #[derive(Clone)]
@@ -316,7 +317,7 @@ async fn dispatch(
         envelope_memory,
     } = create;
     let (_live, downstream) = tokio::sync::watch::channel(());
-    let turn = match session.prepare(
+    let (turn, parent) = match session.prepare(
         &mut request,
         downstream,
         super::request_normalization::is_official_codex_user_agent(headers),
@@ -324,9 +325,27 @@ async fn dispatch(
         Ok(turn) => turn,
         Err(code) => return error(writer, 400, code).await,
     };
+    let limit = state.proxy_memory_budget.snapshot().1;
+    let replayed = parent.is_some();
+    if let Some(parent) = parent
+        && parent
+            .merge(&mut request, memory.clone(), envelope_memory.clone(), limit)
+            .await
+            .is_none()
+    {
+        return error(writer, 400, "previous_response_not_found").await;
+    }
     let body = Bytes::from(serde_json::to_vec(&request).map_err(|_| ())?);
+    if replayed && body.len() > limit {
+        return error(writer, 400, "previous_response_not_found").await;
+    }
+    let mut model = request.get_mut("model").and_then(|m| match m.take() {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    });
     drop(request);
     drop(envelope_memory);
+    let candidate = turn.needs_replay().then(|| (body.clone(), memory.clone()));
     let proxy = TURN.scope(
         turn.clone(),
         proxy::proxy(
@@ -351,6 +370,10 @@ async fn dispatch(
             .map_or("responses_request_failed", |code| code.0);
         return error(writer, response.status().as_u16(), code).await;
     }
+    let mut input = candidate
+        .filter(|_| turn.needs_replay())
+        .map(|(body, memory)| replay::input(body, memory));
+    let mut replay = None;
     let mut stream = response.into_body().into_data_stream();
     let mut framer = BoundedSseFramer::default();
     let mut terminal = false;
@@ -377,7 +400,17 @@ async fn dispatch(
             if data == b"[DONE]" {
                 continue;
             }
-            let value = parse_unique_json(&data).map_err(|_| ())?;
+            let mut value = parse_unique_json(&data).map_err(|_| ())?;
+            let output_memory = if !terminal
+                && input.is_some()
+                && value["type"] == "response.completed"
+                && value["response"]["output"].is_array()
+            {
+                let reservation = state.proxy_memory_budget.reservation();
+                reservation.try_reserve_json(&data).then_some(reservation)
+            } else {
+                None
+            };
             terminal |= turn.observe(&value);
             if terminal && let Some((status, code)) = turn.failure() {
                 return error(writer, status, code).await;
@@ -402,6 +435,17 @@ async fn dispatch(
                 ))
                 .await
                 .map_err(|_| ())?;
+            if let Some(memory) = output_memory
+                && let Some(model) = model.take()
+                && let Some(input) = input.take()
+            {
+                replay = Some(replay::Replay::new(
+                    model,
+                    input,
+                    value["response"]["output"].take(),
+                    memory,
+                ));
+            }
             if value["type"] == "response.created"
                 && let Some(binding) = turn.binding()
                 && let Some(id) = value
@@ -440,7 +484,7 @@ async fn dispatch(
         };
         acknowledge(writer, &rule, &id, accepted).await?;
     }
-    inbox.completed = turn.commit().map(|(id, rule)| (id, rule, true));
+    inbox.completed = turn.commit(replay).map(|(id, rule)| (id, rule, true));
     if inbox.completed.is_some() {
         inbox.active = None;
     }
