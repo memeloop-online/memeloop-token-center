@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { REQUIRED_CANDIDATE_JOBS, verifyArtifact, verifyJobs, verifyRun } from '../../scripts/ci/verify-candidate-source.ts';
+import { verifyArtifact, verifyJobs, verifyRun } from '../../scripts/ci/verify-candidate-source.ts';
 
 const revision = 'a'.repeat(40);
 const branch = 'candidate/playground-hotfix-20261030';
@@ -10,7 +10,6 @@ const digest = `sha256:${'b'.repeat(64)}`;
 const run = { repository: { full_name: 'memeloop-online/memeloop-token-center' },
   head_repository: { full_name: 'memeloop-online/memeloop-token-center' }, head_sha: revision, head_branch: branch,
   path: '.github/workflows/ci.yml', event: 'workflow_dispatch', status: 'completed', conclusion: 'success' };
-const jobs = REQUIRED_CANDIDATE_JOBS.map((name) => ({ name, status: 'completed', conclusion: 'success' }));
 const artifact = { name: `memory-binary-${revision}`, digest, expired: false, id: 123, size_in_bytes: 200,
   workflow_run: { id: 42, head_sha: revision } };
 
@@ -24,6 +23,10 @@ test('candidate source requires exact official full-dispatch identity', () => {
 });
 
 test('each normal acceptance job must individually succeed without skipped gates', () => {
+  const jobs = normal.jobs['publish-ghcr']!.needs!.flatMap(id => {
+    const rows = normal.jobs[id]!.strategy?.matrix.include;
+    return rows ? rows.map(row => `${id} (${Object.values(row).join(', ')})`) : [id];
+  }).map(name => ({ name, status: 'completed', conclusion: 'success' }));
   verifyJobs(jobs);
   for (let index = 0; index < jobs.length; index++) {
     assert.throws(() => verifyJobs(jobs.filter((_, candidate) => candidate !== index)));
@@ -45,7 +48,7 @@ test('artifact identity rejects substitution, expiration and empty input', () =>
 
 type Workflow = { on: Record<string, unknown>; permissions: Record<string, string>; jobs: Record<string, Job> };
 type Step = { uses?: string; run?: string; with?: Record<string, unknown> };
-type Job = { environment?: string; if?: string; needs?: string[]; permissions?: Record<string, string>; steps: Step[]; strategy?: unknown };
+type Job = { environment?: string; if?: string; needs?: string[]; permissions?: Record<string, string>; steps: Step[]; strategy?: { matrix: { include: Record<string,string>[] } } };
 const candidate = parse(readFileSync('.github/workflows/publish-candidate.yml', 'utf8')) as Workflow;
 const normal = parse(readFileSync('.github/workflows/ci.yml', 'utf8')) as Workflow;
 

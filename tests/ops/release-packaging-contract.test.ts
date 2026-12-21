@@ -162,11 +162,7 @@ test('the signed host and release HTTP checks share the verified installer and g
 test('real object storage runs once and the combined nextest suite keeps its full proxy coverage', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const suite = jobs['rust-suite']!;
-  const lanes = suite.strategy!.matrix!.include! as { name: string; args?: string }[];
-  assert.deepEqual(lanes, [
-    { name: 'suite', args: "-E 'not (binary(=cucumber) or binary(=archive_s3))'" },
-    { name: 'cucumber' },
-  ]);
+  assert.deepEqual(suite.strategy!.matrix!.include, [{ name: 'suite' }, { name: 'cucumber' }]);
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
   const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
@@ -179,7 +175,8 @@ test('real object storage runs once and the combined nextest suite keeps its ful
   const run = suite.steps!.find(step => step.name?.endsWith('of the locked test suite'))!.run!;
   assert.match(run, /cargo test --locked --all-features --test archive_s3/);
   assert.match(run, /cargo test --locked --all-features --test cucumber/);
-  assert.match(run, /cargo nextest run --locked --all-targets --all-features/);
+  assert.ok(run.includes("filter='not (binary(=cucumber) or binary(=archive_s3))'"));
+  assert.match(run, /cargo nextest run --locked --all-targets --all-features .* -E "\$filter"/);
 });
 
 test('source jobs omit only unrelated binary assets while scanners and packaging retain full checkouts', () => {
