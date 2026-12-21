@@ -522,6 +522,7 @@ pub(super) async fn export_batch_scoped(
             .map_err(|error| failure("capture_materialize", error))?
     } else {
         let mut page = Vec::with_capacity(scopes.len());
+        let mut native = Vec::new();
         for scope in scopes {
             let rows = database
                 .history_pending_scoped(1, ceiling, Some(scope))
@@ -531,12 +532,16 @@ pub(super) async fn export_batch_scoped(
                 return Err(failure("scope", HistoryError::Mismatch));
             }
             if scope.identity.source == "native" {
-                super::exact_native::validate_prepared(database, scope, rows.first())
-                    .await
-                    .map_err(|error| failure("scope", error))?;
+                if rows.iter().any(|row| row.statistics.is_none()) {
+                    return Err(failure("scope", HistoryError::Changed));
+                }
+                native.push((scope, !rows.is_empty()));
             }
             page.extend(rows);
         }
+        super::exact_native::validate_prepared(database, &native)
+            .await
+            .map_err(|error| failure("scope", error))?;
         page
     };
     let build_envelope_ms = phase.elapsed().as_millis() as u64;

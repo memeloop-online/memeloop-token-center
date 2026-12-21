@@ -68,15 +68,14 @@ impl Database {
             return Ok(Vec::new());
         }
         let mut values = Vec::with_capacity(identities.len());
-        let mut first_parameter = 1usize;
         for pos in 0..identities.len() {
+            let first_parameter = 4 * pos + 1;
             values.push(format!(
                 "({pos},CAST(${first_parameter} AS TEXT),CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS BIGINT))",
                 first_parameter + 1,
                 first_parameter + 2,
                 first_parameter + 3,
             ));
-            first_parameter += 4;
         }
         let sql = format!(
             "WITH wanted(pos,request_id,tenant_id,key_id,created_at) AS (VALUES {}) SELECT i.head_revision,i.acknowledged_revision,i.acknowledged_hash FROM wanted w JOIN request_history_identities i ON i.request_id=w.request_id AND i.tenant_id=w.tenant_id AND i.key_id=w.key_id AND i.created_at=w.created_at AND i.source='native' ORDER BY w.pos",
@@ -91,10 +90,19 @@ impl Database {
                 .bind(identity.created_at);
         }
         let rows = query.fetch_all(&self.pool).await?;
+        // The primary key (source, request_id) gives at most one match per
+        // position. A missing identity must never shift the following receipts.
+        if rows.len() != identities.len() {
+            return Err(HistoryError::Changed);
+        }
         let mut heads = Vec::with_capacity(rows.len());
         for row in rows {
+            let revision: i64 = row.try_get("head_revision")?;
+            if revision <= 0 {
+                return Err(HistoryError::Changed);
+            }
             heads.push(crate::request_history::exact_native::NativeHead {
-                revision: row.try_get("head_revision")?,
+                revision,
                 acknowledged_revision: row.try_get("acknowledged_revision")?,
                 acknowledged_hash: row.try_get("acknowledged_hash")?,
             });

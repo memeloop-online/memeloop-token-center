@@ -4,6 +4,8 @@
 use super::{ClickHouse, ExactHistoryExport, HistoryError, HistoryIdentity, HistorySnapshot};
 use crate::db::Database;
 
+const RECEIPT_BATCH: usize = 16;
+
 pub(crate) fn parse_page(
     input: impl std::io::Read,
     page_size: i64,
@@ -54,21 +56,15 @@ pub(crate) async fn deliver_page(
     })?;
     // Replays may have no pending rows. Count only durable receipts that
     // independently match the exact FINAL snapshot, including its statistics.
-    for chunk in scopes.chunks(16) {
+    for chunk in scopes.chunks(RECEIPT_BATCH) {
         let identities: Vec<_> = chunk.iter().map(|scope| scope.identity.clone()).collect();
         let stored = reader.baseline_snapshots(&identities).await?;
         if stored.len() != chunk.len() {
             return Err(HistoryError::Mismatch);
         }
         let receipts = database.history_native_heads(&identities).await?;
-        if receipts.len() != chunk.len() {
-            return Err(HistoryError::Changed);
-        }
         for ((scope, snapshot), receipt) in chunk.iter().zip(stored).zip(receipts) {
             let snapshot = snapshot.ok_or(HistoryError::Mismatch)?;
-            if receipt.revision <= 0 {
-                return Err(HistoryError::Changed);
-            }
             if !scope.matches(&snapshot)
                 || snapshot.statistics.is_none()
                 || receipt.revision != scope.revision
@@ -93,34 +89,29 @@ pub(crate) struct NativeHead {
 }
 
 async fn head(database: &Database, identity: &HistoryIdentity) -> Result<NativeHead, HistoryError> {
-    let mut heads = database
+    database
         .history_native_heads(std::slice::from_ref(identity))
-        .await?;
-    if heads.len() != 1 {
-        return Err(HistoryError::Changed);
-    }
-    let current = heads.pop().ok_or(HistoryError::Changed)?;
-    if current.revision <= 0 {
-        return Err(HistoryError::Changed);
-    }
-    Ok(current)
+        .await?
+        .pop()
+        .ok_or(HistoryError::Changed)
 }
 
 pub(super) async fn validate_prepared(
     database: &Database,
-    scope: &ExactHistoryExport,
-    prepared: Option<&HistorySnapshot>,
+    native: &[(&ExactHistoryExport, bool)],
 ) -> Result<(), HistoryError> {
-    let current = head(database, &scope.identity).await?;
-    if current.revision != scope.revision
-        || match prepared {
-            Some(row) => {
-                row.statistics.is_none() || current.acknowledged_revision == Some(scope.revision)
+    for chunk in native.chunks(RECEIPT_BATCH) {
+        let identities: Vec<_> = chunk
+            .iter()
+            .map(|(scope, _)| scope.identity.clone())
+            .collect();
+        let heads = database.history_native_heads(&identities).await?;
+        for (&(scope, pending), current) in chunk.iter().zip(heads) {
+            let acknowledged = current.acknowledged_revision == Some(scope.revision);
+            if current.revision != scope.revision || pending == acknowledged {
+                return Err(HistoryError::Changed);
             }
-            None => current.acknowledged_revision != Some(scope.revision),
         }
-    {
-        return Err(HistoryError::Changed);
     }
     Ok(())
 }
