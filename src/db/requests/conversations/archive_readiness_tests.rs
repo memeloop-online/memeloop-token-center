@@ -6393,6 +6393,17 @@ async fn exact_request_archive_case(
 async fn exact_request_projection_fixture(
     fixture: &Fixture,
 ) -> (crate::db::ExactRequestArchiveCopy, i64) {
+    exact_request_projection_with_payload(
+        fixture,
+        Bytes::from_static(br#"{"messages":[{"role":"user","content":"reviewed request"}]}"#),
+    )
+    .await
+}
+
+async fn exact_request_projection_with_payload(
+    fixture: &Fixture,
+    payload: Bytes,
+) -> (crate::db::ExactRequestArchiveCopy, i64) {
     use crate::archive_staging::{
         ArchiveStagingIntentDigest, ArchiveStagingKey, ArchiveStagingLeaseOwner,
         ArchiveStagingOwner, ArchiveStagingPurpose, BeginArchiveStagingInput,
@@ -6407,8 +6418,6 @@ async fn exact_request_projection_fixture(
     let tenant = fixture.key.tenant_id;
     let old = format!("staging/proxy/{id}/request/{id}/body.json");
     let gap = format!("gap://{id}/response");
-    let payload =
-        Bytes::from_static(br#"{"messages":[{"role":"user","content":"reviewed request"}]}"#);
     let staging = ArchiveStagingKey::new(
         ArchiveStagingOwner::ProxyRequest(rid),
         ArchiveStagingPurpose::Request,
@@ -6515,9 +6524,54 @@ async fn prepare_exact_request_body(
 }
 
 async fn retained_request_copy_fixture(fixture: &Fixture) -> crate::db::ExactRequestArchiveCopy {
+    request_copy_prefix_fixture(fixture, None).await
+}
+
+fn legacy_request_document(first: &str) -> Value {
+    serde_json::json!({"messages":[
+        {"role":"user","content":first},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}
+    ]})
+}
+
+async fn request_copy_prefix_fixture(
+    fixture: &Fixture,
+    legacy: Option<Value>,
+) -> crate::db::ExactRequestArchiveCopy {
     let db = &fixture.state.db;
-    let (exact, _) = exact_request_projection_fixture(fixture).await;
-    let body = prepare_exact_request_body(fixture, &exact).await;
+    let (exact, _) = if legacy.is_some() {
+        exact_request_projection_with_payload(
+            fixture,
+            Bytes::from(legacy_request_document("first").to_string()),
+        )
+        .await
+    } else {
+        exact_request_projection_fixture(fixture).await
+    };
+    let mut body = prepare_exact_request_body(fixture, &exact).await;
+    if let Some(document) = legacy {
+        let mut historical = crate::conversation::SessionBody::from_request_document(document);
+        for (turn, part, bytes) in historical.take_media_bytes() {
+            let object = fixture
+                .state
+                .archive
+                .put_tenant_content(exact.tenant_id, Bytes::from(bytes))
+                .await
+                .unwrap();
+            historical.set_media_locator(turn, part, object.object_locator);
+        }
+        let (mut atoms, nodes, media) = historical.into_archive_parts();
+        assert_eq!(media.len(), 1);
+        assert_ne!(nodes.last(), body.nodes.last());
+        let reference = db
+            .store_body_reference(exact.tenant_id, atoms[1].content.to_string())
+            .await
+            .unwrap();
+        atoms[1].content = serde_json::from_str(&reference).unwrap();
+        body.atoms = atoms;
+        body.nodes = nodes;
+        body.media = media;
+    }
     let owner = Uuid::now_v7();
     sqlx::query(
         "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
@@ -6551,6 +6605,129 @@ async fn retained_request_copy_fixture(fixture: &Fixture) -> crate::db::ExactReq
     .await
     .unwrap();
     exact
+}
+
+#[tokio::test]
+async fn postgres_request_copy_binds_mixed_legacy_prefix_to_raw_request() {
+    run_postgres(
+        Some("legacy prefix regression requires PostgreSQL"),
+        mixed_legacy_request_copy_contract,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_request_copy_rejects_another_requests_valid_legacy_graph() {
+    run_postgres(
+        Some("foreign legacy prefix regression requires PostgreSQL"),
+        foreign_legacy_request_copy_contract,
+    )
+    .await;
+}
+
+async fn foreign_legacy_request_copy_contract(url: String) {
+    let fixture = Fixture::new(url, true).await;
+    let db = &fixture.state.db;
+    let exact =
+        request_copy_prefix_fixture(&fixture, Some(legacy_request_document("another request")))
+            .await;
+    let state = "SELECT semantic_snapshot_json,attempts FROM conversation_projection_outbox
+        WHERE request_id=$1 AND projected_at IS NULL AND terminal_lease_owner IS NULL";
+    let id = exact.request_id.to_string();
+    let before: (String, i64) = sqlx::query_as(state)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+    let after: (String, i64) = sqlx::query_as(state)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+}
+
+async fn mixed_legacy_request_copy_contract(url: String) {
+    let fixture = Fixture::new(url, true).await;
+    let db = &fixture.state.db;
+    let exact = request_copy_prefix_fixture(&fixture, Some(legacy_request_document("first"))).await;
+    let id = exact.request_id.to_string();
+    let snapshot =
+        "SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1";
+    let previous: String = sqlx::query_scalar(snapshot)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let prefix: ConversationSemanticSnapshot = serde_json::from_str(&previous).unwrap();
+    let hash = &prefix.atom_hashes[prefix.atom_hashes.len() - 2];
+    let tenant = exact.tenant_id.to_string();
+    let inline: String = sqlx::query_scalar(
+        "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 AND content_hash=$2",
+    )
+    .bind(&tenant)
+    .bind(hash)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let update = "UPDATE semantic_atoms SET content_json=$3 WHERE tenant_id=$1 AND content_hash=$2";
+    sqlx::query(update)
+        .bind(&tenant)
+        .bind(hash)
+        .bind(inline.replace("first", "changed"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+    sqlx::query(update)
+        .bind(&tenant)
+        .bind(hash)
+        .bind(&inline)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The CAS object and its length are valid, but it describes the first
+    // turn, not the second one whose semantic identity the graph commits to.
+    let second = &prefix.atom_hashes[1];
+    let original: String = sqlx::query_scalar(
+        "SELECT content_json FROM semantic_atoms WHERE tenant_id=$1 AND content_hash=$2",
+    )
+    .bind(&tenant)
+    .bind(second)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let wrong = db
+        .store_body_reference(exact.tenant_id, inline)
+        .await
+        .unwrap();
+    sqlx::query(update)
+        .bind(&tenant)
+        .bind(second)
+        .bind(wrong)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+    sqlx::query(update)
+        .bind(&tenant)
+        .bind(second)
+        .bind(original)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    let current: String = sqlx::query_scalar(snapshot)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&current).unwrap();
+    let session = &receipt["request_only_session_v1"];
+    assert!(session.get("retained_prefix_json_v1").is_none());
+    assert_ne!(session["leaf"].as_str(), prefix.leaf.as_deref());
 }
 
 async fn interrupted_request_prefix_contract(database_url: String) {

@@ -39,14 +39,22 @@ struct RetainedRequestCopy {
 }
 
 struct VerifiedRequestPrefix {
+    legacy: bool,
     stored_prefix: prefix_storage::PrefixPaths,
     atom_hashes: Vec<String>,
     atom_count: usize,
 }
 
+enum PrefixPlan {
+    Reuse(Box<RetainedRequestCopy>),
+    Rebuild,
+    RebuildBound(String),
+    Reject,
+}
+
 enum ClaimedPrefix<'a> {
     Rebuilt(&'a ConversationSemanticSnapshot),
-    Retained(&'a str),
+    Bound(&'a str),
 }
 
 impl RequestSessionReceipt {
@@ -205,47 +213,52 @@ impl Database {
         if self.request_copy_projection_matches(copy).await? {
             return Ok(true);
         }
-        if let Some(retained) = self.retained_request_copy(copy, &review, gap).await? {
-            let Some((owner, claimed_hash)) = self
-                .claim_request_copy_projection(
-                    copy,
-                    &review,
-                    unix_millis(),
-                    ClaimedPrefix::Retained(&retained.prefix_sha256),
-                )
-                .await?
-            else {
-                return self.request_copy_projection_matches(copy).await;
-            };
-            let RetainedRequestCopy {
-                snapshot,
-                encoded,
-                stored_prefix,
-                ..
-            } = retained;
-            let archive_write = Box::pin(self.archive_claimed_conversation(
-                owner,
-                copy.request_id,
-                Some(ExactSecondaryWrite {
-                    source: ReviewedSource::Request(copy, &claimed_hash),
+        let bound = match self.retained_request_copy(copy, &review, gap).await? {
+            PrefixPlan::RebuildBound(hash) => Some(hash),
+            PrefixPlan::Rebuild => None,
+            PrefixPlan::Reject => return Ok(false),
+            PrefixPlan::Reuse(retained) => {
+                let Some((owner, claimed_hash)) = self
+                    .claim_request_copy_projection(
+                        copy,
+                        &review,
+                        unix_millis(),
+                        ClaimedPrefix::Bound(&retained.prefix_sha256),
+                    )
+                    .await?
+                else {
+                    return self.request_copy_projection_matches(copy).await;
+                };
+                let RetainedRequestCopy {
+                    snapshot,
+                    encoded,
                     stored_prefix,
-                    snapshot: &snapshot,
-                    encoded: &encoded,
-                }),
-                None,
-            ));
-            let result = self
-                .drive_session_body_archive_with_heartbeat_at_interval(
+                    ..
+                } = *retained;
+                let archive_write = Box::pin(self.archive_claimed_conversation(
                     owner,
                     copy.request_id,
-                    interval,
-                    archive_write,
-                )
-                .await;
-            return self
-                .finish_exact_request_copy_projection(copy, owner, result)
-                .await;
-        }
+                    Some(ExactSecondaryWrite {
+                        source: ReviewedSource::Request(copy, &claimed_hash),
+                        stored_prefix,
+                        snapshot: &snapshot,
+                        encoded: &encoded,
+                    }),
+                    None,
+                ));
+                let result = self
+                    .drive_session_body_archive_with_heartbeat_at_interval(
+                        owner,
+                        copy.request_id,
+                        interval,
+                        archive_write,
+                    )
+                    .await;
+                return self
+                    .finish_exact_request_copy_projection(copy, owner, result)
+                    .await;
+            }
+        };
         let archive = self.body_archive()?;
         let (tenant, hints, successful) = self.conversation_object_context(copy.request_id).await?;
         if tenant != copy.tenant_id || !successful {
@@ -288,7 +301,14 @@ impl Database {
         // Claim after streaming, never across storage I/O. The final projector
         // transaction fences both locators, the hold and snapshot again.
         let Some((owner, claimed_hash)) = self
-            .claim_request_copy_projection(copy, &review, now, ClaimedPrefix::Rebuilt(&snapshot))
+            .claim_request_copy_projection(
+                copy,
+                &review,
+                now,
+                bound
+                    .as_deref()
+                    .map_or(ClaimedPrefix::Rebuilt(&snapshot), ClaimedPrefix::Bound),
+            )
             .await?
         else {
             return self.request_copy_projection_matches(copy).await;
@@ -343,7 +363,7 @@ impl Database {
         copy: &ExactRequestArchiveCopy,
         review: &ReviewedTerminalBody<'_>,
         gap: &str,
-    ) -> Result<Option<RetainedRequestCopy>, AppError> {
+    ) -> Result<PrefixPlan, AppError> {
         let previous = sqlx::query_scalar::<_, Option<String>>(
             "SELECT semantic_snapshot_json FROM conversation_projection_outbox
              WHERE request_id=$1 AND projected_at IS NULL AND semantic_payload_snapshot_json IS NULL
@@ -356,12 +376,12 @@ impl Database {
         .await?
         .flatten();
         let Some(previous) = previous else {
-            return Ok(None);
+            return Ok(PrefixPlan::Rebuild);
         };
         let empty = serde_json::to_string(&archived_session_snapshot(&[], &[]))
             .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
         if previous == empty || previous == "{}" {
-            return Ok(None);
+            return Ok(PrefixPlan::Rebuild);
         }
         use sha2::{Digest, Sha256};
         let claimed_hash = format!("{:x}", Sha256::digest(previous.as_bytes()));
@@ -369,24 +389,50 @@ impl Database {
         if claimed_hash != review.semantic_snapshot_sha256
             && empty_hash != review.semantic_snapshot_sha256
         {
-            return Ok(None);
+            return Ok(PrefixPlan::Reject);
         }
         let Some(snapshot) = retained_prefix_snapshot(&previous) else {
-            return Ok(None);
+            return Ok(PrefixPlan::Reject);
         };
         let leaf = snapshot.leaf.as_deref().unwrap_or_default();
         let Some(verified) = self
             .readable_request_prefix(copy, leaf, Some(&snapshot))
             .await?
         else {
-            return Ok(None);
+            // A snapshot can precede the first SQL insert. Only an identical
+            // rebuild can fill it; never reuse conflicting persisted atoms.
+            if sqlx::query(
+                "SELECT node_hash FROM context_nodes WHERE tenant_id=$1 AND node_hash=$2",
+            )
+            .bind(copy.tenant_id.to_string())
+            .bind(leaf)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_none()
+            {
+                return Ok(PrefixPlan::Rebuild);
+            }
+            return Ok(PrefixPlan::Reject);
         };
         let archive = self.body_archive()?;
         let Some(authority) = archive
             .semantic_archive_authority(copy.tenant_id, copy.request_id, leaf)
             .await?
         else {
-            return Ok(None);
+            if !verified.legacy {
+                return Ok(PrefixPlan::Rebuild);
+            }
+            // A valid tenant graph is not a request binding. An empty review
+            // only authorizes a different graph after replaying this exact CAS
+            // request with the historical (pre media-substitution) serializer.
+            if claimed_hash != review.semantic_snapshot_sha256
+                && !self
+                    .legacy_request_matches(copy, &snapshot, &verified)
+                    .await?
+            {
+                return Ok(PrefixPlan::Reject);
+            }
+            return Ok(PrefixPlan::RebuildBound(claimed_hash));
         };
         let receipt = RequestSessionReceipt {
             prior_snapshot_sha256: review.semantic_snapshot_sha256.to_owned(),
@@ -395,18 +441,77 @@ impl Database {
             publication: authority.publication,
         };
         if !self.request_session_readable(copy, &receipt).await? {
-            return Ok(None);
+            return Ok(PrefixPlan::Rebuild);
         }
         let mut encoded = serde_json::to_value(&snapshot)
             .map_err(|_| AppError::storage("semantic_snapshot_invalid"))?;
         encoded["request_only_session_v1"] = serde_json::to_value(&receipt)
             .map_err(|_| AppError::storage("semantic_publication_invalid"))?;
-        Ok(Some(RetainedRequestCopy {
+        Ok(PrefixPlan::Reuse(Box::new(RetainedRequestCopy {
             snapshot,
             encoded: encoded.to_string(),
             stored_prefix: verified.stored_prefix,
             prefix_sha256: claimed_hash,
-        }))
+        })))
+    }
+
+    async fn legacy_request_matches(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        snapshot: &ConversationSemanticSnapshot,
+        verified: &VerifiedRequestPrefix,
+    ) -> Result<bool, AppError> {
+        let archive = self.body_archive()?;
+        let (raw, _) = archive
+            .read_tenant_text_range(copy.tenant_id, &copy.request, 0..copy.request.size_bytes)
+            .await?;
+        let Ok(document) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(false);
+        };
+        drop(raw);
+        let mut body = crate::conversation::SessionBody::from_request_document(document);
+        if body.turns.len() != verified.atom_count {
+            return Ok(false);
+        }
+        let hashes = verified
+            .stored_prefix
+            .hashes(snapshot.leaf.as_deref(), Some(verified.atom_count))?;
+        // Media placement is part of the old turn identity. Authenticate the
+        // historical locator against bytes decoded from this request, never
+        // against a digest supplied only by the retained graph.
+        for (turn, part, bytes) in body.take_media_bytes() {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let size = bytes.len() as u64;
+            let locator: Option<String> = sqlx::query_scalar(
+                "SELECT object_locator FROM conversation_media_parts
+                 WHERE tenant_id=$1 AND turn_id=$2 AND part_index=$3
+                   AND content_blake3=$4 AND byte_length=$5",
+            )
+            .bind(copy.tenant_id.to_string())
+            .bind(&hashes[turn])
+            .bind(i64::from(body.turns[turn].parts[part].part_index))
+            .bind(&digest)
+            .bind(size as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(object_locator) = locator {
+                let object = crate::archive::CasArchiveObject {
+                    object_locator,
+                    blake3_digest: digest,
+                    size_bytes: size,
+                };
+                archive
+                    .verify_tenant_content(copy.tenant_id, &object)
+                    .await?;
+                body.set_media_locator(turn, part, object.object_locator);
+            }
+        }
+        let (atoms, nodes, _) = body.into_archive_parts();
+        Ok(archived_session_snapshot(&atoms, &nodes) == *snapshot
+            && atoms
+                .iter()
+                .map(|atom| &atom.content_hash)
+                .eq(hashes.iter()))
     }
 
     async fn claim_request_copy_projection(
@@ -440,7 +545,7 @@ impl Database {
         let empty_hash = format!("{:x}", Sha256::digest(empty.as_bytes()));
         let manifest_hash = review.semantic_snapshot_sha256;
         let accepted = match prefix {
-            ClaimedPrefix::Retained(expected) => {
+            ClaimedPrefix::Bound(expected) => {
                 claimed_hash == expected
                     && previous != empty
                     && previous != "{}"
@@ -545,6 +650,7 @@ impl Database {
             let unique: BTreeSet<String> = all_atom_hashes.into_iter().collect();
             let unique: Vec<String> = unique.into_iter().collect();
             let mut encoded_atoms = Vec::with_capacity(unique.len());
+            let mut legacy = false;
             for chunk in unique.chunks(128) {
                 let placeholders = (2..chunk.len() + 2)
                     .map(|index| format!("${index}"))
@@ -573,15 +679,24 @@ impl Database {
                     {
                         return Ok(None);
                     }
-                    let Ok(reference) =
-                        serde_json::from_str::<ConversationBodyReference>(&content_json)
-                    else {
-                        return Ok(None);
-                    };
-                    if reference.conversation_body_v1.blake3_digest != content_hash {
-                        return Ok(None);
+                    match serde_json::from_str::<ConversationBodyReference>(&content_json) {
+                        Ok(reference) => {
+                            let historical =
+                                reference.conversation_body_v1.blake3_digest != content_hash;
+                            if historical && expected.is_none() {
+                                return Ok(None);
+                            }
+                            legacy |= historical;
+                            encoded_atoms.push((content_json, historical.then_some(content_hash)));
+                        }
+                        Err(_)
+                            if expected.is_some()
+                                && legacy_turn_matches(&content_json, &content_hash) =>
+                        {
+                            legacy = true;
+                        }
+                        Err(_) => return Ok(None),
                     }
-                    encoded_atoms.push(content_json);
                 }
             }
             Ok::<_, AppError>(Some((
@@ -589,22 +704,33 @@ impl Database {
                 atom_count,
                 bounded_atom_hashes,
                 encoded_atoms,
+                legacy,
             )))
         }
         .await;
         let rollback = tx.rollback().await;
-        let Some((paths, atom_count, bounded_atom_hashes, mut encoded_atoms)) = loaded? else {
+        let Some((paths, atom_count, bounded_atom_hashes, mut encoded_atoms, legacy)) = loaded?
+        else {
             rollback?;
             return Ok(None);
         };
         rollback?;
         encoded_atoms.sort();
         for batch in encoded_atoms.chunks(32) {
-            let verified = futures_util::future::try_join_all(batch.iter().map(|encoded| async {
-                self.read_body_reference_range(copy.tenant_id, encoded, 0, 0)
-                    .await
-                    .map(|_| ())
-            }))
+            let verified = futures_util::future::try_join_all(batch.iter().map(
+                |(encoded, historical)| async move {
+                    if let Some(hash) = historical {
+                        let text = self.read_body_reference(copy.tenant_id, encoded).await?;
+                        if !legacy_turn_matches(&text, hash) {
+                            return Err(AppError::storage("semantic_atom_identity_mismatch"));
+                        }
+                    } else {
+                        self.read_body_reference_range(copy.tenant_id, encoded, 0, 0)
+                            .await?;
+                    }
+                    Ok(())
+                },
+            ))
             .await;
             match verified {
                 Ok(_) => {}
@@ -613,6 +739,7 @@ impl Database {
             }
         }
         Ok(Some(VerifiedRequestPrefix {
+            legacy,
             stored_prefix: paths,
             atom_hashes: bounded_atom_hashes,
             atom_count,
@@ -1032,6 +1159,25 @@ impl Database {
             .matches(copy)
             .then_some(RequestCopyProjectionReceipt::Completed(receipt)))
     }
+}
+
+// Historical turn bodies retained origin, but atom_from_turn_content hashes
+// only role and parts. Never accept an arbitrary object as an inline body.
+fn legacy_turn_matches(encoded: &str, hash: &str) -> bool {
+    let Ok(mut turn) = serde_json::from_str::<Value>(encoded) else {
+        return false;
+    };
+    let Some(fields) = turn.as_object_mut() else {
+        return false;
+    };
+    fields.len() == 3
+        && fields.get("role").is_some_and(Value::is_string)
+        && fields.get("parts").is_some_and(Value::is_array)
+        && matches!(
+            fields.remove("origin").as_ref().and_then(Value::as_str),
+            Some("request" | "return")
+        )
+        && blake3::hash(turn.to_string().as_bytes()).to_hex().as_str() == hash
 }
 
 fn valid_lower_hex_digest(value: &str) -> bool {
