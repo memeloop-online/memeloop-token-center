@@ -23,6 +23,15 @@ pub(crate) static MODEL_PRICE_SYNC_PERMITS: tokio::sync::Semaphore =
 const MAX_SOURCE_PRICES: usize = 20_000;
 const MAX_CANDIDATES_PER_MODEL: usize = 8;
 
+pub(crate) struct CatalogModelPriceSyncPermit(tokio::sync::SemaphorePermit<'static>);
+
+pub(crate) fn try_reserve_catalog_model_price_sync() -> Option<CatalogModelPriceSyncPermit> {
+    MODEL_PRICE_SYNC_PERMITS
+        .try_acquire()
+        .ok()
+        .map(CatalogModelPriceSyncPermit)
+}
+
 pub fn model_price_sources(config: &Config) -> [(&'static str, &str); 3] {
     [
         ("models.dev", config.pricing_models_dev_url.as_str()),
@@ -79,10 +88,29 @@ pub(crate) async fn sync_catalog_model_prices(
     source_specs: &[(&'static str, &str)],
     allow_test_loopback: bool,
 ) -> Result<ModelPriceSyncResult, AppError> {
-    let _permit = MODEL_PRICE_SYNC_PERMITS
+    let permit = MODEL_PRICE_SYNC_PERMITS
         .acquire()
         .await
         .map_err(|_| AppError::internal("pricing_mod_sync_catalog_model_prices_1"))?;
+    sync_catalog_model_prices_with_permit(
+        db,
+        http,
+        models,
+        source_specs,
+        allow_test_loopback,
+        CatalogModelPriceSyncPermit(permit),
+    )
+    .await
+}
+
+pub(crate) async fn sync_catalog_model_prices_with_permit(
+    db: &Database,
+    http: &dyn crate::http_settings::HttpClientSource,
+    models: Vec<String>,
+    source_specs: &[(&'static str, &str)],
+    allow_test_loopback: bool,
+    _permit: CatalogModelPriceSyncPermit,
+) -> Result<ModelPriceSyncResult, AppError> {
     run_price_sync(
         db,
         http,

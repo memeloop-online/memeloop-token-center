@@ -213,9 +213,9 @@ pub async fn run(state: AppState) {
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 const OAUTH_REFRESH_SHUTDOWN_GRACE: Duration = Duration::from_secs(180);
 
-/// Blocking component calls cannot be cancelled once started. Keep ownership
-/// separate from their async callers so deadline cancellation never detaches
-/// them. Plugin execution already has fuel, epoch and host-call deadlines.
+/// Keep worker-owned blocking and asynchronous follow-up work joinable across
+/// caller deadlines. Blocking calls retain independent execution deadlines;
+/// asynchronous tasks are cancelled when the worker drains its task registry.
 #[derive(Clone)]
 pub(crate) struct BlockingTasks(Arc<Mutex<Option<JoinSet<()>>>>);
 
@@ -232,16 +232,32 @@ impl BlockingTasks {
         {
             let mut registry = self.0.lock().expect("blocking task registry poisoned");
             let tasks = registry.as_mut()?;
-            while let Some(result) = tasks.try_join_next() {
-                if let Err(error) = result {
-                    tracing::error!(%error, "worker component task failed");
-                }
-            }
+            Self::reap_finished(tasks);
             tasks.spawn_blocking(move || {
                 let _ = send.send(operation());
             });
         }
         receive.await.ok()
+    }
+
+    /// Register an asynchronous follow-up in the same worker-owned task set.
+    /// Returns `false` once shutdown has closed admission to new tasks.
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        let mut registry = self.0.lock().expect("blocking task registry poisoned");
+        let Some(tasks) = registry.as_mut() else {
+            return false;
+        };
+        Self::reap_finished(tasks);
+        tasks.spawn(task);
+        true
+    }
+
+    fn reap_finished(tasks: &mut JoinSet<()>) {
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::error!(%error, "worker component task failed");
+            }
+        }
     }
 
     fn close(&self) -> JoinSet<()> {
@@ -2315,15 +2331,19 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_worker_keeps_durable_refresh_and_continues_after_stalled_price_followup() {
+        use tokio::io::AsyncReadExt;
+
         let directory = tempfile::tempdir().unwrap();
         let server = MockServer::start().await;
+        let price_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let price_url = format!("http://{}/prices", price_listener.local_addr().unwrap());
         let mut config = Config::for_test(format!(
             "sqlite://{}?mode=rwc",
             directory.path().join("worker-oauth-followup.db").display()
         ));
-        config.pricing_models_dev_url = format!("{}/prices", server.uri());
-        config.pricing_litellm_url = format!("{}/missing-litellm", server.uri());
-        config.pricing_openrouter_url = format!("{}/missing-openrouter", server.uri());
+        config.pricing_models_dev_url = price_url.clone();
+        config.pricing_litellm_url = price_url.clone();
+        config.pricing_openrouter_url = price_url;
         let state = AppState::initialize(config).await.unwrap();
         Mock::given(method("POST"))
             .and(path("/refresh"))
@@ -2340,16 +2360,18 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        let stalled = Mock::given(path("/prices"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_secs(120))
-                    .set_body_json(json!({})),
-            )
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
+        let (price_started, price_started_rx) = tokio::sync::oneshot::channel();
+        let (stop_price, stop_price_rx) = tokio::sync::oneshot::channel();
+        let price_server = tokio::spawn(async move {
+            let (mut stream, _) = price_listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            stream.read(&mut request).await.unwrap();
+            price_started.send(()).unwrap();
+            let _ = stop_price_rx.await;
+            drop(stream);
+        });
         let blocking = BlockingTasks::new();
+        let mut accounts = Vec::new();
         for name in ["first", "next"] {
             let account = state
                 .db
@@ -2377,13 +2399,25 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(
-                Duration::from_secs(45),
-                refresh_expiring_oauth(&state, account.id, 1, &blocking),
-            )
+            accounts.push(account);
+        }
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh_expiring_oauth(&state, accounts[0].id, 1, &blocking),
+        )
+        .await
+        .expect("catalog must not wait for stalled price follow-up")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), price_started_rx)
             .await
-            .expect("price work must yield the renewal lane")
+            .expect("background price request must reach the price source")
             .unwrap();
+        assert!(
+            !price_server.is_finished(),
+            "price request must remain blocked during the renewal check"
+        );
+        for account in &accounts[..1] {
             let (current, _) = state
                 .db
                 .upstream_account_with_credential(account.id, state.config.key_pepper.as_bytes())
@@ -2397,16 +2431,49 @@ mod tests {
                 .unwrap();
             assert_eq!(catalog.status, "ready");
             assert_eq!(catalog.models.len(), 1);
-            if name == "first" {
-                // Keep the first response stalled while the next account renews.
-                Mock::given(path("/prices"))
-                    .respond_with(ResponseTemplate::new(503))
-                    .with_priority(1)
-                    .mount(&server)
-                    .await;
-            }
         }
-        drop(stalled);
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            refresh_expiring_oauth(&state, accounts[1].id, 1, &blocking),
+        )
+        .await
+        .expect("next account renewal must continue while the first price request is stalled")
+        .unwrap();
+        assert!(!price_server.is_finished());
+        let (current, _) = state
+            .db
+            .upstream_account_with_credential(accounts[1].id, state.config.key_pepper.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(current.credential_generation, 2);
+        let catalog = state
+            .db
+            .upstream_model_catalog(accounts[1].id, "worker-oauth-followup", None, 100)
+            .await
+            .unwrap();
+        assert_eq!(catalog.status, "ready");
+        assert_eq!(catalog.models.len(), 1);
+
+        let _ = stop_price.send(());
+        let mut pending_tasks = blocking.close();
+        pending_tasks.abort_all();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(result) = pending_tasks.join_next().await {
+                if let Err(error) = result {
+                    assert!(
+                        error.is_cancelled(),
+                        "background price task failed: {error}"
+                    );
+                }
+            }
+        })
+        .await
+        .expect("test cleanup must reap blocked price tasks");
+        tokio::time::timeout(Duration::from_secs(5), price_server)
+            .await
+            .expect("test cleanup must terminate the stalled price request")
+            .unwrap();
         server.verify().await;
     }
 
