@@ -832,10 +832,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: suite-1
-            args: --partition hash:1/2 -E 'not (binary(=cucumber) or binary(=archive_s3))'
-          - name: suite-2
-            args: --partition hash:2/2 -E 'not (binary(=cucumber) or binary(=archive_s3))'
+          - name: suite
+            args: -E 'not (binary(=cucumber) or binary(=archive_s3))'
           - name: cucumber
     env:
       CARGO_BUILD_JOBS: "2"
@@ -997,7 +995,7 @@ jobs:
           else
             # The final matrix argument is the existing -E filterset. Extend
             # that single expression: nextest 0.9.87 drops skip-only exact names.
-            shard_args=(${{ matrix.args }})
+            nextest_args=(${{ matrix.args }})
             # Keep real elapsed-time coverage on release tags and manual runs.
             if [[ "$GITHUB_EVENT_NAME" == pull_request || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ) ]]; then
               for elapsed_case in \
@@ -1005,11 +1003,11 @@ jobs:
                 codex_http2_long_silence::real_http2_long_silence_and_idle_pool_acceptance \
                 codex_protocol_contract::native_tls_socks_h1_h2_310_seconds_silence_keeps_progress_and_settles_once
               do
-                shard_args[-1]+=" and not test(=api::proxy::tests::$elapsed_case)"
+                nextest_args[-1]+=" and not test(=api::proxy::tests::$elapsed_case)"
               done
             fi
-            printf 'nextest filterset: %s\n' "${shard_args[-1]}"
-            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 "${shard_args[@]}"
+            printf 'nextest filterset: %s\n' "${nextest_args[-1]}"
+            cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 "${nextest_args[@]}"
           fi
 
   migration-smoke:

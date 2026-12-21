@@ -159,14 +159,14 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.equal(occurrences(install, '--allowed-source "$FIXTURE_SOURCE"'), 1);
 });
 
-test('real object storage runs once and partitioned tests keep their full proxy coverage', () => {
+test('real object storage runs once and the combined nextest suite keeps its full proxy coverage', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const suite = jobs['rust-suite']!;
   const lanes = suite.strategy!.matrix!.include! as { name: string; args?: string }[];
-  assert.deepEqual(lanes.map(lane => lane.name), ['suite-1', 'suite-2', 'cucumber']);
-  for (const [index, lane] of lanes.slice(0, 2).entries()) {
-    assert.equal(lane.args, `--partition hash:${index + 1}/2 -E 'not (binary(=cucumber) or binary(=archive_s3))'`);
-  }
+  assert.deepEqual(lanes, [
+    { name: 'suite', args: "-E 'not (binary(=cucumber) or binary(=archive_s3))'" },
+    { name: 'cucumber' },
+  ]);
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
   const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
