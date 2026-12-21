@@ -25,8 +25,10 @@ pub(super) const SESSION_DUE: Index = Index {
 
 // Sparse lanes would otherwise walk the entire first-attempt backlog when empty.
 pub(super) const SESSION_RETRY: Index = Index {
-    name: "conversation_pending_retry_idx",
-    predicate: Some("((projected_at IS NULL) AND (attempts > 0))"),
+    name: "conversation_pending_ordinary_retry_idx",
+    predicate: Some(
+        "((projected_at IS NULL) AND (attempts > 0) AND (COALESCE(statistics_outcome, ''::text) <> 'session_body'::text) AND (COALESCE(lease_owner, ''::text) <> 'session-body-rebuild'::text))",
+    ),
     ..SESSION_DUE
 };
 
