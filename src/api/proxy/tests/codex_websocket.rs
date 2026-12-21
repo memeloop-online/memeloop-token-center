@@ -1,4 +1,5 @@
 use super::*;
+use codex_transport::websocket::{Session, WireSession};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{
@@ -7,6 +8,82 @@ use tokio_tungstenite::{
 };
 
 struct CheckAccount(Vec<String>);
+
+async fn websocket_session_turn(
+    session: &Session,
+    route: &ResolvedUpstream,
+    client: &reqwest::Client,
+    plan: &crate::plugin::provider_forward::WebSocketPlan,
+    transport: Uuid,
+    mut request: Value,
+) -> Result<Value, (&'static str, Option<(u16, &'static str)>)> {
+    let headers = reqwest::header::HeaderMap::new();
+    let approved = crate::plugin::provider_forward::ForwardRequest {
+        websocket: Some(plan),
+        path: "/responses",
+        headers: &headers,
+    };
+    let wire = WireSession::resolve("websocket-age-session", Some(&approved), true).unwrap();
+    let (_downstream_sender, downstream) = tokio::sync::watch::channel(());
+    let turn = session
+        .prepare(&mut request, downstream, true)
+        .map_err(|code| (code, None))?;
+    request["type"] = json!("response.create");
+    request["model"] = json!(route.upstream_model.clone());
+    let body = bytes::Bytes::from(serde_json::to_vec(&request).unwrap());
+    let request = client
+        .post(format!("{}/responses", route.base_url))
+        .build()
+        .unwrap();
+    let response = turn
+        .execute(
+            crate::api::responses_ws::upstream::Connect {
+                client,
+                request_id: Uuid::now_v7(),
+                attempts: 1,
+                delay: Duration::ZERO,
+            },
+            request,
+            route,
+            transport,
+            wire,
+            &body,
+        )
+        .await
+        .map_err(|code| (code, turn.failure()))?;
+    let payload = response.text().await.unwrap();
+    let mut terminal = None;
+    for line in payload.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let event: Value = serde_json::from_str(data).unwrap();
+        if turn.observe(&event) {
+            terminal = Some(event);
+        }
+    }
+    assert!(turn.commit().is_none());
+    Ok(terminal.expect("completed WebSocket response"))
+}
+
+async fn assert_socket_closes_without_business_frame(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                Some(Ok(Message::Text(_) | Message::Binary(_))) => {
+                    panic!("expired incremental request reached upstream")
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                frame => panic!("unexpected upstream frame before close: {frame:?}"),
+            }
+        }
+    })
+    .await
+    .expect("expired idle socket did not close");
+}
 
 #[tokio::test]
 async fn websocket_native_http_responses_preserves_tool_history_and_model_alias() {
@@ -264,7 +341,6 @@ impl server::Callback for CheckAccount {
 
 #[test]
 fn signed_post_alone_does_not_authorize_a_websocket() {
-    use crate::api::proxy::codex_transport::websocket::WireSession;
     use crate::plugin::provider_forward::ForwardRequest;
     let approved = ForwardRequest {
         path: "/responses",
@@ -444,6 +520,152 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
         assert_eq!((row.input_tokens, row.output_tokens), (3, 7));
     }
     gateway.abort();
+}
+
+#[tokio::test]
+async fn websocket_connection_age_is_preserved_across_reuse_and_retired_before_next_turn() {
+    const MAX_AGE_SECONDS: u64 = 60;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+    let route = ResolvedUpstream {
+        route_id: Uuid::from_u128(1),
+        account_id: Uuid::from_u128(2),
+        transport_revision: 0,
+        credential_generation: 1,
+        driver: codex_transport::DRIVER.to_owned(),
+        base_url: endpoint,
+        config: json!({}),
+        upstream_model: "gpt-codex-websocket-age".to_owned(),
+        credential: UpstreamCredential::None,
+    };
+    let upstream_model = route.upstream_model.clone();
+    let peer = tokio::spawn(async move {
+        let groups: [&[(&str, &str)]; 2] = [
+            &[("first", "resp-first"), ("reused", "resp-reused")],
+            &[("expired-independent", "resp-after-expiry")],
+        ];
+        let group_count = groups.len();
+        let mut upstream = Some(upstream);
+        let mut sockets = Vec::new();
+        for (group_index, cases) in groups.into_iter().enumerate() {
+            let stream = {
+                let listener = upstream.as_ref().unwrap();
+                tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            if group_index + 1 == group_count {
+                upstream = None;
+            }
+            let mut socket = accept_async(stream).await.unwrap();
+            for (input, response_id) in cases {
+                let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .into_text()
+                    .unwrap();
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(request["model"], upstream_model);
+                assert_eq!(request["type"], "response.create");
+                assert!(request.get("previous_response_id").is_none());
+                assert_eq!(request["input"][0]["content"], *input);
+                let mut response = completed_response_with_usage(3, 7);
+                response["id"] = (*response_id).into();
+                for event in [
+                    json!({"type":"response.created","response":{"id":response_id}}),
+                    json!({"type":"response.completed","response":response}),
+                ] {
+                    socket
+                        .send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+            if group_index + 1 == group_count {
+                assert_socket_closes_without_business_frame(&mut socket).await;
+            }
+            sockets.push(socket);
+        }
+        drop(sockets);
+    });
+
+    let plan = crate::plugin::provider_forward::WebSocketPlan {
+        beta: "responses_websockets=2026-02-06".parse().unwrap(),
+        continuation_missing_code: std::sync::Arc::from("previous_response_not_found"),
+        max_connection_age: Some(Duration::from_secs(MAX_AGE_SECONDS)),
+        control: None,
+    };
+    let session = Session::default();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let transport = Uuid::from_u128(3);
+
+    let first = websocket_session_turn(
+        &session,
+        &route,
+        &client,
+        &plan,
+        transport,
+        json!({"type":"response.create","input":[{"role":"user","content":"first"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first["response"]["id"], "resp-first");
+    assert!(session.rewind_idle_created_at(Duration::from_secs(50)));
+    let original_age = session.idle_created_at().unwrap();
+
+    let reused = websocket_session_turn(
+        &session,
+        &route,
+        &client,
+        &plan,
+        transport,
+        json!({"type":"response.create","input":[{"role":"user","content":"reused"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reused["response"]["id"], "resp-reused");
+    assert_eq!(session.idle_created_at(), Some(original_age));
+    assert!(session.rewind_idle_created_at(Duration::from_secs(10)));
+
+    let fresh = websocket_session_turn(
+        &session,
+        &route,
+        &client,
+        &plan,
+        transport,
+        json!({"type":"response.create","input":[{"role":"user","content":"expired-independent"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh["response"]["id"], "resp-after-expiry");
+    assert!(session.rewind_idle_created_at(Duration::from_secs(MAX_AGE_SECONDS)));
+
+    let error = websocket_session_turn(
+        &session,
+        &route,
+        &client,
+        &plan,
+        transport,
+        json!({
+            "type":"response.create",
+            "previous_response_id":"resp-after-expiry",
+            "input":[{"role":"user","content":"must-not-reach-upstream"}]
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error,
+        (
+            "previous_response_not_found",
+            Some((400, "previous_response_not_found"))
+        )
+    );
+    peer.await.unwrap();
 }
 
 #[tokio::test]
