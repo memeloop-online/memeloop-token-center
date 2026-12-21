@@ -86,6 +86,8 @@ pub(crate) enum RequestRules {
         fields: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         omit_reasoning_content: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        omit_indexed_reasoning_refs: bool,
     },
     RepairChatHistory {
         infer_unique_tool_id: bool,
@@ -96,20 +98,47 @@ pub(crate) enum RequestRules {
 
 impl RequestRules {
     pub(crate) fn prepare_replay(&self, body: &mut serde_json::Map<String, Value>) {
-        if let Self::OmitResponseOptions {
-            omit_reasoning_content: true,
+        let Self::OmitResponseOptions {
+            omit_reasoning_content,
+            omit_indexed_reasoning_refs,
             ..
-        } = self
-            && let Some(Value::Array(items)) = body.get_mut("input")
-        {
-            for item in items.iter_mut().filter_map(Value::as_object_mut) {
-                if item.get("type").and_then(Value::as_str) == Some("reasoning")
-                    && matches!(item.get("content"), Some(Value::Array(parts)) if !parts.is_empty())
-                {
-                    item.remove("content");
-                }
-            }
+        } = *self
+        else {
+            return;
+        };
+        if !omit_reasoning_content && !omit_indexed_reasoning_refs {
+            return;
         }
+        let Some(Value::Array(items)) = body.get_mut("input") else {
+            return;
+        };
+        items.retain_mut(|value| {
+            let Some(item) = value.as_object_mut() else {
+                return true;
+            };
+            if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+                return true;
+            }
+            // An indexed response handle is meaningful only to its issuing provider.
+            if omit_indexed_reasoning_refs
+                && let Some((id, index)) = item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.rsplit_once('-'))
+                && id.len() == uuid::fmt::Hyphenated::LENGTH
+                && uuid::Uuid::try_parse(id).is_ok()
+                && !index.is_empty()
+                && index.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            if omit_reasoning_content
+                && matches!(item.get("content"), Some(Value::Array(parts)) if !parts.is_empty())
+            {
+                item.remove("content");
+            }
+            true
+        });
     }
 
     fn validate(&self, provider: &str) -> Result<(), AppError> {
@@ -394,7 +423,7 @@ fn replay_omission_matches_the_signed_manifest_schema() {
             "provider_id":"openai-codex","api_version":"provider-forward-v1",
             "method":"post","decision":"forward","path":"host","headers":{},
             "request_rules":{"operation":"omit_response_options","fields":["temperature"],
-                "omit_reasoning_content":true}
+                "omit_reasoning_content":true,"omit_indexed_reasoning_refs":true}
         }}
     });
     crate::schema::validate_instance(&schema, &manifest).unwrap();
