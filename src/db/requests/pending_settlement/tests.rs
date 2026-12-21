@@ -900,6 +900,15 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
     f.close().await;
 }
 
+#[test]
+fn dispatch_statement_reuses_only_the_same_utc_partition() {
+    let midnight = dispatch_partition(0).unwrap();
+    assert_eq!(dispatch_partition(86_399_999).unwrap(), midnight);
+    assert_ne!(dispatch_partition(86_400_000).unwrap(), midnight);
+    assert_ne!(dispatch_partition(-1).unwrap(), midnight);
+    assert!(dispatch_partition(i64::MAX).is_none());
+}
+
 #[tokio::test]
 async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() {
     let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
