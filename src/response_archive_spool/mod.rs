@@ -15,6 +15,7 @@ use std::{
 
 use crate::error::AppError;
 
+pub(crate) use producer::CAPTURE_COALESCE_BYTES;
 pub(crate) use producer::CaptureTarget;
 pub(crate) use producer::ResponseArchiveProducer;
 #[cfg(test)]

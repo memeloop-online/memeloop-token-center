@@ -536,7 +536,7 @@ enum CaptureOfferError {
 }
 
 // Bound response tap aggregation independently of database encryption chunks.
-const CAPTURE_COALESCE_BYTES: usize = 256 * 1024;
+pub(crate) const CAPTURE_COALESCE_BYTES: usize = 256 * 1024;
 
 struct CarrierCaptureInput {
     budget: Arc<crate::gateway_body::memory::ProxyMemoryBudget>,
