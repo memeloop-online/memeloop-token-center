@@ -327,20 +327,14 @@ jobs:
             https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           tar -xzf "$dir/deny.tar.gz" -C "$dir" --strip-components=1
           "$dir/cargo-deny" --all-features check advisories bans licenses sources
-      - name: Cache the pinned RustSec scanner archive
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/audit.tgz
-          key: cargo-audit-linux-x64-0.22.2
       - name: Install the pinned RustSec release from the runner archive or upstream
         run: |
           set -euo pipefail
           dir=$(mktemp -d "$RUNNER_TEMP/audit.XXXXXXXX")
           node .github/actions/runner-tool.ts cargo-audit \
-            7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428 "$RUNNER_TEMP/audit.tgz" \
+            7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428 "$dir/audit.tgz" \
             https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz
-          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$dir" --strip-components=1
+          tar -xzf "$dir/audit.tgz" -C "$dir" --strip-components=1
           "$dir/cargo-audit" --version | grep -Fx 'cargo-audit 0.22.2'
           "$dir/cargo-audit" audit --deny warnings
       - name: Reject forbidden dependency re-entry and verify vendored provenance
