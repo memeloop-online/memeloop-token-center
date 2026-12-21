@@ -25,7 +25,7 @@ async fn websocket_session_turn(
     };
     let wire = WireSession::resolve("websocket-age-session", Some(&approved), true).unwrap();
     let (_downstream_sender, downstream) = tokio::sync::watch::channel(());
-    let turn = session
+    let (turn, replay) = session
         .prepare(&mut request, downstream, true)
         .map_err(|code| (code, None))?;
     request["type"] = json!("response.create");
@@ -62,7 +62,7 @@ async fn websocket_session_turn(
             terminal = Some(event);
         }
     }
-    assert!(turn.commit().is_none());
+    assert!(turn.commit(replay).is_none());
     Ok(terminal.expect("completed WebSocket response"))
 }
 
