@@ -65,6 +65,11 @@ pub struct ExactSecondaryBodyClaim {
 // The legacy terminal owner is intentionally left in place by both claim lanes.
 const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
 
+// The only eligible non-primary rows have a permanent legacy lease. Its
+// sentinel is not a retry deadline. Keeping the clock in WHERE, not ORDER BY,
+// lets the pending queue use the same ordering index on every poll.
+pub(in crate::db) const SESSION_CLAIM_ORDER: &str = "( CASE WHEN lease_owner = 'session-body-rebuild'::text THEN observed_at ELSE COALESCE(terminal_lease_expires_at, NULLIF(lease_expires_at, '9223372036854775807'::bigint), observed_at) END), observed_at, request_id";
+
 pub(in crate::db) struct ReviewedTerminalBody<'a> {
     pub tenant_id: Uuid,
     pub key_id: Uuid,
@@ -1131,15 +1136,15 @@ impl Database {
         for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
             let index = if !worker && index == 3 { 0 } else { index };
             let lane = predicates.get(index).map_or("1 = 1", String::as_str);
-            // Equal projected_at and lease_expires_at let the pending index
-            // serve this lane with a backwards scan even during a backfill.
             let order = if index == 3 {
-                "observed_at DESC, request_id DESC".to_owned()
+                "observed_at DESC, request_id DESC"
+            } else if matches!(self.backend, DatabaseBackend::Sqlite) {
+                "CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
+                      WHEN lease_expires_at <= $3 THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
+                      ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
+                      observed_at, request_id"
             } else {
-                format!("CASE WHEN lease_owner = 'session-body-rebuild' THEN observed_at
-                        WHEN {primary} THEN COALESCE(terminal_lease_expires_at, lease_expires_at, observed_at)
-                        ELSE COALESCE(terminal_lease_expires_at, observed_at) END,
-                        observed_at, request_id")
+                SESSION_CLAIM_ORDER
             };
             let budget = lane_budget.min(limit - rows.len() as i64);
             if budget == 0 {

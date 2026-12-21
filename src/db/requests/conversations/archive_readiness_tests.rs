@@ -227,6 +227,51 @@ async fn fair_archive_queue_contract(database_url: String) {
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].request_id, retry);
 
+    // One retry slot exposes deadline, observation time and request ID ties.
+    let ordered_tasks = [
+        (7_u128, 1_i64, i64::MAX, Some(200_i64)),
+        (1, 20, 100, None),
+        (4, 150, i64::MAX, None),
+        (2, 40, i64::MAX, Some(100)),
+        (6, 1, 200, None),
+        (3, 200, 50, None),
+    ];
+    for (request_id, observed_at, expiry, retry_at) in ordered_tasks {
+        sqlx::query(
+            "INSERT INTO conversation_projection_outbox
+             (request_id, tenant_id, key_id, principal_id, request_json, hints_json,
+              observed_at, attempts, lease_owner, lease_expires_at,
+              terminal_lease_expires_at, semantic_snapshot_json)
+             SELECT $1, tenant_id, key_id, principal_id, request_json, hints_json,
+                    $2, 1, $3, $4, $5, '{}'
+             FROM conversation_projection_outbox WHERE request_id = $6",
+        )
+        .bind(Uuid::from_u128(request_id).to_string())
+        .bind(observed_at)
+        .bind((expiry == i64::MAX).then_some("terminal-v118"))
+        .bind(expiry)
+        .bind(retry_at)
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    let mut claim_order = Vec::new();
+    for _ in 0..ordered_tasks.len() {
+        let claimed = db
+            .claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, 2)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        claim_order.push(claimed[0].request_id);
+    }
+    assert_eq!(
+        claim_order,
+        [3_u128, 1, 2, 4, 6, 7].map(Uuid::from_u128),
+        "claims must order by terminal deadline, then terminal-v118 observed_at or ordinary lease deadline, with observed_at/request_id ties"
+    );
+
     // Repeated reopen scans do not accumulate unclaimed historical tasks.
     sqlx::query(
         "UPDATE conversation_projection_outbox SET projected_at = 1 WHERE request_id <> $1",

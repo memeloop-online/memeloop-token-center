@@ -16,6 +16,39 @@ pub(super) const TERMINAL_ORDER: Index = Index {
     predicate: Some("(projected_at IS NULL)"),
 };
 
+pub(super) const SESSION_DUE: Index = Index {
+    name: "conversation_pending_due_idx",
+    table: "conversation_projection_outbox",
+    keys: crate::db::requests::conversations::SESSION_CLAIM_ORDER,
+    predicate: Some("(projected_at IS NULL)"),
+};
+
+// Sparse lanes would otherwise walk the entire first-attempt backlog when empty.
+pub(super) const SESSION_RETRY: Index = Index {
+    name: "conversation_pending_ordinary_retry_idx",
+    predicate: Some(
+        "((projected_at IS NULL) AND (attempts > 0) AND (COALESCE(statistics_outcome, ''::text) <> 'session_body'::text) AND (COALESCE(lease_owner, ''::text) <> 'session-body-rebuild'::text))",
+    ),
+    ..SESSION_DUE
+};
+
+pub(super) const SESSION_REBUILD: Index = Index {
+    name: "conversation_pending_rebuild_idx",
+    predicate: Some(
+        "((projected_at IS NULL) AND ((statistics_outcome = 'session_body'::text) OR (lease_owner = 'session-body-rebuild'::text)))",
+    ),
+    ..SESSION_DUE
+};
+
+pub(super) const SESSION_RECENT: Index = Index {
+    name: "conversation_pending_recent_idx",
+    table: "conversation_projection_outbox",
+    keys: "observed_at, request_id",
+    predicate: Some(
+        "((projected_at IS NULL) AND (attempts = 0) AND (lease_owner = 'terminal-v118'::text) AND (lease_expires_at = '9223372036854775807'::bigint))",
+    ),
+};
+
 // The edge existence probe knows the source but has no cluster predicate.
 pub(super) const EDGE_SOURCE: Index = Index {
     name: "conversation_edges_source_idx",
