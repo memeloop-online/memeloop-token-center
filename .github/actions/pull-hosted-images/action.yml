@@ -20,10 +20,33 @@ runs:
         else
           images=("${PUBLIC_IMAGE:?an image or Compose file is required}")
         fi
+        pull_image() {
+          local image="$1"
+          local attempt text status
+          for attempt in 1 2 3; do
+            if text=$(docker pull --quiet "$image" 2>&1); then
+              printf '%s' "$text"
+              return 0
+            else
+              status=$?
+            fi
+            case "$text" in
+              *": 502 "*|*": 503 "*|*": 504 "*)
+                if [[ "$attempt" -lt 3 ]]; then
+                  printf '::warning::Docker Hub pull failed with a transient HTTP error; retrying with the same identity (attempt %d/3).\n' "$((attempt + 1))" >&2
+                  sleep "$attempt"
+                  continue
+                fi
+                ;;
+            esac
+            printf '%s' "$text"
+            return "$status"
+          done
+        }
         anonymous=false
         for image in "${images[@]}"; do
           if [[ "$anonymous" == false ]]; then
-            if output=$(docker pull --quiet "$image" 2>&1); then
+            if output=$(pull_image "$image"); then
               printf '%s\n' "$output"
               continue
             fi
@@ -40,5 +63,11 @@ runs:
             echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
             anonymous=true
           fi
-          docker pull --quiet "$image"
+          if output=$(pull_image "$image"); then
+            printf '%s\n' "$output"
+          else
+            status=$?
+            printf '%s\n' "$output" >&2
+            exit "$status"
+          fi
         done
