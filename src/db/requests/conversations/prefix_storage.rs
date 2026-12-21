@@ -245,7 +245,6 @@ impl PreparedCandidatePaths {
         leaf: Option<&str>,
         mut paths: PrefixPaths,
     ) -> Result<Self, ConversationContentError> {
-        let roots = candidate_roots(candidates, leaf)?;
         if let Some(keys) = paths.deferred_keys.take() {
             let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
             for batch in keys.chunks(budget) {
@@ -253,6 +252,7 @@ impl PreparedCandidatePaths {
                 paths.read_keys(connection, &tenant_id, &missing).await?;
             }
         }
+        let roots = candidate_roots(candidates, leaf, &paths)?;
         load_missing_paths(connection, &tenant_id, &roots, &mut paths, true).await?;
         Ok(Self {
             tenant_id,
@@ -267,14 +267,17 @@ impl PreparedCandidatePaths {
         candidates: &[AnyRow],
         leaf: Option<&str>,
     ) -> Result<&PrefixPaths, ConversationContentError> {
-        let required = candidate_roots(candidates, leaf)?;
         if self.tenant_id != tenant_id {
             return Err(AppError::Conflict(
                 "conversation candidates changed during prefix preparation".into(),
             )
             .into());
         }
-        if !required.keys().all(|key| self.roots.contains_key(key)) {
+        if leaf.is_some_and(|hash| !self.roots.contains_key(hash)) {
+            return Err(ConversationContentError::CandidatesChanged);
+        }
+        let required = candidate_roots(candidates, leaf, &self.paths)?;
+        if !required.keys().all(|key| self.paths.contains_node(key)) {
             return Err(ConversationContentError::CandidatesChanged);
         }
         // Candidate metadata is always the freshly selected, locked-scope row.
@@ -286,16 +289,40 @@ impl PreparedCandidatePaths {
 fn candidate_roots(
     candidates: &[AnyRow],
     current_leaf: Option<&str>,
+    paths: &PrefixPaths,
 ) -> Result<BTreeMap<String, usize>, ConversationContentError> {
     let mut roots = BTreeMap::new();
+    let mut current_prefixes = HashSet::new();
     if let Some(leaf) = current_leaf {
         roots.insert(leaf.to_owned(), 0);
+        if candidates.len() > 1 {
+            // The fresh graph also contains other branches. Follow only the
+            // current leaf, bounding the walk until verify_batch checks edges.
+            let mut cursor = Some(leaf);
+            for _ in 0..paths.nodes.len() {
+                let Some(hash) = cursor else { break };
+                let Some(node) = paths.nodes.get(hash) else {
+                    break;
+                };
+                if (1..=MAX_CONVERSATION_FINGERPRINT_ATOMS as i64).contains(&node.depth) {
+                    current_prefixes.insert(hash);
+                }
+                cursor = node.parent.as_deref();
+            }
+        }
     }
     for row in candidates {
         let encoded: String = row.try_get("atom_hashes_json")?;
         let fingerprint = decode(&encoded)?;
         if let Some(head) = fingerprint.context_prefix_v1 {
+            // In the eligible fallback window a nonempty exact fingerprint
+            // prefix always ends selection (Retry/Continues, or same turn
+            // for a conflicting session). Keep that row for count validation.
+            let decisive = current_prefixes.contains(head.as_str());
             roots.insert(head, fingerprint.atom_count);
+            if decisive {
+                break;
+            }
         }
     }
     Ok(roots)
@@ -307,8 +334,8 @@ pub(crate) async fn load_candidate_paths(
     candidates: &[AnyRow],
     current_leaf: Option<&str>,
 ) -> Result<PrefixPaths, ConversationContentError> {
-    let roots = candidate_roots(candidates, current_leaf)?;
     let mut paths = PrefixPaths::default();
+    let roots = candidate_roots(candidates, current_leaf, &paths)?;
     load_missing_paths(transaction, tenant_id, &roots, &mut paths, false).await?;
     Ok(paths)
 }
