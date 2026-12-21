@@ -353,6 +353,8 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
         tracing::warn!(%request_id, stage = "upstream_response_body",
             supplier_reason = "server_is_overloaded", evidence_source = "error.code",
             outer_status = status_code, automatic_replay_authorized = false,
+            queued_billable = delivered_billable,
+            usage_observed = sse_summary.as_ref().is_some_and(|summary| summary.usage.is_some()),
             "supplier declared stream overload; delivery semantics unchanged");
     }
     let routing_session_id = conversation
