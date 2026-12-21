@@ -60,6 +60,48 @@ fn acknowledged_baseline_snapshot(
 }
 
 impl Database {
+    pub(crate) async fn history_native_heads(
+        &self,
+        identities: &[HistoryIdentity],
+    ) -> Result<Vec<crate::request_history::exact_native::NativeHead>, HistoryError> {
+        if identities.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values = Vec::with_capacity(identities.len());
+        let mut first_parameter = 1usize;
+        for pos in 0..identities.len() {
+            values.push(format!(
+                "({pos},CAST(${first_parameter} AS TEXT),CAST(${} AS TEXT),CAST(${} AS TEXT),CAST(${} AS BIGINT))",
+                first_parameter + 1,
+                first_parameter + 2,
+                first_parameter + 3,
+            ));
+            first_parameter += 4;
+        }
+        let sql = format!(
+            "WITH wanted(pos,request_id,tenant_id,key_id,created_at) AS (VALUES {}) SELECT i.head_revision,i.acknowledged_revision,i.acknowledged_hash FROM wanted w JOIN request_history_identities i ON i.request_id=w.request_id AND i.tenant_id=w.tenant_id AND i.key_id=w.key_id AND i.created_at=w.created_at AND i.source='native' ORDER BY w.pos",
+            values.join(",")
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for identity in identities {
+            query = query
+                .bind(identity.request_id.to_string())
+                .bind(identity.tenant_id.to_string())
+                .bind(identity.key_id.to_string())
+                .bind(identity.created_at);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut heads = Vec::with_capacity(rows.len());
+        for row in rows {
+            heads.push(crate::request_history::exact_native::NativeHead {
+                revision: row.try_get("head_revision")?,
+                acknowledged_revision: row.try_get("acknowledged_revision")?,
+                acknowledged_hash: row.try_get("acknowledged_hash")?,
+            });
+        }
+        Ok(heads)
+    }
+
     /// The source socket and BEGIN/SET are ready before taking the capture
     /// barrier. Its very first MVCC read occurs while that barrier is held.
     pub(crate) async fn history_begin_source_snapshot(

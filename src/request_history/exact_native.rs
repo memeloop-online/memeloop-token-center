@@ -1,8 +1,6 @@
 //! One already-journaled native head through ordinary delivery and readback.
 //! This never backfills, changes mode, allocates a revision or authorizes GC.
 
-use sqlx::Row;
-
 use super::{ClickHouse, ExactHistoryExport, HistoryError, HistoryIdentity, HistorySnapshot};
 use crate::db::Database;
 
@@ -59,9 +57,18 @@ pub(crate) async fn deliver_page(
     for chunk in scopes.chunks(16) {
         let identities: Vec<_> = chunk.iter().map(|scope| scope.identity.clone()).collect();
         let stored = reader.baseline_snapshots(&identities).await?;
-        for (scope, snapshot) in chunk.iter().zip(stored) {
+        if stored.len() != chunk.len() {
+            return Err(HistoryError::Mismatch);
+        }
+        let receipts = database.history_native_heads(&identities).await?;
+        if receipts.len() != chunk.len() {
+            return Err(HistoryError::Changed);
+        }
+        for ((scope, snapshot), receipt) in chunk.iter().zip(stored).zip(receipts) {
             let snapshot = snapshot.ok_or(HistoryError::Mismatch)?;
-            let receipt = head(database, &scope.identity).await?;
+            if receipt.revision <= 0 {
+                return Err(HistoryError::Changed);
+            }
             if !scope.matches(&snapshot)
                 || snapshot.statistics.is_none()
                 || receipt.revision != scope.revision
@@ -79,31 +86,24 @@ pub(crate) async fn deliver_page(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct NativeHead {
-    revision: i64,
-    acknowledged_revision: Option<i64>,
-    acknowledged_hash: Option<String>,
+pub(crate) struct NativeHead {
+    pub(crate) revision: i64,
+    pub(crate) acknowledged_revision: Option<i64>,
+    pub(crate) acknowledged_hash: Option<String>,
 }
 
 async fn head(database: &Database, identity: &HistoryIdentity) -> Result<NativeHead, HistoryError> {
-    let mut tx = database.begin_write_transaction().await?;
-    let row = sqlx::query("SELECT head_revision,acknowledged_revision,acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4")
-        .bind(identity.request_id.to_string())
-        .bind(identity.tenant_id.to_string())
-        .bind(identity.key_id.to_string())
-        .bind(identity.created_at)
-        .fetch_optional(&mut *tx).await?;
-    tx.rollback().await?;
-    let row = row.ok_or(HistoryError::Changed)?;
-    let revision: i64 = row.try_get("head_revision")?;
-    if revision <= 0 {
+    let mut heads = database
+        .history_native_heads(std::slice::from_ref(identity))
+        .await?;
+    if heads.len() != 1 {
         return Err(HistoryError::Changed);
     }
-    Ok(NativeHead {
-        revision,
-        acknowledged_revision: row.try_get("acknowledged_revision")?,
-        acknowledged_hash: row.try_get("acknowledged_hash")?,
-    })
+    let current = heads.pop().ok_or(HistoryError::Changed)?;
+    if current.revision <= 0 {
+        return Err(HistoryError::Changed);
+    }
+    Ok(current)
 }
 
 pub(super) async fn validate_prepared(
