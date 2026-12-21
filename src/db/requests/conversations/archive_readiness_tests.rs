@@ -6681,7 +6681,13 @@ async fn reviewed_nonlegacy_prefix_contract(url: String) {
         .await
         .unwrap();
     let value: Value = serde_json::from_str(&current).unwrap();
-    assert_eq!(value.as_object().unwrap().len(), 1);
+    let session = &value["request_only_session_v1"];
+    assert_eq!(session["leaf"].as_str(), full.leaf.as_deref());
+    assert_eq!(
+        session["prior_snapshot_sha256"].as_str(),
+        exact.semantic_snapshot_sha256.as_deref()
+    );
+    assert!(value.get("atom_hashes").is_none());
     assert_eq!(
         value["completed_snapshot_digest_v1"]
             .as_str()
