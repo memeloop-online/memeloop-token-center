@@ -643,7 +643,7 @@ async fn send_codex_attempt_once(
                     attempts: context.transport_policy.connect_attempts,
                     delay: context.transport_policy.connect_retry_delay,
                 };
-                turn.execute(handshake, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
+                let response = turn.execute(handshake, request, &route.route, transport_identity.client_instance_id, session, &route.forwarded_body)
                     .await.map_err(|code| {
                         let ambiguous = turn.send_failure(code);
                         let error = classify_websocket_send_failure(
@@ -660,7 +660,11 @@ async fn send_codex_attempt_once(
                             "WebSocket send failed"
                         );
                         error
-                    })?
+                    })?;
+                if response.status().is_success() {
+                    body_consumption.record_websocket_send(route.forwarded_body.len());
+                }
+                response
             } else {
                 client.execute(request).await.map_err(|error| {
                     http2_evidence.observe_error(&error, true);

@@ -404,8 +404,10 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
         let mut socket = tokio_tungstenite::accept_hdr_async(stream, CheckAccount(keys))
             .await
             .unwrap();
+        let mut sent = Vec::new();
         for index in 0..2 {
             let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            sent.push(frame.len() as i64);
             let request: Value = serde_json::from_str(&frame).unwrap();
             assert_eq!(request["model"], upstream_model);
             assert_eq!(request["type"], "response.create");
@@ -434,6 +436,7 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
                     .unwrap();
             }
         }
+        sent
     });
     let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
         crate::api::responses_ws::TestEndpoint(endpoint),
@@ -489,7 +492,7 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
         }
         frame["previous_response_id"] = format!("resp-{index}").into();
     }
-    peer.await.unwrap();
+    let mut sent = peer.await.unwrap();
     #[cfg(feature = "experimental-plugin-revisions")]
     assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 2);
     client.close(None).await.unwrap();
@@ -508,6 +511,7 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
     let value: Value = serde_json::from_str(&message).unwrap();
     assert_eq!(value["error"]["code"], "previous_response_not_found");
     wait_for_request_settlement(&fixture, 2).await;
+    fixture.state.routing_persistence.drain_for_test().await;
     let rows = fixture
         .state
         .db
@@ -515,10 +519,22 @@ async fn websocket_reuses_one_upstream_for_only_new_input_and_settles_each_turn(
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
+    let mut recorded = Vec::new();
     for row in rows {
         assert_eq!(row.status_code, Some(200));
         assert_eq!((row.input_tokens, row.output_tokens), (3, 7));
+        let attempts = fixture
+            .state
+            .db
+            .request_egress_attempts(row.request_id)
+            .await
+            .unwrap();
+        assert_eq!(attempts.len(), 1);
+        recorded.push(attempts[0].request_payload_bytes.unwrap());
     }
+    recorded.sort_unstable();
+    sent.sort_unstable();
+    assert_eq!(recorded, sent);
     gateway.abort();
 }
 

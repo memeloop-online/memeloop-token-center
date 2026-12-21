@@ -24,6 +24,11 @@ struct BodyPollState {
 }
 
 impl BodyConsumption {
+    // A WebSocket create goes directly to the socket, bypassing HTTP body polls.
+    pub(super) fn record_websocket_send(&self, bytes: usize) {
+        self.state.bytes.store(bytes as u64, Ordering::Relaxed);
+    }
+
     pub(in crate::api::proxy) fn attach(&self, request: &mut reqwest::Request) {
         self.wrap(request, None);
     }
