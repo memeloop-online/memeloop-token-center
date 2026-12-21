@@ -257,6 +257,7 @@
                   "properties": {
                     "operation": { "const": "omit_response_options" },
                     "omit_reasoning_content": { "type": "boolean" },
+                    "omit_indexed_reasoning_refs": { "type": "boolean" },
                     "fields": { "type": "array", "minItems": 1, "uniqueItems": true,
                       "items": { "enum": ["temperature", "top_p", "truncation", "context_management", "generate", "prompt_cache_retention", "prompt_cache_options", "stream_options"] }
                     }
@@ -291,6 +292,7 @@
                 "protocol": { "const": "responses-v2" },
                 "beta": { "type": "string", "pattern": "^responses_websockets=[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
                 "continuation_missing_code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+                "max_connection_age_seconds": { "type": "integer", "minimum": 1 },
                 "control": {
                   "type": "object",
                   "additionalProperties": false,

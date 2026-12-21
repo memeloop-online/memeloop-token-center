@@ -5,6 +5,98 @@ use crate::db::requests::conversations::{
 };
 
 #[tokio::test]
+async fn sqlite_applied_receipt_replaces_expired_owner_before_identity_replay() {
+    expired_owner_replay(Fixture::sqlite().await).await;
+}
+
+#[tokio::test]
+async fn postgres_applied_receipt_replaces_expired_owner_before_identity_replay() {
+    if let Some(fixture) = Fixture::postgres().await {
+        expired_owner_replay(fixture).await;
+    }
+}
+
+async fn expired_owner_replay(fixture: Fixture) {
+    let db = &fixture.database;
+    let request = fixture.claim.request_id;
+    let receipt = Uuid::now_v7();
+    let mut terminal = fixture.operational(200);
+    terminal.error_code = None;
+    terminal.terminal_cause = None;
+    sqlx::query("UPDATE request_records SET proxy_owner_expires_at=0 WHERE id=$1")
+        .bind(request.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(db.close_expired_proxy_owners(1).await.unwrap(), 1);
+    assert!(matches!(
+        fixture.record(receipt, &terminal).await,
+        Err(AppError::NotFound)
+    ));
+    fixture.finish(receipt).await.unwrap();
+    let project = async || {
+        let owner = Uuid::now_v7();
+        assert_eq!(
+            db.claim_terminal_stats_write_tasks(owner, 1).await.unwrap(),
+            vec![request]
+        );
+        assert!(
+            db.write_claimed_terminal_stats_task(owner, request)
+                .await
+                .unwrap()
+        );
+    };
+    project().await;
+    let previous: (i64, String) = sqlx::query_as(
+        "SELECT t.status_code,f.error_code FROM terminal_projection_outbox t
+         JOIN request_stats_facts f ON f.request_id=t.request_id
+         WHERE t.request_id=$1 AND t.projected_at IS NOT NULL",
+    )
+    .bind(request.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(previous, (502, "gateway_owner_lost".into()));
+    assert!(fixture.record(Uuid::now_v7(), &terminal).await.is_err());
+    fixture.record(receipt, &terminal).await.unwrap();
+    project().await;
+    let hints = ConversationHints {
+        session_id: Some("late-session".into()),
+        ..Default::default()
+    };
+    let input = ProxyConversationInput {
+        key: &fixture.key,
+        request_json: &serde_json::json!({}),
+        hints: &hints,
+        client_name: None,
+        upstream_response_id: None,
+    };
+    for _ in 0..2 {
+        fixture.record(receipt, &terminal).await.unwrap();
+        db.enqueue_operational_conversation_archive(&fixture.claim, receipt, &input)
+            .await
+            .unwrap();
+    }
+    db.update_declared_conversation_identities(None, 1)
+        .await
+        .unwrap();
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), (SELECT COUNT(*) FROM ledger_entries WHERE source=$2)
+         FROM pending_proxy_settlements p JOIN proxy_operational_terminals o ON o.request_id=p.request_id
+         JOIN terminal_projection_outbox t ON t.request_id=p.request_id
+         JOIN request_stats_facts f ON f.request_id=p.request_id
+         JOIN request_records r ON r.id=p.request_id AND r.created_at=t.created_at
+         JOIN conversation_observations a ON a.request_id=r.id AND a.cluster_id=r.conversation_cluster_id
+         WHERE p.request_id=$1 AND p.receipt_id=o.receipt_id AND o.status_code=200
+           AND t.status_code=200 AND t.projected_at IS NOT NULL AND f.status_class='success'
+           AND f.input_tokens=5 AND f.output_tokens=7 AND a.explicit_session_id='late-session'",
+    ).bind(request.to_string()).bind(fixture.claim.reservation_id.to_string())
+    .fetch_one(&db.pool).await.unwrap();
+    assert_eq!(counts, (1, 1));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn sqlite_unknown_finance_allows_operational_conversation_archive() {
     contract(Fixture::sqlite().await).await;
     enqueue_contract(Fixture::sqlite().await).await;
