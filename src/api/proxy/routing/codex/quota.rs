@@ -5,7 +5,7 @@ use crate::{
     db::{SupplierQuotaEvidence, UpstreamFailureKind},
     plugin::provider_forward::{ConcurrencyRefusalMatcher, SupplierErrorEvidence},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 
 const MAX_BODY: usize = 64 * 1024;
 const MAX_CHUNKS: usize = 256;
@@ -269,20 +269,31 @@ pub(super) async fn inspect_stream(
     let mut prefix = Vec::new();
     let mut inspected = 0_usize;
     let mut preexecution_replay = false;
+    let mut capacity_prefix = None;
     let rejection = 'read: loop {
         if prefix.len() >= MAX_CHUNKS {
             break None;
         }
-        if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
+        if capacity_prefix.is_none() && !prefix.is_empty() && prefix.len().is_multiple_of(16) {
             tokio::task::yield_now().await;
         }
-        let next = match downstream {
-            Some(sender) => tokio::select! {
-                biased;
-                _ = sender.closed() => break None,
-                next = parts.stream.next() => next,
-            },
-            None => parts.stream.next().await,
+        let next = if capacity_prefix.is_some() {
+            if downstream.is_some_and(|sender| sender.is_closed()) {
+                break None;
+            }
+            match parts.stream.next().now_or_never() {
+                Some(next) => next,
+                None => break None,
+            }
+        } else {
+            match downstream {
+                Some(sender) => tokio::select! {
+                    biased;
+                    _ = sender.closed() => break None,
+                    next = parts.stream.next() => next,
+                },
+                None => parts.stream.next().await,
+            }
         };
         let Some(chunk) = next else {
             break None;
@@ -309,7 +320,8 @@ pub(super) async fn inspect_stream(
             break None;
         }
         let one_complete_event = batch.events.len() == 1 && framer.is_complete();
-        if let Some(event) = batch.events.into_iter().next() {
+        let mut events = batch.events.into_iter().peekable();
+        while let Some(event) = events.next() {
             let Ok((name, data)) = crate::api::sse::parse_sse_event(&event) else {
                 break 'read None;
             };
@@ -334,6 +346,23 @@ pub(super) async fn inspect_stream(
             {
                 break 'read None;
             }
+            if let Some(event_name @ ("response.created" | "response.in_progress")) = event_name {
+                let Some(prefix) =
+                    strict_capacity_metadata(event_name, &value, capacity_prefix.as_ref())
+                else {
+                    break 'read None;
+                };
+                capacity_prefix = Some(prefix);
+                continue;
+            }
+            if capacity_prefix.is_some() && event_name != Some("response.failed") {
+                break 'read None;
+            }
+            let rejection_complete = if capacity_prefix.is_some() {
+                events.peek().is_none() && framer.is_complete()
+            } else {
+                one_complete_event
+            };
             match event_name {
                 Some("error" | "response.failed" | "response.error") | None => {
                     let error = if event_name.is_some_and(|name| name.starts_with("response.")) {
@@ -343,19 +372,43 @@ pub(super) async fn inspect_stream(
                             .get("error")
                             .or_else(|| (event_name == Some("error")).then_some(&value))
                     };
-                    let evidence = error
-                        .filter(|error| error.is_object())
-                        .and_then(|error| stream_quota_evidence(&parts.headers, error));
+                    let evidence = if capacity_prefix.is_none() {
+                        error
+                            .filter(|error| error.is_object())
+                            .and_then(|error| stream_quota_evidence(&parts.headers, error))
+                    } else {
+                        None
+                    };
                     // Both retry paths must prove that a tool event cannot follow.
                     // A chunked response can deliver EOF on a later transport poll.
-                    let rejected_before_execution = one_complete_event
+                    let rejected_before_execution = rejection_complete
                         && if evidence.is_some() {
                             quota_only_event(event_name, &value, error)
                         } else {
-                            strict_capacity_event(event_name, &value, error, policy)
+                            strict_capacity_event(
+                                event_name,
+                                &value,
+                                error,
+                                policy,
+                                capacity_prefix.as_ref(),
+                            )
                         }
                         && match parts.content_length {
                             Some(length) => length == inspected as u64,
+                            None if capacity_prefix.is_some() => {
+                                !downstream.is_some_and(|sender| sender.is_closed())
+                                    && match parts.stream.next().now_or_never() {
+                                        Some(None) => {
+                                            parts.stream = Box::pin(stream::empty());
+                                            true
+                                        }
+                                        Some(Some(chunk)) => {
+                                            prefix.push(chunk);
+                                            false
+                                        }
+                                        None => false,
+                                    }
+                            }
                             None => {
                                 let tail = tokio::time::timeout(
                                     upstream_error::MAX_ERROR_WAIT,
@@ -453,22 +506,43 @@ fn strict_capacity_event(
     value: &Value,
     error: Option<&Value>,
     policy: RetryPolicy<'_>,
+    prefix: Option<&CapacityPrefix>,
 ) -> bool {
     let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
         return false;
     };
-    if !capacity_error(error, policy) {
+    let (event_index, response_id) = prefix.map_or((0, None), |prefix| {
+        (
+            u64::from(prefix.in_progress) + 1,
+            Some(prefix.response_id.as_str()),
+        )
+    });
+    let sequence_number = match prefix {
+        None => valid_capacity_sequence_number(root, None),
+        Some(prefix) if prefix.sequenced => valid_capacity_sequence_number(root, Some(event_index)),
+        Some(_) => root.get("sequence_number").is_none(),
+    };
+    if !capacity_error(error, policy)
+        || !sequence_number
+        || response_id.is_some_and(|id| {
+            value.pointer("/response/id").and_then(Value::as_str) != Some(id)
+                || !value
+                    .pointer("/response/output")
+                    .is_some_and(|field| field.as_array().is_some_and(Vec::is_empty))
+        })
+    {
         return false;
     }
-    // The caller has already checked event/payload agreement and response ID.
+    // The caller has already checked event/payload agreement.
     root.iter().all(|(key, field)| match key.as_str() {
         "type" => field.as_str() == event,
-        "sequence_number" => field.as_u64() == Some(0),
+        "sequence_number" => true,
         "error" => matches!(event, Some("error") | None),
         "response" if matches!(event, Some("response.failed" | "response.error")) => {
             field.as_object().is_some_and(|response| {
                 response.iter().all(|(key, field)| match key.as_str() {
-                    "id" | "error" => true,
+                    "id" => response_id.is_none_or(|id| field.as_str() == Some(id)),
+                    "error" => true,
                     "object" => field.as_str() == Some("response"),
                     "status" => field.as_str() == Some("failed"),
                     "usage" => field.is_null(),
@@ -478,6 +552,81 @@ fn strict_capacity_event(
             })
         }
         _ => event == Some("error") && !root.contains_key("error"),
+    })
+}
+
+struct CapacityPrefix {
+    response_id: String,
+    sequenced: bool,
+    in_progress: bool,
+}
+
+fn valid_capacity_sequence_number(
+    root: &serde_json::Map<String, Value>,
+    expected: Option<u64>,
+) -> bool {
+    match root.get("sequence_number") {
+        None => expected.is_none(),
+        Some(field) => field.as_u64() == Some(expected.unwrap_or(0)),
+    }
+}
+
+fn strict_capacity_metadata(
+    event: &str,
+    value: &Value,
+    existing: Option<&CapacityPrefix>,
+) -> Option<CapacityPrefix> {
+    let root = value.as_object()?;
+    let response = root.get("response")?.as_object()?;
+    let response_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let in_progress = match (event, existing) {
+        ("response.created", None) => false,
+        ("response.in_progress", Some(prefix))
+            if !prefix.in_progress && prefix.response_id == response_id =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    let sequenced = existing.map_or_else(
+        || root.contains_key("sequence_number"),
+        |prefix| prefix.sequenced,
+    );
+    let sequence_number = match existing {
+        None => valid_capacity_sequence_number(root, sequenced.then_some(0)),
+        Some(prefix) if prefix.sequenced => {
+            valid_capacity_sequence_number(root, Some(u64::from(in_progress)))
+        }
+        Some(_) => root.get("sequence_number").is_none(),
+    };
+    let strict_fields = root
+        .keys()
+        .all(|key| matches!(key.as_str(), "type" | "sequence_number" | "response"))
+        && root.get("type").and_then(Value::as_str) == Some(event)
+        && response.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "id" | "object" | "status" | "output" | "usage" | "error"
+            )
+        })
+        && response
+            .get("object")
+            .is_none_or(|field| field.as_str() == Some("response"))
+        && response
+            .get("status")
+            .is_none_or(|field| field.as_str() == Some("in_progress"))
+        && response
+            .get("output")
+            .is_some_and(|field| field.as_array().is_some_and(Vec::is_empty))
+        && response.get("usage").is_none_or(Value::is_null)
+        && response.get("error").is_none_or(Value::is_null);
+    (strict_fields && sequence_number).then(|| CapacityPrefix {
+        response_id: response_id.to_owned(),
+        sequenced,
+        in_progress,
     })
 }
 
@@ -1270,6 +1419,15 @@ mod tests {
     async fn capacity_replay_is_not_quota_and_stops_on_execution_or_conflicting_evidence() {
         let failure = json!({"type":"response.failed","response":{"id":"resp-1","object":"response","status":"failed","error":{"code":"server_is_overloaded","message":"at capacity"}}});
         let event = |value: &Value| format!("data: {value}\n\n");
+        let created = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+        let ordered = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\n";
+        let sequenced = "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":1,\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\n";
+        let sequence_gap = "data: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":2,\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\n";
+        let duplicate = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\n";
+        let created_tool = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\",\"output\":[]}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n";
+        let invalid_usage = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\",\"output\":[],\"usage\":{\"input_tokens\":1}}}\n\n";
+        let invalid_field = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-1\",\"output\":[],\"accepted\":true}}\n\n";
+        let late = event(&json!({"type":"response.output_text.delta","delta":"late"}));
         for (prefix, field, value, replay) in [
             ("", "usage", Value::Null, true),
             ("", "usage", json!({"input_tokens": 1}), false),
@@ -1307,33 +1465,85 @@ mod tests {
                 Value::Null,
                 false,
             ),
+            (created, "output", json!([]), true),
+            (ordered, "output", json!([]), true),
+            (sequenced, "sequence_number", json!(2), true),
+            (sequenced, "sequence_number", json!(3), false),
+            (sequence_gap, "output", json!([]), false),
+            (duplicate, "output", json!([]), false),
+            (created_tool, "output", json!([]), false),
+            (invalid_usage, "output", json!([]), false),
+            (invalid_field, "output", json!([]), false),
+            (created, "id", json!("resp-2"), false),
+            (created, "output", json!([{"type":"function_call"}]), false),
+            (created, "tail", json!(late), false),
+            (created, "tail", json!("data:"), false),
         ] {
             let mut failure = failure.clone();
-            failure["response"][field] = value;
-            let body = Bytes::from(format!("{prefix}{}", event(&failure)));
+            if !prefix.is_empty() && field != "output" {
+                failure["response"]["output"] = json!([]);
+            }
+            let suffix = if field == "tail" {
+                value.as_str().unwrap_or_default()
+            } else if field == "sequence_number" {
+                failure["sequence_number"] = value;
+                ""
+            } else {
+                failure["response"][field] = value;
+                ""
+            };
+            let body = Bytes::from(format!("{prefix}{}{suffix}", event(&failure)));
+            let split_at = if prefix.is_empty() { 3 } else { prefix.len() };
+            let split_chunks = vec![Ok(body.slice(..split_at)), Ok(body.slice(split_at..))];
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/event-stream"),
             );
-            let response = UpstreamResponse::for_test(
-                headers,
-                http::Version::HTTP_2,
-                vec![Ok(body.slice(..3)), Ok(body.slice(3..))],
-            );
-            let (original, quota, can_replay) = classify_stream_quota_with_replay(
-                response,
-                crate::provider::SseFramingLimits::default(),
-                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
-            )
-            .await;
-            assert!(quota.is_none());
-            assert_eq!(can_replay, replay, "{body:?}");
-            assert_eq!(
-                original.bytes_stream().collect::<Vec<_>>().await,
-                [Ok(body.slice(..3)), Ok(body.slice(3..))]
-            );
+            for chunks in [vec![Ok(body.clone())], split_chunks] {
+                let response = UpstreamResponse::for_test(
+                    headers.clone(),
+                    http::Version::HTTP_2,
+                    chunks.clone(),
+                );
+                let (original, quota, can_replay) = classify_stream_quota_with_replay(
+                    response,
+                    crate::provider::SseFramingLimits::default(),
+                    &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+                )
+                .await;
+                assert!(quota.is_none());
+                assert_eq!(can_replay, replay, "{body:?}");
+                assert_eq!(original.bytes_stream().collect::<Vec<_>>().await, chunks);
+            }
         }
+
+        let created = Bytes::from(created);
+        let response = UpstreamResponse::Prefetched {
+            status: StatusCode::OK,
+            headers: HeaderMap::from_iter([(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            )]),
+            version: http::Version::HTTP_2,
+            content_length: None,
+            stream: Box::pin(
+                stream::iter([Ok::<_, std::io::Error>(created.clone())]).chain(stream::pending()),
+            ),
+        };
+        let inspect = classify_stream_quota_with_replay(
+            response,
+            crate::provider::SseFramingLimits::default(),
+            &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+        );
+        tokio::pin!(inspect);
+        assert!(futures_util::poll!(&mut inspect).is_ready());
+        let (original, quota, can_replay) = inspect.await;
+        assert!(quota.is_none());
+        assert!(!can_replay);
+        let mut raw = original.bytes_stream();
+        assert_eq!(raw.next().await, Some(Ok(created)));
+        assert!(futures_util::poll!(raw.next()).is_pending());
     }
 
     #[tokio::test]
