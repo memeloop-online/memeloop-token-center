@@ -109,7 +109,7 @@ test('both web checks reuse only the locked Playwright Chromium installation on 
   assert.equal(install?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))");
   assert.equal(install?.['continue-on-error'], undefined);
   assert.equal(restore?.if, "runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'");
-  assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true'`);
+  assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'`);
   for (const [step, operation] of [[restore, 'restore'], [save, 'save']] as const) {
     assert.equal(step?.uses, `actions/cache/${operation}@0057852bfaa89a56745cba8c7296529d2fc39830`);
     assert.equal(step?.['continue-on-error'], true);
@@ -634,7 +634,7 @@ test('release contains only runtime images and no retired migration delivery sur
     'type=gha,scope=plugin-installer',
     'type=gha,scope=service-release-input',
   ]);
-  assert.equal(cachedPluginBuild?.with?.['cache-to'], 'type=gha,mode=max,scope=plugin-installer');
+  assert.equal(cachedPluginBuild?.with?.['cache-to'], "${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max,scope=plugin-installer' || '' }}");
   assert.equal(cachedPluginBuild?.with?.load, true);
   for (const line of workflow.split('\n').filter((line) => /cargo (?:build|clippy|test|run|tree)(?:\s|$)/.test(line))) assert.ok(line.includes('--locked'), `Cargo command lacks --locked: ${line}`);
   run(process.execPath, ['web/scripts/verify-github-workflow-policy.mjs', '.github/workflows/ci.yml', repository]);

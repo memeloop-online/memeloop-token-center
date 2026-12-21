@@ -137,6 +137,7 @@ jobs:
             /scripts/ci/github-release-notes.ts
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
+            /.github/actions/rust-cache/
       - name: Fetch the exact pre-push commit if missing
         if: runner.environment == 'self-hosted' && github.event_name == 'push'
         env:
@@ -366,6 +367,11 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     defaults:
       run:
         working-directory: web
@@ -399,13 +405,11 @@ jobs:
         if: needs.memory-binary.outputs.memory != 'true' && runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
       - run: npm ci --no-audit
-      - run: npm run typecheck
       - run: npm run build
+      - run: npm run typecheck:e2e
       - name: Retain built browser app for read-only UI acceptance
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
@@ -433,7 +437,7 @@ jobs:
 
   web-browser:
     needs: changes
-    if: needs.changes.outputs.web == 'true' && needs.changes.outputs.browser_contracts == 'true'
+    if: needs.changes.outputs.browser_contracts == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
@@ -519,7 +523,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
       - name: Install PostgreSQL and SQLite migration clients
@@ -556,8 +560,8 @@ jobs:
           cargo test --locked --offline --manifest-path "$duration_manifest"
           manifest="$RUNNER_TEMP/object-store-vectors/object_store/Cargo.toml"
           cargo generate-lockfile --manifest-path "$manifest"
-          cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::test_sign_with_
-          cargo test --locked --manifest-path "$manifest" --features aws --lib aws::credential::tests::signed_get_url
+          cargo test --locked --manifest-path "$manifest" --features aws --lib -- \
+            aws::credential::tests::test_sign_with_ aws::credential::tests::signed_get_url
       - name: Verify request history capture, replay, migration and isolated ClickHouse reads
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
@@ -625,16 +629,25 @@ jobs:
         run: cargo test --locked --no-default-features --lib api::proxy::routing::codex::send_diagnostics::tests::typed_h2_before_headers_and_body_share_immutable_attempt_without_replay_or_secrets -- --exact --nocapture
       - name: Run documentation tests
         run: cargo test --locked --all-features --doc
-      - name: Buffered delivery must precede PostgreSQL semantic content storage
-        env:
-          MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
-        run: cargo test --locked --all-features --lib -- --ignored --exact api::proxy::tests::persistence_isolation::buffered_semantic_isolation::postgres_buffered_delivery_does_not_wait_for_semantic_content_locks
-      - name: Recover owned semantic payload after PostgreSQL source deletion and failed ACK
+      - name: Verify existing-session activation through exact PostgreSQL HTTP
+        if: github.event_name == 'pull_request'
         env:
           MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
         run: |
-          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance
-          cargo test --locked --all-features --lib -- --ignored --exact db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback
+          set -o pipefail
+          cargo test --locked --all-features --lib api::semantic_session_view::http_contract::postgres_existing_session_activation_keeps_exact_http_scope -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/existing-session-http.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/existing-session-http.log"
+      - name: Verify buffered delivery, semantic payload recovery and retry on PostgreSQL
+        env:
+          MTC_TEST_POSTGRES_URL: postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test
+        run: |
+          set -o pipefail
+          cargo test --locked --all-features --lib -- --ignored --exact --test-threads=1 \
+            api::proxy::tests::persistence_isolation::buffered_semantic_isolation::postgres_buffered_delivery_does_not_wait_for_semantic_content_locks \
+            db::tests::terminal_stats_write::semantic_isolation::postgres_semantic_payload_recovers_without_source_or_duplicate_finance \
+            db::tests::terminal_stats_write::semantic_retry::postgres_semantic_archive_retries_only_confirmed_statement_rollback \
+            2>&1 | tee "$RUNNER_TEMP/semantic-postgres.log"
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/semantic-postgres.log"
 
   signed-host-contracts:
     needs: [changes, memory-binary]
@@ -684,9 +697,7 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
+      - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
@@ -871,9 +882,9 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
+          save-if: ${{ github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && startsWith(matrix.name, 'suite') && matrix.name != 'suite-2' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -1005,6 +1016,11 @@ jobs:
     needs: [changes, memory-binary]
     if: needs.changes.outputs.migration == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     services:
       postgres:
         image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
@@ -1047,10 +1063,8 @@ jobs:
         if: needs.memory-binary.outputs.memory != 'true' && runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
@@ -1965,13 +1979,11 @@ jobs:
           name: cnpg-restore-preparation
           path: ${{ runner.temp }}/cnpg-restore-preparation
           if-no-files-found: error
-      - name: Validate release workflow and Docker build contracts
-        run: node --test tests/ops/release-packaging-contract.test.ts
       - name: Validate fail-closed BuildKit attestation verification
         run: node --test tests/ops/buildkit-attestation-contract.test.ts
       - name: Validate immutable two-image GHCR release evidence
         run: node --test tests/ops/ghcr-release-contract.test.ts
-      - name: Validate GitHub release contracts
+      - name: Validate release workflow, Docker build and GitHub release contracts
         run: node scripts/ci/run-release-source-contracts.ts
       - name: Validate exact-revision memory binary reuse
         run: node --test tests/ops/memory-binary-contract.test.ts
@@ -1991,7 +2003,7 @@ jobs:
           cache-from: |
             type=gha,scope=plugin-installer
             type=gha,scope=service-release-input
-          cache-to: type=gha,mode=max,scope=plugin-installer
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max,scope=plugin-installer' || '' }}
       - name: Build and exercise the hardened plugin installer image
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         env:

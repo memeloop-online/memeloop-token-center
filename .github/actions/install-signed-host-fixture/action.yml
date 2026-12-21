@@ -25,7 +25,9 @@ runs:
         proxy=()
         if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
           proxy=(--egress-proxy "http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}")
-          installer=(env HOME="$(mktemp -d "$RUNNER_TEMP/fixture-home.XXXXXXXX")" "${MTC_FIXTURE_BIN:?}")
+          # Reuse cosign's trust metadata across the four fixtures in this job.
+          mkdir -p "$RUNNER_TEMP/fixture-home"
+          installer=(env HOME="$RUNNER_TEMP/fixture-home" "${MTC_FIXTURE_BIN:?}")
         else
           installer=(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges
             --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
@@ -49,8 +51,11 @@ runs:
             exit 0
           fi
           if [[ "$attempt" -eq 2 ]] ||
-             ! jq -e -R 'fromjson? == {"category":"registry","mtc_plugin_install":1,"stage":"install"}' "$log" >/dev/null; then
+             ! jq -e -Rs 'split("\n") | any(.[]; fromjson? |
+               .mtc_plugin_install == 1 and .stage == "install" and
+               (.category == "registry" or (.category == "signature" and
+                .cosign_operation == "verify" and .exit_code == 10 and .stderr_class == "unclassified")))' "$log" >/dev/null; then
             exit "$status"
           fi
-          echo '::warning::Registry download failed while installing the signed fixture; retrying once with the original command'
+          echo '::warning::Retrying signed fixture installation once with the same digest and signature verification'
         done

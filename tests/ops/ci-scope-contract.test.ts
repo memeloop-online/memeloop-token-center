@@ -384,8 +384,8 @@ test('browser scope controls only presentation contracts and their reports', () 
   const web = workflow.slice(workflow.indexOf('\n  web-e2e:'), workflow.indexOf('\n  rust:'));
   assert.match(web, /if: needs\.changes\.outputs\.web == 'true'/);
   assert.doesNotMatch(web, /--test-shard=/);
-  assert.match(web, /if: needs\.changes\.outputs\.web == 'true' && needs\.changes\.outputs\.browser_contracts == 'true'/);
-  assert.match(web, /run: npm run typecheck/);
+  assert.match(web, /if: needs\.changes\.outputs\.browser_contracts == 'true'/);
+  assert.match(web, /run: npm run typecheck:e2e/);
   assert.match(web, /run: npm run build/);
   assert.match(web, /run: npm run test:e2e/);
 });

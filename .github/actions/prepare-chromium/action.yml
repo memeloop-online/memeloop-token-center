@@ -27,7 +27,7 @@ runs:
       run: import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))
 
     - name: Save the completed installation before running tests
-      if: runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false' && steps.restore.outputs.cache-hit != 'true'
+      if: runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
       continue-on-error: true
       uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
