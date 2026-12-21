@@ -5464,6 +5464,60 @@ async fn exact_secondary_claim_contract(url: String) {
             .unwrap()
     );
     exact.created_at -= 1;
+    for snapshot in [None, Some("")] {
+        sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1,semantic_payload_snapshot_json='{}' WHERE request_id=$2")
+            .bind(snapshot)
+            .bind(&id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        exact.semantic_snapshot_sha256 = format!(
+            "{:x}",
+            Sha256::digest(snapshot.unwrap_or_default().as_bytes())
+        );
+        assert!(
+            !db.claim_exact_secondary_session_body(&exact, Uuid::now_v7())
+                .await
+                .unwrap(),
+            "NULL or empty snapshots must be rejected: {snapshot:?}"
+        );
+    }
+    sqlx::query("UPDATE conversation_projection_outbox SET semantic_snapshot_json=$1,semantic_payload_snapshot_json=NULL WHERE request_id=$2")
+        .bind(snapshot)
+        .bind(&id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    exact.semantic_snapshot_sha256 = format!("{:x}", Sha256::digest(snapshot.as_bytes()));
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let reviewed = super::ReviewedTerminalBody {
+            tenant_id: exact.tenant_id,
+            key_id: exact.key_id,
+            request_id: exact.request_id,
+            created_at: exact.created_at,
+            expected_terminal_lease_owner: None,
+            expected_terminal_lease_expires_at: None,
+            semantic_snapshot_sha256: &exact.semantic_snapshot_sha256,
+            request_locator: &exact.request.object_locator,
+            response_locator: Some(&exact.response.object_locator),
+        };
+        let mut transaction = db.begin_write_transaction().await.unwrap();
+        sqlx::query("SET LOCAL statement_timeout='7s'")
+            .execute(&mut *transaction)
+            .await
+            .unwrap();
+        assert!(
+            db.lock_reviewed_terminal_body(&mut transaction, reviewed, unix_millis())
+                .await
+                .unwrap()
+        );
+        let statement_timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+            .fetch_one(&mut *transaction)
+            .await
+            .unwrap();
+        assert_eq!(statement_timeout, "7s");
+        transaction.rollback().await.unwrap();
+    }
     let owner = Uuid::now_v7();
     let contender = Uuid::now_v7();
     let (first, second) = tokio::join!(
