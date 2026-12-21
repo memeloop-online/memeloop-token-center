@@ -556,21 +556,31 @@ async fn export_ordered(
             .map_err(|error| failure("capture_materialize", error))?
     } else {
         let mut page = Vec::with_capacity(scopes.len());
-        for scope in scopes {
-            let rows = database
-                .history_pending_scoped(1, ceiling, Some(scope))
-                .await
-                .map_err(|error| failure("capture_materialize", error))?;
-            if rows.iter().any(|row| !scope.matches(row)) {
-                return Err(failure("scope", HistoryError::Mismatch));
+        let mut native = Vec::new();
+        // Multi-request pages have distinct native request IDs. Finish each
+        // window before checking receipts so no future holds a pool slot.
+        for window in scopes.chunks(database.exact_history_window()) {
+            let reads = window
+                .iter()
+                .map(|scope| database.history_pending_scoped(1, ceiling, Some(scope)));
+            let prepared = futures_util::future::join_all(reads).await;
+            for (scope, rows) in window.iter().zip(prepared) {
+                let rows = rows.map_err(|error| failure("capture_materialize", error))?;
+                if rows.iter().any(|row| !scope.matches(row)) {
+                    return Err(failure("scope", HistoryError::Mismatch));
+                }
+                if scope.identity.source == "native" {
+                    if rows.iter().any(|row| row.statistics.is_none()) {
+                        return Err(failure("scope", HistoryError::Changed));
+                    }
+                    native.push((scope, !rows.is_empty()));
+                }
+                page.extend(rows);
             }
-            if scope.identity.source == "native" {
-                super::exact_native::validate_prepared(database, scope, rows.first())
-                    .await
-                    .map_err(|error| failure("scope", error))?;
-            }
-            page.extend(rows);
         }
+        super::exact_native::validate_prepared(database, &native)
+            .await
+            .map_err(|error| failure("scope", error))?;
         page
     };
     let build_envelope_ms = phase.elapsed().as_millis() as u64;

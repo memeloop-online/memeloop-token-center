@@ -908,6 +908,15 @@ pub(super) fn decode_captured_envelope(
 }
 
 impl Database {
+    pub(crate) fn exact_history_window(&self) -> usize {
+        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            PREPARATION_WINDOW_SIZE
+        } else {
+            // Preparing a missing snapshot can take SQLite's writer slot.
+            1
+        }
+    }
+
     pub(crate) async fn history_native_business_originals(
         &self,
         identity: &crate::request_history::HistoryIdentity,

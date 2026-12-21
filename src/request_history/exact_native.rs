@@ -1,10 +1,10 @@
 //! One already-journaled native head through ordinary delivery and readback.
 //! This never backfills, changes mode, allocates a revision or authorizes GC.
 
-use sqlx::Row;
-
 use super::{ClickHouse, ExactHistoryExport, HistoryError, HistoryIdentity, HistorySnapshot};
 use crate::db::Database;
+
+const RECEIPT_BATCH: usize = 16;
 
 pub(crate) fn parse_page(
     input: impl std::io::Read,
@@ -56,12 +56,15 @@ pub(crate) async fn deliver_page(
     })?;
     // Replays may have no pending rows. Count only durable receipts that
     // independently match the exact FINAL snapshot, including its statistics.
-    for chunk in scopes.chunks(16) {
+    for chunk in scopes.chunks(RECEIPT_BATCH) {
         let identities: Vec<_> = chunk.iter().map(|scope| scope.identity.clone()).collect();
         let stored = reader.baseline_snapshots(&identities).await?;
-        for (scope, snapshot) in chunk.iter().zip(stored) {
+        if stored.len() != chunk.len() {
+            return Err(HistoryError::Mismatch);
+        }
+        let receipts = database.history_native_heads(&identities).await?;
+        for ((scope, snapshot), receipt) in chunk.iter().zip(stored).zip(receipts) {
             let snapshot = snapshot.ok_or(HistoryError::Mismatch)?;
-            let receipt = head(database, &scope.identity).await?;
             if !scope.matches(&snapshot)
                 || snapshot.statistics.is_none()
                 || receipt.revision != scope.revision
@@ -79,48 +82,36 @@ pub(crate) async fn deliver_page(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct NativeHead {
-    revision: i64,
-    acknowledged_revision: Option<i64>,
-    acknowledged_hash: Option<String>,
+pub(crate) struct NativeHead {
+    pub(crate) revision: i64,
+    pub(crate) acknowledged_revision: Option<i64>,
+    pub(crate) acknowledged_hash: Option<String>,
 }
 
 async fn head(database: &Database, identity: &HistoryIdentity) -> Result<NativeHead, HistoryError> {
-    let mut tx = database.begin_write_transaction().await?;
-    let row = sqlx::query("SELECT head_revision,acknowledged_revision,acknowledged_hash FROM request_history_identities WHERE source='native' AND request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4")
-        .bind(identity.request_id.to_string())
-        .bind(identity.tenant_id.to_string())
-        .bind(identity.key_id.to_string())
-        .bind(identity.created_at)
-        .fetch_optional(&mut *tx).await?;
-    tx.rollback().await?;
-    let row = row.ok_or(HistoryError::Changed)?;
-    let revision: i64 = row.try_get("head_revision")?;
-    if revision <= 0 {
-        return Err(HistoryError::Changed);
-    }
-    Ok(NativeHead {
-        revision,
-        acknowledged_revision: row.try_get("acknowledged_revision")?,
-        acknowledged_hash: row.try_get("acknowledged_hash")?,
-    })
+    database
+        .history_native_heads(std::slice::from_ref(identity))
+        .await?
+        .pop()
+        .ok_or(HistoryError::Changed)
 }
 
 pub(super) async fn validate_prepared(
     database: &Database,
-    scope: &ExactHistoryExport,
-    prepared: Option<&HistorySnapshot>,
+    native: &[(&ExactHistoryExport, bool)],
 ) -> Result<(), HistoryError> {
-    let current = head(database, &scope.identity).await?;
-    if current.revision != scope.revision
-        || match prepared {
-            Some(row) => {
-                row.statistics.is_none() || current.acknowledged_revision == Some(scope.revision)
+    for chunk in native.chunks(RECEIPT_BATCH) {
+        let identities: Vec<_> = chunk
+            .iter()
+            .map(|(scope, _)| scope.identity.clone())
+            .collect();
+        let heads = database.history_native_heads(&identities).await?;
+        for (&(scope, pending), current) in chunk.iter().zip(heads) {
+            let acknowledged = current.acknowledged_revision == Some(scope.revision);
+            if current.revision != scope.revision || pending == acknowledged {
+                return Err(HistoryError::Changed);
             }
-            None => current.acknowledged_revision != Some(scope.revision),
         }
-    {
-        return Err(HistoryError::Changed);
     }
     Ok(())
 }
