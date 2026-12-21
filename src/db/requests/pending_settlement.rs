@@ -79,6 +79,19 @@ fn conflict() -> AppError {
     AppError::Conflict("pending settlement authority or receipt mismatch".into())
 }
 
+// Match maintain_postgres_partitions: literal UTC bounds prune children even
+// with a generic plan; the exact admission timestamp remains a bind parameter.
+fn dispatch_partition(timestamp: i64) -> Option<String> {
+    use crate::db::time::{utc_day_add, utc_day_from_millis, utc_midnight_millis};
+
+    let day = utc_day_from_millis(timestamp)?;
+    let start = utc_midnight_millis(day)?;
+    let end = utc_midnight_millis(utc_day_add(day, 1)?)?;
+    Some(format!(
+        " AND created_at >= {start} AND created_at < {end} AND created_at = $6"
+    ))
+}
+
 fn digest(value: &Value) -> Result<String, AppError> {
     let bytes =
         serde_json::to_vec(value).map_err(|_| AppError::internal("pending_settlement_digest_1"))?;
@@ -225,15 +238,24 @@ impl Database {
         // admission when available; rebuilt owners without it resolve the
         // globally unique locator first. The locked row supplies the route even
         // after a concurrent reassignment.
-        let mut partition = super::partition::request_partition_with_created_at(
+        let located = super::partition::request_partition_with_created_at(
             &mut *tx,
             self.backend,
             &owner.request_id.to_string(),
             request_created_at,
         )
-        .await?
-        .predicate();
-        if matches!(self.backend, DatabaseBackend::PostgreSql) {
+        .await?;
+        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
+        // Reuse the prepared UPDATE across dispatches on the same connection.
+        let (timestamp, mut partition) = if let super::partition::RequestPartition::Located(at) =
+            located
+            && let Some(sql) = dispatch_partition(at)
+        {
+            (Some(at), sql)
+        } else {
+            (None, located.predicate())
+        };
+        if postgres {
             // Keep the ownership fence in the UPDATE snapshot as well as
             // supplying a constant for plan-time partition pruning.
             partition.push_str(" AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)");
@@ -243,7 +265,6 @@ impl Database {
                 "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} {version} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
             )
         };
-        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
         let projection = format!(
             "r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,{} AS owner_now",
             self.request_owner_clock_sql()
@@ -267,13 +288,17 @@ impl Database {
             None
         };
         let update = |query: String| {
-            sqlx::query(sqlx::AssertSqlSafe(query))
-                .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+            let query = sqlx::query(sqlx::AssertSqlSafe(query))
+                .persistent(!postgres || timestamp.is_some())
                 .bind(owner.request_id.to_string())
                 .bind(owner.tenant_id.to_string())
                 .bind(owner.key_id.to_string())
                 .bind(owner.reservation_id.to_string())
-                .bind(owner.token.to_string())
+                .bind(owner.token.to_string());
+            match timestamp {
+                Some(at) => query.bind(at),
+                None => query,
+            }
         };
         let snapshot = if let Some(query) = combined {
             update(query).fetch_optional(&mut *tx).await?
