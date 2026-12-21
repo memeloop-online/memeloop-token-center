@@ -3,7 +3,7 @@
 use super::{
     proxy::{
         self,
-        codex_transport::websocket::{Binding, Command, Session, Turn},
+        codex_transport::websocket::{Binding, Command, DeliveredOutput, Session, Turn},
     },
     proxy_diagnostics,
     sse::{BoundedSseFramer, parse_sse_event, parse_unique_json},
@@ -327,19 +327,27 @@ async fn dispatch(
     };
     let limit = state.proxy_memory_budget.snapshot().1;
     let replayed = parent.is_some();
-    if let Some(parent) = parent
-        && parent
-            .merge(&mut request, memory.clone(), envelope_memory.clone(), limit)
-            .await
-            .is_none()
-    {
-        return error(writer, 400, "previous_response_not_found").await;
+    if let Some(parent) = parent {
+        let merge = async {
+            parent
+                .merge(&mut request, memory.clone(), envelope_memory.clone(), limit)
+                .await?;
+            // with_controls polls work first. Give a cancel/close that arrived
+            // with the last disk wakeup a chance before entering the proxy.
+            tokio::task::yield_now().await;
+            Some(())
+        };
+        match with_controls(merge, state, writer, inbox).await? {
+            None => return Ok(()),
+            Some(None) => return error(writer, 400, "previous_response_not_found").await,
+            Some(Some(())) => {}
+        }
     }
     let body = Bytes::from(serde_json::to_vec(&request).map_err(|_| ())?);
     if replayed && body.len() > limit {
         return error(writer, 400, "previous_response_not_found").await;
     }
-    let mut model = request.get_mut("model").and_then(|m| match m.take() {
+    let model = request.get_mut("model").and_then(|m| match m.take() {
         serde_json::Value::String(s) => Some(s),
         _ => None,
     });
@@ -370,9 +378,18 @@ async fn dispatch(
             .map_or("responses_request_failed", |code| code.0);
         return error(writer, response.status().as_u16(), code).await;
     }
-    let mut input = candidate
-        .filter(|_| turn.needs_replay())
-        .map(|(body, memory)| replay::input(body, memory));
+    let mut capture =
+        candidate
+            .filter(|_| turn.needs_replay())
+            .zip(model)
+            .map(|((body, memory), model)| {
+                (
+                    model,
+                    replay::input(body, memory),
+                    DeliveredOutput::default(),
+                    state.proxy_memory_budget.reservation(),
+                )
+            });
     let mut replay = None;
     let mut stream = response.into_body().into_data_stream();
     let mut framer = BoundedSseFramer::default();
@@ -401,16 +418,15 @@ async fn dispatch(
                 continue;
             }
             let mut value = parse_unique_json(&data).map_err(|_| ())?;
-            let output_memory = if !terminal
-                && input.is_some()
-                && value["type"] == "response.completed"
-                && value["response"]["output"].is_array()
+            if let Some((_, _, _, memory)) = &capture
+                && matches!(
+                    value["type"].as_str(),
+                    Some("response.completed" | "response.output_item.done")
+                )
+                && !memory.try_reserve_json(&data)
             {
-                let reservation = state.proxy_memory_budget.reservation();
-                reservation.try_reserve_json(&data).then_some(reservation)
-            } else {
-                None
-            };
+                capture = None;
+            }
             terminal |= turn.observe(&value);
             if terminal && let Some((status, code)) = turn.failure() {
                 return error(writer, status, code).await;
@@ -435,16 +451,17 @@ async fn dispatch(
                 ))
                 .await
                 .map_err(|_| ())?;
-            if let Some(memory) = output_memory
-                && let Some(model) = model.take()
-                && let Some(input) = input.take()
+            if terminal {
+                if value["type"] == "response.completed"
+                    && let Some((model, input, output, memory)) = capture.take()
+                    && let Some(items) = output.finish(&mut value["response"])
+                {
+                    replay = Some(replay::Replay::new(model, input, items, memory));
+                }
+            } else if let Some((_, _, output, _)) = &mut capture
+                && output.observe(&mut value).is_none()
             {
-                replay = Some(replay::Replay::new(
-                    model,
-                    input,
-                    value["response"]["output"].take(),
-                    memory,
-                ));
+                capture = None;
             }
             if value["type"] == "response.created"
                 && let Some(binding) = turn.binding()

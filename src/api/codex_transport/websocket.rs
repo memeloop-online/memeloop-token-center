@@ -11,6 +11,50 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+#[derive(Default)]
+pub(in crate::api) struct DeliveredOutput {
+    done: std::collections::BTreeMap<usize, Value>,
+    required: usize,
+}
+
+impl DeliveredOutput {
+    // Called only after the corresponding event was sent downstream.
+    pub(in crate::api) fn observe(&mut self, event: &mut Value) -> Option<()> {
+        let done = event["type"] == "response.output_item.done";
+        if done
+            || event["type"] == "response.output_item.added"
+            || event.get("output_index").is_some()
+        {
+            let index = usize::try_from(event["output_index"].as_u64()?).ok()?;
+            if index >= super::MAX_OUTPUT_ITEMS {
+                return None;
+            }
+            self.required = self.required.max(index + 1);
+            if done {
+                let item = event.get_mut("item")?.take();
+                if !item.is_object() || self.done.insert(index, item).is_some() {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub(in crate::api) fn finish(self, response: &mut Value) -> Option<Value> {
+        super::restore_completed_output(
+            response,
+            self.done,
+            super::CompletedOutputCoverage::ObservedSubset,
+        )
+        .ok()?;
+        let output = response["output"].as_array()?;
+        if output.len() < self.required || output.iter().any(|item| !item.is_object()) {
+            return None;
+        }
+        Some(response["output"].take())
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::api) struct Session {
     key: String,
@@ -317,6 +361,40 @@ fn self_contained_checkpoint_replaces_only_its_own_previous_response() {
     );
     session.prepare(&mut request, downstream, true).unwrap();
     assert!(request.get("previous_response_id").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn websocket_replay_restores_only_complete_delivered_output() {
+    use serde_json::json;
+    let message = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]});
+    let tool = json!({"type":"function_call","call_id":"c","name":"f","arguments":"{}"});
+    let done = |index: usize, item: &Value| json!({"type":"response.output_item.done","output_index":index,"item":item});
+    let expected = json!([message, tool]);
+    for output in [json!([]), expected.clone()] {
+        let mut delivered = DeliveredOutput::default();
+        delivered.observe(&mut done(1, &tool)).unwrap();
+        delivered.observe(&mut done(0, &message)).unwrap();
+        assert_eq!(
+            delivered.finish(&mut json!({"output":output})),
+            Some(expected.clone())
+        );
+    }
+    let mut gap = DeliveredOutput::default();
+    gap.observe(&mut done(1, &tool)).unwrap();
+    assert!(gap.finish(&mut json!({"output":[]})).is_none());
+    let mut partial = DeliveredOutput::default();
+    partial.observe(&mut done(0, &message)).unwrap();
+    partial
+        .observe(&mut json!({"type":"response.output_item.added","output_index":1}))
+        .unwrap();
+    assert!(partial.finish(&mut json!({"output":[]})).is_none());
+    let mut conflict = DeliveredOutput::default();
+    conflict.observe(&mut done(0, &message)).unwrap();
+    assert!(conflict.finish(&mut json!({"output":[tool]})).is_none());
+    let mut duplicate = DeliveredOutput::default();
+    duplicate.observe(&mut done(0, &message)).unwrap();
+    assert!(duplicate.observe(&mut done(0, &tool)).is_none());
 }
 
 #[cfg(test)]

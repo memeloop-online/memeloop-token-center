@@ -877,6 +877,107 @@ async fn websocket_non_native_commits_preserve_the_recent_native_idle() {
     gateway.abort();
 }
 
+#[test]
+fn websocket_replay_slow_disk_cancel_and_close_never_dispatch() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(slow_replay_controls());
+}
+
+async fn slow_replay_controls() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
+        "websocket-slow-replay",
+        upstream.uri(),
+        0,
+        Some("openai-chat-usage-only"),
+        "http-json",
+        "deepseek-compatible-model",
+        json!({"responses_transport":"chat_completions"}),
+    )
+    .await;
+    let state = fixture.state.clone();
+    let (closed, mut exits) = tokio::sync::mpsc::unbounded_channel();
+    let handler = move |upgrade: axum::extract::WebSocketUpgrade,
+                        headers: axum::http::HeaderMap| async move {
+        upgrade.on_upgrade(move |socket| async move {
+            crate::api::responses_ws::serve(socket, state, headers).await;
+            closed.send(()).unwrap();
+        })
+    };
+    let app = axum::Router::new().route("/", axum::routing::get(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for cancel in [true, false] {
+        let mut handshake = url.clone().into_client_request().unwrap();
+        handshake
+            .headers_mut()
+            .insert(header::USER_AGENT, "codex_exec/0.154.0".parse().unwrap());
+        handshake.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", fixture.key).parse().unwrap(),
+        );
+        let (mut client, _) = connect_async(handshake).await.unwrap();
+        let warmup = json!({"type":"response.create","model":fixture.model,"generate":false,
+            "input":[{"role":"user","content":"history"}]});
+        client
+            .send(Message::Text(warmup.to_string().into()))
+            .await
+            .unwrap();
+        let event = next_terminal(&mut client).await;
+        let id = event["response"]["id"].as_str().unwrap();
+        // Hold the sole blocking worker until the connection has exited.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        ready.await.unwrap();
+        let delta = json!({"type":"response.create","model":fixture.model,"previous_response_id":id,"input":"next"});
+        client
+            .send(Message::Text(delta.to_string().into()))
+            .await
+            .unwrap();
+        if cancel {
+            client
+                .send(Message::Text(
+                    json!({"type":"response.cancel"}).to_string().into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                next_terminal(&mut client).await["error"]["code"],
+                "response_cancelled"
+            );
+        }
+        client.close(None).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), exits.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+        release.send(()).unwrap();
+        busy.await.unwrap();
+    }
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    assert!(
+        fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    gateway.abort();
+}
+
 #[tokio::test]
 async fn websocket_non_native_history_prewarm_and_output_replay() {
     let upstream = MockServer::start().await;
