@@ -6695,6 +6695,15 @@ async fn request_copy_prefix_fixture(
         body.nodes = nodes;
         body.media = media;
     }
+    persist_request_copy_prefix(db, &exact, body).await;
+    exact
+}
+
+async fn persist_request_copy_prefix(
+    db: &Database,
+    exact: &crate::db::ExactRequestArchiveCopy,
+    body: crate::archive::PreparedSessionBody,
+) {
     let owner = Uuid::now_v7();
     sqlx::query(
         "UPDATE conversation_projection_outbox SET terminal_lease_owner=$1,
@@ -6727,7 +6736,83 @@ async fn request_copy_prefix_fixture(
     .execute(&db.pool)
     .await
     .unwrap();
-    exact
+}
+
+#[tokio::test]
+async fn postgres_request_copy_rebuilds_exactly_reviewed_nonlegacy_prefix() {
+    run_postgres(
+        Some("reviewed prefix regression requires PostgreSQL"),
+        reviewed_nonlegacy_prefix_contract,
+    )
+    .await;
+}
+
+async fn reviewed_nonlegacy_prefix_contract(url: String) {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new(url, true).await;
+    let db = &fixture.state.db;
+    let (mut exact, _) = exact_request_projection_with_payload(
+        &fixture,
+        Bytes::from_static(br#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}]}"#),
+    ).await;
+    let mut body = prepare_exact_request_body(&fixture, &exact).await;
+    let full = archived_session_snapshot(&body.atoms, &body.nodes);
+    assert_eq!(full.atom_hashes.len(), 2);
+    body.atoms.truncate(1);
+    body.nodes.truncate(1);
+    persist_request_copy_prefix(db, &exact, body).await;
+    let read =
+        "SELECT semantic_snapshot_json FROM conversation_projection_outbox WHERE request_id=$1";
+    let id = exact.request_id.to_string();
+    let prior: String = sqlx::query_scalar(read)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    // An empty review cannot replace this shorter, otherwise valid SQL graph.
+    assert!(!db.project_exact_request_copy(&exact).await.unwrap());
+    exact.semantic_snapshot_sha256 = Some(format!("{:x}", Sha256::digest(prior.as_bytes())));
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    assert!(db.project_exact_request_copy(&exact).await.unwrap());
+    let current: String = sqlx::query_scalar(read)
+        .bind(&id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let value: Value = serde_json::from_str(&current).unwrap();
+    let session = &value["request_only_session_v1"];
+    assert_eq!(session["leaf"].as_str(), full.leaf.as_deref());
+    assert_eq!(
+        session["prior_snapshot_sha256"].as_str(),
+        exact.semantic_snapshot_sha256.as_deref()
+    );
+    assert!(value.get("atom_hashes").is_none());
+    assert_eq!(
+        value["completed_snapshot_digest_v1"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let (observed_leaf, observed_fingerprint): (Option<String>, String) = sqlx::query_as(
+        "SELECT leaf_node_hash,atom_hashes_json FROM conversation_observations
+             WHERE request_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(observed_leaf.as_deref(), full.leaf.as_deref());
+    let observed_fingerprint = prefix_storage::decode(&observed_fingerprint).unwrap();
+    let expected_fingerprint = prefix_storage::Fingerprint::from_hashes(&full.atom_hashes);
+    assert_eq!(
+        observed_fingerprint.context_prefix_v1,
+        expected_fingerprint.context_prefix_v1
+    );
+    assert_eq!(
+        observed_fingerprint.atom_count,
+        expected_fingerprint.atom_count
+    );
 }
 
 #[tokio::test]
@@ -7308,7 +7393,13 @@ async fn completed_request_copy_contract(database_url: String) {
     .await;
     let db = &fixture.state.db;
     let archive = &fixture.state.archive;
-    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    let (exact, _) = exact_request_projection_with_payload(
+        &fixture,
+        Bytes::from_static(
+            br#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}]}"#,
+        ),
+    )
+    .await;
     let body = prepare_exact_request_body(&fixture, &exact).await;
     let owner = fixture.claim().await;
     let prefix = db
@@ -7475,6 +7566,25 @@ async fn completed_request_copy_contract(database_url: String) {
     sqlx::query("UPDATE conversation_observations SET leaf_node_hash=$1 WHERE request_id=$2")
         .bind(&leaf)
         .bind(exact.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let original_context_atom: String =
+        sqlx::query_scalar("SELECT atom_hash FROM context_nodes WHERE tenant_id=$1 AND depth=1")
+            .bind(exact.tenant_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE context_nodes SET atom_hash='corrupt' WHERE tenant_id=$1 AND depth=1")
+        .bind(exact.tenant_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.request_copy_projection_matches(&exact).await.unwrap());
+    sqlx::query("UPDATE context_nodes SET atom_hash=$1 WHERE tenant_id=$2 AND depth=1")
+        .bind(&original_context_atom)
+        .bind(exact.tenant_id.to_string())
         .execute(&db.pool)
         .await
         .unwrap();

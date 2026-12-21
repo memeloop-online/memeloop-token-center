@@ -45,6 +45,12 @@ struct VerifiedRequestPrefix {
     atom_count: usize,
 }
 
+struct VerifiedRequestSessionManifest {
+    node_hashes: Vec<String>,
+    atom_hashes: Vec<String>,
+    depth: u64,
+}
+
 enum PrefixPlan {
     Reuse(Box<RetainedRequestCopy>),
     Rebuild,
@@ -55,6 +61,19 @@ enum PrefixPlan {
 enum ClaimedPrefix<'a> {
     Rebuilt(&'a ConversationSemanticSnapshot),
     Bound(&'a str),
+}
+
+// A capped fingerprint can omit the tail. Use it as a lookup plan only
+// when it reconstructs the reviewed leaf; never synthesize stored rows.
+fn complete_prefix_keys(leaf: &str, atoms: &[String]) -> Option<Vec<String>> {
+    let mut keys = Vec::<String>::with_capacity(atoms.len());
+    for atom in atoms {
+        keys.push(crate::conversation::digest_parts(
+            keys.last().map(String::as_str),
+            atom,
+        ));
+    }
+    (keys.last()?.as_str() == leaf).then_some(keys)
 }
 
 impl RequestSessionReceipt {
@@ -419,16 +438,21 @@ impl Database {
             .semantic_archive_authority(copy.tenant_id, copy.request_id, leaf)
             .await?
         else {
+            // The review binds the exact previous graph independently of
+            // its atom encoding. Rebuild only from the bound raw request;
+            // the claim rechecks the previous bytes after storage I/O.
+            if claimed_hash == review.semantic_snapshot_sha256 {
+                return Ok(PrefixPlan::RebuildBound(claimed_hash));
+            }
             if !verified.legacy {
                 return Ok(PrefixPlan::Rebuild);
             }
             // A valid tenant graph is not a request binding. An empty review
             // only authorizes a different graph after replaying this exact CAS
             // request with the historical (pre media-substitution) serializer.
-            if claimed_hash != review.semantic_snapshot_sha256
-                && !self
-                    .legacy_request_matches(copy, &snapshot, &verified)
-                    .await?
+            if !self
+                .legacy_request_matches(copy, &snapshot, &verified)
+                .await?
             {
                 return Ok(PrefixPlan::Reject);
             }
@@ -611,17 +635,68 @@ impl Database {
         if !valid_lower_hex_digest(leaf) {
             return Ok(None);
         }
-        let mut tx = self.pool.begin().await?;
-        let loaded = async {
-            let mut roots = BTreeSet::new();
-            roots.insert(leaf.to_owned());
-            let paths =
-                match prefix_storage::load_paths(&mut tx, &copy.tenant_id.to_string(), roots).await
-                {
-                    Ok(paths) => paths,
-                    Err(ConversationContentError::Database(error)) => return Err(error.into()),
-                    Err(_) => return Ok(None),
-                };
+        let paths = if let Some(keys) =
+            expected.and_then(|snapshot| complete_prefix_keys(leaf, &snapshot.atom_hashes))
+        {
+            self.query_request_prefix_paths(copy, &keys).await?
+        } else {
+            let mut tx = self.pool.begin().await?;
+            let result = prefix_storage::load_paths(
+                &mut tx,
+                &copy.tenant_id.to_string(),
+                BTreeSet::from([leaf.to_owned()]),
+            )
+            .await;
+            tx.rollback().await?;
+            match result {
+                Ok(paths) => paths,
+                Err(ConversationContentError::Database(error)) => return Err(error.into()),
+                Err(_) => return Ok(None),
+            }
+        };
+        self.verify_readable_request_prefix(copy, leaf, expected, paths)
+            .await
+    }
+
+    async fn readable_request_prefix_from_keys(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        leaf: &str,
+        keys: &[String],
+    ) -> Result<Option<VerifiedRequestPrefix>, AppError> {
+        if !valid_lower_hex_digest(leaf) {
+            return Ok(None);
+        }
+        let paths = self.query_request_prefix_paths(copy, keys).await?;
+        self.verify_readable_request_prefix(copy, leaf, None, paths)
+            .await
+    }
+
+    async fn query_request_prefix_paths(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        keys: &[String],
+    ) -> Result<prefix_storage::PrefixPaths, AppError> {
+        let tenant = copy.tenant_id.to_string();
+        let mut paths = prefix_storage::PrefixPaths::default();
+        let mut conn = self.pool.acquire().await?;
+        for batch in keys.chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1) {
+            paths
+                .query_keys(&mut conn, &tenant, batch.iter().map(String::as_str))
+                .await?;
+        }
+        Ok(paths)
+    }
+
+    async fn verify_readable_request_prefix(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        leaf: &str,
+        expected: Option<&ConversationSemanticSnapshot>,
+        paths: prefix_storage::PrefixPaths,
+    ) -> Result<Option<VerifiedRequestPrefix>, AppError> {
+        let (paths, atom_count, bounded_atom_hashes, mut encoded_atoms, legacy) = {
+            // hashes walks the stored edges, checking parent, depth and digest.
             let Ok(all_atom_hashes) = paths.hashes(Some(leaf), None) else {
                 return Ok(None);
             };
@@ -665,7 +740,7 @@ impl Database {
                 for digest in chunk {
                     query = query.bind(digest);
                 }
-                let rows = query.fetch_all(&mut *tx).await?;
+                let rows = query.fetch_all(&self.pool).await?;
                 if rows.len() != chunk.len() {
                     return Ok(None);
                 }
@@ -699,22 +774,14 @@ impl Database {
                     }
                 }
             }
-            Ok::<_, AppError>(Some((
+            (
                 paths,
                 atom_count,
                 bounded_atom_hashes,
                 encoded_atoms,
                 legacy,
-            )))
-        }
-        .await;
-        let rollback = tx.rollback().await;
-        let Some((paths, atom_count, bounded_atom_hashes, mut encoded_atoms, legacy)) = loaded?
-        else {
-            rollback?;
-            return Ok(None);
+            )
         };
-        rollback?;
         encoded_atoms.sort();
         for batch in encoded_atoms.chunks(32) {
             let verified = futures_util::future::try_join_all(batch.iter().map(
@@ -758,12 +825,42 @@ impl Database {
             return Ok(false);
         }
         let archive = self.body_archive()?;
-        let Some(verified) = self
-            .readable_request_prefix(copy, &receipt.leaf, None)
+        let revision = match archive
+            .published_semantic_revision(copy.tenant_id, copy.request_id, &receipt.leaf)
+            .await
+        {
+            Ok(Some(revision)) => revision,
+            Ok(None) => return Ok(false),
+            Err(AppError::Storage { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        // Publication and manifest identity are verified by this read. The
+        // semantic-head/leaf binding is checked by the shared manifest reader.
+        let (_, manifest) = match archive
+            .semantic_publication_manifest(copy.tenant_id, copy.request_id, revision, None)
+            .await
+        {
+            Ok(manifest) => manifest,
+            Err(AppError::Storage { .. }) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(manifest) = self
+            .verified_request_session_manifest(copy, archive, &manifest, &receipt.leaf, true)
             .await?
         else {
             return Ok(false);
         };
+        let Some(verified) = self
+            .readable_request_prefix_from_keys(copy, &receipt.leaf, &manifest.node_hashes)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if u64::try_from(verified.atom_count).ok() != Some(manifest.depth)
+            || verified.atom_hashes != manifest.atom_hashes
+        {
+            return Ok(false);
+        }
         let fingerprint = prefix_storage::Fingerprint::from_hashes(&verified.atom_hashes);
         if fingerprint.context_prefix_v1 != receipt.fingerprint.context_prefix_v1
             || fingerprint.atom_count != receipt.fingerprint.atom_count
@@ -780,23 +877,7 @@ impl Database {
         if blake3::hash(encoded.as_bytes()).to_hex().as_str() != receipt.digest {
             return Ok(false);
         }
-        let authority = match archive
-            .semantic_archive_authority(copy.tenant_id, copy.request_id, &receipt.leaf)
-            .await
-        {
-            Ok(Some(authority)) => authority,
-            Ok(None) => return Ok(false),
-            Err(AppError::Storage { .. }) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        self.request_session_manifest_readable(
-            copy,
-            archive,
-            &authority.publication,
-            &receipt.leaf,
-            Some((&verified.atom_hashes, verified.atom_count)),
-        )
-        .await
+        Ok(true)
     }
 
     async fn request_session_readable(
@@ -808,41 +889,12 @@ impl Database {
         if !receipt.matches(copy, &receipt.leaf) {
             return Ok(false);
         }
-        self.request_session_manifest_readable(
-            copy,
-            archive,
-            &receipt.publication,
-            &receipt.leaf,
-            None,
-        )
-        .await
-    }
-
-    async fn request_session_manifest_readable(
-        &self,
-        copy: &ExactRequestArchiveCopy,
-        archive: &crate::archive::ArchiveStore,
-        publication: &SemanticPublication,
-        leaf: &str,
-        sql_prefix: Option<(&[String], usize)>,
-    ) -> Result<bool, AppError> {
-        let response_capture = match archive
-            .raw_capture_reference(copy.tenant_id, copy.request_id, "response")
-            .await
-        {
-            Ok(capture) => capture,
-            Err(AppError::Storage { .. }) => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if response_capture.is_some() {
-            return Ok(false);
-        }
         let (_, manifest) = match archive
             .semantic_publication_manifest(
                 copy.tenant_id,
                 copy.request_id,
-                publication.revision,
-                Some(publication),
+                receipt.publication.revision,
+                Some(&receipt.publication),
             )
             .await
         {
@@ -850,8 +902,33 @@ impl Database {
             Err(AppError::Storage { .. }) => return Ok(false),
             Err(error) => return Err(error),
         };
+        Ok(self
+            .verified_request_session_manifest(copy, archive, &manifest, &receipt.leaf, false)
+            .await?
+            .is_some())
+    }
+
+    async fn verified_request_session_manifest(
+        &self,
+        copy: &ExactRequestArchiveCopy,
+        archive: &crate::archive::ArchiveStore,
+        manifest: &crate::archive::SemanticManifestV2,
+        leaf: &str,
+        collect_prefix: bool,
+    ) -> Result<Option<VerifiedRequestSessionManifest>, AppError> {
+        let response_capture = match archive
+            .raw_capture_reference(copy.tenant_id, copy.request_id, "response")
+            .await
+        {
+            Ok(capture) => capture,
+            Err(AppError::Storage { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if response_capture.is_some() {
+            return Ok(None);
+        }
         let Some(semantic_head) = manifest.semantic_head.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         if manifest.coverage.coverage_state != SemanticCoverageState::Partial
             || manifest.coverage.observed_terminal
@@ -866,31 +943,21 @@ impl Database {
                 .is_none_or(|raw| raw.request != copy.request || raw.response.is_some())
             || semantic_head.node_hash != leaf
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let compare_len = if let Some((atom_hashes, atom_count)) = sql_prefix {
-            if atom_count == 0
-                || atom_hashes.len() != atom_count.min(MAX_CONVERSATION_FINGERPRINT_ATOMS)
-                || u64::try_from(atom_count).ok() != Some(semantic_head.depth)
-            {
-                return Ok(false);
-            }
-            atom_count.min(MAX_CONVERSATION_FINGERPRINT_ATOMS)
-        } else {
-            0
-        };
-        let mut sql_atoms_seen = vec![false; compare_len];
+        let mut node_hashes = Vec::new();
+        let mut atom_hashes = Vec::new();
         let mut cursor = manifest.instances_head.clone();
         let mut expected_end = Some(semantic_head.depth);
         let mut first = true;
         let mut expected_child: Option<(String, String)> = None;
         while let Some(reference) = cursor {
             let page = match archive
-                .get_semantic_instance_page(&manifest, &reference)
+                .get_semantic_instance_page(manifest, &reference)
                 .await
             {
                 Ok(page) => page,
-                Err(AppError::Storage { .. }) => return Ok(false),
+                Err(AppError::Storage { .. }) => return Ok(None),
                 Err(error) => return Err(error),
             };
             let page_end = page.first_ordinal.checked_add(page.instances.len() as u64);
@@ -905,22 +972,14 @@ impl Database {
                         .last()
                         .is_none_or(|item| item.node_hash != leaf))
             {
-                return Ok(false);
+                return Ok(None);
             }
-            if let Some((atom_hashes, _)) = sql_prefix {
-                for instance in &page.instances {
-                    let Ok(index) = usize::try_from(instance.ordinal) else {
-                        return Ok(false);
-                    };
-                    if index < sql_atoms_seen.len() {
-                        if sql_atoms_seen[index]
-                            || atom_hashes.get(index).map(String::as_str)
-                                != Some(instance.atom_hash.as_str())
-                        {
-                            return Ok(false);
-                        }
-                        sql_atoms_seen[index] = true;
+            if collect_prefix {
+                for instance in page.instances.iter().rev() {
+                    if instance.ordinal < MAX_CONVERSATION_FINGERPRINT_ATOMS as u64 {
+                        atom_hashes.push(instance.atom_hash.clone());
                     }
+                    node_hashes.push(instance.node_hash.clone());
                 }
             }
             for pair in page.instances.windows(2) {
@@ -929,24 +988,24 @@ impl Database {
                     &pair[1].atom_hash,
                 ) != pair[1].node_hash
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             if let Some((child_node, child_atom)) = expected_child.as_ref() {
                 let Some(parent) = page.instances.last() else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if crate::conversation::digest_parts(Some(parent.node_hash.as_str()), child_atom)
                     != *child_node
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             // A manifest page bounds the working set. Stream independent bodies
             // together instead of paying a cross-node round trip per message.
             for instance in &page.instances {
                 if instance.body.blake3_digest != instance.atom_hash {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             match futures_util::future::try_join_all(
@@ -957,23 +1016,34 @@ impl Database {
             .await
             {
                 Ok(_) => {}
-                Err(AppError::Storage { .. }) => return Ok(false),
+                Err(AppError::Storage { .. }) => return Ok(None),
                 Err(error) => return Err(error),
             }
             let Some(head) = page.instances.first() else {
-                return Ok(false);
+                return Ok(None);
             };
             expected_child = Some((head.node_hash.clone(), head.atom_hash.clone()));
             first = false;
             expected_end = Some(page.first_ordinal);
             cursor = page.previous;
         }
-        Ok(!first
-            && expected_end == Some(0)
-            && sql_atoms_seen.into_iter().all(|seen| seen)
-            && expected_child.is_some_and(|(node_hash, atom_hash)| {
+        if first
+            || expected_end != Some(0)
+            || !expected_child.is_some_and(|(node_hash, atom_hash)| {
                 crate::conversation::digest_parts(None, &atom_hash) == node_hash
-            }))
+            })
+        {
+            return Ok(None);
+        }
+        if collect_prefix {
+            node_hashes.reverse();
+            atom_hashes.reverse();
+        }
+        Ok(Some(VerifiedRequestSessionManifest {
+            node_hashes,
+            atom_hashes,
+            depth: semantic_head.depth,
+        }))
     }
 
     pub(super) async fn bind_request_copy_session(
