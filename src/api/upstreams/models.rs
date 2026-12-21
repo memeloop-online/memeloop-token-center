@@ -451,7 +451,7 @@ pub(in crate::api) async fn sync_upstream_models_and_routes(
                         .await?;
                     if managed_route_snapshot_is_current(&routes) {
                         price_sync =
-                            sync_discovered_model_prices(&state, account_id, &models).await;
+                            sync_discovered_model_prices(&state, account_id, &models, None).await;
                     }
                     routes
                 } else {
