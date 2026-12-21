@@ -721,11 +721,11 @@ async fn sync_account_models_selected(
                 schedule_discovered_model_prices_background(
                     state.clone(),
                     account_id,
-                    &models,
+                    models,
                     blocking,
                 )
             } else {
-                sync_discovered_model_prices(state, account_id, &models).await
+                sync_discovered_model_prices(state, account_id, &models, None).await
             };
         }
         Err(code) => {
@@ -782,88 +782,28 @@ async fn sync_discovered_model_prices(
     state: &AppState,
     account_id: Uuid,
     models: &[DiscoveredUpstreamModel],
+    reserved_permit: Option<crate::pricing::CatalogModelPriceSyncPermit>,
 ) -> CatalogPriceSyncResult {
-    sync_discovered_model_price_models(state, account_id, discovered_model_price_ids(models), None)
-        .await
-}
-
-fn discovered_model_price_ids(models: &[DiscoveredUpstreamModel]) -> Vec<String> {
-    models
+    let price_models = models
         .iter()
         .map(|model| model.model_id.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
-        .collect()
-}
-
-fn schedule_discovered_model_prices_background(
-    state: AppState,
-    account_id: Uuid,
-    models: &[DiscoveredUpstreamModel],
-    blocking: &crate::worker::BlockingTasks,
-) -> CatalogPriceSyncResult {
-    let price_models = discovered_model_price_ids(models);
-    if price_models.is_empty() {
-        return CatalogPriceSyncResult::skipped();
-    }
-    let Some(permit) = crate::pricing::try_reserve_catalog_model_price_sync() else {
-        tracing::warn!(
-            %account_id,
-            "catalog committed but background model price synchronization is already at capacity"
-        );
-        return CatalogPriceSyncResult::skipped();
-    };
-    if !blocking.spawn(async move {
-        let result =
-            sync_discovered_model_price_models(&state, account_id, price_models, Some(permit))
-                .await;
-        if result.error_code.is_some() {
-            tracing::warn!(
-                %account_id,
-                error_code = result.error_code,
-                "background model price synchronization failed after catalog commit"
-            );
-        }
-    }) {
-        tracing::warn!(
-            %account_id,
-            "worker is draining; background model price synchronization was not started"
-        );
-    }
-    CatalogPriceSyncResult::skipped()
-}
-
-async fn sync_discovered_model_price_models(
-    state: &AppState,
-    account_id: Uuid,
-    price_models: Vec<String>,
-    reserved_permit: Option<crate::pricing::CatalogModelPriceSyncPermit>,
-) -> CatalogPriceSyncResult {
+        .collect::<Vec<_>>();
     if price_models.is_empty() {
         return CatalogPriceSyncResult::skipped();
     }
     let sources = crate::pricing::model_price_sources(&state.config);
-    let result = if let Some(permit) = reserved_permit {
-        crate::pricing::sync_catalog_model_prices_with_permit(
-            &state.db,
-            &state.http,
-            price_models,
-            &sources,
-            state.config.allow_oauth_loopback,
-            permit,
-        )
-        .await
-    } else {
-        crate::pricing::sync_catalog_model_prices(
-            &state.db,
-            &state.http,
-            price_models,
-            &sources,
-            state.config.allow_oauth_loopback,
-        )
-        .await
-    };
-    match result {
+    match crate::pricing::sync_catalog_model_prices(
+        &state.db,
+        &state.http,
+        price_models,
+        &sources,
+        state.config.allow_oauth_loopback,
+        reserved_permit,
+    )
+    .await
+    {
         Ok(result) => {
             let failed_sources = result
                 .source_results
@@ -899,6 +839,33 @@ async fn sync_discovered_model_price_models(
             }
         }
     }
+}
+
+fn schedule_discovered_model_prices_background(
+    state: AppState,
+    account_id: Uuid,
+    models: Vec<DiscoveredUpstreamModel>,
+    blocking: &crate::worker::BlockingTasks,
+) -> CatalogPriceSyncResult {
+    if models.is_empty() {
+        return CatalogPriceSyncResult::skipped();
+    }
+    let Some(permit) = crate::pricing::try_reserve_catalog_model_price_sync() else {
+        tracing::warn!(
+            %account_id,
+            "catalog committed; model price synchronization is deferred to the scheduled catalog refresh because pricing capacity is occupied"
+        );
+        return CatalogPriceSyncResult::skipped();
+    };
+    if !blocking.spawn(async move {
+        let _ = sync_discovered_model_prices(&state, account_id, &models, Some(permit)).await;
+    }) {
+        tracing::warn!(
+            %account_id,
+            "catalog committed but worker shutdown prevented background model price synchronization"
+        );
+    }
+    CatalogPriceSyncResult::skipped()
 }
 
 async fn discover_models(

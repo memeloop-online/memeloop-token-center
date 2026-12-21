@@ -2365,9 +2365,21 @@ mod tests {
         let price_server = tokio::spawn(async move {
             let (mut stream, _) = price_listener.accept().await.unwrap();
             let mut request = [0_u8; 4096];
-            stream.read(&mut request).await.unwrap();
+            let read = stream.read(&mut request).await.unwrap();
+            assert!(read > 0, "price request closed before sending bytes");
             price_started.send(()).unwrap();
-            let _ = stop_price_rx.await;
+            {
+                let read_to_eof = async {
+                    let mut eof = [0_u8; 1];
+                    while stream.read(&mut eof).await.unwrap() != 0 {}
+                };
+                tokio::pin!(read_to_eof);
+                tokio::select! {
+                    biased;
+                    _ = read_to_eof.as_mut() => {}
+                    _ = stop_price_rx => {}
+                }
+            }
             drop(stream);
         });
         let blocking = BlockingTasks::new();
@@ -2402,22 +2414,30 @@ mod tests {
             accounts.push(account);
         }
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            refresh_expiring_oauth(&state, accounts[0].id, 1, &blocking),
-        )
-        .await
-        .expect("catalog must not wait for stalled price follow-up")
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), price_started_rx)
+        let mut price_started_rx = Some(price_started_rx);
+        for (index, account) in accounts.iter().enumerate() {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                refresh_expiring_oauth(&state, account.id, 1, &blocking),
+            )
             .await
-            .expect("background price request must reach the price source")
+            .expect("catalog must not wait for stalled price follow-up")
             .unwrap();
-        assert!(
-            !price_server.is_finished(),
-            "price request must remain blocked during the renewal check"
-        );
-        for account in &accounts[..1] {
+            if index == 0 {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    price_started_rx
+                        .take()
+                        .expect("first price event is pending"),
+                )
+                .await
+                .expect("background price request must reach the price source")
+                .unwrap();
+            }
+            assert!(
+                !price_server.is_finished(),
+                "price request must remain blocked during both renewal checks"
+            );
             let (current, _) = state
                 .db
                 .upstream_account_with_credential(account.id, state.config.key_pepper.as_bytes())
@@ -2433,29 +2453,6 @@ mod tests {
             assert_eq!(catalog.models.len(), 1);
         }
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            refresh_expiring_oauth(&state, accounts[1].id, 1, &blocking),
-        )
-        .await
-        .expect("next account renewal must continue while the first price request is stalled")
-        .unwrap();
-        assert!(!price_server.is_finished());
-        let (current, _) = state
-            .db
-            .upstream_account_with_credential(accounts[1].id, state.config.key_pepper.as_bytes())
-            .await
-            .unwrap();
-        assert_eq!(current.credential_generation, 2);
-        let catalog = state
-            .db
-            .upstream_model_catalog(accounts[1].id, "worker-oauth-followup", None, 100)
-            .await
-            .unwrap();
-        assert_eq!(catalog.status, "ready");
-        assert_eq!(catalog.models.len(), 1);
-
-        let _ = stop_price.send(());
         let mut pending_tasks = blocking.close();
         pending_tasks.abort_all();
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2470,6 +2467,7 @@ mod tests {
         })
         .await
         .expect("test cleanup must reap blocked price tasks");
+        let _ = stop_price.send(());
         tokio::time::timeout(Duration::from_secs(5), price_server)
             .await
             .expect("test cleanup must terminate the stalled price request")
