@@ -1449,7 +1449,7 @@ impl Database {
             };
         let mut transaction = self.begin_write_transaction().await?;
         let prepared = self
-            .prepare_session_body_archive_in_transaction_with_prefix(
+            .prepare_session_body_archive_in_transaction(
                 &mut transaction,
                 lease_owner,
                 request_id,
@@ -1470,30 +1470,6 @@ impl Database {
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::db) async fn prepare_session_body_archive_in_transaction(
-        &self,
-        transaction: &mut Transaction<'_, Any>,
-        lease_owner: Uuid,
-        request_id: Uuid,
-        atoms: Vec<SemanticAtom>,
-        nodes: &[PrefixNode],
-        media: &[crate::conversation::SessionMediaLocator],
-        retain_prefix: bool,
-    ) -> Result<Option<StoredBodyPrefix>, AppError> {
-        self.prepare_session_body_archive_in_transaction_with_prefix(
-            transaction,
-            lease_owner,
-            request_id,
-            atoms,
-            nodes,
-            media,
-            retain_prefix,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn prepare_session_body_archive_in_transaction_with_prefix(
         &self,
         transaction: &mut Transaction<'_, Any>,
         lease_owner: Uuid,
