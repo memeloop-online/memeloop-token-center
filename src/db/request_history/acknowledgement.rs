@@ -1,5 +1,29 @@
 use super::*;
 
+macro_rules! receipt_sql {
+    ($rows:literal) => {
+        concat!("INSERT INTO request_history_identities AS i
+        (source,request_id,tenant_id,key_id,created_at,head_revision,acknowledged_revision,acknowledged_hash) ",
+        $rows, " ON CONFLICT(source,request_id) DO UPDATE SET
+        head_revision=CASE WHEN excluded.head_revision>i.head_revision
+            THEN excluded.head_revision ELSE i.head_revision END,
+        acknowledged_revision=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
+            THEN i.acknowledged_revision ELSE excluded.acknowledged_revision END,
+        acknowledged_hash=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
+            THEN i.acknowledged_hash ELSE excluded.acknowledged_hash END
+     WHERE i.tenant_id=excluded.tenant_id AND i.key_id=excluded.key_id
+        AND i.created_at=excluded.created_at")
+    };
+}
+
+const POSTGRES_RECEIPTS: &str = receipt_sql!(
+    "SELECT source,request_id,tenant_id,key_id,created_at,revision,revision,hash
+     FROM jsonb_to_recordset($1::text::jsonb) AS r(
+        source text,request_id text,tenant_id text,key_id text,
+        created_at bigint,revision bigint,hash text)
+     ORDER BY source,request_id"
+);
+
 // Only the compact receipt is latest-only. Every revision still needs its
 // own delivery proof and participates in allocation accounting.
 pub(super) async fn record_receipts<'a>(
@@ -19,31 +43,49 @@ pub(super) async fn record_receipts<'a>(
             *winner = snapshot;
         }
     }
+    if latest.is_empty() {
+        return Ok(());
+    }
+    if tx.as_mut().backend_name() == "PostgreSQL" {
+        #[derive(serde::Serialize)]
+        struct Receipt<'a> {
+            #[serde(flatten)]
+            identity: &'a crate::request_history::HistoryIdentity,
+            revision: i64,
+            hash: String,
+        }
+        let receipts = latest
+            .values()
+            .map(|snapshot| {
+                Ok(Receipt {
+                    identity: &snapshot.identity,
+                    revision: snapshot.revision,
+                    hash: crate::request_history::canonical_hash(snapshot)?,
+                })
+            })
+            .collect::<Result<Vec<_>, HistoryError>>()?;
+        let input = serde_json::to_string(&receipts)?;
+        let result = sqlx::query(POSTGRES_RECEIPTS)
+            .bind(input)
+            .execute(&mut **tx)
+            .await?;
+        if result.rows_affected() != receipts.len() as u64 {
+            return Err(AppError::storage("history_identity_changed").into());
+        }
+        return Ok(());
+    }
     for snapshot in latest.into_values() {
         let id = &snapshot.identity;
-        let result = sqlx::query(
-            "INSERT INTO request_history_identities AS i
-                (source,request_id,tenant_id,key_id,created_at,head_revision,acknowledged_revision,acknowledged_hash)
-             VALUES ($1,$2,$3,$4,$5,$6,$6,$7)
-             ON CONFLICT(source,request_id) DO UPDATE SET
-                head_revision=CASE WHEN excluded.head_revision>i.head_revision
-                    THEN excluded.head_revision ELSE i.head_revision END,
-                acknowledged_revision=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
-                    THEN i.acknowledged_revision ELSE excluded.acknowledged_revision END,
-                acknowledged_hash=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
-                    THEN i.acknowledged_hash ELSE excluded.acknowledged_hash END
-             WHERE i.tenant_id=excluded.tenant_id AND i.key_id=excluded.key_id
-                AND i.created_at=excluded.created_at",
-        )
-        .bind(&id.source)
-        .bind(id.request_id.to_string())
-        .bind(id.tenant_id.to_string())
-        .bind(id.key_id.to_string())
-        .bind(id.created_at)
-        .bind(snapshot.revision)
-        .bind(crate::request_history::canonical_hash(snapshot)?)
-        .execute(&mut **tx)
-        .await?;
+        let result = sqlx::query(receipt_sql!("VALUES ($1,$2,$3,$4,$5,$6,$6,$7)"))
+            .bind(&id.source)
+            .bind(id.request_id.to_string())
+            .bind(id.tenant_id.to_string())
+            .bind(id.key_id.to_string())
+            .bind(id.created_at)
+            .bind(snapshot.revision)
+            .bind(crate::request_history::canonical_hash(snapshot)?)
+            .execute(&mut **tx)
+            .await?;
         if result.rows_affected() != 1 {
             return Err(AppError::storage("history_identity_changed").into());
         }
@@ -152,6 +194,65 @@ mod tests {
         removed
     }
 
+    fn receipt_snapshot(request_id: u128, revision: i64) -> HistorySnapshot {
+        HistorySnapshot {
+            identity: HistoryIdentity {
+                source: "receipt-batch".into(),
+                tenant_id: Uuid::from_u128(1),
+                key_id: Uuid::from_u128(2),
+                request_id: Uuid::from_u128(request_id),
+                created_at: 42,
+            },
+            revision,
+            filter_cost_micros: None,
+            payload: Some(serde_json::json!({"revision": revision})),
+            statistics: None,
+            read_model: Value::Null,
+        }
+    }
+
+    async fn exercise_receipt_batches(db: &Database) {
+        let old = receipt_snapshot(0x30, 20);
+        let new = receipt_snapshot(0x30, 21);
+        let other = receipt_snapshot(0x20, 7);
+        let mut tx = db.pool.begin().await.unwrap();
+        record_receipts(&mut tx, std::iter::empty::<&HistorySnapshot>())
+            .await
+            .unwrap();
+        record_receipts(&mut tx, [&old, &other, &new, &old])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let read_receipts = || {
+            sqlx::query_as::<_, (String, i64, i64, String)>(
+                "SELECT request_id,head_revision,acknowledged_revision,acknowledged_hash
+             FROM request_history_identities WHERE source=$1 ORDER BY request_id",
+            )
+            .bind(&old.identity.source)
+            .fetch_all(&db.pool)
+        };
+        let expected = [&other, &new].map(|s| {
+            (
+                s.identity.request_id.to_string(),
+                s.revision,
+                s.revision,
+                crate::request_history::canonical_hash(s).unwrap(),
+            )
+        });
+        assert_eq!(read_receipts().await.unwrap(), expected);
+        let valid = receipt_snapshot(0x01, 3);
+        let mut wrong = new.clone();
+        wrong.identity.tenant_id = Uuid::from_u128(3);
+        wrong.revision = 51;
+        wrong.payload = Some(serde_json::json!({"revision": 51}));
+        let mut tx = db.pool.begin().await.unwrap();
+        assert!(record_receipts(&mut tx, [&valid, &wrong]).await.is_err());
+        tx.rollback().await.unwrap();
+
+        assert_eq!(read_receipts().await.unwrap(), expected);
+    }
+
     async fn exercise(url: &str) {
         let db = Database::connect(url).await.unwrap();
         db.migrate().await.unwrap();
@@ -248,6 +349,8 @@ mod tests {
         assert!(remove_delivery(&mut tx, &snapshot).await.unwrap());
         assert!(!remove_delivery(&mut tx, &snapshot).await.unwrap());
         tx.rollback().await.unwrap();
+
+        exercise_receipt_batches(&db).await;
 
         // Race two prepared deliveries. Whichever freezes first must be
         // returned to both writers, including when the bytes differ.
