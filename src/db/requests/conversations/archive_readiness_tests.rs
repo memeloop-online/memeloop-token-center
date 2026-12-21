@@ -6657,8 +6657,33 @@ async fn reviewed_nonlegacy_prefix_contract(url: String) {
         .await
         .unwrap();
     let value: Value = serde_json::from_str(&current).unwrap();
-    assert_eq!(value["leaf"], serde_json::json!(full.leaf));
-    assert_eq!(value["atom_hashes"], serde_json::json!(full.atom_hashes));
+    assert_eq!(value.as_object().unwrap().len(), 1);
+    assert_eq!(
+        value["completed_snapshot_digest_v1"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    let (observed_leaf, observed_fingerprint): (Option<String>, String) = sqlx::query_as(
+        "SELECT leaf_node_hash,atom_hashes_json FROM conversation_observations
+             WHERE request_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(observed_leaf.as_deref(), full.leaf.as_deref());
+    let observed_fingerprint = prefix_storage::decode(&observed_fingerprint).unwrap();
+    let expected_fingerprint = prefix_storage::Fingerprint::from_hashes(&full.atom_hashes);
+    assert_eq!(
+        observed_fingerprint.context_prefix_v1,
+        expected_fingerprint.context_prefix_v1
+    );
+    assert_eq!(
+        observed_fingerprint.atom_count,
+        expected_fingerprint.atom_count
+    );
 }
 
 #[tokio::test]
