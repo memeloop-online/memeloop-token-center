@@ -183,7 +183,7 @@ impl Database {
         Ok(SessionPreference::from_row(row, now))
     }
 
-    /// New-session selections share a revision fence. Established sessions append their request count.
+    #[cfg(test)]
     pub(crate) async fn allocation_reserve(
         &self,
         tenant: Uuid,
@@ -193,10 +193,44 @@ impl Database {
         selected: (&str, u64),
         now: i64,
     ) -> Result<AllocationOutcome, AppError> {
+        self.allocation_reserve_until(
+            tenant,
+            revision,
+            (request, session),
+            selected,
+            now,
+            Instant::now() + REFRESH_BUDGET,
+        )
+        .await
+    }
+
+    /// New-session selections share a revision fence. Established sessions append their request count.
+    pub(crate) async fn allocation_reserve_until(
+        &self,
+        tenant: Uuid,
+        revision: Option<i64>,
+        (request, session): (Uuid, Option<Uuid>),
+        selected: (&str, u64),
+        now: i64,
+        deadline: Instant,
+    ) -> Result<AllocationOutcome, AppError> {
         let (account, generation) = selected;
         let mut tx = self.begin_write_transaction().await?;
         if matches!(self.backend, DatabaseBackend::PostgreSql) {
-            sqlx::query("SELECT set_config('lock_timeout','5ms',true),set_config('statement_timeout','20ms',true)")
+            // Include pool wait in the routing budget. PostgreSQL interprets zero as unlimited.
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining == 0 {
+                return Ok(AllocationOutcome::Busy);
+            }
+            sqlx::query(
+                "SELECT set_config('lock_timeout','5ms',true),
+                        set_config('statement_timeout', LEAST($1::bigint,
+                            NULLIF(EXTRACT(EPOCH FROM current_setting('statement_timeout')::interval) * 1000, 0)::bigint
+                        )::text, true)",
+            )
+                .bind(remaining.min(i32::MAX as u128) as i64)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -886,6 +920,20 @@ mod tests {
         assert!(usage.iter().any(|row| row.requests >= 90));
         if matches!(restarted.backend, DatabaseBackend::PostgreSql) {
             let locked_tenant = Uuid::now_v7();
+            assert_eq!(
+                restarted
+                    .allocation_reserve_until(
+                        locked_tenant,
+                        Some(0),
+                        (Uuid::now_v7(), None),
+                        ("a", 1),
+                        now,
+                        Instant::now(),
+                    )
+                    .await
+                    .unwrap(),
+                AllocationOutcome::Busy
+            );
             assert_eq!(
                 restarted
                     .allocation_reserve(locked_tenant, Some(0), Uuid::now_v7(), None, ("a", 1), now)
