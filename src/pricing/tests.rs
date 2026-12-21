@@ -173,9 +173,10 @@ async fn verify_catalog_price_batches(database: &Database) {
     }
     let source_specs = borrowed_sources(&sources);
     let http = reqwest::Client::new();
-    let result = sync_catalog_model_prices(database, &http, models.clone(), &source_specs, true)
-        .await
-        .unwrap();
+    let result =
+        sync_catalog_model_prices(database, &http, models.clone(), &source_specs, true, None)
+            .await
+            .unwrap();
     assert_eq!(
         result.imported, 501,
         "real writes must cross the 500-row batch boundary"
@@ -202,7 +203,7 @@ async fn verify_catalog_price_batches(database: &Database) {
         .map(|index| format!("{provider}/unmatched-{index}"))
         .collect::<Vec<_>>();
     full_catalog[9_999] = models[0].clone();
-    let full = sync_catalog_model_prices(database, &http, full_catalog, &source_specs, true)
+    let full = sync_catalog_model_prices(database, &http, full_catalog, &source_specs, true, None)
         .await
         .unwrap();
     assert_eq!(full.imported, 1);
@@ -213,6 +214,7 @@ async fn verify_catalog_price_batches(database: &Database) {
         vec![models[0].clone(); 10_001],
         &source_specs,
         true,
+        None,
     )
     .await
     .unwrap_err();
