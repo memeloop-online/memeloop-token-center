@@ -742,7 +742,7 @@ impl Database {
         tx: &mut Transaction<'_, Any>,
         owner: Uuid,
         archive_write: &ExactSecondaryWrite<'_>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<bool, ConversationContentError> {
         use sha2::{Digest, Sha256};
         let ReviewedSource::Pair {
             claim: exact,
@@ -2511,6 +2511,10 @@ impl Database {
             // Rebind and revalidate the lease and source on every fresh attempt.
             transaction.rollback().await?;
             drop(rebuild_guard);
+            #[cfg(test)]
+            if contention == "55P03" {
+                let _ = archive_retry::COPY_LOCK_RETRY.try_with(|signal| signal.notify_one());
+            }
             #[cfg(test)]
             if retries == 0
                 && contention == "explicit_session_busy"

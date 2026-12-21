@@ -7066,14 +7066,18 @@ async fn retained_request_copy_heartbeat_contract(database_url: String) {
         .unwrap();
     let projection_db = db.clone();
     let projection_exact = exact.clone();
-    let projection = tokio::spawn(async move {
-        projection_db
-            .project_exact_request_copy_at_interval(
-                &projection_exact,
-                REQUEST_COPY_HEARTBEAT_TEST_INTERVAL,
-            )
-            .await
-    });
+    let retry = std::sync::Arc::new(tokio::sync::Notify::new());
+    let projection = tokio::spawn(archive_retry::COPY_LOCK_RETRY.scope(
+        retry.clone(),
+        async move {
+            projection_db
+                .project_exact_request_copy_at_interval(
+                    &projection_exact,
+                    REQUEST_COPY_HEARTBEAT_TEST_INTERVAL,
+                )
+                .await
+        },
+    ));
     let owners = wait_for_request_copy_heartbeat_cycles(db, exact.request_id, 3).await;
     assert_eq!(owners.len(), 1, "one owner must own every renewal");
     let active_owner: String = sqlx::query_scalar(
@@ -7085,7 +7089,19 @@ async fn retained_request_copy_heartbeat_contract(database_url: String) {
     .await
     .unwrap();
     assert_eq!(active_owner, owners[0]);
+    // Reproduce the heartbeat's row lock while allowing the writer past the
+    // stats gate. The owner and source must survive the rolled-back attempt.
+    let mut heartbeat = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT request_id FROM conversation_projection_outbox WHERE request_id=$1 FOR NO KEY UPDATE")
+        .bind(exact.request_id.to_string())
+        .fetch_one(&mut *heartbeat)
+        .await
+        .unwrap();
     blocker.rollback().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), retry.notified())
+        .await
+        .expect("a busy lease row must retry the prepared write");
+    heartbeat.rollback().await.unwrap();
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(10), projection)
             .await

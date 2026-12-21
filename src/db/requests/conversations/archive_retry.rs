@@ -8,6 +8,11 @@ tokio::task_local! {
     pub(super) static FIRST_BUSY_ROLLBACK: Arc<tokio::sync::Barrier>;
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static COPY_LOCK_RETRY: Arc<tokio::sync::Notify>;
+}
+
 // These queues mirror existing PostgreSQL exclusion scopes, not authorization.
 // All database checks still run, including for writers in other processes.
 #[derive(Default)]
