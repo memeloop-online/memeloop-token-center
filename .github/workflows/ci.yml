@@ -330,7 +330,6 @@ jobs:
       - name: Cache the pinned RustSec scanner archive
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         continue-on-error: true
-        timeout-minutes: 1
         with:
           path: ${{ runner.temp }}/audit.tgz
           key: cargo-audit-linux-x64-0.22.2
