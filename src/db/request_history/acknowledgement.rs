@@ -1,14 +1,10 @@
 use super::*;
 
-// Only the compact receipt is latest-only. Every revision still needs its
-// own delivery proof and participates in allocation accounting.
-const POSTGRES_RECEIPTS: &str = "INSERT INTO request_history_identities AS i
-        (source,request_id,tenant_id,key_id,created_at,head_revision,acknowledged_revision,acknowledged_hash)
-     SELECT source,request_id,tenant_id,key_id,created_at,revision,revision,hash
-     FROM jsonb_to_recordset($1::jsonb) AS r(
-        source text,request_id text,tenant_id text,key_id text,
-        created_at bigint,revision bigint,hash text)
-     ON CONFLICT(source,request_id) DO UPDATE SET
+macro_rules! receipt_sql {
+    ($rows:literal) => {
+        concat!("INSERT INTO request_history_identities AS i
+        (source,request_id,tenant_id,key_id,created_at,head_revision,acknowledged_revision,acknowledged_hash) ",
+        $rows, " ON CONFLICT(source,request_id) DO UPDATE SET
         head_revision=CASE WHEN excluded.head_revision>i.head_revision
             THEN excluded.head_revision ELSE i.head_revision END,
         acknowledged_revision=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
@@ -16,8 +12,20 @@ const POSTGRES_RECEIPTS: &str = "INSERT INTO request_history_identities AS i
         acknowledged_hash=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
             THEN i.acknowledged_hash ELSE excluded.acknowledged_hash END
      WHERE i.tenant_id=excluded.tenant_id AND i.key_id=excluded.key_id
-        AND i.created_at=excluded.created_at";
+        AND i.created_at=excluded.created_at")
+    };
+}
 
+const POSTGRES_RECEIPTS: &str = receipt_sql!(
+    "SELECT source,request_id,tenant_id,key_id,created_at,revision,revision,hash
+     FROM jsonb_to_recordset($1::text::jsonb) AS r(
+        source text,request_id text,tenant_id text,key_id text,
+        created_at bigint,revision bigint,hash text)
+     ORDER BY source,request_id"
+);
+
+// Only the compact receipt is latest-only. Every revision still needs its
+// own delivery proof and participates in allocation accounting.
 pub(super) async fn record_receipts<'a>(
     tx: &mut Transaction<'_, Any>,
     acknowledged: impl IntoIterator<Item = &'a HistorySnapshot>,
@@ -41,24 +49,16 @@ pub(super) async fn record_receipts<'a>(
     if tx.as_mut().backend_name() == "PostgreSQL" {
         #[derive(serde::Serialize)]
         struct Receipt<'a> {
-            source: &'a str,
-            request_id: String,
-            tenant_id: String,
-            key_id: String,
-            created_at: i64,
+            #[serde(flatten)]
+            identity: &'a crate::request_history::HistoryIdentity,
             revision: i64,
             hash: String,
         }
         let receipts = latest
             .values()
             .map(|snapshot| {
-                let id = &snapshot.identity;
                 Ok(Receipt {
-                    source: id.source.as_str(),
-                    request_id: id.request_id.to_string(),
-                    tenant_id: id.tenant_id.to_string(),
-                    key_id: id.key_id.to_string(),
-                    created_at: id.created_at,
+                    identity: &snapshot.identity,
                     revision: snapshot.revision,
                     hash: crate::request_history::canonical_hash(snapshot)?,
                 })
@@ -76,29 +76,16 @@ pub(super) async fn record_receipts<'a>(
     }
     for snapshot in latest.into_values() {
         let id = &snapshot.identity;
-        let result = sqlx::query(
-            "INSERT INTO request_history_identities AS i
-                (source,request_id,tenant_id,key_id,created_at,head_revision,acknowledged_revision,acknowledged_hash)
-             VALUES ($1,$2,$3,$4,$5,$6,$6,$7)
-             ON CONFLICT(source,request_id) DO UPDATE SET
-                head_revision=CASE WHEN excluded.head_revision>i.head_revision
-                    THEN excluded.head_revision ELSE i.head_revision END,
-                acknowledged_revision=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
-                    THEN i.acknowledged_revision ELSE excluded.acknowledged_revision END,
-                acknowledged_hash=CASE WHEN i.acknowledged_revision>=excluded.acknowledged_revision
-                    THEN i.acknowledged_hash ELSE excluded.acknowledged_hash END
-             WHERE i.tenant_id=excluded.tenant_id AND i.key_id=excluded.key_id
-                AND i.created_at=excluded.created_at",
-        )
-        .bind(&id.source)
-        .bind(id.request_id.to_string())
-        .bind(id.tenant_id.to_string())
-        .bind(id.key_id.to_string())
-        .bind(id.created_at)
-        .bind(snapshot.revision)
-        .bind(crate::request_history::canonical_hash(snapshot)?)
-        .execute(&mut **tx)
-        .await?;
+        let result = sqlx::query(receipt_sql!("VALUES ($1,$2,$3,$4,$5,$6,$6,$7)"))
+            .bind(&id.source)
+            .bind(id.request_id.to_string())
+            .bind(id.tenant_id.to_string())
+            .bind(id.key_id.to_string())
+            .bind(id.created_at)
+            .bind(snapshot.revision)
+            .bind(crate::request_history::canonical_hash(snapshot)?)
+            .execute(&mut **tx)
+            .await?;
         if result.rows_affected() != 1 {
             return Err(AppError::storage("history_identity_changed").into());
         }
@@ -237,39 +224,25 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        let rows = sqlx::query_as::<_, (String, i64, i64, String)>(
-            "SELECT request_id,head_revision,acknowledged_revision,acknowledged_hash
+        let read_receipts = || {
+            sqlx::query_as::<_, (String, i64, i64, String)>(
+                "SELECT request_id,head_revision,acknowledged_revision,acknowledged_hash
              FROM request_history_identities WHERE source=$1 ORDER BY request_id",
-        )
-        .bind(&old.identity.source)
-        .fetch_all(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    other.identity.request_id.to_string(),
-                    other.revision,
-                    other.revision,
-                    crate::request_history::canonical_hash(&other).unwrap(),
-                ),
-                (
-                    new.identity.request_id.to_string(),
-                    new.revision,
-                    new.revision,
-                    crate::request_history::canonical_hash(&new).unwrap(),
-                ),
-            ]
-        );
-
-        let existing = receipt_snapshot(0x10, 50);
+            )
+            .bind(&old.identity.source)
+            .fetch_all(&db.pool)
+        };
+        let expected = [&other, &new].map(|s| {
+            (
+                s.identity.request_id.to_string(),
+                s.revision,
+                s.revision,
+                crate::request_history::canonical_hash(s).unwrap(),
+            )
+        });
+        assert_eq!(read_receipts().await.unwrap(), expected);
         let valid = receipt_snapshot(0x01, 3);
-        let mut tx = db.pool.begin().await.unwrap();
-        record_receipts(&mut tx, [&existing]).await.unwrap();
-        tx.commit().await.unwrap();
-
-        let mut wrong = existing.clone();
+        let mut wrong = new.clone();
         wrong.identity.tenant_id = Uuid::from_u128(3);
         wrong.revision = 51;
         wrong.payload = Some(serde_json::json!({"revision": 51}));
@@ -277,32 +250,7 @@ mod tests {
         assert!(record_receipts(&mut tx, [&valid, &wrong]).await.is_err());
         tx.rollback().await.unwrap();
 
-        let valid_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM request_history_identities WHERE source=$1 AND request_id=$2",
-        )
-        .bind(&valid.identity.source)
-        .bind(valid.identity.request_id.to_string())
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(valid_count, 0);
-        let receipt = sqlx::query_as::<_, (i64, i64, String)>(
-            "SELECT head_revision,acknowledged_revision,acknowledged_hash
-             FROM request_history_identities WHERE source=$1 AND request_id=$2",
-        )
-        .bind(&existing.identity.source)
-        .bind(existing.identity.request_id.to_string())
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            receipt,
-            (
-                existing.revision,
-                existing.revision,
-                crate::request_history::canonical_hash(&existing).unwrap(),
-            )
-        );
+        assert_eq!(read_receipts().await.unwrap(), expected);
     }
 
     async fn exercise(url: &str) {

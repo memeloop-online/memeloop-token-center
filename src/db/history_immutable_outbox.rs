@@ -1083,7 +1083,8 @@ impl Database {
         // the bounded page; misses still recheck under the writer fence below.
         let rows=sqlx::query(sqlx::AssertSqlSafe(format!("WITH page AS MATERIALIZED (
             SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export
-            WHERE snapshot IS NULL AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND revision<=COALESCE($7,9223372036854775807)))
+            WHERE snapshot IS NULL AND revision<=COALESCE($7,9223372036854775807)
+              AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6))
             ORDER BY revision {} LIMIT $1)
             SELECT p.*,i.snapshot AS captured FROM page p
             LEFT JOIN request_history_immutable_outbox i
@@ -2157,17 +2158,26 @@ mod tests {
             sqlx::query("INSERT INTO request_events(event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,status_code,input_tokens,output_tokens,cost_micros) VALUES($1,$2,$3,$4,42,'finished','openai','fixture',200,1,2,0)")
                 .bind(id.to_string()).bind(tenant.to_string()).bind(key.to_string()).bind(Uuid::now_v7().to_string()).execute(&db.pool).await.unwrap();
         }
+        let fenced = db
+            .history_pending_ordered(1, Some(oldest[0].revision), None, PageOrder::Newest)
+            .await
+            .unwrap();
+        assert_eq!(fenced[0].revision, oldest[0].revision);
+        let captured: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM request_history_immutable_outbox WHERE request_id IN ($1,$2)",
+        )
+        .bind(arrivals[0].to_string())
+        .bind(arrivals[1].to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(captured, 0, "capture respects the delivery ceiling");
         let live = db
             .history_pending_ordered(1, None, None, PageOrder::Newest)
             .await
             .unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].identity.request_id, arrivals[1]);
-        let fenced = db
-            .history_pending_ordered(1, Some(oldest[0].revision), None, PageOrder::Newest)
-            .await
-            .unwrap();
-        assert_eq!(fenced[0].revision, oldest[0].revision);
         db.history_acknowledge(&live).await.unwrap();
         let next = db
             .history_pending_ordered(1, None, None, PageOrder::Oldest)
