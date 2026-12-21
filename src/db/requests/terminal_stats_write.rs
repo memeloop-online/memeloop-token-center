@@ -877,7 +877,17 @@ impl Database {
             DatabaseBackend::Sqlite => "",
         };
         let existing_fact = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT CAST(CASE WHEN f.input_tokens = 0 AND f.output_tokens = 0 AND f.cached_input_tokens = 0 AND f.cache_write_tokens = 0 AND f.cost_micros = 0 AND EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.request_id = f.request_id AND p.tenant_id = f.tenant_id AND p.key_id = f.key_id AND p.unknown_reason IS NOT NULL) THEN 1 ELSE 0 END AS BIGINT) AS replaceable FROM request_stats_facts f WHERE f.request_id = $1{fact_lock}"
+            "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM pending_proxy_settlements p
+                WHERE p.request_id=f.request_id AND p.tenant_id=f.tenant_id AND p.key_id=f.key_id
+                AND ((p.unknown_reason IS NOT NULL AND f.input_tokens=0 AND f.output_tokens=0
+                      AND f.cached_input_tokens=0 AND f.cache_write_tokens=0 AND f.cost_micros=0)
+                  OR (f.error_code='gateway_owner_lost' AND p.state='applied' AND EXISTS (
+                      SELECT 1 FROM proxy_operational_terminals o JOIN terminal_projection_outbox t
+                        ON t.request_id=o.request_id AND t.status_code=o.status_code
+                      WHERE o.request_id=p.request_id AND o.receipt_id=p.receipt_id
+                        AND o.fence=p.fence AND o.owner_token=p.owner_token AND o.contract_digest=p.contract_digest
+                        AND t.error_code=COALESCE(o.error_code,'') AND t.error_code<>'gateway_owner_lost'))))
+              THEN 1 ELSE 0 END AS BIGINT) AS replaceable FROM request_stats_facts f WHERE f.request_id = $1{fact_lock}"
         )))
         .bind(&request_id)
         .fetch_optional(&mut *transaction)
@@ -910,10 +920,11 @@ impl Database {
             static UPSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!(
                 "INSERT INTO request_stats_facts (request_id, tenant_id, key_id, created_at, model, protocol, status_class, error_code, upstream_account_id, model_route_id, duration_ms, input_tokens, output_tokens, cached_input_tokens, cache_write_tokens, cache_known_read_tokens, cache_known_input_tokens, generation_units, billing_unit, service_tier, currency, cost_micros, session_id)
                  {TERMINAL_FACT_SELECT} ON CONFLICT(request_id) DO UPDATE SET status_class = excluded.status_class, error_code = excluded.error_code, upstream_account_id = excluded.upstream_account_id, model_route_id = excluded.model_route_id, duration_ms = excluded.duration_ms, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens, cached_input_tokens = excluded.cached_input_tokens, cache_write_tokens = excluded.cache_write_tokens, cache_known_read_tokens = excluded.cache_known_read_tokens, cache_known_input_tokens = excluded.cache_known_input_tokens, generation_units = excluded.generation_units, billing_unit = excluded.billing_unit, service_tier = excluded.service_tier, cost_micros = excluded.cost_micros
-                 WHERE request_stats_facts.tenant_id = excluded.tenant_id AND request_stats_facts.key_id = excluded.key_id AND request_stats_facts.currency = excluded.currency AND EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.request_id = excluded.request_id AND p.unknown_reason IS NOT NULL)",
+                 WHERE request_stats_facts.tenant_id = excluded.tenant_id AND request_stats_facts.key_id = excluded.key_id AND request_stats_facts.currency = excluded.currency AND CAST($2 AS BIGINT)=1",
             ));
             let inserted = sqlx::query(sqlx::AssertSqlSafe(UPSERT.as_str()))
             .bind(&request_id)
+            .bind(i64::from(replacing_unknown))
             .execute(&mut *transaction)
             .await?;
             if inserted.rows_affected() != 1 {
