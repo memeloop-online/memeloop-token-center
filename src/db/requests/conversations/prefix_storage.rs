@@ -1,7 +1,7 @@
 //! The observation fingerprint is a view of existing immutable prefix nodes.
 //! It is deliberately distinct from the full semantic leaf: inference has
 //! used at most 1024 atoms in the current writer; the leaf retains the entire sequence.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
 
@@ -44,6 +44,8 @@ pub(crate) struct PrefixPaths {
     verified: bool,
     // Only concurrent inserts missed by the lookup need a later read.
     deferred_keys: Option<Vec<String>>,
+    // Worker-only pre-probe result, consumed when content is inserted.
+    known_atoms: Option<HashSet<String>>,
     #[cfg(test)]
     pub(super) page_sizes: Vec<usize>,
 }
@@ -71,6 +73,42 @@ impl PrefixPaths {
             deferred_keys: Some(Vec::new()),
             ..Self::default()
         }
+    }
+
+    pub(super) async fn probe_committed(
+        &mut self,
+        connection: &mut sqlx::AnyConnection,
+        tenant_id: &str,
+        atoms: &[crate::conversation::SemanticAtom],
+        nodes: &[PrefixNode],
+    ) -> Result<(), sqlx::Error> {
+        let atom_batch = CONVERSATION_INSERT_BATCH_BIND_LIMIT / SEMANTIC_ATOM_INSERT_BIND_COUNT;
+        let mut atom_hashes = HashSet::new();
+        for batch in atoms.chunks(atom_batch) {
+            atom_hashes.extend(
+                existing_atoms(
+                    connection,
+                    tenant_id,
+                    batch.iter().map(|atom| atom.content_hash.as_str()),
+                )
+                .await?,
+            );
+        }
+        let node_batch = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
+        for batch in nodes.chunks(node_batch) {
+            self.query_keys(
+                connection,
+                tenant_id,
+                batch.iter().map(|node| node.node_hash.as_str()),
+            )
+            .await?;
+        }
+        self.known_atoms = Some(atom_hashes);
+        Ok(())
+    }
+
+    pub(super) fn take_known_atoms(&mut self) -> Option<HashSet<String>> {
+        self.known_atoms.take()
     }
 
     pub(super) fn extend_rows(&mut self, rows: Vec<AnyRow>) -> Result<(), sqlx::Error> {
@@ -359,7 +397,7 @@ fn placeholders(count: usize) -> String {
 }
 
 pub(super) async fn existing_atoms<'a>(
-    transaction: &mut Transaction<'_, Any>,
+    connection: &mut sqlx::AnyConnection,
     tenant_id: &str,
     hashes: impl ExactSizeIterator<Item = &'a str>,
 ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
@@ -372,7 +410,7 @@ pub(super) async fn existing_atoms<'a>(
         query = query.bind(hash);
     }
     query
-        .fetch_all(&mut **transaction)
+        .fetch_all(connection)
         .await?
         .into_iter()
         .map(|row| row.try_get("content_hash"))
