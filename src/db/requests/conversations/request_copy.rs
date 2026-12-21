@@ -1051,14 +1051,17 @@ impl Database {
         tx: &mut Transaction<'_, Any>,
         owner: Uuid,
         write: &ExactSecondaryWrite<'_>,
-    ) -> Result<bool, AppError> {
+    ) -> Result<bool, ConversationContentError> {
         use sha2::{Digest, Sha256};
         let ReviewedSource::Request(copy, claimed_hash) = write.source else {
             return Ok(false);
         };
         let id = copy.request_id.to_string();
         let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
-            " FOR UPDATE OF o,r,a SKIP LOCKED"
+            // Our own heartbeat briefly updates o. Surface contention as 55P03
+            // so the prepared writer retries after rollback, not as a missing
+            // binding. Other source rows retain their existing skip semantics.
+            " FOR UPDATE OF o NOWAIT FOR UPDATE OF r,a SKIP LOCKED"
         } else {
             ""
         };
