@@ -451,7 +451,7 @@ pub(in crate::api) async fn sync_upstream_models_and_routes(
                         .await?;
                     if managed_route_snapshot_is_current(&routes) {
                         price_sync =
-                            sync_discovered_model_prices(&state, account_id, &models).await;
+                            sync_discovered_model_prices(&state, account_id, &models, None).await;
                     }
                     routes
                 } else {
@@ -560,6 +560,7 @@ async fn sync_account_models(
     .await
 }
 
+#[derive(Clone, Copy)]
 enum CatalogScope<'a> {
     Tenant(&'a str),
     Scheduled { retry_before: i64 },
@@ -601,6 +602,11 @@ async fn sync_account_models_selected(
         .tenant_external_id
         .as_deref()
         .ok_or(AppError::NotFound)?;
+    let background_price_sync = if matches!(scope, CatalogScope::Tenant(_)) {
+        blocking
+    } else {
+        None
+    };
     let scheduled_retry_before = match scope {
         CatalogScope::Tenant(expected) if expected != tenant_external_id => {
             return Err(AppError::NotFound);
@@ -708,8 +714,19 @@ async fn sync_account_models_selected(
             }
             // Routing availability commits first. Price-source outages must not
             // undo a confirmed disappearance or turn discovery into a failure.
-            // Both the explicit endpoint and every background refresh enter here.
-            price_sync = sync_discovered_model_prices(state, account_id, &models).await;
+            // Manual and scheduled refreshes keep their foreground price
+            // contract. Only the OAuth worker follow-up detaches pricing from
+            // the renewal lane after the directory is durable.
+            price_sync = if let Some(blocking) = background_price_sync {
+                schedule_discovered_model_prices_background(
+                    state.clone(),
+                    account_id,
+                    models,
+                    blocking,
+                )
+            } else {
+                sync_discovered_model_prices(state, account_id, &models, None).await
+            };
         }
         Err(code) => {
             let catalog_code = match code {
@@ -765,6 +782,7 @@ async fn sync_discovered_model_prices(
     state: &AppState,
     account_id: Uuid,
     models: &[DiscoveredUpstreamModel],
+    reserved_permit: Option<crate::pricing::CatalogModelPriceSyncPermit>,
 ) -> CatalogPriceSyncResult {
     let price_models = models
         .iter()
@@ -782,6 +800,7 @@ async fn sync_discovered_model_prices(
         price_models,
         &sources,
         state.config.allow_oauth_loopback,
+        reserved_permit,
     )
     .await
     {
@@ -820,6 +839,33 @@ async fn sync_discovered_model_prices(
             }
         }
     }
+}
+
+fn schedule_discovered_model_prices_background(
+    state: AppState,
+    account_id: Uuid,
+    models: Vec<DiscoveredUpstreamModel>,
+    blocking: &crate::worker::BlockingTasks,
+) -> CatalogPriceSyncResult {
+    if models.is_empty() {
+        return CatalogPriceSyncResult::skipped();
+    }
+    let Some(permit) = crate::pricing::try_reserve_catalog_model_price_sync() else {
+        tracing::warn!(
+            %account_id,
+            "catalog committed; model price synchronization is deferred to the scheduled catalog refresh because pricing capacity is occupied"
+        );
+        return CatalogPriceSyncResult::skipped();
+    };
+    if !blocking.spawn(async move {
+        let _ = sync_discovered_model_prices(&state, account_id, &models, Some(permit)).await;
+    }) {
+        tracing::warn!(
+            %account_id,
+            "catalog committed but worker shutdown prevented background model price synchronization"
+        );
+    }
+    CatalogPriceSyncResult::skipped()
 }
 
 async fn discover_models(

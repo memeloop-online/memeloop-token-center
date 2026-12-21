@@ -2464,6 +2464,7 @@ mod tests {
     fn signed_omissions_preserve_host_privacy_and_reservations() {
         let mut body = json!({
             "input":[
+                {"type":"reasoning","encrypted_content":"550e8400-e29b-41d4-a716-446655440000-0","content":[{"type":"reasoning_text","text":"prior"}]},
                 {"type":"reasoning","id":"r","content":[{"type":"reasoning_text","text":"prior"}],"summary":[],"encrypted_content":"opaque"},
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}
             ],
@@ -2472,6 +2473,7 @@ mod tests {
         let rules = crate::plugin::provider_forward::RequestRules::OmitResponseOptions {
             fields: vec!["temperature".into()],
             omit_reasoning_content: true,
+            omit_indexed_reasoning_refs: true,
         };
         let plan = prepare_with_rules(
             &mut body,

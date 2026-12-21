@@ -716,6 +716,30 @@ async fn identity_page_scheduler_contract(database_url: String) {
         "later readiness must be retried without changing its body lease"
     );
     assert_eq!(count(id(100)).await, 0, "bad metadata remains isolated");
+    // No subsequent live insert moves the watermark past this receipt.
+    let last = Uuid::from_u128(u128::MAX);
+    seed_identity_page_task(&fixture, last, Some("last-ready"), false).await;
+    cursor = db
+        .update_declared_conversation_identity_pages(cursor.0.as_deref(), cursor.1.as_deref(), 1)
+        .await
+        .unwrap();
+    assert_eq!(count(last).await, 0);
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at = 1 WHERE request_id = $1")
+        .bind(last.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..80 {
+        cursor = db
+            .update_declared_conversation_identity_pages(
+                cursor.0.as_deref(),
+                cursor.1.as_deref(),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(count(last).await, 1, "wrap must include the live watermark");
     let unchanged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversation_projection_outbox WHERE attempts <> 0 OR lease_owner <> 'terminal-v118' OR lease_expires_at <> 9223372036854775807 OR projected_at IS NOT NULL OR terminal_lease_owner IS NOT NULL OR terminal_lease_expires_at IS NOT NULL")
         .fetch_one(&db.pool).await.unwrap();
     assert_eq!(

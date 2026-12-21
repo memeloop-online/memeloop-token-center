@@ -7,7 +7,10 @@ use crate::{
 };
 use futures_util::{StreamExt, future::BoxFuture, stream::SplitSink};
 use serde_json::Value;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -161,6 +164,7 @@ struct Native {
     socket: Socket,
     identity: Identity,
     response: String,
+    created_at: Instant,
     awaiting_ack: bool,
 }
 
@@ -227,6 +231,10 @@ impl ControlWrite {
 }
 
 const MISSING: &str = "previous_response_not_found";
+
+fn socket_expired(created_at: Instant, now: Instant, max_age: Option<Duration>) -> bool {
+    max_age.is_some_and(|max_age| now.saturating_duration_since(created_at) >= max_age)
+}
 
 fn warn_missing_parent(request_id: Uuid, stage: &'static str, source: MissingSource) {
     tracing::warn!(
@@ -739,6 +747,10 @@ impl Turn {
             protocol: session.protocol.cloned(),
             model: route.upstream_model.clone(),
         };
+        let max_connection_age = identity
+            .protocol
+            .as_ref()
+            .and_then(|protocol| protocol.max_connection_age);
         let idle = self
             .session
             .state
@@ -759,15 +771,22 @@ impl Turn {
                 if idle.identity == identity
                     && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
             {
-                let ready = tokio::select! {
-                    biased;
-                    _ = downstream.changed() => return Err("downstream_disconnected"),
-                    ready = upstream::reusable(&mut idle.socket) => ready,
+                let expired = socket_expired(idle.created_at, Instant::now(), max_connection_age);
+                // Check age only before reuse. A live turn keeps the socket it owns.
+                let ready = if expired {
+                    false
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = downstream.changed() => return Err("downstream_disconnected"),
+                        ready = upstream::reusable(&mut idle.socket) => ready,
+                    }
                 };
                 if !ready {
                     tracing::warn!(
                         request_id = %handshake.request_id,
                         continuation = self.previous.is_some(),
+                        expired,
                         missing_source = self
                             .previous
                             .is_some()
@@ -779,7 +798,7 @@ impl Turn {
                         return Err(MISSING);
                     }
                 }
-                ready.then_some(idle.socket)
+                ready.then_some((idle.socket, idle.created_at))
             }
             Some(old) if self.previous.is_some() => {
                 let old = &old.identity;
@@ -807,8 +826,8 @@ impl Turn {
             }
             _ => None,
         };
-        let mut socket = match reusable {
-            Some(socket) => socket,
+        let (mut socket, created_at) = match reusable {
+            Some((socket, created_at)) => (socket, created_at),
             // A delta cannot reconstruct the state of a lost native session.
             None if self.previous.is_some() => {
                 warn_missing_parent(
@@ -833,7 +852,7 @@ impl Turn {
                     result = upstream::connect(handshake, request) => result?,
                 };
                 match result {
-                    upstream::Handshake::Connected(socket) => *socket,
+                    upstream::Handshake::Connected(socket) => (*socket, Instant::now()),
                     upstream::Handshake::Rejected(response) => return Ok(response),
                 }
             }
@@ -855,6 +874,7 @@ impl Turn {
                 identity,
                 turn,
                 controls,
+                created_at,
                 None::<String>,
                 false,
             )),
@@ -865,6 +885,7 @@ impl Turn {
                     identity,
                     mut turn,
                     mut controls,
+                    created_at,
                     mut awaiting,
                     mut rejected,
                 )) = state
@@ -944,12 +965,15 @@ impl Turn {
                             socket,
                             identity,
                             response: id.to_owned(),
+                            created_at,
                             awaiting_ack: awaiting.is_some(),
                         })));
                     }
                     None
                 } else {
-                    Some((reader, writer, identity, turn, controls, awaiting, rejected))
+                    Some((
+                        reader, writer, identity, turn, controls, created_at, awaiting, rejected,
+                    ))
                 };
                 Ok(Some((
                     bytes::Bytes::from(format!("data: {event}\n\n")),
@@ -962,5 +986,31 @@ impl Turn {
             .body(reqwest::Body::wrap_stream(stream))
             .map_err(|_| "websocket_stream")?
             .into())
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    pub(in crate::api) fn idle_created_at(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .ok()?
+            .idle
+            .as_ref()
+            .map(|idle| idle.created_at)
+    }
+
+    pub(in crate::api) fn rewind_idle_created_at(&self, age: Duration) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(idle) = state.idle.as_mut() else {
+            return false;
+        };
+        let Some(created_at) = idle.created_at.checked_sub(age) else {
+            return false;
+        };
+        idle.created_at = created_at;
+        true
     }
 }

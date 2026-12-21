@@ -211,21 +211,35 @@ impl Database {
         tracing::debug!(target: "mtc_identity_update", stage = "live_page_done",
             count = live.len(), ?next_live, elapsed_ms = started.elapsed().as_millis() as u64,
             "conversation identity progress");
-        let before = history_before
-            .map(str::to_owned)
-            .or_else(|| live.last().cloned());
-        let history: Vec<String> = if let Some(before) = before {
+        // Only the initial descending page has already visited the newest
+        // receipt. On wrap, include the live high-water mark: its terminal
+        // may have become ready without another request arriving.
+        let before = match live_after {
+            None => history_before.or_else(|| live.last().map(String::as_str)),
+            Some(_) => history_before,
+        };
+        let history_budget = budget - live.len() as i64;
+        let history: Vec<String> = if history_budget == 0 {
+            Vec::new()
+        } else if let Some(before) = before {
             tracing::debug!(target: "mtc_identity_update", stage = "history_page_start",
                 history_before = %before, "conversation identity progress");
             sqlx::query_scalar(IDENTITY_HISTORY_PAGE)
                 .bind(before)
-                .bind(budget / 2)
+                .bind(history_budget)
                 .fetch_all(&self.pool)
                 .await?
         } else {
-            Vec::new()
+            sqlx::query_scalar(IDENTITY_LATEST_PAGE)
+                .bind(history_budget)
+                .fetch_all(&self.pool)
+                .await?
         };
-        let next_history = history.last().cloned().or_else(|| next_live.clone());
+        let next_history = if history_budget == 0 {
+            before.map(str::to_owned)
+        } else {
+            history.last().cloned()
+        };
         tracing::debug!(target: "mtc_identity_update", stage = "history_page_done",
             count = history.len(), ?next_history, wrapped = history.is_empty(),
             elapsed_ms = started.elapsed().as_millis() as u64,
