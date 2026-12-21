@@ -291,6 +291,7 @@
                 "protocol": { "const": "responses-v2" },
                 "beta": { "type": "string", "pattern": "^responses_websockets=[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
                 "continuation_missing_code": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+                "max_connection_age_seconds": { "type": "integer", "minimum": 1 },
                 "control": {
                   "type": "object",
                   "additionalProperties": false,
