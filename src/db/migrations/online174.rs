@@ -204,7 +204,8 @@ pub(super) async fn index_status(
         "SELECT quote_ident(n.nspname)||'.'||quote_ident(c.relname) AS qualified,
          COALESCE(i.indisvalid AND i.indisready AND i.indislive,false) AS usable,
          COALESCE(i.indrelid=to_regclass($1) AND a.amname='btree' AND NOT i.indisunique
-           AND NOT i.indisprimary AND NOT i.indisexclusion AND i.indexprs IS NULL
+           AND NOT i.indisprimary AND NOT i.indisexclusion
+           AND (i.indexprs IS NULL OR $3 LIKE '( CASE %')
            AND i.indnkeyatts=i.indnatts AND c.reloptions IS NULL
            AND NOT EXISTS (
              SELECT 1 FROM generate_series(0, i.indnkeyatts - 1) AS key_pos(pos)
@@ -212,9 +213,9 @@ pub(super) async fn index_status(
              LEFT JOIN pg_opclass op ON op.oid=i.indclass[pos]
              WHERE i.indoption[pos] IS DISTINCT FROM 0
                 OR op.opcdefault IS NOT TRUE OR op.opcmethod IS DISTINCT FROM c.relam
-                OR op.opcintype IS DISTINCT FROM attr.atttypid
-                OR i.indcollation[pos] IS DISTINCT FROM attr.attcollation)
-           AND (SELECT string_agg(pg_get_indexdef(c.oid,p,true), ', ' ORDER BY p)
+                OR (i.indkey[pos] <> 0 AND (op.opcintype IS DISTINCT FROM attr.atttypid
+                    OR i.indcollation[pos] IS DISTINCT FROM attr.attcollation)))
+           AND (SELECT string_agg(regexp_replace(pg_get_indexdef(c.oid,p,true), '[[:space:]]+', ' ', 'g'), ', ' ORDER BY p)
              FROM generate_series(1,i.indnkeyatts) p)=$3
            AND COALESCE(pg_get_expr(i.indpred,i.indrelid),'')=$4,false) AS correct
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace

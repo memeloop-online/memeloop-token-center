@@ -2217,15 +2217,22 @@ impl Database {
             online175::verify(&mut connection).await?;
             // The session migration lock still serializes deploys. Build outside
             // the transaction, including for fresh databases and current ledgers.
-            post_commit_indexes::TERMINAL_ORDER
-                .ensure(&mut connection)
+            // Concurrent builds can outlive a writer. Let statement_timeout bound
+            // the whole build on this dedicated close-on-drop connection.
+            sqlx::query("SET lock_timeout = 0")
+                .execute(&mut *connection)
                 .await?;
-            post_commit_indexes::EDGE_SOURCE
-                .ensure(&mut connection)
-                .await?;
-            post_commit_indexes::UNKNOWN_RECOVERY
-                .ensure(&mut connection)
-                .await?;
+            for index in [
+                post_commit_indexes::TERMINAL_ORDER,
+                post_commit_indexes::EDGE_SOURCE,
+                post_commit_indexes::UNKNOWN_RECOVERY,
+                post_commit_indexes::SESSION_DUE,
+                post_commit_indexes::SESSION_RECENT,
+                post_commit_indexes::SESSION_RETRY,
+                post_commit_indexes::SESSION_REBUILD,
+            ] {
+                index.ensure(&mut connection).await?;
+            }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
                 generation: 176,
             })?;
