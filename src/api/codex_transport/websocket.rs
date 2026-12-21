@@ -359,30 +359,6 @@ fn parent_state_keeps_one_recent_value_per_non_native_source() {
     );
 }
 
-#[cfg(test)]
-#[test]
-fn websocket_connection_age_is_checked_against_its_original_creation_instant() {
-    let created_at = Instant::now();
-    let max_age = Some(Duration::from_secs(45));
-
-    assert!(!socket_expired(created_at, created_at, max_age));
-    assert!(!socket_expired(
-        created_at,
-        created_at + Duration::from_secs(44),
-        max_age
-    ));
-    assert!(socket_expired(
-        created_at,
-        created_at + Duration::from_secs(45),
-        max_age
-    ));
-    assert!(!socket_expired(
-        created_at,
-        created_at + Duration::from_secs(45),
-        None
-    ));
-}
-
 impl Turn {
     pub(in crate::api) fn binding(&self) -> Option<Binding> {
         self.native.lock().ok()?.clone()
@@ -838,5 +814,31 @@ impl Turn {
             .body(reqwest::Body::wrap_stream(stream))
             .map_err(|_| "websocket_stream")?
             .into())
+    }
+}
+
+#[cfg(test)]
+impl Session {
+    pub(in crate::api) fn idle_created_at(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .ok()?
+            .idle
+            .as_ref()
+            .map(|idle| idle.created_at)
+    }
+
+    pub(in crate::api) fn rewind_idle_created_at(&self, age: Duration) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(idle) = state.idle.as_mut() else {
+            return false;
+        };
+        let Some(created_at) = idle.created_at.checked_sub(age) else {
+            return false;
+        };
+        idle.created_at = created_at;
+        true
     }
 }
