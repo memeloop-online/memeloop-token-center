@@ -1010,15 +1010,35 @@ impl Database {
                 }
             };
         }
-        precommit!(
-            insert_request_started_record_with_model_in_transaction(
-                &mut transaction,
-                &started_request,
-                now,
-                upstream_model,
-            )
-            .await
-        );
+        let inserted_owner = if initialize_owner
+            && !publish_started
+            && matches!(self.backend, DatabaseBackend::PostgreSql)
+        {
+            let owner = ProxyRequestOwner::new(&started_request);
+            let lease_started = tokio::time::Instant::now();
+            let legacy = precommit!(
+                self.insert_owned_proxy_record(
+                    &mut transaction,
+                    &started_request,
+                    now,
+                    upstream_model,
+                    &owner,
+                )
+                .await
+            );
+            Some((owner, lease_started, legacy))
+        } else {
+            precommit!(
+                insert_request_started_record_with_model_in_transaction(
+                    &mut transaction,
+                    &started_request,
+                    now,
+                    upstream_model,
+                )
+                .await
+            );
+            None
+        };
         if let Some(archive_body) = buffered_archive.as_ref() {
             BudgetHold::set_phase(&mut hold, "archive_capture");
             let prepared_request_batch = prepared_request_batch
@@ -1100,7 +1120,25 @@ impl Database {
                     })
             );
         }
-        let initial_owner = if initialize_owner {
+        let initial_owner = if let Some((owner, lease_started, legacy)) = inserted_owner {
+            precommit!(
+                super::started_duty::enqueue_proxy(
+                    &mut transaction,
+                    &started_request,
+                    now,
+                    upstream_model,
+                    input.key,
+                    legacy,
+                )
+                .await
+                .map_err(|error| admission_failure(
+                    input.request_id,
+                    "initial_owner",
+                    error
+                ))
+            );
+            Some((owner, lease_started, now))
+        } else if initialize_owner {
             let lease_started = tokio::time::Instant::now();
             let owner = precommit!(
                 self.initialize_proxy_request_owner(
@@ -1108,8 +1146,6 @@ impl Database {
                     &started_request,
                     now,
                     !publish_started,
-                    upstream_model,
-                    input.key,
                 )
                 .await
                 .map_err(|error| admission_failure(
@@ -2960,6 +2996,59 @@ pub(crate) async fn insert_request_started_record_in_transaction(
     insert_request_started_record_with_model_in_transaction(transaction, request, now, None).await
 }
 
+const CLAIM_LOCATOR: &str = "WITH claimed AS (INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1, $4, $2, $3) ON CONFLICT(id) DO NOTHING RETURNING id)";
+const RECORD_COLUMNS: &str = "id, tenant_id, key_id, created_at, protocol, model, request_object, reservation_id, upstream_account_id, model_route_id, upstream_model, currency, input_tokens, output_tokens, cost_micros";
+
+impl Database {
+    // The locator gates the insert, so a duplicate cannot acquire an owner.
+    // The reservation UUID is fresh: the financial row is only inserted at
+    // the transaction tail. Read the key currency directly on this path.
+    async fn insert_owned_proxy_record(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request: &NewRequest,
+        now: i64,
+        upstream_model: Option<&str>,
+        owner: &ProxyRequestOwner,
+    ) -> Result<bool, AppError> {
+        let sql = format!(
+            "{CLAIM_LOCATOR}
+             INSERT INTO request_records ({RECORD_COLUMNS}, proxy_owner_token, proxy_owner_expires_at)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,
+                    COALESCE((SELECT currency FROM key_records WHERE id=$3), ''),0,0,0,$12,{} + $13
+             FROM claimed RETURNING ({})",
+            self.request_owner_clock_sql(),
+            super::started_duty::LEGACY_WRITERS_SQL,
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(request.request_id.to_string())
+            .bind(request.tenant_id.to_string())
+            .bind(request.key_id.to_string())
+            .bind(now)
+            .bind(&request.protocol)
+            .bind(&request.model)
+            .bind(&request.request_object)
+            .bind(request.reservation_id.to_string())
+            .bind(request.upstream_account_id.map(|id| id.to_string()))
+            .bind(request.model_route_id.map(|id| id.to_string()))
+            .bind(upstream_model)
+            .bind(owner.token.to_string())
+            .bind(REQUEST_OWNER_LEASE_MILLIS)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|error| {
+                admission_failure(
+                    request.request_id,
+                    "owner_insert_with_route_snapshot",
+                    error.into(),
+                )
+            })?
+            .ok_or_else(|| {
+                AppError::BadRequest("request id is already owned by an existing request".into())
+            })
+    }
+}
+
 async fn insert_request_started_record_with_model_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request: &NewRequest,
@@ -2983,25 +3072,14 @@ async fn insert_request_started_record_with_model_in_transaction(
         ));
     }
     // A duplicate locator yields no row, so it can never start a second request.
-    macro_rules! insert_record {
-        ($prefix:literal, $source:literal) => {
-            concat!(
-                $prefix,
-                "INSERT INTO request_records (id, tenant_id, key_id, created_at, protocol, model, request_object, reservation_id, upstream_account_id, model_route_id, upstream_model, currency, input_tokens, output_tokens, cost_micros) ",
-                "SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE((SELECT account.currency FROM usage_reservations reservation JOIN credit_accounts account ON account.id = reservation.account_id WHERE reservation.id = $8 AND reservation.key_id = $3), (SELECT currency FROM key_records WHERE id = $3), ''), 0, 0, 0",
-                $source
-            )
-        };
-    }
-    let sql = if postgres {
-        insert_record!(
-            "WITH claimed AS (INSERT INTO request_record_locators (id, created_at, tenant_id, key_id) VALUES ($1, $4, $2, $3) ON CONFLICT(id) DO NOTHING RETURNING id) ",
-            " FROM claimed"
-        )
+    let (prefix, source) = if postgres {
+        (CLAIM_LOCATOR, " FROM claimed")
     } else {
-        insert_record!("", "")
+        ("", "")
     };
-    let inserted = sqlx::query(sql)
+    let sql = format!("{prefix} INSERT INTO request_records ({RECORD_COLUMNS})
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE((SELECT account.currency FROM usage_reservations reservation JOIN credit_accounts account ON account.id = reservation.account_id WHERE reservation.id = $8 AND reservation.key_id = $3), (SELECT currency FROM key_records WHERE id = $3), ''), 0, 0, 0{source}");
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&request_id)
         .bind(&tenant_id)
         .bind(&key_id)

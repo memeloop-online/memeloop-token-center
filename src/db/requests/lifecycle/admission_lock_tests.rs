@@ -685,6 +685,21 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let Some(fixture) = Fixture::postgres().await else {
         return;
     };
+    // Observing only the committed row would also pass with a second UPDATE.
+    sqlx::raw_sql(
+        "CREATE FUNCTION require_inline_owner() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF NEW.proxy_owner_token IS NULL OR NEW.proxy_owner_expires_at IS NULL THEN
+                RAISE EXCEPTION 'missing owner at admission insert';
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER require_inline_owner BEFORE INSERT ON request_records
+         FOR EACH ROW EXECUTE FUNCTION require_inline_owner();",
+    )
+    .execute(&fixture.contender.pool)
+    .await
+    .unwrap();
     let diagnostics = fixture.database.pool.diagnostics();
     let returned = diagnostics.return_requested.load(Ordering::Relaxed);
     let transfers = diagnostics.transaction_transfers.load(Ordering::Relaxed);
@@ -745,6 +760,18 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let lease = super::super::owner::REQUEST_OWNER_LEASE_MILLIS;
     assert!((before + lease..=after + lease).contains(&committed.2));
     assert_eq!(committed.4, 1);
+    let (currency, legacy): (String, bool) = sqlx::query_as(
+        "SELECT r.currency,d.legacy_marker FROM request_records r
+         JOIN request_started_event_duties d ON d.request_id=r.id AND d.created_at=r.created_at
+         WHERE r.id=$1 AND r.created_at=$2",
+    )
+    .bind(request_id.to_string())
+    .bind(request_created_at)
+    .fetch_one(&fixture.contender.pool)
+    .await
+    .unwrap();
+    assert_eq!(currency, fixture.key.currency);
+    assert!(!legacy);
 
     // A second admission for the same request cannot replace the committed
     // owner or reserve more credit on another connection.
