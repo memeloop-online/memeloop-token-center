@@ -257,6 +257,7 @@
                   "properties": {
                     "operation": { "const": "omit_response_options" },
                     "omit_reasoning_content": { "type": "boolean" },
+                    "omit_indexed_reasoning_refs": { "type": "boolean" },
                     "fields": { "type": "array", "minItems": 1, "uniqueItems": true,
                       "items": { "enum": ["temperature", "top_p", "truncation", "context_management", "generate", "prompt_cache_retention", "prompt_cache_options", "stream_options"] }
                     }
