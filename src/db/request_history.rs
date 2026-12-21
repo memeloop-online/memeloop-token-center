@@ -4,6 +4,7 @@ mod bootstrap;
 #[path = "../request_history/delivery_pool.rs"]
 mod delivery_pool;
 use super::*;
+use crate::request_history::migration::PageOrder;
 
 pub(super) const EVENT_SOURCE_PAGE_SQL: &str = "SELECT 'event' AS source,event_id AS request_id,tenant_id,key_id,event_at AS created_at FROM request_events WHERE event_at >= $1 AND (event_at,event_id) > ($1,$2) ORDER BY event_at,event_id LIMIT $3";
 
@@ -1149,13 +1150,24 @@ impl Database {
         ceiling: Option<i64>,
         scope: Option<&crate::request_history::ExactEventExport>,
     ) -> Result<Vec<HistorySnapshot>, HistoryError> {
+        self.history_pending_ordered(page_size, ceiling, scope, PageOrder::Oldest)
+            .await
+    }
+
+    pub(crate) async fn history_pending_ordered(
+        &self,
+        page_size: i64,
+        ceiling: Option<i64>,
+        scope: Option<&crate::request_history::ExactEventExport>,
+        order: PageOrder,
+    ) -> Result<Vec<HistorySnapshot>, HistoryError> {
         let started = std::time::Instant::now();
-        self.history_capture_pending_scoped(page_size, ceiling, scope)
+        self.history_capture_pending_scoped(page_size, ceiling, scope, order)
             .await?;
         let capture_ms = started.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
         let immutable = self
-            .history_immutable_pending_scoped(page_size, ceiling, scope)
+            .history_immutable_pending_scoped(page_size, ceiling, scope, order)
             .await?;
         if !immutable.is_empty() {
             tracing::info!(
@@ -1168,7 +1180,7 @@ impl Database {
         if !immutable.is_empty() {
             return Ok(immutable);
         }
-        let rows = sqlx::query("SELECT revision, source, request_id, tenant_id, key_id, created_at, snapshot FROM request_history_export WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7 AND snapshot IS NOT NULL)) ORDER BY revision LIMIT $1")
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT revision, source, request_id, tenant_id, key_id, created_at, snapshot FROM request_history_export WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7 AND snapshot IS NOT NULL)) ORDER BY revision {} LIMIT $1", order.sql())))
             .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         let mut snapshots = Vec::new();
         for row in rows {

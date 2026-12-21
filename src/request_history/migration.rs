@@ -496,6 +496,40 @@ pub(super) async fn export_batch_scoped(
     page_size: i64,
     scopes: &[super::ExactHistoryExport],
 ) -> Result<ExportReport, ExportFailure> {
+    export_ordered(
+        database,
+        lease_database,
+        client,
+        page_size,
+        scopes,
+        PageOrder::Oldest,
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PageOrder {
+    Newest,
+    Oldest,
+}
+
+impl PageOrder {
+    pub(crate) fn sql(self) -> &'static str {
+        match self {
+            Self::Newest => "DESC",
+            Self::Oldest => "ASC",
+        }
+    }
+}
+
+async fn export_ordered(
+    database: &Database,
+    lease_database: &Database,
+    client: &ClickHouse,
+    page_size: i64,
+    scopes: &[super::ExactHistoryExport],
+    order: PageOrder,
+) -> Result<ExportReport, ExportFailure> {
     let started = std::time::Instant::now();
     let failure = |stage, error| ExportFailure {
         stage,
@@ -517,7 +551,7 @@ pub(super) async fn export_batch_scoped(
     let phase = std::time::Instant::now();
     let snapshots = if scopes.is_empty() {
         database
-            .history_pending_scoped(page_size, ceiling, None)
+            .history_pending_ordered(page_size, ceiling, None, order)
             .await
             .map_err(|error| failure("capture_materialize", error))?
     } else {
@@ -640,6 +674,8 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
         .with_auxiliary_pool_max_connections(1)
         .independent_persistence_pool();
     let mut failure_buckets = BTreeMap::new();
+    // Alternate attempts, not ACKs: a failing page must not pin both ends.
+    let mut orders = [PageOrder::Newest, PageOrder::Oldest].into_iter().cycle();
     loop {
         if *shutdown.borrow() {
             return;
@@ -650,7 +686,7 @@ pub(crate) async fn run_worker(state: AppState, mut shutdown: watch::Receiver<bo
                 if let Some(client) = &client {
                     let result = match database.history_mode().await {
                         Ok(mode) if mode == "off" => Ok(ExportReport { attempted:0, acked:0 }),
-                        Ok(_) => export_batch(&database, &lease_database, client, 500).await,
+                        Ok(_) => export_ordered(&database, &lease_database, client, 500, &[], orders.next().unwrap()).await,
                         Err(error) => Err(ExportFailure { stage:"mode",attempted:0,acked:Some(0),source:None,revision:None,error }),
                     };
                     {

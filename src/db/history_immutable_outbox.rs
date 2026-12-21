@@ -1,6 +1,7 @@
 //! SQL-only capture at the terminal statistics write commit boundary.
 //! No ClickHouse or object-store operation belongs in this transaction.
 use super::*;
+use crate::request_history::migration::PageOrder;
 use sqlx::{Column, ValueRef};
 
 mod event_capture;
@@ -1057,7 +1058,7 @@ impl Database {
     /// Source triggers cannot commit a newer revision halfway through a capture.
     #[cfg(test)]
     pub(crate) async fn history_capture_pending(&self, page_size: i64) -> Result<(), AppError> {
-        self.history_capture_pending_scoped(page_size, None, None)
+        self.history_capture_pending_scoped(page_size, None, None, PageOrder::Oldest)
             .await
     }
     pub(crate) async fn history_capture_pending_scoped(
@@ -1065,6 +1066,7 @@ impl Database {
         page_size: i64,
         ceiling: Option<i64>,
         scope: Option<&crate::request_history::ExactEventExport>,
+        order: PageOrder,
     ) -> Result<(), AppError> {
         if self.history_mode().await.map_err(AppError::from)? == "off" {
             return Ok(());
@@ -1079,15 +1081,15 @@ impl Database {
         // rows with plain MVCC SELECTs; never reverse it with source FOR UPDATE.
         // A committed envelope needs no source read or journal lock. Probe only
         // the bounded page; misses still recheck under the writer fence below.
-        let rows=sqlx::query("WITH page AS MATERIALIZED (
+        let rows=sqlx::query(sqlx::AssertSqlSafe(format!("WITH page AS MATERIALIZED (
             SELECT revision,source,request_id,tenant_id,key_id,created_at FROM request_history_export
             WHERE snapshot IS NULL AND ($2 IS NULL OR (revision=$2 AND source=$8 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND revision<=COALESCE($7,9223372036854775807)))
-            ORDER BY revision LIMIT $1)
+            ORDER BY revision {} LIMIT $1)
             SELECT p.*,i.snapshot AS captured FROM page p
             LEFT JOIN request_history_immutable_outbox i
               ON i.revision=p.revision AND i.source=p.source AND i.request_id=p.request_id
               AND i.tenant_id=p.tenant_id AND i.key_id=p.key_id AND i.created_at=p.created_at
-            ORDER BY p.revision")
+            ORDER BY p.revision", order.sql())))
             .bind(page_size).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(ceiling).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         let pending = rows
             .into_iter()
@@ -1395,7 +1397,7 @@ impl Database {
         ceiling: Option<i64>,
     ) -> Result<Vec<crate::request_history::HistorySnapshot>, crate::request_history::HistoryError>
     {
-        self.history_immutable_pending_scoped(page_size, ceiling, None)
+        self.history_immutable_pending_scoped(page_size, ceiling, None, PageOrder::Oldest)
             .await
     }
     pub(crate) async fn history_immutable_pending_scoped(
@@ -1403,6 +1405,7 @@ impl Database {
         page_size: i64,
         ceiling: Option<i64>,
         scope: Option<&crate::request_history::ExactEventExport>,
+        order: PageOrder,
     ) -> Result<Vec<crate::request_history::HistorySnapshot>, crate::request_history::HistoryError>
     {
         use crate::request_history::{HistoryError, HistoryIdentity, HistorySnapshot};
@@ -1411,7 +1414,7 @@ impl Database {
         // Select only the indexed page before probing the legacy journal.
         // The join preserves the original legacy lookup identity and avoids one
         // connection checkout / SQL round trip per unfrozen delivery.
-        let rows = sqlx::query("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,CASE WHEN delivery_snapshot IS NULL THEN snapshot END AS snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision")
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("WITH page AS MATERIALIZED (SELECT revision,source,request_id,tenant_id,key_id,created_at,CASE WHEN delivery_snapshot IS NULL THEN snapshot END AS snapshot,delivery_snapshot FROM request_history_immutable_outbox WHERE revision <= COALESCE($2,9223372036854775807) AND ($3 IS NULL OR (revision=$3 AND source=$8 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7)) ORDER BY revision {} LIMIT $1) SELECT p.*,e.snapshot AS legacy_snapshot FROM page p LEFT JOIN request_history_export e ON p.delivery_snapshot IS NULL AND e.revision=p.revision AND e.source=p.source AND e.request_id=p.request_id ORDER BY p.revision", order.sql())))
             .bind(page_size).bind(ceiling).bind(scope.map(|s|s.revision)).bind(scope.map(|s|s.identity.request_id.to_string())).bind(scope.map(|s|s.identity.tenant_id.to_string())).bind(scope.map(|s|s.identity.key_id.to_string())).bind(scope.map(|s|s.identity.created_at)).bind(scope.map(|s|s.identity.source.as_str())).fetch_all(&self.pool).await?;
         let mut snapshots = Vec::with_capacity(rows.len());
         let summaries = SummaryBatch::default();
@@ -2144,6 +2147,38 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(neighbour, 1, "ACK leaves unrelated journal untouched");
+
+        // Leave an older frozen page and an uncaptured journal row in front
+        // of a new arrival. Both selection stages must reach the new revision.
+        let oldest = db.history_pending(1).await.unwrap();
+        assert_eq!(oldest[0].identity.request_id, ids[0]);
+        let arrivals = [Uuid::now_v7(), Uuid::now_v7()];
+        for id in arrivals {
+            sqlx::query("INSERT INTO request_events(event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,status_code,input_tokens,output_tokens,cost_micros) VALUES($1,$2,$3,$4,42,'finished','openai','fixture',200,1,2,0)")
+                .bind(id.to_string()).bind(tenant.to_string()).bind(key.to_string()).bind(Uuid::now_v7().to_string()).execute(&db.pool).await.unwrap();
+        }
+        let live = db
+            .history_pending_ordered(1, None, None, PageOrder::Newest)
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].identity.request_id, arrivals[1]);
+        let fenced = db
+            .history_pending_ordered(1, Some(oldest[0].revision), None, PageOrder::Newest)
+            .await
+            .unwrap();
+        assert_eq!(fenced[0].revision, oldest[0].revision);
+        db.history_acknowledge(&live).await.unwrap();
+        let next = db
+            .history_pending_ordered(1, None, None, PageOrder::Oldest)
+            .await
+            .unwrap();
+        assert_eq!(next[0].revision, oldest[0].revision);
+        db.history_acknowledge(&next).await.unwrap();
+        assert_eq!(
+            db.history_pending(1).await.unwrap()[0].identity.request_id,
+            arrivals[0]
+        );
     }
 
     #[tokio::test]
