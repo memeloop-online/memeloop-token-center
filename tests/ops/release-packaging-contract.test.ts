@@ -637,7 +637,7 @@ test('release contains only runtime images and no retired migration delivery sur
     'type=gha,scope=plugin-installer',
     'type=gha,scope=service-release-input',
   ]);
-  assert.equal(cachedPluginBuild?.with?.['cache-to'], 'type=gha,mode=max,scope=plugin-installer');
+  assert.equal(cachedPluginBuild?.with?.['cache-to'], "${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max,scope=plugin-installer' || '' }}");
   assert.equal(cachedPluginBuild?.with?.load, true);
   for (const line of workflow.split('\n').filter((line) => /cargo (?:build|clippy|test|run|tree)(?:\s|$)/.test(line))) assert.ok(line.includes('--locked'), `Cargo command lacks --locked: ${line}`);
   run(process.execPath, ['web/scripts/verify-github-workflow-policy.mjs', '.github/workflows/ci.yml', repository]);

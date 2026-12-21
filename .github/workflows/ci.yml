@@ -218,7 +218,6 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.70.0
-          cache: ${{ github.ref == 'refs/heads/master' }}
           skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
           scan-type: fs
           scan-ref: .
@@ -1442,7 +1441,7 @@ jobs:
             MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
             MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
           cache-from: type=gha,scope=service-release-input
-          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
       - name: Seal the binary identity for same-run acceptance
         if: steps.memory-scope.outputs.memory == 'true'
         run: >-
@@ -1717,7 +1716,7 @@ jobs:
           build-contexts: |
             release-input=${{ runner.temp }}/release-service-input
           cache-from: type=gha,scope=${{ matrix.cache_scope }}
-          cache-to: ${{ github.ref == 'refs/heads/master' && format('type=gha,mode=max,scope={0}', matrix.cache_scope) || '' }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
           provenance: mode=max
           sbom: true
       - name: Start the exact published service image
@@ -1734,7 +1733,6 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ matrix.image }}@${{ steps.build.outputs.digest }}
-          cache: ${{ github.ref == 'refs/heads/master' }}
           scanners: vuln
           vuln-type: os,library
           severity: HIGH,CRITICAL
