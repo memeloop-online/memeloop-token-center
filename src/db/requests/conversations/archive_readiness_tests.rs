@@ -7239,7 +7239,13 @@ async fn completed_request_copy_contract(database_url: String) {
     .await;
     let db = &fixture.state.db;
     let archive = &fixture.state.archive;
-    let (exact, _) = exact_request_projection_fixture(&fixture).await;
+    let (exact, _) = exact_request_projection_with_payload(
+        &fixture,
+        Bytes::from_static(
+            br#"{"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"two"}]}"#,
+        ),
+    )
+    .await;
     let body = prepare_exact_request_body(&fixture, &exact).await;
     let owner = fixture.claim().await;
     let prefix = db
@@ -7406,6 +7412,25 @@ async fn completed_request_copy_contract(database_url: String) {
     sqlx::query("UPDATE conversation_observations SET leaf_node_hash=$1 WHERE request_id=$2")
         .bind(&leaf)
         .bind(exact.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let original_context_atom: String =
+        sqlx::query_scalar("SELECT atom_hash FROM context_nodes WHERE tenant_id=$1 AND depth=1")
+            .bind(exact.tenant_id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    sqlx::query("UPDATE context_nodes SET atom_hash='corrupt' WHERE tenant_id=$1 AND depth=1")
+        .bind(exact.tenant_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(!db.request_copy_projection_matches(&exact).await.unwrap());
+    sqlx::query("UPDATE context_nodes SET atom_hash=$1 WHERE tenant_id=$2 AND depth=1")
+        .bind(&original_context_atom)
+        .bind(exact.tenant_id.to_string())
         .execute(&db.pool)
         .await
         .unwrap();
