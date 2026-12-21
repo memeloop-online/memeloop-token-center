@@ -620,21 +620,26 @@ impl Database {
         let request = exact.request_id.to_string();
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
-        let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
+        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let lock = if postgres {
             sqlx::query("SET LOCAL lock_timeout = '1s'")
-                .execute(&mut **tx)
-                .await?;
-            sqlx::query("SET LOCAL statement_timeout = '3s'")
                 .execute(&mut **tx)
                 .await?;
             " FOR UPDATE OF o SKIP LOCKED"
         } else {
             ""
         };
-        let select = format!("SELECT o.semantic_snapshot_json
+        let snapshot = if postgres {
+            "encode(sha256(convert_to(o.semantic_snapshot_json,'UTF8')),'hex')"
+        } else {
+            "o.semantic_snapshot_json"
+        };
+        let select = format!("SELECT {snapshot}
             FROM conversation_projection_outbox o
             WHERE o.request_id=$1 AND o.tenant_id=$2 AND o.key_id=$3
               AND o.projected_at IS NULL AND ({LEGACY_TERMINAL_BODY})
+              AND o.semantic_snapshot_json IS NOT NULL
+              AND o.semantic_snapshot_json <> ''
               AND terminal_lease_owner IS NOT DISTINCT FROM $4
               AND terminal_lease_expires_at IS NOT DISTINCT FROM $5
               AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $6)
@@ -661,9 +666,12 @@ impl Database {
         let Some(snapshot) = snapshot else {
             return Ok(false);
         };
-        Ok(!snapshot.is_empty()
-            && format!("{:x}", Sha256::digest(snapshot.as_bytes()))
-                == exact.semantic_snapshot_sha256)
+        let semantic_snapshot_sha256 = if postgres {
+            snapshot
+        } else {
+            format!("{:x}", Sha256::digest(snapshot.as_bytes()))
+        };
+        Ok(semantic_snapshot_sha256 == exact.semantic_snapshot_sha256)
     }
 
     pub(crate) async fn claim_exact_secondary_session_body(
