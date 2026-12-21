@@ -384,8 +384,19 @@ test('browser scope controls only presentation contracts and their reports', () 
   const web = workflow.slice(workflow.indexOf('\n  web-e2e:'), workflow.indexOf('\n  rust:'));
   assert.match(web, /if: needs\.changes\.outputs\.web == 'true'/);
   assert.doesNotMatch(web, /--test-shard=/);
-  assert.match(web, /if: needs\.changes\.outputs\.web == 'true' && needs\.changes\.outputs\.browser_contracts == 'true'/);
-  assert.match(web, /run: npm run typecheck/);
-  assert.match(web, /run: npm run build/);
+  assert.match(web, /if: needs\.changes\.outputs\.browser_contracts == 'true'/);
+  assert.doesNotMatch(web, /run: npm run typecheck$/m);
+  assert.match(web, /run: npm run build\s+- run: npm run typecheck:e2e/);
+  const { scripts } = JSON.parse(readFileSync(join(repository, 'web/package.json'), 'utf8'));
+  assert.match(scripts.build, /^tsc -b && vite build$/);
+  assert.match(scripts['typecheck:e2e'], /^tsc -p e2e\/tsconfig\.json\b/);
   assert.match(web, /run: npm run test:e2e/);
+});
+
+test('packaging runs the Docker release contract once through the release suite', () => {
+  const workflow = readFileSync(join(repository, '.github/workflows/ci.yml'), 'utf8');
+  const suite = readFileSync(join(repository, 'scripts/ci/run-release-source-contracts.ts'), 'utf8');
+  assert.equal(workflow.match(/run: node scripts\/ci\/run-release-source-contracts\.ts/g)?.length, 1);
+  assert.doesNotMatch(workflow, /release-packaging-contract\.test\.ts/);
+  assert.equal(suite.match(/tests\/ops\/release-packaging-contract\.test\.ts/g)?.length, 1);
 });

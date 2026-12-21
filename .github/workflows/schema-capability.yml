@@ -1,15 +1,7 @@
 name: schema-capability
 on:
-  pull_request:
-    paths:
-      - src/db/capability.rs
-      - src/db/capability/**
-      - src/db/migrations/**
-      - .github/workflows/schema-capability.yml
+  # PRs use CI's all-feature Clippy, PostgreSQL shards and exact HTTP check.
   workflow_dispatch:
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
