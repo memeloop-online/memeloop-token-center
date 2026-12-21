@@ -2484,10 +2484,16 @@ mod tests {
                 .expect("OAuth refresh phase must reach its deadlock guard"),
             Some(expected)
         );
-        let error = match competing_writer.begin_write_transaction().await {
-            Ok(_) => panic!("the refresh phase must hold SQLite's write reservation"),
-            Err(error) => error,
-        };
+        // busy_timeout belongs to a connection, not the pool. Probe that same connection.
+        let mut probe = competing_writer.pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *probe)
+            .await
+            .unwrap();
+        let error = sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *probe)
+            .await
+            .expect_err("the refresh phase must hold SQLite's write reservation");
         assert!(
             error.to_string().contains("busy") || error.to_string().contains("locked"),
             "expected SQLITE_BUSY from competing BEGIN IMMEDIATE: {error}"
@@ -2726,10 +2732,6 @@ mod tests {
             .await
             .unwrap();
 
-        sqlx::query("PRAGMA busy_timeout = 0")
-            .execute(&competing_writer.pool)
-            .await
-            .unwrap();
         let (mut phases, resume) = arm_refresh_phase_seam(&state.db, original.id).await;
         let disconnect_state = state.clone();
         let disconnect = tokio::spawn(async move {
@@ -2839,10 +2841,6 @@ mod tests {
                 },
                 state.config.key_pepper.as_bytes(),
             )
-            .await
-            .unwrap();
-        sqlx::query("PRAGMA busy_timeout = 0")
-            .execute(&competing_writer.pool)
             .await
             .unwrap();
         let (mut phases, resume) = arm_refresh_phase_seam(&state.db, account.id).await;

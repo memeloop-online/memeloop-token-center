@@ -577,23 +577,14 @@ async fn upload_case(length: usize, reused: bool) {
 }
 
 #[tokio::test]
-async fn socks_cleartext_h2_fresh_243_kib() {
-    upload_case(243 * 1024, false).await;
-}
-
-#[tokio::test]
-async fn socks_cleartext_h2_fresh_961_kib() {
-    upload_case(961 * 1024, false).await;
-}
-
-#[tokio::test]
-async fn socks_cleartext_h2_idle25_243_kib() {
-    upload_case(243 * 1024, true).await;
-}
-
-#[tokio::test]
-async fn socks_cleartext_h2_idle25_961_kib() {
-    upload_case(961 * 1024, true).await;
+async fn socks_cleartext_h2_fresh_and_reused_uploads() {
+    // Each case owns a listener and client. Overlap the real idle and header delays.
+    tokio::join!(
+        upload_case(243 * 1024, false),
+        upload_case(961 * 1024, false),
+        upload_case(243 * 1024, true),
+        upload_case(961 * 1024, true),
+    );
 }
 
 async fn write_fixture_frame(
