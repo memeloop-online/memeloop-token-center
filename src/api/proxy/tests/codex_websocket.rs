@@ -80,7 +80,7 @@ async fn websocket_native_http_responses_preserves_tool_history_and_model_alias(
 }
 
 #[tokio::test]
-async fn websocket_http_bridge_prewarms_locally_and_never_replays_a_delta() {
+async fn websocket_http_bridge_prewarms_locally_and_rebuilds_tool_history() {
     let upstream = MockServer::start().await;
     let fixture = response_usage_fixture_with_uri_contract_driver_model_and_config(
         "websocket-chat-bridge",
@@ -160,8 +160,7 @@ async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockSe
         "reasoning":{"effort":"high"},"text":{"verbosity":"low"}});
     let user = json!({"role":"user","content":"next"});
     let output = json!({"type":"function_call_output","call_id":"call-shell","output":"hello"});
-    let mut call = Value::Null;
-    for index in 0..4 {
+    for index in 0..3 {
         client
             .send(Message::Text(frame.to_string().into()))
             .await
@@ -180,17 +179,6 @@ async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockSe
         })
         .await
         .unwrap();
-        if index == 2 {
-            assert_eq!(terminal["status"], 400, "{terminal}");
-            assert_eq!(terminal["error"]["code"], "previous_response_not_found");
-            assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
-            frame
-                .as_object_mut()
-                .unwrap()
-                .remove("previous_response_id");
-            frame["input"] = json!([user, call, output]);
-            continue;
-        }
         assert_eq!(terminal["type"], "response.completed", "{terminal}");
         let response = &terminal["response"];
         if index == 0 {
@@ -199,7 +187,7 @@ async fn websocket_tool_roundtrip(fixture: &CodexRouteFixture, upstream: &MockSe
             frame.as_object_mut().unwrap().remove("generate");
             frame["input"] = json!([user]);
         } else if index == 1 {
-            call = response["output"][0].clone();
+            let call = &response["output"][0];
             assert_eq!(call["type"], "function_call");
             assert_eq!(call["name"], "shell");
             assert_eq!(call["call_id"], "call-shell");
