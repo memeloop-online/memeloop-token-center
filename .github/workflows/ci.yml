@@ -21,7 +21,6 @@ env:
   # Product builds do not run the vendored OCI client's own tests or render the docs site.
   CI_SOURCE_PATHS: |
     /*
-    /.github/actions/rust-cache/
     !/vendor/oci-client/tests/fixtures/blob.tar.gz
     !/docs/screenshots/
     !/docs/public/images/

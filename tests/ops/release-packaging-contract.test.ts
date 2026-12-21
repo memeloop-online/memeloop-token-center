@@ -109,7 +109,7 @@ test('both web checks reuse only the locked Playwright Chromium installation on 
   assert.equal(install?.run, "import(process.cwd() + '/scripts/ci-chromium.mjs').then(module => module.install(process.env.RUNNER_KIND))");
   assert.equal(install?.['continue-on-error'], undefined);
   assert.equal(restore?.if, "runner.environment == 'self-hosted' && steps.browsers.outputs.complete == 'false'");
-  assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true'`);
+  assert.equal(save?.if, `${restore?.if} && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'`);
   for (const [step, operation] of [[restore, 'restore'], [save, 'save']] as const) {
     assert.equal(step?.uses, `actions/cache/${operation}@0057852bfaa89a56745cba8c7296529d2fc39830`);
     assert.equal(step?.['continue-on-error'], true);
