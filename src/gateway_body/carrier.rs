@@ -612,7 +612,13 @@ impl BodyCarrier {
                 }
                 let full_group =
                     response_spill_groups && groups.queued_bytes >= response_group_bytes;
-                if (full_group || (needs_spill && pending_spill.is_none()))
+                // A partial spill turns a small response into a mix of object
+                // and RAM segments that needs multipart workspace at EOF.
+                // Keep its already charged frames together for the direct PUT.
+                let direct_put = response_spill_groups
+                    && source.length
+                        <= crate::response_archive_spool::CAPTURE_COALESCE_BYTES as u64;
+                if (full_group || (needs_spill && !direct_put && pending_spill.is_none()))
                     && spill_error.is_none()
                     && let Some(persistence) = &background_spill
                 {
@@ -1947,6 +1953,40 @@ mod tests {
             actual.extend_from_slice(&chunk.unwrap());
         }
         assert_eq!(actual, expected);
+        assert_eq!(memory.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn small_response_under_retention_pressure_keeps_the_direct_put_path() {
+        use crate::api::proxy::persistence::Persistence;
+        let persistence = Arc::new(Persistence::default());
+        let memory = persistence.stream_memory.reservation().shared_budget();
+        let _held = memory
+            .try_reserve_carrier_retained(memory.snapshot().3)
+            .unwrap();
+        let archive = ArchiveStore::single_put_memory_transport_for_test();
+        let staging = archive
+            .new_response_staging_key(uuid::Uuid::now_v7(), None)
+            .unwrap();
+        let input = stream::iter([4096, 18548].map(|len| {
+            let credit = memory.try_reserve_ingress_bytes(len + 256).unwrap();
+            Ok::<_, std::io::Error>((Bytes::from(vec![1; len]), Some(credit)))
+        }));
+        let source = BodyCarrier::capture_owned(
+            input,
+            CarrierCapture::new(memory.clone(), Some(archive), staging)
+                .with_upload_workspace(persistence.clone())
+                .with_background_spill(persistence.clone())
+                .with_response_spill_groups(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(persistence.pending_archives_for_test(), 0);
+        let frames = source
+            .resident_segments(crate::response_archive_spool::CAPTURE_COALESCE_BYTES)
+            .unwrap();
+        assert_eq!(frames.iter().map(Bytes::len).sum::<usize>(), 22644);
+        drop((frames, source));
         assert_eq!(memory.snapshot().0, 0);
     }
 
