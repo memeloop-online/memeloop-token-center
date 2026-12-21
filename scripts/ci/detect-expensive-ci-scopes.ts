@@ -91,6 +91,10 @@ const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.
 // ignored cases run only against the release binary, so keep them in scope.
 const rustTestsOnly = verifiedPr && paths.every(path =>
   /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
+// Proxy fixtures can need a signed binary, but neither they nor the Cucumber
+// steps are inputs to the browser app or the migration CLI.
+const requestTestsOnly = verifiedPr && paths.every(path =>
+  /^(?:tests\/cucumber|(?:tests\/steps|src\/api\/proxy\/tests)(?:\/\w+)+)\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
@@ -114,7 +118,7 @@ const presentationOnly = changes.length > 0
   && changes.every(({ paths }) => paths.every((path) => /^(?:docs|web)\//.test(path)));
 const staticContractsOnly = changes.length > 0 && changes.every(({ paths }) => paths.every((path) => path.startsWith('tests/ops/')));
 const staticOnly = staticContractsOnly || staticPr;
-const web = fullCoverage || !(staticOnly || rustTestsOnly);
+const web = fullCoverage || !(staticOnly || rustTestsOnly || requestTestsOnly);
 const rust = fullCoverage || !(staticOnly || presentationOnly);
 // Narrow individual jobs only for verified PRs, including both sides of moves.
 // Service E2E, Rust and memory coverage do not depend on these exclusions.
@@ -151,7 +155,7 @@ const browserContracts = web && !browserUnchanged;
 // observation_prefix migration code uses conversations::prefix_storage.
 const migrationUnchanged = verifiedPr && paths.every(path => runtimeInputs.has(path) || forwardingInputs.has(path)
   || /^src\/(?:api\/proxy\/routing|db\/requests\/(?:lifecycle|metered_usage_write|terminal_stats_write))(?:\/\w+)*\.rs$/.test(path));
-const migration = rust && !rustTestsOnly && !migrationUnchanged;
+const migration = rust && !rustTestsOnly && !requestTestsOnly && !migrationUnchanged;
 
 // CNPG backup contracts exercise Docker, pinned fixture images and deployment
 // preparations. Keep verified PRs on the full path for backup, deployment, CI
