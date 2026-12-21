@@ -1,0 +1,14 @@
+name: Rust cache
+description: Restore the shared Cargo cache and only write it when explicitly enabled.
+inputs:
+  save-if:
+    description: Whether the cache may be saved after a successful job.
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      with:
+        shared-key: ${{ runner.environment == 'self-hosted' && 'rust-suite' || 'rust' }}
+        save-if: ${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}

@@ -21,6 +21,7 @@ env:
   # Product builds do not run the vendored OCI client's own tests or render the docs site.
   CI_SOURCE_PATHS: |
     /*
+    /.github/actions/rust-cache/
     !/vendor/oci-client/tests/fixtures/blob.tar.gz
     !/docs/screenshots/
     !/docs/public/images/
@@ -137,6 +138,7 @@ jobs:
             /scripts/ci/github-release-notes.ts
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
+            /.github/actions/rust-cache/
       - name: Fetch the exact pre-push commit if missing
         if: runner.environment == 'self-hosted' && github.event_name == 'push'
         env:
@@ -216,6 +218,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.70.0
+          cache: ${{ github.ref == 'refs/heads/master' }}
           skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
           scan-type: fs
           scan-ref: .
@@ -373,6 +376,11 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
     timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     defaults:
       run:
         working-directory: web
@@ -406,10 +414,8 @@ jobs:
         if: needs.memory-binary.outputs.memory != 'true' && runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
       - run: npm ci --no-audit
       - run: npm run build
       - run: npm run typecheck:e2e
@@ -526,7 +532,7 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         with:
           save-if: ${{ env.SAVE_RUST_CACHE }}
       - name: Install PostgreSQL and SQLite migration clients
@@ -700,9 +706,7 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
+      - uses: ./.github/actions/rust-cache
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
@@ -890,9 +894,9 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
+          save-if: ${{ github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && startsWith(matrix.name, 'suite') && matrix.name != 'suite-2' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -1025,6 +1029,11 @@ jobs:
     needs: [changes, memory-binary]
     if: needs.changes.outputs.migration == 'true'
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     services:
       postgres:
         image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
@@ -1067,10 +1076,8 @@ jobs:
         if: needs.memory-binary.outputs.memory != 'true' && runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-        with:
-          save-if: ${{ env.SAVE_RUST_CACHE }}
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
@@ -1435,7 +1442,7 @@ jobs:
             MTC_BUILD_TIMESTAMP_INPUT=${{ steps.release-input.outputs.timestamp }}
             MTC_BUILD_TARGET_INPUT=${{ steps.release-input.outputs.target }}
           cache-from: type=gha,scope=service-release-input
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
       - name: Seal the binary identity for same-run acceptance
         if: steps.memory-scope.outputs.memory == 'true'
         run: >-
@@ -1710,7 +1717,7 @@ jobs:
           build-contexts: |
             release-input=${{ runner.temp }}/release-service-input
           cache-from: type=gha,scope=${{ matrix.cache_scope }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.cache_scope }}
+          cache-to: ${{ github.ref == 'refs/heads/master' && format('type=gha,mode=max,scope={0}', matrix.cache_scope) || '' }}
           provenance: mode=max
           sbom: true
       - name: Start the exact published service image
@@ -1727,6 +1734,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ matrix.image }}@${{ steps.build.outputs.digest }}
+          cache: ${{ github.ref == 'refs/heads/master' }}
           scanners: vuln
           vuln-type: os,library
           severity: HIGH,CRITICAL
@@ -2009,7 +2017,7 @@ jobs:
           cache-from: |
             type=gha,scope=plugin-installer
             type=gha,scope=service-release-input
-          cache-to: type=gha,mode=max,scope=plugin-installer
+          cache-to: ${{ github.ref == 'refs/heads/master' && 'type=gha,mode=max,scope=plugin-installer' || '' }}
       - name: Build and exercise the hardened plugin installer image
         if: needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
         env:
