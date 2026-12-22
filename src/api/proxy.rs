@@ -1196,6 +1196,7 @@ async fn proxy_with_cancellation_guard(
         &model,
         protocol.name(),
         request_endpoint,
+        &key.currency,
     ))
     .await?;
     // Session lookups can schedule background reads. Only touch the effective
@@ -1219,6 +1220,7 @@ async fn proxy_with_cancellation_guard(
         // its stable seed is still passed to group_routing::prepare.
         selection_seed: request_id,
     };
+    let candidate_price = snapshot.price.clone();
     let candidates = snapshot.select(route_selection, pinned_account.is_some())?;
     candidate_query.finish("completed", None, None);
     let request_json = Box::pin(queued.resume(memory.clone())).await?;
@@ -1248,6 +1250,7 @@ async fn proxy_with_cancellation_guard(
         codex_multi_agent_v2_request,
         route_selection,
         candidates,
+        candidate_price,
     ))
     .await
 }
@@ -1276,6 +1279,7 @@ async fn route_parsed_request(
     codex_multi_agent_v2_request: bool,
     route_selection: RouteSelectionOptions,
     mut candidates: Vec<AuthorizedUpstreamCandidate>,
+    candidate_price: Option<std::sync::Arc<(String, crate::model::ModelPrice)>>,
 ) -> Result<Response, AppError> {
     let request_id = diagnostic_context.request_id;
     let selection_seed = routing_selection_seed(&key, request_id, &conversation_hints);
@@ -1345,6 +1349,11 @@ async fn route_parsed_request(
     let price_database = state.db.clone();
     let price_lookup = prefetch_key.clone().map(|model| {
         Box::pin(async move {
+            if let Some(batch) = candidate_price
+                && batch.0 == model
+            {
+                return Ok((batch.1.clone(), None));
+            }
             load_model_price_for_admission(
                 &price_database,
                 &model,

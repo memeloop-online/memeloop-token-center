@@ -496,6 +496,7 @@ async fn occupied_budget_never_grants_requested_rewritten_or_cross_tenant_models
                             &applied.model,
                             "openai",
                             None,
+                            &authorized.currency,
                         )
                         .await?
                         .select(

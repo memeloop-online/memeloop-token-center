@@ -26,13 +26,14 @@ pub(crate) struct DispatchCandidates {
     tenant_id: Uuid,
     key_id: Uuid,
     rows: std::sync::Arc<Vec<AnyRow>>,
+    pub(crate) price: Option<std::sync::Arc<(String, crate::model::ModelPrice)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum EmptySnapshot {
+enum EmptySnapshot<'a> {
     ReturnEmpty,
     Fallback,
-    CheckGrantBeforeFallback,
+    CheckGrantBeforeFallback(&'a str),
 }
 
 type DispatchSnapshot = (
@@ -315,6 +316,7 @@ impl Database {
         public_model: &str,
         protocol: &str,
         request_endpoint: Option<&'static str>,
+        currency: &str,
     ) -> Result<DispatchCandidates, AppError> {
         self.list_dispatch_candidates_snapshot(
             key_id,
@@ -322,7 +324,7 @@ impl Database {
             public_model,
             protocol,
             request_endpoint,
-            EmptySnapshot::CheckGrantBeforeFallback,
+            EmptySnapshot::CheckGrantBeforeFallback(currency),
         )
         .await
     }
@@ -356,7 +358,7 @@ impl Database {
         public_model: &str,
         protocol: &str,
         request_endpoint: Option<&'static str>,
-        empty: EmptySnapshot,
+        empty: EmptySnapshot<'_>,
     ) -> Result<DispatchCandidates, AppError> {
         // Availability is read in the existing candidate snapshot, never by a
         // remote probe or a new per-attempt health query.
@@ -415,6 +417,10 @@ impl Database {
             key_pair_rank = key_pair_rank_sql(signals, 4, "candidates.upstream_model"),
         ));
         use crate::db::queued_reads::Read;
+        let currency = match empty {
+            EmptySnapshot::CheckGrantBeforeFallback(currency) => Some(currency.to_uppercase()),
+            _ => None,
+        };
         let key = (
             tenant_id,
             key_id,
@@ -422,9 +428,10 @@ impl Database {
             protocol.to_owned(),
             request_endpoint,
             signals,
+            currency.clone(),
         );
-        let rows = match self
-            .queued_read(&self.pool.group_reads.candidates, key)
+        let (rows, price) = match self
+            .queue_generation(&self.pool.group_reads.candidates, key, true)
             .await?
         {
             Read::Shared(rows) => rows,
@@ -440,14 +447,52 @@ impl Database {
                     .bind(request_endpoint)
                     .fetch_all(&mut *connection)
                     .await?;
-                connection.finish();
-                let rows = std::sync::Arc::new(rows);
-                let _ = sender.send(rows.clone());
-                rows
+                // Only readers admitted before candidate SQL can receive this
+                // price. Avoid a second FIFO checkout for the entire cohort.
+                let price = if sender.receiver_count() > 0
+                    && rows.len() <= PROXY_ROUTING_POLICY.max_resolved_candidates()
+                    && let Some(currency) = currency
+                    && let Some(first) = rows.first()
+                {
+                    let model: String = first.try_get("upstream_model")?;
+                    if rows.iter().skip(1).all(|row| {
+                        row.try_get::<String, _>("upstream_model")
+                            .is_ok_and(|other| other == model)
+                    }) {
+                        Box::pin(Self::read_admission_price(
+                            &mut connection,
+                            &model,
+                            &currency,
+                        ))
+                        .await
+                        .map(|price| price.map(|price| std::sync::Arc::new((model, price))))
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Ok(None)
+                };
+                // A stale route may refresh to a different model. Publish the
+                // candidates even if speculative pricing failed; only the
+                // normal lookup for the selected model can reject admission.
+                let price = match price {
+                    Ok(price) => {
+                        connection.finish();
+                        price
+                    }
+                    Err(_) => {
+                        // Use the same discard path as a failed direct read.
+                        drop(connection);
+                        None
+                    }
+                };
+                let batch = (std::sync::Arc::new(rows), price);
+                let _ = sender.send(batch.clone());
+                batch
             }
         };
         let rows = if rows.is_empty() && empty != EmptySnapshot::ReturnEmpty {
-            if empty == EmptySnapshot::CheckGrantBeforeFallback
+            if matches!(empty, EmptySnapshot::CheckGrantBeforeFallback(_))
                 && !Box::pin(self.credential_has_authorized_route(
                     key_id,
                     tenant_id,
@@ -488,6 +533,7 @@ impl Database {
             tenant_id,
             key_id,
             rows,
+            price,
         })
     }
 }
@@ -502,6 +548,7 @@ impl DispatchCandidates {
             tenant_id,
             key_id,
             rows,
+            ..
         } = self;
         let RouteSelectionOptions {
             upstream_account_hint,

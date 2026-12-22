@@ -88,6 +88,7 @@ async fn routing_queue_does_not_embed_the_billing_transaction() {
             selection_seed: context.request_id,
         },
         Vec::new(),
+        None,
     );
     let queued = std::mem::size_of_val(&routing);
     assert!(
