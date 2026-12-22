@@ -9,6 +9,7 @@ import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
 import { defaultSessionRefreshInterval } from '../operator/sessionRefresh';
 import { SessionDetailSurface, SessionList } from '../SessionViews';
+import { portalSessionMarkers } from '../sessionTitles';
 import type { KeyView, LogicalSessionCursor, LogicalSessionDetail, LogicalSessionListResponse, LogicalSessionSummary, RequestDetail, RequestView } from '../types';
 import { selfErrorMessage } from './errors';
 import { sessionDetailPath, sessionsPath } from './requestPaths';
@@ -24,6 +25,10 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
 }) {
   const { locale, t } = useI18n();
   const [sessions, setSessions] = useState<LogicalSessionSummary[]>([]);
+  const markers = useMemo(() => portalSessionMarkers(sessions), [sessions]);
+  const listRegion = useRef<HTMLDivElement>(null);
+  const detailRegion = useRef<HTMLDivElement>(null);
+  const focusDetail = useRef(false);
   const [nextCursor, setNextCursor] = useState<LogicalSessionCursor | null>(null);
   const [generatedAt, setGeneratedAt] = useState<number>();
   const hasSnapshot = generatedAt !== undefined;
@@ -107,6 +112,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
   }
 
   function closeSession() {
+    focusDetail.current = false;
     detailSequence.current += 1;
     detailController.current?.abort();
     setDetailError(undefined);
@@ -114,6 +120,19 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
     setDetail(undefined);
     setSelected(undefined);
   }
+
+  function returnToList() {
+    const row = listRegion.current?.querySelector<HTMLElement>('.session-open[aria-pressed="true"]');
+    closeSession();
+    row?.focus();
+  }
+
+  useEffect(() => {
+    if (!focusDetail.current || !selected || detailLoading || (!detail && !detailError)) return;
+    focusDetail.current = false;
+    detailRegion.current?.focus({ preventScroll: true });
+    detailRegion.current?.scrollIntoView({ block: 'start' });
+  }, [selected, detailLoading, detail, detailError]);
 
   async function selectSession(session: LogicalSessionSummary) {
     const sequence = ++detailSequence.current;
@@ -202,19 +221,22 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
         </div>
       </div>
       <div className="session-workspace session-table-workspace">
-        <div>
+        <div ref={listRegion}>
           {listError && <Notice>{listError}</Notice>}
-          {(hasSnapshot || listLoading) && <SessionList values={sessions} loading={listLoading} showCredential={false} selected={selected} layout="table" onSelect={(session) => void selectSession(session)} />}
+          {(hasSnapshot || listLoading) && <SessionList values={sessions} markers={markers} loading={listLoading} showCredential={false} selected={selected} layout="table" onSelect={(session) => {
+            focusDetail.current = true;
+            void selectSession(session);
+          }} />}
           {nextCursor && <div className="load-more"><button type="button" className="secondary" disabled={loading} onClick={() => void fetchSessions(nextCursor, 'append')}>{loading ? t('common.loading') : t('sessions.loadOlder')}</button></div>}
         </div>
-        <div className="session-detail-region">
+        <div className="session-detail-region" ref={detailRegion} tabIndex={-1}>
           {detailError && selected && <Notice action={<>
             {detailError.operation === 'earlier'
               ? <Button appearance="secondary" onClick={() => void fetchEarlierDetail()}>{t('sessions.retryEarlier')}</Button>
               : <Button appearance="secondary" onClick={() => void selectSession(selected)}>{t('sessions.retryDetail')}</Button>}
-            {!detail && <Button appearance="secondary" onClick={closeSession}>{t('common.close')}</Button>}
+            {!detail && <Button appearance="secondary" onClick={returnToList}>{t('common.close')}</Button>}
           </>}>{detailError.message}</Notice>}
-          {detail && <SessionDetailSurface detail={detail} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={closeSession} />}
+          {detail && <SessionDetailSurface detail={detail} marker={markers.get(detail.session_id)} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={returnToList} />}
         </div>
       </div>
     </article>

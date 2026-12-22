@@ -15,6 +15,11 @@
   margin-left: auto;
 }
 
+.self-sessions .session-table-scroll {
+  max-height: none;
+  overflow-y: hidden;
+}
+
 .self-session-header {
   align-items: flex-start;
   flex-wrap: wrap;

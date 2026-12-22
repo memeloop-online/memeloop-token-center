@@ -185,7 +185,8 @@ function SessionMetricNumber({ value }: { value: number }) {
   return <span title={formatted.title}>{formatted.text}</span>;
 }
 
-export function SessionList({ values, loading, showCredential, onSelect, selected, layout = 'cards' }: {
+export function SessionList({ values, loading, showCredential, onSelect, selected, layout = 'cards', markers }: {
+  markers?: ReadonlyMap<string, string>;
   values: LogicalSessionSummary[];
   loading: boolean;
   showCredential: boolean;
@@ -208,7 +209,7 @@ export function SessionList({ values, loading, showCredential, onSelect, selecte
       </tr></thead>
       <tbody>{values.map(session => {
         const credential = credentialDisplayName(session.key_alias, t);
-        const title = session.unlinked ? t('sessions.unlinkedRequests') : session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credential, true);
+        const title = (session.unlinked ? t('sessions.unlinkedRequests') : session.session_name?.trim() || unnamedSessionName(t, locale, session.last_activity_at, credential, true)) + (markers?.get(session.session_id) ?? '');
         const isSelected = selected?.session_id === session.session_id && selected?.key_id === session.key_id;
         return <tr key={`${session.key_id}:${session.session_id}`} data-session-association={session.unlinked ? 'unlinked' : 'confirmed'} className={isSelected ? 'selected' : undefined}>
           <td><Button appearance="transparent" className="table-link session-open" aria-pressed={isSelected} aria-label={t('sessions.open', { name: title })} onClick={() => onSelect(session)}>{title}</Button></td>
@@ -333,7 +334,8 @@ function SessionActivity({ detail, summary, currency, loading, onSelect }: {
   </div>;
 }
 
-export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader }: {
+export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, marker = '' }: {
+  marker?: string;
   detail: LogicalSessionDetail;
   summary?: LogicalSessionSummary;
   currency?: string;
@@ -362,9 +364,9 @@ export function SessionDetailSurface({ detail, summary, currency, showDiagnostic
     .filter(request => request.structure?.session_id)
     .map(request => identitySourceLabel(request.execution?.labels?.mtc_session_identity_source, t)))];
   const fallback = sessionFallback(detail, summary);
-  const title = detail.unlinked
+  const title = (detail.unlinked
     ? t('sessions.unlinkedRequests')
-    : summary?.session_name?.trim() || declaredSessionName || unnamedSessionName(t, locale, fallback.time, fallback.credential);
+    : summary?.session_name?.trim() || declaredSessionName || unnamedSessionName(t, locale, fallback.time, fallback.credential)) + marker;
   const confirmedEdges = detail.edges.filter((edge) => edge.relation !== 'candidate');
   const candidateEdges = detail.edges.filter((edge) => edge.relation === 'candidate');
   const requestPositions = new Map(detail.requests.map((request, index) => [request.request_id, { index: index + 1, createdAt: request.created_at }]));

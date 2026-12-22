@@ -212,6 +212,45 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     assert.equal(retryUrl.searchParams.has('before_created_at'), false);
     await retry.waitFor({ state: 'detached' });
     assert.equal(await listError.isVisible(), true, 'successful detail retry preserves the list error');
+
+    const history = Array.from({ length: 100 }, (_, index) => ({
+      ...summary,
+      session_name: index < 80 ? null : 'Shared name',
+      session_id: `fixture-${index}-${String(index % 50).padStart(8, '0')}`,
+    }));
+    await page.route(/\/self\/v1\/sessions(?:\/fixture-[0-9-]+)?\?/, route => {
+      const url = new URL(route.request().url());
+      if (!url.pathname.endsWith('/sessions')) return route.fulfill({ json: { ...detail, session_id: url.pathname.split('/').at(-1) } });
+      const older = url.searchParams.has('before_session_id');
+      return route.fulfill({ json: {
+        generated_at: 2, sessions: older ? history.slice(50) : history.slice(0, 50),
+        next_cursor: older ? null : { before_session_id: history[49]!.session_id, before_key_id: summary.key_id, before_last_activity_at: 1000 },
+      } });
+    });
+    await refresh.click();
+    const rows = surface.locator('.session-table .session-open');
+    const labels = () => rows.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')));
+    const older = surface.getByRole('button', { name: 'Load older sessions' });
+    await older.waitFor();
+    const firstLabels = await labels();
+    assert.equal(new Set(firstLabels).size, 50);
+    await older.click();
+    await surface.getByText(/^100 loaded/).waitFor();
+    const allLabels = await labels();
+    assert.deepEqual(allLabels.slice(0, 50), firstLabels);
+    assert.equal(new Set(allLabels).size, 100);
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(viewport);
+      assert.ok(await surface.locator('.session-table-scroll').evaluate(element => element.scrollHeight <= element.clientHeight + 1));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    }
+    const chosen = rows.nth(51);
+    await chosen.click();
+    await page.waitForFunction(() => document.activeElement?.classList.contains('session-detail-region'));
+    assert.ok((await chosen.innerText()).endsWith('#00000001-2'));
+    assert.ok((await region.locator('.session-detail-heading h2').innerText()).endsWith('#00000001-2'));
+    await region.locator('.session-detail-heading').getByRole('button', { name: 'Close' }).click();
+    assert.ok(await chosen.evaluate(element => element === document.activeElement));
   } finally { await browser.close(); await server.close(); }
 });
 
