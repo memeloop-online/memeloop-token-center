@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../api';
-import { Notice, Button, Checkbox, Disclosure, Field, Input, Select, Textarea } from '../design-system';
+import { Notice, Button, Checkbox, DetailTooltip, Disclosure, Field, Input, Select, Textarea } from '../design-system';
 import { useI18n } from '../i18n';
 import type { PluginManifest } from '../types';
 import { useConfirmDialog } from '../useConfirmDialog';
@@ -33,6 +33,26 @@ export function PluginRuntimeManager(props: PluginRuntimeManagerProps) {
   return <PluginRuntimeManagerSession key={props.token} {...props} />;
 }
 
+// Server-generated set IDs are install-<hash>; operators only need to
+// distinguish them. Contents and the exact ID stay one hover away.
+function generatedSetLabel(inventoryId: string, candidate: Candidate | undefined, installations: Installation[] | undefined, locale: string): string {
+  if (!/^install-[a-f0-9]{54}$/.test(inventoryId)) return inventoryId;
+  const plugins = Object.entries(candidate?.plugins ?? {});
+  if (plugins.length > 0) {
+    const [first, versions] = plugins[0];
+    const names = plugins.slice(1).map(([id]) => id);
+    return [versions.length > 0 ? `${first} ${versions.join(', ')}` : first, ...names].join(' · ');
+  }
+  const created = installations?.find((job) => job.inventory_id === inventoryId)?.created_at;
+  return created ? new Date(created).toLocaleString(locale) : `#${inventoryId.slice(-8)}`;
+}
+
+function PluginSetName({ inventoryId, candidate, installations, locale, setId, className = '' }: { inventoryId: string; candidate?: Candidate; installations?: Installation[]; locale: string; setId: (id: string) => string; className?: string }) {
+  const label = generatedSetLabel(inventoryId, candidate, installations, locale);
+  if (label === inventoryId) return <b className={className}>{inventoryId}</b>;
+  return <DetailTooltip content={setId(inventoryId)}><b className={className} tabIndex={0} aria-label={`${label}. ${setId(inventoryId)}`}>{label}</b></DetailTooltip>;
+}
+
 function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: PluginRuntimeManagerProps) {
   const { locale } = useI18n();
   const text = locale.startsWith('zh') ? copy.zh : copy.en;
@@ -44,7 +64,6 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [inventory, setInventory] = useState('');
   const [packages, setPackages] = useState('');
   const [installOpen, setInstallOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -186,7 +205,8 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
     }
     mutationLock.current = false;
     if (!alive.current) return;
-    await mutate('/internal/v1/plugin-runtime/installations', { inventory_id: inventory.trim(), packages: packages.split('\n').map((line) => line.trim()).filter(Boolean) });
+    // The server derives the plugin set ID from the idempotency key.
+    await mutate('/internal/v1/plugin-runtime/installations', { packages: packages.split('\n').map((line) => line.trim()).filter(Boolean) });
   }
   async function uninstall(pluginId: string) {
     const revision = status?.current?.revision;
@@ -203,11 +223,11 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
   }
   async function activate(candidate: Candidate) {
     const revision = publicationRevision(candidate);
-    if (revision === undefined || busy || !canManage || !await confirm(text.activateConfirm(candidate.inventory_id))) return;
+    if (revision === undefined || busy || !canManage || !await confirm(text.activateConfirm(generatedSetLabel(candidate.inventory_id, candidate, history?.installations, locale)))) return;
     await mutate('/internal/v1/plugin-runtime/publish', { inventory_id: candidate.inventory_id, expected_revision: revision }, true);
   }
   async function rollback(revision: Revision) {
-    if (busy || !canManage || !await confirm(text.rollbackConfirm(revision.revision))) return;
+    if (busy || !canManage || !await confirm(text.rollbackConfirm(revision.revision, generatedSetLabel(revision.inventory_id, status?.candidates.find((candidate) => candidate.inventory_id === revision.inventory_id), history?.installations, locale)))) return;
     await mutate('/internal/v1/plugin-runtime/rollback', { target_revision: revision.revision, expected_revision: status?.current?.revision }, true);
   }
 
@@ -224,6 +244,9 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
       setApprovals({});
       if (path === '/internal/v1/plugin-runtime/installations') {
         setResolution(undefined); setTrusted(false); setInstallOpen(false); setActivityOpen(true); resolveKey.current = crypto.randomUUID();
+        // A completed manual OCI installation releases its key so reinstalling
+        // the same packages receives a fresh server-generated plugin set ID.
+        if ((body as { packages?: string[] }).packages?.length) keys.current.delete(identity);
       }
       const refreshed = await load();
       if (!alive.current) return;
@@ -280,7 +303,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
       {!status && !statusError && <p role="status">{text.loading}</p>}
       {status && <section aria-label={text.active}>
         <h3>{text.active}</h3>
-        <p className="muted">{text.current}: {status.current ? status.current.revision : text.baseline}</p>
+        <p className="muted">{text.current}: {status.current ? <>{status.current.revision} · <PluginSetName inventoryId={status.current.inventory_id} candidate={activeSet} installations={history?.installations} locale={locale} setId={text.setId} /></> : text.baseline}</p>
         {!activeSet ? <p className="notice">{!status.current && status.candidates.length === 0 ? text.noActive : text.missingActive}</p> : activePlugins.length === 0 ? <p className="empty">{text.noActive}</p> : <div className="plugin-runtime-list">{activePlugins.map(([id, versions]) => <div className="managed-resource" key={id}>
           <div className="managed-resource-header"><div><b>{id}</b><span>{versions.join(', ')}</span></div><Button appearance="secondary" disabled={busy || !canManage || Boolean(statusError)} onClick={() => void uninstall(id)}>{text.uninstall}</Button></div>
         </div>)}</div>}
@@ -332,9 +355,8 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
           <Button appearance="primary" disabled={busy || !trusted} onClick={() => void mutate('/internal/v1/plugin-runtime/installations', { release_resolution_id: resolution.id, release_descriptor_sha256: resolution.descriptor_sha256, packages: [] })}>{text.install}</Button>
         </section>}
         <Disclosure title={text.advanced}><p className="muted">{text.advancedHint}</p><form className="plugin-runtime-install-form" onSubmit={(event) => { event.preventDefault(); void installOci(); }}>
-          <Field label={text.inventory}><Input required pattern="[A-Za-z0-9_-]{1,64}" value={inventory} onChange={(event) => setInventory(event.target.value)} disabled={busy} /></Field>
           <Field label={text.packages}><Textarea required rows={3} value={packages} onChange={(event) => setPackages(event.target.value)} disabled={busy} placeholder="ghcr.io/example/plugin@sha256:…" /></Field>
-          <Button disabled={busy || !networkValid || (!networkReady && !networkDirty)} type="submit">{busy ? text.pending : text.install}</Button>
+          <Button appearance="primary" disabled={busy || !networkValid || (!networkReady && !networkDirty)} type="submit">{busy ? text.pending : text.install}</Button>
         </form></Disclosure>
       </CreateJourney>)}
       <div className="plugin-runtime-disclosures">
@@ -342,7 +364,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
           {status && <><h3>{text.candidates}</h3>
             {status.candidates.length === 0 && <p className="empty">{text.empty}</p>}
             <div className="plugin-runtime-list">{status.candidates.map((candidate) => <div className="managed-resource" key={candidate.inventory_id}>
-              <div className="plugin-runtime-resource-heading"><b>{candidate.inventory_id}</b><span className="pill">{candidate.staged ? text.staged : text.unstaged}</span></div>
+              <div className="plugin-runtime-resource-heading"><PluginSetName inventoryId={candidate.inventory_id} candidate={candidate} installations={history?.installations} locale={locale} setId={text.setId} /><span className="pill">{candidate.staged ? text.staged : text.unstaged}</span></div>
               <p>{Object.entries(candidate.plugins).map(([id, versions]) => `${id}: ${versions.join(', ')}`).join(' · ') || text.noActive}</p>
               {publicationRevision(candidate) === undefined && candidate.inventory_id !== status.current?.inventory_id && <p className="notice">{text.missingBase}</p>}
               <div className="plugin-runtime-actions"><Button appearance="secondary" disabled={busy || !canManage} onClick={() => void mutate('/internal/v1/plugin-runtime/candidates', { inventory_id: candidate.inventory_id })}>{text.stage}</Button>
@@ -356,7 +378,7 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
             <section><h3>{text.tasks}</h3>
             {history.installations.length === 0 && <p className="muted">{text.empty}</p>}
             <div className="plugin-runtime-list">{history.installations.map((job) => <section className="managed-resource" key={job.id}>
-              <div className="plugin-runtime-resource-heading"><b>{job.inventory_id}</b><span className="pill">{text.statusLabel(job.status)}</span></div><p className="muted">{job.completed_packages ?? 0}/{job.packages.length} · {new Date(job.updated_at).toLocaleString(locale)} · {job.actor}</p>
+              <div className="plugin-runtime-resource-heading"><PluginSetName inventoryId={job.inventory_id} candidate={status?.candidates.find((candidate) => candidate.inventory_id === job.inventory_id)} installations={history.installations} locale={locale} setId={text.setId} /><span className="pill">{text.statusLabel(job.status)}</span></div><p className="muted">{job.completed_packages ?? 0}/{job.packages.length} · {new Date(job.updated_at).toLocaleString(locale)} · {job.actor}</p>
               {job.failure_category && <p role="alert">{job.failure_category}</p>}
               {job.review_digest && <button type="button" className="secondary" onClick={() => void review(job)}>{text.review}</button>}
               {reviews[job.id]?.review && <div className="plugin-runtime-section">
@@ -381,12 +403,12 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
             <section><h3>{text.history}</h3>
             {history.revisions.length === 0 && <p className="muted">{text.empty}</p>}
             <div className="plugin-runtime-list">{history.revisions.map((revision) => <div className="managed-resource" key={revision.revision}>
-              <b>{revision.revision} · {revision.inventory_id}</b> <span>{revision.reason}</span>
+              <b>{revision.revision} · </b><PluginSetName inventoryId={revision.inventory_id} candidate={status?.candidates.find((candidate) => candidate.inventory_id === revision.inventory_id)} installations={history.installations} locale={locale} setId={text.setId} /> <span>{revision.reason}</span>
               <button type="button" className="secondary" disabled={busy || !canManage || Boolean(statusError) || !status?.current || revision.revision >= status.current.revision || revision.inventory_id === status.current.inventory_id} onClick={() => void rollback(revision)}>{text.rollback}</button>
             </div>)}</div>
             {history.revisions.length > 0 && <button type="button" className="secondary" disabled={busy} onClick={() => void older()}>{text.older}</button>}</section>
             <section><h3>{text.audit}</h3>
-            {history.audit.length === 0 ? <p className="muted">{text.empty}</p> : <><ul>{history.audit.map((entry) => <li key={entry.id}>{new Date(entry.created_at).toLocaleString(locale)} · {entry.actor} · {entry.action} · {entry.inventory_id ?? '—'} · {entry.revision ?? '—'} · {entry.outcome}</li>)}</ul><button type="button" className="secondary" disabled={busy} onClick={() => void olderAudit()}>{text.olderAudit}</button></>}</section>
+            {history.audit.length === 0 ? <p className="muted">{text.empty}</p> : <><ul>{history.audit.map((entry) => <li key={entry.id}>{new Date(entry.created_at).toLocaleString(locale)} · {entry.actor} · {entry.action} · {entry.inventory_id ? <PluginSetName inventoryId={entry.inventory_id} candidate={status?.candidates.find((candidate) => candidate.inventory_id === entry.inventory_id)} installations={history.installations} locale={locale} setId={text.setId} /> : '—'} · {entry.revision ?? '—'} · {entry.outcome}</li>)}</ul><button type="button" className="secondary" disabled={busy} onClick={() => void olderAudit()}>{text.olderAudit}</button></>}</section>
           </>}
         </div></Disclosure>
       </div>
