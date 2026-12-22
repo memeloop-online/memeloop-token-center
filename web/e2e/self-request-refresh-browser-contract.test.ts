@@ -145,10 +145,14 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     };
     const snapshot = { generated_at: 1, sessions: [summary], next_cursor: null };
     const denied = { status: 403, json: { error: { code: 'forbidden' } } };
+    const detail = { session_id: summary.session_id, cluster_id: null, unlinked: false, requests: [], edges: [], has_more: false, next_cursor: null, edges_truncated: false };
+    let detailAvailable = false;
     let reads = 0;
     const pendingRefresh = Promise.withResolvers<Route>();
     await page.route(/\/self\/v1\/sessions(?:\/fixture-session)?\?/, route => {
-      if (new URL(route.request().url()).pathname.endsWith('/fixture-session')) return route.fulfill({ status: 404, json: { error: { code: 'not_found' } } });
+      if (new URL(route.request().url()).pathname.endsWith('/fixture-session')) {
+        return route.fulfill(detailAvailable ? { json: detail } : { status: 404, json: { error: { code: 'not_found' } } });
+      }
       reads++;
       if (reads === 2) return route.fulfill({ json: snapshot });
       if (reads === 3) return pendingRefresh.resolve(route);
@@ -177,6 +181,23 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await region.getByRole('button', { name: 'Close', exact: true }).click();
     await retry.waitFor({ state: 'detached' });
     assert.equal(await listError.isVisible(), true, 'closing the detail only clears its own error');
+
+    const session = page.locator('.session-sidebar-item').filter({ hasText: 'Retained session' });
+    detailAvailable = true;
+    await session.click();
+    await region.locator('.session-detail').waitFor();
+    detailAvailable = false;
+    await session.click();
+    await retry.waitFor();
+    assert.equal(await region.locator('.session-detail').isVisible(), true, 'failed reselection retains the previous detail');
+    detailAvailable = true;
+    const recovered = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/fixture-session') && response.ok());
+    await retry.click();
+    const retryUrl = new URL((await recovered).url());
+    assert.equal(retryUrl.searchParams.has('before_request_id'), false);
+    assert.equal(retryUrl.searchParams.has('before_created_at'), false);
+    await retry.waitFor({ state: 'detached' });
+    assert.equal(await listError.isVisible(), true, 'successful detail retry preserves the list error');
   } finally { await browser.close(); await server.close(); }
 });
 

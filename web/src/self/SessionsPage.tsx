@@ -40,7 +40,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
   const listSequence = useRef(0);
   const detailSequence = useRef(0);
   const [listError, setListError] = useState('');
-  const [detailError, setDetailError] = useState('');
+  const [detailError, setDetailError] = useState<{ operation: 'select' | 'earlier'; message: string }>();
   const listController = useRef<AbortController | undefined>(undefined);
   const detailController = useRef<AbortController | undefined>(undefined);
   const listInFlight = useRef(false);
@@ -107,7 +107,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
   function closeSession() {
     detailSequence.current += 1;
     detailController.current?.abort();
-    setDetailError('');
+    setDetailError(undefined);
     setDetailLoading(false);
     setDetail(undefined);
     setSelected(undefined);
@@ -119,7 +119,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
     const controller = new AbortController();
     detailController.current = controller;
     setSelected(session);
-    setDetailError('');
+    setDetailError(undefined);
     setDetail((current) => current?.session_id === session.session_id ? current : undefined);
     setDetailLoading(true);
     try {
@@ -127,7 +127,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
       if (sequence === detailSequence.current && !controller.signal.aborted) setDetail(response);
     } catch (reason) {
       if (sequence === detailSequence.current && !controller.signal.aborted) {
-        setDetailError(selfErrorMessage(reason, t, t('common.requestFailed')));
+        setDetailError({ operation: 'select', message: selfErrorMessage(reason, t, t('common.requestFailed')) });
       }
     } finally {
       if (sequence === detailSequence.current) setDetailLoading(false);
@@ -140,7 +140,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
     detailController.current?.abort();
     const controller = new AbortController();
     detailController.current = controller;
-    setDetailError('');
+    setDetailError(undefined);
     setDetailLoading(true);
     try {
       const page = await api<LogicalSessionDetail>(sessionDetailPath(selected.session_id, detail.next_cursor), credential, { signal: controller.signal });
@@ -158,7 +158,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
       });
     } catch (reason) {
       if (sequence === detailSequence.current && !controller.signal.aborted) {
-        setDetailError(selfErrorMessage(reason, t, t('common.requestFailed')));
+        setDetailError({ operation: 'earlier', message: selfErrorMessage(reason, t, t('common.requestFailed')) });
       }
     } finally {
       if (sequence === detailSequence.current) setDetailLoading(false);
@@ -207,9 +207,11 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
         </section>
         <div className="session-detail-region">
           {detailError && selected && <Notice action={<>
-            <Button appearance="secondary" onClick={() => detail ? void fetchEarlierDetail() : void selectSession(selected)}>{detail ? t('sessions.retryEarlier') : t('sessions.retryDetail')}</Button>
+            {detailError.operation === 'earlier'
+              ? <Button appearance="secondary" onClick={() => void fetchEarlierDetail()}>{t('sessions.retryEarlier')}</Button>
+              : <Button appearance="secondary" onClick={() => void selectSession(selected)}>{t('sessions.retryDetail')}</Button>}
             {!detail && <Button appearance="secondary" onClick={closeSession}>{t('common.close')}</Button>}
-          </>}>{detailError}</Notice>}
+          </>}>{detailError.message}</Notice>}
           {detail && <SessionDetailSurface detail={detail} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={closeSession} />}
         </div>
       </div>
