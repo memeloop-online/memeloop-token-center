@@ -28,6 +28,7 @@ enum DependencyCapture {
     Unlocated,
     Located,
     DistinctRequests,
+    ChangedEgress,
 }
 
 struct CaptureDefinition {
@@ -259,7 +260,7 @@ impl Database {
             generation_receipt_guard,
             distinct_terminal_ids,
             if terminal_lease_guard {
-                DependencyCapture::DistinctRequests
+                DependencyCapture::ChangedEgress
             } else {
                 DependencyCapture::Located
             },
@@ -393,7 +394,12 @@ impl Database {
                     let distinct_requests = if table == "terminal_projection_outbox" {
                         distinct_terminal_ids && matches!(self.backend, DatabaseBackend::PostgreSql)
                     } else {
-                        point && matches!(dependencies, DependencyCapture::DistinctRequests)
+                        point
+                            && matches!(
+                                dependencies,
+                                DependencyCapture::DistinctRequests
+                                    | DependencyCapture::ChangedEgress
+                            )
                     };
                     if distinct_requests {
                         // Both dependency queries are keyed solely by request_id.
@@ -454,6 +460,13 @@ impl Database {
                     // An identity, settlement, archive or delivery change must
                     // still run the complete capture and identity guards.
                     match table {
+                        // A retry can match the transport identity but advance
+                        // none of the monotonic progress fields.
+                        "request_egress_attempts"
+                            if matches!(dependencies, DependencyCapture::ChangedEgress) =>
+                        {
+                            "IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF; "
+                        }
                         "terminal_projection_outbox" => {
                             "IF (to_jsonb(OLD) - ARRAY['lease_owner','lease_expires_at','attempts']) IS NOT DISTINCT FROM (to_jsonb(NEW) - ARRAY['lease_owner','lease_expires_at','attempts']) THEN RETURN NULL; END IF; "
                         }
