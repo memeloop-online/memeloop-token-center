@@ -132,6 +132,9 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
     const sessionsCadence = page.getByRole('slider', { name: 'Refresh cadence', exact: true });
     assert.equal(await sessionsCadence.inputValue(), '2', 'Requests and Sessions share the cadence preference');
+    const surface = page.locator('.self-sessions');
+    await surface.getByText('No matching sessions or unlinked requests').waitFor();
+    await surface.getByText(/^0 loaded/).waitFor();
     await page.getByRole('tab', { name: 'Recent requests', exact: true }).click();
     assert.equal(await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).inputValue(), '2');
     await page.evaluate(() => localStorage.removeItem('mtc.self.request-refresh-ms.v1'));
@@ -148,25 +151,36 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     const detail = { session_id: summary.session_id, cluster_id: null, unlinked: false, requests: [], edges: [], has_more: false, next_cursor: null, edges_truncated: false };
     let detailAvailable = false;
     let reads = 0;
+    const firstList = Promise.withResolvers<Route>();
     const pendingRefresh = Promise.withResolvers<Route>();
     await page.route(/\/self\/v1\/sessions(?:\/fixture-session)?\?/, route => {
       if (new URL(route.request().url()).pathname.endsWith('/fixture-session')) {
         return route.fulfill(detailAvailable ? { json: detail } : { status: 404, json: { error: { code: 'not_found' } } });
       }
       reads++;
+      if (reads === 1) return firstList.resolve(route);
       if (reads === 2) return route.fulfill({ json: snapshot });
       if (reads === 3) return pendingRefresh.resolve(route);
       return route.fulfill(denied);
     });
     await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
     assert.equal(await sessionsCadence.getAttribute('aria-valuetext'), '5m', 'Sessions default to five minutes without an explicit preference');
-    const listError = page.locator('.session-browser').getByText('This credential cannot read the requested self-service data.');
+    const initial = await firstList.promise;
+    await surface.locator('.session-list-skeleton').waitFor();
+    assert.equal(await surface.getByText(/^0 loaded/).count(), 0);
+    assert.equal(await surface.evaluate(element => getComputedStyle(element).boxShadow), 'none');
+    await initial.fulfill(denied);
+    const listError = surface.getByText('This credential cannot read the requested self-service data.');
     const region = page.locator('.session-detail-region');
     const retry = region.getByRole('button', { name: 'Retry loading session details' });
     const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
     await listError.waitFor();
+    assert.equal(await surface.getByText(/^0 loaded/).count(), 0);
+    assert.equal(await surface.getByText('No matching sessions or unlinked requests').count(), 0);
     await refresh.click();
     await retry.waitFor();
+    await surface.getByText(/^1 loaded/).waitFor();
+    assert.equal(await surface.locator('.session-card, .session-browser').count(), 0);
     assert.equal(await listError.count(), 0);
     await refresh.click();
     const held = await pendingRefresh.promise;
@@ -182,7 +196,7 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await retry.waitFor({ state: 'detached' });
     assert.equal(await listError.isVisible(), true, 'closing the detail only clears its own error');
 
-    const session = page.locator('.session-sidebar-item').filter({ hasText: 'Retained session' });
+    const session = surface.locator('.session-table .session-open').filter({ hasText: 'Retained session' });
     detailAvailable = true;
     await session.click();
     await region.locator('.session-detail').waitFor();

@@ -14,6 +14,7 @@ import { selfErrorMessage } from './errors';
 import { sessionDetailPath, sessionsPath } from './requestPaths';
 import { useSelfRequestRefresh } from './useSelfRequestRefresh';
 import './requestFilters.css';
+import '../styles/request-surfaces.css';
 
 export function SessionsPage({ credential, credentialView, focusSessionId, onOpenRequest }: {
   credential: string;
@@ -24,7 +25,8 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
   const { locale, t } = useI18n();
   const [sessions, setSessions] = useState<LogicalSessionSummary[]>([]);
   const [nextCursor, setNextCursor] = useState<LogicalSessionCursor | null>(null);
-  const [generatedAt, setGeneratedAt] = useState(0);
+  const [generatedAt, setGeneratedAt] = useState<number>();
+  const hasSnapshot = generatedAt !== undefined;
   const [selected, setSelected] = useState<LogicalSessionSummary>();
   const [detail, setDetail] = useState<LogicalSessionDetail>();
   const contextLoader = useMemo(() => detail ? createSessionContextLoader(detail.session_id, credential, (requestId, content) =>
@@ -33,7 +35,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
   const semanticLoader = useMemo(() => detail ? createSemanticViewLoader(credential, requestId =>
     `/self/v1/sessions/${encodeURIComponent(detail.session_id)}/requests/${encodeURIComponent(requestId)}/semantic-view`,
   ) : undefined, [detail?.session_id, credential]);
-  const [listLoading, setListLoading] = useState(false);
+  const [listLoading, setListLoading] = useState(true);
   const [detailLoading, setDetailLoading] = useState(false);
   const loading = listLoading || detailLoading;
   const [refreshing, setRefreshing] = useState(false);
@@ -172,7 +174,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
     setListError('');
     setSessions([]);
     setNextCursor(null);
-    setGeneratedAt(0);
+    setGeneratedAt(undefined);
     setRefreshing(false);
     historyLoaded.current = false;
     listInFlight.current = false;
@@ -188,23 +190,23 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
   const { intervalMs, paused, setIntervalMs } = useSelfRequestRefresh(() => {
     if (listInFlight.current || document.hidden) return;
     void fetchSessions(undefined, 'refresh');
-  }, generatedAt > 0, defaultSessionRefreshInterval);
+  }, hasSnapshot, defaultSessionRefreshInterval);
 
   return <div className="self-page self-sessions-page" data-self-page="sessions">
-    <article className="panel self-sessions">
+    <article className="panel request-page-surface self-sessions">
       <div className="panel-title self-session-header">
-        <div><h2>{t('sessions.selfTitle')}</h2><span>{t('sessions.loaded', { count: formatNumber(sessions.length, locale) })}{generatedAt > 0 && ` · ${t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}`}</span></div>
+        <div><h2>{t('sessions.selfTitle')}</h2>{hasSnapshot && <span>{t('sessions.loaded', { count: formatNumber(sessions.length, locale) })}{generatedAt > 0 && ` · ${t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}`}</span>}</div>
         <div className="self-request-refresh">
           <RequestRefreshControl intervalMs={intervalMs} onIntervalChange={setIntervalMs} paused={paused} supportsLive={false} refreshing={refreshing} />
-          <Button appearance="secondary" type="button" disabled={loading || refreshing} onClick={() => void fetchSessions(undefined, generatedAt > 0 ? 'refresh' : 'replace')}>{t('sessions.refreshNow')}</Button>
+          <Button appearance="secondary" type="button" disabled={loading || refreshing} onClick={() => void fetchSessions(undefined, hasSnapshot ? 'refresh' : 'replace')}>{t('sessions.refreshNow')}</Button>
         </div>
       </div>
-      <div className="session-workspace self-session-workspace">
-        <section className="session-browser" aria-label={t('sessions.recent')}>
+      <div className="session-workspace session-table-workspace">
+        <div>
           {listError && <Notice>{listError}</Notice>}
-          <SessionList values={sessions} loading={loading} showCredential={false} selected={selected} layout="sidebar" onSelect={(session) => void selectSession(session)} />
+          {(hasSnapshot || listLoading) && <SessionList values={sessions} loading={listLoading} showCredential={false} selected={selected} layout="table" onSelect={(session) => void selectSession(session)} />}
           {nextCursor && <div className="load-more"><button type="button" className="secondary" disabled={loading} onClick={() => void fetchSessions(nextCursor, 'append')}>{loading ? t('common.loading') : t('sessions.loadOlder')}</button></div>}
-        </section>
+        </div>
         <div className="session-detail-region">
           {detailError && selected && <Notice action={<>
             {detailError.operation === 'earlier'
