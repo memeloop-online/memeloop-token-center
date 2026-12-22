@@ -1385,6 +1385,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const credentialLoadSequence = useRef(0);
   const credentialLoadAbort = useRef<AbortController | undefined>(undefined);
   const prefillAttemptedScope = useRef('');
+  const focusConsumedScope = useRef('');
   const scopeRef = useRef({ token, tenant, writeTenant });
   scopeRef.current = { token, tenant, writeTenant };
   const load = async () => {
@@ -1400,9 +1401,9 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       // only used by an opened create/edit form, so never put their paged
       // read on this critical path.
       const nextRoutes = await loadModelRoutePages(loadTenant, controller.signal, (path, signal) => apiRead<ModelRouteView[]>(path, loadToken, { signal }), t('providerCatalog.routesIncomplete'), {
-        onPage: (pageRoutes) => {
+        onFirstPage: (firstPageRoutes) => {
           if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
-          setRoutes([...pageRoutes]); setError('');
+          setRoutes([...firstPageRoutes]); setError('');
         },
       });
       if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
@@ -1438,8 +1439,11 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setEditing(undefined); setWorkspaceOpen(false); setEditForm(emptyRouteDraft); setEditCatalog({ valid: false, allowCustom: false });
     setBusy(''); setMessage(''); setError(''); setModelSearch(''); focusedRoute.current = '';
     prefillAttemptedScope.current = '';
-    const focus = consumeRouteFocus(writeTenant) ?? '';
-    setFocusRouteId(focus);
+    const scope = `${token}\0${tenant}\0${writeTenant}`;
+    if (focusConsumedScope.current !== scope) {
+      focusConsumedScope.current = scope;
+      setFocusRouteId(consumeRouteFocus(writeTenant) ?? '');
+    }
     void load();
     return () => { loadAbort.current?.abort(); credentialLoadAbort.current?.abort(); };
   }, [token, tenant, writeTenant]);

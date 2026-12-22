@@ -150,7 +150,9 @@ test('route first page and route groups render independently while edits preserv
     assert.equal(await publicModel.inputValue(), 'Edited while catalogs load', 'a delayed route-group list does not replace the open edit draft');
 
     await page.evaluate(() => window.routeLoadingFixture.release('candidates'));
-    await page.locator('.route-list-source-name').filter({ hasText: 'Fixture account' }).waitFor();
+    const sourceName = page.locator('.route-list-source-name').filter({ hasText: 'Fixture account' });
+    await page.waitForFunction(() => [...document.querySelectorAll('.route-list-source-name')].some(node => node.textContent?.includes('Fixture account')));
+    assert.equal((await sourceName.textContent())?.includes('Fixture account'), true, 'the candidate catalog arrived while the edit panel covers the route list');
     assert.equal(await publicModel.inputValue(), 'Edited while catalogs load', 'a delayed candidate catalog does not replace the open edit draft');
 
     await page.evaluate(() => window.routeLoadingFixture.release('route-tail'));
