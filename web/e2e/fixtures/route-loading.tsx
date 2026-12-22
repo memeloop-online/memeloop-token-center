@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 
 import { I18nProvider } from '../../src/i18n';
 import { RoutesPage } from '../../src/operator/pages/ManagementPages';
+import { activateOperatorFixtureSession } from '../support/operator-session-fixture';
 import '../../src/styles.css';
 import '../../src/theme.css';
 import '../../src/operator/operator.css';
@@ -21,7 +22,8 @@ declare global {
 const parameters = new URLSearchParams(location.search);
 const releases = new Map<string, Set<() => void>>();
 const savedRoutes = new Map<string, Record<string, unknown>>();
-let failRouteTail = parameters.has('fail-route-tail-once');
+let routeTailFailuresRemaining = parameters.has('fail-route-tail-until-retry') ? 4 : 0;
+activateOperatorFixtureSession('mts_route_loading');
 window.routeLoadingFixture = {
   calls: [],
   aborted: [],
@@ -172,8 +174,8 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const rows = routeRows(tenant);
     const before = Number(url.searchParams.get('before_created_at'));
     const start = url.searchParams.has('before_created_at') ? rows.findIndex((route) => route.created_at === before) + 1 : 0;
-    if (start > 0 && parameters.has('fail-route-tail-once') && tenant === 'tenant-route-loading') {
-      if (failRouteTail) { failRouteTail = false; return json({ error: { message: 'Fixture route tail failed' } }, 503); }
+    if (start > 0 && parameters.has('fail-route-tail-until-retry') && tenant === 'tenant-route-loading') {
+      if (routeTailFailuresRemaining > 0) { routeTailFailuresRemaining -= 1; return json({ error: { message: 'Fixture route tail failed' } }, 503); }
       return json(rows.slice(start, start + 100));
     }
     if (start > 0 && parameters.has('hold-route-tail') && tenant === 'tenant-route-loading') await waitForRelease('route-tail', signal, call);

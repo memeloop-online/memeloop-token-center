@@ -237,7 +237,7 @@ test('route pagination failure stays visible through editing and retries to the 
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&fail-route-tail-once`);
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&fail-route-tail-until-retry`);
     const firstRow = page.locator('[data-route-id="tenant-route-loading-route-000"]');
     await firstRow.getByText('fixture-public-model', { exact: true }).waitFor();
     const notice = page.getByRole('alert').filter({ hasText: 'Fixture route tail failed' });

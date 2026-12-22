@@ -70,7 +70,7 @@ export function GroupStrategyEditor({ kind, token, tenant, group, accounts = [],
   const visibleChoices = selectedChoice && !choiceOptions.some(item => item.value === selectedChoice.value) ? [selectedChoice, ...choiceOptions] : choiceOptions;
   const invalidChoice = Boolean(choice && !selectedChoice);
   useEffect(() => {
-    if (resourcesComplete && !quotaChoices.busy && !quotaChoices.error && choice?.autoSelectSingle && emptyResourceChoice(choice, config) && choiceOptions.length === 1) {
+    if (resourcesComplete && choice?.autoSelectSingle && emptyResourceChoice(choice, config) && choiceOptions.length === 1) {
       setConfig(current => emptyResourceChoice(choice, current) ? applyResourceChoice(choice, choiceOptions[0], current) : current);
     }
   }, [resourcesComplete, choice, choiceOptions, quotaChoices.busy, quotaChoices.error, config]);
