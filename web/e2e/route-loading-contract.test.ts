@@ -196,14 +196,14 @@ test('route group auto-selection waits for the complete route catalog while manu
     await strategy.locator('option[value="quota-order"]').waitFor({ state: 'attached' });
     await strategy.selectOption('quota-order');
     const quota = page.getByRole('combobox', { name: 'Quota to prioritize', exact: true });
-    await quota.locator('option').filter({ hasText: 'Weekly limit' }).waitFor({ state: 'attached' });
+    await quota.locator('option').filter({ hasText: 'Weekly quota' }).waitFor({ state: 'attached' });
     await page.waitForFunction(() => !document.querySelector('.schema-resource-choice [role="status"]'));
     await page.waitForTimeout(100);
     assert.equal(await quota.inputValue(), '', 'a single quota derived from the first route page must not be auto-selected');
 
     await page.evaluate(() => window.routeLoadingFixture.release('route-tail'));
     await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
-    await quota.locator('option').filter({ hasText: '5-hour limit' }).waitFor({ state: 'attached' });
+    await quota.locator('option').filter({ hasText: '5-hour quota' }).waitFor({ state: 'attached' });
     await page.waitForFunction(() => !document.querySelector('.schema-resource-choice [role="status"]'));
     assert.equal(await quota.inputValue(), '', 'a completed multi-account catalog must remain an explicit choice');
     await page.close();
@@ -216,8 +216,8 @@ test('route group auto-selection waits for the complete route catalog while manu
     await manualStrategy.locator('option[value="quota-order"]').waitFor({ state: 'attached' });
     await manualStrategy.selectOption('quota-order');
     const partialQuota = manual.getByRole('combobox', { name: 'Quota to prioritize', exact: true });
-    await partialQuota.locator('option').filter({ hasText: 'Weekly limit' }).waitFor({ state: 'attached' });
-    await partialQuota.selectOption({ label: 'Codex usage · Weekly limit' });
+    await partialQuota.locator('option').filter({ hasText: 'Weekly quota' }).waitFor({ state: 'attached' });
+    await partialQuota.selectOption({ label: 'Codex usage · Weekly quota' });
     assert.notEqual(await partialQuota.inputValue(), '', 'an operator may explicitly choose a visible partial-catalog option');
   } finally { await browser.close(); await server.close(); }
 });
