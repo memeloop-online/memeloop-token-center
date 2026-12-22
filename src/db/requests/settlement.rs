@@ -195,12 +195,50 @@ impl Database {
             candidates.push((id, created));
         }
         let settled_cutoff = *scan.settled_request_cutoff.get_or_insert(cutoff);
+        // Limit the request index scan first. A missing or ineligible reservation
+        // still consumes a page slot and advances the request cursor.
+        macro_rules! settled_page_sql {
+            ($seek:literal, $limit:literal) => {
+                concat!(
+                    "SELECT p.created_at, p.tenant_id, p.key_id, p.id,
+                            r.id AS settled_id, r.created_at AS settled_created_at
+                     FROM (
+                         SELECT created_at, tenant_id, key_id, id, reservation_id
+                         FROM request_records
+                         WHERE completed_at IS NULL AND submission_started_at IS NULL
+                           AND created_at < $1 ",
+                    $seek,
+                    " ORDER BY created_at, tenant_id, key_id, id LIMIT ",
+                    $limit,
+                    ") p LEFT JOIN usage_reservations r
+                         ON r.id = p.reservation_id AND r.status = 'settled' AND r.created_at < $1
+                     ORDER BY p.created_at, p.tenant_id, p.key_id, p.id"
+                )
+            };
+        }
         let settled_page = match &scan.settled_request_after {
             _ if scan.settled_done => Vec::new(),
-            Some((created, tenant, key, id)) => sqlx::query("SELECT created_at, tenant_id, key_id, id, reservation_id FROM request_records WHERE completed_at IS NULL AND submission_started_at IS NULL AND created_at < $1 AND (created_at, tenant_id, key_id, id) > ($2, $3, $4, $5) ORDER BY created_at, tenant_id, key_id, id LIMIT $6")
-                .bind(settled_cutoff).bind(created).bind(tenant).bind(key).bind(id).bind(limit).fetch_all(&self.pool).await?,
-            None => sqlx::query("SELECT created_at, tenant_id, key_id, id, reservation_id FROM request_records WHERE completed_at IS NULL AND submission_started_at IS NULL AND created_at < $1 ORDER BY created_at, tenant_id, key_id, id LIMIT $2")
-                .bind(settled_cutoff).bind(limit).fetch_all(&self.pool).await?,
+            Some((created, tenant, key, id)) => {
+                sqlx::query(settled_page_sql!(
+                    "AND (created_at, tenant_id, key_id, id) > ($2, $3, $4, $5)",
+                    "$6"
+                ))
+                .bind(settled_cutoff)
+                .bind(created)
+                .bind(tenant)
+                .bind(key)
+                .bind(id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(settled_page_sql!("", "$2"))
+                    .bind(settled_cutoff)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await?
+            }
         };
         if settled_page.is_empty() {
             scan.settled_done = true;
@@ -214,10 +252,8 @@ impl Database {
                 row.try_get("key_id")?,
                 row.try_get("id")?,
             ));
-            let reservation_id: String = row.try_get("reservation_id")?;
-            if let Some(reservation) = sqlx::query("SELECT id, created_at FROM usage_reservations WHERE id = $1 AND status = 'settled' AND created_at < $2")
-                .bind(reservation_id).bind(settled_cutoff).fetch_optional(&self.pool).await? {
-                candidates.push((reservation.try_get("id")?, reservation.try_get("created_at")?));
+            if let Some(id) = row.try_get::<Option<String>, _>("settled_id")? {
+                candidates.push((id, row.try_get("settled_created_at")?));
             }
         }
         let mut released = 0_u64;

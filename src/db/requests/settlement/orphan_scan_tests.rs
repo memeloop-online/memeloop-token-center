@@ -109,12 +109,6 @@ async fn settled_history_does_not_starve_reserved_contract(database: &Database) 
         .await
         .unwrap();
     database.settle_usage(&settled, 0, 0).await.unwrap();
-    sqlx::query("UPDATE usage_reservations SET created_at = $1 WHERE id = $2")
-        .bind(old)
-        .bind(settled.id.to_string())
-        .execute(&database.pool)
-        .await
-        .unwrap();
     sqlx::query("UPDATE request_records SET created_at = $1 WHERE id = $2")
         .bind(old)
         .bind(request_id.to_string())
@@ -128,6 +122,41 @@ async fn settled_history_does_not_starve_reserved_contract(database: &Database) 
         .await
         .unwrap();
     let finance = finance_snapshot(database, settled.id).await;
+    // The request is old but its settled reservation is still too recent.
+    // An empty join result must not end this lane or skip its cursor.
+    assert_eq!(
+        database
+            .release_orphaned_reservations_page(1, &mut scan)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(scan.has_more());
+    assert_eq!(
+        scan.settled_request_after,
+        Some((
+            old,
+            key.tenant_id.to_string(),
+            key.key_id.to_string(),
+            request_id.to_string()
+        ))
+    );
+    sqlx::query("UPDATE usage_reservations SET created_at = $1 WHERE id = $2")
+        .bind(old - 1)
+        .bind(settled.id.to_string())
+        .execute(&database.pool)
+        .await
+        .unwrap();
+    // Eligibility changed behind the cursor. Only the next scan can see it.
+    assert_eq!(
+        database
+            .release_orphaned_reservations_page(1, &mut scan)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(!scan.has_more());
+    assert_eq!(finance_snapshot(database, settled.id).await, finance);
     assert_eq!(
         database
             .release_orphaned_reservations_page(1, &mut scan)
