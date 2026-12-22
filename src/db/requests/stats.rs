@@ -48,6 +48,9 @@ WHERE ($1 = '' OR t.external_id = $1)
   AND ($15 = '' OR LOWER(COALESCE(k.alias, '__retired_credential__')) LIKE $15 ESCAPE '\')
   AND ($16 = '' OR LOWER(COALESCE(p.external_id, '__retired_principal__')) LIKE $16 ESCAPE '\')
   AND (r.completed_at IS NULL OR bridge.request_id IS NULL OR EXISTS (SELECT 1 FROM terminal_projection_outbox replacement JOIN pending_proxy_settlements settlement ON settlement.request_id = replacement.request_id WHERE replacement.request_id = r.id AND replacement.projected_at IS NULL AND settlement.unknown_reason IS NOT NULL))
+"#;
+
+const OPERATIONAL_STATE_CHECK: &str = r#"
   AND (EXISTS (
        SELECT 1 FROM pending_proxy_settlements pending
        WHERE pending.request_id = op.request_id AND pending.state = 'pending'
@@ -61,6 +64,22 @@ WHERE ($1 = '' OR t.external_id = $1)
          AND outbox.reservation_id = op.reservation_id
        LIMIT 1 OFFSET 0
   ))
+"#;
+
+// A terminal may have both obligations. UNION the complete ownership tuple
+// before looking up the terminal; only its request timestamp defines the window.
+const KEY_OPEN_TERMINALS: &str = r#"
+SELECT op.request_id, op.request_created_at, op.tenant_id, op.key_id, op.reservation_id,
+       op.status_code, op.error_code, op.upstream_account_id, op.model_route_id, op.duration_ms
+FROM (
+    SELECT request_id, tenant_id, key_id, reservation_id
+    FROM pending_proxy_settlements WHERE state = 'pending' AND key_id = $2
+    UNION
+    SELECT request_id, tenant_id, key_id, reservation_id
+    FROM terminal_projection_outbox WHERE projected_at IS NULL AND key_id = $2
+) obligations
+JOIN proxy_operational_terminals op USING (request_id, tenant_id, key_id, reservation_id)
+WHERE op.request_created_at >= $3 AND op.request_created_at <= $4
 "#;
 
 const OPERATIONAL_CANDIDATES: &str = r#"
@@ -299,7 +318,19 @@ WHERE ($1 = '' OR t.external_id = $1)
   AND $17 >= 0 AND $18 >= 0
 "#;
 
-pub(crate) const FILTERED_ACTIVITY_SOURCE_UNSETTLED: &str = r#"
+// Keep the window scan covered by request_records_key_time_idx. Only missing
+// fact IDs need the wider request fields (including reservation and status).
+const KEY_MISSING_FACTS: &str = r#"
+missing_facts AS MATERIALIZED (
+    SELECT r.id, r.created_at
+    FROM request_records r
+    WHERE r.key_id = $2 AND r.created_at >= $3 AND r.created_at <= $4
+      AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact
+                      WHERE fact.request_id = r.id LIMIT 1 OFFSET 0)
+),
+"#;
+
+const UNSETTLED_SELECT: &str = r#"
 SELECT r.created_at,
        r.model,
        r.protocol,
@@ -317,6 +348,9 @@ SELECT r.created_at,
        CASE WHEN r.completed_at IS NULL THEN CAST(NULL AS BIGINT) ELSE r.cost_micros END AS cost_micros,
        CAST(1 AS BIGINT) AS requests
 FROM request_records r
+"#;
+
+const UNSETTLED_FILTER: &str = r#"
 LEFT JOIN key_records k ON k.id = r.key_id AND k.tenant_id = r.tenant_id
 LEFT JOIN principals p ON p.id = k.principal_id AND p.tenant_id = k.tenant_id
 JOIN tenants t ON t.id = r.tenant_id
@@ -326,7 +360,6 @@ WHERE ($1 = '' OR t.external_id = $1)
   AND ($5 = '' OR r.model = $5)
   AND ($6 = '' OR r.protocol = $6)
   AND ($7 = '' OR ($7 = 'error' AND (r.completed_at IS NOT NULL OR r.status_code IS NOT NULL OR COALESCE(r.error_code, '') <> '')))
-  AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact WHERE fact.request_id = r.id)
   AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals operational WHERE operational.request_id = r.id AND operational.tenant_id = r.tenant_id AND operational.key_id = r.key_id AND operational.reservation_id = r.reservation_id)
   AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries prune WHERE prune.scope = 'global' AND prune.before_day > r.created_at / 86400000)
   AND ($8 = '' OR COALESCE(r.error_code, '') = $8)
@@ -569,7 +602,17 @@ impl Database {
     ) -> Result<SelfStats, AppError> {
         // A downstream credential can never widen its view by supplying a different key_id.
         filter.key_id = Some(key_id);
-        let stats = self.aggregate_filtered_stats(None, &filter).await?;
+        let stats = if let Some(client) = self.history_reader().await? {
+            let query = crate::request_history_api::query_from_stats_filter(
+                self.history_key_scope(key_id).await?,
+                &filter,
+            )?;
+            client.statistics(&query).await?
+        } else if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            self.postgres_self_stats(&filter).await?
+        } else {
+            self.source_history_stats(None, &filter).await?
+        };
         Ok(SelfStats {
             key_id,
             summary: stats.summary,
@@ -577,6 +620,37 @@ impl Database {
             by_day: stats.by_day,
             errors: stats.errors,
         })
+    }
+
+    async fn postgres_self_stats(&self, filter: &StatsFilter) -> Result<OperatorStats, AppError> {
+        // Queue outside the pool. Bound server work even if the HTTP caller
+        // disappears; the transaction-local setting cannot leak to the next user.
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.pool.self_stats_reads.acquire(),
+        )
+        .await
+        .map_err(|_| AppError::Overloaded)?
+        .map_err(|_| AppError::Overloaded)?;
+        let mut tx = self.pool.begin().await?;
+        // A generic plan cannot fold optional predicates such as
+        // ($2 = '' OR key_id = $2) into a key index condition.
+        sqlx::query("SELECT set_config('statement_timeout', '5s', true), set_config('plan_cache_mode', 'force_custom_plan', true)")
+            .execute(&mut *tx)
+            .await?;
+        let result = self
+            .source_history_stats_with_executor(None, filter, &mut *tx)
+            .await;
+        match result {
+            Ok(stats) => {
+                tx.commit().await?;
+                Ok(stats)
+            }
+            Err(error) => {
+                tx.rollback().await?;
+                Err(error)
+            }
+        }
     }
 
     pub async fn operator_stats_filtered(
@@ -660,11 +734,35 @@ impl Database {
         } else {
             FILTERED_ACTIVITY_SOURCE_ROLLUPS
         };
+        // For multi-day key rollups, start from open work instead of probing
+        // settlement and projection state for every historical terminal.
+        let key_rollup = matches!(self.backend, DatabaseBackend::PostgreSql)
+            && filter.key_id.is_some()
+            && !use_facts
+            && filter.status.is_none()
+            && to_created_at - from_created_at >= DAY_MILLIS;
+        let (candidates, state_check, missing, missing_join, fact_check) = if key_rollup {
+            (
+                KEY_OPEN_TERMINALS,
+                "",
+                KEY_MISSING_FACTS,
+                "JOIN missing_facts m ON m.id = r.id AND m.created_at = r.created_at",
+                "",
+            )
+        } else {
+            (
+                OPERATIONAL_CANDIDATES,
+                OPERATIONAL_STATE_CHECK,
+                "",
+                "",
+                "AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact WHERE fact.request_id = r.id)",
+            )
+        };
         let activity_source = if filter.status.as_deref() == Some("pending") {
             base_activity_source.to_owned()
         } else {
             format!(
-                "{base_activity_source}\nUNION ALL\n{OPERATIONAL_ACTIVITY_DELTA}\nUNION ALL\n{FILTERED_ACTIVITY_SOURCE_UNSETTLED}"
+                "{base_activity_source}\nUNION ALL\n{OPERATIONAL_ACTIVITY_DELTA}{state_check}\nUNION ALL\n{UNSETTLED_SELECT}{missing_join}{UNSETTLED_FILTER}{fact_check}"
             )
         };
         const DAY_MILLIS: i64 = 86_400_000;
@@ -707,7 +805,8 @@ impl Database {
         let stats_sql = match self.backend {
             DatabaseBackend::PostgreSql => format!(
                 r#"
-WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}),
+WITH operational_candidates AS MATERIALIZED ({candidates}),
+{missing}
 filtered_activity AS MATERIALIZED ({activity_source}),
 enriched AS (
     SELECT model,
@@ -858,7 +957,13 @@ SELECT bucket_kind, name, day_bucket, requests, successful_requests,
         // no caller-provided text is interpolated into this generated statement.
         let rows = bind_activity_filter!(sqlx::query(sqlx::AssertSqlSafe(stats_sql)))
             .fetch_all(executor)
-            .await?;
+            .await
+            .map_err(|error| match &error {
+                sqlx::Error::Database(db) if db.code().as_deref() == Some("57014") => {
+                    AppError::Overloaded
+                }
+                _ => AppError::from(error),
+            })?;
         let mut buckets: BTreeMap<(String, String, i64), StatsAccumulator> = BTreeMap::new();
         for row in rows {
             let bucket_kind: String = row.try_get("bucket_kind")?;
@@ -1097,6 +1202,27 @@ mod operational_plan_tests {
         }
     }
 
+    async fn assert_key_window(database: &Database, key_id: &str, created_at: i64, expected: i64) {
+        let key = Uuid::parse_str(key_id).unwrap();
+        let filter = |days: i64| StatsFilter {
+            from_created_at: Some(created_at - days * 86_400_000),
+            to_created_at: Some(created_at),
+            ..Default::default()
+        };
+        let point = database.stats_filtered(key, filter(0)).await.unwrap();
+        let month = database.stats_filtered(key, filter(30)).await.unwrap();
+        assert_eq!(month.summary.total_requests, expected);
+        assert_eq!(
+            serde_json::to_value(month).unwrap(),
+            serde_json::to_value(point).unwrap()
+        );
+        let other = database
+            .stats_filtered(Uuid::nil(), filter(30))
+            .await
+            .unwrap();
+        assert_eq!(other.summary.total_requests, 0);
+    }
+
     async fn assert_overlay_access_paths(database: &Database, postgres: Option<&sqlx::PgPool>) {
         let (request_id, key_id, created_at) = seed_overlay_history(database).await;
         for pending in [true, false] {
@@ -1107,6 +1233,7 @@ mod operational_plan_tests {
                     .await
                     .unwrap();
             }
+            assert_key_window(database, &key_id, created_at, 1).await;
             for (tenant, key) in [
                 ("", ""),
                 ("operational-plan", ""),
@@ -1135,7 +1262,7 @@ mod operational_plan_tests {
                     };
                 }
                 let statement = format!(
-                    "WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}) {OPERATIONAL_ACTIVITY_DELTA}"
+                    "WITH operational_candidates AS MATERIALIZED ({OPERATIONAL_CANDIDATES}) {OPERATIONAL_ACTIVITY_DELTA}{OPERATIONAL_STATE_CHECK}"
                 );
                 let rows = bind_window!(sqlx::query(sqlx::AssertSqlSafe(statement.clone())))
                     .fetch_all(&database.pool)
@@ -1200,6 +1327,19 @@ mod operational_plan_tests {
                 }
             }
         }
+        sqlx::query("DELETE FROM terminal_projection_outbox WHERE request_id = $1")
+            .bind(&request_id)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        assert_key_window(database, &key_id, created_at, 0).await;
+        // Without a terminal or a fact the original request must still count.
+        sqlx::query("DELETE FROM proxy_operational_terminals WHERE request_id = $1")
+            .bind(&request_id)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        assert_key_window(database, &key_id, created_at, 1).await;
     }
 
     #[tokio::test]
@@ -1226,10 +1366,60 @@ mod operational_plan_tests {
             return;
         };
         let isolated = PostgresTestDatabase::create(&url).await;
-        let database = Database::connect(isolated.url()).await.unwrap();
+        let database = Database::connect_with_max(isolated.url(), 3).await.unwrap();
         database.migrate().await.unwrap();
         let pool = sqlx::PgPool::connect(isolated.url()).await.unwrap();
         assert_overlay_access_paths(&database, Some(&pool)).await;
+        let filter = StatsFilter {
+            key_id: Some(Uuid::nil()),
+            from_created_at: Some(0),
+            to_created_at: Some(30 * 86_400_000),
+            ..Default::default()
+        };
+        let clone = database.clone();
+        let permit = clone.pool.self_stats_reads.acquire().await.unwrap();
+        assert_eq!(database.pool.self_stats_reads.available_permits(), 0);
+        let mut queued = Box::pin(database.postgres_self_stats(&filter));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let mut checkouts = Vec::new();
+        for _ in 0..3 {
+            checkouts.push(database.pool.acquire().await.unwrap());
+        }
+        for conn in checkouts.drain(..) {
+            conn.finish();
+        }
+        drop(permit);
+        queued.await.unwrap();
+
+        // Block only the isolated fixture. A server-side cancellation must
+        // release the slot and restore the session settings before reuse.
+        let mut blocker = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE request_stats_facts IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            database.postgres_self_stats(&filter),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(AppError::Overloaded)));
+        blocker.rollback().await.unwrap();
+        assert_eq!(database.pool.self_stats_reads.available_permits(), 1);
+        database.postgres_self_stats(&filter).await.unwrap();
+        for _ in 0..3 {
+            let mut conn = database.pool.acquire().await.unwrap();
+            let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            assert_eq!(timeout, "0");
+            checkouts.push(conn);
+        }
+        for conn in checkouts {
+            conn.finish();
+        }
         pool.close().await;
         database.close().await;
         isolated.cleanup().await;
