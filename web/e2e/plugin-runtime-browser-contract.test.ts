@@ -156,6 +156,10 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
           assert.deepEqual(body, { packages: [`ghcr.io/example/extra@sha256:${'c'.repeat(64)}`] }, 'manual OCI installation sends only packages');
           // The server derives the plugin set ID from the idempotency key.
           job = { id: 'job-oci', inventory_id: `install-${'d'.repeat(54)}`, base_revision: 5, packages: body.packages, completed_packages: 1, actor: 'service:operator', status: 'registered', review_digest: 'review-oci', review: { plugins: [] }, failure_category: null, created_at: 3, updated_at: 4 };
+          const generated = { inventory_id: job.inventory_id, staged: false, plugins: { 'extra-plugin': ['2.0.0'] } as Record<string, string[]> };
+          const existing = candidates.findIndex((candidate) => candidate.inventory_id === job!.inventory_id);
+          if (existing >= 0) candidates[existing] = generated;
+          else candidates.push(generated);
           await route.fulfill({ status: 202, json: job });
         }
       } else if (path.endsWith('/approve')) {
@@ -189,7 +193,7 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
       } else await route.fulfill({ status: 204 });
     });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/plugin-runtime.html`);
-    await page.getByText('Current revision: 1', { exact: true }).waitFor();
+    await page.getByText('Current revision: 1 · baseline', { exact: true }).waitFor();
     await page.getByRole('heading', { name: 'Active plugins', exact: true }).waitFor();
     await page.getByRole('button', { name: 'Uninstall', exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Install plugin', exact: true }).count(), 0, 'history-only controls remain pending without hiding active plugins');
@@ -263,6 +267,14 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
     await page.getByRole('button', { name: 'Install plugin', exact: true }).click();
     await page.getByRole('button', { name: 'Install for review', exact: true }).click();
     await page.getByText('Operation completed.', { exact: true }).waitFor();
+    // Server-generated set IDs (install-<hash>) read as their plugin names;
+    // the exact ID stays available in the detail tooltip.
+    const tasks = page.locator('section', { has: page.getByRole('heading', { name: 'Installation tasks', exact: true }) });
+    const generatedName = tasks.getByText('extra-plugin 2.0.0', { exact: true });
+    await generatedName.waitFor();
+    assert.equal(await page.getByText(`install-${'d'.repeat(54)}`, { exact: true }).count(), 0, 'generated plugin set IDs are replaced by a readable name');
+    await generatedName.focus();
+    await page.getByRole('tooltip').filter({ hasText: `Plugin set ID: install-${'d'.repeat(54)}` }).waitFor();
     const ociWrites = writes.filter((write) => write.path.endsWith('/installations') && write.body.release_resolution_id === undefined);
     assert.equal(ociWrites.length, 3, 'failed OCI installation is retried, then reinstalled');
     assert.ok(ociWrites.every(({ key }) => typeof key === 'string' && key.length > 0));
