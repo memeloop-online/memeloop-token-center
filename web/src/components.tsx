@@ -391,11 +391,15 @@ export function DrawerFrame({
   title,
   eyebrow,
   onClose,
+  returnFocus,
   children,
 }: {
   title: string;
   eyebrow: string;
   onClose: () => void;
+  /** Resolves the opening control when the element focused at mount is gone
+   * (async open after the trigger unmounted) or was never a real control. */
+  returnFocus?: () => HTMLElement | null;
   children: ReactNode;
 }) {
   const { t } = useI18n();
@@ -407,6 +411,8 @@ export function DrawerFrame({
   const previousFocus = useRef<HTMLElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const returnFocusRef = useRef(returnFocus);
+  returnFocusRef.current = returnFocus;
   useEffect(() => {
     previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     drawerRef.current?.focus();
@@ -473,7 +479,9 @@ export function DrawerFrame({
       document.body.style.overflow = previousOverflow;
       for (const [element, previous] of restoredBackground) restore(element, previous);
       restoredBackground.clear();
-      if (previousFocus.current?.isConnected) previousFocus.current.focus();
+      const captured = previousFocus.current;
+      const target = captured && captured !== document.body && captured.isConnected ? captured : returnFocusRef.current?.() ?? null;
+      if (target && target !== document.body && target.isConnected) target.focus();
     };
   }, []);
   return <div className="drawer-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) onCloseRef.current(); }}>
