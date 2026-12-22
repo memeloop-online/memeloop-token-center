@@ -589,13 +589,13 @@ fn recovery_snapshot_matches(
 }
 
 fn verified_recovery_snapshot(
-    sources: Vec<Vec<u8>>,
+    sources: Vec<bytes::Bytes>,
     candidate: &crate::db::PendingProxySettlementRecovery,
 ) -> RecoveryReceipt {
     if sources.is_empty() {
         return RecoveryReceipt::Missing;
     }
-    let mut selected = None;
+    let mut selected: Option<Snapshot> = None;
     let mut selected_value = None;
     for bytes in sources {
         let Ok(mut snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
@@ -608,16 +608,17 @@ fn verified_recovery_snapshot(
         // ACK is historical bookkeeping and must never suppress the guarded
         // financial transaction.
         snapshot.financial_ack = None;
-        let Ok(value) = serde_json::to_value(&snapshot) else {
-            return RecoveryReceipt::Incompatible;
-        };
-        if let Some(existing) = &selected_value {
-            if existing != &value {
+        if let Some(first) = &selected {
+            // Only overlapping receipt sources need a normalized comparison.
+            let existing = selected_value.get_or_insert_with(|| serde_json::to_value(first));
+            let (Ok(existing), Ok(value)) = (existing, serde_json::to_value(&snapshot)) else {
+                return RecoveryReceipt::Incompatible;
+            };
+            if *existing != value {
                 return RecoveryReceipt::Incompatible;
             }
         } else {
             selected = Some(snapshot);
-            selected_value = Some(value);
         }
     }
     match selected {
@@ -1956,13 +1957,13 @@ impl Journal {
         &self,
         receipt_id: Uuid,
         archive_namespaces: Option<&[String]>,
-    ) -> Result<Vec<Vec<u8>>, crate::error::AppError> {
+    ) -> Result<Vec<bytes::Bytes>, crate::error::AppError> {
         if let (Some(archive), Some(namespaces)) = (&self.archive, archive_namespaces) {
             let mut sources = Vec::new();
             for namespace in namespaces {
                 if let Some((_, bytes)) = archive.terminal_receipt_at(namespace, receipt_id).await?
                 {
-                    sources.push(bytes.to_vec());
+                    sources.push(bytes);
                 }
             }
             if !sources.is_empty() {
@@ -1970,7 +1971,7 @@ impl Journal {
             }
         }
         match tokio::fs::read(self.directory.join(format!("{receipt_id}.json"))).await {
-            Ok(bytes) => Ok(vec![bytes]),
+            Ok(bytes) => Ok(vec![bytes.into()]),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(error) => {
                 tracing::error!(%receipt_id, io_error_kind = ?error.kind(), "pending terminal receipt cannot be read; recovery deferred");
