@@ -25,9 +25,8 @@ runs:
         proxy=()
         if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
           proxy=(--egress-proxy "http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}")
-          # Reuse cosign's trust metadata across the four fixtures in this job.
-          mkdir -p "$RUNNER_TEMP/fixture-home"
-          installer=(env HOME="$RUNNER_TEMP/fixture-home" "${MTC_FIXTURE_BIN:?}")
+          # The pinned installer gives cosign a private HOME and XDG_CACHE_HOME.
+          installer=("${MTC_FIXTURE_BIN:?}")
         else
           installer=(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges
             --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
@@ -57,5 +56,6 @@ runs:
                 .cosign_operation == "verify" and .exit_code == 10 and .stderr_class == "unclassified")))' "$log" >/dev/null; then
             exit "$status"
           fi
-          echo '::warning::Retrying signed fixture installation once with the same digest and signature verification'
+          echo "::warning::Retrying signed fixture installation once in ${attempt}s with the same digest and signature verification"
+          sleep "$attempt"
         done
