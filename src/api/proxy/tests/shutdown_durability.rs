@@ -84,7 +84,30 @@ async fn response_writer_transfers_real_cas_without_waiting_for_shutdown() {
             assert!(receipt.staged_locator.is_empty());
             assert!(receipt.cleanup_attempt.is_none());
         }
-        db.replay_source_receipt(&receipt_key).await.unwrap();
+        // The original writer is still live. Like the reaper, revisit a
+        // retained receipt if SQLite is busy, without cancelling a replay.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match db.replay_source_receipt(&receipt_key).await {
+                Ok(()) => break,
+                Err(AppError::Internal {
+                    code: "database_operation_failed",
+                    facts,
+                }) if facts.kind == Some("database_busy")
+                    && tokio::time::Instant::now() < deadline =>
+                {
+                    assert!(
+                        archive
+                            .source_recovery_keys()
+                            .await
+                            .unwrap()
+                            .contains(&receipt_key)
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("replaying {side} receipt: {error:?}"),
+            }
+        }
         assert_eq!(
             archive
                 .raw_capture_reference(key.tenant_id, request, side)
