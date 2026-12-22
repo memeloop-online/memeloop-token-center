@@ -70,9 +70,39 @@ async fn egress_contract(database: &Database) {
             .await
             .unwrap();
         assert_eq!(database.history_revision().await.unwrap(), revision);
+        let mut edit = database.begin_write_transaction().await.unwrap();
+        assert!(
+            crate::db::session_tasks::lock_session_metadata(&mut edit, &tenant)
+                .await
+                .unwrap()
+        );
+        let mut create = database.begin_write_transaction().await.unwrap();
+        sqlx::query("SET LOCAL lock_timeout='1s'")
+            .execute(&mut *create)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::db::tenants::resolve_tenant_id(&mut create, &tenant, 1, true)
+                .await
+                .unwrap(),
+            tenant
+        );
+        create.rollback().await.unwrap();
+        edit.rollback().await.unwrap();
+        sqlx::query("DELETE FROM request_history_export")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO upstream_accounts (id,tenant_id,name,driver,auth_kind,config_json,status,credential_generation,created_at,updated_at) VALUES ($1,$2,'restored','openai','api_key','{}','active',1,1,1)")
             .bind(&moved_account).bind(&tenant).execute(&database.pool).await.unwrap();
         assert_eq!(database.history_revision().await.unwrap() - revision, 4);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM request_history_export")
+                .fetch_one(&database.pool)
+                .await
+                .unwrap(),
+            4
+        );
         sqlx::query("DELETE FROM upstream_accounts WHERE id=$1")
             .bind(&moved_account)
             .execute(&database.pool)
@@ -159,7 +189,7 @@ async fn request_history_real_services_acceptance_upstream_changes_upgrade_and_f
     let mut url = url::Url::parse(&postgres).unwrap();
     url.query_pairs_mut()
         .append_pair("options", &format!("-csearch_path={schema}"));
-    let database = Database::connect_with_max(url.as_str(), 1).await.unwrap();
+    let database = Database::connect_with_max(url.as_str(), 2).await.unwrap();
     egress_contract(&database).await;
     database.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

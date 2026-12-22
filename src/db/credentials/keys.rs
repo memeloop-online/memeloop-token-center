@@ -119,22 +119,13 @@ impl Database {
                 .await?;
         }
 
-        if create_if_missing {
-            sqlx::query(
-                "INSERT INTO tenants (id, external_id, created_at) VALUES ($1, $2, $3) ON CONFLICT(external_id) DO NOTHING",
-            )
-            .bind(Uuid::now_v7().to_string())
-            .bind(tenant_external_id.trim())
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
-        }
-        let tenant_id: String = sqlx::query("SELECT id FROM tenants WHERE external_id = $1")
-            .bind(tenant_external_id.trim())
-            .fetch_optional(&mut **tx)
-            .await?
-            .ok_or(AppError::NotFound)?
-            .try_get("id")?;
+        let tenant_id = crate::db::tenants::resolve_tenant_id(
+            tx,
+            tenant_external_id.trim(),
+            now,
+            create_if_missing,
+        )
+        .await?;
 
         let existing = sqlx::query(
             "SELECT k.id, k.account_id, k.alias, k.currency, k.status, k.credential_generation, k.provisioning_request_hash, k.issued_key_ciphertext, p.external_id AS principal_external_id, (SELECT c.fingerprint FROM key_credentials c WHERE c.key_id = k.id AND c.generation = k.credential_generation ORDER BY (c.revoked_at IS NULL) DESC, c.id LIMIT 1) AS fingerprint, CASE WHEN EXISTS (SELECT 1 FROM key_credentials c WHERE c.key_id = k.id AND c.generation = k.credential_generation AND c.revoked_at IS NULL) THEN 1 ELSE 0 END AS generation_active FROM key_records k JOIN principals p ON p.id = k.principal_id WHERE k.tenant_id = $1 AND k.provisioning_idempotency_key = $2",
@@ -457,7 +448,6 @@ impl Database {
             format!("{:x}", Sha256::digest(canonical))
         });
         let now = unix_millis();
-        let tenant_id = Uuid::now_v7();
         let principal_id = Uuid::now_v7();
         let account_id = Uuid::now_v7();
         let key_id = Uuid::now_v7();
@@ -504,19 +494,9 @@ impl Database {
             }
         }
 
-        sqlx::query(
-            "INSERT INTO tenants (id, external_id, created_at) VALUES ($1, $2, $3) ON CONFLICT(external_id) DO NOTHING",
-        )
-        .bind(tenant_id.to_string())
-        .bind(&input.tenant_external_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        let tenant_id: String = sqlx::query("SELECT id FROM tenants WHERE external_id = $1")
-            .bind(&input.tenant_external_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get("id")?;
+        let tenant_id =
+            crate::db::tenants::resolve_tenant_id(&mut tx, &input.tenant_external_id, now, true)
+                .await?;
 
         sqlx::query(
             "INSERT INTO principals (id, tenant_id, external_id, created_at) VALUES ($1, $2, $3, $4) ON CONFLICT(tenant_id, external_id) DO NOTHING",
