@@ -175,6 +175,88 @@ test('route first page and route groups render independently while edits preserv
 });
 
 
+test('route group auto-selection waits for the complete route catalog while manual selection remains available', { timeout: 45_000 }, async context => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
+    return context.skip('Chromium runtime required');
+  }
+  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  const url = `http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&hold-route-tail&auto-select-strategy`;
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(url);
+    await page.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
+    const strategy = page.getByRole('combobox', { name: 'Group routing strategy', exact: true });
+    await strategy.locator('option[value="quota-order"]').waitFor({ state: 'attached' });
+    await strategy.selectOption('quota-order');
+    const quota = page.getByRole('combobox', { name: 'Quota to prioritize', exact: true });
+    await quota.locator('option').filter({ hasText: 'Weekly limit' }).waitFor({ state: 'attached' });
+    await page.waitForFunction(() => !document.querySelector('.schema-resource-choice [role="status"]'));
+    await page.waitForTimeout(100);
+    assert.equal(await quota.inputValue(), '', 'a single quota derived from the first route page must not be auto-selected');
+
+    await page.evaluate(() => window.routeLoadingFixture.release('route-tail'));
+    await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
+    await quota.locator('option').filter({ hasText: '5-hour limit' }).waitFor({ state: 'attached' });
+    await page.waitForFunction(() => !document.querySelector('.schema-resource-choice [role="status"]'));
+    assert.equal(await quota.inputValue(), '', 'a completed multi-account catalog must remain an explicit choice');
+    await page.close();
+
+    const manual = await browser.newPage();
+    await manual.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await manual.goto(url);
+    await manual.locator('[data-route-id="tenant-route-loading-route-000"]').waitFor();
+    const manualStrategy = manual.getByRole('combobox', { name: 'Group routing strategy', exact: true });
+    await manualStrategy.locator('option[value="quota-order"]').waitFor({ state: 'attached' });
+    await manualStrategy.selectOption('quota-order');
+    const partialQuota = manual.getByRole('combobox', { name: 'Quota to prioritize', exact: true });
+    await partialQuota.locator('option').filter({ hasText: 'Weekly limit' }).waitFor({ state: 'attached' });
+    await partialQuota.selectOption({ label: 'Codex usage · Weekly limit' });
+    assert.notEqual(await partialQuota.inputValue(), '', 'an operator may explicitly choose a visible partial-catalog option');
+  } finally { await browser.close(); await server.close(); }
+});
+
+
+test('route pagination failure stays visible through editing and retries to the complete catalog', { timeout: 45_000 }, async context => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
+    return context.skip('Chromium runtime required');
+  }
+  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?paged-routes&fail-route-tail-once`);
+    const firstRow = page.locator('[data-route-id="tenant-route-loading-route-000"]');
+    await firstRow.getByText('fixture-public-model', { exact: true }).waitFor();
+    const notice = page.getByRole('alert').filter({ hasText: 'Fixture route tail failed' });
+    await notice.waitFor();
+
+    await firstRow.getByRole('button', { name: 'Edit', exact: true }).click();
+    const editor = page.getByRole('region', { name: 'Edit fixture-public-model', exact: true });
+    const publicModel = editor.getByRole('textbox', { name: /^Public model/ });
+    await publicModel.fill('Draft preserved during retry');
+    assert.equal(await notice.isVisible(), true, 'opening and editing a route must not clear the pagination failure');
+
+    await notice.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
+    assert.equal(await notice.count(), 0, 'a successful complete retry clears the persistent failure');
+    assert.equal(await publicModel.inputValue(), 'Draft preserved during retry');
+  } finally { await browser.close(); await server.close(); }
+});
+
+
 test('route focus waits for its later page and tenant switches abort pending route and group reads', { timeout: 45_000 }, async context => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) {

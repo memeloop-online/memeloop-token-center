@@ -22,8 +22,8 @@ export interface GroupRoutingStrategyOption {
 }
 
 /** Parent keys by tenant, token, kind and group. Refresh never discards edits. */
-export function GroupStrategyEditor({ kind, token, tenant, group, accounts = [], onChanged, onSaved }: {
-  kind: 'provider' | 'route'; token: string; tenant: string; group: GroupView; accounts?: ComboboxOption[]; onChanged: () => Promise<void>; onSaved?: (group: GroupView) => void;
+export function GroupStrategyEditor({ kind, token, tenant, group, accounts = [], resourcesComplete = true, onChanged, onSaved }: {
+  kind: 'provider' | 'route'; token: string; tenant: string; group: GroupView; accounts?: ComboboxOption[]; resourcesComplete?: boolean; onChanged: () => Promise<void>; onSaved?: (group: GroupView) => void;
 }) {
   const { locale, t } = useI18n();
   const [catalog, setCatalog] = useState<GroupRoutingStrategyOption[]>([]);
@@ -70,10 +70,10 @@ export function GroupStrategyEditor({ kind, token, tenant, group, accounts = [],
   const visibleChoices = selectedChoice && !choiceOptions.some(item => item.value === selectedChoice.value) ? [selectedChoice, ...choiceOptions] : choiceOptions;
   const invalidChoice = Boolean(choice && !selectedChoice);
   useEffect(() => {
-    if (choice?.autoSelectSingle && emptyResourceChoice(choice, config) && choiceOptions.length === 1) {
+    if (resourcesComplete && !quotaChoices.busy && !quotaChoices.error && choice?.autoSelectSingle && emptyResourceChoice(choice, config) && choiceOptions.length === 1) {
       setConfig(current => emptyResourceChoice(choice, current) ? applyResourceChoice(choice, choiceOptions[0], current) : current);
     }
-  }, [choice, choiceOptions, quotaChoices.busy, quotaChoices.error, config]);
+  }, [resourcesComplete, choice, choiceOptions, quotaChoices.busy, quotaChoices.error, config]);
   const uiSchema = { ...resourceSelectorUiSchema(schema), ...Object.fromEntries(Object.keys(choice?.bindings ?? {}).map(field => [field, { 'ui:widget': 'hidden' }])) };
   const formContext = { resources: { 'group-accounts': accounts } };
   const invalidResources = hasInvalidResources(schema, config, formContext);

@@ -21,6 +21,7 @@ declare global {
 const parameters = new URLSearchParams(location.search);
 const releases = new Map<string, Set<() => void>>();
 const savedRoutes = new Map<string, Record<string, unknown>>();
+let failRouteTail = parameters.has('fail-route-tail-once');
 window.routeLoadingFixture = {
   calls: [],
   aborted: [],
@@ -77,7 +78,7 @@ function routeRows(tenant: string) {
     const base = {
       id, tenant_external_id: tenant,
       public_model: index === 0 ? 'fixture-public-model' : index === 100 ? 'Last page route model' : `Paged route model ${String(index).padStart(3, '0')}`,
-      upstream_account_ids: ['account-001'], included_provider_group_ids: [], excluded_provider_group_ids: [],
+      upstream_account_ids: [parameters.has('auto-select-strategy') && index === 100 ? 'account-002' : 'account-001'], included_provider_group_ids: [], excluded_provider_group_ids: [],
       route_group_ids: index === 0 && parameters.has('preserve-edit-grants') ? ['existing-route-group'] : [],
       granted_credential_ids: index === 0 && parameters.has('preserve-edit-grants') ? [grantedCredentialId] : [],
       custom_model_confirmed: false, upstream_model: 'fixture-upstream-model', protocol: 'openai',
@@ -88,6 +89,9 @@ function routeRows(tenant: string) {
 }
 
 function routeGroups(tenant: string) {
+  if (parameters.has('auto-select-strategy') && tenant === 'tenant-route-loading') {
+    return [{ id: 'strategy-route-group', tenant_external_id: tenant, name: 'Strategy route group', member_ids: ['tenant-route-loading-route-000', 'tenant-route-loading-route-100'], member_count: 2, created_at: 1, updated_at: 1, strategy_version: 0, routing_priority: 0, routing_strategy: null }];
+  }
   if (!parameters.has('preserve-edit-grants') || tenant !== 'tenant-route-loading') return [];
   return [{ id: 'existing-route-group', tenant_external_id: tenant, name: 'Existing route group', member_ids: [], member_count: 0, created_at: 1, updated_at: 1 }];
 }
@@ -123,6 +127,12 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === '/internal/v1/upstreams') {
     if (parameters.has('hold-candidates') && tenant === 'tenant-route-loading') await waitForRelease('candidates', signal, call);
+    if (parameters.has('auto-select-strategy') && tenant === 'tenant-route-loading') {
+      return json([
+        { id: 'account-001', tenant_external_id: tenant, name: 'Fixture account', driver: 'fixture', status: 'active', config: {}, created_at: 42, updated_at: 42, credential_generation: 1 },
+        { id: 'account-002', tenant_external_id: tenant, name: 'Second fixture account', driver: 'fixture', status: 'active', config: {}, created_at: 41, updated_at: 42, credential_generation: 1 },
+      ]);
+    }
     if (!parameters.has('paged-accounts')) return json([{ id: 'account-001', tenant_external_id: tenant, name: 'Fixture account', driver: 'fixture', status: 'active', config: {}, created_at: 42, updated_at: 42, credential_generation: 1 }]);
     const rows = Array.from({ length: 101 }, (_, index) => ({
       id: `account-${String(101 - index).padStart(3, '0')}`, name: index === 100 ? 'Last page account' : `Account ${101 - index}`,
@@ -133,6 +143,21 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return json(rows.slice(start, start + 100));
   }
   if (url.pathname === '/internal/v1/provider-groups') return json([]);
+  if (url.pathname === '/internal/v1/plugins/group-routing-strategies') {
+    return json(parameters.has('auto-select-strategy') ? [{ id: 'quota-order', version: 'group-routing-v1', default: { service: '', allowance: '' }, schema: {
+      type: 'object', title: 'Quota order', properties: { service: { type: 'string' }, allowance: { type: 'string' } },
+      'x-resource-choice': { source: 'group-quota-windows', bindings: { service: 'provider', allowance: 'window_id' }, autoSelectSingle: true },
+    } }] : []);
+  }
+  if (method === 'POST' && url.pathname === '/internal/v1/upstreams/quota/windows') {
+    const body = JSON.parse(String(init?.body)) as { account_ids?: string[] };
+    return json({ results: (body.account_ids ?? []).map((upstream_account_id) => ({
+      upstream_account_id, provider: 'openai-codex',
+      windows: upstream_account_id === 'account-002'
+        ? [{ id: 'code:secondary_window', label: 'code:secondary_window', period_seconds: 18_000 }]
+        : [{ id: 'code:primary_window', label: 'code:primary_window', period_seconds: 604_800 }],
+    })) });
+  }
   if (url.pathname === '/internal/v1/route-groups') {
     if (parameters.has('hold-route-groups') && tenant === 'tenant-route-loading') await waitForRelease('route-groups', signal, call);
     return json(routeGroups(tenant));
@@ -147,6 +172,10 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const rows = routeRows(tenant);
     const before = Number(url.searchParams.get('before_created_at'));
     const start = url.searchParams.has('before_created_at') ? rows.findIndex((route) => route.created_at === before) + 1 : 0;
+    if (start > 0 && parameters.has('fail-route-tail-once') && tenant === 'tenant-route-loading') {
+      if (failRouteTail) { failRouteTail = false; return json({ error: { message: 'Fixture route tail failed' } }, 503); }
+      return json(rows.slice(start, start + 100));
+    }
     if (start > 0 && parameters.has('hold-route-tail') && tenant === 'tenant-route-loading') await waitForRelease('route-tail', signal, call);
     return json(rows.slice(start, start + 100));
   }

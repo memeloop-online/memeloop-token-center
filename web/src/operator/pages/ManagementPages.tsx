@@ -1363,6 +1363,8 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
   const [routes, setRoutes] = useState<ModelRouteView[]>([]);
   const [routesLoading, setRoutesLoading] = useState(false);
+  const [routesComplete, setRoutesComplete] = useState(false);
+  const [routeListError, setRouteListError] = useState('');
   const [credentials, setCredentials] = useState<KeyView[]>([]);
   const [credentialsRequested, setCredentialsRequested] = useState(false);
   const [credentialError, setCredentialError] = useState('');
@@ -1394,8 +1396,8 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     loadAbort.current = controller;
     const sequence = ++loadSequence.current;
     const loadToken = token; const loadTenant = tenant;
-    if (!loadToken) { setRoutes([]); setRoutesLoading(false); setCredentials([]); return; }
-    setRoutesLoading(true);
+    if (!loadToken) { setRoutes([]); setRoutesLoading(false); setRoutesComplete(false); setRouteListError(''); setCredentials([]); return; }
+    setRoutesLoading(true); setRoutesComplete(false); setRouteListError('');
     try {
       // The table is the route page's primary content. Credential choices are
       // only used by an opened create/edit form, so never put their paged
@@ -1407,9 +1409,13 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
         },
       });
       if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
-      setRoutes(nextRoutes); setError('');
+      setRoutes(nextRoutes); setError(''); setRoutesComplete(true); setRouteListError('');
     }
-    catch (reason) { if (!controller.signal.aborted && sequence === loadSequence.current && scopeRef.current.token === loadToken && scopeRef.current.tenant === loadTenant) setError(messageOf(reason, t('common.requestFailed'))); }
+    catch (reason) {
+      if (!controller.signal.aborted && sequence === loadSequence.current && scopeRef.current.token === loadToken && scopeRef.current.tenant === loadTenant) {
+        setRoutesComplete(false); setRouteListError(messageOf(reason, t('common.requestFailed')));
+      }
+    }
     finally { if (sequence === loadSequence.current && scopeRef.current.token === loadToken && scopeRef.current.tenant === loadTenant) setRoutesLoading(false); }
   };
   useEffect(() => {
@@ -1435,7 +1441,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     return () => controller.abort();
   }, [credentialsRequested, token, tenant, writeTenant, t]);
   useEffect(() => {
-    loadSequence.current += 1; credentialLoadSequence.current += 1; setRoutes([]); setRoutesLoading(false); setCredentials([]); setCredentialsRequested(false); setCredentialError(''); setForm(emptyRouteDraft); setFormCatalog({ valid: false, allowCustom: false });
+    loadSequence.current += 1; credentialLoadSequence.current += 1; setRoutes([]); setRoutesLoading(false); setRoutesComplete(false); setRouteListError(''); setCredentials([]); setCredentialsRequested(false); setCredentialError(''); setForm(emptyRouteDraft); setFormCatalog({ valid: false, allowCustom: false });
     setEditing(undefined); setWorkspaceOpen(false); setEditForm(emptyRouteDraft); setEditCatalog({ valid: false, allowCustom: false });
     setBusy(''); setMessage(''); setError(''); setModelSearch(''); focusedRoute.current = '';
     prefillAttemptedScope.current = '';
@@ -1560,10 +1566,12 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     } catch (reason) { setError(messageOf(reason, t('common.requestFailed'))); }
     finally { setBusy(''); }
   };
+  const accountCatalogComplete = catalogReady && !catalogLoading && !catalogError;
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} /><LoadingProgress active={catalogLoading || routesLoading} label={t('common.loading')} level="section" />
+    {routeListError && <Notice action={<Button appearance="secondary" type="button" disabled={routesLoading} onClick={() => void load()}>{t('common.retry')}</Button>}>{routeListError}</Notice>}
     {catalogError && <Notice action={onRetryCatalog && <Button appearance="secondary" type="button" onClick={onRetryCatalog}>{t('common.retry')}</Button>}>{catalogError}</Notice>}<section className="routing-group-managers">
-    <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} onChanged={providerGroups.load} />
-    <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
+    <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} accountsComplete={accountCatalogComplete} onChanged={providerGroups.load} />
+    <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} accountsComplete={accountCatalogComplete} routesComplete={routesComplete && providerGroups.complete} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>
   <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
   <section className="management-layout">
