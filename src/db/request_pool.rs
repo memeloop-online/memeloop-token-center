@@ -23,6 +23,8 @@ use super::{DatabaseBackend, request_connection::RequestConnection};
 pub(super) struct PoolDiagnostics {
     pub(super) label: &'static str,
     waiters: AtomicUsize,
+    wait_epoch: std::sync::OnceLock<tokio::time::Instant>,
+    reported_window: AtomicU64,
     initializing: AtomicUsize,
     initialization_cancelled: AtomicU64,
     initialization_failed: AtomicU64,
@@ -66,6 +68,14 @@ impl PoolDiagnostics {
             diagnostics: self.clone(),
             completed: false,
         }
+    }
+    // Thousands of background writers can reach the same observation tick.
+    // Report the pool snapshot once per acquisition interval, not per writer.
+    fn first_wait_in_window(&self, interval: std::time::Duration) -> bool {
+        let epoch = self.wait_epoch.get_or_init(tokio::time::Instant::now);
+        let window = epoch.elapsed().as_nanos() / interval.as_nanos().max(1) + 1;
+        let window = u64::try_from(window).unwrap_or(u64::MAX);
+        self.reported_window.fetch_max(window, Ordering::Relaxed) < window
     }
     pub(super) fn observe_phases(&self) {
         tracing::warn!(
@@ -251,7 +261,11 @@ impl RequestPool {
                     }
                 };
                 observations += 1;
-                if observations == 1 || observations.is_multiple_of(6) {
+                if (observations == 1 || observations.is_multiple_of(6))
+                    && (retry
+                        || crate::api::current_proxy_request_id().is_some()
+                        || self.diagnostics.first_wait_in_window(budget))
+                {
                     tracing::warn!(
                         active_pooled_transactions = self.inner.active_transactions(),
                         pool_label = self.diagnostics.label,
@@ -495,6 +509,18 @@ mod tests {
         pool.close().await;
         observer.close().await;
         super::return_health_tests::postgres_return_health_timeout_releases_slot(&url).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_wait_reports_share_one_window_per_pool() {
+        let first = PoolDiagnostics::default();
+        let second = PoolDiagnostics::default();
+        let interval = Duration::from_millis(37);
+        assert!(first.first_wait_in_window(interval));
+        assert!(!first.first_wait_in_window(interval));
+        assert!(second.first_wait_in_window(interval));
+        tokio::time::advance(interval).await;
+        assert!(first.first_wait_in_window(interval));
     }
 
     #[tokio::test]
