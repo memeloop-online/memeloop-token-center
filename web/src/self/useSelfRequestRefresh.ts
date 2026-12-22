@@ -28,12 +28,12 @@ export interface SelfRequestRefresh {
  * interval once initial data exists. Requests and Sessions share this Portal
  * preference, while the Operator traffic view keeps its own live-stream setting.
  */
-export function useSelfRequestRefresh(refresh: () => void, ready: boolean): SelfRequestRefresh {
+export function useSelfRequestRefresh(refresh: () => void, ready: boolean, fallback = defaultSelfRequestRefreshInterval): SelfRequestRefresh {
   const [intervalMs, setIntervalMsState] = useState<number>(() => {
     try {
-      return requestRefreshPreference(window.localStorage.getItem(selfRequestRefreshPreferenceKey));
+      return requestRefreshPreference(window.localStorage.getItem(selfRequestRefreshPreferenceKey), fallback);
     } catch {
-      return defaultSelfRequestRefreshInterval;
+      return fallback;
     }
   });
   const [paused, setPaused] = useState<boolean>(() => document.hidden);
@@ -41,7 +41,7 @@ export function useSelfRequestRefresh(refresh: () => void, ready: boolean): Self
   refreshRef.current = refresh;
 
   const setIntervalMs = useCallback((value: number) => {
-    const next = selfRequestRefreshIntervals.some((interval) => interval === value) ? value : defaultSelfRequestRefreshInterval;
+    const next = requestRefreshPreference(String(value), fallback);
     setIntervalMsState(next);
     try {
       window.localStorage.setItem(selfRequestRefreshPreferenceKey, String(next));
@@ -49,15 +49,15 @@ export function useSelfRequestRefresh(refresh: () => void, ready: boolean): Self
     } catch {
       // Keep the in-memory selection usable in private storage contexts.
     }
-  }, []);
+  }, [fallback]);
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.key === selfRequestRefreshPreferenceKey) setIntervalMsState(requestRefreshPreference(event.newValue));
+      if (event.key === selfRequestRefreshPreferenceKey) setIntervalMsState(requestRefreshPreference(event.newValue, fallback));
     };
     const onPreference = (event: Event) => {
       const value = (event as CustomEvent<number>).detail;
-      setIntervalMsState(requestRefreshPreference(String(value)));
+      setIntervalMsState(requestRefreshPreference(String(value), fallback));
     };
     window.addEventListener('storage', onStorage);
     window.addEventListener(selfRequestRefreshPreferenceEvent, onPreference);
@@ -65,7 +65,7 @@ export function useSelfRequestRefresh(refresh: () => void, ready: boolean): Self
       window.removeEventListener('storage', onStorage);
       window.removeEventListener(selfRequestRefreshPreferenceEvent, onPreference);
     };
-  }, []);
+  }, [fallback]);
 
   useEffect(() => {
     const onVisibilityChange = () => setPaused(document.hidden);

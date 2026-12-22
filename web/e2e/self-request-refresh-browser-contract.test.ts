@@ -134,6 +134,9 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     assert.equal(await sessionsCadence.inputValue(), '2', 'Requests and Sessions share the cadence preference');
     await page.getByRole('tab', { name: 'Recent requests', exact: true }).click();
     assert.equal(await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).inputValue(), '2');
+    await page.evaluate(() => localStorage.removeItem('mtc.self.request-refresh-ms.v1'));
+    await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
+    assert.equal(await sessionsCadence.getAttribute('aria-valuetext'), '5m', 'Sessions default to five minutes without an explicit preference');
   } finally { await browser.close(); await server.close(); }
 });
 
