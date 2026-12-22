@@ -602,17 +602,7 @@ impl Database {
     ) -> Result<SelfStats, AppError> {
         // A downstream credential can never widen its view by supplying a different key_id.
         filter.key_id = Some(key_id);
-        let stats = if let Some(client) = self.history_reader().await? {
-            let query = crate::request_history_api::query_from_stats_filter(
-                self.history_key_scope(key_id).await?,
-                &filter,
-            )?;
-            client.statistics(&query).await?
-        } else if matches!(self.backend, DatabaseBackend::PostgreSql) {
-            self.postgres_self_stats(&filter).await?
-        } else {
-            self.source_history_stats(None, &filter).await?
-        };
+        let stats = self.aggregate_filtered_stats(None, &filter).await?;
         Ok(SelfStats {
             key_id,
             summary: stats.summary,
@@ -620,37 +610,6 @@ impl Database {
             by_day: stats.by_day,
             errors: stats.errors,
         })
-    }
-
-    async fn postgres_self_stats(&self, filter: &StatsFilter) -> Result<OperatorStats, AppError> {
-        // Queue outside the pool. Bound server work even if the HTTP caller
-        // disappears; the transaction-local setting cannot leak to the next user.
-        let _permit = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.pool.self_stats_reads.acquire(),
-        )
-        .await
-        .map_err(|_| AppError::Overloaded)?
-        .map_err(|_| AppError::Overloaded)?;
-        let mut tx = self.pool.begin().await?;
-        // A generic plan cannot fold optional predicates such as
-        // ($2 = '' OR key_id = $2) into a key index condition.
-        sqlx::query("SELECT set_config('statement_timeout', '5s', true), set_config('plan_cache_mode', 'force_custom_plan', true)")
-            .execute(&mut *tx)
-            .await?;
-        let result = self
-            .source_history_stats_with_executor(None, filter, &mut *tx)
-            .await;
-        match result {
-            Ok(stats) => {
-                tx.commit().await?;
-                Ok(stats)
-            }
-            Err(error) => {
-                tx.rollback().await?;
-                Err(error)
-            }
-        }
     }
 
     pub async fn operator_stats_filtered(
@@ -957,13 +916,7 @@ SELECT bucket_kind, name, day_bucket, requests, successful_requests,
         // no caller-provided text is interpolated into this generated statement.
         let rows = bind_activity_filter!(sqlx::query(sqlx::AssertSqlSafe(stats_sql)))
             .fetch_all(executor)
-            .await
-            .map_err(|error| match &error {
-                sqlx::Error::Database(db) if db.code().as_deref() == Some("57014") => {
-                    AppError::Overloaded
-                }
-                _ => AppError::from(error),
-            })?;
+            .await?;
         let mut buckets: BTreeMap<(String, String, i64), StatsAccumulator> = BTreeMap::new();
         for row in rows {
             let bucket_kind: String = row.try_get("bucket_kind")?;
@@ -1217,7 +1170,13 @@ mod operational_plan_tests {
             serde_json::to_value(point).unwrap()
         );
         let other = database
-            .stats_filtered(Uuid::nil(), filter(30))
+            .stats_filtered(
+                Uuid::nil(),
+                StatsFilter {
+                    key_id: Some(key),
+                    ..filter(30)
+                },
+            )
             .await
             .unwrap();
         assert_eq!(other.summary.total_requests, 0);
@@ -1225,6 +1184,20 @@ mod operational_plan_tests {
 
     async fn assert_overlay_access_paths(database: &Database, postgres: Option<&sqlx::PgPool>) {
         let (request_id, key_id, created_at) = seed_overlay_history(database).await;
+        // A projected outbox must not hide a still-pending settlement.
+        sqlx::query("UPDATE terminal_projection_outbox SET projected_at = completed_at WHERE request_id = $1")
+            .bind(&request_id)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        assert_key_window(database, &key_id, created_at, 1).await;
+        sqlx::query(
+            "UPDATE terminal_projection_outbox SET projected_at = NULL WHERE request_id = $1",
+        )
+        .bind(&request_id)
+        .execute(&database.pool)
+        .await
+        .unwrap();
         for pending in [true, false] {
             if !pending {
                 sqlx::query("DELETE FROM pending_proxy_settlements WHERE request_id = $1")
@@ -1366,60 +1339,10 @@ mod operational_plan_tests {
             return;
         };
         let isolated = PostgresTestDatabase::create(&url).await;
-        let database = Database::connect_with_max(isolated.url(), 3).await.unwrap();
+        let database = Database::connect(isolated.url()).await.unwrap();
         database.migrate().await.unwrap();
         let pool = sqlx::PgPool::connect(isolated.url()).await.unwrap();
         assert_overlay_access_paths(&database, Some(&pool)).await;
-        let filter = StatsFilter {
-            key_id: Some(Uuid::nil()),
-            from_created_at: Some(0),
-            to_created_at: Some(30 * 86_400_000),
-            ..Default::default()
-        };
-        let clone = database.clone();
-        let permit = clone.pool.self_stats_reads.acquire().await.unwrap();
-        assert_eq!(database.pool.self_stats_reads.available_permits(), 0);
-        let mut queued = Box::pin(database.postgres_self_stats(&filter));
-        assert!(futures_util::poll!(&mut queued).is_pending());
-        let mut checkouts = Vec::new();
-        for _ in 0..3 {
-            checkouts.push(database.pool.acquire().await.unwrap());
-        }
-        for conn in checkouts.drain(..) {
-            conn.finish();
-        }
-        drop(permit);
-        queued.await.unwrap();
-
-        // Block only the isolated fixture. A server-side cancellation must
-        // release the slot and restore the session settings before reuse.
-        let mut blocker = pool.begin().await.unwrap();
-        sqlx::query("LOCK TABLE request_stats_facts IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            database.postgres_self_stats(&filter),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(result, Err(AppError::Overloaded)));
-        blocker.rollback().await.unwrap();
-        assert_eq!(database.pool.self_stats_reads.available_permits(), 1);
-        database.postgres_self_stats(&filter).await.unwrap();
-        for _ in 0..3 {
-            let mut conn = database.pool.acquire().await.unwrap();
-            let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap();
-            assert_eq!(timeout, "0");
-            checkouts.push(conn);
-        }
-        for conn in checkouts {
-            conn.finish();
-        }
         pool.close().await;
         database.close().await;
         isolated.cleanup().await;

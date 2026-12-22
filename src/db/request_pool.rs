@@ -191,7 +191,6 @@ pub(crate) struct RequestPool {
     diagnostics: Arc<PoolDiagnostics>,
     pub(super) group_reads: Arc<super::queued_reads::GroupReads>,
     pub(super) dispatch_reads: Arc<super::queued_reads::DispatchReads>,
-    pub(super) self_stats_reads: Arc<tokio::sync::Semaphore>,
 }
 
 impl fmt::Debug for RequestPool {
@@ -208,10 +207,6 @@ impl From<SqlxPool> for RequestPool {
             DatabaseBackend::PostgreSql
         };
         Self {
-            // Leave capacity for readiness and request delivery on small serve pools.
-            self_stats_reads: Arc::new(tokio::sync::Semaphore::new(
-                (inner.options().get_max_connections() / 3).max(1) as usize,
-            )),
             inner,
             backend,
             diagnostics: PoolDiagnostics::new("unclassified"),
