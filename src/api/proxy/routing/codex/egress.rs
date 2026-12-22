@@ -69,13 +69,31 @@ impl Observation {
                         }
                     }
                 };
+                // The routing pool can be queued longer than the entire body.
+                // Fold progress into this write only until SQL starts. Later
+                // submissions still belong to the next iteration.
+                let mut coalesced = false;
                 if observation
                     .database
-                    .record_request_egress_attempt(&attempt)
+                    .record_queued_egress_attempt(&attempt, || {
+                        let newer = observation.pending.lock().unwrap().latest.take();
+                        coalesced = newer.is_some();
+                        newer
+                    })
                     .await
                     .is_err()
                 {
                     observation.queue.record_failure_gap();
+                    // Preserve the follow-up the worker would otherwise have
+                    // processed after a failed initial write.
+                    if coalesced {
+                        observation
+                            .pending
+                            .lock()
+                            .unwrap()
+                            .latest
+                            .get_or_insert_with(|| observation.snapshot());
+                    }
                 }
             }
         }) {
