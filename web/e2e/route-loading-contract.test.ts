@@ -217,7 +217,7 @@ test('route group auto-selection waits for the complete route catalog while manu
     await manualStrategy.selectOption('quota-order');
     const partialQuota = manual.getByRole('combobox', { name: 'Quota to prioritize', exact: true });
     await partialQuota.locator('option').filter({ hasText: 'Weekly quota' }).waitFor({ state: 'attached' });
-    await partialQuota.selectOption({ label: 'Codex usage · Weekly quota' });
+    await partialQuota.selectOption({ label: 'Codex · Weekly quota' });
     assert.notEqual(await partialQuota.inputValue(), '', 'an operator may explicitly choose a visible partial-catalog option');
   } finally { await browser.close(); await server.close(); }
 });
