@@ -67,6 +67,7 @@ impl CancellationGuard {
         &mut self,
         request: &BufferedRequest<'_>,
         checkout: Option<crate::db::AdmissionConnection>,
+        first: Option<crate::db::FirstDispatch<'_>>,
     ) -> Result<(), AppError> {
         let owner = self
             .owner
@@ -74,13 +75,14 @@ impl CancellationGuard {
             .ok_or(AppError::internal("cancellation_prepare_dispatch_1"))?;
         let claim = owner
             .database
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &owner.identity,
                 request.input_token_ceiling,
                 request.output_token_ceiling,
                 request.requested_service_tier.as_deref(),
                 Some(owner.request_created_at),
                 checkout,
+                first,
             )
             .await?;
         owner.reservation = request.reservation.clone();

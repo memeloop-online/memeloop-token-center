@@ -159,7 +159,7 @@ mod admission_lock_tests;
 #[cfg(test)]
 mod unlimited_admission_tests;
 
-fn output_validity_price_snapshot(
+pub(super) fn output_validity_price_snapshot(
     price: &ModelPrice,
     output_token_limit: Option<i64>,
 ) -> Result<String, AppError> {

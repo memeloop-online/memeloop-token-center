@@ -804,7 +804,7 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
     let (_, checkout) = snapshot().await.unwrap().unwrap();
     assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     assert!(
-        db.claim_pending_proxy_settlement_with(&f.owner, -1, 20, None, None, checkout)
+        db.claim_dispatch(&f.owner, -1, 20, None, None, checkout, None)
             .await
             .is_err()
     );
@@ -820,7 +820,7 @@ async fn dispatch_reuses_the_only_snapshot_checkout_and_returns_it_on_rejection(
         .unwrap();
     let claim = tokio::time::timeout(
         Duration::from_secs(5),
-        db.claim_pending_proxy_settlement_with(&f.owner, 10, 20, None, None, checkout),
+        db.claim_dispatch(&f.owner, 10, 20, None, None, checkout, None),
     )
     .await
     .unwrap()
@@ -956,12 +956,13 @@ async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() 
     ));
     assert!(matches!(
         f.database
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &f.owner,
                 10,
                 20,
                 None,
                 Some(persisted_created_at),
+                None,
                 None,
             )
             .await,
@@ -974,12 +975,13 @@ async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() 
         .unwrap();
     assert!(matches!(
         f.database
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &f.owner,
                 10,
                 20,
                 None,
                 Some(persisted_created_at + 1),
+                None,
                 None,
             )
             .await,
@@ -987,18 +989,67 @@ async fn dispatch_rejects_a_stale_request_locator_without_replacing_the_claim() 
     ));
     assert_eq!(
         f.database
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &f.owner,
                 10,
                 20,
                 None,
                 Some(persisted_created_at),
                 None,
+                None,
             )
             .await
             .unwrap(),
         claim
     );
+    f.assert_pending().await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn first_dispatch_rolls_back_invalid_ceilings_and_corrects_stale_terms_before_commit() {
+    let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
+        return;
+    };
+    let created_at: i64 = sqlx::query_scalar("SELECT created_at FROM request_records WHERE id=$1")
+        .bind(f.owner.request_id.to_string())
+        .fetch_one(&f.database.pool)
+        .await
+        .unwrap();
+    let price = f
+        .database
+        .model_price("receipt-model", "USD")
+        .await
+        .unwrap();
+    let stale = || FirstDispatch {
+        reservation: &f.reservation,
+        price: &price,
+        output_limit: Some(19),
+        assignment: (Uuid::now_v7(), Uuid::now_v7()),
+        upstream_model: "stale",
+    };
+    let dispatch = |output| {
+        f.database.claim_dispatch(
+            &f.owner,
+            10,
+            output,
+            None,
+            Some(created_at),
+            None,
+            Some(stale()),
+        )
+    };
+    assert!(matches!(dispatch(19).await, Err(AppError::Conflict(_))));
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_proxy_settlements WHERE request_id=$1")
+            .bind(f.owner.request_id.to_string())
+            .fetch_one(&f.database.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+    let claim = dispatch(20).await.unwrap();
+    assert_eq!(claim, f.claim().await);
+    assert_eq!(claim, dispatch(20).await.unwrap());
     f.assert_pending().await;
     f.close().await;
 }

@@ -901,7 +901,7 @@ async fn execute_component_primary(
         return finish_proxy_failure(&request, "provider_candidate_invalid").await;
     };
     active_route.release_request_buffers();
-    cancellation.prepare_dispatch(&request, None).await?;
+    cancellation.prepare_dispatch(&request, None, None).await?;
     execute_component_provider(
         request,
         &active_route.route,
@@ -1996,8 +1996,17 @@ fn dispatch_admitted_proxy_request<'a>(
                 Some(active_route.route.account_id),
                 Some(active_route.route.credential_generation),
             );
+            let first = (outbound_attempt == 1 && selected_candidate_rank == 1).then_some(
+                crate::db::FirstDispatch {
+                    reservation: &buffered_request.reservation,
+                    price,
+                    output_limit: buffered_request.output_token_limit,
+                    assignment: assigned_route,
+                    upstream_model: &active_route.route.upstream_model,
+                },
+            );
             if let Err(error) = cancellation
-                .prepare_dispatch(&buffered_request, checkout)
+                .prepare_dispatch(&buffered_request, checkout, first)
                 .await
             {
                 attempt.finish(error.diagnostic_category(), None, None);
