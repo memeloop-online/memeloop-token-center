@@ -17,6 +17,12 @@ const request = (request_id: string, created_at: number, model = request_id) => 
 });
 const firstPage = Array.from({ length: 50 }, (_, index) => request(`second-${String(index).padStart(2, '0')}`, 1_000 - index));
 
+function deferredRoute() {
+  let resolve!: (route: Route) => void;
+  const promise = new Promise<Route>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 test('self request polling is accessible, identity-safe, visibility-aware, and history-stable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -151,8 +157,8 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     const detail = { session_id: summary.session_id, cluster_id: null, unlinked: false, requests: [], edges: [], has_more: false, next_cursor: null, edges_truncated: false };
     let detailAvailable = false;
     let reads = 0;
-    const firstList = Promise.withResolvers<Route>();
-    const pendingRefresh = Promise.withResolvers<Route>();
+    const firstList = deferredRoute();
+    const pendingRefresh = deferredRoute();
     await page.route(/\/self\/v1\/sessions(?:\/fixture-session)?\?/, route => {
       if (new URL(route.request().url()).pathname.endsWith('/fixture-session')) {
         return route.fulfill(detailAvailable ? { json: detail } : { status: 404, json: { error: { code: 'not_found' } } });
