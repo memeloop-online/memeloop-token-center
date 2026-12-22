@@ -95,6 +95,50 @@ async fn billing_key(database: &Database) -> crate::model::AuthenticatedKey {
         .unwrap()
 }
 
+#[tokio::test]
+async fn queued_dispatch_shares_only_the_current_currency_and_generation_price() {
+    let db = Database::connect_with_max("sqlite::memory:", 1)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let key = billing_key(&db).await;
+    let target = account(&db, "target").await;
+    let alias = route(&db, target, "public", "actual").await;
+    grant(&db, key.key_id, alias, None).await;
+    let usd = db
+        .upsert_model_price("actual", "USD", Decimal::ONE, Decimal::ONE)
+        .await
+        .unwrap();
+    let read = |currency: &'static str| {
+        Box::pin(db.authorize_proxy_dispatch(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            None,
+            currency,
+        ))
+    };
+    let held = db.pool.acquire().await.unwrap();
+    let mut leader = read("usd");
+    let mut peer = read("USD");
+    let mut other = read("EUR");
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut peer).is_pending());
+    assert!(futures_util::poll!(&mut other).is_pending());
+    held.finish();
+    let price = leader.await.unwrap().price.unwrap();
+    assert_eq!(price.0, "actual");
+    assert_eq!(price.1.id, usd.id);
+    assert!(std::sync::Arc::ptr_eq(
+        &price,
+        &peer.await.unwrap().price.unwrap()
+    ));
+    assert!(other.await.unwrap().price.is_none());
+    assert!(read("USD").await.unwrap().price.is_none());
+    db.close().await;
+}
+
 async fn exact_model_account_contract(database: &Database, use_group: bool) {
     let key = billing_key(database).await;
     let group = if use_group {

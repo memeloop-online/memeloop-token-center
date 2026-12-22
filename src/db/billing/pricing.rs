@@ -417,22 +417,33 @@ impl Database {
                 }
             };
         connection.query_phase(true);
-        let rows = sqlx::query(
-            "SELECT p.id, p.input_micros_per_million, p.output_micros_per_million, t.service_tier, t.input_micros_per_million AS tier_input_micros_per_million, t.cached_input_micros_per_million, t.cache_write_micros_per_million, t.output_micros_per_million AS tier_output_micros_per_million, t.source FROM model_prices p LEFT JOIN model_price_tiers t ON t.model = p.model AND t.currency = p.currency WHERE p.model = $1 AND p.currency = $2 ORDER BY CASE WHEN t.service_tier = 'default' THEN 0 ELSE 1 END, t.service_tier",
-        )
-        .bind(model)
-        .bind(currency)
-        .fetch_all(&mut *connection)
-        .await?;
+        let price = Self::read_admission_price(&mut connection, model, &currency).await?;
         let checkout = if retain_checkout {
             Some(self.completed_read(connection))
         } else {
             connection.finish();
             None
         };
+        if sender.receiver_count() > 0 {
+            let _ = sender.send(price.clone());
+        }
+        Ok((price.ok_or(AppError::UnpricedModel)?, checkout))
+    }
+
+    pub(in crate::db) async fn read_admission_price(
+        connection: &mut sqlx::AnyConnection,
+        model: &str,
+        currency: &str,
+    ) -> Result<Option<ModelPrice>, AppError> {
+        let rows = sqlx::query(
+            "SELECT p.id, p.input_micros_per_million, p.output_micros_per_million, t.service_tier, t.input_micros_per_million AS tier_input_micros_per_million, t.cached_input_micros_per_million, t.cache_write_micros_per_million, t.output_micros_per_million AS tier_output_micros_per_million, t.source FROM model_prices p LEFT JOIN model_price_tiers t ON t.model = p.model AND t.currency = p.currency WHERE p.model = $1 AND p.currency = $2 ORDER BY CASE WHEN t.service_tier = 'default' THEN 0 ELSE 1 END, t.service_tier",
+        )
+        .bind(model)
+        .bind(currency)
+        .fetch_all(connection)
+        .await?;
         let Some(row) = rows.first() else {
-            let _ = sender.send(None);
-            return Err(AppError::UnpricedModel);
+            return Ok(None);
         };
         let mut price = ModelPrice {
             id: parse_uuid(row.try_get("id")?)?,
@@ -453,10 +464,7 @@ impl Database {
                 source: row.try_get("source")?,
             });
         }
-        if sender.receiver_count() > 0 {
-            let _ = sender.send(Some(price.clone()));
-        }
-        Ok((price, checkout))
+        Ok(Some(price))
     }
 
     async fn model_price_view_from_base_row(
