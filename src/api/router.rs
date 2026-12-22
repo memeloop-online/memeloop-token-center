@@ -23,6 +23,9 @@ pub fn router_for_role(mut state: AppState, role: RuntimeRole) -> Router {
     ) {
         application = application.route("/metrics", get(prometheus_metrics));
     }
+    if role.serves_control() || role.serves_gateway() {
+        application = application.route("/portal", get(portal_index));
+    }
     if matches!(role, RuntimeRole::Control | RuntimeRole::All) {
         application = application
             .route("/{operator_slug}", get(super::web::operator_page))

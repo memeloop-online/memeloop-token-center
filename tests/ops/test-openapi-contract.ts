@@ -261,6 +261,10 @@ test("gateway metrics guard excludes worker and preserves control classification
   assert.equal(routes.find((route) => route.path === "/gateway-metrics")?.source_role, "observability");
   assert.equal(routes.find((route) => route.path === "/metrics")?.source_role, "control");
 });
+test("shared web guard exposes portal on control and gateway without workers", () => {
+  const routes = sourceRoutes(sourceWith("", "", 'if role.serves_control() || role.serves_gateway() { application = application.route("/portal", get(portal)); }'));
+  assert.equal(routes.find((route) => route.path === "/portal")?.source_role, "web");
+});
 test("route_service fails closed", () => assert.throws(() => sourceRoutes(sourceWith("", '.route_service("/opaque", service)')), /route_service/u));
 test("handler comments do not add methods", () => assert.deepEqual(sourceRoutes(sourceWith("", '.route("/v1/comment", post(handler) \/\* get(fake) \*\/)')).filter((route) => route.path === "/v1/comment").map((route) => route.method), ["post"]));
 test("fallback fails closed", () => assert.throws(() => sourceRoutes(sourceWith("", ".fallback(handler)")), /fallback/u));
