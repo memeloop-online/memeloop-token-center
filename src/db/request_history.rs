@@ -440,7 +440,20 @@ impl Database {
                     projected_updates_only && table == "upstream_accounts" && event == "UPDATE";
                 let generation_event_guard =
                     generation_receipt_guard && table == "generation_jobs" && event == "UPDATE";
-                let change_guard = if generation_event_guard
+                // Session writers lock a tenant with a no-op UPDATE. A new upstream
+                // normally has no requests, but restoring an old ID can have both
+                // requests and jobs. Avoid scanning the history union in either
+                // empty case, preserving the original definitions for upgrades.
+                let current_pg = matches!(self.backend, DatabaseBackend::PostgreSql)
+                    && !matches!(
+                        dependencies,
+                        DependencyCapture::Unlocated | DependencyCapture::Located
+                    );
+                let change_guard = if current_pg && table == "tenants" && event == "UPDATE" {
+                    "IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF; "
+                } else if current_pg && table == "upstream_accounts" && event == "INSERT" {
+                    "IF NOT EXISTS (SELECT 1 FROM request_records WHERE upstream_account_id = NEW.id) AND NOT EXISTS (SELECT 1 FROM generation_jobs WHERE upstream_account_id = NEW.id) THEN RETURN NULL; END IF; "
+                } else if generation_event_guard
                     && matches!(self.backend, DatabaseBackend::PostgreSql)
                 {
                     "IF (to_jsonb(OLD) - 'request_event_envelope_json') IS NOT DISTINCT FROM (to_jsonb(NEW) - 'request_event_envelope_json') THEN RETURN NULL; END IF; "

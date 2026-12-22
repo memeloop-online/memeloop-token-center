@@ -13,10 +13,7 @@ pub(crate) async fn merge_session_reading_in_transaction(
     if source == target {
         return Ok(());
     }
-    sqlx::query("UPDATE tenants SET external_id=external_id WHERE id=$1")
-        .bind(tenant)
-        .execute(&mut **tx)
-        .await?;
+    super::session_tasks::lock_session_metadata(tx, tenant).await?;
     let relationships = sqlx::query("SELECT key_id,session_id,target_key_id,target_session_id,kind,evidence,updated_at FROM session_relationships WHERE tenant_id=$1 AND ((key_id=$2 AND session_id=$3) OR (target_key_id=$2 AND target_session_id=$3))")
         .bind(tenant).bind(key).bind(source).fetch_all(&mut **tx).await?;
     // Collapsing two children must not combine incompatible parent evidence.

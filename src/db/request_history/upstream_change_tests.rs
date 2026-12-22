@@ -43,6 +43,11 @@ async fn egress_contract(database: &Database) {
     let key = Uuid::now_v7().to_string();
     let account = Uuid::now_v7().to_string();
     let moved_account = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO tenants (id,external_id,created_at) VALUES ($1,$1,1)")
+        .bind(&tenant)
+        .execute(&database.pool)
+        .await
+        .unwrap();
     sqlx::query("INSERT INTO upstream_accounts (id,tenant_id,name,driver,auth_kind,config_json,status,credential_generation,created_at,updated_at) VALUES ($1,$2,'before','openai','api_key','{}','active',1,1,1)")
         .bind(&account).bind(&tenant).execute(&database.pool).await.unwrap();
     for target in [&account, &moved_account] {
@@ -56,6 +61,23 @@ async fn egress_contract(database: &Database) {
             sqlx::query("INSERT INTO request_events (event_id,tenant_id,key_id,request_id,event_at,event_kind,protocol,model,status_code,input_tokens,output_tokens,cost_micros) VALUES ($1,$2,$3,$4,1,'finished','openai','fixture',200,0,0,0)")
                 .bind(Uuid::now_v7().to_string()).bind(&tenant).bind(&key).bind(parent).execute(&database.pool).await.unwrap();
         }
+    }
+    if matches!(database.backend, DatabaseBackend::PostgreSql) {
+        let revision = database.history_revision().await.unwrap();
+        sqlx::query("UPDATE tenants SET external_id=external_id WHERE id=$1")
+            .bind(&tenant)
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(database.history_revision().await.unwrap(), revision);
+        sqlx::query("INSERT INTO upstream_accounts (id,tenant_id,name,driver,auth_kind,config_json,status,credential_generation,created_at,updated_at) VALUES ($1,$2,'restored','openai','api_key','{}','active',1,1,1)")
+            .bind(&moved_account).bind(&tenant).execute(&database.pool).await.unwrap();
+        assert_eq!(database.history_revision().await.unwrap() - revision, 4);
+        sqlx::query("DELETE FROM upstream_accounts WHERE id=$1")
+            .bind(&moved_account)
+            .execute(&database.pool)
+            .await
+            .unwrap();
     }
     sqlx::query("DELETE FROM request_history_export")
         .execute(&database.pool)
