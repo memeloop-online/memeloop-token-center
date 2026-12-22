@@ -141,7 +141,7 @@ pub(in crate::api) async fn self_requests(
     let key = authenticate_downstream(&headers, &state).await?;
     let filter = query.to_filter(false)?;
     if let Some(value) = crate::request_history_api::list_if_enabled(
-        &state,
+        &state.observation_db,
         crate::request_history_api::authenticated_key_scope(&key),
         &filter,
         false,
@@ -151,7 +151,10 @@ pub(in crate::api) async fn self_requests(
         return Ok(Json(value));
     }
     Ok(Json(serde_json::json!(
-        state.db.list_requests_filtered(key.key_id, filter).await?
+        state
+            .observation_db
+            .list_requests_filtered(key.key_id, filter)
+            .await?
     )))
 }
 
@@ -232,7 +235,7 @@ pub(in crate::api) async fn self_stats(
     let key = authenticate_downstream(&headers, &state).await?;
     let filter = query.to_filter(false, Some(key.key_id))?;
     if let Some(stats) = crate::request_history_api::statistics_if_enabled(
-        &state,
+        &state.observation_db,
         crate::request_history_api::authenticated_key_scope(&key),
         &filter,
     )
@@ -246,5 +249,10 @@ pub(in crate::api) async fn self_stats(
             errors: stats.errors,
         }));
     }
-    Ok(Json(state.db.stats_filtered(key.key_id, filter).await?))
+    Ok(Json(
+        state
+            .observation_db
+            .stats_filtered(key.key_id, filter)
+            .await?,
+    ))
 }

@@ -181,7 +181,7 @@ pub(super) async fn internal_requests(
     query_filter.lookahead = paged;
     let scope = state.db.history_scope(tenant.as_deref()).await?;
     if let Some(value) =
-        crate::request_history_api::list_if_enabled(&state, scope, &query_filter, paged).await?
+        crate::request_history_api::list_if_enabled(&state.db, scope, &query_filter, paged).await?
     {
         return Ok(Json(value));
     }
@@ -252,7 +252,7 @@ pub(super) async fn typed_internal_requests(
     };
     let scope = state.db.history_scope(tenant.as_deref()).await?;
     if let Some(value) =
-        crate::request_history_api::list_if_enabled(&state, scope, &filter, body.paged).await?
+        crate::request_history_api::list_if_enabled(&state.db, scope, &filter, body.paged).await?
     {
         return Ok(Json(value));
     }
@@ -904,7 +904,7 @@ pub(super) async fn internal_stats(
     let filter = query.to_filter(true, None)?;
     let scope = state.db.history_scope(tenant.as_deref()).await?;
     if let Some(stats) =
-        crate::request_history_api::statistics_if_enabled(&state, scope, &filter).await?
+        crate::request_history_api::statistics_if_enabled(&state.db, scope, &filter).await?
     {
         return Ok(Json(stats));
     }

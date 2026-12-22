@@ -1007,6 +1007,16 @@ impl Database {
         self
     }
 
+    pub(crate) fn observation_reader(&self) -> Self {
+        match self.backend {
+            DatabaseBackend::PostgreSql => {
+                self.independent_persistence_pool_for("observation-reads")
+            }
+            // A second pool would not share an in-memory SQLite database.
+            DatabaseBackend::Sqlite => self.clone(),
+        }
+    }
+
     pub(crate) fn independent_persistence_pool(&self) -> Self {
         self.independent_persistence_pool_for("independent-persistence")
     }

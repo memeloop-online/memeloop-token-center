@@ -1223,11 +1223,34 @@ fn build_request_list_query_with_partition(
         "SELECT id, created_at, completed_at, operational_completed_at, operational_stage, financial_state, source_completed_at, protocol, model, upstream_model, upstream_account_id, route_id, status_code, generation_status, duration_ms, first_output_ms, generation_duration_ms, usage_basis, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, billed_units, billing_unit, cost_micros, currency, billable, error_code, terminal_cause_code, in_flight_stage, supplier_error_inline_json, native_terminal, archive_state, archive_reason, session_id, session_association, compaction, session_name, task_kind, agent_id, semantics_source, captured_hints_json, tenant_external_id, credential_key_id, key_alias, principal_external_id FROM (SELECT * FROM (SELECT r.id, r.created_at, r.completed_at, op.completed_at AS operational_completed_at, op.stage AS operational_stage, CASE WHEN financial.state = 'applied' THEN 'applied' WHEN financial.unknown_reason IS NOT NULL THEN 'unknown' WHEN financial.state = 'pending' THEN 'pending' ELSE NULL END AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, r.protocol, r.model, r.upstream_model, __REQUEST_UPSTREAM_ACCOUNT_ID__ AS upstream_account_id, (CASE WHEN op.request_id IS NOT NULL THEN op.model_route_id ELSE r.model_route_id END) AS route_id, __REQUEST_STATUS_CODE__ AS status_code, CAST(NULL AS TEXT) AS generation_status, __REQUEST_DURATION_MS__ AS duration_ms, __REQUEST_FIRST_OUTPUT_MS__ AS first_output_ms, __REQUEST_GENERATION_DURATION_MS__ AS generation_duration_ms, r.usage_basis, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.input_tokens END AS input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cached_input_tokens END AS cached_input_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cache_write_tokens END AS cache_write_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.output_tokens END AS output_tokens, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.billed_units END AS billed_units, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.billing_unit, '') END AS billing_unit, CASE WHEN r.completed_at IS NULL THEN NULL ELSE r.cost_micros END AS cost_micros, CASE WHEN r.completed_at IS NULL THEN NULL ELSE NULLIF(r.currency, '') END AS currency, CAST(1 AS BIGINT) AS billable, __REQUEST_ERROR_CODE__ AS error_code, __REQUEST_TERMINAL_CAUSE_CODE__ AS terminal_cause_code, r.in_flight_stage, __REQUEST_SUPPLIER_ERROR_INLINE_JSON__ AS supplier_error_inline_json, CAST(1 AS BIGINT) AS native_terminal, __REQUEST_ARCHIVE_STATE__ AS archive_state, CASE WHEN request_spool.state IN ('capturing', 'pending', 'uploading') OR spool.state IN ('capturing', 'pending', 'uploading') OR (r.completed_at IS NULL AND op.request_id IS NULL) THEN NULL WHEN request_spool.state = 'gap' THEN COALESCE(request_spool.gap_reason, request_spool.last_error_code, 'archive_object_unavailable') WHEN spool.state = 'gap' THEN COALESCE(spool.last_error_code, 'archive_object_unavailable') WHEN r.request_object LIKE 'gap://%' OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) IS NULL OR (CASE WHEN r.response_object IS NOT NULL AND r.response_object NOT LIKE 'gap://%' THEN r.response_object WHEN op.request_id IS NOT NULL THEN op.response_object ELSE r.response_object END) LIKE 'gap://%' THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, r.conversation_cluster_id AS session_id, CASE WHEN r.conversation_cluster_id IS NULL THEN 'unlinked' ELSE 'confirmed' END AS session_association, observation.compaction, observation.session_name, observation.task_kind, observation.agent_id, observation.metadata_source AS semantics_source, __REQUEST_CAPTURED_HINTS_JSON__ AS captured_hints_json",
     );
     push_identity_columns(&mut query, scope, "r");
-    query.push(" FROM (SELECT r.* FROM ");
+    // A full native page establishes an inclusive lower bound for both
+    // other sources. Keep all timestamp ties for the final ID ordering.
+    let recent_projection = (matches!(scope, RequestListScope::Key(_))
+        && identity.is_none()
+        && filter.from_created_at.is_none()
+        && archive_branch_can_match(filter))
+    .then(|| std::mem::take(&mut query.statement));
+    if recent_projection.is_some() {
+        query.push("WITH native_page AS MATERIALIZED (SELECT r.* FROM ");
+    } else {
+        query.push(" FROM (SELECT r.* FROM ");
+    }
     if prune_postgres && identity.is_some_and(|identity| identity.source != "native") {
         query.push("ONLY ");
     }
-    query.push("request_records r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
+    query.push("request_records r");
+    // Recent requests can use the key/time index directly. Only predicates
+    // on operational fields need terminal evidence before the page limit.
+    if filter.status.is_some()
+        || filter.error_code.is_some()
+        || filter.upstream_account_id.is_some()
+        || filter.route_id.is_some()
+        || filter.min_duration_ms.is_some()
+        || filter.max_duration_ms.is_some()
+        || filter.typed_ast.is_some()
+    {
+        query.push(" LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id");
+    }
     push_identity_filter_joins(&mut query, "r", filter);
     query.push(" WHERE 1 = 1");
     push_request_record_filters(&mut query, scope, filter);
@@ -1242,7 +1265,16 @@ fn build_request_list_query_with_partition(
     }
     query.push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ");
     query.bind_i64(page_limit);
-    query.push(" OFFSET 0) r LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id");
+    if let Some(projection) = &recent_projection {
+        query.push("), page_floor AS (SELECT CASE WHEN COUNT(*) = ");
+        query.bind_i64(page_limit);
+        query.push(" THEN MIN(created_at) ELSE 0 END AS since_ms FROM native_page) ");
+        query.push(projection);
+        query.push(" FROM native_page r");
+    } else {
+        query.push(" OFFSET 0) r");
+    }
+    query.push(" LEFT JOIN proxy_operational_terminals op ON op.request_id = r.id AND op.request_created_at = r.created_at AND op.tenant_id = r.tenant_id AND op.key_id = r.key_id AND op.reservation_id = r.reservation_id LEFT JOIN pending_proxy_settlements financial ON financial.request_id = r.id AND financial.tenant_id = r.tenant_id AND financial.key_id = r.key_id AND financial.reservation_id = r.reservation_id");
     push_operator_identity_joins(&mut query, scope, "r", &RequestListFilter::default());
     query.push(" LEFT JOIN conversation_observations observation ON observation.request_id = r.id AND observation.key_id = r.key_id AND observation.cluster_id = r.conversation_cluster_id");
     query.push(" LEFT JOIN request_archive_spools request_spool ON request_spool.request_id = r.id AND request_spool.tenant_id = r.tenant_id AND request_spool.reservation_id = r.reservation_id LEFT JOIN response_archive_spools spool ON spool.request_id = r.id AND spool.tenant_id = r.tenant_id AND spool.reservation_id = r.reservation_id");
@@ -1257,10 +1289,19 @@ fn build_request_list_query_with_partition(
     if identity.is_none_or(|id| id.source == "generation") && generation_branch_can_match(filter) {
         query.push(" UNION ALL SELECT * FROM (SELECT g.id, g.created_at, g.completed_at, CAST(NULL AS BIGINT) AS operational_completed_at, CAST(NULL AS TEXT) AS operational_stage, CAST(NULL AS TEXT) AS financial_state, CAST(NULL AS BIGINT) AS source_completed_at, 'generation' AS protocol, g.public_model AS model, g.upstream_model, g.upstream_account_id, g.model_route_id AS route_id, CAST(NULL AS BIGINT) AS status_code, g.status AS generation_status, CASE WHEN g.completed_at IS NULL THEN NULL ELSE g.completed_at - g.created_at END AS duration_ms, CAST(NULL AS BIGINT) AS first_output_ms, CAST(NULL AS BIGINT) AS generation_duration_ms, CAST(NULL AS TEXT) AS usage_basis, CAST(NULL AS BIGINT) AS input_tokens, CAST(NULL AS BIGINT) AS cached_input_tokens, CAST(NULL AS BIGINT) AS cache_write_tokens, CAST(NULL AS BIGINT) AS output_tokens, facts.billed_units, NULLIF(facts.billing_unit, '') AS billing_unit, facts.cost_micros, NULLIF(facts.currency, '') AS currency, CAST(1 AS BIGINT) AS billable, g.error_code, CAST(NULL AS TEXT) AS terminal_cause_code, CAST(NULL AS TEXT) AS in_flight_stage, CAST(NULL AS TEXT) AS supplier_error_inline_json, CAST(0 AS BIGINT) AS native_terminal, CASE WHEN g.status IN ('preparing', 'queued') THEN 'pending' WHEN g.status IN ('submitting', 'running', 'cancelling') THEN 'uploading' WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'gap' ELSE 'bound' END AS archive_state, CASE WHEN g.request_object LIKE 'gap://%' OR (g.status = 'succeeded' AND g.result_json IS NULL) THEN 'archive_object_unavailable' ELSE NULL END AS archive_reason, CAST(NULL AS TEXT) AS session_id, CAST(NULL AS TEXT) AS session_association, CAST(NULL AS BIGINT) AS compaction, CAST(NULL AS TEXT) AS session_name, CAST(NULL AS TEXT) AS task_kind, CAST(NULL AS TEXT) AS agent_id, CAST(NULL AS TEXT) AS semantics_source, CAST(NULL AS TEXT) AS captured_hints_json");
         push_identity_columns(&mut query, scope, "g");
-        query.push(" FROM (SELECT g.* FROM generation_jobs g LEFT JOIN generation_stats_facts facts ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id");
+        query.push(" FROM (SELECT g.* FROM generation_jobs g");
+        if filter.min_cost_micros.is_some()
+            || filter.max_cost_micros.is_some()
+            || filter.typed_ast.is_some()
+        {
+            query.push(" LEFT JOIN generation_stats_facts facts ON facts.job_id = g.id AND facts.tenant_id = g.tenant_id AND facts.key_id = g.key_id");
+        }
         push_identity_filter_joins(&mut query, "g", filter);
         query.push(" WHERE 1 = 1");
         push_generation_job_filters(&mut query, scope, filter);
+        if recent_projection.is_some() {
+            query.push(" AND g.created_at >= (SELECT since_ms FROM page_floor)");
+        }
         push_history_identity(&mut query, identity, "generation", "g.id");
         query.push(" ORDER BY g.created_at DESC, g.id DESC LIMIT ");
         query.bind_i64(page_limit);
@@ -1278,6 +1319,9 @@ fn build_request_list_query_with_partition(
         push_identity_filter_joins(&mut query, "u", filter);
         query.push(" WHERE 1 = 1");
         push_archive_request_filters(&mut query, scope, filter);
+        if recent_projection.is_some() {
+            query.push(" AND u.source_started_at >= (SELECT since_ms FROM page_floor)");
+        }
         push_history_identity(&mut query, identity, "archive", "u.archive_request_id");
         push_identity_eligibility(&mut query, scope, "u");
         query.push(" ORDER BY u.source_started_at DESC, u.archive_request_id DESC LIMIT ");

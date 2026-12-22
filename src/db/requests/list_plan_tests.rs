@@ -30,16 +30,19 @@ async fn postgres_operator_page_bounds_history_before_display_joins() {
     for scope in [
         RequestListScope::Global,
         RequestListScope::Tenant("default"),
+        RequestListScope::Key(Uuid::nil()),
     ] {
         let query = build_request_list_query(
             scope,
             &RequestListFilter {
                 limit: 100,
                 lookahead: true,
-                typed_ast: Some(TypedFilterAst {
-                    logical_operator: crate::filter_ast::TypedFilterLogicalOperator::And,
-                    conditions: vec![],
-                }),
+                typed_ast: scope
+                    .includes_operator_identity()
+                    .then_some(TypedFilterAst {
+                        logical_operator: crate::filter_ast::TypedFilterLogicalOperator::And,
+                        conditions: vec![],
+                    }),
                 ..Default::default()
             },
         );
@@ -74,7 +77,14 @@ async fn postgres_operator_page_bounds_history_before_display_joins() {
                     .filter(|(_, ancestor)| ancestor.starts_with("Limit"))
                     .count();
                 assert!(
-                    bounded_source_count >= 2,
+                    // A materialized native page runs as a separate subplan
+                    // outside the final UNION limit.
+                    bounded_source_count
+                        >= if scope.includes_operator_identity() {
+                            2
+                        } else {
+                            1
+                        },
                     "historical scan must be bounded before display joins:\n{}",
                     lines.join("\n")
                 );
