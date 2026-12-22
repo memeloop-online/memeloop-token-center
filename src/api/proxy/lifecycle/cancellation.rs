@@ -186,6 +186,7 @@ impl Drop for CancellationGuard {
                         owner.tenant_id,
                         &owner.reservation,
                         duration_ms,
+                        owner.request_created_at,
                     )
                     .await
                 {

@@ -1678,6 +1678,7 @@ impl Database {
             reservation,
             duration_ms,
             (504, "request_lifecycle_timeout"),
+            None,
         )
         .await
     }
@@ -1688,22 +1689,15 @@ impl Database {
         tenant_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
+        request_created_at: i64,
     ) -> Result<FinishProxyRequestResult, AppError> {
-        let mut reservation = reservation.clone();
-        reservation.reserved_tokens = sqlx::query_scalar(
-            "SELECT reserved_tokens FROM usage_reservations WHERE id = $1 AND key_id = $2 AND account_id = $3",
-        )
-        .bind(reservation.id.to_string())
-        .bind(reservation.key_id.to_string())
-        .bind(reservation.account_id.to_string())
-        .fetch_one(&self.pool)
-        .await?;
         self.finish_unobserved_proxy_request(
             request_id,
             tenant_id,
-            &reservation,
+            reservation,
             duration_ms,
             (499, "request_cancelled"),
+            Some(request_created_at),
         )
         .await
     }
@@ -1715,45 +1709,46 @@ impl Database {
         reservation: &UsageReservation,
         duration_ms: i64,
         terminal: (i64, &'static str),
+        request_created_at: Option<i64>,
     ) -> Result<FinishProxyRequestResult, AppError> {
-        let partition = super::request_partition(&self.pool, self.backend, &request_id.to_string())
-            .await?
-            .predicate();
+        let partition = super::partition::request_partition_with_created_at(
+            &self.pool,
+            self.backend,
+            &request_id.to_string(),
+            request_created_at,
+        )
+        .await?
+        .qualified();
+        // Read the current reservation and delivery split in one snapshot. A
+        // completed request still needs its reservation for an idempotent retry.
         let pending = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT error_code, input_tokens, output_tokens, service_tier FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND completed_at IS NULL{partition}",
-        ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+            "SELECT u.reserved_tokens, r.error_code, r.input_tokens, r.output_tokens, r.service_tier
+             FROM usage_reservations u LEFT JOIN request_records r
+               ON r.id = $1 AND r.tenant_id = $2 AND r.key_id = u.key_id
+               AND r.reservation_id = u.id AND r.completed_at IS NULL{partition}
+             WHERE u.key_id = $3 AND u.id = $4 AND u.account_id = $5",
+        )))
+        .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(request_id.to_string())
         .bind(tenant_id.to_string())
         .bind(reservation.key_id.to_string())
         .bind(reservation.id.to_string())
-        .fetch_optional(&self.pool)
+        .bind(reservation.account_id.to_string())
+        .fetch_one(&self.pool)
         .await?;
+        let mut reservation = reservation.clone();
+        reservation.reserved_tokens = pending.try_get("reserved_tokens")?;
         let delivery_started = pending
-            .as_ref()
-            .and_then(|row| {
-                row.try_get::<Option<String>, _>("error_code")
-                    .ok()
-                    .flatten()
-            })
+            .try_get::<Option<String>, _>("error_code")?
             .as_deref()
             == Some("delivery_started");
         let input_token_ceiling = if delivery_started {
-            pending
-                .as_ref()
-                .ok_or(AppError::internal(
-                    "lifecycle_finish_unobserved_proxy_request_1",
-                ))?
-                .try_get::<i64, _>("input_tokens")?
+            pending.try_get::<i64, _>("input_tokens")?
         } else {
             reservation.reserved_tokens
         };
         let output_token_ceiling = if delivery_started {
-            pending
-                .as_ref()
-                .ok_or(AppError::internal(
-                    "lifecycle_finish_unobserved_proxy_request_2",
-                ))?
-                .try_get::<i64, _>("output_tokens")?
+            pending.try_get::<i64, _>("output_tokens")?
         } else {
             0
         };
@@ -1765,12 +1760,7 @@ impl Database {
             ));
         }
         let requested_service_tier = if delivery_started {
-            pending
-                .as_ref()
-                .ok_or(AppError::internal(
-                    "lifecycle_finish_unobserved_proxy_request_3",
-                ))?
-                .try_get::<Option<String>, _>("service_tier")?
+            pending.try_get::<Option<String>, _>("service_tier")?
         } else {
             None
         };
@@ -1782,7 +1772,7 @@ impl Database {
             generation_duration_ms: None,
             request_id,
             tenant_id,
-            reservation,
+            reservation: &reservation,
             input_token_ceiling,
             output_token_ceiling,
             requested_service_tier: requested_service_tier.as_deref(),

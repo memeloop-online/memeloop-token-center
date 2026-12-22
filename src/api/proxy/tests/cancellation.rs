@@ -494,7 +494,7 @@ async fn cancellation_reloads_resized_reservation_and_settles_once() {
         .await
         .unwrap();
     let recovery_pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    let durable: (i64, i64, String) = sqlx::query_as("SELECT q.input_tokens, q.output_tokens, r.price_snapshot_json FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id WHERE q.id = $1")
+    let durable: (i64, i64, String, i64) = sqlx::query_as("SELECT q.input_tokens, q.output_tokens, r.price_snapshot_json, q.created_at FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id WHERE q.id = $1")
         .bind(request_id.to_string()).fetch_one(&recovery_pool).await.unwrap();
     assert_eq!((durable.0, durable.1), (17, 31));
     assert_eq!(
@@ -509,14 +509,14 @@ async fn cancellation_reloads_resized_reservation_and_settles_once() {
         .unwrap();
     assert!(matches!(
         recovered_database
-            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 100,)
+            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 100, durable.3)
             .await
             .unwrap(),
         FinishProxyRequestResult::Finished { .. }
     ));
     assert!(matches!(
         recovered_database
-            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 200,)
+            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 200, durable.3)
             .await
             .unwrap(),
         FinishProxyRequestResult::AlreadyFinished {
