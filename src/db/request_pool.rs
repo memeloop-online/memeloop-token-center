@@ -23,6 +23,8 @@ use super::{DatabaseBackend, request_connection::RequestConnection};
 pub(super) struct PoolDiagnostics {
     pub(super) label: &'static str,
     waiters: AtomicUsize,
+    wait_epoch: std::sync::OnceLock<tokio::time::Instant>,
+    reported_window: AtomicU64,
     initializing: AtomicUsize,
     initialization_cancelled: AtomicU64,
     initialization_failed: AtomicU64,
@@ -66,6 +68,28 @@ impl PoolDiagnostics {
             diagnostics: self.clone(),
             completed: false,
         }
+    }
+    // Thousands of background writers can reach the same observation tick.
+    // Report the pool snapshot once per acquisition interval, not per writer.
+    fn report_wait(
+        &self,
+        observation: u64,
+        timed_out: bool,
+        interval: std::time::Duration,
+    ) -> bool {
+        if timed_out {
+            return true;
+        }
+        if observation != 1 && !observation.is_multiple_of(6) {
+            return false;
+        }
+        if crate::api::current_proxy_request_id().is_some() {
+            return true;
+        }
+        let epoch = self.wait_epoch.get_or_init(tokio::time::Instant::now);
+        let window = epoch.elapsed().as_nanos() / interval.as_nanos().max(1) + 1;
+        let window = u64::try_from(window).unwrap_or(u64::MAX);
+        self.reported_window.fetch_max(window, Ordering::Relaxed) < window
     }
     pub(super) fn observe_phases(&self) {
         tracing::warn!(
@@ -251,7 +275,7 @@ impl RequestPool {
                     }
                 };
                 observations += 1;
-                if observations == 1 || observations.is_multiple_of(6) {
+                if self.diagnostics.report_wait(observations, retry, budget) {
                     tracing::warn!(
                         active_pooled_transactions = self.inner.active_transactions(),
                         pool_label = self.diagnostics.label,
@@ -495,6 +519,19 @@ mod tests {
         pool.close().await;
         observer.close().await;
         super::return_health_tests::postgres_return_health_timeout_releases_slot(&url).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queue_wait_reports_share_one_window_per_pool() {
+        let first = PoolDiagnostics::default();
+        let second = PoolDiagnostics::default();
+        let interval = Duration::from_millis(37);
+        assert!(first.report_wait(1, false, interval));
+        assert!(first.report_wait(2, true, interval));
+        assert!(!first.report_wait(1, false, interval));
+        assert!(second.report_wait(1, false, interval));
+        tokio::time::advance(interval).await;
+        assert!(first.report_wait(6, false, interval));
     }
 
     #[tokio::test]
