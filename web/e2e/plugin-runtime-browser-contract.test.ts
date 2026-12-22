@@ -261,11 +261,11 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
     await page.getByRole('button', { name: 'Install for review', exact: true }).click();
     await page.getByText('Operation completed.', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Install plugin', exact: true }).click();
-    await page.getByRole('button', { name: 'Advanced: OCI installation', exact: true }).click();
     await page.getByRole('button', { name: 'Install for review', exact: true }).click();
     await page.getByText('Operation completed.', { exact: true }).waitFor();
     const ociWrites = writes.filter((write) => write.path.endsWith('/installations') && write.body.release_resolution_id === undefined);
     assert.equal(ociWrites.length, 3, 'failed OCI installation is retried, then reinstalled');
+    assert.ok(ociWrites.every(({ key }) => typeof key === 'string' && key.length > 0));
     assert.equal(ociWrites[1].key, ociWrites[0].key, 'retry after a failure keeps the idempotency key');
     assert.deepEqual(ociWrites[1].body, ociWrites[0].body, 'retry sends the same packages');
     assert.notEqual(ociWrites[2].key, ociWrites[1].key, 'reinstall after success receives a fresh idempotency key');
