@@ -710,6 +710,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .unwrap();
     assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     let request_id = Uuid::now_v7();
+    let assignment = (Uuid::now_v7(), Uuid::now_v7());
     let input = || StartProxyRequest {
         request_id,
         key: &fixture.key,
@@ -719,8 +720,8 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         protocol: "openai",
         model: "admission-model",
         request_object: "gap://admission-owner/request",
-        upstream_account_id: None,
-        model_route_id: None,
+        upstream_account_id: Some(assignment.0),
+        model_route_id: Some(assignment.1),
     };
     let mut observer = fixture.contender.pool.acquire().await.unwrap();
     let before = fixture
@@ -730,7 +731,12 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .unwrap();
     let started = fixture
         .database
-        .start_proxy_forwarding_admission(input(), None, None, AdmissionOwner::Initialize(checkout))
+        .start_proxy_forwarding_admission(
+            input(),
+            Some("primary"),
+            None,
+            AdmissionOwner::Initialize(checkout),
+        )
         .await
         .unwrap();
     assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
@@ -797,16 +803,24 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         token: Uuid::now_v7(),
         ..owner.clone()
     };
+    let first = || crate::db::FirstDispatch {
+        reservation: &started.reservation,
+        price: &price,
+        output_limit: None,
+        assignment,
+        upstream_model: "primary",
+    };
     assert!(
         fixture
             .contender
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &impostor,
                 10,
                 20,
                 None,
                 Some(request_created_at),
                 None,
+                Some(first()),
             )
             .await
             .is_err()
@@ -820,13 +834,14 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     assert!(
         fixture
             .contender
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &owner,
                 10,
                 20,
                 None,
                 Some(request_created_at),
                 None,
+                Some(first()),
             )
             .await
             .is_err()
@@ -838,6 +853,21 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .execute(&fixture.contender.pool)
         .await
         .unwrap();
+    // Reject a second round trip even if the resulting claim would be identical.
+    sqlx::raw_sql(
+        "CREATE FUNCTION require_inline_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF position('UPDATE request_records' in current_query()) = 0 THEN
+                RAISE EXCEPTION 'standalone first claim';
+            END IF;
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER require_inline_claim BEFORE INSERT ON pending_proxy_settlements
+         FOR EACH ROW EXECUTE FUNCTION require_inline_claim();",
+    )
+    .execute(&fixture.contender.pool)
+    .await
+    .unwrap();
     // A reservation-only writer must not block the first dispatch while it
     // holds the request lock. Keep the independent lock through claim commit.
     let mut independent = fixture.database.pool.begin().await.unwrap();
@@ -848,19 +878,24 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .unwrap();
     let initial = tokio::time::timeout(
         Duration::from_secs(3),
-        fixture.contender.claim_pending_proxy_settlement_with(
+        fixture.contender.claim_dispatch(
             &owner,
             10,
             20,
             None,
             Some(request_created_at),
             None,
+            Some(first()),
         ),
     )
     .await
     .expect("dispatch waited on an independent reservation lock")
     .unwrap();
     independent.rollback().await.unwrap();
+    sqlx::query("DROP TRIGGER require_inline_claim ON pending_proxy_settlements")
+        .execute(&fixture.contender.pool)
+        .await
+        .unwrap();
     assert_eq!(
         dispatch_stage().await,
         (Some("upstream_response_headers".to_owned()), None)
@@ -888,13 +923,20 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let waiting_owner = owner.clone();
     let waiting = tokio::spawn(async move {
         contender
-            .claim_pending_proxy_settlement_with(
+            .claim_dispatch(
                 &waiting_owner,
                 10,
                 20,
                 None,
                 Some(request_created_at),
                 None,
+                Some(crate::db::FirstDispatch {
+                    reservation: &started.reservation,
+                    price: &price,
+                    output_limit: None,
+                    assignment,
+                    upstream_model: "primary",
+                }),
             )
             .await
     });

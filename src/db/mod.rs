@@ -100,9 +100,9 @@ mod usage_rollup_sql;
 pub(crate) use requests::EarlyRequestTerminal;
 #[allow(unused_imports)] // Consumed by the separately owned API receipt integration.
 pub(crate) use requests::pending_settlement::{
-    PendingProxySettlementAck, PendingProxySettlementClaim, PendingProxySettlementEvidence,
-    PendingProxySettlementRecovery, PendingProxySettlementRecoveryPage,
-    PendingProxySettlementRecoveryScan,
+    FirstDispatch, PendingProxySettlementAck, PendingProxySettlementClaim,
+    PendingProxySettlementEvidence, PendingProxySettlementRecovery,
+    PendingProxySettlementRecoveryPage, PendingProxySettlementRecoveryScan,
 };
 #[allow(unused_imports)] // Separately owned API journal integration.
 pub(crate) use requests::{PendingProxyOperationalTerminal, PendingProxyOperationalTerminalAck};

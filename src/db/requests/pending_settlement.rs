@@ -92,10 +92,15 @@ fn dispatch_partition(timestamp: i64) -> Option<String> {
     ))
 }
 
+fn encode(value: &Value) -> Result<(String, String), AppError> {
+    let json = serde_json::to_string(value)
+        .map_err(|_| AppError::internal("pending_settlement_digest_1"))?;
+    let digest = blake3::hash(json.as_bytes()).to_hex().to_string();
+    Ok((json, digest))
+}
+
 fn digest(value: &Value) -> Result<String, AppError> {
-    let bytes =
-        serde_json::to_vec(value).map_err(|_| AppError::internal("pending_settlement_digest_1"))?;
-    Ok(blake3::hash(&bytes).to_hex().to_string())
+    Ok(encode(value)?.1)
 }
 
 fn recovery_claim(row: &sqlx::any::AnyRow) -> Result<PendingProxySettlementClaim, AppError> {
@@ -158,6 +163,41 @@ fn recovery_claim(row: &sqlx::any::AnyRow) -> Result<PendingProxySettlementClaim
     })
 }
 
+pub(crate) struct FirstDispatch<'a> {
+    pub reservation: &'a UsageReservation,
+    pub price: &'a ModelPrice,
+    pub output_limit: Option<i64>,
+    pub assignment: (Uuid, Uuid),
+    pub upstream_model: &'a str,
+}
+
+struct ContractTerms {
+    account_id: Uuid,
+    mode: String,
+    reserved_micros: i64,
+    price_snapshot: String,
+    upstream_account_id: Option<String>,
+    model_route_id: Option<String>,
+    upstream_model: Option<String>,
+}
+
+impl FirstDispatch<'_> {
+    fn terms(self) -> Result<ContractTerms, AppError> {
+        Ok(ContractTerms {
+            account_id: self.reservation.account_id,
+            mode: self.reservation.enforcement_mode.as_str().to_owned(),
+            reserved_micros: self.reservation.reserved_micros,
+            price_snapshot: super::lifecycle::output_validity_price_snapshot(
+                self.price,
+                self.output_limit,
+            )?,
+            upstream_account_id: Some(self.assignment.0.to_string()),
+            model_route_id: Some(self.assignment.1.to_string()),
+            upstream_model: Some(self.upstream_model.to_owned()),
+        })
+    }
+}
+
 fn contract(
     owner: &ProxyRequestOwner,
     reservation: &sqlx::any::AnyRow,
@@ -178,20 +218,47 @@ fn contract(
         .try_get::<Option<String>, _>("price_snapshot_json")?
         .ok_or_else(conflict)?;
     serde_json::from_str::<ModelPrice>(&price_snapshot).map_err(|_| conflict())?;
-    Ok(serde_json::json!({
+    let terms = ContractTerms {
+        account_id: parse_uuid(reservation.try_get("account_id")?)?,
+        mode: reservation.try_get("enforcement_mode")?,
+        reserved_micros: reservation.try_get("reserved_micros")?,
+        price_snapshot,
+        upstream_account_id: route.try_get("upstream_account_id")?,
+        model_route_id: route.try_get("model_route_id")?,
+        upstream_model: route.try_get("upstream_model")?,
+    };
+    Ok(contract_value(
+        owner,
+        terms,
+        input_ceiling,
+        output_ceiling,
+        tier,
+    ))
+}
+
+fn contract_value(
+    owner: &ProxyRequestOwner,
+    terms: ContractTerms,
+    input_ceiling: i64,
+    output_ceiling: i64,
+    tier: &str,
+) -> Value {
+    serde_json::json!({
         "version": 1, "request_id": owner.request_id, "tenant_id": owner.tenant_id,
         "key_id": owner.key_id,
-        "account_id": parse_uuid(reservation.try_get("account_id")?)?,
+        "account_id": terms.account_id,
         "reservation_id": owner.reservation_id,
-        "mode": reservation.try_get::<String, _>("enforcement_mode")?,
-        "reserved_micros": reservation.try_get::<i64, _>("reserved_micros")?,
-        "price_snapshot": price_snapshot,
-        "upstream_account_id": route.try_get::<Option<String>, _>("upstream_account_id")?,
-        "model_route_id": route.try_get::<Option<String>, _>("model_route_id")?,
-        "upstream_model": route.try_get::<Option<String>, _>("upstream_model")?,
+        "mode": terms.mode,
+        "reserved_micros": terms.reserved_micros,
+        "price_snapshot": terms.price_snapshot,
+        "upstream_account_id": terms.upstream_account_id,
+        "model_route_id": terms.model_route_id,
+        "upstream_model": terms.upstream_model,
         "input_ceiling": input_ceiling, "output_ceiling": output_ceiling, "tier": tier,
-    }))
+    })
 }
+
+const INSERT_CLAIM: &str = "INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at)";
 
 // API journal integration is a separate owner/PR. These entry points must land
 // without requiring an output-path writer to edit the database implementation.
@@ -205,18 +272,20 @@ impl Database {
         output_token_ceiling: i64,
         requested_service_tier: Option<&str>,
     ) -> Result<PendingProxySettlementClaim, AppError> {
-        self.claim_pending_proxy_settlement_with(
+        self.claim_dispatch(
             owner,
             input_token_ceiling,
             output_token_ceiling,
             requested_service_tier,
             None,
             None,
+            None,
         )
         .await
     }
 
-    pub(crate) async fn claim_pending_proxy_settlement_with(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn claim_dispatch(
         &self,
         owner: &ProxyRequestOwner,
         input_token_ceiling: i64,
@@ -224,12 +293,28 @@ impl Database {
         requested_service_tier: Option<&str>,
         request_created_at: Option<i64>,
         checkout: Option<crate::db::AdmissionConnection>,
+        first: Option<FirstDispatch<'_>>,
     ) -> Result<PendingProxySettlementClaim, AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
             return Err(conflict());
         }
         let tier = requested_service_tier.unwrap_or("default");
         validate_service_tier(tier)?;
+        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let proposed = first
+            .filter(|_| postgres && request_created_at.is_some())
+            .and_then(|hint| hint.terms().ok())
+            .map(|terms| {
+                contract_value(
+                    owner,
+                    terms,
+                    input_token_ceiling,
+                    output_token_ceiling,
+                    tier,
+                )
+            })
+            .map(|value| encode(&value))
+            .transpose()?;
         let mut tx = Box::pin(self.begin_write_transaction_with(checkout)).await?;
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
@@ -245,7 +330,6 @@ impl Database {
             request_created_at,
         )
         .await?;
-        let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
         // Reuse the prepared UPDATE across dispatches on the same connection.
         let (timestamp, mut partition) = if let super::partition::RequestPartition::Located(at) =
             located
@@ -260,6 +344,7 @@ impl Database {
             // supplying a constant for plan-time partition pruning.
             partition.push_str(" AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)");
         }
+        let proposed = proposed.filter(|_| timestamp.is_some());
         let lock_query = |version: &str| {
             format!(
                 "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} {version} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
@@ -279,11 +364,27 @@ impl Database {
                 "AND (tableoid, ctid::text) = (SELECT tableoid, ctid::text FROM request_records WHERE id = $1 {partition})"
             );
             let update = lock_query(&version);
-            Some(format!(
-                "WITH owned AS ({update})
-                 SELECT owned.*, {projection} FROM owned CROSS JOIN usage_reservations r
+            let snapshot = format!(
+                "SELECT owned.*, {projection} FROM owned CROSS JOIN usage_reservations r
                  WHERE r.id = $4 AND r.key_id = $3 AND r.status = 'reserved'"
-            ))
+            );
+            // Only speculate on a new row. Never replace an existing fence
+            // using caller data. The locked snapshot below remains authoritative.
+            Some(if proposed.is_some() {
+                format!(
+                    "WITH owned AS ({update}), snapshot AS ({snapshot}),
+                    inserted AS (
+                        {INSERT_CLAIM}
+                        SELECT $1,$2,$3,account_id,$4,$5,$7,$8,$9,'pending',owner_now,owner_now
+                        FROM snapshot WHERE proxy_owner_expires_at > owner_now
+                        ON CONFLICT(request_id) DO NOTHING RETURNING fence
+                    )
+                    SELECT snapshot.*, inserted.fence AS inserted_fence
+                    FROM snapshot LEFT JOIN inserted ON TRUE"
+                )
+            } else {
+                format!("WITH owned AS ({update}) {snapshot}")
+            })
         } else {
             None
         };
@@ -301,7 +402,14 @@ impl Database {
             }
         };
         let snapshot = if let Some(query) = combined {
-            update(query).fetch_optional(&mut *tx).await?
+            let mut statement = update(query);
+            if let Some((json, digest)) = &proposed {
+                statement = statement
+                    .bind(Uuid::now_v7().to_string())
+                    .bind(digest)
+                    .bind(json);
+            }
+            statement.fetch_optional(&mut *tx).await?
         } else {
             None
         };
@@ -343,11 +451,20 @@ impl Database {
             output_token_ceiling,
             tier,
         )?;
-        let contract_digest = digest(&contract)?;
-        // Decide against the current conflicting row, not the CTE's earlier
-        // snapshot. Only a changed contract fences the previous candidate.
-        let fence = sqlx::query_scalar::<_, String>(
-            "INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at)
+        let (contract_json, contract_digest) = encode(&contract)?;
+        // A stale prediction is corrected in this transaction before commit.
+        // A pre-existing claim always takes the original conflict/fence checks.
+        let inserted = match (&proposed, &snapshot) {
+            (Some((json, _)), Some(row)) if json == &contract_json => {
+                row.try_get::<Option<String>, _>("inserted_fence")?
+            }
+            _ => None,
+        };
+        let fence = if let Some(fence) = inserted {
+            fence
+        } else {
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "{INSERT_CLAIM}
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10)
              ON CONFLICT(request_id) DO UPDATE SET
                fence = CASE WHEN pending_proxy_settlements.contract_digest = excluded.contract_digest
@@ -357,13 +474,14 @@ impl Database {
              WHERE pending_proxy_settlements.owner_token = excluded.owner_token
                AND pending_proxy_settlements.state = 'pending'
                AND pending_proxy_settlements.receipt_id IS NULL
-             RETURNING fence",
-        )
+             RETURNING fence"
+        )))
             .bind(owner.request_id.to_string()).bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string()).bind(account_id.to_string()).bind(owner.reservation_id.to_string())
             .bind(owner.token.to_string()).bind(Uuid::now_v7().to_string()).bind(&contract_digest)
-            .bind(contract.to_string()).bind(now).fetch_optional(&mut *tx).await?
-            .ok_or_else(conflict)?;
+            .bind(contract_json).bind(now).fetch_optional(&mut *tx).await?
+            .ok_or_else(conflict)?
+        };
         let fence = parse_uuid(fence)?;
         // Do not write delivery_prepared/started: registration is neither
         // downstream delivery evidence nor a prohibition on route failover.
