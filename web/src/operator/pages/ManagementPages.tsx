@@ -1352,12 +1352,17 @@ function RouteFields({ token, tenant, draft, existingSelection, upstreams, provi
   </div>;
 }
 
-function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, providers, renderModelRouteActions }: { token: string; tenant: string; writeTenant?: string; upstreams: UpstreamAccount[]; providers: ProviderType[]; renderModelRouteActions?: (route: ModelRouteView) => ReactNode }) {
+function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, providers, catalogReady = false, catalogLoading = false, catalogError = '', onRetryCatalog, renderModelRouteActions }: {
+  token: string; tenant: string; writeTenant?: string; upstreams: UpstreamAccount[]; providers: ProviderType[];
+  catalogReady?: boolean; catalogLoading?: boolean; catalogError?: string; onRetryCatalog?: () => void;
+  renderModelRouteActions?: (route: ModelRouteView) => ReactNode;
+}) {
   const { locale, t } = useI18n();
   const [modelSearch, setModelSearch] = useState('');
   const focusedRoute = useRef('');
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
   const [routes, setRoutes] = useState<ModelRouteView[]>([]);
+  const [routesLoading, setRoutesLoading] = useState(false);
   const [credentials, setCredentials] = useState<KeyView[]>([]);
   const [credentialsRequested, setCredentialsRequested] = useState(false);
   const [credentialError, setCredentialError] = useState('');
@@ -1379,26 +1384,32 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const loadAbort = useRef<AbortController | undefined>(undefined);
   const credentialLoadSequence = useRef(0);
   const credentialLoadAbort = useRef<AbortController | undefined>(undefined);
+  const prefillAttemptedScope = useRef('');
   const scopeRef = useRef({ token, tenant, writeTenant });
   scopeRef.current = { token, tenant, writeTenant };
-  const upstreamsRef = useRef(upstreams);
-  upstreamsRef.current = upstreams;
   const load = async () => {
     loadAbort.current?.abort();
     const controller = new AbortController();
     loadAbort.current = controller;
     const sequence = ++loadSequence.current;
     const loadToken = token; const loadTenant = tenant;
-    if (!loadToken) { setRoutes([]); setCredentials([]); return; }
+    if (!loadToken) { setRoutes([]); setRoutesLoading(false); setCredentials([]); return; }
+    setRoutesLoading(true);
     try {
       // The table is the route page's primary content. Credential choices are
       // only used by an opened create/edit form, so never put their paged
       // read on this critical path.
-      const nextRoutes = await loadModelRoutePages(loadTenant, controller.signal, (path, signal) => apiRead<ModelRouteView[]>(path, loadToken, { signal }), t('providerCatalog.routesIncomplete'));
+      const nextRoutes = await loadModelRoutePages(loadTenant, controller.signal, (path, signal) => apiRead<ModelRouteView[]>(path, loadToken, { signal }), t('providerCatalog.routesIncomplete'), {
+        onPage: (pageRoutes) => {
+          if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
+          setRoutes([...pageRoutes]); setError('');
+        },
+      });
       if (sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
       setRoutes(nextRoutes); setError('');
     }
     catch (reason) { if (!controller.signal.aborted && sequence === loadSequence.current && scopeRef.current.token === loadToken && scopeRef.current.tenant === loadTenant) setError(messageOf(reason, t('common.requestFailed'))); }
+    finally { if (sequence === loadSequence.current && scopeRef.current.token === loadToken && scopeRef.current.tenant === loadTenant) setRoutesLoading(false); }
   };
   useEffect(() => {
     credentialLoadAbort.current?.abort();
@@ -1423,24 +1434,29 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     return () => controller.abort();
   }, [credentialsRequested, token, tenant, writeTenant, t]);
   useEffect(() => {
-    loadSequence.current += 1; credentialLoadSequence.current += 1; setRoutes([]); setCredentials([]); setCredentialsRequested(false); setCredentialError(''); setForm(emptyRouteDraft); setFormCatalog({ valid: false, allowCustom: false });
+    loadSequence.current += 1; credentialLoadSequence.current += 1; setRoutes([]); setRoutesLoading(false); setCredentials([]); setCredentialsRequested(false); setCredentialError(''); setForm(emptyRouteDraft); setFormCatalog({ valid: false, allowCustom: false });
     setEditing(undefined); setWorkspaceOpen(false); setEditForm(emptyRouteDraft); setEditCatalog({ valid: false, allowCustom: false });
     setBusy(''); setMessage(''); setError(''); setModelSearch(''); focusedRoute.current = '';
-    const prefill = consumeRouteDraftPrefill(writeTenant);
-    const prefillAccount = prefill && upstreamsRef.current.find((account) => account.id === prefill.accountId
-      && (!account.tenant_external_id || account.tenant_external_id === writeTenant)
-      && account.status === 'active');
-    const prefillProvider = providers.find((provider) => provider.id === prefillAccount?.driver);
-    const canUsePrefill = Boolean(prefill && prefillAccount && prefillProvider?.protocols.includes(prefill.protocol));
-    if (prefill && canUsePrefill) {
-      setForm({ ...emptyRouteDraft, upstream_account_id: prefill.accountId, upstream_account_ids: [prefill.accountId], upstream_model: prefill.upstreamModel, public_model: prefill.publicModel, protocol: prefill.protocol });
-      setWorkspaceOpen(true); setCredentialsRequested(true); setMessage(t('routes.prefilled'));
-    }
-    const focus = canUsePrefill ? '' : consumeRouteFocus(writeTenant) ?? '';
+    prefillAttemptedScope.current = '';
+    const focus = consumeRouteFocus(writeTenant) ?? '';
     setFocusRouteId(focus);
     void load();
     return () => { loadAbort.current?.abort(); credentialLoadAbort.current?.abort(); };
   }, [token, tenant, writeTenant]);
+  useEffect(() => {
+    if (!catalogReady || !writeTenant || editing || workspaceOpen) return;
+    const scope = `${token}\0${tenant}\0${writeTenant}`;
+    if (prefillAttemptedScope.current === scope) return;
+    prefillAttemptedScope.current = scope;
+    const prefill = consumeRouteDraftPrefill(writeTenant);
+    const prefillAccount = prefill && upstreams.find((account) => account.id === prefill.accountId
+      && (!account.tenant_external_id || account.tenant_external_id === writeTenant)
+      && account.status === 'active');
+    const prefillProvider = providers.find((provider) => provider.id === prefillAccount?.driver);
+    if (!prefill || !prefillAccount || !prefillProvider?.protocols.includes(prefill.protocol)) return;
+    setForm({ ...emptyRouteDraft, upstream_account_id: prefill.accountId, upstream_account_ids: [prefill.accountId], upstream_model: prefill.upstreamModel, public_model: prefill.publicModel, protocol: prefill.protocol });
+    setWorkspaceOpen(true); setCredentialsRequested(true); setMessage(t('routes.prefilled'));
+  }, [catalogReady, token, tenant, writeTenant, upstreams, providers, editing, workspaceOpen, t]);
   const searchedRoutes = useMemo(() => routes.filter(route => `${route.public_model} ${route.upstream_model}`.toLocaleLowerCase(locale).includes(modelSearch.trim().toLocaleLowerCase(locale))), [routes, modelSearch, locale]);
   const statusFilter = useResourceListStatusFilter('model-routes', tenant, searchedRoutes, (route) => route.enabled);
 
@@ -1540,7 +1556,8 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     } catch (reason) { setError(messageOf(reason, t('common.requestFailed'))); }
     finally { setBusy(''); }
   };
-  return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} /><section className="routing-group-managers">
+  return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} /><LoadingProgress active={catalogLoading || routesLoading} label={t('common.loading')} level="section" />
+    {catalogError && <Notice action={onRetryCatalog && <Button appearance="secondary" type="button" onClick={onRetryCatalog}>{t('common.retry')}</Button>}>{catalogError}</Notice>}<section className="routing-group-managers">
     <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} onChanged={providerGroups.load} />
     <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>
@@ -1548,7 +1565,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   <section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('routes.title')}</h2><p className="muted">{t('routes.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>{error && <Notice>{error}</Notice>}{providerGroups.error && <Notice>{providerGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{credentialError && <Notice>{credentialError}</Notice>}{message && <div ref={successNotice} tabIndex={-1} className="notice success" role="status">{message}</div>}<ModelRouteTable token={token} routes={statusFilter.values} tenant={tenant} upstreams={upstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups}
       focusRouteId={focusRouteId} busy={busy} canManage={canManage} onEdit={beginEdit} onToggle={(route, enabled) => void setEnabled(route, enabled)} onArchive={route => void remove(route)} actions={renderModelRouteActions} />
-    {statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('common.enabled')} empty={t(modelSearch.trim() ? 'routes.noModelMatches' : 'routes.empty')} />}
+    {statusFilter.values.length === 0 && (routes.length > 0 || !routesLoading) && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('common.enabled')} empty={t(modelSearch.trim() ? 'routes.noModelMatches' : 'routes.empty')} />}
     </article>
     <CreateJourney title={editing ? t('routes.editTitle', { model: editing.public_model }) : t('routes.createTitle')} description={t('routes.description')} open={workspaceOpen} busy={Boolean(busy)} onOpenChange={(open) => { setWorkspaceOpen(open); if (!open) setEditing(undefined); }} onOpen={() => { setCredentialsRequested(true); setMessage(''); }}>
       {message && workspaceOpen && <div className="notice success" role="status">{message}</div>}
@@ -2401,8 +2418,9 @@ export function PricingPage({ token, tenant, writeTenant, pricingAccess = { mode
 
 export function RoutesPage({ token, tenant, writeTenant, renderModelRouteActions }: OperatorPageProps & { renderModelRouteActions?: (route: ModelRouteView) => ReactNode }) {
   const { t } = useI18n();
+  const scopeKey = `${token}\0${tenant}`;
   const resource = useOperatorResource(
-    Boolean(token), `${token}\0${tenant}`,
+    Boolean(token), scopeKey,
     async (signal) => {
       const [providers, upstreams] = await Promise.all([
         api<ProviderType[]>('/internal/v1/provider-types', token, { signal }),
@@ -2413,9 +2431,12 @@ export function RoutesPage({ token, tenant, writeTenant, renderModelRouteActions
     },
     t('common.requestFailed'),
   );
-  return <ResourceBoundary resource={resource.state} scopeKey={`${token}\0${tenant}`}>{({ providers, upstreams }) =>
-    <RouteWorkspace token={token} tenant={tenant} writeTenant={writeTenant} providers={providers} upstreams={upstreams} renderModelRouteActions={renderModelRouteActions} />
-  }</ResourceBoundary>;
+  const catalog = resource.state.kind === 'ready' ? resource.state.value : undefined;
+  const catalogLoading = Boolean(token) && (!catalog || (resource.state.kind === 'ready' && resource.state.refreshing === true));
+  const catalogError = resource.state.kind === 'failed'
+    ? resource.state.message
+    : resource.state.kind === 'ready' ? resource.state.refreshError ?? '' : '';
+  return <RouteWorkspace token={token} tenant={tenant} writeTenant={writeTenant} providers={catalog?.providers ?? []} upstreams={catalog?.upstreams ?? []} catalogReady={Boolean(catalog)} catalogLoading={catalogLoading} catalogError={catalogError} onRetryCatalog={() => void resource.reload()} renderModelRouteActions={renderModelRouteActions} />;
 }
 
 export function CredentialsPage({ token, tenant, writeTenant }: OperatorPageProps) {

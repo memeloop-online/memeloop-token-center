@@ -24,24 +24,31 @@ export function useGroups(kind: GroupKind, token: string, tenant: string) {
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [error, setError] = useState('');
   const loadSequence = useRef(0);
+  const loadAbort = useRef<AbortController | undefined>(undefined);
   const scope = useRef({ kind, token, tenant });
   scope.current = { kind, token, tenant };
   const load = async () => {
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     const sequence = ++loadSequence.current;
     const loadScope = { kind, token, tenant };
     if (!loadScope.token || !loadScope.tenant) { setGroups([]); return; }
     const query = new URLSearchParams({ tenant_external_id: loadScope.tenant });
     try {
-      const next = await api<GroupView[]>(`/internal/v1/${paths[loadScope.kind]}?${query}`, loadScope.token);
-      if (sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
+      const next = await api<GroupView[]>(`/internal/v1/${paths[loadScope.kind]}?${query}`, loadScope.token, { signal: controller.signal });
+      if (controller.signal.aborted || sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
       setGroups(next); setError('');
     }
     catch (reason) {
-      if (sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
+      if (controller.signal.aborted || sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
       setGroups([]); setError(messageOf(reason, t('groups.loadFailed')));
     }
   };
-  useEffect(() => { loadSequence.current += 1; setGroups([]); setError(''); void load(); }, [kind, token, tenant]);
+  useEffect(() => {
+    loadSequence.current += 1; setGroups([]); setError(''); void load();
+    return () => loadAbort.current?.abort();
+  }, [kind, token, tenant]);
   return { groups, error, load };
 }
 
