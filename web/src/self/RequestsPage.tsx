@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { Buckets, RequestTable } from '../components';
+import { Notice } from '../design-system';
 import { Button, Disclosure, Field, Input, LoadingState, Select } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
@@ -25,6 +26,9 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const [filters, setFilters] = useState<RequestFilters>(emptyRequestFilters);
   const [requests, setRequests] = useState<RequestView[]>([]);
   const [stats, setStats] = useState<SelfStats>();
+  const [statsError, setStatsError] = useState('');
+  const statsRead = useRef<{ path: string; controller: AbortController } | undefined>(undefined);
+  const [pageReady, setPageReady] = useState(false);
   const [hasOlder, setHasOlder] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -33,6 +37,24 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const requestController = useRef<AbortController | undefined>(undefined);
   const inFlight = useRef(false);
   const historyLoaded = useRef(false);
+
+  async function refreshStats(filters: RequestFilters) {
+    const path = statsPath(filters);
+    if (statsRead.current?.path === path) return;
+    statsRead.current?.controller.abort();
+    const controller = new AbortController();
+    statsRead.current = { path, controller };
+    try {
+      const result = await api<SelfStats>(path, credential, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setStats(result);
+      setStatsError('');
+    } catch (reason) {
+      if (!controller.signal.aborted) setStatsError(selfErrorMessage(reason, t, t('common.requestFailed')));
+    } finally {
+      if (statsRead.current?.controller === controller) statsRead.current = undefined;
+    }
+  }
 
   async function fetchPage(nextFilters: RequestFilters, mode: FetchMode = 'replace') {
     const from = nextFilters.from ? new Date(nextFilters.from).getTime() : Number.NaN;
@@ -60,11 +82,14 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
         historyLoaded.current = true;
         return;
       }
-      const [page, pageStats] = await Promise.all([
-        api<RequestView[]>(requestsPath(nextFilters), credential, { signal: controller.signal }),
-        api<SelfStats>(statsPath(nextFilters), credential, { signal: controller.signal }),
-      ]);
+      const page = await api<RequestView[]>(requestsPath(nextFilters), credential, { signal: controller.signal });
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      setPageReady(true);
+      if (statsPath(appliedFilters.current) !== statsPath(nextFilters)) {
+        setStats(undefined);
+        setStatsError('');
+      }
+      void refreshStats(nextFilters);
       if (mode === 'refresh') {
         if (historyLoaded.current) {
           // A loaded history window must never gain, lose or reorder rows from a
@@ -75,7 +100,6 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
           setRequests(page);
           setHasOlder(page.length === requestPageSize);
         }
-        setStats(pageStats);
         // A current successful poll is authoritative for this page and clears
         // a retryable error from an earlier poll. Stale responses returned
         // above, so they can never erase an error from the active identity.
@@ -83,7 +107,6 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
         return;
       }
       setRequests(page);
-      setStats(pageStats);
       setHasOlder(page.length === requestPageSize);
       historyLoaded.current = false;
       appliedFilters.current = nextFilters;
@@ -107,11 +130,15 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     appliedFilters.current = emptyRequestFilters;
     setFilters(emptyRequestFilters);
     setRequests([]);
+    setPageReady(false);
+    setStatsError('');
     setStats(undefined);
     setHasOlder(false);
     setRefreshing(false);
     void fetchPage(emptyRequestFilters);
     return () => {
+      statsRead.current?.controller.abort();
+      statsRead.current = undefined;
       requestSequence.current += 1;
       requestController.current?.abort();
       requestController.current = undefined;
@@ -123,7 +150,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     // Automatic ticks never interrupt an explicit apply / load-older in flight.
     if (inFlight.current || document.hidden) return;
     void fetchPage(appliedFilters.current, 'refresh');
-  }, stats !== undefined);
+  }, pageReady);
 
   function applyFilters(event: FormEvent) {
     event.preventDefault();
@@ -146,6 +173,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   }
 
   return <div className="self-page self-requests-page" data-self-page="requests">
+    {statsError && <Notice>{statsError}</Notice>}
     {stats && <RequestStatistics stats={stats} onModelSelect={model => filterBy({ model })} />}
     {stats && stats.errors.length > 0 && <article className="panel self-request-errors"><h2>{t('traffic.errors')}</h2><Buckets values={stats.errors} onSelect={(bucket) => filterBy({ status: 'error', errorCode: bucket.name })} /></article>}
     <article className="panel self-history">

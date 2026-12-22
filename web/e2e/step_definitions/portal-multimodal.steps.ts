@@ -118,6 +118,11 @@ Then('自助门户显示自己的余额、速率、并发和预算快照', async
 When('下游用户筛选失败请求并打开详情', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
+  // Release the real stats request only after the list can be used.
+  await page.route('**/self/v1/stats*', async route => {
+    await page.locator('.self-history .request-table').waitFor({ state: 'visible' });
+    await route.continue();
+  }, { times: 1 });
   await completeSelfRequestQuery(page, emptyRequestFilters,
     () => openAppRoute(page, 'portal', 'requests'));
   // This scenario tests filters and invalid credentials; polling has its own contract.

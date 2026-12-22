@@ -8,7 +8,7 @@ import { Notice, Button, Field, Input, LoadingState, PageLoadingRegion } from '.
 import { clearRememberedCredential, readRememberedCredential, rememberCredential } from '../credentialStorage';
 import { useI18n } from '../i18n';
 import type { KeyView, RequestDetail, RequestView } from '../types';
-import { selfErrorMessage } from './errors';
+import { selfErrorMessage, selfLoginErrorMessage } from './errors';
 import { type SelfPortalRoute } from './routes';
 import { SelfPortalNavigation } from './SelfPortalNavigation';
 import { RequestDetailDrawer } from './SelfDrawers';
@@ -89,7 +89,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
     } catch (reason) {
       if (sequence !== authSequence.current || controller.signal.aborted) return;
       setCredentialView(undefined);
-      setError(selfErrorMessage(reason, t, t('common.requestFailed')));
+      setError(selfLoginErrorMessage(reason, t, t('common.requestFailed')));
     } finally {
       if (sequence === authSequence.current) setAuthenticating(false);
     }
