@@ -236,6 +236,56 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn queued_checkout_writes_the_final_attempt_once() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.state.routing_persistence_db;
+    let mut held = db.hold_group_snapshot_pool_for_tests().await;
+    // SQLite invokes BEFORE INSERT for both the insert and a conflict update.
+    sqlx::raw_sql(
+        "CREATE TABLE attempt_writes (completed INTEGER);
+         CREATE TRIGGER count_attempt BEFORE INSERT ON request_egress_attempts
+         BEGIN INSERT INTO attempt_writes VALUES (NEW.completed); END;",
+    )
+    .execute(&mut *held[0])
+    .await
+    .unwrap();
+    let context = fixture.context();
+    let recorder = fixture.recorder(context);
+    // Wait for the worker to take the initial snapshot, not merely for task
+    // submission. The held connections keep it strictly before the first SQL.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while recorder.0.pending.lock().unwrap().latest.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let (response, selection) = observe_response(
+        UpstreamResponse::for_test(
+            HeaderMap::new(),
+            ::http::Version::HTTP_11,
+            vec![Ok(bytes::Bytes::from_static(b"body"))],
+        ),
+        Some(recorder),
+    );
+    selection.unwrap().select();
+    let mut body = response.bytes_stream();
+    assert!(body.next().await.unwrap().is_ok());
+    assert!(body.next().await.is_none());
+    drop(held);
+    let attempts = fixture.attempts(context).await;
+    assert_eq!(attempts.len(), 1);
+    assert!(attempts[0].final_response && attempts[0].response_body_complete);
+    assert_eq!(attempts[0].response_payload_bytes, Some(4));
+    let mut held = db.hold_group_snapshot_pool_for_tests().await;
+    let writes: Vec<i64> = sqlx::query_scalar("SELECT completed FROM attempt_writes")
+        .fetch_all(&mut *held[0])
+        .await
+        .unwrap();
+    assert_eq!(writes, [1]);
+}
+
+#[tokio::test]
 async fn pending_attempt_updates_coalesce_without_losing_terminal_or_final_selection() {
     let fixture = Fixture::new().await;
     let context = fixture.context();

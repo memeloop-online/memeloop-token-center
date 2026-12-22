@@ -125,6 +125,14 @@ impl Database {
         &self,
         attempt: &RequestEgressAttempt,
     ) -> Result<(), AppError> {
+        self.record_queued_egress_attempt(attempt, || None).await
+    }
+
+    pub(crate) async fn record_queued_egress_attempt(
+        &self,
+        attempt: &RequestEgressAttempt,
+        latest: impl FnOnce() -> Option<RequestEgressAttempt>,
+    ) -> Result<(), AppError> {
         let snapshot = attempt.selected.stored_snapshot()?;
         let transport = serde_json::to_string(&attempt.transport)
             .map_err(|_| AppError::internal("egress_record_request_egress_attempt_2"))?;
@@ -171,6 +179,11 @@ impl Database {
                 AND request_egress_attempts.observed_at = excluded.observed_at
                 AND request_egress_attempts.snapshot_json = excluded.snapshot_json
                 AND request_egress_attempts.transport_json = excluded.transport_json";
+        // The recorder owns one immutable transport identity. Only its byte
+        // counts and completion flags can advance while checkout is pending.
+        let mut connection = self.acquire_request_connection("executor_acquire").await?;
+        let newer = latest();
+        let progress = newer.as_ref().unwrap_or(attempt);
         let write = |snapshot: String| {
             sqlx::query(statement)
                 .bind(attempt.request_id.to_string())
@@ -182,25 +195,38 @@ impl Database {
                 .bind(attempt.transport_revision)
                 .bind(attempt.observed_at)
                 .bind(snapshot)
-                .bind(attempt.request_payload_bytes)
-                .bind(attempt.response_payload_bytes)
-                .bind(i64::from(attempt.completed))
-                .bind(i64::from(attempt.final_response))
+                .bind(progress.request_payload_bytes)
+                .bind(progress.response_payload_bytes)
+                .bind(i64::from(progress.completed))
+                .bind(i64::from(progress.final_response))
                 .bind(attempt.attempt_id.to_string())
                 .bind(&transport)
-                .bind(i64::from(attempt.response_body_complete))
+                .bind(i64::from(progress.response_body_complete))
                 .bind(&binding)
         };
-        if write(snapshot).execute(&self.pool).await?.rows_affected() != 1 {
+        connection.query_phase(false);
+        if write(snapshot)
+            .execute(&mut *connection)
+            .await?
+            .rows_affected()
+            != 1
+        {
             // A retry may straddle an upgrade. Match the exact legacy bytes
             // only on conflict; never overwrite the recorded selection.
             let legacy = serde_json::to_string(&attempt.selected)
                 .map_err(|_| AppError::internal("egress_record_request_egress_attempt_1"))?;
-            if write(legacy).execute(&self.pool).await?.rows_affected() != 1 {
+            if write(legacy)
+                .execute(&mut *connection)
+                .await?
+                .rows_affected()
+                != 1
+            {
+                connection.finish();
                 return Err(AppError::storage("egress_attempt_snapshot_conflict"));
             }
         }
-        crate::db::network_proxies::signals::stage_attempt(&self.pool, attempt).await?;
+        connection.finish();
+        crate::db::network_proxies::signals::stage_attempt(&self.pool, progress).await?;
         Ok(())
     }
 
