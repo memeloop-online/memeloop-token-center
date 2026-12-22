@@ -464,15 +464,28 @@ impl Database {
                             &model,
                             &currency,
                         ))
-                        .await?
-                        .map(|price| std::sync::Arc::new((model, price)))
+                        .await
+                        .map(|price| price.map(|price| std::sync::Arc::new((model, price))))
                     } else {
-                        None
+                        Ok(None)
                     }
                 } else {
-                    None
+                    Ok(None)
                 };
-                connection.finish();
+                // A stale route may refresh to a different model. Publish the
+                // candidates even if speculative pricing failed; only the
+                // normal lookup for the selected model can reject admission.
+                let price = match price {
+                    Ok(price) => {
+                        connection.finish();
+                        price
+                    }
+                    Err(_) => {
+                        // Use the same discard path as a failed direct read.
+                        drop(connection);
+                        None
+                    }
+                };
                 let batch = (std::sync::Arc::new(rows), price);
                 let _ = sender.send(batch.clone());
                 batch

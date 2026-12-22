@@ -139,6 +139,86 @@ async fn queued_dispatch_shares_only_the_current_currency_and_generation_price()
     db.close().await;
 }
 
+#[tokio::test]
+async fn failed_shared_price_keeps_candidates_available_for_model_refresh() {
+    let db = Database::connect_with_max("sqlite::memory:", 1)
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    let key = billing_key(&db).await;
+    let target = account(&db, "target").await;
+    let alias = route(&db, target, "public", "model-a").await;
+    grant(&db, key.key_id, alias, None).await;
+    db.upsert_model_price("model-a", "USD", Decimal::ONE, Decimal::ONE)
+        .await
+        .unwrap();
+    let replacement = db
+        .upsert_model_price("model-b", "USD", Decimal::TEN, Decimal::TEN)
+        .await
+        .unwrap();
+    // SQLite permits a nonnumeric value in this integer column. The normal
+    // decoder must reject it rather than report an absent price.
+    sqlx::query(
+        "UPDATE model_prices SET input_micros_per_million = 'invalid' WHERE model = 'model-a'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let read = || {
+        Box::pin(db.authorize_proxy_dispatch(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            None,
+            "USD",
+        ))
+    };
+    let held = db.pool.acquire().await.unwrap();
+    let mut leader = read();
+    let mut peer = read();
+    assert!(futures_util::poll!(&mut leader).is_pending());
+    assert!(futures_util::poll!(&mut peer).is_pending());
+    held.finish();
+    let snapshot = leader.await.unwrap();
+    assert!(snapshot.price.is_none());
+    let original = snapshot.select(selection(None), false).unwrap();
+    assert_eq!(original[0].upstream_model, "model-a");
+    assert!(
+        db.model_price_for_admission(&original[0].upstream_model, "USD", false)
+            .await
+            .is_err()
+    );
+
+    // Change the route before polling the follower: a new candidate query
+    // would incorrectly return B instead of the shared snapshot of A.
+    sqlx::query("UPDATE model_route_upstream_accounts SET upstream_model = 'model-b' WHERE model_route_id = $1")
+        .bind(alias.to_string()).execute(&db.pool).await.unwrap();
+    let shared = peer.await.unwrap();
+    assert!(shared.price.is_none());
+    assert_eq!(
+        shared.select(selection(None), false).unwrap()[0].upstream_model,
+        "model-a"
+    );
+    let refreshed = db
+        .refresh_authorized_dispatch_candidates(
+            key.key_id,
+            key.tenant_id,
+            "public",
+            "openai",
+            selection(None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refreshed[0].upstream_model, "model-b");
+    let (price, _) = db
+        .model_price_for_admission(&refreshed[0].upstream_model, "USD", false)
+        .await
+        .unwrap();
+    assert_eq!(price.id, replacement.id);
+    db.close().await;
+}
+
 async fn exact_model_account_contract(database: &Database, use_group: bool) {
     let key = billing_key(database).await;
     let group = if use_group {
