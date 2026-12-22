@@ -17,6 +17,17 @@ impl Database {
             true,
             DependencyCapture::Located,
         )?);
+        versions.extend(
+            self.history_capture_catalog(
+                true,
+                true,
+                true,
+                true,
+                DependencyCapture::DistinctRequests,
+            )?
+            .into_iter()
+            .filter(|d| d.table == "request_egress_attempts" && d.event == "UPDATE"),
+        );
         let distinct_predecessor =
             self.history_capture_catalog(true, true, true, false, DependencyCapture::Unlocated)?;
         versions.extend(
@@ -44,13 +55,8 @@ impl Database {
         tx: &mut Transaction<'_, Any>,
     ) -> Result<(), HistoryError> {
         let versions = self.prior_capture_versions()?;
-        let current = self.history_capture_catalog(
-            true,
-            true,
-            true,
-            true,
-            DependencyCapture::DistinctRequests,
-        )?;
+        let current =
+            self.history_capture_catalog(true, true, true, true, DependencyCapture::ChangedEgress)?;
         for (previous, next) in versions.iter().zip(&current) {
             if previous.body == next.body || next.matches(tx).await? {
                 continue;
@@ -489,17 +495,22 @@ mod tests {
             .execute(&database.pool)
             .await
             .unwrap();
-        let located = database
-            .history_capture_catalog(true, true, true, true, DependencyCapture::Located)
-            .unwrap()
-            .into_iter()
-            .find(|d| d.name == "history_request_egress_attempts_update")
-            .unwrap();
-        sqlx::raw_sql(sqlx::AssertSqlSafe(located.sql))
-            .execute(&database.pool)
-            .await
-            .unwrap();
-        database.migrate().await.unwrap();
+        for version in [
+            DependencyCapture::Located,
+            DependencyCapture::DistinctRequests,
+        ] {
+            let previous = database
+                .history_capture_catalog(true, true, true, true, version)
+                .unwrap()
+                .into_iter()
+                .find(|d| d.name == "history_request_egress_attempts_update")
+                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(previous.sql))
+                .execute(&database.pool)
+                .await
+                .unwrap();
+            database.migrate().await.unwrap();
+        }
         database.migrate().await.unwrap();
         sqlx::raw_sql("INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES ('request',1,'tenant','key');
             INSERT INTO request_records (id,tenant_id,key_id,created_at,protocol,model,input_tokens,output_tokens,cost_micros,request_object,reservation_id,currency) VALUES ('request','tenant','key',1,'openai','fixture',1,1,1,'gap://fixture/request','reservation','USD');
@@ -525,7 +536,7 @@ mod tests {
              BEGIN INSERT INTO capture_writes VALUES (NEW.request_id); RETURN NULL; END $$;
              CREATE TRIGGER track_write AFTER INSERT OR UPDATE ON request_history_export
              FOR EACH ROW EXECUTE FUNCTION track_write();
-             UPDATE request_egress_attempts SET observed_at=3 WHERE attempt_id='attempt';",
+             UPDATE request_egress_attempts SET response_payload_bytes=3 WHERE attempt_id='attempt';",
         )
         .execute(&mut *tx)
         .await
@@ -536,6 +547,18 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(writes, ["event", "request"]);
+        sqlx::raw_sql(
+            "DELETE FROM capture_writes;
+             UPDATE request_egress_attempts SET response_payload_bytes=3 WHERE attempt_id='attempt';",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let repeats: i64 = sqlx::query_scalar("SELECT count(*) FROM capture_writes")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(repeats, 0);
         sqlx::raw_sql(
             "DELETE FROM capture_writes;
              INSERT INTO request_record_locators(id,created_at,tenant_id,key_id) VALUES ('other',3,'tenant','key');
