@@ -71,7 +71,21 @@ impl PoolDiagnostics {
     }
     // Thousands of background writers can reach the same observation tick.
     // Report the pool snapshot once per acquisition interval, not per writer.
-    fn first_wait_in_window(&self, interval: std::time::Duration) -> bool {
+    fn report_wait(
+        &self,
+        observation: u64,
+        timed_out: bool,
+        interval: std::time::Duration,
+    ) -> bool {
+        if timed_out {
+            return true;
+        }
+        if observation != 1 && !observation.is_multiple_of(6) {
+            return false;
+        }
+        if crate::api::current_proxy_request_id().is_some() {
+            return true;
+        }
         let epoch = self.wait_epoch.get_or_init(tokio::time::Instant::now);
         let window = epoch.elapsed().as_nanos() / interval.as_nanos().max(1) + 1;
         let window = u64::try_from(window).unwrap_or(u64::MAX);
@@ -261,11 +275,7 @@ impl RequestPool {
                     }
                 };
                 observations += 1;
-                if (observations == 1 || observations.is_multiple_of(6))
-                    && (retry
-                        || crate::api::current_proxy_request_id().is_some()
-                        || self.diagnostics.first_wait_in_window(budget))
-                {
+                if self.diagnostics.report_wait(observations, retry, budget) {
                     tracing::warn!(
                         active_pooled_transactions = self.inner.active_transactions(),
                         pool_label = self.diagnostics.label,
@@ -516,11 +526,12 @@ mod tests {
         let first = PoolDiagnostics::default();
         let second = PoolDiagnostics::default();
         let interval = Duration::from_millis(37);
-        assert!(first.first_wait_in_window(interval));
-        assert!(!first.first_wait_in_window(interval));
-        assert!(second.first_wait_in_window(interval));
+        assert!(first.report_wait(1, false, interval));
+        assert!(first.report_wait(2, true, interval));
+        assert!(!first.report_wait(1, false, interval));
+        assert!(second.report_wait(1, false, interval));
         tokio::time::advance(interval).await;
-        assert!(first.first_wait_in_window(interval));
+        assert!(first.report_wait(6, false, interval));
     }
 
     #[tokio::test]
