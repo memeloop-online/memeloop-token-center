@@ -44,7 +44,6 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [inventory, setInventory] = useState('');
   const [packages, setPackages] = useState('');
   const [installOpen, setInstallOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(false);
@@ -186,7 +185,8 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
     }
     mutationLock.current = false;
     if (!alive.current) return;
-    await mutate('/internal/v1/plugin-runtime/installations', { inventory_id: inventory.trim(), packages: packages.split('\n').map((line) => line.trim()).filter(Boolean) });
+    // The server derives the plugin set ID from the idempotency key.
+    await mutate('/internal/v1/plugin-runtime/installations', { packages: packages.split('\n').map((line) => line.trim()).filter(Boolean) });
   }
   async function uninstall(pluginId: string) {
     const revision = status?.current?.revision;
@@ -224,6 +224,9 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
       setApprovals({});
       if (path === '/internal/v1/plugin-runtime/installations') {
         setResolution(undefined); setTrusted(false); setInstallOpen(false); setActivityOpen(true); resolveKey.current = crypto.randomUUID();
+        // A completed manual OCI installation releases its key so reinstalling
+        // the same packages receives a fresh server-generated plugin set ID.
+        if ((body as { packages?: string[] }).packages?.length) keys.current.delete(identity);
       }
       const refreshed = await load();
       if (!alive.current) return;
@@ -332,9 +335,8 @@ function PluginRuntimeManagerSession({ token, canManage, onPublished, tenant }: 
           <Button appearance="primary" disabled={busy || !trusted} onClick={() => void mutate('/internal/v1/plugin-runtime/installations', { release_resolution_id: resolution.id, release_descriptor_sha256: resolution.descriptor_sha256, packages: [] })}>{text.install}</Button>
         </section>}
         <Disclosure title={text.advanced}><p className="muted">{text.advancedHint}</p><form className="plugin-runtime-install-form" onSubmit={(event) => { event.preventDefault(); void installOci(); }}>
-          <Field label={text.inventory}><Input required pattern="[A-Za-z0-9_-]{1,64}" value={inventory} onChange={(event) => setInventory(event.target.value)} disabled={busy} /></Field>
           <Field label={text.packages}><Textarea required rows={3} value={packages} onChange={(event) => setPackages(event.target.value)} disabled={busy} placeholder="ghcr.io/example/plugin@sha256:…" /></Field>
-          <Button disabled={busy || !networkValid || (!networkReady && !networkDirty)} type="submit">{busy ? text.pending : text.install}</Button>
+          <Button appearance="primary" disabled={busy || !networkValid || (!networkReady && !networkDirty)} type="submit">{busy ? text.pending : text.install}</Button>
         </form></Disclosure>
       </CreateJourney>)}
       <div className="plugin-runtime-disclosures">

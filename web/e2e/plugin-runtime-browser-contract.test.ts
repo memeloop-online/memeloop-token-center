@@ -112,6 +112,7 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
     const candidates = [{ inventory_id: 'baseline', staged: true, plugins: { 'retained-plugin': ['1.0.0'] } as Record<string, string[]> }];
     let job: { id: string; inventory_id: string; actor: string; status: string; packages: string[]; completed_packages: number; review_digest: string; review: unknown; failure_category: null; created_at: number; updated_at: number; base_revision: number } | undefined;
     let uninstallConflict = true;
+    let ociFail = true;
     let savedNetwork: { mode: string; url?: string; username?: string | null; has_password?: boolean } = { mode: 'default' };
     const networkWrites: Record<string, unknown>[] = [];
     const writes: { path: string; body: any; key?: string }[] = [];
@@ -144,9 +145,19 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
         assert.deepEqual(body, { url: 'https://github.com/example/new/releases/download/v1/plugin.json' });
         await route.fulfill({ json: { id: 'resolved-release', base_revision: 1, descriptor_sha256: 'a'.repeat(64), release_url: body.url, source: 'ghcr.io/example/new', descriptor: { reference: `ghcr.io/example/new@sha256:${'b'.repeat(64)}`, signer: { issuer: 'https://token.actions.githubusercontent.com', identity: 'https://github.com/example/new/.github/workflows/release.yml@refs/tags/v1' } } } });
       } else if (path.endsWith('/installations')) {
-        assert.deepEqual(body, { release_resolution_id: 'resolved-release', release_descriptor_sha256: 'a'.repeat(64), packages: [] });
-        job = { id: 'job', inventory_id: 'new-inventory', base_revision: 1, packages: [`ghcr.io/example/new@sha256:${'b'.repeat(64)}`], completed_packages: 1, actor: 'service:operator', status: 'review', review_digest: 'review-exact', review: { plugins: [{ id: 'new-plugin', version: '1.0.0', wit_version: '0.2.0', capabilities: [{ kind: 'http', allowed_origins: ['https://api.example.com'] }, { kind: 'group_routing_quota' }, { kind: 'quota_reset_credit' }], contributions: {} }] }, failure_category: null, created_at: 1, updated_at: 2 };
-        await route.fulfill({ status: 202, json: job });
+        if (body.release_resolution_id) {
+          assert.deepEqual(body, { release_resolution_id: 'resolved-release', release_descriptor_sha256: 'a'.repeat(64), packages: [] });
+          job = { id: 'job', inventory_id: 'new-inventory', base_revision: 1, packages: [`ghcr.io/example/new@sha256:${'b'.repeat(64)}`], completed_packages: 1, actor: 'service:operator', status: 'review', review_digest: 'review-exact', review: { plugins: [{ id: 'new-plugin', version: '1.0.0', wit_version: '0.2.0', capabilities: [{ kind: 'http', allowed_origins: ['https://api.example.com'] }, { kind: 'group_routing_quota' }, { kind: 'quota_reset_credit' }], contributions: {} }] }, failure_category: null, created_at: 1, updated_at: 2 };
+          await route.fulfill({ status: 202, json: job });
+        } else if (ociFail) {
+          ociFail = false;
+          await route.fulfill({ status: 500, json: { error: { message: 'registry unavailable' } } });
+        } else {
+          assert.deepEqual(body, { packages: [`ghcr.io/example/extra@sha256:${'c'.repeat(64)}`] }, 'manual OCI installation sends only packages');
+          // The server derives the plugin set ID from the idempotency key.
+          job = { id: 'job-oci', inventory_id: `install-${'d'.repeat(54)}`, base_revision: 5, packages: body.packages, completed_packages: 1, actor: 'service:operator', status: 'registered', review_digest: 'review-oci', review: { plugins: [] }, failure_category: null, created_at: 3, updated_at: 4 };
+          await route.fulfill({ status: 202, json: job });
+        }
       } else if (path.endsWith('/approve')) {
         assert.equal(body.review_digest, 'review-exact');
         job!.status = 'registered';
@@ -238,6 +249,27 @@ test('Operator plugin page installs, explicitly reviews, publishes and rolls bac
     await page.getByRole('region', { name: 'Active plugins', exact: true }).getByText('No plugins are active.', { exact: true }).waitFor();
     assert.ok(writes.every((write) => typeof write.key === 'string' && write.key.length > 0));
     assert.deepEqual(writes.map((write) => write.path), ['/internal/v1/plugin-runtime/release-resolutions', '/internal/v1/plugin-runtime/installations', '/internal/v1/plugin-runtime/installations/job/approve', '/internal/v1/plugin-runtime/publish', '/internal/v1/plugin-runtime/rollback', '/internal/v1/plugin-runtime/uninstall', '/internal/v1/plugin-runtime/uninstall']);
+    // A manual OCI installation sends only packages; the server derives the
+    // plugin set ID from the idempotency key. A retry after a failure keeps
+    // the same key, while a completed installation releases it so reinstalling
+    // the same packages starts fresh.
+    await page.getByRole('button', { name: 'Install plugin', exact: true }).click();
+    await page.getByRole('button', { name: 'Advanced: OCI installation', exact: true }).click();
+    await page.getByLabel('Digest-pinned OCI references (one per line)', { exact: true }).fill(`ghcr.io/example/extra@sha256:${'c'.repeat(64)}`);
+    await page.getByRole('button', { name: 'Install for review', exact: true }).click();
+    await page.getByText('Operation failed.', { exact: false }).waitFor();
+    await page.getByRole('button', { name: 'Install for review', exact: true }).click();
+    await page.getByText('Operation completed.', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Install plugin', exact: true }).click();
+    await page.getByRole('button', { name: 'Advanced: OCI installation', exact: true }).click();
+    await page.getByRole('button', { name: 'Install for review', exact: true }).click();
+    await page.getByText('Operation completed.', { exact: true }).waitFor();
+    const ociWrites = writes.filter((write) => write.path.endsWith('/installations') && write.body.release_resolution_id === undefined);
+    assert.equal(ociWrites.length, 3, 'failed OCI installation is retried, then reinstalled');
+    assert.equal(ociWrites[1].key, ociWrites[0].key, 'retry after a failure keeps the idempotency key');
+    assert.deepEqual(ociWrites[1].body, ociWrites[0].body, 'retry sends the same packages');
+    assert.notEqual(ociWrites[2].key, ociWrites[1].key, 'reinstall after success receives a fresh idempotency key');
+    assert.deepEqual(ociWrites[2].body, ociWrites[0].body, 'reinstall sends the same packages');
     // Status and history are independent reads. A status failure must not hide
     // installation, review or durable history that loaded successfully.
     job!.status = 'review';
