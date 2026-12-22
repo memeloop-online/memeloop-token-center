@@ -135,8 +135,48 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.getByRole('tab', { name: 'Recent requests', exact: true }).click();
     assert.equal(await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).inputValue(), '2');
     await page.evaluate(() => localStorage.removeItem('mtc.self.request-refresh-ms.v1'));
+    const summary = {
+      session_id: 'fixture-session', session_name: 'Retained session', task_kind: null,
+      cluster_id: null, unlinked: false, key_id: 'fixture-key', key_alias: 'Fixture key',
+      model: 'fixture-model', protocol: 'openai', last_status: 'success', last_activity_at: 1000,
+      active_requests: 0, requests: 1, errors: 0, input_tokens: 2, output_tokens: 3,
+      avg_duration_ms: 20, costs: [], archived_only_requests: 0, archived_only_errors: 0,
+      archived_only_input_tokens: 0, archived_only_output_tokens: 0, archived_only_avg_duration_ms: null,
+    };
+    const snapshot = { generated_at: 1, sessions: [summary], next_cursor: null };
+    const denied = { status: 403, json: { error: { code: 'forbidden' } } };
+    let reads = 0;
+    const pendingRefresh = Promise.withResolvers<Route>();
+    await page.route(/\/self\/v1\/sessions(?:\/fixture-session)?\?/, route => {
+      if (new URL(route.request().url()).pathname.endsWith('/fixture-session')) return route.fulfill({ status: 404, json: { error: { code: 'not_found' } } });
+      reads++;
+      if (reads === 2) return route.fulfill({ json: snapshot });
+      if (reads === 3) return pendingRefresh.resolve(route);
+      return route.fulfill(denied);
+    });
     await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
     assert.equal(await sessionsCadence.getAttribute('aria-valuetext'), '5m', 'Sessions default to five minutes without an explicit preference');
+    const listError = page.locator('.session-browser').getByText('This credential cannot read the requested self-service data.');
+    const region = page.locator('.session-detail-region');
+    const retry = region.getByRole('button', { name: 'Retry loading session details' });
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    await listError.waitFor();
+    await refresh.click();
+    await retry.waitFor();
+    assert.equal(await listError.count(), 0);
+    await refresh.click();
+    const held = await pendingRefresh.promise;
+    const failedDetail = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/fixture-session'));
+    await retry.click();
+    await failedDetail;
+    await retry.waitFor();
+    await held.fulfill({ json: snapshot });
+    await refresh.click();
+    await listError.waitFor();
+    assert.equal(await retry.isVisible(), true, 'list success and failure both preserve the detail error');
+    await region.getByRole('button', { name: 'Close', exact: true }).click();
+    await retry.waitFor({ state: 'detached' });
+    assert.equal(await listError.isVisible(), true, 'closing the detail only clears its own error');
   } finally { await browser.close(); await server.close(); }
 });
 

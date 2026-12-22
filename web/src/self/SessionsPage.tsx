@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createSessionContextLoader } from '../sessionContextReader.js';
 import { api } from '../api';
 import { readArchiveRange, type ArchiveRangeLoader } from '../archiveRange';
-import { Button } from '../design-system';
+import { Button, Notice } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
@@ -15,11 +15,10 @@ import { sessionDetailPath, sessionsPath } from './requestPaths';
 import { useSelfRequestRefresh } from './useSelfRequestRefresh';
 import './requestFilters.css';
 
-export function SessionsPage({ credential, credentialView, focusSessionId, onError, onOpenRequest }: {
+export function SessionsPage({ credential, credentialView, focusSessionId, onOpenRequest }: {
   credential: string;
   credentialView: KeyView;
   focusSessionId?: string;
-  onError: (message: string) => void;
   onOpenRequest: (request: RequestView) => void;
 }) {
   const { locale, t } = useI18n();
@@ -40,7 +39,8 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
   const [refreshing, setRefreshing] = useState(false);
   const listSequence = useRef(0);
   const detailSequence = useRef(0);
-  const detailFailed = useRef(false);
+  const [listError, setListError] = useState('');
+  const [detailError, setDetailError] = useState('');
   const listController = useRef<AbortController | undefined>(undefined);
   const detailController = useRef<AbortController | undefined>(undefined);
   const listInFlight = useRef(false);
@@ -59,10 +59,11 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     listController.current = controller;
     listInFlight.current = true;
     if (mode === 'refresh') setRefreshing(true);
-    else { setListLoading(true); onError(''); }
+    else setListLoading(true);
     try {
       const response = await api<LogicalSessionListResponse>(sessionsPath(before, before ? undefined : focusSessionId), credential, { signal: controller.signal });
       if (sequence !== listSequence.current || controller.signal.aborted) return;
+      setListError('');
       if (mode === 'refresh') {
         if (historyLoaded.current) {
           const fresh = new Map(response.sessions.map((session) => [session.session_id, session]));
@@ -74,7 +75,6 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
           setSelected((current) => current ? response.sessions.find((session) => session.session_id === current.session_id) ?? current : current);
         }
         setGeneratedAt(response.generated_at);
-        if (!detailFailed.current) onError('');
         return;
       }
       setSessions((current) => {
@@ -89,12 +89,12 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
       if (!before && focusSessionId) {
         const focused = response.sessions.find((session) => session.session_id === focusSessionId);
         if (focused) void selectSession(focused);
-        else onError(t('self.resourceMissing'));
+        else setListError(t('self.resourceMissing'));
       } else if (!before && response.sessions[0]) {
         void selectSession(response.sessions[0]);
       }
     } catch (reason) {
-      if (sequence === listSequence.current && !controller.signal.aborted) onError(selfErrorMessage(reason, t, t('common.requestFailed')));
+      if (sequence === listSequence.current && !controller.signal.aborted) setListError(selfErrorMessage(reason, t, t('common.requestFailed')));
     } finally {
       if (listController.current === controller) listInFlight.current = false;
       if (sequence === listSequence.current) {
@@ -107,7 +107,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
   function closeSession() {
     detailSequence.current += 1;
     detailController.current?.abort();
-    detailFailed.current = false;
+    setDetailError('');
     setDetailLoading(false);
     setDetail(undefined);
     setSelected(undefined);
@@ -119,17 +119,15 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     const controller = new AbortController();
     detailController.current = controller;
     setSelected(session);
-    detailFailed.current = false;
+    setDetailError('');
     setDetail((current) => current?.session_id === session.session_id ? current : undefined);
     setDetailLoading(true);
-    onError('');
     try {
       const response = await api<LogicalSessionDetail>(sessionDetailPath(session.session_id), credential, { signal: controller.signal });
       if (sequence === detailSequence.current && !controller.signal.aborted) setDetail(response);
     } catch (reason) {
       if (sequence === detailSequence.current && !controller.signal.aborted) {
-        detailFailed.current = true;
-        onError(selfErrorMessage(reason, t, t('common.requestFailed')));
+        setDetailError(selfErrorMessage(reason, t, t('common.requestFailed')));
       }
     } finally {
       if (sequence === detailSequence.current) setDetailLoading(false);
@@ -142,9 +140,8 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     detailController.current?.abort();
     const controller = new AbortController();
     detailController.current = controller;
-    detailFailed.current = false;
+    setDetailError('');
     setDetailLoading(true);
-    onError('');
     try {
       const page = await api<LogicalSessionDetail>(sessionDetailPath(selected.session_id, detail.next_cursor), credential, { signal: controller.signal });
       if (sequence !== detailSequence.current || controller.signal.aborted) return;
@@ -161,8 +158,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
       });
     } catch (reason) {
       if (sequence === detailSequence.current && !controller.signal.aborted) {
-        detailFailed.current = true;
-        onError(selfErrorMessage(reason, t, t('common.requestFailed')));
+        setDetailError(selfErrorMessage(reason, t, t('common.requestFailed')));
       }
     } finally {
       if (sequence === detailSequence.current) setDetailLoading(false);
@@ -173,6 +169,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     listSequence.current += 1;
     listController.current?.abort();
     closeSession();
+    setListError('');
     setSessions([]);
     setNextCursor(null);
     setGeneratedAt(0);
@@ -204,10 +201,15 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
       </div>
       <div className="session-workspace self-session-workspace">
         <section className="session-browser" aria-label={t('sessions.recent')}>
+          {listError && <Notice>{listError}</Notice>}
           <SessionList values={sessions} loading={loading} showCredential={false} selected={selected} layout="sidebar" onSelect={(session) => void selectSession(session)} />
           {nextCursor && <div className="load-more"><button type="button" className="secondary" disabled={loading} onClick={() => void fetchSessions(nextCursor, 'append')}>{loading ? t('common.loading') : t('sessions.loadOlder')}</button></div>}
         </section>
         <div className="session-detail-region">
+          {detailError && selected && <Notice action={<>
+            <Button appearance="secondary" onClick={() => detail ? void fetchEarlierDetail() : void selectSession(selected)}>{detail ? t('sessions.retryEarlier') : t('sessions.retryDetail')}</Button>
+            {!detail && <Button appearance="secondary" onClick={closeSession}>{t('common.close')}</Button>}
+          </>}>{detailError}</Notice>}
           {detail && <SessionDetailSurface detail={detail} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={closeSession} />}
         </div>
       </div>
