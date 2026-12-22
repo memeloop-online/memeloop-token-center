@@ -117,6 +117,7 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
     await page.locator('.self-request-breakdown button.bucket-heading').click();
     await filteredStats;
     await page.waitForFunction(() => document.querySelector('.self-request-summary .metric-exact')?.getAttribute('title') === '7');
+    await page.locator('.self-request-filter-panel').getByRole('button', { name: 'Filter (1)', exact: true }).click();
     assert.equal(await page.getByLabel('Model', { exact: true }).inputValue(), 'Historical model');
     assert.equal(await page.locator('.self-request-summary .analytics-metric-trend').count(), 0, 'one API bucket cannot fabricate a curve');
     assert.equal(reads.at(-1)?.searchParams.get('model'), 'Historical model');

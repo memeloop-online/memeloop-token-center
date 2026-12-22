@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { Buckets, RequestTable } from '../components';
-import { Notice } from '../design-system';
-import { Button, Disclosure, Field, Input, LoadingState, Select } from '../design-system';
+import { Button, Disclosure, Field, Input, LoadingState, Notice, Select } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
@@ -14,6 +13,10 @@ import { RequestStatistics } from './RequestStatistics';
 import './requestFilters.css';
 
 type FetchMode = 'replace' | 'append' | 'refresh';
+
+function activeRequestFilterCount(value: RequestFilters) {
+  return Object.values(value).filter((entry) => entry.trim()).length;
+}
 
 export function RequestsPage({ credential, credentialView, onError, onOpenRequest, onOpenSession }: {
   credential: string;
@@ -32,6 +35,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const [hasOlder, setHasOlder] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [appliedCount, setAppliedCount] = useState(0);
   const appliedFilters = useRef<RequestFilters>(emptyRequestFilters);
   const requestSequence = useRef(0);
   const requestController = useRef<AbortController | undefined>(undefined);
@@ -110,6 +114,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
       setHasOlder(page.length === requestPageSize);
       historyLoaded.current = false;
       appliedFilters.current = nextFilters;
+      setAppliedCount(activeRequestFilterCount(nextFilters));
     } catch (reason) {
       if (sequence === requestSequence.current && !controller.signal.aborted) onError(selfErrorMessage(reason, t, t('common.requestFailed')));
     } finally {
@@ -134,6 +139,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     setStatsError('');
     setStats(undefined);
     setHasOlder(false);
+    setAppliedCount(0);
     setRefreshing(false);
     void fetchPage(emptyRequestFilters);
     return () => {
@@ -172,6 +178,10 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     setFilters((current) => ({ ...current, ...patch }));
   }
 
+  const filterTitle = appliedCount > 0
+    ? `${t('filter.open')} (${formatNumber(appliedCount, locale)})`
+    : t('filter.open');
+
   return <div className="self-page self-requests-page" data-self-page="requests">
     {statsError && <Notice>{statsError}</Notice>}
     {stats && <RequestStatistics stats={stats} onModelSelect={model => filterBy({ model })} />}
@@ -180,7 +190,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
       <div className="panel-title self-request-header">
         <div>
           <h2>{t('self.recent')}</h2>
-          <span>{t('self.loadedRequests', { count: formatNumber(requests.length, locale) })}</span>
+          {pageReady && <span>{t('self.loadedRequests', { count: formatNumber(requests.length, locale) })}</span>}
         </div>
         <div className="self-request-refresh">
           <RequestRefreshControl intervalMs={intervalMs} onIntervalChange={setIntervalMs} paused={paused} supportsLive={false} refreshing={refreshing} />
@@ -188,39 +198,43 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
             onClick={() => void fetchPage(appliedFilters.current, 'refresh')}>{t('usage.refresh')}</Button>
         </div>
       </div>
-      <form className="self-request-filter-panel" onSubmit={applyFilters}>
-        <div className="self-request-filter-grid">
-          <Field label={t('traffic.from')}><Input type="datetime-local" value={filters.from} onChange={(event) => patchFilters({ from: event.target.value })} /></Field>
-          <Field label={t('traffic.to')}><Input type="datetime-local" value={filters.to} onChange={(event) => patchFilters({ to: event.target.value })} /></Field>
-          <Field label={t('request.model')}><Input value={filters.model} onChange={(event) => patchFilters({ model: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-          <Field label={t('request.protocol')}><Input value={filters.protocol} onChange={(event) => patchFilters({ protocol: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-          <Field label={t('request.status')} className="self-request-field-narrow">
-            <Select value={filters.status} onChange={(event) => patchFilters({ status: event.target.value })}>
-              <option value="">{t('common.all')}</option>
-              <option value="success">{t('traffic.success')}</option>
-              <option value="error">{t('traffic.failure')}</option>
-              <option value="pending">{t('common.running')}</option>
-            </Select>
-          </Field>
-        </div>
-        <div className="self-request-advanced">
-          <Disclosure title={t('self.advancedFilters')}>
+      <div className="self-request-filter-panel">
+        <Disclosure title={filterTitle}>
+          <form className="self-request-filter-form" onSubmit={applyFilters}>
             <div className="self-request-filter-grid">
-              <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-              <Field label={t('traffic.upstreamId')}><Input value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
-              <Field label={t('traffic.routeId')}><Input value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
-              <Field label={t('traffic.minDuration')}><Input type="number" min={0} value={filters.minDurationMs} onChange={(event) => patchFilters({ minDurationMs: event.target.value })} /></Field>
-              <Field label={t('traffic.maxDuration')}><Input type="number" min={0} value={filters.maxDurationMs} onChange={(event) => patchFilters({ maxDurationMs: event.target.value })} /></Field>
-              <Field label={t('traffic.minCost')}><Input inputMode="decimal" value={filters.minCost} onChange={(event) => patchFilters({ minCost: event.target.value })} /></Field>
-              <Field label={t('traffic.maxCost')}><Input inputMode="decimal" value={filters.maxCost} onChange={(event) => patchFilters({ maxCost: event.target.value })} /></Field>
+              <Field label={t('traffic.from')}><Input type="datetime-local" value={filters.from} onChange={(event) => patchFilters({ from: event.target.value })} /></Field>
+              <Field label={t('traffic.to')}><Input type="datetime-local" value={filters.to} onChange={(event) => patchFilters({ to: event.target.value })} /></Field>
+              <Field label={t('request.model')}><Input value={filters.model} onChange={(event) => patchFilters({ model: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+              <Field label={t('request.protocol')}><Input value={filters.protocol} onChange={(event) => patchFilters({ protocol: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+              <Field label={t('request.status')} className="self-request-field-narrow">
+                <Select value={filters.status} onChange={(event) => patchFilters({ status: event.target.value })}>
+                  <option value="">{t('common.all')}</option>
+                  <option value="success">{t('traffic.success')}</option>
+                  <option value="error">{t('traffic.failure')}</option>
+                  <option value="pending">{t('common.running')}</option>
+                </Select>
+              </Field>
             </div>
-          </Disclosure>
-        </div>
-        <div className="self-request-filter-actions">
-          <Button appearance="primary" type="submit" disabled={loading}>{loading ? t('common.loading') : t('traffic.applyFilters')}</Button>
-          <Button appearance="secondary" type="button" onClick={clearFilters} disabled={loading}>{t('traffic.clearFilters')}</Button>
-        </div>
-      </form>
+            <div className="self-request-advanced">
+              <Disclosure title={t('self.advancedFilters')}>
+                <div className="self-request-filter-grid">
+                  <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+                  <Field label={t('traffic.upstreamId')}><Input value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
+                  <Field label={t('traffic.routeId')}><Input value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
+                  <Field label={t('traffic.minDuration')}><Input type="number" min={0} value={filters.minDurationMs} onChange={(event) => patchFilters({ minDurationMs: event.target.value })} /></Field>
+                  <Field label={t('traffic.maxDuration')}><Input type="number" min={0} value={filters.maxDurationMs} onChange={(event) => patchFilters({ maxDurationMs: event.target.value })} /></Field>
+                  <Field label={t('traffic.minCost')}><Input inputMode="decimal" value={filters.minCost} onChange={(event) => patchFilters({ minCost: event.target.value })} /></Field>
+                  <Field label={t('traffic.maxCost')}><Input inputMode="decimal" value={filters.maxCost} onChange={(event) => patchFilters({ maxCost: event.target.value })} /></Field>
+                </div>
+              </Disclosure>
+            </div>
+            <div className="self-request-filter-actions">
+              <Button appearance="primary" type="submit" disabled={loading}>{loading ? t('common.loading') : t('traffic.applyFilters')}</Button>
+              <Button appearance="secondary" type="button" onClick={clearFilters} disabled={loading}>{t('traffic.clearFilters')}</Button>
+            </div>
+          </form>
+        </Disclosure>
+      </div>
       <div aria-busy={loading || refreshing}>
         {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} currency={credentialView.currency} credentialAlias={credentialView.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
       </div>

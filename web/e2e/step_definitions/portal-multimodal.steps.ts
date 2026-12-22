@@ -132,6 +132,7 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   await assertAttribute(refresh.locator('[data-refresh-state]'), 'data-refresh-state', 'manual');
   await eventually(async () => assert.equal(await refresh.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true));
   const filters = page.locator('.self-request-filter-panel');
+  await filters.getByRole('button', { name: /^筛选/ }).click();
   await filters.getByRole('button', { name: '高级筛选' }).click();
   await filters.getByLabel('上游 ID').fill(seed.upstreamId);
   await filters.getByLabel('路由 ID').fill(seed.routeId);

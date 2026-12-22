@@ -53,7 +53,7 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     const runtime = page.locator('.runtime-settings');
     await runtime.getByRole('button', { name: '查看运行策略' }).click();
     await runtime.getByText('生效值：7201').waitFor();
-    await runtime.getByText('工作进程：32 · 专用投影进程：4').waitFor();
+    await runtime.getByText('工作进程：32 · 专用归档进程：4').waitFor();
     await runtime.getByRole('button', { name: '清除覆盖' }).click();
     const backup = runtime.getByLabel('请求原文备份与会话正文存储', { exact: true });
     const backupRow = runtime.locator('.request-config-row').filter({ hasText: '请求原文备份与会话正文存储' });
@@ -78,7 +78,7 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
     await backupRow.getByText('界面设置').waitFor();
     await runtime.getByText('Helm 配置', { exact: true }).waitFor();
     await runtime.getByText('生效值：3601').waitFor();
-    await runtime.getByText('工作进程：77 · 专用投影进程：77').waitFor();
+    await runtime.getByText('工作进程：77 · 专用归档进程：77').waitFor();
     await batch.fill('81');
     await page.evaluate(() => { (window as FixtureWindow).requestConfigFixture.conflict = true; });
     await save.click();

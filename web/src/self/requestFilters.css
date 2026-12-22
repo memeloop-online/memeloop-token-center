@@ -33,11 +33,22 @@
   background: var(--colorNeutralBackground2, #081216);
   border: 1px solid var(--colorNeutralStroke2, #22363c);
   border-radius: var(--borderRadiusMedium, 4px);
+  margin: 16px 0;
+  padding: 4px 12px 12px;
+}
+
+.self-request-filter-panel > .fui-Accordion .fui-AccordionHeader {
+  padding-left: 0;
+}
+
+.self-request-filter-panel > .fui-Accordion .fui-AccordionPanel {
+  margin: 0;
+}
+
+.self-request-filter-form {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  margin: 16px 0;
-  padding: 12px;
 }
 
 .self-request-filter-grid {
