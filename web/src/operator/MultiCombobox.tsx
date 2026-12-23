@@ -39,11 +39,12 @@ function normalized(value: string) {
 
 function rowsForQuery(options: ComboboxOption[], value: ComboboxOption[], query: string, allowCreate: boolean) {
   const selected = new Set(value.map((item) => item.value));
+  const term = normalized(query);
   const available = options.filter((item) => !selected.has(item.value)
-    && (!query.trim() || `${item.label} ${item.description ?? ''}`.toLowerCase().includes(normalized(query))));
-  const canCreate = allowCreate && Boolean(query.trim())
-    && !options.some((item) => normalized(item.label) === normalized(query))
-    && !value.some((item) => normalized(item.label) === normalized(query));
+    && (!term || item.value.toLowerCase() === term || `${item.label} ${item.description ?? ''}`.toLowerCase().includes(term)));
+  const canCreate = allowCreate && Boolean(term)
+    && !options.some((item) => normalized(item.label) === term)
+    && !value.some((item) => normalized(item.label) === term);
   return canCreate
     ? [...available, { value: `new:${query.trim()}`, label: query.trim(), created: true }]
     : available;

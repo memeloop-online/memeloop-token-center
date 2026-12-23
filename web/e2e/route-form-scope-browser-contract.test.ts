@@ -37,14 +37,14 @@ test('route account metadata, explicit help and access preview preserve the exac
     const preview = page.getByRole('region', { name: '配置预览', exact: true });
     assert.match(await preview.innerText(), /所属路由组 \(2\)/);
     assert.match(await preview.innerText(), /个人模型组/);
-    assert.match(await preview.innerText(), /待建模型组 \(待创建\)/);
-    assert.match(await preview.innerText(), /无直接授权；路由组授权单独生效/);
+    assert.match(await preview.innerText(), /待建模型组（新建）/);
+    assert.match(await preview.innerText(), /单独授权凭据（0）/);
     await page.getByRole('button', { name: '单独授权凭据（0）', exact: true }).click();
     const credentials = page.getByRole('combobox', { name: '授权给具体凭据', exact: true });
     await credentials.fill('00000000-0000-4000-8000-000000000042');
     const credentialOption = page.locator('.multi-combobox-popover [role="option"]').filter({ hasText: '精确查找凭据' }); await credentialOption.waitFor();
     await credentialOption.click(); await credentials.press('Escape');
-    assert.match(await preview.innerText(), /直接授权凭据 \(1\)/);
+    assert.match(await preview.innerText(), /单独授权凭据（1）/);
     assert.match(await preview.innerText(), /精确查找凭据/, 'exact-lookup labels outside the initial page reach the preview');
     assert.equal((await preview.innerText()).includes('00000000-0000-4000-8000-000000000042'), false);
     assert.equal((await preview.innerText()).includes('团队账号'), false);
@@ -70,6 +70,7 @@ test('route account metadata, explicit help and access preview preserve the exac
     await page.waitForFunction(() => window.routeScopePayloads.length === 1);
     const payload = await page.evaluate(() => window.routeScopePayloads[0]);
     assert.deepEqual(payload.upstream_account_ids, ['personal']);
+    assert.deepEqual(payload.upstream_models_by_account, {});
     assert.deepEqual(payload.included_provider_group_ids, []); assert.deepEqual(payload.excluded_provider_group_ids, []);
     assert.deepEqual(payload.route_group_ids, ['group-personal']); assert.deepEqual(payload.route_group_names, ['待建模型组']);
     assert.deepEqual(payload.granted_credential_ids, ['00000000-0000-4000-8000-000000000042']);
