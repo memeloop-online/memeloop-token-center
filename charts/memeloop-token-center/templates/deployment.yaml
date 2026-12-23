@@ -51,7 +51,7 @@ spec:
   revisionHistoryLimit: {{ $.Values.revisionHistoryLimit }}
   strategy:
     type: {{ $.Values.deploymentStrategy }}
-    {{- if and $runtimeWriter (eq $.Values.deploymentStrategy "RollingUpdate") }}
+    {{- if and (ne $role "worker") (eq $.Values.deploymentStrategy "RollingUpdate") }}
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1

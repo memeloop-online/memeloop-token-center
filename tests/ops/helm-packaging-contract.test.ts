@@ -128,7 +128,7 @@ test('dedicated RustFS is isolated and archive routing requires explicit cutover
 interface RuntimeDeployment {
   kind: string;
   metadata: { annotations: Record<string, string> };
-  spec: { template: { metadata: { labels: Record<string, string> }; spec: {
+  spec: { strategy?: { rollingUpdate?: { maxUnavailable: number; maxSurge: number } }; template: { metadata: { labels: Record<string, string> }; spec: {
     securityContext: { runAsUser: number; runAsGroup: number; fsGroup: number };
     containers: Array<{ image: string; env: Array<{ name: string; value?: string }>; resources: { requests: Record<string, string>; limits: Record<string, string> }; volumeMounts: Array<{ name: string; mountPath?: string; readOnly?: boolean; subPath?: string }> }>;
     initContainers: Array<{ name: string; image: string; args: string[]; volumeMounts: Array<{ readOnly?: boolean }> }>;
@@ -363,8 +363,13 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       assert.equal(deployment.spec.template.spec.initContainers.find(item => item.name === 'prepare-plugin-inventory')!.image, expected, `${role}: init/runtime image compatibility`);
     }
     count('default', 'type: RollingUpdate', 3); count('recreate', 'type: Recreate', 3); lacks('recreate', 'rollingUpdate:');
-    count('default', 'maxUnavailable: 0', 1);
-    count('default', 'maxSurge: 1', 1);
+    for (const key of ['default', 'runtimeAll', 'observed']) {
+      for (const deployment of parseAllDocuments(output[key]!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment')) {
+        const role = deployment.spec.template.metadata.labels['app.kubernetes.io/component'];
+        assert.ok(role);
+        assert.deepEqual(deployment.spec.strategy?.rollingUpdate, ['gateway', 'control', 'all'].includes(role) ? { maxUnavailable: 0, maxSurge: 1 } : undefined, `${key}/${role}: rolling update availability`);
+      }
+    }
     count('default', /readinessProbe:\s+httpGet: \{ path: "?\/readyz"?, port: http \}/g, 3);
     for (const role of ['gateway', 'control', 'all']) {
       const manifest = role === 'all' ? output.runtimeAll! : output.default!;
