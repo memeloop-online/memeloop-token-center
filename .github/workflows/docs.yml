@@ -45,7 +45,19 @@ jobs:
           entries=("$GITHUB_WORKSPACE"/*)
           test "${#entries[@]}" -eq 0
 
+      # Docs need files, not Git history. Fetch the exact merge snapshot in one transfer
+      # instead of opening a second Git session for sparse checkout's lazy blobs.
+      - name: Download documentation sources on the isolated runner
+        if: runner.environment == 'self-hosted'
+        run: |
+          set -euo pipefail
+          snapshot="$RUNNER_TEMP/docs-source.tar.gz"
+          curl --fail --silent --show-error --retry 2 --retry-all-errors --max-time 120 \
+            "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" -o "$snapshot"
+          tar -xzf "$snapshot" --strip-components=1
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: runner.environment != 'self-hosted'
         with:
           persist-credentials: false
           # Cone mode includes web/package*.json alongside the browser scripts.
