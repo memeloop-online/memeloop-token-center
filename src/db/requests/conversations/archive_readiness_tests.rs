@@ -2207,31 +2207,26 @@ async fn fenced_source_upload_contract(database_url: String) {
 
 async fn lost_source_writer_contract(database_url: String) {
     use crate::gateway_body::request_spool::{MemoryObjectStore, RequestSpoolAdmission};
-    use std::time::Duration;
 
     let store = MemoryObjectStore::new();
     let release = store.pause_next_write();
     let admission = RequestSpoolAdmission::new(std::path::PathBuf::new()).with_memory_store(store);
-    let mut fixture =
-        Fixture::new_with_source(database_url.clone(), true, Some("openai"), Some(admission)).await;
+    let mut fixture = Fixture::with_paused_source(database_url.clone(), admission).await;
     let source = fixture.source.take().unwrap();
     let locator = source.object_locator().unwrap().to_owned();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id = $1 AND state = 'writing'")
-                .bind(fixture.request_id.to_string()).fetch_one(&fixture.state.db.pool).await.unwrap();
-            if live == 1 {
-                break;
-            }
-            // Leave the SQLite writer a scheduling window between reads.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.unwrap_or_else(|_| {
-        panic!(
-            "source writer did not register: {}",
-            fixture.state.db.gateway_persistence_metrics()
-        )
-    });
+    let live: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id = $1 AND state = 'writing'",
+    )
+    .bind(fixture.request_id.to_string())
+    .fetch_one(&fixture.state.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        live,
+        1,
+        "source writer did not register: {}",
+        fixture.state.db.gateway_persistence_metrics()
+    );
     sqlx::query("UPDATE request_records SET completed_at = $1 WHERE id = $2")
         .bind(unix_millis() - 24 * 60 * 60 * 1000)
         .bind(fixture.request_id.to_string())
