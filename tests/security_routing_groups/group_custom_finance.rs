@@ -71,6 +71,7 @@ async fn exercise(database_url: String) {
         enabled: true,
         upstream_account_ids: vec![],
         upstream_models_by_account: Default::default(),
+        custom_model_confirmed_accounts: vec![],
         included_provider_group_ids: vec![included],
         excluded_provider_group_ids: vec![],
         route_group_ids: vec![],

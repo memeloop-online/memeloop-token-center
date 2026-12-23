@@ -138,7 +138,11 @@ impl Database {
                 FROM model_route_included_provider_groups included \
                 JOIN upstream_account_provider_groups member ON member.tenant_id = included.tenant_id AND member.provider_group_id = included.provider_group_id \
                 JOIN model_routes route ON route.tenant_id = included.tenant_id AND route.id = included.model_route_id \
-                WHERE member.upstream_account_id = $1\
+                WHERE member.upstream_account_id = $1 AND NOT EXISTS (\
+                    SELECT 1 FROM model_route_upstream_accounts direct \
+                    WHERE direct.tenant_id = included.tenant_id AND direct.model_route_id = included.model_route_id \
+                      AND direct.upstream_account_id = member.upstream_account_id\
+                )\
             ) SELECT DISTINCT candidate.upstream_model FROM candidates candidate \
             JOIN model_routes route ON route.id = candidate.model_route_id AND route.tenant_id = candidate.tenant_id \
             JOIN upstream_accounts account ON account.id = candidate.upstream_account_id AND account.tenant_id = candidate.tenant_id AND account.status = 'active' \

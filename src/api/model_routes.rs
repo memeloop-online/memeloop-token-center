@@ -30,6 +30,8 @@ pub(super) struct CreateModelRouteRequest {
     upstream_account_ids: Vec<Uuid>,
     #[serde(default)]
     upstream_models_by_account: std::collections::BTreeMap<Uuid, String>,
+    #[serde(default)]
+    custom_model_confirmed_accounts: Vec<Uuid>,
     upstream_model: String,
     protocol: String,
     #[serde(default)]
@@ -70,6 +72,7 @@ pub(super) async fn create_model_route(
     upstream_account_ids.sort_unstable();
     upstream_account_ids.dedup();
     let input = CreateRoutedModelRouteInput {
+        custom_model_confirmed_accounts: body.custom_model_confirmed_accounts,
         upstream_models_by_account: body.upstream_models_by_account,
         tenant_external_id: body.tenant_external_id,
         public_model: body.public_model,
@@ -256,6 +259,7 @@ pub(super) struct UpdateModelRouteRequest {
     #[serde(default)]
     upstream_account_ids: Vec<Uuid>,
     upstream_models_by_account: Option<std::collections::BTreeMap<Uuid, String>>,
+    custom_model_confirmed_accounts: Option<Vec<Uuid>>,
     upstream_model: String,
     protocol: String,
     priority: i64,
@@ -317,6 +321,7 @@ pub(super) async fn update_model_route(
         .update_routed_model_route(
             route_id,
             UpdateRoutedModelRouteInput {
+                custom_model_confirmed_accounts: body.custom_model_confirmed_accounts,
                 upstream_models_by_account: body.upstream_models_by_account,
                 tenant_external_id: tenant,
                 public_model: body.public_model,

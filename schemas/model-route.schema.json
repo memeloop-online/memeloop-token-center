@@ -59,7 +59,7 @@
       "maxLength": 500,
       "pattern": "^[^\\u0000-\\u001F\\u007F]+$",
       "title": "Upstream model",
-      "description": "Autocomplete from the selected accounts' current model catalogs. A value absent from every selected catalog requires custom_model_confirmed=true."
+      "description": "Default model for groups and direct accounts without an override. An override shadows group membership even when unavailable."
     },
     "protocol": {
       "enum": ["openai", "anthropic", "generation"],
@@ -118,11 +118,17 @@
       "default": [],
       "title": "Granted credentials"
     },
+    "custom_model_confirmed_accounts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "format": "uuid" },
+      "description": "Only accounts with a non-default override may confirm that model. Defaults to no confirmations when submitting a model map. Omit both fields on edit to retain existing overrides and confirmations."
+    },
     "custom_model_confirmed": {
       "type": "boolean",
       "default": false,
       "title": "Confirm custom upstream model",
-      "description": "Required when upstream_model is not present in the selected accounts' current catalogs."
+      "description": "Confirms only the default model for groups and direct accounts without overrides."
     }
   }
 }

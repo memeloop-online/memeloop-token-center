@@ -1,3 +1,24 @@
+// The catalog view expands groups independently of direct assignments. A
+// missing direct model must not revive the group's different model.
+macro_rules! route_sql {
+    ($before:literal, $after:literal) => {
+        concat!(
+            $before,
+            "(SELECT source.* FROM model_route_eligible_upstream_accounts source
+              WHERE NOT EXISTS (
+                SELECT 1 FROM model_route_upstream_accounts selected
+                WHERE selected.tenant_id = source.tenant_id
+                  AND selected.model_route_id = source.model_route_id
+                  AND selected.upstream_account_id = source.upstream_account_id
+                  AND selected.upstream_model <> source.upstream_model
+              ))",
+            $after
+        )
+    };
+}
+
+pub(super) use route_sql;
+
 mod associations;
 mod availability;
 pub(crate) use availability::SupplierAvailabilityDecision;

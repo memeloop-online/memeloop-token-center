@@ -72,6 +72,7 @@ async fn create_route(state: &AppState, tenant: &str, input: RouteFixtureInput<'
             enabled: true,
             upstream_account_ids: input.account_ids,
             upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: input.included_provider_group_ids,
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: Vec::new(),

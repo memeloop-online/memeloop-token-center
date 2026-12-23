@@ -333,10 +333,11 @@ impl Database {
         key_id: Uuid,
         model: &str,
     ) -> Result<Option<ProbeBillingRoute>, AppError> {
-        let row = sqlx::query(
+        let row = sqlx::query(super::routing::route_sql!(
             "SELECT r.id AS route_id, r.public_model, r.protocol
              FROM model_routes r
-             JOIN model_route_eligible_upstream_accounts candidates
+             JOIN ",
+            " candidates
                ON candidates.tenant_id = r.tenant_id AND candidates.model_route_id = r.id
              JOIN upstream_accounts a
                ON a.id = candidates.upstream_account_id AND a.tenant_id = r.tenant_id
@@ -361,8 +362,8 @@ impl Database {
                  )
                )
              ORDER BY r.priority ASC, r.id ASC
-             LIMIT 1",
-        )
+             LIMIT 1"
+        ))
         .bind(account_id.to_string())
         .bind(model)
         .bind(key_id.to_string())

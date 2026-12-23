@@ -4,29 +4,36 @@ use sqlx::{Any, Row, Transaction};
 use uuid::Uuid;
 
 use super::super::{AppError, parse_uuid};
-use super::types::AccountModels;
+use super::types::Overrides;
 use crate::provider::ModelRouteView;
 
 pub(super) const DIRECT_MODELS: &str =
-    "SELECT d.upstream_account_id, d.upstream_model, r.upstream_model AS default_model
+    "SELECT d.upstream_account_id, d.upstream_model, d.catalog_policy, r.upstream_model AS default_model
      FROM model_route_upstream_accounts d
      JOIN model_routes r ON r.id = d.model_route_id AND r.tenant_id = d.tenant_id
      WHERE d.tenant_id = $1 AND d.model_route_id = $2 ORDER BY d.upstream_account_id";
 
 pub(super) fn direct_models(
     rows: Vec<sqlx::any::AnyRow>,
-) -> Result<(Vec<Uuid>, AccountModels), AppError> {
+) -> Result<(Vec<Uuid>, Overrides, bool), AppError> {
     let mut ids = Vec::with_capacity(rows.len());
-    let mut models = AccountModels::new();
+    let mut models = Overrides::default();
+    let mut default_custom = false;
     for row in rows {
         let id = parse_uuid(row.try_get("upstream_account_id")?)?;
         ids.push(id);
         let model: String = row.try_get("upstream_model")?;
+        let custom = row.try_get::<String, _>("catalog_policy")? == "explicit_custom";
         if model != row.try_get::<String, _>("default_model")? {
-            models.insert(id, model);
+            models.names.insert(id, model);
+            if custom {
+                models.confirmed.insert(id);
+            }
+        } else {
+            default_custom |= custom;
         }
     }
-    Ok((ids, models))
+    Ok((ids, models, default_custom))
 }
 
 pub(super) fn same_ids(left: &[Uuid], right: &[Uuid]) -> bool {
@@ -40,7 +47,7 @@ pub(super) async fn find_equivalent_route_in_transaction(
     tenant_external_id: &str,
     public_model: &str,
     upstream_model: &str,
-    models: &AccountModels,
+    models: &Overrides,
     protocol: &str,
     priority: i64,
     enabled: bool,
@@ -103,7 +110,7 @@ pub(super) async fn route_relations_match_in_transaction(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     route_id: Uuid,
-    models: &AccountModels,
+    models: &Overrides,
     upstream_ids: &[Uuid],
     included: &[Uuid],
     excluded: &[Uuid],
@@ -111,7 +118,7 @@ pub(super) async fn route_relations_match_in_transaction(
     credential_ids: &[Uuid],
     custom_model_confirmed: bool,
 ) -> Result<bool, AppError> {
-    let (actual_upstreams, actual_models) = direct_models(
+    let (actual_upstreams, actual_models, default_custom) = direct_models(
         sqlx::query(DIRECT_MODELS)
             .bind(tenant_id)
             .bind(route_id.to_string())
@@ -150,7 +157,7 @@ pub(super) async fn route_relations_match_in_transaction(
     )
     .await?;
     let actual_custom = sqlx::query(
-        "SELECT 1 FROM model_route_upstream_accounts WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' UNION ALL SELECT 1 FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' LIMIT 1",
+        "SELECT 1 FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' LIMIT 1",
     )
     .bind(tenant_id)
     .bind(route_id.to_string())
@@ -162,7 +169,9 @@ pub(super) async fn route_relations_match_in_transaction(
         && same_ids(&actual_excluded, excluded)
         && same_ids(&actual_route_groups, route_groups)
         && same_ids(&actual_credentials, credential_ids)
-        && actual_custom == custom_model_confirmed)
+        && (actual_custom || default_custom)
+            == (custom_model_confirmed
+                && (!included.is_empty() || upstream_ids.len() > models.names.len())))
 }
 
 async fn select_route_ids_in_transaction(

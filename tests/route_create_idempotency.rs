@@ -247,6 +247,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
             (fixture.upstream_id.to_string()): "unlisted-route-create-idempotency-model",
             (fixture.secondary_upstream_id.to_string()): " secondary-model "
         },
+        "custom_model_confirmed_accounts": [fixture.secondary_upstream_id],
         "protocol": "openai",
         "priority": 0,
         "route_group_names": ["Route Create Owned Group", " route create owned group "],
@@ -285,6 +286,15 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
     assert_eq!(replay["id"], owned_route["id"]);
 
     let mut changed_models = normalized_replay.clone();
+    changed_models["custom_model_confirmed_accounts"] = json!([]);
+    let (status, _, _) = request_json(
+        fixture.state.clone(),
+        &fixture.write_token,
+        changed_models.clone(),
+        Some(operation_key),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
     changed_models["upstream_models_by_account"] = json!({});
     let (status, _, _) = request_json(
         fixture.state.clone(),
@@ -556,6 +566,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
                 priority: 1,
                 upstream_account_ids: vec![fixture.upstream_id, fixture.secondary_upstream_id],
                 upstream_models_by_account: None,
+                custom_model_confirmed_accounts: None,
                 included_provider_group_ids: Vec::new(),
                 excluded_provider_group_ids: Vec::new(),
                 route_group_ids: vec![owned_group_id],
@@ -571,6 +582,10 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
         .await
         .expect("update owned route");
     assert_eq!(json!(updated_route.1.upstream_models_by_account), overrides);
+    assert_eq!(
+        updated_route.1.custom_model_confirmed_accounts,
+        vec![fixture.secondary_upstream_id]
+    );
     let (status, headers, updated_route_replay) = request_json(
         fixture.state.clone(),
         &fixture.write_token,
@@ -648,6 +663,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
                 priority: 1,
                 upstream_account_ids: vec![primary_upstream_id],
                 upstream_models_by_account: None,
+                custom_model_confirmed_accounts: None,
                 included_provider_group_ids: Vec::new(),
                 excluded_provider_group_ids: Vec::new(),
                 route_group_ids: vec![owned_group_id],

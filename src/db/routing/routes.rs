@@ -24,7 +24,7 @@ use super::input::{
     resolve_existing_route_group_names, validate_route_fields,
 };
 use super::types::{
-    AccountModels, CreateRoutedModelRouteInput, CreateRoutedModelRouteResult,
+    AccountModels, CreateRoutedModelRouteInput, CreateRoutedModelRouteResult, Overrides,
     ReplaceRouteRoutingInput, RouteCreateDisposition, RouteCreateIdempotencyKey, RouteRoutingView,
     UpdateRoutedModelRouteInput,
 };
@@ -38,9 +38,10 @@ mod archive;
 
 fn normalize_models(
     mut models: AccountModels,
+    confirmed: Vec<Uuid>,
     ids: &[Uuid],
     default: &str,
-) -> Result<AccountModels, AppError> {
+) -> Result<Overrides, AppError> {
     for (id, name) in &mut models {
         if !ids.contains(id) {
             return Err(AppError::BadRequest(
@@ -55,7 +56,19 @@ fn normalize_models(
         }
     }
     models.retain(|_, name| name.as_str() != default.trim());
-    Ok(models)
+    let mut result = Overrides {
+        names: models,
+        ..Default::default()
+    };
+    for id in confirmed {
+        if !result.names.contains_key(&id) || !result.confirmed.insert(id) {
+            return Err(AppError::BadRequest(
+                "custom_model_confirmed_accounts requires unique accounts with model overrides"
+                    .into(),
+            ));
+        }
+    }
+    Ok(result)
 }
 
 async fn edit_models(
@@ -63,20 +76,27 @@ async fn edit_models(
     tenant: &str,
     route: Uuid,
     submitted: Option<AccountModels>,
+    confirmed: Option<Vec<Uuid>>,
     ids: &[Uuid],
     default: &str,
-) -> Result<AccountModels, AppError> {
+) -> Result<Overrides, AppError> {
     if let Some(models) = submitted {
-        return normalize_models(models, ids, default);
+        return normalize_models(models, confirmed.unwrap_or_default(), ids, default);
     }
-    let (_, mut models) = direct_models(
+    let (_, mut models, _) = direct_models(
         sqlx::query(DIRECT_MODELS)
             .bind(tenant)
             .bind(route.to_string())
             .fetch_all(&mut **tx)
             .await?,
     )?;
-    models.retain(|id, name| ids.contains(id) && name.as_str() != default.trim());
+    models
+        .names
+        .retain(|id, name| ids.contains(id) && name.as_str() != default.trim());
+    if let Some(confirmed) = confirmed {
+        return normalize_models(models.names, confirmed, ids, default);
+    }
+    models.confirmed.retain(|id| models.names.contains_key(id));
     Ok(models)
 }
 
@@ -138,6 +158,7 @@ impl Database {
             &tenant_id,
             route_id,
             input.upstream_models_by_account,
+            input.custom_model_confirmed_accounts,
             &upstream_ids,
             &input.upstream_model,
         )
@@ -324,6 +345,7 @@ impl Database {
             bounded_unique_ids(input.upstream_account_ids.clone(), "upstream accounts")?;
         let models = normalize_models(
             input.upstream_models_by_account.clone(),
+            input.custom_model_confirmed_accounts.clone(),
             &upstream_ids,
             &input.upstream_model,
         )?;
@@ -418,6 +440,7 @@ impl Database {
         let upstream_ids = bounded_unique_ids(input.upstream_account_ids, "upstream accounts")?;
         let models = normalize_models(
             input.upstream_models_by_account,
+            input.custom_model_confirmed_accounts,
             &upstream_ids,
             &input.upstream_model,
         )?;
@@ -727,6 +750,7 @@ impl Database {
             &tenant_id,
             route_id,
             input.upstream_models_by_account,
+            input.custom_model_confirmed_accounts,
             &upstream_ids,
             &upstream_model,
         )
@@ -811,7 +835,7 @@ impl Database {
         tenant_id: &str,
         updated_at: i64,
     ) -> Result<RouteRoutingView, AppError> {
-        let (upstream_account_ids, upstream_models_by_account) = direct_models(
+        let (upstream_account_ids, models, default_custom) = direct_models(
             sqlx::query(DIRECT_MODELS)
                 .bind(tenant_id)
                 .bind(route_id.to_string())
@@ -824,11 +848,12 @@ impl Database {
         let granted_credential_ids = select_ids(&self.pool, "SELECT key_id AS id FROM routing_grants WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY key_id", tenant_id, route_id).await?;
         let candidate_upstream_account_ids =
             candidate_upstream_ids(&self.pool, tenant_id, route_id).await?;
-        let custom_model_confirmed = sqlx::query("SELECT 1 FROM model_route_upstream_accounts WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' UNION ALL SELECT 1 FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' LIMIT 1")
+        let custom_model_confirmed = default_custom || sqlx::query("SELECT 1 FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' LIMIT 1")
             .bind(tenant_id).bind(route_id.to_string()).fetch_optional(&self.pool).await?.is_some();
         let grant_revision = route_grant_revision(&self.pool, tenant_id, route_id).await?;
         Ok(RouteRoutingView {
-            upstream_models_by_account,
+            upstream_models_by_account: models.names,
+            custom_model_confirmed_accounts: models.confirmed.into_iter().collect(),
             route_id,
             upstream_account_ids,
             included_provider_group_ids,

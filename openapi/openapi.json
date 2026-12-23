@@ -26108,6 +26108,15 @@
           }
         }
       },
+      "CustomModelConfirmedAccounts": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "description": "Confirms only the listed non-default overrides. Submitting a map without this array clears override confirmations. Omit both fields on edit to retain them. An unavailable override never falls back to the group model."
+      },
       "UpstreamModelsByAccount": {
         "type": "object",
         "description": "Sparse upstream model names keyed by explicit account UUID. Omit on edit to preserve retained overrides, or send an empty object to clear. Groups use upstream_model.",
@@ -26188,6 +26197,9 @@
           "upstream_models_by_account": {
             "$ref": "#/components/schemas/UpstreamModelsByAccount"
           },
+          "custom_model_confirmed_accounts": {
+            "$ref": "#/components/schemas/CustomModelConfirmedAccounts"
+          },
           "protocol": {
             "type": "string",
             "enum": [
@@ -26267,7 +26279,7 @@
           "custom_model_confirmed": {
             "type": "boolean",
             "default": false,
-            "description": "Explicit operator acknowledgement required when the upstream model is absent from a complete synchronized catalog."
+            "description": "Confirms only the default model for groups and direct accounts without overrides."
           }
         }
       },
@@ -26344,6 +26356,9 @@
           "upstream_models_by_account": {
             "$ref": "#/components/schemas/UpstreamModelsByAccount"
           },
+          "custom_model_confirmed_accounts": {
+            "$ref": "#/components/schemas/CustomModelConfirmedAccounts"
+          },
           "protocol": {
             "type": "string",
             "enum": [
@@ -26412,7 +26427,7 @@
           "custom_model_confirmed": {
             "type": "boolean",
             "default": false,
-            "description": "Explicit operator acknowledgement for a model absent from a complete synchronized catalog."
+            "description": "Confirms only the default model for groups and direct accounts without overrides."
           },
           "expected_updated_at": {
             "type": "integer",
@@ -26480,6 +26495,9 @@
           "upstream_models_by_account": {
             "$ref": "#/components/schemas/UpstreamModelsByAccount"
           },
+          "custom_model_confirmed_accounts": {
+            "$ref": "#/components/schemas/CustomModelConfirmedAccounts"
+          },
           "included_provider_group_ids": {
             "type": "array",
             "maxItems": 500,
@@ -26532,7 +26550,7 @@
           },
           "custom_model_confirmed": {
             "type": "boolean",
-            "description": "Explicit operator acknowledgement for a model absent from a complete synchronized catalog."
+            "description": "Confirms only the default model for groups and direct accounts without overrides."
           },
           "expected_updated_at": {
             "type": "integer",
@@ -26552,6 +26570,7 @@
           "route_id",
           "upstream_account_ids",
           "upstream_models_by_account",
+          "custom_model_confirmed_accounts",
           "included_provider_group_ids",
           "excluded_provider_group_ids",
           "route_group_ids",
@@ -26568,6 +26587,9 @@
           },
           "upstream_models_by_account": {
             "$ref": "#/components/schemas/UpstreamModelsByAccount"
+          },
+          "custom_model_confirmed_accounts": {
+            "$ref": "#/components/schemas/CustomModelConfirmedAccounts"
           },
           "upstream_account_ids": {
             "type": "array",
@@ -26771,6 +26793,7 @@
           "upstream_account_ids",
           "upstream_model",
           "upstream_models_by_account",
+          "custom_model_confirmed_accounts",
           "protocol",
           "priority",
           "enabled",
@@ -26822,6 +26845,9 @@
           },
           "upstream_models_by_account": {
             "$ref": "#/components/schemas/UpstreamModelsByAccount"
+          },
+          "custom_model_confirmed_accounts": {
+            "$ref": "#/components/schemas/CustomModelConfirmedAccounts"
           },
           "protocol": {
             "type": "string",

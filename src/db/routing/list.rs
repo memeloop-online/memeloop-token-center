@@ -12,7 +12,8 @@ const MAX_ROUTE_PAGE: usize = super::super::CONTROL_PAGE_LIMIT;
 // Keep this query static and use PostgreSQL-style placeholders: sqlx::Any does
 // not rewrite SQLite `?` placeholders for PostgreSQL. A fixed-size CTE keeps
 // association loading to one query without constructing backend-specific SQL.
-const ROUTE_ASSOCIATIONS_SQL: &str = r#"
+const ROUTE_ASSOCIATIONS_SQL: &str = route_sql!(
+    r#"
 WITH selected_routes(route_id) AS MATERIALIZED (
     VALUES
         ($1), ($2), ($3), ($4), ($5), ($6), ($7), ($8), ($9), ($10),
@@ -56,14 +57,15 @@ WHERE grant_edge.model_route_id IS NOT NULL
 UNION ALL
 SELECT 'candidate_upstream_account', candidate.model_route_id,
        candidate.upstream_account_id, CAST(NULL AS BIGINT), NULL
-FROM model_route_eligible_upstream_accounts candidate
+FROM "#,
+    r#" candidate
 JOIN selected_routes selected ON selected.route_id = candidate.model_route_id
 JOIN upstream_accounts account
   ON account.tenant_id = candidate.tenant_id
  AND account.id = candidate.upstream_account_id
  AND account.status = 'active'
 UNION ALL
-SELECT 'custom_model_confirmed', association.model_route_id,
+SELECT 'direct_custom', association.model_route_id,
        association.upstream_account_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_upstream_accounts association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
@@ -81,7 +83,8 @@ FROM routing_grant_relation_revisions revision
 JOIN selected_routes selected ON selected.route_id = revision.model_route_id
 WHERE revision.subject_kind = 'route'
 ORDER BY route_id, relation_kind, related_id
-"#;
+"#
+);
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct EnrichedModelRouteView {
@@ -97,6 +100,7 @@ pub(crate) struct EnrichedModelRouteView {
     pub candidate_upstream_account_ids: Vec<Uuid>,
     pub grant_revision: i64,
     pub custom_model_confirmed: bool,
+    pub custom_model_confirmed_accounts: Vec<Uuid>,
 }
 
 #[derive(Default)]
@@ -109,6 +113,7 @@ struct RouteAssociations {
     candidate_upstream_account_ids: BTreeSet<Uuid>,
     grant_revision: i64,
     custom_model_confirmed: bool,
+    direct_custom: BTreeSet<Uuid>,
 }
 
 impl Database {
@@ -184,6 +189,9 @@ impl Database {
                         .insert(parse_related_id(&row)?);
                 }
                 "custom_model_confirmed" => route.custom_model_confirmed = true,
+                "direct_custom" => {
+                    route.direct_custom.insert(parse_related_id(&row)?);
+                }
                 "grant_revision" => {
                     route.grant_revision = row.try_get("numeric_value")?;
                 }
@@ -202,7 +210,16 @@ impl Database {
                 association
                     .direct_models
                     .retain(|_, model| *model != route.upstream_model);
+                let mut custom_model_confirmed_accounts = Vec::new();
+                for id in association.direct_custom {
+                    if association.direct_models.contains_key(&id) {
+                        custom_model_confirmed_accounts.push(id);
+                    } else {
+                        association.custom_model_confirmed = true;
+                    }
+                }
                 Ok(EnrichedModelRouteView {
+                    custom_model_confirmed_accounts,
                     route,
                     route_id,
                     upstream_account_ids,

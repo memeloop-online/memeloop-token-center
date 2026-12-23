@@ -1101,6 +1101,7 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
             enabled: true,
             upstream_account_ids: fixture.accounts.clone(),
             upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: vec![],
             excluded_provider_group_ids: vec![],
             route_group_ids: vec![],
