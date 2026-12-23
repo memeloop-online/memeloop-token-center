@@ -145,6 +145,11 @@ pub(super) fn plan_proxy_route(
     let new_api = crate::provider::is_new_api_driver(&route.driver);
     let passthrough_responses = http_json || new_api;
     let responses_protocol = matches!(protocol, Protocol::OpenAiResponses);
+    let compact_input = if responses_protocol {
+        crate::api::new_api_transport::compact_input(request_json)
+    } else {
+        Default::default()
+    };
     let multi_agent_responses = responses_protocol && codex_multi_agent_v2_request;
     // Kimi still rewrites MultiAgent into Chat. http-json and New API keep
     // native Responses semantics; do not reuse the Kimi rewrite for them.
@@ -163,7 +168,7 @@ pub(super) fn plan_proxy_route(
         || (passthrough_responses && responses_via_chat_dialect.is_none()))
         && !responses_via_anthropic
         && !matches!(protocol, Protocol::OpenAiResponsesCompact)
-        && !crate::api::new_api_transport::has_compaction_trigger(request_json)
+        && !compact_input.trigger
         && !component_adapter;
     let request_bytes = crate::gateway_body::memory::json_encoded_length(request_json)?;
     let request_workspace = direct_http
@@ -209,9 +214,9 @@ pub(super) fn plan_proxy_route(
     let compact = prepare_compact_bridge(
         &route,
         protocol,
-        request_json,
+        &compact_input,
         passthrough_responses && responses_chat.is_none(),
-        state.providers.client_summary_instruction(&route.config),
+        state.providers.client_summary_instruction(),
         &mut forwarded_json,
     )?;
     let compact_v2_bridge = compact != CompactBridge::Off;
@@ -326,9 +331,7 @@ pub(super) fn plan_proxy_route(
         },
     );
     let wait_for_compaction = codex_plan.is_some()
-        && (matches!(protocol, Protocol::OpenAiResponsesCompact)
-            || (matches!(protocol, Protocol::OpenAiResponses)
-                && crate::api::new_api_transport::has_compaction_trigger(request_json)));
+        && (matches!(protocol, Protocol::OpenAiResponsesCompact) || compact_input.trigger);
     // The forwarded tree is final. Size it before dispatch revalidation so
     // neither reservation nor materialization counts JSON on a DB checkout.
     let forwarded_length = if Arc::ptr_eq(&forwarded_json, request_json) {
@@ -416,7 +419,7 @@ enum CompactBridge {
 fn prepare_compact_bridge(
     route: &ResolvedUpstream,
     protocol: Protocol,
-    request_json: &Value,
+    input: &crate::api::new_api_transport::CompactInput,
     passthrough_responses: bool,
     instruction: Option<&str>,
     forwarded_json: &mut Arc<Value>,
@@ -428,7 +431,7 @@ fn prepare_compact_bridge(
     });
     let bridge = if !passthrough_responses
         || !matches!(protocol, Protocol::OpenAiResponses)
-        || !crate::api::new_api_transport::has_compaction_trigger(request_json)
+        || !input.trigger
     {
         CompactBridge::Off
     } else if crate::provider::is_new_api_driver(&route.driver)
@@ -462,7 +465,7 @@ fn prepare_compact_bridge(
         }
         *forwarded_json = Arc::new(compact);
     }
-    if instruction.is_some() {
+    if input.checkpoint && instruction.is_some() {
         crate::api::new_api_transport::restore_checkpoints(forwarded_json)?;
     }
     Ok(bridge)
@@ -880,7 +883,7 @@ mod compact_bridge_tests {
     }
 
     #[test]
-    fn http_json_compaction_bridge_requires_account_opt_in() {
+    fn dedicated_compaction_takes_precedence_over_client_summaries() {
         let request = json!({
             "model": "public-model",
             "stream": true,
@@ -891,49 +894,57 @@ mod compact_bridge_tests {
             ]
         });
         let request = Arc::new(request);
-        for (driver, config, expected_bridge) in [
-            ("http-json", json!({}), false),
+        let summary = Some("Summarize this conversation.");
+        for (driver, config, instruction, expected) in [
+            ("http-json", json!({}), None, CompactBridge::Off),
+            ("http-json", json!({}), summary, CompactBridge::Summary),
             (
                 "http-json",
                 json!({"responses_compact_v2_bridge": false}),
-                false,
+                summary,
+                CompactBridge::Summary,
             ),
-            ("cbcnx", json!({}), false),
+            ("cbcnx", json!({}), summary, CompactBridge::Summary),
+            ("openai-codex", json!({}), summary, CompactBridge::Off),
             (
                 "http-json",
                 json!({"responses_compact_v2_bridge": true}),
-                true,
+                summary,
+                CompactBridge::Dedicated,
             ),
-            ("new-api", json!({}), true),
+            ("new-api", json!({}), summary, CompactBridge::Dedicated),
         ] {
             let route = route(driver, config);
             let mut forwarded = forward_native_request(&route, &request);
             let bridge = prepare_compact_bridge(
                 &route,
                 Protocol::OpenAiResponses,
-                &request,
+                &crate::api::new_api_transport::compact_input(&request),
                 true,
-                None,
+                instruction,
                 &mut forwarded,
             )
             .unwrap();
-            assert_eq!(
-                bridge == CompactBridge::Dedicated,
-                expected_bridge,
-                "{driver}"
-            );
+            assert_eq!(bridge, expected, "{driver}");
             assert_eq!(
                 upstream_path_for(Protocol::OpenAiResponses, bridge, false),
-                if expected_bridge {
+                if expected == CompactBridge::Dedicated {
                     "/v1/responses/compact"
                 } else {
                     "/v1/responses"
                 },
                 "{driver}"
             );
-            if expected_bridge {
+            if expected != CompactBridge::Off {
                 assert_eq!(forwarded["stream"], false);
-                assert_eq!(forwarded["input"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    forwarded["input"].as_array().unwrap().len(),
+                    if expected == CompactBridge::Summary {
+                        2
+                    } else {
+                        1
+                    }
+                );
                 assert!(forwarded.get("tools").is_none());
             } else {
                 let mut original = (*request).clone();
@@ -941,6 +952,27 @@ mod compact_bridge_tests {
                 assert_eq!(*forwarded, original, "{driver}: unchanged request body");
             }
         }
+    }
+
+    #[test]
+    fn client_summary_shares_ordinary_inputs_and_opaque_checkpoints() {
+        let route = route("http-json", json!({}));
+        let request = Arc::new(json!({"input":[
+            {"type":"compaction","encrypted_content":"opaque"},
+            {"role":"user","content":"continue"}
+        ]}));
+        let mut forwarded = request.clone();
+        let mode = prepare_compact_bridge(
+            &route,
+            Protocol::OpenAiResponses,
+            &crate::api::new_api_transport::compact_input(&request),
+            true,
+            Some("Summarize this conversation."),
+            &mut forwarded,
+        )
+        .unwrap();
+        assert_eq!(mode, CompactBridge::Off);
+        assert!(Arc::ptr_eq(&request, &forwarded));
     }
 
     #[test]
@@ -964,7 +996,7 @@ mod compact_bridge_tests {
             let mode = prepare_compact_bridge(
                 &route,
                 Protocol::OpenAiResponses,
-                &request,
+                &crate::api::new_api_transport::compact_input(&request),
                 true,
                 Some("Summarize this conversation."),
                 &mut forwarded,
@@ -1004,7 +1036,7 @@ mod compact_bridge_tests {
         let bridge = prepare_compact_bridge(
             &route,
             Protocol::OpenAiResponsesCompact,
-            &forwarded.clone(),
+            &Default::default(),
             true,
             None,
             &mut forwarded,

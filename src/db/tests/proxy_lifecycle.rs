@@ -1737,7 +1737,9 @@ async fn postgres_archive_queue_reconciles_child_stored_before_parent() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let database = Database::connect_with_max(&database_url, 8).await.unwrap();
+    // Parent reconciliation takes a database-wide stats lock, even for distinct tenants.
+    let isolated = crate::db::test_support::PostgresTestDatabase::create(&database_url).await;
+    let database = Database::connect_with_max(isolated.url(), 8).await.unwrap();
     database.migrate().await.unwrap();
     let unique = Uuid::now_v7();
     let pepper = b"outbox late parent reconciliation pepper";
@@ -1933,6 +1935,8 @@ async fn postgres_archive_queue_reconciles_child_stored_before_parent() {
     .unwrap();
     assert_eq!(projected_state.0, projected_state.1);
     assert_eq!((projected_state.2, projected_state.3), (0, 0));
+    database.close().await;
+    isolated.cleanup().await;
 }
 
 #[tokio::test]
