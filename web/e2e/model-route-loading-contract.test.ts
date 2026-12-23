@@ -65,6 +65,26 @@ test('ordinary route lists stay one page and focused navigation stops at its tar
   assert.equal(calls, 2);
 });
 
+test('incremental route consumers publish only the first page without rebuilding the catalog per page', async () => {
+  const snapshots: number[] = [];
+  let secondStarted!: () => void;
+  const waitingForSecond = new Promise<void>((resolve) => { secondStarted = resolve; });
+  let releaseSecond!: (routes: ModelRouteView[]) => void;
+  const secondPage = new Promise<ModelRouteView[]>((resolve) => { releaseSecond = resolve; });
+  let calls = 0;
+  const loading = loadModelRoutePages('tenant-a', new AbortController().signal, async () => {
+    calls += 1;
+    if (calls === 1) return page;
+    secondStarted();
+    return secondPage;
+  }, 'incomplete', { onFirstPage: (routes) => snapshots.push(routes.length) });
+  await waitingForSecond;
+  assert.deepEqual(snapshots, [100], 'the first page is available before the second request completes');
+  releaseSecond([oldRoute]);
+  assert.equal((await loading).length, 101);
+  assert.deepEqual(snapshots, [100], 'later pages are published once by the consumer after the complete read');
+});
+
 test('an explicitly complete route catalog can cross the former ten-thousand-row ceiling', async () => {
   let calls = 0;
   const result = await loadModelRoutePages('tenant-a', new AbortController().signal, async () => {

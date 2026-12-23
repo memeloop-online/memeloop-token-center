@@ -23,26 +23,39 @@ export function useGroups(kind: GroupKind, token: string, tenant: string) {
   const { t } = useI18n();
   const [groups, setGroups] = useState<GroupView[]>([]);
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [complete, setComplete] = useState(false);
   const loadSequence = useRef(0);
+  const loadAbort = useRef<AbortController | undefined>(undefined);
   const scope = useRef({ kind, token, tenant });
   scope.current = { kind, token, tenant };
   const load = async () => {
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
     const sequence = ++loadSequence.current;
     const loadScope = { kind, token, tenant };
-    if (!loadScope.token || !loadScope.tenant) { setGroups([]); return; }
+    if (!loadScope.token || !loadScope.tenant) {
+      setGroups([]); setError(''); setLoading(false); setComplete(false); return;
+    }
     const query = new URLSearchParams({ tenant_external_id: loadScope.tenant });
+    setLoading(true); setComplete(false);
     try {
-      const next = await api<GroupView[]>(`/internal/v1/${paths[loadScope.kind]}?${query}`, loadScope.token);
-      if (sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
-      setGroups(next); setError('');
+      const next = await api<GroupView[]>(`/internal/v1/${paths[loadScope.kind]}?${query}`, loadScope.token, { signal: controller.signal });
+      if (controller.signal.aborted || sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
+      setGroups(next); setError(''); setComplete(true);
     }
     catch (reason) {
-      if (sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
-      setGroups([]); setError(messageOf(reason, t('groups.loadFailed')));
+      if (controller.signal.aborted || sequence !== loadSequence.current || scope.current.kind !== loadScope.kind || scope.current.token !== loadScope.token || scope.current.tenant !== loadScope.tenant) return;
+      setGroups([]); setError(messageOf(reason, t('groups.loadFailed'))); setComplete(false);
     }
+    finally { if (sequence === loadSequence.current) setLoading(false); }
   };
-  useEffect(() => { loadSequence.current += 1; setGroups([]); setError(''); void load(); }, [kind, token, tenant]);
-  return { groups, error, load };
+  useEffect(() => {
+    loadSequence.current += 1; setGroups([]); setError(''); setLoading(false); setComplete(false); void load();
+    return () => loadAbort.current?.abort();
+  }, [kind, token, tenant]);
+  return { groups, error, loading, complete, load };
 }
 
 interface GroupManagerProps {
@@ -54,10 +67,12 @@ interface GroupManagerProps {
   accounts?: ComboboxOption[];
   routes?: ModelRouteView[];
   providerGroups?: GroupView[];
+  accountsComplete?: boolean;
+  routesComplete?: boolean;
   onChanged: () => Promise<void>;
 }
 
-export function GroupManager({ kind, token, tenant, groups, resources, accounts = resources, routes = [], providerGroups = [], onChanged }: GroupManagerProps) {
+export function GroupManager({ kind, token, tenant, groups, resources, accounts = resources, routes = [], providerGroups = [], accountsComplete = true, routesComplete = true, onChanged }: GroupManagerProps) {
   const { locale, t } = useI18n();
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, kind]);
   const [selectedId, setSelectedId] = useState('');
@@ -169,7 +184,7 @@ export function GroupManager({ kind, token, tenant, groups, resources, accounts 
             return () => { setSavedGroups(current => { const next = { ...current }; delete next[selected.id]; return next; }); setSelectedId(''); };
           }, t('groups.deleted', { name: selected.name }));
         }}>{t('common.remove')}</button></div>
-        {kind !== 'credential' && <GroupStrategyEditor key={`${token}\0${tenant}\0${kind}\0${selected.id}`} kind={kind} token={token} tenant={tenant} group={selected} accounts={strategyAccounts(selected, kind, accounts, routes, providerGroups)} onChanged={onChanged} onSaved={rememberSaved} />}
+        {kind !== 'credential' && <GroupStrategyEditor key={`${token}\0${tenant}\0${kind}\0${selected.id}`} kind={kind} token={token} tenant={tenant} group={selected} accounts={strategyAccounts(selected, kind, accounts, routes, providerGroups)} resourcesComplete={accountsComplete && (kind === 'provider' || routesComplete)} onChanged={onChanged} onSaved={rememberSaved} />}
       </div>}
     </div>}
   </article>;
