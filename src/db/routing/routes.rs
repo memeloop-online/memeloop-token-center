@@ -80,9 +80,10 @@ async fn edit_models(
     ids: &[Uuid],
     default: &str,
 ) -> Result<Overrides, AppError> {
-    if let Some(models) = submitted {
-        return normalize_models(models, confirmed.unwrap_or_default(), ids, default);
-    }
+    let (submitted, confirmed) = match (submitted, confirmed) {
+        (Some(names), Some(accounts)) => return normalize_models(names, accounts, ids, default),
+        partial => partial,
+    };
     let (_, mut models, _) = direct_models(
         sqlx::query(DIRECT_MODELS)
             .bind(tenant)
@@ -93,6 +94,14 @@ async fn edit_models(
     models
         .names
         .retain(|id, name| ids.contains(id) && name.as_str() != default.trim());
+    if let Some(names) = submitted {
+        let mut updated = normalize_models(names, Vec::new(), ids, default)?;
+        updated.confirmed = models.confirmed;
+        updated.confirmed.retain(|id| {
+            updated.names.contains_key(id) && updated.names.get(id) == models.names.get(id)
+        });
+        return Ok(updated);
+    }
     if let Some(confirmed) = confirmed {
         return normalize_models(models.names, confirmed, ids, default);
     }
@@ -462,6 +471,7 @@ impl Database {
         let route_group_names = bounded_group_names(input.route_group_names)?;
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
+        let uses_default = !included.is_empty() || upstream_ids.len() > models.names.len();
         let fingerprint = request_fingerprint(RouteCreateFingerprintInput {
             models: &models,
             tenant_id: &tenant_id,
@@ -470,7 +480,8 @@ impl Database {
             protocol: &input.protocol,
             priority: input.priority,
             enabled: input.enabled,
-            custom_model_confirmed: input.custom_model_confirmed,
+            custom_model_confirmed: input.custom_model_confirmed
+                && (idempotency_key.is_some() || uses_default),
             upstream_account_ids: &upstream_ids,
             included_provider_group_ids: &included,
             excluded_provider_group_ids: &excluded,
