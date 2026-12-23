@@ -112,7 +112,7 @@ fn degraded_router(role: RuntimeRole, code: &'static str, message: &str, root: P
     if role.serves_control() {
         app = app.route("/operator", get(operator_index));
     }
-    if role.serves_gateway() {
+    if role.serves_control() || role.serves_gateway() {
         app = app.route("/portal", get(index));
     }
     app
@@ -167,8 +167,10 @@ mod tests {
         std::fs::write(root.path().join("app.js"), "/* existing bundle */").unwrap();
         for (role, path) in [
             (RuntimeRole::Control, "/operator"),
+            (RuntimeRole::Control, "/portal"),
             (RuntimeRole::Gateway, "/portal"),
             (RuntimeRole::All, "/operator"),
+            (RuntimeRole::All, "/portal"),
         ] {
             let (app, startup) = router_at(role, root.path().to_owned());
             startup.failed(

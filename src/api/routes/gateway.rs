@@ -88,7 +88,5 @@ pub(in crate::api) fn gateway_router(state: AppState) -> Router<AppState> {
             std::sync::Arc::new(state),
             authenticate_gateway_before_body,
         ));
-    Router::new()
-        .route("/portal", get(portal_index))
-        .merge(authenticated)
+    Router::new().merge(authenticated)
 }

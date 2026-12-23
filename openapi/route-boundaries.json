@@ -80,8 +80,8 @@
     },
     {
       "name": "self-service-portal",
-      "source_role": "gateway",
-      "runtime_roles": ["gateway", "all"],
+      "source_role": "web",
+      "runtime_roles": ["gateway", "control", "all"],
       "exposure": "public-client",
       "authentication": "none for shell; subsequent API calls require a client credential",
       "in_openapi": true,

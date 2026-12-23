@@ -358,7 +358,6 @@ async fn gateway_and_control_roles_return_404_for_every_opposite_operation_famil
     }
 
     let gateway_operations = [
-        (Method::GET, "/portal"),
         (Method::GET, "/self/v1/key"),
         (Method::GET, "/self/v1/key/limits"),
         (Method::GET, "/self/v1/requests"),
@@ -385,6 +384,42 @@ async fn gateway_and_control_roles_return_404_for_every_opposite_operation_famil
             "control unexpectedly registered gateway operation {method} {path}"
         );
     }
+}
+
+#[tokio::test]
+async fn portal_shell_is_shared_by_control_gateway_and_all_but_not_worker() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let database_url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("portal-route.db").display()
+    );
+    let state = AppState::initialize(Config::for_test(database_url))
+        .await
+        .expect("application state");
+
+    for role in [RuntimeRole::Gateway, RuntimeRole::Control, RuntimeRole::All] {
+        let response = get(
+            &api::router_for_role(state.clone(), role),
+            "/portal?view=sessions",
+        )
+        .await;
+        assert!(
+            matches!(
+                response.status(),
+                StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+            ),
+            "{role:?} must expose the portal shell"
+        );
+    }
+    assert_eq!(
+        get(
+            &api::router_for_role(state, RuntimeRole::Worker),
+            "/portal?view=sessions"
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
