@@ -96,14 +96,27 @@ pub(super) async fn readiness(State(state): State<AppState>) -> Response {
 }
 
 pub(super) async fn readiness_snapshot(state: AppState) -> (StatusCode, Value) {
-    let database = state.db.clone();
+    let observation = state.observation_db.clone();
+    let serve = state.db.clone();
     let archive = state.archive.clone();
     let (database_ready, archive_ready) = state
         .metrics
         .readiness(move || async move {
             let progress = crate::db::DatabaseReadinessProgress::new();
+            // Both pools target the same database. Prefer observation, including
+            // cold starts. If history reads occupy it, use an idle serve slot.
+            // These are hints only: run one complete check, never retry failures.
+            let pool = progress.snapshot(&observation);
+            let database = if pool.pool_size > 0
+                && pool.pool_idle == 0
+                && progress.snapshot(&serve).pool_idle > 0
+            {
+                &serve
+            } else {
+                observation.as_ref()
+            };
             let ((database, snapshot), archive) = tokio::join!(
-                check_database_readiness(&database, &progress),
+                check_database_readiness(database, &progress),
                 tokio::time::timeout(
                     archive.readiness_deadline() + Duration::from_secs(1),
                     archive.readiness_check()
@@ -445,6 +458,47 @@ mod tests {
             body["checks"]["database_schema"]["missing_migration_count"],
             6
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_uses_the_other_pool_when_one_is_occupied() {
+        use crate::db::{Database, DatabaseReadinessProgress, DatabaseReadinessStage};
+
+        for busy_serve in [true, false] {
+            let (mut state, directory) = crate::api::tests::test_state().await;
+            // Model PostgreSQL's separate pools against one file-backed database.
+            let url = format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("probe.db").display()
+            );
+            let busy = Database::connect_with_max(&url, 1).await.unwrap();
+            busy.migrate().await.unwrap();
+            let progress = DatabaseReadinessProgress::new();
+            let held = busy
+                .acquire_readiness_connection(&progress, DatabaseReadinessStage::Ping)
+                .await
+                .unwrap();
+            let free = Database::connect_with_max(&url, 1).await.unwrap();
+            free.readiness_check_detailed().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while progress.snapshot(&free).pool_idle == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let (serve, observation) = if busy_serve {
+                (busy, free)
+            } else {
+                (free, busy)
+            };
+            state.db = serve;
+            state.observation_db = observation.into();
+            let (status, body) = readiness_snapshot(state).await;
+            assert_eq!(status, StatusCode::OK, "busy_serve={busy_serve}: {body}");
+            assert_eq!(body["checks"]["database_schema"]["status"], "ok");
+            drop(held);
+        }
     }
 
     #[tokio::test]
