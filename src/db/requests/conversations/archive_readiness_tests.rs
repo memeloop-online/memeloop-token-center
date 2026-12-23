@@ -1590,7 +1590,10 @@ async fn sqlite_busy_archive_yields_only_its_own_unfinished_claim() {
     writer.rollback().await.unwrap();
 
     let start = unix_millis();
-    db.defer_transient_archive_failure(owner, id, &error)
+    fixture
+        .state
+        .persistence_db
+        .defer_transient_archive_failure(db, owner, id, &error)
         .await
         .unwrap();
     assert_short_archive_retry(&fixture, owner, &error, start).await;
@@ -1610,11 +1613,17 @@ async fn assert_short_archive_retry(fixture: &Fixture, owner: Uuid, error: &AppE
     .unwrap();
     assert!((start + 1000..=unix_millis() + 2000).contains(&until));
     let replacement = fixture.claim().await;
-    db.defer_transient_archive_failure(owner, id, error)
+    fixture
+        .state
+        .persistence_db
+        .defer_transient_archive_failure(db, owner, id, error)
         .await
         .unwrap();
     fixture.assert_completed_by(replacement, true).await;
-    db.defer_transient_archive_failure(replacement, id, error)
+    fixture
+        .state
+        .persistence_db
+        .defer_transient_archive_failure(db, replacement, id, error)
         .await
         .unwrap();
     let completed: i64 = sqlx::query_scalar(
@@ -1640,7 +1649,10 @@ async fn transient_archive_read_contract(url: String) {
         path: "test".into(),
         source: Box::new(std::io::Error::other("denied")),
     });
-    db.defer_transient_archive_failure(owner, id, &denied)
+    fixture
+        .state
+        .persistence_db
+        .defer_transient_archive_failure(db, owner, id, &denied)
         .await
         .unwrap();
     let start = unix_millis();
@@ -1668,6 +1680,7 @@ async fn postgres_transient_object_read_yields_unfinished_archive() {
 }
 
 async fn archive_pool_exhaustion_contract(url: String) {
+    use futures_util::FutureExt;
     use std::time::Duration;
 
     let fixture =
@@ -1697,6 +1710,37 @@ async fn archive_pool_exhaustion_contract(url: String) {
         _ = gate.wait() => {}
     }
     let held = worker.db.pool.acquire().await.unwrap();
+    let auxiliary = &worker.persistence_db;
+    let mut held_aux = Vec::new();
+    for _ in 0..auxiliary.pool.options().get_max_connections() {
+        held_aux.push(auxiliary.pool.acquire().await.unwrap());
+    }
+    let exhausted = AppError::from(sqlx::Error::PoolTimedOut);
+    // A shared pool must be refused even when it has available slots.
+    for (pool, foreground) in [
+        (auxiliary, &worker.db),
+        (&fixture.state.db, &fixture.state.db),
+    ] {
+        let failure = pool
+            .defer_transient_archive_failure(foreground, owner, id, &exhausted)
+            .now_or_never()
+            .expect("a saturated or shared pool must not queue a handoff");
+        assert!(failure.is_err());
+    }
+    let retained: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_projection_outbox WHERE request_id=$1
+         AND projected_at IS NULL AND terminal_lease_owner=$2 AND terminal_lease_expires_at>$3",
+    )
+    .bind(id.to_string())
+    .bind(owner.to_string())
+    .bind(unix_millis())
+    .fetch_one(&fixture.state.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, 1);
+    for connection in held_aux {
+        connection.finish();
+    }
     let start = unix_millis();
     let error = tokio::time::timeout(Duration::from_secs(5), async {
         let (_, result) = tokio::join!(gate.wait(), attempt);

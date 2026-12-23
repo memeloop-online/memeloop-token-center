@@ -229,6 +229,12 @@ impl RequestPool {
         SqlxPool::connect(url).await.map(Self::from)
     }
 
+    pub(super) fn try_acquire(&self) -> Option<RequestConnection> {
+        self.inner.try_acquire().map(|connection| {
+            RequestConnection::new(connection, self.backend, self.diagnostics.clone())
+        })
+    }
+
     pub(crate) async fn acquire(&self) -> Result<RequestConnection, sqlx::Error> {
         self.diagnostics.waiters.fetch_add(1, Ordering::Relaxed);
         let _waiting = AcquisitionGuard(&self.diagnostics.waiters);

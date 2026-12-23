@@ -1664,7 +1664,7 @@ pub async fn archive_session_body(
     if let Err(error) = &result
         && let Err(retry_error) = state
             .persistence_db
-            .defer_transient_archive_failure(lease_owner, request_id, error)
+            .defer_transient_archive_failure(&state.db, lease_owner, request_id, error)
             .await
     {
         tracing::warn!(%request_id, %retry_error, "conversation archive retry scheduling failed");
