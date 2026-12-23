@@ -366,6 +366,7 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     for (const key of ['default', 'runtimeAll', 'observed']) {
       for (const deployment of parseAllDocuments(output[key]!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment')) {
         const role = deployment.spec.template.metadata.labels['app.kubernetes.io/component'];
+        assert.ok(role);
         assert.deepEqual(deployment.spec.strategy?.rollingUpdate, ['gateway', 'control', 'all'].includes(role) ? { maxUnavailable: 0, maxSurge: 1 } : undefined, `${key}/${role}: rolling update availability`);
       }
     }
