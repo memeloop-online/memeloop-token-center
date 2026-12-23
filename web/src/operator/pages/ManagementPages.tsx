@@ -26,7 +26,7 @@ import type {
 } from '../../types';
 import { GroupManager, useGroups } from '../GroupManager';
 import { TransportProxyGroups } from '../TransportProxyGroupManager';
-import { RouteFields, emptyRouteDraft, routeRequest, type RouteDraft } from '../RelayModelEditor';
+import { RouteFields, emptyRouteDraft, explicitModels, routeRequest, type RouteDraft } from '../RelayModelEditor';
 import { ResourceListStatusEmpty, ResourceListStatusFilterControl, useResourceListStatusFilter } from '../ResourceListStatusFilter';
 import { UpstreamNotes } from '../UpstreamNotes';
 import { ProviderModelCatalog } from '../ProviderModelCatalog';
@@ -1348,6 +1348,8 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       route_group_names: [],
       granted_credential_ids: route.granted_credential_ids ?? [],
       custom_model_confirmed: route.custom_model_confirmed ?? false,
+      custom_model_confirmed_accounts: accountIds.filter(id =>
+        route.upstream_models_by_account?.[id]?.trim() && route.custom_model_confirmed_accounts?.includes(id)),
     });
     setMessage(''); setError('');
   };

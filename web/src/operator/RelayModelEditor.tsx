@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { apiRead } from '../api';
 import { Button, DetailTooltip, FormSection, Input, Select } from '../design-system';
 import { formatNumber } from '../format';
@@ -22,9 +22,11 @@ export interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstr
   route_group_names: string[];
   granted_credential_ids: string[];
   custom_model_confirmed: boolean;
+  custom_model_confirmed_accounts: string[];
 }
 export const emptyRouteDraft: RouteDraft = {
   upstream_models_by_account: {},
+  custom_model_confirmed_accounts: [],
   public_model: '', upstream_account_id: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0,
   included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [], route_group_names: [], granted_credential_ids: [], custom_model_confirmed: false,
 };
@@ -107,7 +109,7 @@ function ExactCredentialCombobox({ token, tenant, credentials, value, onChange, 
   return <MultiCombobox label={t('routes.exactCredentials')} options={credentialOptions} value={selections(value, credentialOptions)} onChange={(selected) => { onSelectionLabels?.(Object.fromEntries(selected.filter(item => credentialOptions.some(option => option.value === item.value)).map(item => [item.value, item.label]))); onChange(selected.map((item) => item.value)); }} placeholder={t('routes.searchCredentials')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.exactCredentialsHint')} onQueryChange={searchCredential} loading={search.loading} loadingText={t('routes.credentialSearchLoading')} error={search.error} retryLabel={t('common.retry')} onRetry={() => searchCredential(search.query)} />;
 }
 
-function explicitModels(ids: string[], models: Record<string, string> = {}) {
+export function explicitModels(ids: string[], models: Record<string, string> = {}) {
   const selected = new Set(ids);
   return Object.fromEntries(Object.entries(models).filter(([id]) => selected.has(id)));
 }
@@ -120,7 +122,9 @@ export function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
       .filter(([, name]) => name.trim() && name.trim() !== upstream_model)
       .map(([id, name]) => [id, name.trim()]),
   );
-  return { ...request, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed };
+  const confirmed = new Set(draft.custom_model_confirmed_accounts);
+  return { ...request, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed,
+    custom_model_confirmed_accounts: Object.keys(upstream_models_by_account).filter(id => confirmed.has(id)) };
 }
 
 export function RouteFields({ token, tenant, draft, existingSelection, upstreams, providers, providerGroups, routeGroups, credentials, onChange, onCatalogValidity }: {
@@ -133,7 +137,7 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
   providerGroups: GroupView[];
   routeGroups: GroupView[];
   credentials: KeyView[];
-  onChange: (draft: RouteDraft) => void;
+  onChange: Dispatch<SetStateAction<RouteDraft>>;
   onCatalogValidity: (valid: boolean, allowCustom: boolean) => void;
 }) {
   const { locale, t } = useI18n();
@@ -156,14 +160,26 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
   const selectedManagedProtocol = inferManagedRouteProtocol(draft.protocol);
   const protocolCompatible = selectedManagedProtocol !== undefined && supportedByAll.includes(selectedManagedProtocol);
   const models = draft.upstream_models_by_account;
-  const defaultIds = candidateIds.filter(id => !models[id]?.trim());
+  const [editingId, setEditingId] = useState<string>();
+  const isOverride = (id: string) => Boolean(models[id]?.trim() && models[id].trim() !== draft.upstream_model.trim());
+  const defaultIds = candidateIds.filter(id => !isOverride(id));
   const splitCatalog = defaultIds.length !== candidateIds.length;
-  const [checks, setChecks] = useState<Record<string, { valid: boolean; allowCustom: boolean }>>({});
-  const report = (id: string) => (valid: boolean, allowCustom: boolean) =>
-    setChecks(previous => ({ ...previous, [id]: { valid, allowCustom } }));
-  const activeChecks = candidateIds.map(id => checks[models[id]?.trim() ? id : '']);
-  const valid = protocolCompatible && candidateIds.length > 0 && activeChecks.every(check => check?.valid);
-  const allowCustom = activeChecks.some(check => check?.allowCustom);
+  // Changing an override repartitions the default catalog without changing
+  // the chosen default. Never seed that picker from an account's consent.
+  const [defaultRevision, setDefaultRevision] = useState(0);
+  const [defaultCheck, setDefaultCheck] = useState({ valid: existingSelection, allowCustom: draft.custom_model_confirmed });
+  const [accountValid, setAccountValid] = useState(true);
+  const reportAccount = (id: string, valid: boolean, confirmed: boolean) => {
+    setAccountValid(valid);
+    onChange(previous => {
+      const ids = previous.custom_model_confirmed_accounts;
+      if (!previous.upstream_models_by_account[id]?.trim() || ids.includes(id) === confirmed) return previous;
+      return { ...previous, custom_model_confirmed_accounts: confirmed ? [...ids, id] : ids.filter(value => value !== id) };
+    });
+  };
+  const valid = protocolCompatible && candidateIds.length > 0 && (!defaultIds.length || defaultCheck.valid)
+    && (!editingId || !isOverride(editingId) || accountValid);
+  const allowCustom = defaultIds.length ? defaultCheck.allowCustom : draft.custom_model_confirmed;
   const notifyValidity = useRef(onCatalogValidity);
   useLayoutEffect(() => { notifyValidity.current = onCatalogValidity; }, [onCatalogValidity]);
   useLayoutEffect(() => { notifyValidity.current(valid, allowCustom); }, [valid, allowCustom]);
@@ -172,7 +188,7 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
     public_model: !draft.public_model.trim() || draft.public_model === draft.upstream_model ? upstream_model : draft.public_model,
     custom_model_confirmed: false,
   });
-  const pickerProps = { token, tenant, upstreams, providers, protocol: draft.protocol, customModelConfirmed: draft.custom_model_confirmed };
+  const pickerProps = { token, tenant, upstreams, providers, protocol: draft.protocol };
   const defaultLabel = t('routes.defaultModel');
   const singleProtocol = candidateIds.length > 0
     ? knownProtocols.filter((protocol) => candidateProtocolSets.every((values) => values && values.length > 0 && values.includes(protocol)))
@@ -197,7 +213,9 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
     <MultiCombobox label={t('routes.explicitUpstreams')} options={upstreamOptions} value={selections(draft.upstream_account_ids, upstreamOptions)} onChange={(selected) => {
       const upstream_account_ids = selected.map((item) => item.value);
       const upstream_account_id = upstream_account_ids[0] ?? '';
-      onChange({ ...draft, upstream_account_id, upstream_account_ids, upstream_models_by_account: explicitModels(upstream_account_ids, models) });
+      if (editingId && !upstream_account_ids.includes(editingId)) setEditingId(undefined);
+      onChange({ ...draft, upstream_account_id, upstream_account_ids, upstream_models_by_account: explicitModels(upstream_account_ids, models),
+        custom_model_confirmed_accounts: draft.custom_model_confirmed_accounts.filter(id => upstream_account_ids.includes(id)) });
     }} placeholder={t('routes.searchUpstreams')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.explicitUpstreamsHint')} />
     <AdvancedFormSection action title={journey.candidates} description={journey.candidatesHint}>
     <div className="route-group-grid">
@@ -210,35 +228,49 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
     {splitCatalog && !defaultIds.length
       ? <label>{defaultLabel}<Input required value={draft.upstream_model} onChange={(_, data) => changeDefault(data.value)} /></label>
       : <div role="group" aria-label={defaultLabel}>
-        <UpstreamModelCombobox {...pickerProps} existingSelection={existingSelection}
+        <UpstreamModelCombobox key={defaultRevision} {...pickerProps}
+          existingSelection={defaultRevision === 0 ? existingSelection : defaultCheck.valid || draft.custom_model_confirmed}
+          customModelConfirmed={draft.custom_model_confirmed}
           accountIds={splitCatalog ? defaultIds : draft.upstream_account_ids}
           includedProviderGroupIds={splitCatalog ? [] : draft.included_provider_group_ids}
           excludedProviderGroupIds={splitCatalog ? [] : draft.excluded_provider_group_ids}
           syncAccountIds={defaultIds} value={draft.upstream_model} onChange={changeDefault}
           onProtocolInferred={(protocol) => { const inferredProtocol = inferManagedRouteProtocol(protocol); if (inferredProtocol && draft.protocol !== inferredProtocol) onChange({ ...draft, protocol: inferredProtocol }); }}
-          onValidityChange={report('')} />
+          onValidityChange={(valid, allowCustom) => setDefaultCheck({ valid, allowCustom })} />
       </div>}
     {draft.upstream_account_ids.length > 0 && <div className="route-group-grid">
       <small className="field-hint">{t('routes.accountMappingHint')}</small>
       {selections(draft.upstream_account_ids, upstreamOptions).map(({ value: id, label }) => {
-        const editingModel = models[id] !== undefined;
+        const editingModel = editingId === id;
+        const confirmed = draft.custom_model_confirmed_accounts.includes(id);
         const update = (name?: string) => {
           const next = { ...models };
-          if (name === undefined) delete next[id];
+          if (!name) delete next[id];
           else next[id] = name;
-          onChange({ ...draft, upstream_models_by_account: next });
+          const override = Boolean(name?.trim() && name.trim() !== draft.upstream_model.trim());
+          const repartition = candidateIds.includes(id) && override !== isOverride(id);
+          if (repartition) setDefaultRevision(revision => revision + 1);
+          onChange({ ...draft, upstream_models_by_account: next,
+            custom_model_confirmed: repartition ? allowCustom : draft.custom_model_confirmed,
+            custom_model_confirmed_accounts: name?.trim() ? draft.custom_model_confirmed_accounts
+              : draft.custom_model_confirmed_accounts.filter(value => value !== id) });
         };
         return <div key={id} role="group" aria-label={label}>
           <div className="route-protocol-heading">
             <strong>{label}</strong>
-            <Button type="button" appearance="subtle" onClick={() => update(editingModel ? undefined : '')}>
-              {t(editingModel ? 'routes.useDefault' : 'routes.setModel')}
+            {!editingModel && isOverride(id) && <span>{models[id]}</span>}
+            <Button type="button" appearance="subtle" aria-expanded={editingModel} onClick={() => setEditingId(editingModel ? undefined : id)}>
+              {t(editingModel ? 'common.close' : 'routes.setModel')}
             </Button>
+            {models[id] && <Button type="button" appearance="subtle" onClick={() => {
+              update();
+              if (editingModel) setEditingId(undefined);
+            }}>{t('routes.useDefault')}</Button>}
           </div>
           {editingModel && <UpstreamModelCombobox {...pickerProps} accountIds={[id]} syncAccountIds={[id]}
-            includedProviderGroupIds={[]} excludedProviderGroupIds={[]} value={models[id]}
-            existingSelection={existingSelection && Boolean(models[id])}
-            onChange={update} onValidityChange={report(id)} />}
+            includedProviderGroupIds={[]} excludedProviderGroupIds={[]} value={models[id] ?? ''}
+            existingSelection={Boolean(models[id]?.trim())} customModelConfirmed={confirmed}
+            onChange={update} onValidityChange={(valid, custom) => reportAccount(id, valid, custom)} />}
         </div>;
       })}
     </div>}

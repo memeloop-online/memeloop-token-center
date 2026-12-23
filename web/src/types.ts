@@ -735,6 +735,7 @@ export interface ModelRouteView {
   route_group_ids?: string[];
   granted_credential_ids?: string[];
   custom_model_confirmed?: boolean;
+  custom_model_confirmed_accounts?: string[];
   upstream_model: string;
   protocol: string;
   priority: number;

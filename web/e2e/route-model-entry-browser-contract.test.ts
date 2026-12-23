@@ -5,7 +5,7 @@ import test from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 
-declare global { interface Window { routeScopePayloads: Array<Record<string, unknown>> } }
+declare global { interface Window { routeScopePayloads: Array<Record<string, unknown>>; routeCatalogQueries: string[] } }
 
 test('real route forms submit explicit model intent, preserve edit policies and surface server eligibility errors', { timeout: 90_000 }, async () => {
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -94,6 +94,52 @@ test('real route forms submit explicit model intent, preserve edit policies and 
     assert.equal(await groupSave.isDisabled(), true, 'excluding every candidate still prevents submission');
     assert.equal(await grouped.evaluate(() => window.routeScopePayloads.length), 1);
     await grouped.close();
+
+    for (const defaultConfirmed of [false, true]) {
+      const page = await open(`existing=1&mapped=1&catalog=failed&confirmed=${defaultConfirmed}${defaultConfirmed ? '' : '&teamConfirmed=1'}`, 'en', 1440);
+      const edit = page.getByRole('row').filter({ hasText: 'saved-route' }).getByRole('button', { name: 'Edit', exact: true });
+      const editor = page.getByRole('region', { name: 'Edit saved-route', exact: true });
+      const team = editor.getByRole('group', { name: '团队账号', exact: true });
+      const save = editor.getByRole('button', { name: 'Save', exact: true });
+      await edit.click();
+      await editor.locator('.catalog-status').getByRole('button', { name: 'Retry' }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.routeCatalogQueries), ['personal']);
+      assert.equal(await team.getByRole('combobox').count(), 0);
+      await team.getByText('team-model', { exact: true }).waitFor();
+      await save.click();
+      const first = await payload(page);
+      assert.equal(first.custom_model_confirmed, defaultConfirmed);
+      assert.deepEqual(first.custom_model_confirmed_accounts, defaultConfirmed ? [] : ['team']);
+      assert.deepEqual(first.upstream_models_by_account, { team: 'team-model' });
+
+      await editor.waitFor({ state: 'hidden' });
+      await edit.click();
+      await team.getByRole('button', { name: 'Set model' }).click();
+      const model = team.getByRole('combobox');
+      assert.equal(await model.inputValue(), 'team-model');
+      await model.fill('team-custom');
+      await model.press('Escape');
+      await page.waitForFunction(() => window.routeCatalogQueries.includes('team'));
+      await team.getByRole('button', { name: 'Close' }).click();
+      await save.click();
+      await page.waitForFunction(() => window.routeScopePayloads.length === 2);
+      const second = await page.evaluate(() => window.routeScopePayloads[1]);
+      assert.equal(second.custom_model_confirmed, defaultConfirmed);
+      assert.deepEqual(second.custom_model_confirmed_accounts, ['team']);
+      assert.deepEqual(second.upstream_models_by_account, { team: 'team-custom' });
+      assert.equal(second.expected_updated_at, 43);
+      await editor.waitFor({ state: 'hidden' });
+      await edit.click();
+      await team.getByText('team-custom', { exact: true }).waitFor();
+      await team.getByRole('button', { name: 'Use default' }).click();
+      await save.click();
+      await page.waitForFunction(() => window.routeScopePayloads.length === 3);
+      const reset = await page.evaluate(() => window.routeScopePayloads[2]);
+      assert.equal(reset.custom_model_confirmed, defaultConfirmed);
+      assert.deepEqual(reset.custom_model_confirmed_accounts, []);
+      assert.deepEqual(reset.upstream_models_by_account, {});
+      await page.close();
+    }
 
     for (const confirmed of [false, true]) {
       const page = await open(`existing=1&catalog=failed&confirmed=${confirmed}&driver=openai-codex`, 'en', 1440);
