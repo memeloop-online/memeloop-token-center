@@ -952,7 +952,8 @@ impl Database {
         tenant_id: Uuid,
     ) -> Result<Vec<GrantedModelCapabilitySource>, AppError> {
         let rows = sqlx::query(
-            route_sql!("SELECT DISTINCT r.public_model, candidate.upstream_model, r.protocol, account.driver, account.config_json
+            route_sql!("SELECT DISTINCT r.public_model, candidate.upstream_model, r.protocol, account.driver, account.config_json,
+                    COALESCE(r.context_window, CASE WHEN model.context_window > 0 THEN model.context_window END) AS context_window
              FROM model_routes r
              JOIN ", " candidate
                ON candidate.tenant_id = r.tenant_id AND candidate.model_route_id = r.id
@@ -964,6 +965,14 @@ impl Database {
               AND credential.generation = account.credential_generation
               AND credential.revoked_at IS NULL
               AND (credential.expires_at IS NULL OR credential.expires_at > $3)
+             LEFT JOIN upstream_model_catalog_state state
+               ON state.upstream_account_id = account.id AND state.credential_generation = account.credential_generation
+             LEFT JOIN upstream_model_catalog_snapshots snapshot
+               ON snapshot.id = state.current_snapshot_id AND snapshot.upstream_account_id = account.id
+              AND snapshot.credential_generation = account.credential_generation
+             LEFT JOIN upstream_models model
+               ON model.snapshot_id = snapshot.id AND model.upstream_account_id = account.id
+              AND model.model_id = candidate.upstream_model AND model.protocol = r.protocol
              WHERE r.tenant_id = $1 AND r.enabled = 1 AND r.archived_at IS NULL
                AND (
                  EXISTS (SELECT 1 FROM routing_grants g WHERE g.tenant_id = r.tenant_id AND g.key_id = $2 AND g.model_route_id = r.id)
@@ -991,6 +1000,7 @@ impl Database {
         rows.into_iter()
             .map(|row| {
                 Ok(GrantedModelCapabilitySource {
+                    context_window: row.try_get("context_window")?,
                     public_model: row.try_get("public_model")?,
                     upstream_model: row.try_get("upstream_model")?,
                     protocol: row.try_get("protocol")?,

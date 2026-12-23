@@ -955,6 +955,7 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
         ),
     },
     HISTORICAL_STAGING_RETIREMENT,
+    MODEL_ROUTE_CONTEXT_WINDOW,
 ];
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
@@ -967,6 +968,12 @@ const HISTORICAL_STAGING_RETIREMENT: Migration = Migration {
     version: 176,
     name: "historical_staging_retirement",
     sql: include_str!("../../../migrations/common/0176_historical_staging_retirement.sql"),
+};
+
+const MODEL_ROUTE_CONTEXT_WINDOW: Migration = Migration {
+    version: 177,
+    name: "model_route_context_window",
+    sql: include_str!("../../../migrations/common/0177_model_route_context_window.sql"),
 };
 
 pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
@@ -1868,6 +1875,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
         ),
     },
     HISTORICAL_STAGING_RETIREMENT,
+    MODEL_ROUTE_CONTEXT_WINDOW,
 ];
 
 pub(super) use online174::{
@@ -2234,7 +2242,7 @@ impl Database {
                 index.ensure(&mut connection).await?;
             }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
-                generation: 176,
+                generation: 177,
             })?;
         }
         Ok(())
@@ -2557,6 +2565,10 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 
 #[cfg(test)]
 async fn remove_post172_fixture_schema(database: &Database) {
+    sqlx::query("ALTER TABLE model_routes DROP COLUMN context_window")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     // Restore the real pre173 catalog before replaying its ledger in isolated fixtures.
     sqlx::query("ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement")
         .execute(&database.pool)

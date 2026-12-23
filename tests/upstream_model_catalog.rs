@@ -1235,6 +1235,7 @@ async fn aggregate_uses_only_provider_groups_and_exclusion_wins() {
     let (selected, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: "aggregate-tenant".into(),
             public_model: "hidden-selected".into(),
             upstream_model: "hidden-selected".into(),
@@ -2000,6 +2001,7 @@ async fn postgres_route_then_catalog_keeps_missing_custom_bound_unknown() {
     let route_task = tokio::spawn(async move {
         route_database
             .create_routed_model_route(CreateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: route_tenant,
                 public_model: format!("public-{route_model}"),
                 upstream_model: route_model,
@@ -2325,6 +2327,7 @@ async fn postgres_catalog_then_route_keeps_missing_custom_bound_unknown() {
     let route_task = tokio::spawn(async move {
         route_database
             .create_routed_model_route(CreateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: route_tenant,
                 public_model: format!("public-{route_model}"),
                 upstream_model: route_model,

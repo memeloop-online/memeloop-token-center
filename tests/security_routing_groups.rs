@@ -154,6 +154,7 @@ async fn catalog_route(
     state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: tenant.to_owned(),
             public_model: public_model.to_owned(),
             upstream_model: upstream_model.to_owned(),
@@ -529,6 +530,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
     let (route, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: "routing-a".to_owned(),
             public_model: "secure-route-model".to_owned(),
             upstream_model: "secure-upstream-model".to_owned(),
@@ -550,6 +552,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
     let (generation_route, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: "routing-a".to_owned(),
             public_model: "secure-generation-model".to_owned(),
             upstream_model: "not-in-account-catalog".to_owned(),
@@ -596,6 +599,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
     let (bridge_fallback_route, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: "routing-a".to_owned(),
             public_model: "secure-bridge-fallback-model".to_owned(),
             upstream_model: "secure-upstream-model".to_owned(),
@@ -1318,6 +1322,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
         state
             .db
             .create_routed_model_route(CreateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: "routing-b".to_owned(),
                 public_model: "cross-provider-group".to_owned(),
                 upstream_model: "cross-provider-group".to_owned(),

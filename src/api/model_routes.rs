@@ -36,6 +36,7 @@ pub(super) struct CreateModelRouteRequest {
     protocol: String,
     #[serde(default)]
     priority: i64,
+    context_window: Option<i64>,
     #[serde(default = "default_enabled")]
     enabled: bool,
     #[serde(default)]
@@ -79,6 +80,7 @@ pub(super) async fn create_model_route(
         upstream_model: body.upstream_model,
         protocol: body.protocol,
         priority: body.priority,
+        context_window: body.context_window,
         enabled: body.enabled,
         upstream_account_ids,
         included_provider_group_ids: body.included_provider_group_ids,
@@ -263,6 +265,7 @@ pub(super) struct UpdateModelRouteRequest {
     upstream_model: String,
     protocol: String,
     priority: i64,
+    context_window: Option<i64>,
     #[serde(default)]
     included_provider_group_ids: Vec<Uuid>,
     #[serde(default)]
@@ -328,6 +331,7 @@ pub(super) async fn update_model_route(
                 upstream_model: body.upstream_model,
                 protocol: body.protocol,
                 priority: body.priority,
+                context_window: body.context_window,
                 upstream_account_ids,
                 included_provider_group_ids: body.included_provider_group_ids,
                 excluded_provider_group_ids: body.excluded_provider_group_ids,

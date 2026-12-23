@@ -2623,6 +2623,7 @@ async fn upstream_deletion_readiness_keeps_multi_candidate_routes_and_history_vi
     let (route, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: "deletion-readiness".into(),
             public_model: "deletion-ready-model".into(),
             upstream_model: "provider-model".into(),
@@ -3388,6 +3389,7 @@ async fn kimi_name_only_edit_preserves_expired_and_disconnected_account_state_wi
         let (route, _) = state
             .db
             .create_routed_model_route(CreateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: "kimi-rename".into(),
                 public_model: "rename-public".into(),
                 upstream_model: "rename-upstream".into(),

@@ -442,6 +442,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
         "upstream_model": "upstream-a-v2",
         "protocol": "openai",
         "priority": 10,
+        "context_window": 98304,
         "custom_model_confirmed": true,
         "expected_updated_at": route.updated_at,
         "expected_grant_revision": grant_revision
@@ -456,6 +457,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let updated = route_from(value);
+    assert_eq!(updated.context_window, Some(98_304));
     assert!(updated.updated_at > route.updated_at);
 
     let (status, replay) = json_request(
@@ -503,6 +505,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let disabled = route_from(value);
+    assert_eq!(disabled.context_window, Some(98_304));
 
     let (status, _) = json_request(
         &state,
@@ -536,8 +539,20 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
         "upstream_model": "global-managed-upstream",
         "protocol": "openai",
         "priority": 12,
+        "context_window": 65536,
         "custom_model_confirmed": true
     });
+    let mut invalid = global_create.clone();
+    invalid["context_window"] = json!(0);
+    let (status, _) = json_request(
+        &state,
+        "POST",
+        "/internal/v1/model-routes",
+        &state.config.service_token,
+        Some(invalid),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, value) = json_request(
         &state,
         "POST",
@@ -548,6 +563,7 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
     let global_route = route_from(value);
+    assert_eq!(global_route.context_window, Some(65_536));
     let (status, replay) = json_request(
         &state,
         "POST",
@@ -557,7 +573,9 @@ async fn route_mutations_are_scoped_optimistic_idempotent_and_history_safe() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(route_from(replay).id, global_route.id);
+    let replay = route_from(replay);
+    assert_eq!(replay.id, global_route.id);
+    assert_eq!(replay.context_window, global_route.context_window);
     let (status, value) = json_request(
         &state,
         "PATCH",

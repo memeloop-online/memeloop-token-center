@@ -1093,6 +1093,7 @@ async fn key_overload_pair_is_scoped_expires_and_recovers_without_changing_autho
         .state
         .db
         .create_routed_model_route(crate::db::CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: tenant.into(),
             public_model: fixture.model.clone(),
             upstream_model: "upstream-0".into(),

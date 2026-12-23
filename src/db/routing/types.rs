@@ -24,6 +24,7 @@ impl Overrides {
 /// capabilities, without exposing provider or route identifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantedModelCapabilitySource {
+    pub context_window: Option<i64>,
     pub public_model: String,
     pub upstream_model: String,
     pub protocol: String,
@@ -69,6 +70,7 @@ pub struct CreateRoutedModelRouteInput {
     pub upstream_model: String,
     pub protocol: String,
     pub priority: i64,
+    pub context_window: Option<i64>,
     pub enabled: bool,
     pub upstream_account_ids: Vec<Uuid>,
     pub included_provider_group_ids: Vec<Uuid>,
@@ -133,6 +135,7 @@ pub struct UpdateRoutedModelRouteInput {
     pub upstream_model: String,
     pub protocol: String,
     pub priority: i64,
+    pub context_window: Option<i64>,
     pub upstream_account_ids: Vec<Uuid>,
     pub included_provider_group_ids: Vec<Uuid>,
     pub excluded_provider_group_ids: Vec<Uuid>,
