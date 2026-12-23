@@ -36,6 +36,8 @@ pub(crate) use producer::pause_next_request_preseal_for_test;
 pub(crate) use producer::scoped_request_preseal_pause_for_test;
 pub(crate) use producer::{BufferedArchive, PreparedArchiveBatch};
 pub(crate) use upload::run;
+#[cfg(test)]
+pub(crate) use upload::upload_next_for_test;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BufferedArchivePurpose {

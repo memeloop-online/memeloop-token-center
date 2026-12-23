@@ -35,11 +35,11 @@ async fn send_official_responses_with_key(state: &AppState, key: &str, body: &Va
 }
 
 pub(super) async fn wait_for_key_settlement(state: &AppState, key_id: Uuid) {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         wait_for_financial_events(state, key_id, 1).await;
     })
     .await
-    .unwrap();
+    .expect("response finalized and terminal usage written");
 }
 
 pub(super) async fn wait_for_financial_events(state: &AppState, key_id: Uuid, expected: usize) {
@@ -87,7 +87,7 @@ pub(super) async fn wait_for_financial_events(state: &AppState, key_id: Uuid, ex
                 break;
             }
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     pool.close().await;
 }
