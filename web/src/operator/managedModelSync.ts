@@ -112,26 +112,29 @@ export function parseManagedModelSync(value: unknown): ManagedModelSyncResponse 
   return { catalog: response.catalog, routes: response.routes, price_sync: response.price_sync };
 }
 
-/** Warnings mean reconciliation was skipped or partial even when the HTTP call succeeded. */
-export function managedSyncTone(result: ManagedModelSyncResponse): 'success' | 'partial' {
-  return result.routes.warnings.length > 0
-    || result.price_sync.status === 'partial'
-    || result.price_sync.status === 'error'
-    ? 'partial' : 'success';
+export type CatalogAction = 'sync' | 'sync-routes';
+
+function parseCatalogSync(value: unknown) {
+  if (!value || typeof value !== 'object') throw new ManagedSyncResponseError();
+  const { price_sync, ...catalog } = value as Record<string, unknown>;
+  if (!isUpstreamModelCatalog(catalog) || !isPriceSync(price_sync) || price_sync.status === 'deferred') {
+    throw new ManagedSyncResponseError();
+  }
+  return { catalog, price_sync, routes: undefined };
 }
 
-export function managedSyncFeedback(result: ManagedModelSyncResponse) {
-  const price = result.price_sync;
-  const transientWarnings = new Set([
-    'sync_in_progress', 'partial_catalog', 'account_changed', 'account_or_lease_changed',
-    'catalog_not_ready', 'catalog_changed', 'connection_failed', 'rate_limited', 'upstream_unavailable',
-  ]);
+export function catalogOutcome(action: CatalogAction, accountId: string, value: unknown) {
+  const { catalog, routes, price_sync: price } = action === 'sync' ? parseCatalogSync(value) : parseManagedModelSync(value);
+  if (catalog.account_id !== accountId) throw new ManagedSyncResponseError();
   return {
-    routesComplete: result.catalog.status === 'ready' && result.routes.warnings.length === 0,
+    status: catalog.status,
+    error: catalog.error_code,
+    count: catalog.models.length,
+    routes,
+    price,
+    complete: catalog.status === 'ready' && !catalog.error_code && !routes?.warnings.length,
     reviewPrices: price.status === 'deferred' || price.status === 'error' || price.status === 'partial'
-      || price.unmatched > 0 || price.ambiguous > 0,
-    retry: price.status === 'error' || (price.status !== 'deferred' && price.failed_sources.length > 0)
-      || result.routes.warnings.some(warning => transientWarnings.has(warning)),
+      || price.unmatched > 0 || price.ambiguous > 0 || price.failed_sources.length > 0,
   };
 }
 
