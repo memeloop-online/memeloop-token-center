@@ -22,6 +22,12 @@ runs:
         set -euo pipefail
         printf 'Installing signed fixture %s@%s\n' "$FIXTURE_SOURCE" "$FIXTURE_DIGEST"
         plugins="$RUNNER_TEMP/host-plugin-fixtures"
+        install_source="$FIXTURE_SOURCE"
+        # Self-hosted runners resolve GHCR through the configured Harbor
+        # pull-through cache while preserving the pinned digest and signer policy.
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "${MTC_GHCR_MIRROR:-}" && "$FIXTURE_SOURCE" == ghcr.io/* ]]; then
+          install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"
+        fi
         proxy=()
         if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
           proxy=(--egress-proxy "http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}")
@@ -35,8 +41,8 @@ runs:
           plugins=/plugins
         fi
         install=(
-          "${installer[@]}" "$FIXTURE_SOURCE@$FIXTURE_DIGEST" "${proxy[@]}" --plugin-dir "$plugins"
-          --allowed-source "$FIXTURE_SOURCE"
+          "${installer[@]}" "$install_source@$FIXTURE_DIGEST" "${proxy[@]}" --plugin-dir "$plugins"
+          --allowed-source "$install_source"
           --cosign-certificate-identity "https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/$FIXTURE_WORKFLOW@refs/heads/master"
           --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
         )
