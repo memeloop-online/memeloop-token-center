@@ -28,17 +28,19 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
   const [grant, setGrant] = useState<CredentialRoutingView>();
   const [failed, setFailed] = useState(false);
   const client = clients.find(c => c.key_id === key);
+  const clientId = client?.key_id;
+  const clientLabel = (c: KeyView) => c.alias?.trim() || t('routes.unnamedCredential');
   useEffect(() => {
     setGrant(undefined);
     setFailed(false);
-    if (!client) return;
+    if (!clientId) return;
     const controller = new AbortController();
-    void apiRead<CredentialRoutingView>(`/internal/v1/keys/${encodeURIComponent(client.key_id)}/routing${queryForTenant(tenant)}`,
+    void apiRead<CredentialRoutingView>(`/internal/v1/keys/${encodeURIComponent(clientId)}/routing${queryForTenant(tenant)}`,
       token, { signal: controller.signal }).then(value => {
       if (!controller.signal.aborted) setGrant(value);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [client, tenant, token, routes, groups]);
+  }, [clientId, tenant, token]);
 
   const allowed = useMemo(() => {
     const ids = new Set(grant?.key_id === key ? grant.effective_route_ids : []);
@@ -62,7 +64,7 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
         for (const source of sources) for (const via of grants) {
           const modelName = route.upstream_models_by_account?.[id] ?? route.upstream_model;
           paths.push([account.name, source, modelName + '\n' + t(route.custom_model_confirmed ? 'routes.flowCustom' : 'routes.flowCatalog'),
-            route.public_model, via, client.alias]);
+            route.public_model, via, clientLabel(client)]);
         }
       }
     }
@@ -93,7 +95,7 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
     <div className="routing-group-managers">
       <Field label={t('routes.flowClient')}><Select value={key} onChange={e => { setKey(e.target.value); setModel(''); setPage(0); }}>
         <option value="">{t('routes.flowClient')}</option>
-        {clients.map(c => <option key={c.key_id} value={c.key_id}>{c.alias}</option>)}
+        {clients.map(c => <option key={c.key_id} value={c.key_id}>{clientLabel(c)}</option>)}
       </Select></Field>
       {selected && <Field label={t('routes.flowModel')}><Select value={selected} onChange={e => { setModel(e.target.value); setPage(0); }}>
         {models.map(name => <option key={name}>{name}</option>)}
@@ -105,7 +107,7 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
       : <>
         {pages > 1 && <div className="row-actions">
           <Button disabled={!current} onClick={() => setPage(current - 1)}>{t('routes.prevPage')}</Button>
-          <span>{current + 1} / {pages}</span>
+          <span aria-live="polite">{selected} · {current + 1} / {pages}</span>
           <Button disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>{t('routes.nextPage')}</Button>
         </div>}
         <div style={{ overflowX: 'auto' }}><EChart ariaLabel={visible.map(path => path.join(' → ')).join('; ')}

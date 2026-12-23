@@ -48,7 +48,7 @@ export function ModelRouteTable({ token, routes, tenant, upstreams, providers, p
     { id: 'priority', label: t('routes.priority'), value: route => route.priority },
     { id: 'status', label: t('request.status'), value: route => t(route.enabled ? 'common.enabled' : 'common.disabled') },
   ], [tenant, locale, t, sourceIndex, routeGroupNames, todayLabel, todayIndex]);
-  const table = useTableRows(routes, columns, routeKey, locale, { column: 'today', direction: 'descending' });
+  const table = useTableRows<ModelRouteView>(routes, columns, routeKey, locale, { column: 'today', direction: 'descending' });
   const [expansion, setExpansion] = useState<{ focus: string; id: string }>();
   const rows = useMemo(() => {
     const groups = new Map<string, ModelRouteView[]>();
