@@ -1,4 +1,5 @@
 use super::*;
+use crate::conversation::digest_parts;
 use serde_json::json;
 use std::io::Write as _;
 
@@ -123,6 +124,41 @@ pub(crate) async fn observe(
     } else {
         transaction.rollback().await.unwrap();
     }
+    cluster
+}
+
+pub(crate) async fn observe_prepared(
+    database: &Database,
+    key: &AuthenticatedKey,
+    body: &serde_json::Value,
+    hints: &ConversationHints,
+    request_id: Uuid,
+    observed_at: i64,
+    prepared: &PreparedCandidatePaths,
+) -> Uuid {
+    // Reuse content and a verified prefix graph that are already immutable.
+    let mut transaction = database.begin_write_transaction().await.unwrap();
+    let cluster = database
+        .record_conversation_observation_with_prepared_paths_in_transaction(
+            &mut transaction,
+            ConversationObservationInput {
+                key,
+                request_id,
+                request_json: body,
+                hints,
+                client_name: Some("Codex"),
+                upstream_response_id: None,
+                observed_at,
+                attach_request_record: false,
+                content_stored: true,
+            },
+            None,
+            Some(prepared),
+            false,
+        )
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
     cluster
 }
 
@@ -269,10 +305,13 @@ async fn contract(url: &str) {
         decode(&base_reference).is_ok(),
         "latest writers are always enabled"
     );
-    let all_hashes: Vec<_> = extract_atoms(&base_body)
-        .into_iter()
-        .map(|atom| atom.content_hash)
+    let base_atoms = extract_atoms(&base_body);
+    let all_hashes: Vec<_> = base_atoms
+        .iter()
+        .map(|atom| atom.content_hash.clone())
         .collect();
+    let base_nodes = build_prefix(&base_atoms);
+    let base_leaf = base_nodes.last().unwrap().node_hash.clone();
     let repeated_array =
         serde_json::to_string(&all_hashes[..MAX_CONVERSATION_FINGERPRINT_ATOMS]).unwrap();
     let nodes_before: i64 =
@@ -282,51 +321,150 @@ async fn contract(url: &str) {
             .await
             .unwrap();
     assert_eq!(nodes_before, PREFIX as i64);
-    let mut expected_nodes = PREFIX;
-    let mut requests = Vec::new();
+    let tail_count = OBSERVATIONS.div_ceil(2);
+    let tails: Vec<_> = (0..tail_count)
+        .map(|tail| json!({"role":"assistant", "content":format!("tail {tail}")}))
+        .collect();
+    let branches: Vec<_> = (0..OBSERVATIONS / 2)
+        .map(|index| json!({ "role": "user", "content": format!("branch {}", index * 2 + 1) }))
+        .collect();
+    let tail_atoms = extract_atoms(&json!({"input": tails}));
+    let branch_atoms = extract_atoms(&json!({"input": branches}));
+    let mut appended_atoms = Vec::with_capacity(OBSERVATIONS);
+    let mut appended_nodes = Vec::with_capacity(OBSERVATIONS);
+    let mut leaves = Vec::with_capacity(OBSERVATIONS);
+    let mut trunk_leaf = base_leaf.clone();
     for index in 0..OBSERVATIONS {
-        let mut messages = base.clone();
-        // Half are growing continuations, half are siblings with the same long prefix.
-        for tail in 0..=index / 2 {
-            messages.push(json!({"role":"assistant", "content":format!("tail {tail}")}));
-        }
-        if index % 2 == 1 {
-            messages.push(json!({"role":"user", "content":format!("branch {index}")}));
-            expected_nodes += 1;
+        let branch_index = index / 2;
+        let (atom, parent, depth, leaf) = if index % 2 == 0 {
+            let atom = tail_atoms[branch_index].clone();
+            let parent = trunk_leaf.clone();
+            let leaf = digest_parts(Some(&parent), &atom.content_hash);
+            trunk_leaf = leaf.clone();
+            (atom, parent, PREFIX + branch_index + 1, leaf)
         } else {
-            expected_nodes += 1;
+            let atom = branch_atoms[branch_index].clone();
+            let parent = trunk_leaf.clone();
+            let leaf = digest_parts(Some(&parent), &atom.content_hash);
+            (atom, parent, PREFIX + branch_index + 2, leaf)
+        };
+        appended_nodes.push(PrefixNode {
+            node_hash: leaf.clone(),
+            parent_hash: Some(parent),
+            atom_hash: atom.content_hash.clone(),
+            depth,
+        });
+        appended_atoms.push(atom);
+        leaves.push(leaf);
+    }
+    // Half are growing continuations, half are siblings with the same long prefix.
+    let archived_appends = database
+        .archive_atom_bodies(first.tenant_id, &appended_atoms)
+        .await
+        .unwrap();
+    let first_tenant = first.tenant_id.to_string();
+    let mut transaction = database.begin_write_transaction().await.unwrap();
+    store_conversation_content_in_transaction(
+        &mut transaction,
+        &first_tenant,
+        &archived_appends,
+        &appended_nodes,
+        now,
+    )
+    .await
+    .unwrap();
+    // Replaying immutable content must not grow the prefix tree.
+    store_conversation_content_in_transaction(
+        &mut transaction,
+        &first_tenant,
+        &archived_appends,
+        &appended_nodes,
+        now,
+    )
+    .await
+    .unwrap();
+    transaction.commit().await.unwrap();
+    let mut transaction = database.begin_write_transaction().await.unwrap();
+    let prepared_paths = load_paths(
+        &mut transaction,
+        &first_tenant,
+        leaves.iter().cloned().collect::<BTreeSet<_>>(),
+    )
+    .await
+    .unwrap();
+    transaction.rollback().await.unwrap();
+    assert_eq!(prepared_paths.nodes.len(), PREFIX + OBSERVATIONS);
+    let prepared = PreparedCandidatePaths {
+        tenant_id: first_tenant,
+        roots: leaves.into_iter().map(|leaf| (leaf, 0)).collect(),
+        paths: prepared_paths,
+    };
+    let mut body = base_body.clone();
+    let mut trunk_hashes = all_hashes.clone();
+    for index in 0..OBSERVATIONS {
+        let branch_index = index / 2;
+        body.get_mut("input")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(if index % 2 == 0 {
+                tails[branch_index].clone()
+            } else {
+                branches[branch_index].clone()
+            });
+        if index % 2 == 0 {
+            trunk_hashes.push(tail_atoms[branch_index].content_hash.clone());
         }
-        let body = json!({"input": messages});
         let request = Uuid::now_v7();
         assert_eq!(
-            observe(
+            observe_prepared(
                 &database,
                 &first,
                 &body,
                 &default_hints,
                 request,
                 now + index as i64 + 1,
-                true
+                &prepared,
             )
             .await,
             cluster
         );
         let (encoded, fingerprint, full) = load(&database, first.tenant_id, request).await;
-        let expected: Vec<_> = extract_atoms(&body)
-            .into_iter()
-            .map(|atom| atom.content_hash)
-            .collect();
         assert_eq!(
-            full, expected,
+            full.len(),
+            trunk_hashes.len() + index % 2,
             "lossless readback for long observation {index}"
         );
-        assert_eq!(fingerprint, expected[..MAX_CONVERSATION_FINGERPRINT_ATOMS]);
+        assert_eq!(
+            &full[..trunk_hashes.len()],
+            trunk_hashes.as_slice(),
+            "lossless readback for long observation {index}"
+        );
+        if index % 2 == 1 {
+            assert_eq!(
+                full.last(),
+                Some(&branch_atoms[branch_index].content_hash),
+                "lossless branch readback for long observation {index}"
+            );
+            assert!(
+                body.get_mut("input")
+                    .unwrap()
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .is_some()
+            );
+        }
+        assert_eq!(
+            fingerprint.as_slice(),
+            &all_hashes[..MAX_CONVERSATION_FINGERPRINT_ATOMS]
+        );
         assert!(
             encoded.len() < 128,
             "reference storage must stay independent of prefix length"
         );
-        requests.push(request);
     }
+    let expected_nodes = PREFIX + OBSERVATIONS;
     let nodes_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM context_nodes WHERE tenant_id = $1")
             .bind(first.tenant_id.to_string())
@@ -616,8 +754,8 @@ async fn contract(url: &str) {
             .await
             .unwrap()
     );
-    let atoms = extract_atoms(&base_body);
-    let nodes = build_prefix(&atoms);
+    let atoms = base_atoms;
+    let nodes = base_nodes;
     if matches!(database.backend, DatabaseBackend::PostgreSql) {
         // The lookup supplies the actual durable path without a reread.
         let archived = database
@@ -723,10 +861,7 @@ async fn contract(url: &str) {
     );
     transaction.rollback().await.unwrap();
     // Same hash with inconsistent node data is rejected before a reference becomes visible.
-    let leaf = build_prefix(&extract_atoms(&base_body))
-        .pop()
-        .unwrap()
-        .node_hash;
+    let leaf = base_leaf;
     sqlx::query("UPDATE context_nodes SET atom_hash = 'inconsistent' WHERE tenant_id = $1 AND node_hash = $2")
         .bind(first.tenant_id.to_string()).bind(leaf).execute(&database.pool).await.unwrap();
     let mut transaction = database.begin_write_transaction().await.unwrap();
