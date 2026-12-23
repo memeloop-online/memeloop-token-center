@@ -19,6 +19,7 @@ pub(super) async fn find_equivalent_route_in_transaction(
     upstream_model: &str,
     protocol: &str,
     priority: i64,
+    context_window: Option<i64>,
     enabled: bool,
     custom_model_confirmed: bool,
     upstream_ids: &[Uuid],
@@ -28,7 +29,7 @@ pub(super) async fn find_equivalent_route_in_transaction(
     credential_ids: &[Uuid],
 ) -> Result<Option<ModelRouteView>, AppError> {
     let rows = sqlx::query(
-        "SELECT id, tenant_id, public_model, upstream_account_id, upstream_model, protocol, priority, enabled, created_at, updated_at \
+        "SELECT id, tenant_id, public_model, upstream_account_id, upstream_model, protocol, priority, context_window, enabled, created_at, updated_at \
          FROM model_routes WHERE archived_at IS NULL AND tenant_id = $1 AND public_model = $2 AND upstream_model = $3 \
            AND protocol = $4 AND priority = $5 AND enabled = $6 ORDER BY created_at, id LIMIT 101",
     )
@@ -41,6 +42,9 @@ pub(super) async fn find_equivalent_route_in_transaction(
     .fetch_all(&mut **tx)
     .await?;
     for row in rows {
+        if row.try_get::<Option<i64>, _>("context_window")? != context_window {
+            continue;
+        }
         let route_id = parse_uuid(row.try_get("id")?)?;
         if route_relations_match_in_transaction(
             tx,
@@ -64,6 +68,7 @@ pub(super) async fn find_equivalent_route_in_transaction(
                 upstream_model: row.try_get("upstream_model")?,
                 protocol: row.try_get("protocol")?,
                 priority: row.try_get("priority")?,
+                context_window: row.try_get("context_window")?,
                 enabled: row.try_get::<i64, _>("enabled")? != 0,
                 created_at: row.try_get("created_at")?,
                 updated_at: row.try_get("updated_at")?,

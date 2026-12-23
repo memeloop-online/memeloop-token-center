@@ -229,6 +229,7 @@ async fn exercise_final_group_semantics(database_url: String, backend: &str) {
     let (route, routing) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: "final-routing-a".to_owned(),
             public_model: "secure-filtered-model".to_owned(),
             upstream_model: "secure-upstream-model".to_owned(),

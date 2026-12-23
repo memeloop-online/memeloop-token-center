@@ -69,6 +69,7 @@ async fn exercise_relation_cas(database_url: String, tenant: &str) {
     let (route, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: tenant.to_owned(),
             public_model: "relation-cas-public-model".to_owned(),
             upstream_model: "relation-cas-custom-model".to_owned(),

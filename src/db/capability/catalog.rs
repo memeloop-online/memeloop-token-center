@@ -97,6 +97,7 @@ pub(in crate::db) async fn inspect(
         174 => SchemaTrack::Linear174,
         175 => SchemaTrack::Linear175,
         176 => SchemaTrack::Linear176,
+        177 => SchemaTrack::Linear177,
         _ => return Err(drift("unsupported runtime schema track")),
     };
     let track = if started_duty {
@@ -205,6 +206,22 @@ pub(in crate::db) async fn inspect(
         signatures.push(CatalogSignature {
             object: "archive_staging_attempts.historical_retirement".into(),
             signature: "text:nullable=true".into(),
+        });
+    }
+    if last >= 177 {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid=to_regclass('model_routes') AND attname='context_window'
+               AND atttypid='bigint'::regtype AND NOT attnotnull AND NOT atthasdef AND NOT attisdropped)",
+        )
+        .fetch_one(&mut *c)
+        .await?;
+        if !valid {
+            return Err(drift("model route context window column signature differs"));
+        }
+        signatures.push(CatalogSignature {
+            object: "model_routes.context_window".into(),
+            signature: "bigint:nullable=true".into(),
         });
     }
     if last >= 168 {

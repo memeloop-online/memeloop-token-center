@@ -97,6 +97,7 @@ async fn exercise(database_url: String) {
     let (route, _) = state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: tenant.clone(),
             public_model: "retirement-http".into(),
             upstream_model: "retirement-http".into(),

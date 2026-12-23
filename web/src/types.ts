@@ -737,6 +737,7 @@ export interface ModelRouteView {
   upstream_model: string;
   protocol: string;
   priority: number;
+  context_window?: number | null;
   enabled: boolean;
   created_at: number;
   updated_at: number;

@@ -206,6 +206,7 @@ pub struct ModelRouteView {
     pub upstream_model: String,
     pub protocol: String,
     pub priority: i64,
+    pub context_window: Option<i64>,
     pub enabled: bool,
     pub created_at: i64,
     pub updated_at: i64,

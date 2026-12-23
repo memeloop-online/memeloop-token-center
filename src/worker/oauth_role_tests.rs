@@ -174,6 +174,7 @@ async fn three_role_contract() {
     control
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: tenant.into(),
             public_model: "fixture-model".into(),
             upstream_model: "fixture-model".into(),

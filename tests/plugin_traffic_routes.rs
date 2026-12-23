@@ -1479,6 +1479,7 @@ async fn create_account_and_routes(
             let (route, _) = state
                 .db
                 .create_routed_model_route(CreateRoutedModelRouteInput {
+                    context_window: None,
                     tenant_external_id: tenant.into(),
                     public_model: public_model.into(),
                     upstream_model: fixture.upstream_model.into(),

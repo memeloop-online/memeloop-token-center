@@ -287,6 +287,7 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
         state
             .db
             .create_routed_model_route(CreateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: "security-log-tenant".to_owned(),
                 public_model: "security-log-model".to_owned(),
                 upstream_model: "security-log-model".to_owned(),

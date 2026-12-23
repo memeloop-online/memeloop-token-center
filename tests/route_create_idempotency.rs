@@ -531,6 +531,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
         .update_routed_model_route(
             owned_route_id,
             UpdateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: fixture.tenant.clone(),
                 public_model: "route-create-owned-after-update".to_owned(),
                 upstream_model: "unlisted-route-create-idempotency-model".to_owned(),
@@ -621,6 +622,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
         .update_routed_model_route(
             owned_route_id,
             UpdateRoutedModelRouteInput {
+                context_window: None,
                 tenant_external_id: fixture.tenant.clone(),
                 public_model: "route-create-owned-after-update".to_owned(),
                 upstream_model: "unlisted-route-create-idempotency-model".to_owned(),

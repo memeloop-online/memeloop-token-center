@@ -26185,6 +26185,14 @@
               "generation"
             ]
           },
+          "context_window": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 1
+          },
           "priority": {
             "type": "integer",
             "format": "int64",
@@ -26337,6 +26345,14 @@
               "openai-audio",
               "generation"
             ]
+          },
+          "context_window": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 1
           },
           "priority": {
             "type": "integer",
@@ -26805,6 +26821,14 @@
               "openai-audio",
               "generation"
             ]
+          },
+          "context_window": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 1
           },
           "priority": {
             "type": "integer",
@@ -32543,6 +32567,14 @@
                 "object": {
                   "const": "model"
                 },
+                "context_window": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "minimum": 1
+                },
                 "owned_by": {
                   "const": "memeloop"
                 },
@@ -32615,6 +32647,14 @@
           },
           "id": {
             "type": "string"
+          },
+          "context_window": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 1
           },
           "display_name": {
             "type": "string"
