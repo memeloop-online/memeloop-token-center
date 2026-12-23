@@ -516,6 +516,9 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       await remove.click(); await proceed.click(); await pending;
       if (lateDeletionCase === 'cross-tenant') await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
       const secondDetails = await manageProviderAccount(page, secondId);
+      // The model catalogue and connection panels have their own alerts.
+      const workspaceErrors = secondDetails.locator(':scope > .notice.error');
+      assert.deepEqual(await workspaceErrors.allTextContents(), []);
       const completed = page.waitForResponse(response => response.request().method() === 'DELETE');
       const refreshed = lateDeletionCase === 'same-tenant-success'
         ? page.waitForResponse(response => response.request().method() === 'GET' && new URL(response.url()).pathname === '/internal/v1/upstreams')
@@ -531,7 +534,8 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       assert.equal(await secondDetails.getByRole('heading', { name: 'Second account', exact: true }).count(), 1);
       assert.equal(await secondDetails.getByRole('button', { name: chinese ? '编辑' : 'Edit', exact: true }).isEnabled(), true, `${lateDeletionCase} response for A cannot disable B`);
       assert.equal(await page.locator('.notice.success').count(), 0, `${lateDeletionCase} response for A cannot publish a success notice into B`);
-      assert.equal(await secondDetails.getByRole('alert').count(), 0, `${lateDeletionCase} response for A cannot publish an error into B`);
+      assert.deepEqual(await workspaceErrors.allTextContents(), [], `${lateDeletionCase} response for A cannot publish an error into B`);
+      assert.equal(await secondDetails.getByText('Fixture deletion rejected', { exact: false }).count(), 0);
       assert.deepEqual(errors, []);
       await page.close();
     }
