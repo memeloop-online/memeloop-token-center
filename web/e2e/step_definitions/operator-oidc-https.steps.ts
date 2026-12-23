@@ -7,9 +7,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { DogfoodWorld } from '../support/world.js';
 
 import { openPersonalIdentity } from './app-route.support.js';
+import { directoryPaths, waitForDirectoryReads, waitForOverview } from './operator-directory.support.js';
 
 const sessionDisplayName = 'Synthetic OIDC tenant operator';
-const directoryPaths = ['/internal/v1/upstreams', '/internal/v1/provider-types'];
 
 interface Observation { path: string; status: number }
 interface ScenarioEvidence {
@@ -41,22 +41,6 @@ async function beforeLeaving(world: DogfoodWorld, action: string) {
   assert.fail(`Pending control reads before ${action}: ${[...record.pendingReads.keys()].map(request => new URL(request.url()).pathname).join(', ')}`);
 }
 
-async function waitForDirectoryReads(world: DogfoodWorld) {
-  const page = world.requirePage();
-  const record = evidence.get(world)!;
-  await Promise.all(directoryPaths.map(async path => {
-    // Effects may have already started during login or history navigation.
-    // Only reuse reads seen since the last navigation/action boundary.
-    const request = record.directoryReads.get(path) ?? await page.waitForRequest(request => {
-      const url = new URL(request.url());
-      return request.method() === 'GET' && url.origin === runtime.oidc!.origin && url.pathname === path;
-    });
-    const response = await request.response();
-    assert.ok(response, `${record.phase}: ${path} did not return a response`);
-    assert.equal(response.status(), 200, `${record.phase}: ${path}`);
-    assert.equal(await response.finished(), null, `${record.phase}: ${path} did not finish`);
-  }));
-}
 
 function accountListReady(page: Page) {
   return page.locator(`.provider-list:not([hidden]) [data-upstream-id="${runtime.requireSeed().upstreamId}"]`);
@@ -130,13 +114,7 @@ Then('the canonical operator links survive legacy migration, reload, and browser
   const page = this.requirePage();
   const origin = runtime.oidc!.origin;
   const providersLink = page.locator('.app-navigation a[href="/providers"]');
-  // Trends and monitoring load independently. A populated snapshot mounts
-  // the quota reader, which starts a second batch even for non-quota accounts.
-  const overviewReady = async () => {
-    await page.locator('.overview-trends .overview-trend-grid').waitFor();
-    await page.locator('.operator-monitoring .monitoring-top-panel').waitFor();
-    if (await page.locator('.monitoring-top-list').count()) await waitForDirectoryReads(this);
-  };
+  const overviewReady = () => waitForOverview(page, evidence.get(this)!);
   const selected = (path: string) => page.locator(`.app-navigation a[href="${path}"][aria-current="page"]`);
   await overviewReady();
   assert.equal(await page.locator('.app-navigation a[href="/tenants"], .app-navigation a[href="/service-credentials"]').count(), 0);
@@ -247,7 +225,7 @@ Then('the operator refreshes the synthetic managed account through its existing 
   assert.equal((await refreshed).ok(), true, 'the actual refresh handler accepted the browser session');
   // The independent verification fetch below must not substitute for the
   // application's own account and provider-type reload after the mutation.
-  await waitForDirectoryReads(this);
+  await waitForDirectoryReads(this.requirePage(), evidence.get(this)!);
   const accounts = await page.evaluate(async () => {
     const response = await fetch('/internal/v1/upstreams', { credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
     return { status: response.status, values: await response.json() as Array<{ id: string; credential_generation: number }> };
