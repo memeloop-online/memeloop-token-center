@@ -999,18 +999,14 @@ impl Database {
             ));
         }
         let tenant_id: String = account.try_get("tenant_id")?;
-        let (
-            model_route_count,
-            _request_history_count,
-            _generation_history_count,
-            imported_for_audit,
-        ) = upstream_deletion_dependency_counts(&mut *tx, &tenant_id, account_id).await?;
+        let (has_model_routes, imported_for_audit) =
+            upstream_deletion_blockers(&mut *tx, &tenant_id, account_id).await?;
         if imported_for_audit {
             return Err(AppError::Conflict(
                 "imported upstream providers are retained for audit and cannot be deleted".into(),
             ));
         }
-        if model_route_count > 0 {
+        if has_model_routes {
             return Err(AppError::Conflict(
                 "the upstream provider still has model routes and must be retained".into(),
             ));
@@ -1043,9 +1039,11 @@ impl Database {
         .bind(UPSTREAM_TRANSPORT_PROXY_ROTATION_RESOURCE)
         .execute(&mut *tx)
         .await?;
-        let deleted = sqlx::query(
-            "DELETE FROM upstream_accounts WHERE id = $1 AND tenant_id = $2 AND status = 'disabled' AND updated_at = $3 AND NOT EXISTS (SELECT 1 FROM model_routes r WHERE r.tenant_id = $2 AND (r.upstream_account_id = $1 OR EXISTS (SELECT 1 FROM model_route_upstream_accounts association WHERE association.tenant_id = r.tenant_id AND association.model_route_id = r.id AND association.upstream_account_id = $1))) AND NOT EXISTS (SELECT 1 FROM upstream_account_imports imported WHERE imported.tenant_id = $2 AND imported.upstream_account_id = $1) AND NOT EXISTS (SELECT 1 FROM native_oauth_import_receipts imported WHERE imported.tenant_id = $2 AND imported.upstream_account_id = $1) AND NOT EXISTS (SELECT 1 FROM native_oauth_source_bindings imported WHERE imported.tenant_id = $2 AND imported.upstream_account_id = $1)",
-        )
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM upstream_accounts WHERE id = $1 AND tenant_id = $2 AND status = 'disabled' AND updated_at = $3 AND NOT EXISTS (SELECT 1 FROM {route_reference}) AND NOT ({import_reference})",
+            route_reference = UPSTREAM_MODEL_ROUTE_REFERENCE_SQL,
+            import_reference = UPSTREAM_IMPORT_REFERENCE_EXISTS_SQL,
+        )))
         .bind(account_id.to_string())
         .bind(tenant_id)
         .bind(expected_updated_at)
@@ -1332,6 +1330,10 @@ impl Database {
     }
 }
 
+const UPSTREAM_MODEL_ROUTE_REFERENCE_SQL: &str = "model_routes r WHERE r.tenant_id = $2 AND (r.upstream_account_id = $1 OR EXISTS (SELECT 1 FROM model_route_upstream_accounts association WHERE association.tenant_id = r.tenant_id AND association.model_route_id = r.id AND association.upstream_account_id = $1))";
+
+const UPSTREAM_IMPORT_REFERENCE_EXISTS_SQL: &str = "EXISTS (SELECT 1 FROM upstream_account_imports imported WHERE imported.tenant_id = $2 AND imported.upstream_account_id = $1) OR EXISTS (SELECT 1 FROM native_oauth_import_receipts imported WHERE imported.tenant_id = $2 AND imported.upstream_account_id = $1) OR EXISTS (SELECT 1 FROM native_oauth_source_bindings imported WHERE imported.tenant_id = $2 AND imported.upstream_account_id = $1)";
+
 async fn upstream_deletion_dependency_counts<'e, E>(
     executor: E,
     tenant_id: &str,
@@ -1340,18 +1342,43 @@ async fn upstream_deletion_dependency_counts<'e, E>(
 where
     E: Executor<'e, Database = Any>,
 {
-    let row = sqlx::query(
-        "SELECT (SELECT COUNT(*) FROM model_routes r WHERE r.tenant_id = $1 AND (r.upstream_account_id = $2 OR EXISTS (SELECT 1 FROM model_route_upstream_accounts association WHERE association.tenant_id = r.tenant_id AND association.model_route_id = r.id AND association.upstream_account_id = $2))) AS model_route_count, (SELECT COUNT(*) FROM request_records history WHERE history.tenant_id = $1 AND history.upstream_account_id = $2) AS request_history_count, (SELECT COUNT(*) FROM generation_jobs history WHERE history.tenant_id = $1 AND history.upstream_account_id = $2) AS generation_history_count, ((SELECT COUNT(*) FROM upstream_account_imports imported WHERE imported.tenant_id = $1 AND imported.upstream_account_id = $2) + (SELECT COUNT(*) FROM native_oauth_import_receipts imported WHERE imported.tenant_id = $1 AND imported.upstream_account_id = $2) + (SELECT COUNT(*) FROM native_oauth_source_bindings imported WHERE imported.tenant_id = $1 AND imported.upstream_account_id = $2)) AS import_count",
-    )
-    .bind(tenant_id)
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT (SELECT COUNT(*) FROM {route_reference}) AS model_route_count, (SELECT COUNT(*) FROM request_records history WHERE history.tenant_id = $2 AND history.upstream_account_id = $1) AS request_history_count, (SELECT COUNT(*) FROM generation_jobs history WHERE history.tenant_id = $2 AND history.upstream_account_id = $1) AS generation_history_count, CAST(CASE WHEN {import_reference} THEN 1 ELSE 0 END AS BIGINT) AS imported_for_audit",
+        route_reference = UPSTREAM_MODEL_ROUTE_REFERENCE_SQL,
+        import_reference = UPSTREAM_IMPORT_REFERENCE_EXISTS_SQL,
+    )))
     .bind(account_id.to_string())
+    .bind(tenant_id)
     .fetch_one(executor)
     .await?;
     Ok((
         row.try_get("model_route_count")?,
         row.try_get("request_history_count")?,
         row.try_get("generation_history_count")?,
-        row.try_get::<i64, _>("import_count")? > 0,
+        row.try_get::<i64, _>("imported_for_audit")? != 0,
+    ))
+}
+
+async fn upstream_deletion_blockers<'e, E>(
+    executor: E,
+    tenant_id: &str,
+    account_id: Uuid,
+) -> Result<(bool, bool), AppError>
+where
+    E: Executor<'e, Database = Any>,
+{
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM {route_reference}) THEN 1 ELSE 0 END AS BIGINT) AS has_model_routes, CAST(CASE WHEN {import_reference} THEN 1 ELSE 0 END AS BIGINT) AS imported_for_audit",
+        route_reference = UPSTREAM_MODEL_ROUTE_REFERENCE_SQL,
+        import_reference = UPSTREAM_IMPORT_REFERENCE_EXISTS_SQL,
+    )))
+    .bind(account_id.to_string())
+    .bind(tenant_id)
+    .fetch_one(executor)
+    .await?;
+    Ok((
+        row.try_get::<i64, _>("has_model_routes")? != 0,
+        row.try_get::<i64, _>("imported_for_audit")? != 0,
     ))
 }
 

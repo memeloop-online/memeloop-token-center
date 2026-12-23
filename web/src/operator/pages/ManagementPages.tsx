@@ -21,7 +21,7 @@ import { safeValidator as validator } from '../../safeValidator';
 import type {
   ConfigurationSchemas, CredentialRoutingView, GenerationPriceView, KeyLimitSnapshot, KeyListCursor, KeyView,
   ModelPriceSyncResult, ModelPriceUsageSummary, ModelPriceView, ModelRouteView, ProviderType,
-  OperatorMonitoringSnapshot, ServiceTokenView, UpstreamAccount, UpstreamDeletionReadiness, UpstreamHealth,
+  OperatorMonitoringSnapshot, ServiceTokenView, UpstreamAccount, UpstreamHealth,
   TenantView,
 } from '../../types';
 import { GroupManager, useGroups } from '../GroupManager';
@@ -260,7 +260,8 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       .catch(() => undefined);
     return () => { cancelled = true; };
   }, [token, writeTenant, workspaceAccountId]);
-  const [deletionReadiness, setDeletionReadiness] = useState<Record<string, UpstreamDeletionReadiness>>({});
+  const [accountActions, setAccountActions] = useState<Record<string, 'pending' | 'deleting'>>({});
+  const [accountErrors, setAccountErrors] = useState<Record<string, string>>({});
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   useLayoutEffect(() => {
@@ -285,7 +286,11 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     setWorkspaceState(next ? { ...next, scope: providerScopeKey } : undefined);
   }
   const ownsWorkspace = () => providerMounted.current && providerScope.current === renderScope && workspaceGeneration.current === renderGeneration;
-  function openAccount(account: UpstreamAccount) { returnFocus.current = undefined; navigateWorkspace({ kind: 'account', account }); }
+  function openAccount(account: UpstreamAccount) {
+    if (accountActions[account.id]) return;
+    returnFocus.current = undefined;
+    navigateWorkspace({ kind: 'account', account });
+  }
   function returnToAccount(account: UpstreamAccount, target: 'inline-edit' | 'reauthorization' | 'rotation') {
     returnFocus.current = { accountId: account.id, target };
     navigateWorkspace({ kind: 'account', account });
@@ -383,7 +388,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     navigateWorkspace();
     setProviderEditDraft(undefined); setMethod('direct'); setDriver(''); updateProxyEditing(false);
     setProviderCreateDrafts({}); setProviderListRetry(false); setProviderAuthorizationLocked(false); providerCreateLock.current = undefined;
-    setBusy(''); setHealth({}); setDeletionReadiness({}); setRouteCacheRevisions({}); setMessage(''); setError('');
+    setBusy(''); setHealth({}); setAccountActions({}); setAccountErrors({}); setRouteCacheRevisions({}); setMessage(''); setError('');
   }, [token, tenant, writeTenant]);
   const recoveryScope = useRef('');
   const initialRecoveryScope = useRef(providerScopeKey);
@@ -403,7 +408,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
 
   const statusFilter = useResourceListStatusFilter('upstreams', tenant, values, (value) => value.status === 'active');
 
-  const canManage = (value: UpstreamAccount) => Boolean(writeTenant) && (!value.tenant_external_id || value.tenant_external_id === writeTenant);
+  const canManage = (value: UpstreamAccount) => !accountActions[value.id] && Boolean(writeTenant) && (!value.tenant_external_id || value.tenant_external_id === writeTenant);
 
   function openRotation(account: UpstreamAccount) {
     returnFocus.current = { accountId: account.id, target: 'rotation' };
@@ -442,102 +447,85 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     return (actions ? actions.includes('refresh') : value.can_refresh) ? 'refresh' : undefined;
   }
 
-  async function checkAuthorization(value: UpstreamAccount) {
-    if (!canManage(value) || busy) return;
-    setBusy(`authorization-${value.id}`); setError(''); setMessage('');
-    try { await onChanged(); setMessage(connectionCopy.authorizationChecked); }
-    catch (reason) { setError(messageOf(reason, t('common.requestFailed'))); }
-    finally { setBusy(''); }
+  const sameScope = () => providerMounted.current && providerScope.current === renderScope;
+  async function runAccountAction(value: UpstreamAccount, perform: () => Promise<void>, action: 'pending' | 'deleting' = 'pending') {
+    if (!canManage(value) || !ownsWorkspace()) return;
+    setAccountActions(current => ({ ...current, [value.id]: action }));
+    setAccountErrors(current => ({ ...current, [value.id]: '' }));
+    setError(''); setMessage('');
+    try { await perform(); }
+    catch (reason) {
+      if (sameScope() && !(reason instanceof AccountListRefreshError)) {
+        const description = messageOf(reason, t('common.requestFailed'));
+        setAccountErrors(current => ({ ...current, [value.id]: description }));
+      }
+    } finally {
+      if (sameScope()) setAccountActions(current => { const next = { ...current }; delete next[value.id]; return next; });
+    }
+  }
+
+  function checkAuthorization(value: UpstreamAccount) {
+    return runAccountAction(value, async () => {
+      await onChanged();
+      if (ownsWorkspace()) setMessage(connectionCopy.authorizationChecked);
+    });
   }
 
   async function refreshOAuth(value: UpstreamAccount) {
     const action = oauthAction(value);
-    if (!canManage(value) || !action || busy) return;
-    setBusy(`refresh-${value.id}`);
-    setError(''); setMessage('');
-    try {
+    if (!action) return;
+    await runAccountAction(value, async () => {
       const query = new URLSearchParams({ expected_credential_generation: String(value.credential_generation) });
       await api(`/internal/v1/upstreams/${encodeURIComponent(value.id)}/oauth/${action === 'resume_local' ? 'recover' : `refresh?${query}`}`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() } });
-      setMessage(action === 'resume_local' ? connectionCopy.authorizationRecovered : t('providers.refreshed', { name: value.name }));
-      await onChanged();
-    } catch (reason) { if (!(reason instanceof AccountListRefreshError)) setError(messageOf(reason, t('common.requestFailed'))); }
-    finally { setBusy(''); }
+      if (ownsWorkspace()) setMessage(action === 'resume_local' ? connectionCopy.authorizationRecovered : t('providers.refreshed', { name: value.name }));
+      if (sameScope()) await onChanged();
+    });
   }
 
   async function disconnectOAuth(value: UpstreamAccount) {
     if (!canManage(value) || !await confirm(t('providers.confirmDisconnect', { name: value.name }))) return;
-    setBusy(`disconnect-${value.id}`);
-    setError(''); setMessage('');
-    try {
+    await runAccountAction(value, async () => {
       await api(`/internal/v1/upstreams/${value.id}/oauth/disconnect`, token, {
         method: 'POST',
         body: JSON.stringify({ tenant_external_id: writeTenant, expected_updated_at: value.updated_at }),
       });
-      setMessage(t('providers.disconnected', { name: value.name }));
-      await onChanged();
-    } catch (reason) { if (!(reason instanceof AccountListRefreshError)) setError(messageOf(reason, t('common.requestFailed'))); }
-    finally { setBusy(''); }
+      if (ownsWorkspace()) setMessage(t('providers.disconnected', { name: value.name }));
+      if (sameScope()) await onChanged();
+    });
   }
 
   async function setStatus(value: UpstreamAccount, status: 'active' | 'disabled') {
     if (!canManage(value) || (status === 'active' && isPendingApiKey(value))) return;
-    setBusy(`status-${value.id}`); setError(''); setMessage('');
-    try {
+    await runAccountAction(value, async () => {
       await api(`/internal/v1/upstreams/${value.id}`, token, { method: 'PATCH', body: JSON.stringify({ tenant_external_id: writeTenant, status, expected_updated_at: value.updated_at }) });
+      if (!sameScope()) return;
       setHealth((current) => { const next = { ...current }; delete next[value.id]; return next; });
-      setDeletionReadiness((current) => { const next = { ...current }; delete next[value.id]; return next; });
-      setMessage(t(status === 'active' ? 'providers.enabled' : 'providers.disabled', { name: value.name }));
+      if (ownsWorkspace()) setMessage(t(status === 'active' ? 'providers.enabled' : 'providers.disabled', { name: value.name }));
       await onChanged();
-      setHealth((current) => { const next = { ...current }; delete next[value.id]; return next; });
-    } catch (reason) { if (!(reason instanceof AccountListRefreshError)) setError(messageOf(reason, t('common.requestFailed'))); }
-    finally { setBusy(''); }
+    });
   }
 
   async function checkHealth(value: UpstreamAccount) {
-    if (!canManage(value)) return;
-    setBusy(`health-${value.id}`); setError('');
-    try {
+    await runAccountAction(value, async () => {
       const result = await api<UpstreamHealth>(`/internal/v1/upstreams/${value.id}/health${queryForTenant(writeTenant)}`, token, { method: 'POST' });
-      setHealth((current) => ({ ...current, [value.id]: result }));
-    } catch (reason) { setError(messageOf(reason, t('common.requestFailed'))); }
-    finally { setBusy(''); }
-  }
-
-  function deletionMessages(readiness: UpstreamDeletionReadiness) {
-    const messages: string[] = [];
-    if (readiness.requires_disabled) messages.push(t('providers.deleteRequiresDisabled'));
-    if (readiness.model_route_count > 0) messages.push(t('providers.deleteBlockedRoutes', { count: formatNumber(readiness.model_route_count, locale) }));
-    if (readiness.imported_for_audit) messages.push(t('providers.deleteBlockedImport'));
-    if (readiness.can_delete) messages.push(t('providers.deleteReady'));
-    return messages;
+      if (sameScope()) setHealth((current) => ({ ...current, [value.id]: result }));
+    });
   }
 
   async function remove(value: UpstreamAccount) {
     if (!canManage(value) || !ownsWorkspace()) return;
-    let deletionGeneration = renderGeneration;
-    const current = () => providerMounted.current && providerScope.current === renderScope && workspaceGeneration.current === deletionGeneration;
-    setBusy(`delete-${value.id}`); setError(''); setMessage('');
-    try {
-      const readiness = await api<UpstreamDeletionReadiness>(`/internal/v1/upstreams/${value.id}/deletion-readiness${queryForTenant(writeTenant)}`, token);
-      if (!current()) return;
-      setDeletionReadiness((current) => ({ ...current, [value.id]: readiness }));
-      if (!readiness.can_delete) {
-        setError(deletionMessages(readiness).join(' '));
-        return;
-      }
-      if (!await confirm(t('providers.confirmDelete', { name: value.name })) || !current()) return;
+    if (!await confirm(t('providers.confirmDelete', { name: value.name })) || !ownsWorkspace()) return;
+    await runAccountAction(value, async () => {
       const query = new URLSearchParams({ tenant_external_id: writeTenant, expected_updated_at: String(value.updated_at) });
       await api(`/internal/v1/upstreams/${value.id}?${query}`, token, { method: 'DELETE' });
-      if (!current()) return;
-      if (workspace && workspace.kind !== 'create' && workspace.account.id === value.id) {
+      if (!sameScope()) return;
+      if (ownsWorkspace()) {
         setProviderEditDraft(undefined);
-        returnToAccountList(value);
-        deletionGeneration = workspaceGeneration.current;
+        returnToAccountList();
+        setMessage(t('providers.deleted', { name: value.name }));
       }
-      setMessage(t('providers.deleted', { name: value.name }));
       await onChanged(false);
-    } catch (reason) { if (current() && !(reason instanceof AccountListRefreshError)) setError(messageOf(reason, t('common.requestFailed'))); }
-    finally { if (current()) setBusy(''); }
+    }, 'deleting');
   }
 
   const connectionCopy = providerConnectionCopy(locale);
@@ -628,13 +616,12 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     const needsReauthorization = providerAccountStatus(value, accountStatusNow).needsReauthorization;
     const manageable = canManage(value);
     const currentHealth = providerAvailable ? health[value.id] : undefined;
-    const currentReadiness = deletionReadiness[value.id];
-    const deletionBlockers = currentReadiness ? deletionMessages(currentReadiness) : [];
     const generation = value.credential_generation;
     const cachedQuota = quotaReads.entries[value.id];
     return <section id={`provider-details-${value.id}`} className="provider-detail-workspace" aria-label={t('providerDirectory.details', { name: value.name })}>
-            <nav aria-label={t('providerDirectory.close')}><Button appearance="secondary" type="button" disabled={Boolean(busy) || proxyEditorOpen} onClick={() => returnToAccountList(value)}><span aria-hidden="true">← </span>{t('providerDirectory.close')}</Button></nav>
+            <nav aria-label={t('providerDirectory.close')}><Button appearance="secondary" type="button" disabled={proxyEditorOpen} onClick={() => returnToAccountList(value)}><span aria-hidden="true">← </span>{t('providerDirectory.close')}</Button></nav>
             <header className="journey-heading provider-detail-navigation"><h2 ref={detailHeading} tabIndex={-1}>{value.name}</h2></header>
+            {accountErrors[value.id] && <Notice>{accountErrors[value.id]}</Notice>}
             {error && <Notice>{error}</Notice>}
             {message && <div className="notice success" role="status">{message}</div>}
             <div className="provider-detail-heading"><DetailTooltip content={`${providers.find(provider => provider.id === value.driver)?.display_name ?? t('providerDirectory.other')} · ${t('providerDirectory.account')}`}><span tabIndex={0}>{t('providerDirectory.account')}</span></DetailTooltip>{providerAvailable && !pendingApiKey && <Button appearance="secondary" type="button" data-inline-edit-trigger={value.id} disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => { setProviderEditDraft(undefined); setMessage(''); navigateWorkspace({ kind: 'settings', account: value }); }}>{t('providers.edit')}</Button>}</div>
@@ -646,7 +633,6 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
             {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
-            {currentReadiness && <small className={`status ${currentReadiness.can_delete ? 'ok' : 'pending'}`}>{deletionBlockers.join(' · ')}</small>}
           </div>
           <div className="account-meta">
             <Disclosure title={t('request.technicalDetails')}><dl><div><dt>{t('traffic.upstreamId')}</dt><dd><code>{value.id}</code><CopyButton fluent value={value.id} label={t('providers.copyAccountId')} /></dd></div><div><dt>{t('providers.provider')}</dt><dd><code>{value.driver}</code></dd></div><div><dt>{t('providers.generation')}</dt><dd>{formatNumber(value.credential_generation, locale)}</dd></div></dl></Disclosure>
@@ -662,7 +648,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             <Disclosure title={t('connection.dangerZone')}><p>{t('connection.dangerHint')}</p><div className="row-actions">
               {value.auth_kind === 'oauth' && <Button appearance="secondary" type="button" className="danger" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => void disconnectOAuth(value)}>{t('providers.disconnect')}</Button>}
               {(value.status === 'active' || providerAvailable) && <Button appearance="secondary" type="button" className="danger" disabled={!manageable || pendingApiKey || Boolean(busy) || proxyEditorOpen} onClick={() => void setStatus(value, value.status === 'active' ? 'disabled' : 'active')}>{value.status === 'active' ? t('providers.disable') : t('providers.enable')}</Button>}
-              <Button appearance="secondary" type="button" className="danger" title={deletionBlockers.length > 0 ? deletionBlockers.join(' ') : undefined} disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => void remove(value)}>{t('common.remove')}</Button>
+              <Button appearance="secondary" type="button" className="danger" disabled={!manageable || Boolean(busy) || proxyEditorOpen} onClick={() => void remove(value)}>{t(accountActions[value.id] === 'deleting' ? 'providers.deleting' : 'common.remove')}</Button>
             </div></Disclosure>
           </div>
     </section>;
@@ -676,6 +662,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       <div className="account-list provider-directory">{statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('status.active')} empty={t('providers.empty')} />}{statusFilter.values.map((value) => {
         const providerAvailable = providers.some((provider) => provider.id === value.driver);
         const manageable = canManage(value);
+        const accountBusy = Boolean(accountActions[value.id]) || Boolean(busy) || proxyEditorOpen || providerWorkspaceActive;
         const capabilities = quotaCapability(value);
         const memberships = providerGroups.groups.filter((group) => group.member_ids.includes(value.id));
         const detailOpen = detailAccount?.id === value.id;
@@ -688,6 +675,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
         const quota = cachedQuota && cachedQuota.generation === generation ? cachedQuota.snapshot : undefined;
         const quotaRefreshFailed = Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.refreshFailed);
         return <div className="account provider-account" data-upstream-id={value.id} key={value.id}>
+          {!workspace && accountErrors[value.id] && <Notice>{accountErrors[value.id]}</Notice>}
           <div className="provider-directory-row">
             <div className="provider-directory-identity">
             <DetailTooltip content={`${providerName} · ${t('providerDirectory.account')}`}><b tabIndex={0}>{value.name}</b></DetailTooltip>
@@ -700,10 +688,10 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
             {capabilities && <div className="provider-directory-summary" aria-busy={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)}><small>{t('quota.title')}</small><span role="status">{cachedQuota && cachedQuota.generation === generation && cachedQuota.busy ? t('quota.refreshing') : cachedQuota && cachedQuota.generation === generation && cachedQuota.queued ? t('quota.queued') : <QuotaSummary snapshot={quota} refreshFailed={quotaRefreshFailed} showWindowReset showResetCreditExpiryInTooltip={capabilities.reset_credit_expiry} />}</span></div>}
             <div className="provider-directory-actions">
               {capabilities && <Button appearance="secondary" type="button" disabled={!token || !(value.tenant_external_id ?? tenant) || value.status !== 'active' || Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} onClick={() => void quotaReads.read(value)}>{t('quota.refreshAccount')}</Button>}
-              <Button data-manage-account-trigger={value.id} appearance="secondary" type="button" aria-expanded={detailOpen} aria-controls={`provider-details-${value.id}`} disabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onClick={() => detailOpen ? returnToAccountList(value) : openAccount(value)}>{t('providerDirectory.open')}</Button>
+              <Button data-manage-account-trigger={value.id} appearance="secondary" type="button" aria-expanded={detailOpen} aria-controls={`provider-details-${value.id}`} disabled={accountBusy} onClick={() => detailOpen ? returnToAccountList(value) : openAccount(value)}>{t(accountActions[value.id] === 'deleting' ? 'providers.deleting' : 'providerDirectory.open')}</Button>
               {accountStatus.needsReauthorization && reauthorizationAction(value, true, providerWorkspaceActive)}
             </div>
-            <div className="provider-sync-slot"><ManagedModelSync accountId={value.id} tenant={value.tenant_external_id ?? tenant} token={token} disabled={!manageable || !providerAvailable || value.status !== 'active' || Boolean(busy) || proxyEditorOpen} reviewModelsDisabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} reviewPricingDisabled={Boolean(busy) || proxyEditorOpen || providerWorkspaceActive} onReviewModels={() => openAccount(value)} onReviewPricing={onOpenPricing ? () => onOpenPricing(value.tenant_external_id ?? tenant) : undefined} onReconciled={() => {
+            <div className="provider-sync-slot"><ManagedModelSync accountId={value.id} tenant={value.tenant_external_id ?? tenant} token={token} disabled={!manageable || !providerAvailable || value.status !== 'active' || accountBusy} reviewModelsDisabled={accountBusy} reviewPricingDisabled={accountBusy} onReviewModels={() => openAccount(value)} onReviewPricing={onOpenPricing ? () => onOpenPricing(value.tenant_external_id ?? tenant) : undefined} onReconciled={() => {
               setRouteCacheRevisions((current) => ({ ...current, [value.id]: (current[value.id] ?? 0) + 1 }));
               void onChanged().catch(reason => { if (!(reason instanceof AccountListRefreshError) && ownsWorkspace()) setError(messageOf(reason, t('common.requestFailed'))); });
             }} /></div>
