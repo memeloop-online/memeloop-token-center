@@ -1,7 +1,7 @@
 use super::super::routing::{
     bump_credential_grant_revisions, bump_route_group_relation_timestamps,
-    ensure_explicit_custom_reservation_bounds, ensure_route_has_eligible_candidate,
-    lock_routing_relation_writes,
+    ensure_explicit_custom_reservation_bounds, ensure_route_has_eligible_candidate, lock_endpoints,
+    lock_route,
 };
 use super::super::*;
 
@@ -108,7 +108,14 @@ impl Database {
             .await?
             .ok_or(AppError::NotFound)?
             .try_get("id")?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_route(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            &[input.upstream_account_id],
+            &[],
+        )
+        .await?;
         let account_tenant: String = sqlx::query(
             "SELECT tenant_id FROM upstream_accounts WHERE id = $1 AND status = 'active'",
         )
@@ -196,6 +203,19 @@ impl Database {
         let public_model = input.public_model.trim();
         let upstream_model = input.upstream_model.trim();
         let mut tx = self.begin_write_transaction().await?;
+        let tenant_id: String = sqlx::query_scalar("SELECT id FROM tenants WHERE external_id = $1")
+            .bind(tenant_external_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        lock_route(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            &[input.upstream_account_id],
+            &[],
+        )
+        .await?;
         let current = sqlx::query(
             "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
         )
@@ -205,8 +225,6 @@ impl Database {
         .await?
         .ok_or(AppError::NotFound)?;
         let current_view = model_route_view(current)?;
-        let tenant_id = current_view.tenant_id.to_string();
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
         let unchanged = current_view.public_model == public_model
             && current_view.upstream_account_id == input.upstream_account_id
             && current_view.upstream_model == upstream_model
@@ -313,7 +331,7 @@ impl Database {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(AppError::NotFound)?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_route(&mut tx, &tenant_id, route_id, &[], &[]).await?;
         let current = sqlx::query(
             "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
         )
@@ -383,7 +401,7 @@ impl Database {
             return Ok(());
         };
         let tenant_id: String = tenant_id.try_get("tenant_id")?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_route(&mut tx, &tenant_id, route_id, &[], &[]).await?;
         let route = sqlx::query(
             "SELECT enabled, updated_at FROM model_routes WHERE id = $1 AND tenant_id = $2",
         )
@@ -440,6 +458,7 @@ impl Database {
         .into_iter()
         .map(|row| parse_uuid(row.try_get("id")?))
         .collect::<Result<Vec<_>, _>>()?;
+        lock_endpoints(&mut tx, &tenant_id, &granted_key_ids, &route_group_ids).await?;
         // Keep the managed identity as a tombstone while the composite foreign
         // key continues to reject every cross-tenant ownership edge.
         sqlx::query("UPDATE managed_model_routes SET model_route_id = NULL, operator_override = 1 WHERE tenant_id = $1 AND model_route_id = $2")
