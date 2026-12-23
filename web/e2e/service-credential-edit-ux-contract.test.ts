@@ -22,6 +22,8 @@ declare global {
         body?: string;
       }>;
       releaseIssue: (token: string) => void;
+      releaseServiceEdit: (status: number) => void;
+      releaseClientEdit: (status: number) => void;
       releaseRoutingResponse: (status: number) => void;
       releaseCredentialScopeA: () => void;
       releaseCredentialCursor: () => void;
@@ -91,11 +93,11 @@ test('service credential edit panel shares the create form and saves through PAT
   await row.getByRole('button', { name: '编辑', exact: true }).click();
 
   const form = page.locator('form.service-credential-create');
-  await form.getByText('编辑服务凭据', { exact: false }).waitFor();
-  const back = form.getByRole('button', { name: '返回', exact: true });
-  const title = form.getByRole('heading', { name: /编辑服务凭据/ });
+  const title = page.getByRole('heading', { name: /编辑服务凭据/ });
+  await title.waitFor();
+  const back = page.locator('.service-credential-edit-workspace > .journey-heading').getByRole('button', { name: '返回', exact: true });
   const [backBox, titleBox] = await Promise.all([back.boundingBox(), title.boundingBox()]);
-  assert.ok(backBox && titleBox && backBox.x < titleBox.x, 'Back stays at the editor’s top-left');
+  assert.ok(backBox && titleBox && backBox.x < titleBox.x, 'Back stays at the editor’s top-left in the shared journey heading');
   const name = form.getByRole('textbox', { name: '名称', exact: true });
   assert.equal(await name.inputValue(), 'Existing service credential');
   const tenant = form.getByRole('combobox', { name: '租户范围', exact: true });
@@ -138,8 +140,67 @@ test('service credential edit panel shares the create form and saves through PAT
   const patches = await page.evaluate(() => window.credentialFixture.requests.filter((request) => request.method === 'PATCH').map((request) => JSON.parse(request.body ?? '{}')));
   assert.deepEqual(patches.at(-1), { tenant_external_id: null }, 'selecting the global option sends an explicit null, never an inferred one');
   await page.locator('.credential-compact-row', { hasText: '统计报表集成' }).getByRole('button', { name: '编辑', exact: true }).click();
-  await form.getByRole('button', { name: '返回', exact: true }).click();
+  await back.click();
   await page.getByRole('button', { name: '创建服务凭据表单', exact: true }).waitFor();
+});
+
+test('a pending service edit can return and a late result cannot close another edit', { timeout: 60_000 }, async (context) => {
+  const page = await editFixturePage(context, 'scenario=service-edit&second-service&late-edit');
+  if (!page) return;
+  const firstRow = page.locator('.credential-compact-row', { hasText: 'Existing service credential' });
+  await firstRow.getByRole('button', { name: '编辑', exact: true }).click();
+  const firstForm = page.locator('.service-credential-edit-workspace form.service-credential-create');
+  await firstForm.getByRole('textbox', { name: '名称', exact: true }).fill('待保存的服务身份');
+  await firstForm.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.waitForFunction(() => window.credentialFixture.requests.filter((request) => request.method === 'PATCH').length === 1);
+
+  const back = page.locator('.service-credential-edit-workspace > .journey-heading').getByRole('button', { name: '返回', exact: true });
+  assert.equal(await back.isEnabled(), true, 'a pending save must not disable the shared Back entry');
+  await back.click();
+  const secondRow = page.locator('.credential-compact-row', { hasText: 'Other service credential' });
+  await secondRow.getByRole('button', { name: '编辑', exact: true }).click();
+  const secondForm = page.locator('.service-credential-edit-workspace form.service-credential-create');
+  const secondName = secondForm.getByRole('textbox', { name: '名称', exact: true });
+  await secondName.fill('保留的新编辑草稿');
+  const loadsBeforeRelease = await page.evaluate(() => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/service-tokens')).length);
+  await page.evaluate(() => window.credentialFixture.releaseServiceEdit(200));
+  await page.waitForFunction((count) => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/service-tokens')).length > count, loadsBeforeRelease);
+
+  assert.equal(await secondForm.isVisible(), true, 'late success for service A cannot close service B');
+  assert.equal(await secondName.inputValue(), '保留的新编辑草稿', 'late success for service A cannot replace service B’s draft');
+  assert.equal(await page.getByText('已更新 待保存的服务身份。', { exact: true }).count(), 0, 'late success cannot publish into another editor');
+  await back.click();
+  await page.locator('.credential-compact-row', { hasText: '待保存的服务身份' }).getByRole('button', { name: '编辑', exact: true }).waitFor();
+});
+
+test('a late service edit failure preserves a new create draft and one-time plaintext', { timeout: 60_000 }, async (context) => {
+  const page = await editFixturePage(context, 'scenario=service-edit&late-edit');
+  if (!page) return;
+  const firstRow = page.locator('.credential-compact-row', { hasText: 'Existing service credential' });
+  await firstRow.getByRole('button', { name: '编辑', exact: true }).click();
+  const firstForm = page.locator('.service-credential-edit-workspace form.service-credential-create');
+  await firstForm.getByRole('textbox', { name: '名称', exact: true }).fill('待保存的服务身份');
+  await firstForm.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.waitForFunction(() => window.credentialFixture.requests.filter((request) => request.method === 'PATCH').length === 1);
+  const back = page.locator('.service-credential-edit-workspace > .journey-heading').getByRole('button', { name: '返回', exact: true });
+  assert.equal(await back.isEnabled(), true);
+  await back.click();
+
+  await page.getByRole('button', { name: '创建服务凭据表单', exact: true }).click();
+  const createForm = page.locator('form.service-credential-create');
+  const createName = createForm.getByRole('textbox', { name: '名称', exact: true });
+  await createName.fill('保留的新创建草稿');
+  await createForm.getByRole('checkbox', { name: '读取请求与用量 (requests:read)' }).check();
+  await createForm.getByRole('button', { name: '创建服务凭据', exact: true }).click();
+  await page.waitForFunction(() => window.credentialFixture.requests.filter((request) => request.method === 'POST' && request.path === '/internal/v1/service-tokens').length === 1);
+  await page.evaluate(() => window.credentialFixture.releaseIssue('mts_service_secret_while_edit_pending'));
+  await page.getByText('mts_service_secret_while_edit_pending', { exact: true }).waitFor();
+
+  await page.evaluate(() => window.credentialFixture.releaseServiceEdit(503));
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  assert.equal(await createName.inputValue(), '保留的新创建草稿', 'late edit failure cannot reset the new create draft');
+  assert.equal(await page.getByText('mts_service_secret_while_edit_pending', { exact: true }).isVisible(), true, 'late edit failure cannot clear the one-time plaintext');
+  assert.equal(await page.getByText('fixture late service edit failed', { exact: false }).count(), 0, 'late edit failure cannot publish an error into the replacement form');
 });
 
 test('a transient service edit failure preserves the draft and retries the same PATCH', { timeout: 60_000 }, async (context) => {

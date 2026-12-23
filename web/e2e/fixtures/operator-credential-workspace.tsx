@@ -27,6 +27,8 @@ interface FixtureState {
   calls: string[];
   requests: RecordedRequest[];
   releaseIssue: (token: string) => void;
+  releaseServiceEdit: (status: number) => void;
+  releaseClientEdit: (status: number) => void;
   releaseRoutingResponse: (status: number) => void;
   releaseCredentialScopeA: () => void;
   releaseCredentialCursor: () => void;
@@ -57,9 +59,12 @@ let serviceEditState = {
 
 const pendingServicePages: Array<(status: number) => void> = [];
 const pendingIssues: Array<(response: Response) => void> = [];
+const pendingServiceEdits: Array<(status: number) => void> = [];
+const pendingClientEdits: Array<(status: number) => void> = [];
 const pendingRouting: Array<(response: Response) => void> = [];
 let clientCredentialValue = 'mtc_client_copied';
 let clientCredentialGeneration = 1;
+const clientEditedAliases = new Map<string, string>();
 const routingResponse = { key_id: 'key-form', route_ids: [], route_group_ids: [], effective_route_ids: [], grant_revision: 1, updated_at: 1 };
 const pendingCredentialScopeA: Array<(response: Response) => void> = [];
 const pendingCredentialCursor: Array<(response: Response) => void> = [];
@@ -77,6 +82,16 @@ window.credentialFixture = {
     const resolve = pendingIssues.shift();
     if (!resolve) throw new Error('no pending service credential issuance');
     resolve(json({ token }));
+  },
+  releaseServiceEdit(status) {
+    const resolve = pendingServiceEdits.shift();
+    if (!resolve) throw new Error('no pending service credential edit');
+    resolve(status);
+  },
+  releaseClientEdit(status) {
+    const resolve = pendingClientEdits.shift();
+    if (!resolve) throw new Error('no pending client credential edit');
+    resolve(status);
   },
   releaseCredentialScopeA() {
     const resolve = pendingCredentialScopeA.shift();
@@ -220,13 +235,21 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       return json({ error: { code: 'service_unavailable', message: 'fixture credential service temporarily unavailable' } }, 503);
     }
     const body = JSON.parse(String(init?.body ?? '{}'));
-    serviceEditState = {
-      ...serviceEditState,
-      name: typeof body.name === 'string' ? body.name : serviceEditState.name,
-      scopes: Array.isArray(body.scopes) ? body.scopes : serviceEditState.scopes,
-      tenant_external_id: body.tenant_external_id === undefined ? serviceEditState.tenant_external_id : body.tenant_external_id,
+    const update = () => {
+      serviceEditState = {
+        ...serviceEditState,
+        name: typeof body.name === 'string' ? body.name : serviceEditState.name,
+        scopes: Array.isArray(body.scopes) ? body.scopes : serviceEditState.scopes,
+        tenant_external_id: body.tenant_external_id === undefined ? serviceEditState.tenant_external_id : body.tenant_external_id,
+      };
+      return json(serviceEditState);
     };
-    return json(serviceEditState);
+    if (parameters.has('late-edit')) {
+      return new Promise<Response>(resolve => pendingServiceEdits.push(status => resolve(status === 200
+        ? update()
+        : json({ error: { message: 'fixture late service edit failed' } }, status))));
+    }
+    return update();
   }
   if (url.pathname === '/internal/v1/service-tokens' && parameters.has('paged-service-directory')) {
     if (!url.searchParams.has('before_id')) return json(Array.from({ length: 100 }, (_, index) => ({
@@ -236,17 +259,23 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return new Promise<Response>(resolve => pendingServicePages.push(status => resolve(status === 200
       ? json([{ ...serviceEditState, created_at: 41 }]) : json({ error: { message: 'Fixture later service page unavailable' } }, status))));
   }
-  if (url.pathname === '/internal/v1/service-tokens') return json([{
-    service_id: 'service-existing',
-    name: scenario === 'service-edit' ? serviceEditState.name : 'Existing service credential',
-    credential_generation: 1,
-    credential_copy_available: scenario === 'service-copy' && !parameters.has('missing-original'),
-    fingerprint: 'fixture-fingerprint',
-    scopes: scenario === 'service-edit' ? serviceEditState.scopes : ['keys:read'],
-    tenant_external_id: scenario === 'service-edit' ? serviceEditState.tenant_external_id : (initialTenant || 'tenant-a'),
-    status: parameters.has('revoked') ? 'revoked' : parameters.has('suspended') ? 'suspended' : 'active',
-    created_at: 1_700_000_000_000,
-  }]);
+  if (url.pathname === '/internal/v1/service-tokens') return json([
+    {
+      service_id: 'service-existing',
+      name: scenario === 'service-edit' ? serviceEditState.name : 'Existing service credential',
+      credential_generation: 1,
+      credential_copy_available: scenario === 'service-copy' && !parameters.has('missing-original'),
+      fingerprint: 'fixture-fingerprint',
+      scopes: scenario === 'service-edit' ? serviceEditState.scopes : ['keys:read'],
+      tenant_external_id: scenario === 'service-edit' ? serviceEditState.tenant_external_id : (initialTenant || 'tenant-a'),
+      status: parameters.has('revoked') ? 'revoked' : parameters.has('suspended') ? 'suspended' : 'active',
+      created_at: 1_700_000_000_000,
+    },
+    ...(parameters.has('second-service') ? [{
+      service_id: 'service-other', name: 'Other service credential', credential_generation: 1, credential_copy_available: false,
+      fingerprint: 'fixture-other-fingerprint', scopes: ['requests:read'], tenant_external_id: 'tenant-a', status: 'active', created_at: 1_699_999_999_000,
+    }] : []),
+  ]);
   if (scenario === 'client-copy' && url.pathname === '/internal/v1/keys/key-copy/routing') return json({ ...routingResponse, key_id: 'key-copy' });
   if (url.pathname === '/internal/v1/keys/key-copy/copy' && method === 'POST') {
     return json({ key_id: 'key-copy', credential_generation: clientCredentialGeneration, key: clientCredentialValue });
@@ -317,7 +346,16 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       return json({ key_id: 'key-created', key: 'mtc_fixture_created' });
     }
     if (url.pathname === '/internal/v1/keys/key-form/policy' && method === 'PUT') return json({});
-    if (url.pathname === '/internal/v1/keys/key-form/alias' && method === 'PATCH') return json({});
+    if (url.pathname === '/internal/v1/keys/key-form/alias' && method === 'PATCH') {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      if (parameters.has('late-client-edit')) {
+        return new Promise<Response>(resolve => pendingClientEdits.push(status => {
+          if (status === 200) clientEditedAliases.set('key-form', body.alias);
+          resolve(status === 200 ? json({}) : json({ error: { message: 'fixture late client edit failed' } }, status));
+        }));
+      }
+      return json({});
+    }
     if (/^\/internal\/v1\/keys\/[^/]+\/routing$/.test(url.pathname) && url.pathname !== '/internal/v1/keys/key-form/routing') {
       return json({ ...routingResponse, key_id: url.pathname.split('/')[4] });
     }
@@ -328,7 +366,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       // A legacy identity whose external ID legitimately carries surrounding
       // whitespace; picking it must bind the exact ID, never a trimmed rewrite.
       ...(parameters.has('padded-principal') ? [credential('Padded owner client', 'tenant-a', 'key-padded', ' padded-owner ')] : []),
-      credential(localStorage.getItem('mtc-locale')?.startsWith('zh') ? '研发工作区' : 'Research workspace', 'tenant-a', 'key-form'),
+      credential(clientEditedAliases.get('key-form') ?? (localStorage.getItem('mtc-locale')?.startsWith('zh') ? '研发工作区' : 'Research workspace'), 'tenant-a', 'key-form'),
     ]);
     if (url.pathname === '/internal/v1/keys/key-form/rotate' && method === 'POST') return json({ key: 'mtc_fixture_rotated' });
   }
