@@ -97,7 +97,8 @@ async function fixture(context: TestContext, { locale = 'en', reauthorize = fals
   const code = workspace.locator('.manual-authorization input');
   const complete = workspace.getByRole('button', { name: chinese ? '完成授权' : 'Complete authorization', exact: true });
   const start = workspace.getByRole('button', { name: chinese ? '开始登录' : 'Start login', exact: true });
-  const close = workspace.getByRole('button', { name: chinese ? '关闭' : 'Close', exact: true });
+  const backLabel = chinese ? '返回账号列表' : 'Back to account list';
+  const close = workspace.getByRole('button', { name: reauthorize ? (chinese ? '关闭' : 'Close') : backLabel, exact: true });
   const copy = authorizationJourneyCopy(locale);
   await start.click();
   await code.fill('synthetic-code#synthetic-state');
