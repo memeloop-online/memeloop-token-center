@@ -24,6 +24,17 @@ struct ModelCapabilities {
     generation_schema_conflicted: bool,
 }
 
+fn provider_window(provider: &crate::provider::ProviderType, upstream_model: &str) -> Option<u64> {
+    catalog::profile(&provider.id, upstream_model)
+        .map(|profile| profile.window)
+        .or_else(|| {
+            provider
+                .codex_model_capabilities
+                .as_ref()?
+                .fallback_context_window
+        })
+}
+
 fn observe_window(window: &mut Option<u64>, tokens: Option<i64>, fallback: Option<u64>) {
     let known = tokens
         .and_then(|value| u64::try_from(value).ok())
@@ -92,7 +103,7 @@ pub(in crate::api) async fn list_models(
         observe_window(
             &mut capabilities.context_window,
             source.context_window,
-            None,
+            provider_window(provider, &source.upstream_model),
         );
         if source.protocol == "openai" {
             capabilities.observe_openai_inputs(&source.driver, &source.upstream_model);
@@ -173,12 +184,15 @@ fn anthropic_models_page(
     let mut windows = BTreeMap::new();
     for source in sources
         .iter()
-        .filter(|source| source.protocol == "anthropic" && providers.get(&source.driver).is_some())
+        .filter(|source| source.protocol == "anthropic")
     {
+        let Some(provider) = providers.get(&source.driver) else {
+            continue;
+        };
         observe_window(
             windows.entry(source.public_model.clone()).or_default(),
             source.context_window,
-            None,
+            provider_window(provider, &source.upstream_model),
         );
     }
     let models = windows.keys().cloned().collect::<Vec<_>>();
@@ -709,7 +723,16 @@ mod tests {
         ];
         for _ in 0..2 {
             let response = codex_models_response(&providers, &sources, "0.154.0");
+            let anthropic =
+                sources
+                    .each_ref()
+                    .map(|item| crate::db::GrantedModelCapabilitySource {
+                        protocol: "anthropic".into(),
+                        ..source(&item.public_model, item.context_window)
+                    });
+            let page = anthropic_models_page(&providers, &anthropic, 10, None, None).unwrap();
             for (index, expected) in [32_768, 524_288, 262_144].into_iter().enumerate() {
+                assert_eq!(page["data"][index]["context_window"], expected);
                 assert_eq!(response["models"][index]["context_window"], expected);
                 assert_eq!(response["models"][index]["max_context_window"], expected);
             }
