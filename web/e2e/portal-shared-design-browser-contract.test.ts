@@ -80,6 +80,7 @@ test('Portal shares Fluent controls, surfaces and metric styling across themes',
       await page.locator('.credential-visibility').click(); assert.equal(await input.getAttribute('type'), 'password');
       await page.locator('.self-sign-in button[type="submit"]').click();
       await page.locator('.self-overview .self-account-summary').waitFor();
+      await page.locator('.self-overview .self-limit-snapshot').waitFor();
       assert.equal(await page.locator('.self-overview > .mtc-data-surface').count(), 3);
       assert.equal(await page.locator('.self-overview > .panel').count(), 0, 'surface is reused, not nested in a second panel');
       assert.equal(await page.locator('.self-overview-metrics .metric').count(), 5);
