@@ -556,9 +556,8 @@ Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身�
   seed.clientCredential = rotated.key;
   await clientCredentialInput(page).fill(rotated.key);
   await page.getByRole('button', { name: '进入', exact: true }).click();
-  await clientCredentialInput(page).waitFor({ state: 'hidden' });
   await openAppRoute(page, 'portal', 'sessions');
-  await visible(page.locator('.self-sessions .session-card').first());
+  await visible(page.locator('.self-sessions tbody').getByRole('button', { name: /^打开 / }).first());
   assert.equal((await page.locator('.self-sessions').textContent() ?? '').includes(seed.clientKeyId), false);
 });
 
@@ -566,7 +565,7 @@ Then('会话界面支持中英文亮暗主题、键盘和 320 与 375 像素视�
   const page = this.requirePage();
   await page.setViewportSize({ width: 320, height: 740 });
   await noHorizontalOverflow(page);
-  const timeline = page.locator('.self-sessions .session-card').first().getByRole('button', { name: /^打开 / });
+  const timeline = page.locator('.self-sessions tbody').getByRole('button', { name: /^打开 / }).first();
   await timeline.focus();
   await page.keyboard.press('Enter');
   await visible(page.locator('.self-sessions .session-detail'));
