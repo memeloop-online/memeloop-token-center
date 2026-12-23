@@ -95,7 +95,7 @@ test('credential route access retries incomplete catalogs and finds models beyon
     await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.inline-editor .routing-editor');
     await editor.getByRole('button', { name: 'Individual model grants (1)', exact: true }).click();
-    const input = editor.getByRole('combobox', { name: 'Specific routes', exact: true });
+    const input = editor.getByRole('combobox', { name: 'Individual relay models', exact: true });
     await input.fill('gpt-6-astra');
     await editor.getByRole('alert').first().waitFor();
     assert.equal(await page.getByText('No matches', { exact: true }).count(), 0, 'a failed second page is not a search miss');
@@ -457,8 +457,8 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       await client.evaluate(() => { document.documentElement.dataset.accountCatalogAvailable = 'true'; });
       await retryCatalog.click();
       await retryCatalog.waitFor({ state: 'hidden' });
-      const routes = create.getByRole('combobox', { name: english ? 'Specific routes' : '具体路由', exact: true });
-      const groups = create.getByRole('combobox', { name: english ? 'Route groups' : '路由组', exact: true });
+      const routes = create.getByRole('combobox', { name: english ? 'Individual relay models' : '单独授权的中转模型', exact: true });
+      const groups = create.getByRole('combobox', { name: english ? 'Model groups' : '模型组', exact: true });
       await groups.waitFor();
       assert.equal(await routes.isVisible(), false, 'route groups are the primary authorization choice; direct model grants remain available on demand');
       await create.getByRole('button', { name: english ? 'Individual model grants (0)' : '单独授权模型（0）', exact: true }).click();
@@ -491,7 +491,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       assert.match(await preview.innerText(), /Research group/);
       assert.match(await preview.innerText(), english ? /Direct grant/ : /直接授权/);
       assert.equal(await preview.getByText(/Team Kimi/).count(), 0, 'a dedicated route and its group must not authorize the other account');
-      assert.equal(await create.getByRole('link', { name: /dedicated route|专用路由/ }).getAttribute('href'), '/routes');
+      assert.equal(await create.getByRole('link', { name: /dedicated relay model|专用中转模型/ }).getAttribute('href'), '/routes');
       assert.equal(await create.locator('.schema-array').count(), 0, 'routing IDs have one named control each');
       assert.equal(await create.getByText('Unsupported field schema', { exact: false }).count(), 0);
       await create.locator('#root_alias').fill('Created client');
@@ -578,7 +578,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     const pagedRouting = pagedCatalog.locator('.inline-editor .routing-editor');
     const pagedPreview = pagedRouting.getByRole('region', { name: 'Authorization scope preview' });
     await pagedPreview.getByText(/Spark disabled/, { exact: false }).waitFor();
-    assert.equal(await pagedPreview.getByText(/Unknown route/).count(), 0, 'a grant stored beyond the first catalog page resolves its route name once paging completes');
+    assert.equal(await pagedPreview.getByText(/Unknown relay model/).count(), 0, 'a grant stored beyond the first catalog page resolves its route name once paging completes');
     await pagedRouting.getByRole('button', { name: 'Individual model grants (1)', exact: true }).click();
     assert.match(await pagedRouting.locator('.selection-chip').innerText(), /Spark disabled/, 'the paged-in grant stays selected under its own name');
     await pagedCatalog.close();
@@ -593,14 +593,14 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     const exactRouting = exactCatalog.locator('.inline-editor .routing-editor');
     const exactPreview = exactRouting.getByRole('region', { name: 'Authorization scope preview' });
     await exactPreview.getByText(/Spark disabled/, { exact: false }).waitFor();
-    assert.equal(await exactPreview.getByText(/Unknown route/).count(), 0, 'a catalog sized to an exact page multiple still resolves every grant');
+    assert.equal(await exactPreview.getByText(/Unknown relay model/).count(), 0, 'a catalog sized to an exact page multiple still resolves every grant');
     await exactCatalog.close();
 
     const stuckCatalog = await browser.newPage();
     await stuckCatalog.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await stuckCatalog.goto(`${fixture('client-form')}&paged-route-catalog-stuck`);
     await stuckCatalog.getByText('Research workspace', { exact: true }).waitFor();
-    await stuckCatalog.getByRole('alert').filter({ hasText: 'The existing route list could not be loaded completely. Try again.' }).first().waitFor();
+    await stuckCatalog.getByRole('alert').filter({ hasText: 'Existing relay models could not be loaded completely. Try again.' }).first().waitFor();
     const stuckReads = await stuckCatalog.evaluate(() => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/model-routes?')).length);
     assert.equal(stuckReads, 2, 'a non-advancing cursor fails after the repeated page instead of paging forever');
     await stuckCatalog.close();

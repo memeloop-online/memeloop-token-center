@@ -12,7 +12,8 @@ use super::create_idempotency::{
     request_fingerprint,
 };
 use super::equivalence::{
-    find_equivalent_route_in_transaction, route_relations_match_in_transaction, same_ids,
+    DIRECT_MODELS, direct_models, find_equivalent_route_in_transaction,
+    route_relations_match_in_transaction, same_ids,
 };
 use super::grant_revisions::{
     compare_and_bump_route_grant_revision, lock_create, lock_endpoints, lock_route,
@@ -23,8 +24,8 @@ use super::input::{
     resolve_existing_route_group_names, validate_route_fields,
 };
 use super::types::{
-    CreateRoutedModelRouteInput, CreateRoutedModelRouteResult, ReplaceRouteRoutingInput,
-    RouteCreateDisposition, RouteCreateIdempotencyKey, RouteRoutingView,
+    AccountModels, CreateRoutedModelRouteInput, CreateRoutedModelRouteResult, Overrides,
+    ReplaceRouteRoutingInput, RouteCreateDisposition, RouteCreateIdempotencyKey, RouteRoutingView,
     UpdateRoutedModelRouteInput,
 };
 use crate::provider::ModelRouteView;
@@ -34,6 +35,79 @@ mod retirement;
 
 #[path = "archive.rs"]
 mod archive;
+
+fn normalize_models(
+    mut models: AccountModels,
+    confirmed: Vec<Uuid>,
+    ids: &[Uuid],
+    default: &str,
+) -> Result<Overrides, AppError> {
+    for (id, name) in &mut models {
+        if !ids.contains(id) {
+            return Err(AppError::BadRequest(
+                "upstream_models_by_account requires explicitly selected accounts".into(),
+            ));
+        }
+        *name = name.trim().to_owned();
+        if name.is_empty() || name.len() > 500 || name.chars().any(char::is_control) {
+            return Err(AppError::BadRequest(
+                "invalid upstream model override".into(),
+            ));
+        }
+    }
+    models.retain(|_, name| name.as_str() != default.trim());
+    let mut result = Overrides {
+        names: models,
+        ..Default::default()
+    };
+    for id in confirmed {
+        if !result.names.contains_key(&id) || !result.confirmed.insert(id) {
+            return Err(AppError::BadRequest(
+                "custom_model_confirmed_accounts requires unique accounts with model overrides"
+                    .into(),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+async fn edit_models(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant: &str,
+    route: Uuid,
+    submitted: Option<AccountModels>,
+    confirmed: Option<Vec<Uuid>>,
+    ids: &[Uuid],
+    default: &str,
+) -> Result<Overrides, AppError> {
+    let (submitted, confirmed) = match (submitted, confirmed) {
+        (Some(names), Some(accounts)) => return normalize_models(names, accounts, ids, default),
+        partial => partial,
+    };
+    let (_, mut models, _) = direct_models(
+        sqlx::query(DIRECT_MODELS)
+            .bind(tenant)
+            .bind(route.to_string())
+            .fetch_all(&mut **tx)
+            .await?,
+    )?;
+    models
+        .names
+        .retain(|id, name| ids.contains(id) && name.as_str() != default.trim());
+    if let Some(names) = submitted {
+        let mut updated = normalize_models(names, Vec::new(), ids, default)?;
+        updated.confirmed = models.confirmed;
+        updated.confirmed.retain(|id| {
+            updated.names.contains_key(id) && updated.names.get(id) == models.names.get(id)
+        });
+        return Ok(updated);
+    }
+    if let Some(confirmed) = confirmed {
+        return normalize_models(models.names, confirmed, ids, default);
+    }
+    models.confirmed.retain(|id| models.names.contains_key(id));
+    Ok(models)
+}
 
 async fn lock_replacement(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
@@ -88,6 +162,16 @@ impl Database {
         let current = sqlx::query("SELECT public_model, upstream_model, protocol, priority, created_at, enabled, updated_at FROM model_routes WHERE id = $1 AND tenant_id = $2 AND archived_at IS NULL")
             .bind(route_id.to_string()).bind(&tenant_id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
         let current_updated_at: i64 = current.try_get("updated_at")?;
+        let models = edit_models(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            input.upstream_models_by_account,
+            input.custom_model_confirmed_accounts,
+            &upstream_ids,
+            &input.upstream_model,
+        )
+        .await?;
         if current_updated_at != input.expected_updated_at {
             let base_is_replay = current.try_get::<String, _>("public_model")?
                 == input.public_model.trim()
@@ -110,6 +194,7 @@ impl Database {
                     &mut tx,
                     &tenant_id,
                     route_id,
+                    &models,
                     &upstream_ids,
                     &included,
                     &excluded,
@@ -195,6 +280,7 @@ impl Database {
                 route_id,
                 tenant_id: &tenant_id,
                 upstream_model: input.upstream_model.trim(),
+                models: &models,
                 upstream_ids: &upstream_ids,
                 included_provider_group_ids: &included,
                 excluded_provider_group_ids: &excluded,
@@ -266,6 +352,12 @@ impl Database {
         )?;
         let upstream_ids =
             bounded_unique_ids(input.upstream_account_ids.clone(), "upstream accounts")?;
+        let models = normalize_models(
+            input.upstream_models_by_account.clone(),
+            input.custom_model_confirmed_accounts.clone(),
+            &upstream_ids,
+            &input.upstream_model,
+        )?;
         let included = bounded_unique_ids(
             input.included_provider_group_ids.clone(),
             "included provider groups",
@@ -286,6 +378,7 @@ impl Database {
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
         let fingerprint = request_fingerprint(RouteCreateFingerprintInput {
+            models: &models,
             tenant_id: &tenant_id,
             public_model: &input.public_model,
             upstream_model: &input.upstream_model,
@@ -354,6 +447,12 @@ impl Database {
             input.priority,
         )?;
         let upstream_ids = bounded_unique_ids(input.upstream_account_ids, "upstream accounts")?;
+        let models = normalize_models(
+            input.upstream_models_by_account,
+            input.custom_model_confirmed_accounts,
+            &upstream_ids,
+            &input.upstream_model,
+        )?;
         let included = bounded_unique_ids(
             input.included_provider_group_ids,
             "included provider groups",
@@ -372,14 +471,17 @@ impl Database {
         let route_group_names = bounded_group_names(input.route_group_names)?;
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
+        let uses_default = !included.is_empty() || upstream_ids.len() > models.names.len();
         let fingerprint = request_fingerprint(RouteCreateFingerprintInput {
+            models: &models,
             tenant_id: &tenant_id,
             public_model: &input.public_model,
             upstream_model: &input.upstream_model,
             protocol: &input.protocol,
             priority: input.priority,
             enabled: input.enabled,
-            custom_model_confirmed: input.custom_model_confirmed,
+            custom_model_confirmed: input.custom_model_confirmed
+                && (idempotency_key.is_some() || uses_default),
             upstream_account_ids: &upstream_ids,
             included_provider_group_ids: &included,
             excluded_provider_group_ids: &excluded,
@@ -436,6 +538,7 @@ impl Database {
             &input.tenant_external_id,
             &input.public_model,
             &input.upstream_model,
+            &models,
             &input.protocol,
             input.priority,
             input.enabled,
@@ -509,6 +612,7 @@ impl Database {
                 route_id,
                 tenant_id: &tenant_id,
                 upstream_model: input.upstream_model.trim(),
+                models: &models,
                 upstream_ids: &upstream_ids,
                 included_provider_group_ids: &included,
                 excluded_provider_group_ids: &excluded,
@@ -651,6 +755,16 @@ impl Database {
             ));
         }
         let upstream_model: String = route.try_get("upstream_model")?;
+        let models = edit_models(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            input.upstream_models_by_account,
+            input.custom_model_confirmed_accounts,
+            &upstream_ids,
+            &upstream_model,
+        )
+        .await?;
         require_members_tenant(&mut tx, "upstream_accounts", &upstream_ids, &tenant_id).await?;
         require_members_tenant(&mut tx, "provider_groups", &included, &tenant_id).await?;
         require_members_tenant(&mut tx, "provider_groups", &excluded, &tenant_id).await?;
@@ -689,6 +803,7 @@ impl Database {
                 route_id,
                 tenant_id: &tenant_id,
                 upstream_model: &upstream_model,
+                models: &models,
                 upstream_ids: &upstream_ids,
                 included_provider_group_ids: &included,
                 excluded_provider_group_ids: &excluded,
@@ -730,17 +845,25 @@ impl Database {
         tenant_id: &str,
         updated_at: i64,
     ) -> Result<RouteRoutingView, AppError> {
-        let upstream_account_ids = select_ids(&self.pool, "SELECT upstream_account_id AS id FROM model_route_upstream_accounts WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY upstream_account_id", tenant_id, route_id).await?;
+        let (upstream_account_ids, models, default_custom) = direct_models(
+            sqlx::query(DIRECT_MODELS)
+                .bind(tenant_id)
+                .bind(route_id.to_string())
+                .fetch_all(&self.pool)
+                .await?,
+        )?;
         let included_provider_group_ids = select_ids(&self.pool, "SELECT provider_group_id AS id FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY provider_group_id", tenant_id, route_id).await?;
         let excluded_provider_group_ids = select_ids(&self.pool, "SELECT provider_group_id AS id FROM model_route_excluded_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY provider_group_id", tenant_id, route_id).await?;
         let route_group_ids = select_ids(&self.pool, "SELECT route_group_id AS id FROM model_route_group_memberships WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY route_group_id", tenant_id, route_id).await?;
         let granted_credential_ids = select_ids(&self.pool, "SELECT key_id AS id FROM routing_grants WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY key_id", tenant_id, route_id).await?;
         let candidate_upstream_account_ids =
             candidate_upstream_ids(&self.pool, tenant_id, route_id).await?;
-        let custom_model_confirmed = sqlx::query("SELECT 1 FROM model_route_upstream_accounts WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' UNION ALL SELECT 1 FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' LIMIT 1")
+        let custom_model_confirmed = default_custom || sqlx::query("SELECT 1 FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 AND catalog_policy = 'explicit_custom' LIMIT 1")
             .bind(tenant_id).bind(route_id.to_string()).fetch_optional(&self.pool).await?.is_some();
         let grant_revision = route_grant_revision(&self.pool, tenant_id, route_id).await?;
         Ok(RouteRoutingView {
+            upstream_models_by_account: models.names,
+            custom_model_confirmed_accounts: models.confirmed.into_iter().collect(),
             route_id,
             upstream_account_ids,
             included_provider_group_ids,

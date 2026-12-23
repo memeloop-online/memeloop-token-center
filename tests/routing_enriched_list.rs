@@ -67,7 +67,7 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
         "sqlite://{}?mode=rwc",
         directory.path().join("routing-list.db").display()
     );
-    let state = AppState::initialize(Config::for_test(database_url))
+    let state = AppState::initialize(Config::for_test(database_url.clone()))
         .await
         .expect("routing list state");
     let pepper = state.config.key_pepper.as_bytes();
@@ -190,7 +190,9 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
             "route_group_names": ["route-group-a"],
             "granted_credential_ids": [key_a.key_id],
             "upstream_model": "custom-a",
-            "protocol": "openai",
+            "upstream_models_by_account": {(account_a.id.to_string()): "account-a-only"},
+            "custom_model_confirmed_accounts": [account_a.id],
+            "protocol": "generation",
             "priority": 0,
             "custom_model_confirmed": true
         })),
@@ -229,6 +231,11 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
     assert_eq!(listed.len(), 1, "tenant filter must scope the base page");
     let listed = &listed[0];
     assert_eq!(listed["id"], route_a["id"]);
+    assert_eq!(listed["upstream_model"], "custom-a");
+    assert_eq!(
+        listed["upstream_models_by_account"],
+        json!({(account_a.id.to_string()): "account-a-only"})
+    );
     assert_ne!(listed["id"], route_b["id"]);
     assert_eq!(
         strings(listed, "upstream_account_ids"),
@@ -251,10 +258,120 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
         [account_a.id.to_string()]
     );
     assert_eq!(listed["custom_model_confirmed"], true);
+    assert_eq!(
+        listed["custom_model_confirmed_accounts"],
+        json!([account_a.id])
+    );
     assert!(listed["grant_revision"].is_i64());
     assert_eq!(strings(listed, "route_group_ids").len(), 1);
     assert!(listed.get("credential_group_ids").is_none());
     assert!(!listed.to_string().contains(&account_b.id.to_string()));
+
+    let route_id = listed["id"].as_str().unwrap();
+    let path = format!("/internal/v1/model-routes/{route_id}/routing");
+    // Lose eligibility for B while group model A is still explicitly confirmed.
+    let tenant_id = serde_json::from_value(listed["tenant_id"].clone()).unwrap();
+    let reload = || {
+        state
+            .db
+            .reload_persisted_generation_upstream(tenant_id, "public-a", account_a.id, pepper)
+    };
+    assert_eq!(
+        reload().await.unwrap().unwrap().upstream_model,
+        "account-a-only"
+    );
+    assert_eq!(
+        state
+            .db
+            .configured_upstream_model_ids(account_a.id)
+            .await
+            .unwrap(),
+        vec!["account-a-only"]
+    );
+    let inspection = sqlx::AnyPool::connect(&database_url).await.unwrap();
+    sqlx::query("UPDATE model_route_upstream_accounts SET catalog_policy = 'required' WHERE model_route_id = $1")
+        .bind(route_id)
+        .execute(&inspection)
+        .await
+        .unwrap();
+    inspection.close().await;
+    assert!(reload().await.unwrap().is_none());
+    let routing = state
+        .db
+        .route_routing(route_id.parse().unwrap(), "list-tenant-a")
+        .await
+        .unwrap();
+    assert!(routing.candidate_upstream_account_ids.is_empty());
+    assert!(routing.custom_model_confirmed);
+    assert!(routing.custom_model_confirmed_accounts.is_empty());
+    let candidates = state
+        .db
+        .list_authorized_upstream_candidates_with_hint(
+            key_a.key_id,
+            tenant_id,
+            "public-a",
+            "generation",
+            memeloop_token_center::db::RouteSelectionOptions {
+                request_endpoint: None,
+                upstream_account_hint: Some(account_a.id),
+                avoid_route_account: None,
+                selection_seed: uuid::Uuid::now_v7(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        candidates.is_empty(),
+        "fallback must not revive group model A"
+    );
+    let mut edit = json!({
+        "tenant_external_id": "list-tenant-a",
+        "upstream_account_ids": listed["upstream_account_ids"],
+        "included_provider_group_ids": listed["included_provider_group_ids"],
+        "excluded_provider_group_ids": listed["excluded_provider_group_ids"],
+        "route_group_ids": listed["route_group_ids"],
+        "granted_credential_ids": listed["granted_credential_ids"],
+        "expected_updated_at": listed["updated_at"],
+        "expected_grant_revision": listed["grant_revision"],
+        "custom_model_confirmed": true,
+        "upstream_models_by_account": {(account_b.id.to_string()): "unselected"}
+    });
+    let (status, _) = request_json(&state, "PUT", &path, &service.token, Some(edit.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    edit["upstream_models_by_account"] = listed["upstream_models_by_account"].clone();
+    // Default confirmation alone cannot authorize the missing override.
+    let (status, _) = request_json(&state, "PUT", &path, &service.token, Some(edit.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    edit["custom_model_confirmed_accounts"] = json!([account_a.id]);
+    edit["upstream_models_by_account"] = json!({});
+    let (status, _) = request_json(&state, "PUT", &path, &service.token, Some(edit.clone())).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "default is not an override"
+    );
+    edit["upstream_models_by_account"] = listed["upstream_models_by_account"].clone();
+    edit["custom_model_confirmed"] = json!(false);
+    let (status, scoped) =
+        request_json(&state, "PUT", &path, &service.token, Some(edit.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{scoped}");
+    assert_eq!(scoped["custom_model_confirmed"], false);
+    assert_eq!(
+        scoped["custom_model_confirmed_accounts"],
+        json!([account_a.id])
+    );
+    edit["expected_updated_at"] = scoped["updated_at"].clone();
+    edit["expected_grant_revision"] = scoped["grant_revision"].clone();
+    edit["custom_model_confirmed"] = json!(true);
+    edit["upstream_models_by_account"] = json!({});
+    edit["custom_model_confirmed_accounts"] = json!([]);
+    let (status, saved) = request_json(&state, "PUT", &path, &service.token, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["upstream_models_by_account"], json!({}));
+    assert_eq!(
+        saved["granted_credential_ids"],
+        listed["granted_credential_ids"]
+    );
 }
 
 #[tokio::test]

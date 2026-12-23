@@ -34,7 +34,7 @@ const labels = {
     errorEyebrow: '页面加载失败', errorTitle: '暂时无法显示此页面', errorDescription: '页面模块未能完成加载。你可以先重试；如果问题仍然存在，请刷新页面。', errorRetry: '重试', errorRefresh: '刷新页面',
     monitoring: '监控', traffic: '流量配置', identity: '身份与权限', system: '系统', creation: '多模态',
     overview: '总览', requests: '请求', sessions: '会话', usage: '用量分析', generations: '生成任务', generate: '创建任务',
-    providers: '上游服务', routes: '模型路由', pricing: '模型计费', credentials: '客户端凭据',
+    providers: '上游服务', routes: '中转模型', pricing: '模型计费', credentials: '客户端凭据',
     'service-credentials': '服务凭据', plugins: '插件', 'system-settings': '系统设置',
   },
   en: {
@@ -43,7 +43,7 @@ const labels = {
     errorEyebrow: 'Page load failed', errorTitle: 'This page cannot be displayed', errorDescription: 'A page module did not finish loading. Try again, or refresh the page if the problem continues.', errorRetry: 'Try again', errorRefresh: 'Refresh page',
     monitoring: 'Monitoring', traffic: 'Traffic configuration', identity: 'Identity and access', system: 'System', creation: 'Multimodal',
     overview: 'Overview', requests: 'Requests', sessions: 'Sessions', usage: 'Usage', generations: 'Generation jobs', generate: 'Create task',
-    providers: 'Upstream services', routes: 'Model routes', pricing: 'Model pricing', credentials: 'Client credentials',
+    providers: 'Upstream services', routes: 'Relay models', pricing: 'Model pricing', credentials: 'Client credentials',
     'service-credentials': 'Service credentials', plugins: 'Plugins', 'system-settings': 'System settings',
   },
 } as const;

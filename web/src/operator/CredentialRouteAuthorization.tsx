@@ -46,15 +46,15 @@ export function CredentialRouteAuthorization({ token, tenant, routes, groups, ro
   const missingRoute = (id: string): ComboboxOption => catalogPending
     ? {
       value: id,
-      label: `${zh ? '路由' : 'Route'} …${id.slice(-6)}`,
+      label: `${zh ? '中转模型' : 'Relay model'} …${id.slice(-6)}`,
       chipDescription: routesLoading ? t('credentials.routesLoading') : t('credentials.routesLoadFailed'),
-      details: `${zh ? '路由 ID' : 'Route ID'}: ${id}`,
+      details: `${zh ? '中转模型 ID' : 'Relay model ID'}: ${id}`,
     }
     : {
       value: id,
-      label: `${zh ? '未知路由' : 'Unknown route'} …${id.slice(-6)}`,
+      label: `${zh ? '未知中转模型' : 'Unknown relay model'} …${id.slice(-6)}`,
       chipDescription: t('credentials.routeMissingChipHint'),
-      details: `${zh ? '路由 ID' : 'Route ID'}: ${id}`,
+      details: `${zh ? '中转模型 ID' : 'Relay model ID'}: ${id}`,
     };
   // Grant-source identity is internal and stable: a direct sentinel plus real
   // group IDs, never translated labels or names, so same-name groups stay
@@ -86,14 +86,14 @@ export function CredentialRouteAuthorization({ token, tenant, routes, groups, ro
     return merged;
   }, []);
   return <>
-    <p className="field-hint">{zh ? '只授权某一账号，请选择该账号的专用路由。' : 'To authorize one account, choose its dedicated route.'} <a href={appHref('operator', 'routes')} target="_blank" rel="noopener noreferrer">{zh ? '新建或查看专用路由（新标签页）' : 'Create or inspect a dedicated route (new tab)'}</a> <DetailTooltip content={zh ? '授权包含整条路由的候选账号。路由组可复用这些路由，后续修改共享路由或组成员也会改变授权范围。' : 'Grants cover every candidate account in a route. Groups reuse these routes; later shared-route or group changes also change the scope.'}><Button appearance="subtle" type="button">{zh ? '授权范围说明' : 'About grant scope'}</Button></DetailTooltip></p>
+    <p className="field-hint">{zh ? '只授权某一账号，请选择该账号的专用中转模型。' : 'To authorize one account, choose its dedicated relay model.'} <a href={appHref('operator', 'routes')} target="_blank" rel="noopener noreferrer">{zh ? '新建或查看专用中转模型（新标签页）' : 'Create or inspect a dedicated relay model (new tab)'}</a> <DetailTooltip content={zh ? '授权覆盖中转模型的所有候选账号。模型组可复用这些中转模型，后续修改共享中转模型或组成员也会改变授权范围。' : 'Grants cover every candidate account in a relay model. Model groups reuse these models; later relay model or group changes also change the scope.'}><Button appearance="subtle" type="button">{zh ? '授权范围说明' : 'About grant scope'}</Button></DetailTooltip></p>
     {routesLoading && <small role="status">{t('credentials.routesLoading')}</small>}
     {!routesLoading && routesError && <div><small role="alert">{t('credentials.routesLoadFailed')}</small> {onRetryRoutes && <Button appearance="subtle" type="button" onClick={onRetryRoutes}>{t('credentials.retryRoutes')}</Button>}</div>}
     {!current ? <small role="status">{zh ? '正在读取账号目录…' : 'Loading account catalog…'}</small> : current.failed && <div><small role="status">{zh ? '账号目录读取失败' : 'Account catalog could not be read'}</small> <Button appearance="subtle" type="button" onClick={() => { setCatalog(undefined); setRetry(value => value + 1); }}>{zh ? '重试读取目录' : 'Retry account catalog'}</Button></div>}
-    <CredentialAuthorizationFields routes={options} groups={groups.map(group => ({ value: group.id, label: group.name, description: `${group.member_ids.length} ${zh ? '条路由' : 'routes'}` }))} routeIds={routeIds} groupIds={groupIds} onRoutes={onRoutes} onGroups={onGroups} routesLoading={routesLoading} routesError={routesError} onRetryRoutes={onRetryRoutes} missingRouteOption={missingRoute} />
+    <CredentialAuthorizationFields routes={options} groups={groups.map(group => ({ value: group.id, label: group.name, description: `${group.member_ids.length} ${zh ? '个中转模型' : 'relay models'}` }))} routeIds={routeIds} groupIds={groupIds} onRoutes={onRoutes} onGroups={onGroups} routesLoading={routesLoading} routesError={routesError} onRetryRoutes={onRetryRoutes} missingRouteOption={missingRoute} />
     <section className="credential-route-preview" aria-label={zh ? '授权范围预览' : 'Authorization scope preview'}>
       <h4>{zh ? '授权范围预览' : 'Authorization scope preview'}</h4>
-      {selectedGroups.some(group => !group) && <small>{zh ? '部分路由组目录不可用' : 'Some route groups are unavailable in the catalog'}</small>}
+      {selectedGroups.some(group => !group) && <small>{zh ? '部分模型组目录不可用' : 'Some model groups are unavailable in the catalog'}</small>}
       <ul>{previewGroups.map(group => {
         const option = describe(group.ids[0]);
         return <li key={group.key}>
@@ -108,7 +108,7 @@ export function CredentialRouteAuthorization({ token, tenant, routes, groups, ro
           })}</div>
         </li>;
       })}</ul>
-      {!effectiveIds.length && <small>{zh ? '尚无已知路由授权' : 'No known route grants yet'}</small>}
+      {!effectiveIds.length && <small>{zh ? '尚无已知中转模型授权' : 'No known relay model grants yet'}</small>}
     </section>
   </>;
 }

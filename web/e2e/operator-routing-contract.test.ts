@@ -103,8 +103,9 @@ test('pricing sync and resource refreshes retain only current operation results'
 
 test('route create and edit use the canonical OpenAI Audio protocol', () => {
   assert.match(managedModelSync, /\['openai', 'anthropic', 'openai-audio', 'generation'\]/);
-  assert.match(managementPages, /const knownProtocols = managedRouteProtocols/);
-  assert.doesNotMatch(managementPages, /protocol === 'audio'/);
+  const editor = readFileSync(new URL('../src/operator/RelayModelEditor.tsx', import.meta.url), 'utf8');
+  assert.match(editor, /const knownProtocols = managedRouteProtocols/);
+  assert.doesNotMatch(editor, /protocol === 'audio'/);
   assert.match(upstreamModelCombobox, /protocol === 'openai-audio'/);
   assert.doesNotMatch(upstreamModelCombobox, /protocol === 'audio'/);
 });

@@ -18,6 +18,7 @@ pub(super) struct RouteAssociationReplacement<'a> {
     pub(super) route_id: Uuid,
     pub(super) tenant_id: &'a str,
     pub(super) upstream_model: &'a str,
+    pub(super) models: &'a super::types::Overrides,
     pub(super) upstream_ids: &'a [Uuid],
     pub(super) included_provider_group_ids: &'a [Uuid],
     pub(super) excluded_provider_group_ids: &'a [Uuid],
@@ -147,6 +148,7 @@ pub(super) async fn replace_route_associations(
         route_id,
         tenant_id,
         upstream_model,
+        models,
         upstream_ids,
         included_provider_group_ids,
         excluded_provider_group_ids,
@@ -154,9 +156,16 @@ pub(super) async fn replace_route_associations(
         credential_ids,
         custom_model_confirmed,
     } = replacement;
-    if custom_model_confirmed {
-        ensure_explicit_custom_reservation_bounds(tx, tenant_id, upstream_model, upstream_ids)
+    for id in upstream_ids {
+        if models.is_custom(id, custom_model_confirmed) {
+            ensure_explicit_custom_reservation_bounds(
+                tx,
+                tenant_id,
+                models.names.get(id).map_or(upstream_model, String::as_str),
+                std::slice::from_ref(id),
+            )
             .await?;
+        }
     }
     sqlx::query(
         "DELETE FROM model_route_group_catalog_evidence \
@@ -196,7 +205,7 @@ pub(super) async fn replace_route_associations(
         tx,
         tenant_id,
         route_id,
-        upstream_model,
+        (upstream_model, models),
         upstream_ids,
         now,
         custom_model_confirmed,
@@ -328,16 +337,11 @@ async fn insert_upstream_accounts(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     route_id: Uuid,
-    upstream_model: &str,
+    (upstream_model, models): (&str, &super::types::Overrides),
     account_ids: &[Uuid],
     now: i64,
     custom_model_confirmed: bool,
 ) -> Result<(), AppError> {
-    let catalog_policy = if custom_model_confirmed {
-        "explicit_custom"
-    } else {
-        "required"
-    };
     for chunk in account_ids.chunks(ASSOCIATION_CHUNK_SIZE) {
         let sql = format!(
             "INSERT INTO model_route_upstream_accounts (tenant_id, model_route_id, upstream_account_id, upstream_model, scheduling_weight, created_at, catalog_policy) VALUES {}",
@@ -345,11 +349,21 @@ async fn insert_upstream_accounts(
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
         for account_id in chunk {
+            let catalog_policy = if models.is_custom(account_id, custom_model_confirmed) {
+                "explicit_custom"
+            } else {
+                "required"
+            };
             query = query
                 .bind(tenant_id)
                 .bind(route_id.to_string())
                 .bind(account_id.to_string())
-                .bind(upstream_model)
+                .bind(
+                    models
+                        .names
+                        .get(account_id)
+                        .map_or(upstream_model, String::as_str),
+                )
                 .bind(now)
                 .bind(catalog_policy);
         }
@@ -476,18 +490,18 @@ pub(in crate::db) async fn ensure_route_has_eligible_candidate(
 ) -> Result<(), AppError> {
     let sql = match backend {
         DatabaseBackend::PostgreSql => {
-            "SELECT account.id FROM model_route_eligible_upstream_accounts eligible
+            route_sql!("SELECT account.id FROM ", " eligible
          JOIN upstream_accounts account ON account.tenant_id = eligible.tenant_id AND account.id = eligible.upstream_account_id AND account.status = 'active'
          JOIN upstream_credentials credential ON credential.upstream_account_id = account.id AND credential.generation = account.credential_generation AND credential.revoked_at IS NULL AND (credential.expires_at IS NULL OR credential.expires_at > $3)
          WHERE eligible.tenant_id = $1 AND eligible.model_route_id = $2
-         ORDER BY account.id LIMIT 1 FOR UPDATE OF account, credential"
+         ORDER BY account.id LIMIT 1 FOR UPDATE OF account, credential")
         }
         DatabaseBackend::Sqlite => {
-            "SELECT account.id FROM model_route_eligible_upstream_accounts eligible
+            route_sql!("SELECT account.id FROM ", " eligible
          JOIN upstream_accounts account ON account.tenant_id = eligible.tenant_id AND account.id = eligible.upstream_account_id AND account.status = 'active'
          JOIN upstream_credentials credential ON credential.upstream_account_id = account.id AND credential.generation = account.credential_generation AND credential.revoked_at IS NULL AND (credential.expires_at IS NULL OR credential.expires_at > $3)
          WHERE eligible.tenant_id = $1 AND eligible.model_route_id = $2
-         ORDER BY account.id LIMIT 1"
+         ORDER BY account.id LIMIT 1")
         }
     };
     let candidate = sqlx::query(sql)
@@ -568,7 +582,7 @@ pub(super) async fn candidate_upstream_ids(
     tenant_id: &str,
     route_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let rows = sqlx::query("SELECT DISTINCT candidate.upstream_account_id AS id FROM model_route_eligible_upstream_accounts candidate JOIN upstream_accounts account ON account.id = candidate.upstream_account_id AND account.tenant_id = candidate.tenant_id AND account.status = 'active' WHERE candidate.tenant_id = $1 AND candidate.model_route_id = $2 ORDER BY id")
+    let rows = sqlx::query(route_sql!("SELECT DISTINCT candidate.upstream_account_id AS id FROM ", " candidate JOIN upstream_accounts account ON account.id = candidate.upstream_account_id AND account.tenant_id = candidate.tenant_id AND account.status = 'active' WHERE candidate.tenant_id = $1 AND candidate.model_route_id = $2 ORDER BY id"))
         .bind(tenant_id).bind(route_id.to_string()).fetch_all(pool).await?;
     rows.into_iter()
         .map(|row| super::super::parse_uuid(row.try_get("id")?))

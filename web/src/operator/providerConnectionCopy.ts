@@ -1,6 +1,6 @@
 export function providerConnectionCopy(locale: string) {
   return locale.startsWith('zh') ? {
-    identity: '账号', network: '网络与连接', authentication: '认证', routing: '路由设置',
+    identity: '账号', network: '网络与连接', authentication: '认证', routing: '中转模型',
     displayName: '备注名称',
     editHint: '修改账号名称与连接设置后保存。网络代理和备注分别保存。重新登录只更新凭据，账号名称在这里修改。',
     editDisplayName: '修改名称',
@@ -13,10 +13,10 @@ export function providerConnectionCopy(locale: string) {
     readFailed: '无法读取当前代理地址。请重新打开编辑；若仍失败，请确认管理权限。',
     noProxy: '未配置网络代理', copyProxy: '复制代理地址', copyEndpoint: '复制服务地址',
     viewProxy: '查看代理地址', hideProxy: '隐藏代理地址',
-    routingHint: '模型路由在模型管理中配置；这里的连接设置对该账号的所有路由生效。',
-    openRoutes: '管理模型路由', discard: '当前修改尚未保存。放弃修改并继续？',
+    routingHint: '中转模型在“中转模型”页面配置；这里的连接设置对该账号的所有中转模型生效。',
+    openRoutes: '管理中转模型', discard: '当前修改尚未保存。放弃修改并继续？',
   } : {
-    identity: 'Account', network: 'Network and connection', authentication: 'Authentication', routing: 'Routing settings',
+    identity: 'Account', network: 'Network and connection', authentication: 'Authentication', routing: 'Relay models',
     displayName: 'Display name',
     editHint: 'Save after changing the account name or connection settings. Network proxy and notes are saved separately. Signing in again updates the credential. Change the account name here.',
     editDisplayName: 'Rename',
@@ -29,7 +29,7 @@ export function providerConnectionCopy(locale: string) {
     readFailed: 'Cannot read the current proxy address. Reopen the editor; if this persists, check management permissions.',
     noProxy: 'No network proxy configured', copyProxy: 'Copy proxy address', copyEndpoint: 'Copy service address',
     viewProxy: 'Show proxy address', hideProxy: 'Hide proxy address',
-    routingHint: 'Configure model routes in Models. These connection settings apply to every route using this account.',
-    openRoutes: 'Manage model routes', discard: 'Your changes have not been saved. Discard them and continue?',
+    routingHint: 'Configure relay models on the Relay models page. These connection settings apply to every relay model using this account.',
+    openRoutes: 'Manage relay models', discard: 'Your changes have not been saved. Discard them and continue?',
   };
 }

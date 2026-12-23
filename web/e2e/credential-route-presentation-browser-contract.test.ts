@@ -35,7 +35,7 @@ test('route models lead compact chips, scope remains visible, details do not cha
         if (action === 'pointer') await chips.nth(1).hover();
         if (action === 'keyboard') { await chips.first().focus(); await page.keyboard.press('Tab'); await page.keyboard.press('Tab'); }
         if (action === 'touch') await chips.nth(1).tap();
-        const tip = page.getByRole('tooltip').filter({ hasText: '路由 ID: shared-route-id' });
+        const tip = page.getByRole('tooltip').filter({ hasText: '中转模型 ID: shared-route-id' });
         await tip.waitFor();
         assert.match(await tip.textContent() ?? '', /primary-account-with-long-name@example.test/);
         assert.match(await tip.textContent() ?? '', /secondary-account@example.test/);
@@ -64,22 +64,22 @@ test('catalog loading and failure stay honest, retry restores readable names, de
   try {
     const loading = await browser.newPage({ locale: 'zh-CN' });
     await loading.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html?catalog=loading`);
-    await loading.getByRole('status').filter({ hasText: '正在读取模型路由目录…' }).first().waitFor();
+    await loading.getByRole('status').filter({ hasText: '正在读取中转模型目录…' }).first().waitFor();
     await loading.getByRole('button', { name: /单独授权模型/ }).click();
-    const loadingInput = loading.getByRole('combobox', { name: '具体路由', exact: true });
+    const loadingInput = loading.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
     await loadingInput.fill('gpt-6-astra');
     assert.equal(await loading.getByText('没有匹配项', { exact: true }).count(), 0, 'a pending directory never claims the search found nothing');
     assert.equal(await loading.locator('.credential-route-preview').getByRole('listitem').count(), 1, 'unreadable grants collapse into one honest pending row');
-    assert.equal(await loading.locator('.credential-route-preview').getByText(/未知路由/).count(), 0, 'pending grants are not mislabeled as deleted');
+    assert.equal(await loading.locator('.credential-route-preview').getByText(/未知中转模型/).count(), 0, 'pending grants are not mislabeled as deleted');
     assert.match(await loading.locator('.credential-route-preview').innerText(), /直接授权/);
     await loading.close();
 
     const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1123, height: 900 } });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html?catalog=error`);
-    await page.getByRole('alert').filter({ hasText: '模型路由目录读取失败' }).first().waitFor();
+    await page.getByRole('alert').filter({ hasText: '中转模型目录读取失败' }).first().waitFor();
     const initial = await page.getByTestId('grant-ids').textContent();
     await page.getByRole('button', { name: /单独授权模型/ }).click();
-    const routes = page.getByRole('combobox', { name: '具体路由', exact: true });
+    const routes = page.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
     await routes.fill('gpt-6-astra');
     assert.equal(await page.getByText('没有匹配项', { exact: true }).count(), 0, 'a failed directory never claims the search found nothing');
     await page.locator('.combobox-state.error').getByRole('button', { name: '重试', exact: true }).click();
@@ -95,13 +95,13 @@ test('catalog loading and failure stay honest, retry restores readable names, de
     const voiceChip = page.locator('.selection-chip-hierarchy').filter({ hasText: 'Voice model' });
     await voiceChip.waitFor();
     assert.match(await voiceChip.innerText(), /primary-account-with-long-name@example\.test/, 'the granted Voice model keeps its readable name and primary account');
-    const missingChip = page.locator('.selection-chip-hierarchy').filter({ hasText: '未知路由 …9f8e7d' });
+    const missingChip = page.locator('.selection-chip-hierarchy').filter({ hasText: '未知中转模型 …9f8e7d' });
     await missingChip.waitFor();
     await missingChip.hover();
-    await page.getByRole('tooltip').filter({ hasText: '路由 ID: deleted-route-9f8e7d' }).waitFor();
+    await page.getByRole('tooltip').filter({ hasText: '中转模型 ID: deleted-route-9f8e7d' }).waitFor();
     await page.keyboard.press('Escape');
     assert.match(await page.locator('.credential-route-preview').innerText(), /已不在目录中/, 'a confirmed-readable directory reports the deleted route honestly');
-    await page.getByRole('button', { name: '移除 未知路由 …9f8e7d', exact: true }).click();
+    await page.getByRole('button', { name: '移除 未知中转模型 …9f8e7d', exact: true }).click();
     assert.equal(await page.getByTestId('grant-ids').textContent(), JSON.stringify(['single-route-id']), 'a deleted route stays explicitly removable');
     await page.getByRole('button', { name: '移除 Voice model', exact: true }).click();
     await page.getByTestId('grant-ids').filter({ hasText: '[]' }).waitFor();
@@ -151,9 +151,9 @@ test('compact preview preserves exact scope and same-name source identities', { 
         await page.screenshot({ path: `${shots}/${locale}-${width}.png`, fullPage: true });
       }
       await toggle.focus(); await page.keyboard.press('Enter');
-      const groupInput = page.getByRole('combobox', { name: locale === 'en' ? 'Route groups' : '路由组', exact: true });
+      const groupInput = page.getByRole('combobox', { name: locale === 'en' ? 'Model groups' : '模型组', exact: true });
       await groupInput.click();
-      await page.getByText(locale === 'en' ? 'All route groups are already selected' : '所有路由组均已选择', { exact: true }).waitFor();
+      await page.getByText(locale === 'en' ? 'All model groups are already selected' : '所有模型组均已选择', { exact: true }).waitFor();
       await groupInput.fill('missing-search');
       await page.getByText(locale === 'en' ? 'No matches' : '没有匹配项', { exact: true }).waitFor();
       await groupInput.press('Escape');

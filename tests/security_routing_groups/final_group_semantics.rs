@@ -236,6 +236,8 @@ async fn exercise_final_group_semantics(database_url: String, backend: &str) {
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![primary.id],
+            upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: vec![included.id],
             excluded_provider_group_ids: vec![excluded.id],
             route_group_ids: vec![route_group_a.id, route_group_b.id],

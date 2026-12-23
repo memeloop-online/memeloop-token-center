@@ -50,7 +50,7 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
     await page.screenshot({ path: `${artifacts}/providers-direct-dark-1440.png`, fullPage: true });
     await page.goto(`${origin}/e2e/fixtures/form-journey.html?view=routes`);
     await page.locator('.create-journey [data-workspace-toggle]').click();
-    const priority = page.getByRole('button', { name: '路由优先级', exact: true });
+    const priority = page.getByRole('button', { name: '优先级设置', exact: true });
     await priority.click();
     const input = page.locator('.route-form-sections input[type="number"]');
     await input.fill('7'); await priority.click(); await priority.click();

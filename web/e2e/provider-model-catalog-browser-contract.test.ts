@@ -146,7 +146,7 @@ test('removed models stay out of catalog options while manual entry records expl
       return route.fulfill({ json: {} });
     });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-model-validation.html?model=active-model&confirmed=false`);
-    const picker = page.getByRole('combobox', { name: 'Upstream model', exact: true });
+    const picker = page.getByRole('combobox', { name: 'Upstream model name', exact: true });
     await picker.click();
     await page.getByRole('option', { name: /active-model/i }).waitFor();
     assert.equal(await page.locator('[data-custom]').textContent(), 'false', 'catalog evidence does not grant custom intent');
@@ -195,8 +195,8 @@ test('catalog route lookup finds an existing route beyond the first control page
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/provider-model-catalog.html?route-lookup`);
     await page.getByRole('button', { name: 'Browse catalog (1)', exact: true }).click();
     const model = page.locator('li').filter({ hasText: 'older-model' });
-    await model.getByRole('button', { name: 'View route', exact: true }).waitFor();
-    assert.equal(await model.getByRole('button', { name: 'Add route', exact: true }).count(), 0);
+    await model.getByRole('button', { name: 'View relay model', exact: true }).waitFor();
+    assert.equal(await model.getByRole('button', { name: 'Add relay model', exact: true }).count(), 0);
     assert.equal(reads.length, 2);
     assert.equal(reads[1]!.searchParams.get('tenant_external_id'), 'fixture');
     assert.equal(reads[1]!.searchParams.get('before_created_at'), '901');

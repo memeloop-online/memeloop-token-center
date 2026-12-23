@@ -30,6 +30,8 @@ async fn upgrade_contract(database: &Database) {
             priority: 0,
             enabled: false,
             upstream_account_ids: vec![],
+            upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: vec![group.id],
             excluded_provider_group_ids: vec![],
             route_group_ids: vec![],

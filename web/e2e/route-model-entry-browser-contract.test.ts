@@ -5,7 +5,7 @@ import test from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 
-declare global { interface Window { routeScopePayloads: Array<Record<string, unknown>> } }
+declare global { interface Window { routeScopePayloads: Array<Record<string, unknown>>; routeCatalogQueries: string[] } }
 
 test('real route forms submit explicit model intent, preserve edit policies and surface server eligibility errors', { timeout: 90_000 }, async () => {
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -26,7 +26,7 @@ test('real route forms submit explicit model intent, preserve edit policies and 
     return page;
   };
   const capture = async (page: Page, name: string) => {
-    await page.getByRole('combobox', { name: /^(Upstream model|上游模型)$/ }).press('Escape');
+    await page.getByRole('combobox', { name: /^(Upstream model name|上游模型名)$/ }).press('Escape');
     assert.equal(await page.locator('.model-combobox input[type="checkbox"]').count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.screenshot({ path: `${artifacts}/route-model-entry-${name}.png`, fullPage: true });
@@ -42,16 +42,16 @@ test('real route forms submit explicit model intent, preserve edit policies and 
   try {
     for (const catalog of ['unknown', 'failed']) {
       const page = await open(`catalog=${catalog}`);
-      await page.getByRole('button', { name: 'Create model route', exact: true }).click();
+      await page.getByRole('button', { name: 'Create relay model', exact: true }).click();
       const accounts = page.getByRole('combobox', { name: 'Upstream accounts', exact: true });
       await accounts.fill('个人账号');
       await page.getByRole('option').filter({ hasText: '个人账号' }).click();
       await accounts.press('Escape');
-      const model = page.getByRole('combobox', { name: 'Upstream model', exact: true });
+      const model = page.getByRole('combobox', { name: 'Upstream model name', exact: true });
       await model.fill('operator-custom-model');
       await model.press('Escape');
       await page.locator('.catalog-status').getByRole('button', { name: 'Retry', exact: true }).waitFor();
-      const create = page.getByRole('button', { name: 'Create route', exact: true });
+      const create = page.getByRole('button', { name: 'Create relay model', exact: true });
       assert.equal(await create.isEnabled(), true, catalog);
       assert.equal(await page.locator('.route-protocol-field option[value="generation"]').isDisabled(), true, 'candidate protocol compatibility is retained');
       if (catalog === 'failed') await capture(page, 'manual-en-390');
@@ -64,8 +64,8 @@ test('real route forms submit explicit model intent, preserve edit policies and 
     }
 
     const grouped = await open('catalog=failed&groups=1&reject=1', 'zh-CN');
-    await grouped.getByRole('button', { name: '创建模型路由', exact: true }).click();
-    await grouped.getByRole('button', { name: '按上游组选择与排除', exact: true }).click();
+    await grouped.getByRole('button', { name: '创建中转模型', exact: true }).click();
+    await grouped.getByRole('button', { name: '按提供商组选择与排除', exact: true }).click();
     const include = grouped.getByRole('combobox', { name: '包含提供商组', exact: true });
     await include.fill('自定义供应商组');
     await grouped.getByRole('option').filter({ hasText: '自定义供应商组' }).click();
@@ -74,10 +74,10 @@ test('real route forms submit explicit model intent, preserve edit policies and 
     await exclude.fill('排除团队');
     await grouped.getByRole('option').filter({ hasText: '排除团队' }).click();
     await exclude.press('Escape');
-    const groupModel = grouped.getByRole('combobox', { name: '上游模型', exact: true });
+    const groupModel = grouped.getByRole('combobox', { name: '上游模型名', exact: true });
     await groupModel.fill('custom-group-model');
     await groupModel.press('Escape');
-    const groupSave = grouped.getByRole('button', { name: '创建路由', exact: true });
+    const groupSave = grouped.getByRole('button', { name: '创建中转模型', exact: true });
     assert.equal(await groupSave.isEnabled(), true);
     await groupSave.click();
     const groupPayload = await payload(grouped);
@@ -95,6 +95,52 @@ test('real route forms submit explicit model intent, preserve edit policies and 
     assert.equal(await grouped.evaluate(() => window.routeScopePayloads.length), 1);
     await grouped.close();
 
+    for (const defaultConfirmed of [false, true]) {
+      const page = await open(`existing=1&mapped=1&catalog=failed&confirmed=${defaultConfirmed}${defaultConfirmed ? '' : '&teamConfirmed=1'}`, 'en', 1440);
+      const edit = page.getByRole('row').filter({ hasText: 'saved-route' }).getByRole('button', { name: 'Edit', exact: true });
+      const editor = page.getByRole('region', { name: 'Edit saved-route', exact: true });
+      const team = editor.getByRole('group', { name: '团队账号', exact: true });
+      const save = editor.getByRole('button', { name: 'Save', exact: true });
+      await edit.click();
+      await editor.locator('.catalog-status').getByRole('button', { name: 'Retry' }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.routeCatalogQueries), ['personal']);
+      assert.equal(await team.getByRole('combobox').count(), 0);
+      await team.getByText('team-model', { exact: true }).waitFor();
+      await save.click();
+      const first = await payload(page);
+      assert.equal(first.custom_model_confirmed, defaultConfirmed);
+      assert.deepEqual(first.custom_model_confirmed_accounts, defaultConfirmed ? [] : ['team']);
+      assert.deepEqual(first.upstream_models_by_account, { team: 'team-model' });
+
+      await editor.waitFor({ state: 'hidden' });
+      await edit.click();
+      await team.getByRole('button', { name: 'Set model' }).click();
+      const model = team.getByRole('combobox');
+      assert.equal(await model.inputValue(), 'team-model');
+      await model.fill('team-custom');
+      await model.press('Escape');
+      await page.waitForFunction(() => window.routeCatalogQueries.includes('team'));
+      await team.getByRole('button', { name: 'Close' }).click();
+      await save.click();
+      await page.waitForFunction(() => window.routeScopePayloads.length === 2);
+      const second = await page.evaluate(() => window.routeScopePayloads[1]);
+      assert.equal(second.custom_model_confirmed, defaultConfirmed);
+      assert.deepEqual(second.custom_model_confirmed_accounts, ['team']);
+      assert.deepEqual(second.upstream_models_by_account, { team: 'team-custom' });
+      assert.equal(second.expected_updated_at, 43);
+      await editor.waitFor({ state: 'hidden' });
+      await edit.click();
+      await team.getByText('team-custom', { exact: true }).waitFor();
+      await team.getByRole('button', { name: 'Use default' }).click();
+      await save.click();
+      await page.waitForFunction(() => window.routeScopePayloads.length === 3);
+      const reset = await page.evaluate(() => window.routeScopePayloads[2]);
+      assert.equal(reset.custom_model_confirmed, defaultConfirmed);
+      assert.deepEqual(reset.custom_model_confirmed_accounts, []);
+      assert.deepEqual(reset.upstream_models_by_account, {});
+      await page.close();
+    }
+
     for (const confirmed of [false, true]) {
       const page = await open(`existing=1&catalog=failed&confirmed=${confirmed}&driver=openai-codex`, 'en', 1440);
       const savedRoute = page.getByRole('row').filter({ has: page.getByText('saved-route', { exact: true }) });
@@ -102,8 +148,8 @@ test('real route forms submit explicit model intent, preserve edit policies and 
       const editor = page.getByRole('region', { name: 'Edit saved-route', exact: true });
       await editor.waitFor();
       await editor.locator('.catalog-status').getByRole('button', { name: 'Retry', exact: true }).waitFor();
-      await editor.getByLabel(/Public model/).fill('renamed-route');
-      await editor.getByRole('button', { name: 'Routing priority', exact: true }).click();
+      await editor.getByLabel(/Client request name/).fill('renamed-route');
+      await editor.getByRole('button', { name: 'Priority settings', exact: true }).click();
       const priority = editor.getByRole('spinbutton', { name: 'Priority', exact: true });
       await priority.fill('7.5');
       assert.equal(await editor.getByRole('button', { name: 'Save', exact: true }).isDisabled(), true);
@@ -126,18 +172,18 @@ test('real route forms submit explicit model intent, preserve edit policies and 
     }
 
     const partial = await open('catalog=partial&groups=1', 'zh-CN', 1440);
-    await partial.getByRole('button', { name: '创建模型路由', exact: true }).click();
-    await partial.getByRole('button', { name: '按上游组选择与排除', exact: true }).click();
+    await partial.getByRole('button', { name: '创建中转模型', exact: true }).click();
+    await partial.getByRole('button', { name: '按提供商组选择与排除', exact: true }).click();
     const groups = partial.getByRole('combobox', { name: '包含提供商组', exact: true });
     await groups.fill('自定义供应商组');
     await partial.getByRole('option').filter({ hasText: '自定义供应商组' }).click();
     await groups.press('Escape');
-    const listed = partial.getByRole('combobox', { name: '上游模型', exact: true });
+    const listed = partial.getByRole('combobox', { name: '上游模型名', exact: true });
     await listed.fill('kimi-k2');
     await partial.getByRole('option').filter({ hasText: 'kimi-k2' }).first().click();
     const retry = partial.locator('.catalog-status').getByRole('button', { name: '重试', exact: true });
     await retry.click();
-    const create = partial.getByRole('button', { name: '创建路由', exact: true });
+    const create = partial.getByRole('button', { name: '创建中转模型', exact: true });
     assert.equal(await create.isEnabled(), true);
     await capture(partial, 'partial-catalog-zh-CN-1440');
     await create.click();

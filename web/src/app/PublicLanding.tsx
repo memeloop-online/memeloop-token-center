@@ -10,14 +10,14 @@ const copy = {
     portal: '个人中心',
     operator: '管理中心',
     heading: '每次调用，清晰可见。',
-    operatorIntro: '查看服务用量，管理模型路由与访问权限。',
+    operatorIntro: '查看服务用量，管理中转模型与访问权限。',
     introduction: '站点介绍',
   },
   en: {
     portal: 'Personal portal',
     operator: 'Operator console',
     heading: 'See every request in context.',
-    operatorIntro: 'Review service usage, manage model routing, and control access.',
+    operatorIntro: 'Review service usage, manage relay models, and control access.',
     introduction: 'Site introduction',
   },
 };

@@ -1,7 +1,7 @@
 export function upstreamNotesCopy(locale: string) {
   return locale.startsWith('zh') ? {
     title: '备注',
-    description: '记录该上游账号的官网、API 文档等参考链接，支持 Markdown 格式。备注仅供查看，不影响 API 地址、连接或模型路由设置。',
+    description: '记录该上游账号的官网、API 文档等参考链接，支持 Markdown 格式。备注仅供查看，不影响 API 地址、连接或中转模型设置。',
     edit: '编辑',
     preview: '预览',
     modeLabel: '切换编辑或预览',
@@ -27,7 +27,7 @@ export function upstreamNotesCopy(locale: string) {
     controlChars: '备注包含不支持的控制字符。请删除从其他程序粘贴的不可见字符后再保存。',
   } : {
     title: 'Notes',
-    description: 'Keep reference links such as the provider website and API documentation for this upstream account. Markdown is supported. Notes are for reading only and do not affect the API address, connection, or model routing settings.',
+    description: 'Keep reference links such as the provider website and API documentation for this upstream account. Markdown is supported. Notes are for reading only and do not affect the API address, connection, or relay model settings.',
     edit: 'Edit',
     preview: 'Preview',
     modeLabel: 'Switch between editing and preview',

@@ -1,6 +1,24 @@
 use serde::Serialize;
 use uuid::Uuid;
 
+pub type AccountModels = std::collections::BTreeMap<Uuid, String>;
+
+#[derive(Default, PartialEq)]
+pub(super) struct Overrides {
+    pub names: AccountModels,
+    pub confirmed: std::collections::BTreeSet<Uuid>,
+}
+
+impl Overrides {
+    pub fn is_custom(&self, id: &Uuid, default: bool) -> bool {
+        if self.names.contains_key(id) {
+            self.confirmed.contains(id)
+        } else {
+            default
+        }
+    }
+}
+
 /// One concrete, currently usable provider candidate behind a model route that
 /// the credential may use. Callers use it only to derive downstream model
 /// capabilities, without exposing provider or route identifiers.
@@ -28,6 +46,8 @@ pub struct RouteSelectionOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct ReplaceRouteRoutingInput {
+    pub custom_model_confirmed_accounts: Option<Vec<Uuid>>,
+    pub upstream_models_by_account: Option<AccountModels>,
     pub tenant_external_id: String,
     pub upstream_account_ids: Vec<Uuid>,
     pub included_provider_group_ids: Vec<Uuid>,
@@ -42,6 +62,8 @@ pub struct ReplaceRouteRoutingInput {
 
 #[derive(Clone, Debug)]
 pub struct CreateRoutedModelRouteInput {
+    pub custom_model_confirmed_accounts: Vec<Uuid>,
+    pub upstream_models_by_account: AccountModels,
     pub tenant_external_id: String,
     pub public_model: String,
     pub upstream_model: String,
@@ -104,6 +126,8 @@ pub struct CreateRoutedModelRouteResult {
 
 #[derive(Clone, Debug)]
 pub struct UpdateRoutedModelRouteInput {
+    pub custom_model_confirmed_accounts: Option<Vec<Uuid>>,
+    pub upstream_models_by_account: Option<AccountModels>,
     pub tenant_external_id: String,
     pub public_model: String,
     pub upstream_model: String,
@@ -122,6 +146,8 @@ pub struct UpdateRoutedModelRouteInput {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RouteRoutingView {
+    pub custom_model_confirmed_accounts: Vec<Uuid>,
+    pub upstream_models_by_account: AccountModels,
     pub route_id: Uuid,
     pub upstream_account_ids: Vec<Uuid>,
     pub included_provider_group_ids: Vec<Uuid>,

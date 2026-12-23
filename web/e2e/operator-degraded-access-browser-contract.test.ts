@@ -82,7 +82,7 @@ test('unified operator login uses the browser session and clears stale token sto
     assert.equal(await savedCredential(page), null);
     assert.equal(await page.getByRole('textbox', { name: 'Service credential', exact: true }).count(), 0);
     await page.waitForURL(`http://127.0.0.1:${port}/tenants`);
-    assert.equal(await page.getByRole('link', { name: 'Model routes', exact: true }).getAttribute('href'), '/routes');
+    assert.equal(await page.getByRole('link', { name: 'Relay models', exact: true }).getAttribute('href'), '/routes');
     await page.reload();
     await page.locator('.tenant-list').waitFor();
     assert.equal(page.url(), `http://127.0.0.1:${port}/tenants`);

@@ -47,8 +47,9 @@ impl super::super::Database {
     ) -> Result<Vec<SupplierAvailabilityDecision>, super::super::AppError> {
         let now = super::super::unix_millis();
         let rank = CANDIDATE_AVAILABILITY_RANK.replace("$6", "$2");
+        let eligible = route_sql!("", "");
         let statement = format!("WITH models AS (
-                SELECT e.upstream_model FROM model_route_eligible_upstream_accounts e
+                SELECT e.upstream_model FROM {eligible} e
                 JOIN model_routes r ON r.id=e.model_route_id AND r.tenant_id=e.tenant_id
                 WHERE e.upstream_account_id=$1 AND r.enabled=1 AND r.archived_at IS NULL
                 UNION SELECT q.upstream_model FROM upstream_supplier_availability q

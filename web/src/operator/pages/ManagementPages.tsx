@@ -1,4 +1,5 @@
 import { ModelRouteTable } from '../ModelRouteTable';
+import { lazy, Suspense, useDeferredValue } from 'react';
 import { ClientCredentialValueEditor } from '../ClientCredentialValueEditor';
 import { HealthProbeSettings } from '../HealthProbeSettings';
 import { useConfirmDialog } from '../../useConfirmDialog';
@@ -18,21 +19,20 @@ import { SecureSchemaField } from '../../SecureSchemaField';
 import { prepareSecretForm } from '../../secretSchema';
 import { safeValidator as validator } from '../../safeValidator';
 import type {
-  ConfigurationSchemas, CredentialRoutingView, GenerationPriceView, GroupView, KeyLimitSnapshot, KeyListCursor, KeyView,
+  ConfigurationSchemas, CredentialRoutingView, GenerationPriceView, KeyLimitSnapshot, KeyListCursor, KeyView,
   ModelPriceSyncResult, ModelPriceUsageSummary, ModelPriceView, ModelRouteView, ProviderType,
   OperatorMonitoringSnapshot, ServiceTokenView, UpstreamAccount, UpstreamDeletionReadiness, UpstreamHealth,
   TenantView,
 } from '../../types';
 import { GroupManager, useGroups } from '../GroupManager';
 import { TransportProxyGroups } from '../TransportProxyGroupManager';
-import { MultiCombobox, type ComboboxOption } from '../MultiCombobox';
+import { RouteFields, emptyRouteDraft, explicitModels, routeRequest, type RouteDraft } from '../RelayModelEditor';
 import { ResourceListStatusEmpty, ResourceListStatusFilterControl, useResourceListStatusFilter } from '../ResourceListStatusFilter';
-import { UpstreamModelCombobox } from '../UpstreamModelCombobox';
 import { UpstreamNotes } from '../UpstreamNotes';
 import { ProviderModelCatalog } from '../ProviderModelCatalog';
 import { ResourceBoundary } from '../ResourceBoundary';
 import { ManagedModelSync } from '../ManagedModelSync';
-import { inferManagedRouteProtocol, managedRouteProtocols, type CatalogRouteAction } from '../managedModelSync';
+import type { CatalogRouteAction } from '../managedModelSync';
 import { consumeRouteDraftPrefill, consumeRouteFocus, storeCatalogRouteAction } from '../routePrefill';
 import { providerDisplayName } from '../providerDisplayName';
 import { ProviderAccountStatus, providerAccountStatus } from '../providerAccountStatus';
@@ -1158,195 +1158,14 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
   </div>;
 }
 
-interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstream_model' | 'protocol' | 'priority'> {
-  upstream_account_id: string;
-  upstream_account_ids: string[];
-  included_provider_group_ids: string[];
-  excluded_provider_group_ids: string[];
-  route_group_ids: string[];
-  route_group_names: string[];
-  granted_credential_ids: string[];
-  custom_model_confirmed: boolean;
-}
-const emptyRouteDraft: RouteDraft = {
-  public_model: '', upstream_account_id: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0,
-  included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [], route_group_names: [], granted_credential_ids: [], custom_model_confirmed: false,
-};
-
-function selections(ids: string[], options: ComboboxOption[]) {
-  return ids.map((id) => options.find((option) => option.value === id) ?? { value: id, label: id });
-}
-
-function ExactCredentialCombobox({ token, tenant, credentials, value, onChange, onSelectionLabels }: {
-  token: string;
-  tenant: string;
-  credentials: KeyView[];
-  value: string[];
-  onChange: (ids: string[]) => void;
-  onSelectionLabels?: (labels: Record<string, string>) => void;
-}) {
-  const { t } = useI18n();
-  const [resolved, setResolved] = useState<KeyView[]>([]);
-  const [search, setSearch] = useState({ query: '', loading: false, error: '', resultId: '' });
-  const sequence = useRef(0);
-  const request = useRef<AbortController | undefined>(undefined);
-  const scope = useRef({ token, tenant });
-  const committedScope = useRef({ token, tenant });
-  scope.current = { token, tenant };
-  const credentialOptions = [
-    ...credentials,
-    ...resolved.filter((match) => !credentials.some((credential) => credential.key_id === match.key_id)),
-  ].map((credential) => ({ value: credential.key_id, label: credential.alias, description: credential.key_id }));
-
-  const searchCredential = (query: string) => {
-    request.current?.abort();
-    const currentSequence = ++sequence.current;
-    const keyId = query.trim();
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(keyId) || !token || !tenant) {
-      setSearch({ query: '', loading: false, error: '', resultId: '' });
-      return;
-    }
-    const controller = new AbortController();
-    request.current = controller;
-    const searchScope = { token, tenant };
-    const queryParameters = new URLSearchParams({ tenant_external_id: tenant, key_id: keyId, limit: '1' });
-    setSearch({ query: keyId, loading: true, error: '', resultId: '' });
-    void apiRead<KeyView[]>(`/internal/v1/keys?${queryParameters}`, token, {
-      // An exact lookup retries on operator action.
-      attempts: 1,
-      signal: controller.signal,
-    }).then((matches) => {
-      if (controller.signal.aborted || currentSequence !== sequence.current
-        || scope.current.token !== searchScope.token || scope.current.tenant !== searchScope.tenant) return;
-      setResolved((current) => [
-        ...matches,
-        ...current.filter((credential) => value.includes(credential.key_id)
-          && !matches.some((match) => match.key_id === credential.key_id)),
-      ]);
-      setSearch({ query: keyId, loading: false, error: '', resultId: matches[0]?.key_id ?? '' });
-    }).catch((reason) => {
-      if (controller.signal.aborted || currentSequence !== sequence.current
-        || scope.current.token !== searchScope.token || scope.current.tenant !== searchScope.tenant) return;
-      setSearch({ query: keyId, loading: false, error: messageOf(reason, t('routes.credentialSearchFailed')), resultId: '' });
-    });
-  };
-
-  useLayoutEffect(() => {
-    if (committedScope.current.token === token && committedScope.current.tenant === tenant) return;
-    committedScope.current = { token, tenant };
-    request.current?.abort();
-    sequence.current += 1;
-    setResolved([]);
-    setSearch({ query: '', loading: false, error: '', resultId: '' });
-  }, [token, tenant]);
-  useLayoutEffect(() => () => {
-    request.current?.abort();
-    sequence.current += 1;
-  }, []);
-  useEffect(() => {
-    setResolved((current) => current.filter((credential) => value.includes(credential.key_id) || credential.key_id === search.resultId));
-  }, [value, search.resultId]);
-
-  return <MultiCombobox label={t('routes.exactCredentials')} options={credentialOptions} value={selections(value, credentialOptions)} onChange={(selected) => { onSelectionLabels?.(Object.fromEntries(selected.filter(item => credentialOptions.some(option => option.value === item.value)).map(item => [item.value, item.label]))); onChange(selected.map((item) => item.value)); }} placeholder={t('routes.searchCredentials')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.exactCredentialsHint')} onQueryChange={searchCredential} loading={search.loading} loadingText={t('routes.credentialSearchLoading')} error={search.error} retryLabel={t('common.retry')} onRetry={() => searchCredential(search.query)} />;
-}
-
-function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
-  const { upstream_account_id: _legacyAccountId, ...request } = draft;
-  return { ...request, custom_model_confirmed: customModelConfirmed };
-}
-
-function RouteFields({ token, tenant, draft, existingSelection, upstreams, providers, providerGroups, routeGroups, credentials, onChange, onCatalogValidity }: {
-  token: string;
-  tenant: string;
-  draft: RouteDraft;
-  existingSelection: boolean;
-  upstreams: UpstreamAccount[];
-  providers: ProviderType[];
-  providerGroups: GroupView[];
-  routeGroups: GroupView[];
-  credentials: KeyView[];
-  onChange: (draft: RouteDraft) => void;
-  onCatalogValidity: (valid: boolean, allowCustom: boolean) => void;
-}) {
-  const { locale, t } = useI18n();
-  const knownProtocols = managedRouteProtocols;
-  const journey = formJourneyCopy(locale);
-  const priorityHintId = useId();
-  const protocolId = useId();
-  const labelScope = JSON.stringify([token, tenant]);
-  const [credentialLabels, setCredentialLabels] = useState<{ scope: string; labels: Record<string, string> }>();
-  const zh = locale.startsWith('zh');
-  const includedAccountIds = providerGroups.filter((group) => draft.included_provider_group_ids.includes(group.id)).flatMap((group) => group.member_ids);
-  const excludedAccountIds = new Set(providerGroups.filter((group) => draft.excluded_provider_group_ids.includes(group.id)).flatMap((group) => group.member_ids));
-  const candidateIds = [...new Set([...draft.upstream_account_ids, ...includedAccountIds])].filter((id) => !excludedAccountIds.has(id));
-  const candidateProtocolSets = candidateIds.map((id) => {
-    const account = upstreams.find((value) => value.id === id);
-    return providers.find((value) => value.id === account?.driver)?.protocols;
-  });
-  const supportedByAll = candidateIds.length === 0 || candidateProtocolSets.some((values) => !values)
-    ? knownProtocols
-    : knownProtocols.filter((protocol) => candidateProtocolSets.every((values) => values?.includes(protocol)));
-  const selectedManagedProtocol = inferManagedRouteProtocol(draft.protocol);
-  const protocolCompatible = selectedManagedProtocol !== undefined && supportedByAll.includes(selectedManagedProtocol);
-  const singleProtocol = candidateIds.length > 0
-    ? knownProtocols.filter((protocol) => candidateProtocolSets.every((values) => values && values.length > 0 && values.includes(protocol)))
-    : [];
-  const singleProtocolKey = singleProtocol.join(',');
-  useEffect(() => {
-    if (singleProtocol.length === 1 && draft.protocol !== singleProtocol[0]) onChange({ ...draft, protocol: singleProtocol[0] });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [singleProtocolKey, draft.protocol]);
-  const upstreamOptions = upstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale), details: `${value.name} · ${providerDisplayName(value.driver, providers, locale)}` }));
-  const providerGroupOptions = providerGroups.map((value) => ({ value: value.id, label: value.name, description: t('groups.memberCount', { count: formatNumber(value.member_count, locale) }) }));
-  const routeGroupOptions = routeGroups.map((value) => ({ value: value.id, label: value.name, description: t('groups.memberCount', { count: formatNumber(value.member_count, locale) }) }));
-  const routeGroupValue = [
-    ...selections(draft.route_group_ids, routeGroupOptions),
-    ...draft.route_group_names.map((name) => ({ value: `new:${name}`, label: name, created: true })),
-  ];
-  const priorityValid = Number.isInteger(draft.priority) && Math.abs(draft.priority) <= 1000000;
-  return <div className="route-form-sections form-journey">
-    <FormSection title={t('routes.identitySection')} description={t('routes.identityHint')}>
-    <label>{t('routes.publicModel')} · {t('connection.required')}<Input required value={draft.public_model} onChange={(_, data) => onChange({ ...draft, public_model: data.value })} /></label>
-    </FormSection><FormSection title={t('routes.upstreamSection')}>
-    <MultiCombobox label={t('routes.explicitUpstreams')} options={upstreamOptions} value={selections(draft.upstream_account_ids, upstreamOptions)} onChange={(selected) => {
-      const upstream_account_ids = selected.map((item) => item.value);
-      const upstream_account_id = upstream_account_ids[0] ?? '';
-      onChange({ ...draft, upstream_account_id, upstream_account_ids });
-    }} placeholder={t('routes.searchUpstreams')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.explicitUpstreamsHint')} />
-    <AdvancedFormSection action title={journey.candidates} description={journey.candidatesHint}>
-    <div className="route-group-grid">
-      <MultiCombobox label={t('routes.includeProviderGroups')} options={providerGroupOptions} value={selections(draft.included_provider_group_ids, providerGroupOptions)} onChange={(selected) => onChange({ ...draft, included_provider_group_ids: selected.map((item) => item.value) })} placeholder={t('routes.searchProviderGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} />
-      <MultiCombobox label={t('routes.excludeProviderGroups')} options={providerGroupOptions} value={selections(draft.excluded_provider_group_ids, providerGroupOptions)} onChange={(selected) => onChange({ ...draft, excluded_provider_group_ids: selected.map((item) => item.value) })} placeholder={t('routes.searchProviderGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.exclusionWins')} />
-    </div>
-    </AdvancedFormSection>
-    <div className="route-protocol-field"><div className="route-protocol-heading"><label htmlFor={protocolId}>{t('routes.protocol')}</label><DetailTooltip content={t('routes.protocolCompatibilityHint')}><Button appearance="subtle" type="button">{journey.protocolHelp}</Button></DetailTooltip></div><Select id={protocolId} aria-invalid={!protocolCompatible} value={draft.protocol} onChange={(event) => onChange({ ...draft, protocol: event.target.value })}>{knownProtocols.map((protocol) => <option disabled={candidateIds.length > 0 && !supportedByAll.includes(protocol)} key={protocol} value={protocol}>{protocol === 'generation' ? t('routes.generation') : protocol === 'openai-audio' ? 'OpenAI Audio' : protocol === 'anthropic' ? 'Anthropic' : 'OpenAI'}</option>)}</Select></div>
-    {!protocolCompatible && <p className="field-error" role="alert">{t('routes.protocolIncompatible')}</p>}
-    <UpstreamModelCombobox token={token} tenant={tenant} upstreams={upstreams} providers={providers} accountIds={draft.upstream_account_ids} includedProviderGroupIds={draft.included_provider_group_ids} excludedProviderGroupIds={draft.excluded_provider_group_ids} syncAccountIds={candidateIds} protocol={draft.protocol} value={draft.upstream_model} onChange={(upstream_model) => onChange({ ...draft, upstream_model, public_model: !draft.public_model.trim() || draft.public_model === draft.upstream_model ? upstream_model : draft.public_model, custom_model_confirmed: false })} onProtocolInferred={(protocol) => { const inferredProtocol = inferManagedRouteProtocol(protocol); if (inferredProtocol && draft.protocol !== inferredProtocol) onChange({ ...draft, protocol: inferredProtocol }); }} customModelConfirmed={draft.custom_model_confirmed} existingSelection={existingSelection} onValidityChange={(valid, allowCustom) => onCatalogValidity(valid && protocolCompatible, allowCustom)} />
-    <AdvancedFormSection action title={journey.priority} invalid={!priorityValid}>
-    <label>{t('routes.priority')}<Input type="number" required step={1} aria-invalid={!priorityValid} aria-describedby={priorityHintId} min={-1000000} max={1000000} value={Number.isNaN(draft.priority) ? '' : String(draft.priority)} onChange={(event) => onChange({ ...draft, priority: event.target.valueAsNumber })} /></label><small id={priorityHintId} className={priorityValid ? 'field-hint' : 'field-error'}>{t('routes.priorityHint')}</small>
-    </AdvancedFormSection>
-    </FormSection><AdvancedFormSection action title={journey.routeAccess} description={t('routes.accessHint')}>
-    <MultiCombobox label={t('routes.routeGroups')} options={routeGroupOptions} value={routeGroupValue} onChange={(selected) => onChange({ ...draft, route_group_ids: selected.filter((item) => !item.created).map((item) => item.value), route_group_names: selected.filter((item) => item.created).map((item) => item.label) })} placeholder={t('routes.searchOrCreateRouteGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} allowCreate createLabel={(name) => t('routes.createRouteGroupNamed', { name })} hint={t('routes.routeGroupsHint')} />
-    <AdvancedFormSection action title={t('routes.individualGrants', { count: draft.granted_credential_ids.length })} description={t('routes.individualGrantsHint')}>
-      <ExactCredentialCombobox token={token} tenant={tenant} credentials={credentials} value={draft.granted_credential_ids} onChange={(granted_credential_ids) => onChange({ ...draft, granted_credential_ids })} onSelectionLabels={labels => setCredentialLabels({ scope: labelScope, labels })} />
-    </AdvancedFormSection>
-    </AdvancedFormSection>
-    <section className="form-journey-preview" aria-label={journey.preview}>
-      <h4>{journey.preview}</h4>
-      <dl><div><dt>{t('routes.publicModel')}</dt><dd>{draft.public_model.trim() || journey.noModel}</dd></div>
-        <div><dt>{t('routes.upstreamModel')}</dt><dd>{draft.upstream_model.trim() || journey.noModel}</dd></div>
-        <div><dt>{t('routes.upstream')}</dt><dd>{candidateIds.length ? candidateIds.map(id => { const account = upstreams.find(value => value.id === id); const label = `${account?.name?.trim() || (zh ? '未知账号' : 'Unknown account')} · ${providerDisplayName(account?.driver, providers, locale)}`; return <DetailTooltip key={id} content={label}><span tabIndex={0} className="route-scope-item">{label}</span></DetailTooltip>; }) : journey.noUpstream}</dd></div>
-        <div><dt>{t('routes.routeGroups')} ({formatNumber(routeGroupValue.length, locale)})</dt><dd>{routeGroupValue.length ? routeGroupValue.map(group => <DetailTooltip key={group.value} content={group.created ? (zh ? '保存时创建此路由组' : 'Create this route group on save') : `${zh ? '路由组 ID' : 'Route group ID'}: ${group.value}`}><span tabIndex={0} className="route-scope-item">{group.created ? `${group.label} (${zh ? '待创建' : 'New'})` : routeGroups.find(value => value.id === group.value)?.name ?? (zh ? '未知路由组' : 'Unknown route group')}</span></DetailTooltip>) : (zh ? '未加入路由组' : 'No route groups selected')}<p className="field-hint">{zh ? '已授权这些组的凭据可使用此路由；组成员变化会影响访问范围。' : 'Credentials granted these groups can use this route; changing group members changes access.'}</p></dd></div>
-        <div><dt>{zh ? '直接授权凭据' : 'Direct credential grants'} ({formatNumber(draft.granted_credential_ids.length, locale)})</dt><dd>{draft.granted_credential_ids.length ? draft.granted_credential_ids.map(id => <DetailTooltip key={id} content={`${zh ? '凭据 ID' : 'Credential ID'}: ${id}`}><span tabIndex={0} className="route-scope-item">{credentials.find(value => value.key_id === id)?.alias ?? (credentialLabels?.scope === labelScope ? credentialLabels.labels[id] : undefined) ?? (zh ? '未取得凭据名称' : 'Credential name unavailable')}</span></DetailTooltip>) : (zh ? '无直接授权；路由组授权单独生效。' : 'No direct grants; route-group grants apply independently.')}</dd></div></dl>
-    </section>
-  </div>;
-}
+const RouteFlow = lazy(() => import('../RouteFlow'));
 
 function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, providers, catalogReady = false, catalogLoading = false, catalogError = '', onRetryCatalog, renderModelRouteActions }: {
   token: string; tenant: string; writeTenant?: string; upstreams: UpstreamAccount[]; providers: ProviderType[];
   catalogReady?: boolean; catalogLoading?: boolean; catalogError?: string; onRetryCatalog?: () => void;
   renderModelRouteActions?: (route: ModelRouteView) => ReactNode;
 }) {
+  const [showFlow, setShowFlow] = useState(false);
   const { locale, t } = useI18n();
   const [modelSearch, setModelSearch] = useState('');
   const focusedRoute = useRef('');
@@ -1457,7 +1276,18 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setForm({ ...emptyRouteDraft, upstream_account_id: prefill.accountId, upstream_account_ids: [prefill.accountId], upstream_model: prefill.upstreamModel, public_model: prefill.publicModel, protocol: prefill.protocol });
     setWorkspaceOpen(true); setCredentialsRequested(true); setMessage(t('routes.prefilled'));
   }, [catalogReady, token, tenant, writeTenant, upstreams, providers, editing, workspaceOpen, t]);
-  const searchedRoutes = useMemo(() => routes.filter(route => `${route.public_model} ${route.upstream_model}`.toLocaleLowerCase(locale).includes(modelSearch.trim().toLocaleLowerCase(locale))), [routes, modelSearch, locale]);
+  const search = useDeferredValue(modelSearch.trim().toLocaleLowerCase(locale));
+  const [assignedOnly, setAssignedOnly] = useState(false);
+  const searchIndex = useMemo(() => routes.map(route => ({
+    route,
+    assigned: Boolean(route.route_group_ids?.length || route.granted_credential_ids?.length),
+    names: [route.public_model, route.upstream_model, ...Object.values(route.upstream_models_by_account ?? {})].join(' ').toLocaleLowerCase(locale),
+  })), [routes, locale]);
+  const searchedRoutes = useMemo(() => {
+    if (!assignedOnly && !search) return routes;
+    return searchIndex.filter(({ route, assigned, names }) => (assigned || !assignedOnly || route.id === focusRouteId)
+      && names.includes(search)).map(item => item.route);
+  }, [routes, searchIndex, search, assignedOnly, focusRouteId]);
   const statusFilter = useResourceListStatusFilter('model-routes', tenant, searchedRoutes, (route) => route.enabled);
 
   useEffect(() => {
@@ -1493,10 +1323,12 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setCredentialsRequested(true);
     setEditing(route);
     setEditCatalog({ valid: false, allowCustom: false });
+    const accountIds = route.upstream_account_ids ?? (route.upstream_account_id ? [route.upstream_account_id] : []);
     setEditForm({
       public_model: route.public_model,
+      upstream_models_by_account: explicitModels(accountIds, route.upstream_models_by_account),
       upstream_account_id: route.upstream_account_id ?? route.upstream_account_ids?.[0] ?? '',
-      upstream_account_ids: route.upstream_account_ids ?? (route.upstream_account_id ? [route.upstream_account_id] : []),
+      upstream_account_ids: accountIds,
       upstream_model: route.upstream_model,
       protocol: route.protocol,
       priority: route.priority,
@@ -1506,6 +1338,8 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       route_group_names: [],
       granted_credential_ids: route.granted_credential_ids ?? [],
       custom_model_confirmed: route.custom_model_confirmed ?? false,
+      custom_model_confirmed_accounts: accountIds.filter(id =>
+        route.upstream_models_by_account?.[id]?.trim() && route.custom_model_confirmed_accounts?.includes(id)),
     });
     setMessage(''); setError('');
   };
@@ -1563,7 +1397,19 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} accountsComplete={accountCatalogComplete} onChanged={providerGroups.load} />
     <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} accountsComplete={accountCatalogComplete} routesComplete={routesComplete && providerGroups.complete} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>
-  <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
+  {writeTenant && <div>
+    <Button aria-expanded={showFlow} onClick={() => { setShowFlow(!showFlow); setCredentialsRequested(true); }}>{t('routes.flow')}</Button>
+    {showFlow && <Suspense fallback={<LoadingState label={t('common.loading')} variant="detail" />}>
+      {routesComplete && accountCatalogComplete
+        ? <RouteFlow key={writeTenant} tenant={writeTenant} token={token} routes={manageableRoutes} upstreams={scopedUpstreams}
+            providers={providerGroups.groups} groups={routeGroups.groups} clients={credentials} />
+        : (routesLoading || catalogLoading) && <LoadingState label={t('common.loading')} variant="detail" />}
+    </Suspense>}
+  </div>}
+  <div className="routing-group-managers">
+    <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
+    <Checkbox checked={assignedOnly} onChange={(_, data) => setAssignedOnly(data.checked === true)} label={t('routes.assignedOnly')} />
+  </div>
   <section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('routes.title')}</h2><p className="muted">{t('routes.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>{error && <Notice>{error}</Notice>}{providerGroups.error && <Notice>{providerGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{credentialError && <Notice>{credentialError}</Notice>}{message && <div ref={successNotice} tabIndex={-1} className="notice success" role="status">{message}</div>}<ModelRouteTable token={token} routes={statusFilter.values} tenant={tenant} upstreams={upstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups}
       focusRouteId={focusRouteId} busy={busy} canManage={canManage} onEdit={beginEdit} onToggle={(route, enabled) => void setEnabled(route, enabled)} onArchive={route => void remove(route)} actions={renderModelRouteActions} />

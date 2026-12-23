@@ -13,8 +13,8 @@ export function RouteListSource({ route, groups, accounts, providers = [], sourc
 }) {
   const { t, locale } = useI18n();
   const zh = locale.startsWith('zh');
-  const copy = zh ? { accountId: '账号 ID', groupId: '组 ID', routeId: '路由 ID', copyId: '复制 ID' }
-    : { accountId: 'Account ID', groupId: 'Group ID', routeId: 'Route ID', copyId: 'Copy ID' };
+  const copy = zh ? { accountId: '账号 ID', groupId: '组 ID', routeId: '中转模型 ID', copyId: '复制 ID' }
+    : { accountId: 'Account ID', groupId: 'Group ID', routeId: 'Relay model ID', copyId: 'Copy ID' };
   const directory = useMemo(() => sourceIndex ?? routeSourceIndex(accounts, groups, providers, locale), [sourceIndex, accounts, groups, providers, locale]);
   const groupName = (id: string) => directory.groupNames.get(id) ?? t('routes.listUnknownGroup');
   const accountName = (id: string) => directory.accountNames.get(id) ?? t('routes.listUnknownAccount');

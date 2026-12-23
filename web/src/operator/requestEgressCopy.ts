@@ -25,7 +25,7 @@ export function requestEgressCopy(locale: string) {
     final: '最终响应', other: '其他发送尝试', ended: '已结束', notEnded: '尚未记录结束',
     eof: '已读取响应末尾', noEof: '未确认读取响应末尾', observed: '尝试开始时间',
     account: '上游账号', unnamedAccount: '账号名称暂不可用', technical: '出口排障标识',
-    attemptId: '尝试 ID', groupId: '代理组 ID', memberId: '出口 ID', accountId: '账号 ID', routeId: '路由 ID',
+    attemptId: '尝试 ID', groupId: '代理组 ID', memberId: '出口 ID', accountId: '账号 ID', routeId: '中转模型 ID',
     counters: '出站 / 连接序号',
   } : {
     title: 'Traffic usage',
@@ -53,7 +53,7 @@ export function requestEgressCopy(locale: string) {
     final: 'Final response', other: 'Other send attempt', ended: 'Ended', notEnded: 'End not recorded yet',
     eof: 'Response EOF observed', noEof: 'Response EOF not confirmed', observed: 'Attempt started',
     account: 'Upstream account', unnamedAccount: 'Account name unavailable', technical: 'Exit troubleshooting identifiers',
-    attemptId: 'Attempt ID', groupId: 'Proxy group ID', memberId: 'Exit ID', accountId: 'Account ID', routeId: 'Route ID',
+    attemptId: 'Attempt ID', groupId: 'Proxy group ID', memberId: 'Exit ID', accountId: 'Account ID', routeId: 'Relay model ID',
     counters: 'Outbound / connection number',
   };
 }

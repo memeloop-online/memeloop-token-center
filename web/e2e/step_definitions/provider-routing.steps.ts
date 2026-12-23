@@ -327,7 +327,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertVisible(page.getByText('Browser mock upstream', { exact: true }));
   const providerAccount = page.locator(`.provider-account[data-upstream-id="${seed.upstreamId}"]`);
   await assertContains(providerAccount, 'API 凭据');
-  await assertContains(providerAccount, '1 条路由');
+  await assertContains(providerAccount, '1 个中转模型');
   await providerAccount.getByRole('button', { name: '管理账号', exact: true }).click();
   const providerWorkspace = page.locator(`[id="provider-details-${seed.upstreamId}"]`);
   await assertVisible(providerWorkspace);
@@ -411,12 +411,12 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const synchronizedModels = page.waitForResponse((response) => response.url().includes(`/internal/v1/upstreams/${seed.upstreamId}/models/sync`) && response.request().method() === 'POST');
   await routeEditor.getByRole('button', { name: '同步模型', exact: true }).click();
   assert.equal((await synchronizedModels).status(), 200);
-  await assertContains(routeEditor.locator('.catalog-status'), '已同步 1 个候选提供商的模型目录');
+  await assertContains(routeEditor.locator('.catalog-status'), '已同步 1 个上游账号的模型目录');
   const catalogSearch = page.waitForResponse((response) => {
     const url = new URL(response.url());
     return url.pathname === '/internal/v1/upstream-models' && url.searchParams.get('q') === 'mock-provider-model-v2';
   });
-  await routeEditor.getByLabel('上游模型').fill('mock-provider-model-v2');
+  await routeEditor.getByLabel('上游模型名').fill('mock-provider-model-v2');
   const catalogResponse = await catalogSearch;
   assert.equal(catalogResponse.status(), 200);
   assert.equal(new URL(catalogResponse.url()).searchParams.get('account_ids'), seed.upstreamId);
@@ -427,9 +427,9 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await routeEditor.getByRole('button', { name: '保存', exact: true }).click();
   const updatedRouteResponse = await updatedRoute;
   assert.equal(updatedRouteResponse.status(), 200, await updatedRouteResponse.text());
-  const routeUpdated = page.getByRole('status').filter({ hasText: '路由已更新' });
+  const routeUpdated = page.getByRole('status').filter({ hasText: '中转模型已更新' });
   await assertVisible(routeUpdated);
-  await assertContains(routeUpdated, '路由已更新');
+  await assertContains(routeUpdated, '中转模型已更新');
   await assertContains(routeRow, 'mock-provider-model-v2');
   await routeRow.getByRole('button', { name: '停用', exact: true }).click();
   await page.locator('[data-resource-list-status-filter]').getByRole('button', { name: /显示非正常状态/ }).click();
@@ -522,7 +522,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
   const providerGroupResponse = await createdProviderGroup;
   assert.equal(providerGroupResponse.status(), 201);
   const providerGroup = await providerGroupResponse.json() as { id: string };
-  const memberInput = providerGroups.getByRole('combobox', { name: '提供商成员', exact: true });
+  const memberInput = providerGroups.getByRole('combobox', { name: '上游账号成员', exact: true });
   await memberInput.fill('Browser mock');
   await memberInput.press('ArrowDown');
   await memberInput.press('Enter');
@@ -611,8 +611,8 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
 
   const routeEditor = page.locator('.create-journey');
   await routeEditor.locator('[data-workspace-toggle]').click();
-  await routeEditor.getByLabel('公开模型').fill(groupedModel);
-  await routeEditor.getByRole('button', { name: '按上游组选择与排除', exact: true }).click();
+  await routeEditor.getByLabel('客户端请求名').fill(groupedModel);
+  await routeEditor.getByRole('button', { name: '按提供商组选择与排除', exact: true }).click();
   const includeProviders = routeEditor.getByRole('combobox', { name: '包含提供商组', exact: true });
   await includeProviders.fill('主力');
   const groupCatalog = page.waitForResponse((response) => {
@@ -632,20 +632,20 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
       && url.searchParams.get('include_provider_group_ids') === providerGroup.id
       && url.searchParams.get('q') === 'mock-provider-model';
   });
-  await routeEditor.getByLabel('上游模型').fill('mock-provider-model');
+  await routeEditor.getByLabel('上游模型名').fill('mock-provider-model');
   const groupedCatalogResponse = await groupedCatalog;
   assert.equal(groupedCatalogResponse.status(), 200);
   const groupedCatalogBody = await groupedCatalogResponse.json() as { data: Array<{ id: string }> };
   assert.ok(groupedCatalogBody.data.some((catalogModel) => catalogModel.id === 'mock-provider-model'));
-  const createRouteButton = routeEditor.getByRole('button', { name: '创建路由', exact: true });
+  const createRouteButton = routeEditor.getByRole('button', { name: '创建中转模型', exact: true });
   await eventually(async () => assert.equal(await createRouteButton.isEnabled(), true), 10_000, 'group-only route did not become valid after catalog search');
   const routeAccess = routeEditor.getByRole('button', { name: '3. 模型访问授权', exact: true });
   if (await routeAccess.getAttribute('aria-expanded') === 'false') await routeAccess.click();
-  const routeGroupInput = routeEditor.getByRole('combobox', { name: '所属路由组', exact: true });
+  const routeGroupInput = routeEditor.getByRole('combobox', { name: '所属模型组', exact: true });
   await routeGroupInput.fill('默认路由');
   const routeGroupListId = await routeGroupInput.getAttribute('aria-controls');
   assert.ok(routeGroupListId);
-  await assertContains(routeEditor.locator(`#${routeGroupListId}`).getByRole('option'), '创建路由组“默认路由”');
+  await assertContains(routeEditor.locator(`#${routeGroupListId}`).getByRole('option'), '创建模型组“默认路由”');
   await routeGroupInput.press('Enter');
   await openIndividualAuthorization(routeEditor, 'credential');
   const exactCredentialField = routeEditor.locator('.multi-combobox').filter({
@@ -667,7 +667,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
   });
   await exactCredentialField.getByRole('button', { name: '重试', exact: true }).click();
   await retriedExactCredential;
-  const exactCredentialOption = exactCredentialField.getByRole('option').filter({ hasText: seed.clientKeyId });
+  const exactCredentialOption = exactCredentialField.getByRole('option', { name: 'Browser E2E credential', exact: true });
   await assertCount(exactCredentialOption, 1);
   await exactCredentials.press('ArrowDown');
   await eventually(async () => {
@@ -712,8 +712,8 @@ Then('提供商组参与路由候选而路由组参与凭据授权', async funct
   await assertVisible(routing);
   // `has` is evaluated relative to each field: do not embed the routing
   // ancestor again, or an existing selected chip becomes unlocatable.
-  const routeGroupField = routing.locator('.multi-combobox').filter({ has: page.getByRole('combobox', { name: '路由组', exact: true }) });
-  const routeGroupInput = routeGroupField.getByRole('combobox', { name: '路由组', exact: true });
+  const routeGroupField = routing.locator('.multi-combobox').filter({ has: page.getByRole('combobox', { name: '模型组', exact: true }) });
+  const routeGroupInput = routeGroupField.getByRole('combobox', { name: '模型组', exact: true });
   const selectedRouteGroups = routeGroupField.locator('.selection-chip-label');
   await routeGroupInput.fill('默认路由');
   await routeGroupInput.press('Enter');
@@ -732,7 +732,7 @@ Then('提供商组参与路由候选而路由组参与凭据授权', async funct
   await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
   await assertContains(selectedRouteGroups, '默认路由');
   await assertContains(routing, '已保存授权关联');
-  await assertContains(routing, '能否用上，看账号和路由当时的状态');
+  await assertContains(routing, '能否用上，看账号和中转模型当时的状态');
 
   const credentialRoutingPath = `/internal/v1/keys/${seed.clientKeyId}/routing?tenant_external_id=${encodeURIComponent(tenant)}`;
   const current = await requestJson<{ route_ids: string[]; route_group_ids: string[]; grant_revision: number }>(credentialRoutingPath, { credential: seed.serviceCredential });
@@ -818,10 +818,10 @@ Then('凭据组只用于分类且不改变凭据授权或可用模型', async fu
   const routing = page.locator('.credential-active-editor .routing-editor');
   await assertVisible(routing);
   await assertContains(routing, '已保存授权关联');
-  await assertContains(routing, '能否用上，看账号和路由当时的状态');
+  await assertContains(routing, '能否用上，看账号和中转模型当时的状态');
   await assertContains(routing, '默认路由');
   await assertNotContains(routing, '测试凭据');
-  const routeGroupInput = routing.getByRole('combobox', { name: '路由组', exact: true });
+  const routeGroupInput = routing.getByRole('combobox', { name: '模型组', exact: true });
   await routeGroupInput.fill('不存在的权限组');
   await assertNotContains(routing.locator('.combobox-popover'), '创建');
   await routeGroupInput.press('Escape');

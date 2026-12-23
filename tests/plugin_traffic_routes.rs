@@ -1486,6 +1486,8 @@ async fn create_account_and_routes(
                     priority: 0,
                     enabled: true,
                     upstream_account_ids: vec![account.id],
+                    upstream_models_by_account: Default::default(),
+                    custom_model_confirmed_accounts: vec![],
                     included_provider_group_ids: Vec::new(),
                     excluded_provider_group_ids: Vec::new(),
                     route_group_ids: Vec::new(),

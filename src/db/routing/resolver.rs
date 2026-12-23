@@ -159,17 +159,17 @@ impl Database {
         key_material: &[u8],
     ) -> Result<Option<ResolvedUpstream>, AppError> {
         let row = sqlx::query(
-            "SELECT r.id AS route_id, candidate.upstream_model, a.id AS account_id,
+            route_sql!("SELECT r.id AS route_id, candidate.upstream_model, a.id AS account_id,
                     a.updated_at AS transport_revision, a.credential_generation,
                     a.driver, a.config_json, c.credential_ciphertext
              FROM model_routes r
-             JOIN model_route_eligible_upstream_accounts candidate
+             JOIN ", " candidate
                ON candidate.tenant_id = r.tenant_id AND candidate.model_route_id = r.id
              JOIN upstream_accounts a ON a.tenant_id = r.tenant_id AND a.id = candidate.upstream_account_id AND a.status = 'active'
              JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > $4)
              WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = 'generation'
                AND candidate.upstream_account_id = $3
-             ORDER BY r.priority, r.id LIMIT 1",
+             ORDER BY r.priority, r.id LIMIT 1"),
         )
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -371,13 +371,19 @@ impl Database {
         // Keep the catalog view correlated with the selected route. OFFSET 0
         // prevents PostgreSQL from flattening this into a tenant-wide scan.
         let candidates = if pg {
-            "JOIN LATERAL (
-                 SELECT * FROM model_route_eligible_upstream_accounts
+            route_sql!(
+                "JOIN LATERAL (
+                 SELECT * FROM ",
+                " filtered
                  WHERE tenant_id = r.tenant_id AND model_route_id = r.id OFFSET 0
              ) candidates ON TRUE"
+            )
         } else {
-            "JOIN model_route_eligible_upstream_accounts candidates
+            route_sql!(
+                "JOIN ",
+                " candidates
                ON candidates.tenant_id = r.tenant_id AND candidates.model_route_id = r.id"
+            )
         };
         let statement = SQL[usize::from(pg)][usize::from(signals)].get_or_init(|| format!(
             "SELECT r.id AS route_id, r.priority, candidates.scheduling_weight, candidates.upstream_model,
@@ -622,24 +628,38 @@ impl Database {
     ) -> Result<Vec<AnyRow>, AppError> {
         let limit = PROXY_ROUTING_POLICY.candidate_query_limit();
         let configured = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT r.id AS route_id, r.priority, link.scheduling_weight, r.upstream_model,
+            "SELECT r.id AS route_id, r.priority, link.scheduling_weight,
+                    COALESCE(link.upstream_model, r.upstream_model) AS upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN (
                SELECT direct.tenant_id, direct.model_route_id, direct.upstream_account_id,
-                      direct.scheduling_weight
+                      direct.scheduling_weight, direct.upstream_model
                FROM model_route_upstream_accounts direct
                UNION ALL
                SELECT included.tenant_id, included.model_route_id, member.upstream_account_id,
-                      100 AS scheduling_weight
+                      100 AS scheduling_weight, NULL
                FROM model_route_included_provider_groups included
                JOIN upstream_account_provider_groups member
                  ON member.tenant_id = included.tenant_id
                 AND member.provider_group_id = included.provider_group_id
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM model_route_upstream_accounts direct
+                 WHERE direct.tenant_id = included.tenant_id
+                   AND direct.model_route_id = included.model_route_id
+                   AND direct.upstream_account_id = member.upstream_account_id
+               )
              ) link
                ON link.tenant_id = r.tenant_id AND link.model_route_id = r.id
+              AND (link.upstream_model IS NULL OR link.upstream_model = r.upstream_model
+                   OR EXISTS (
+                     SELECT 1 FROM model_route_eligible_upstream_accounts eligible
+                     WHERE eligible.tenant_id = link.tenant_id AND eligible.model_route_id = link.model_route_id
+                       AND eligible.upstream_account_id = link.upstream_account_id
+                       AND eligible.upstream_model = link.upstream_model
+                   ))
              JOIN upstream_accounts a
                ON a.tenant_id = r.tenant_id AND a.id = link.upstream_account_id
               AND a.status = 'active'
@@ -648,9 +668,9 @@ impl Database {
                ON service_probe.upstream_account_id = a.id
               AND service_probe.credential_generation = a.credential_generation
               AND service_probe.transport_revision = a.updated_at
-              AND service_probe.actual_model = r.upstream_model
+              AND service_probe.actual_model = COALESCE(link.upstream_model, r.upstream_model)
              LEFT JOIN upstream_supplier_availability quota
-               ON quota.upstream_account_id = a.id AND quota.upstream_model = r.upstream_model
+               ON quota.upstream_account_id = a.id AND quota.upstream_model = COALESCE(link.upstream_model, r.upstream_model)
               AND quota.credential_generation = a.credential_generation AND quota.transport_revision = a.updated_at
              LEFT JOIN upstream_account_health legacy
                ON legacy.upstream_account_id = a.id AND legacy.credential_generation = a.credential_generation
@@ -670,7 +690,7 @@ impl Database {
              ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "r.upstream_model"),
+            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "COALESCE(link.upstream_model, r.upstream_model)"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -699,6 +719,11 @@ impl Database {
                ON a.id = r.upstream_account_id
               AND a.tenant_id = r.tenant_id
               AND a.status = 'active'
+              AND NOT EXISTS (
+                SELECT 1 FROM model_route_upstream_accounts direct
+                WHERE direct.tenant_id = r.tenant_id AND direct.model_route_id = r.id
+                  AND direct.upstream_account_id = a.id AND direct.upstream_model <> r.upstream_model
+              )
              {ACCOUNT_QUOTA_JOIN}
              LEFT JOIN upstream_service_probes service_probe
                ON service_probe.upstream_account_id = a.id
@@ -767,7 +792,7 @@ impl Database {
             candidate.credential_generation,
             candidate.driver.clone(),
         );
-        const SNAPSHOT: &str = "WITH snapshot AS (
+        const SNAPSHOT: &str = route_sql!("WITH snapshot AS (
                 SELECT route_candidate.upstream_model, account.driver,
                        account.config_json, credential.credential_ciphertext, credential.expires_at,
                        CASE
@@ -785,7 +810,7 @@ impl Database {
                        END AS readiness
                 FROM model_routes route
                 LEFT JOIN upstream_accounts account ON account.tenant_id = route.tenant_id AND account.id = $2
-                LEFT JOIN model_route_eligible_upstream_accounts route_candidate
+                LEFT JOIN ", " route_candidate
                   ON route_candidate.tenant_id = route.tenant_id AND route_candidate.model_route_id = route.id
                  AND route_candidate.upstream_account_id = account.id
                 LEFT JOIN upstream_credentials credential
@@ -794,7 +819,7 @@ impl Database {
              ) SELECT readiness, upstream_model, driver, expires_at,
                       CASE WHEN readiness = 'ready' THEN config_json ELSE NULL END AS config_json,
                       CASE WHEN readiness = 'ready' THEN credential_ciphertext ELSE NULL END AS credential_ciphertext
-               FROM snapshot";
+               FROM snapshot");
         // Only share the encrypted row with peers queued before SQL starts.
         // Each request still decrypts and validates its own transport.
         let row = match self
@@ -888,7 +913,7 @@ impl Database {
         tenant_id: Uuid,
     ) -> Result<Vec<String>, AppError> {
         let rows = sqlx::query(
-            "SELECT DISTINCT r.public_model AS model
+            route_sql!("SELECT DISTINCT r.public_model AS model
              FROM model_routes r
              WHERE r.tenant_id = $1 AND r.enabled = 1 AND r.archived_at IS NULL
                AND (
@@ -902,12 +927,12 @@ impl Database {
                  )
                )
                AND EXISTS (
-                 SELECT 1 FROM model_route_eligible_upstream_accounts candidate
+                 SELECT 1 FROM ", " candidate
                  JOIN upstream_accounts account ON account.id = candidate.upstream_account_id AND account.tenant_id = r.tenant_id AND account.status = 'active'
                  JOIN upstream_credentials credential ON credential.upstream_account_id = account.id AND credential.generation = account.credential_generation AND credential.revoked_at IS NULL AND (credential.expires_at IS NULL OR credential.expires_at > $3)
                  WHERE candidate.tenant_id = r.tenant_id AND candidate.model_route_id = r.id
                )
-             ORDER BY model",
+             ORDER BY model"),
         )
         .bind(tenant_id.to_string())
         .bind(key_id.to_string())
@@ -927,9 +952,9 @@ impl Database {
         tenant_id: Uuid,
     ) -> Result<Vec<GrantedModelCapabilitySource>, AppError> {
         let rows = sqlx::query(
-            "SELECT DISTINCT r.public_model, candidate.upstream_model, r.protocol, account.driver, account.config_json
+            route_sql!("SELECT DISTINCT r.public_model, candidate.upstream_model, r.protocol, account.driver, account.config_json
              FROM model_routes r
-             JOIN model_route_eligible_upstream_accounts candidate
+             JOIN ", " candidate
                ON candidate.tenant_id = r.tenant_id AND candidate.model_route_id = r.id
              JOIN upstream_accounts account
                ON account.tenant_id = r.tenant_id AND account.id = candidate.upstream_account_id
@@ -951,7 +976,7 @@ impl Database {
                  )
                )
              ORDER BY r.public_model, candidate.upstream_model, r.protocol, account.driver, account.config_json
-             LIMIT 1001",
+             LIMIT 1001"),
         )
         .bind(tenant_id.to_string())
         .bind(key_id.to_string())

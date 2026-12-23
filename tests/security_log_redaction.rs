@@ -294,6 +294,8 @@ async fn proxy_oauth_database_and_object_store_never_log_or_return_canaries() {
                 priority: 0,
                 enabled: true,
                 upstream_account_ids: vec![account.id],
+                upstream_models_by_account: Default::default(),
+                custom_model_confirmed_accounts: vec![],
                 included_provider_group_ids: Vec::new(),
                 excluded_provider_group_ids: Vec::new(),
                 route_group_ids: Vec::new(),

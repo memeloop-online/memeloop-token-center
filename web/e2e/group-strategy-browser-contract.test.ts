@@ -104,7 +104,7 @@ test('group strategy schema validation, CAS refresh preservation, native reset a
     await page.waitForFunction(() => !document.querySelector<HTMLButtonElement>('.group-editor-actions button')?.disabled);
     assert.equal(await page.locator('.group-list .active > span').textContent(), 'Kimi models');
     assert.equal(await page.locator('.group-list .active > small').textContent(), '0 members');
-    const members = page.getByRole('combobox', { name: 'Provider members' });
+    const members = page.getByRole('combobox', { name: 'Upstream account members' });
     await members.fill('kimi'); await members.press('Enter'); await members.press('Escape');
     await page.locator('.group-rename input').fill('Kimi renamed');
     await page.locator('.group-rename').getByRole('button', { name: 'Save', exact: true }).click();

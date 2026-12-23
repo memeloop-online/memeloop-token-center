@@ -9,6 +9,8 @@ import '../../src/operator/operator.css';
 
 declare global { interface Window { routeScopePayloads: Array<Record<string, unknown>>; routeScopeDeletes: Array<{ path: string; query: string }> } }
 window.routeScopePayloads = [];
+declare global { interface Window { routeCatalogQueries: string[] } }
+window.routeCatalogQueries = [];
 window.routeScopeDeletes = [];
 const parameters = new URLSearchParams(location.search);
 const driver = parameters.get('driver') || 'technical-driver';
@@ -19,6 +21,11 @@ const routes: Array<Record<string, unknown>> = parameters.has('existing') ? [{
   id: 'existing-route', tenant_external_id: parameters.has('foreign') ? 'other-tenant' : 'fixture', public_model: 'saved-route', upstream_model: 'kimi-k2', protocol: 'openai', priority: 0,
   upstream_account_ids: ['personal'], included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: ['group-personal'], granted_credential_ids: [exactId],
   custom_model_confirmed: parameters.get('confirmed') === 'true', enabled: !parameters.has('disabled'), grant_revision: 7, created_at: 1, updated_at: 42,
+  ...(parameters.has('mapped') ? {
+    upstream_account_ids: ['personal', 'team'],
+    upstream_models_by_account: { team: 'team-model' },
+    custom_model_confirmed_accounts: parameters.has('teamConfirmed') ? ['team'] : [],
+  } : {}),
 }] : [];
 function json(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
 window.fetch = async (input, init) => {
@@ -47,6 +54,7 @@ window.fetch = async (input, init) => {
   if (url.pathname === '/internal/v1/route-groups') return json([{ id: 'group-personal', tenant_external_id: 'fixture', name: '个人模型组', member_ids: [], member_count: 0, created_at: 1, updated_at: 1 }]);
   if (url.pathname === '/internal/v1/keys') return json(url.searchParams.get('key_id') === exactId ? [credential] : []);
   if (url.pathname === '/internal/v1/upstream-models') {
+    window.routeCatalogQueries.push(url.searchParams.get('account_ids') ?? '');
     const catalog = parameters.get('catalog');
     if (catalog === 'failed') return json({ error: { message: 'Catalog temporarily unavailable' } }, 503);
     return json({ data: catalog === 'unknown' ? [] : [{ id: 'kimi-k2', protocol: 'openai', supported_account_count: 1, eligible_account_count: catalog === 'partial' ? 2 : 1, complete_coverage: catalog !== 'partial' }], eligible_account_count: catalog === 'partial' ? 2 : 1, unknown_account_count: catalog === 'unknown' || catalog === 'partial' ? 1 : 0, unsupported_account_count: 0, stale_account_count: catalog === 'partial' ? 1 : 0 });

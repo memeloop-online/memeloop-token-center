@@ -144,14 +144,14 @@ test('managed sync shows per-account catalog, route, and price outcomes', { time
     warnings = ['sync_in_progress', 'operator_route_preserved', 'complete_catalog_unsupported'];
     await sync.click();
     await page.getByText('请检查中转模型', { exact: true }).waitFor();
-    await page.getByText('另一次同步正在进行，本次跳过路由核对，请稍后重试。', { exact: true }).waitFor();
-    await page.getByText('部分路由由管理员手动管理，已保持原样。', { exact: true }).waitFor();
-    await page.getByText('此接入方式无法确认目录完整性，本次跳过路由核对。', { exact: true }).waitFor();
+    await page.getByText('另一次同步正在进行，本次跳过中转模型核对，请稍后重试。', { exact: true }).waitFor();
+    await page.getByText('部分中转模型由管理员手动管理，已保持原样。', { exact: true }).waitFor();
+    await page.getByText('此接入方式无法确认上游目录是否完整，本次跳过中转模型核对。', { exact: true }).waitFor();
 
     warnings = [];
     legacyPricing = true;
     await sync.click();
-    await page.getByText('本次未同步价格，模型目录与路由结果不受影响。', { exact: true }).waitFor();
+    await page.getByText('本次未同步价格，模型目录与中转模型结果不受影响。', { exact: true }).waitFor();
 
     malformed = true;
     await sync.click();
@@ -212,12 +212,12 @@ test('catalog browsing offers view for managed routes and add for uncovered mode
     const managedRow = page.locator('.provider-catalog-models li', { hasText: 'catalog-model-managed' });
     const freshRow = page.locator('.provider-catalog-models li', { hasText: 'catalog-model-fresh' });
     const unknownRow = page.locator('.provider-catalog-models li', { hasText: 'catalog-model-unknown' });
-    await managedRow.getByRole('button', { name: '查看路由', exact: true }).waitFor();
-    await freshRow.getByRole('button', { name: '添加路由', exact: true }).waitFor();
-    await unknownRow.getByText('暂不支持为此协议添加托管路由', { exact: true }).waitFor();
+    await managedRow.getByRole('button', { name: '查看中转模型', exact: true }).waitFor();
+    await freshRow.getByRole('button', { name: '添加中转模型', exact: true }).waitFor();
+    await unknownRow.getByText('此协议暂不支持创建中转模型', { exact: true }).waitFor();
     assert.equal(await unknownRow.getByRole('button').count(), 0, 'an unknown protocol cannot be coerced into an OpenAI route');
 
-    await freshRow.getByRole('button', { name: '添加路由', exact: true }).click();
+    await freshRow.getByRole('button', { name: '添加中转模型', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('last-action')?.textContent?.includes('catalog-model-fresh'));
     const create = JSON.parse(await page.locator('#last-action').textContent() ?? '{}');
     assert.deepEqual(create, {
@@ -226,7 +226,7 @@ test('catalog browsing offers view for managed routes and add for uncovered mode
       protocol: 'anthropic',
     });
 
-    await managedRow.getByRole('button', { name: '查看路由', exact: true }).click();
+    await managedRow.getByRole('button', { name: '查看中转模型', exact: true }).click();
     await page.waitForFunction(() => document.getElementById('last-action')?.textContent?.includes('route-existing'));
     const view = JSON.parse(await page.locator('#last-action').textContent() ?? '{}');
     assert.deepEqual(view, { kind: 'view', routeId: 'route-existing' });
@@ -255,12 +255,12 @@ test('catalog route actions stay disabled after a failed route read and recover 
     });
     await page.goto(url);
     await page.getByRole('button', { name: '查看目录（1）', exact: true }).click();
-    const add = page.getByRole('button', { name: '添加路由', exact: true });
-    await page.getByRole('button', { name: '重试读取路由', exact: true }).waitFor();
+    const add = page.getByRole('button', { name: '添加中转模型', exact: true });
+    await page.getByRole('button', { name: '重试读取中转模型', exact: true }).waitFor();
     assert.equal(await add.isDisabled(), true, 'a failed route list is not evidence that the model is uncovered');
-    await page.getByRole('button', { name: '重试读取路由', exact: true }).click();
+    await page.getByRole('button', { name: '重试读取中转模型', exact: true }).click();
     await page.waitForFunction(() => {
-      const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent?.trim() === '添加路由');
+      const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent?.trim() === '添加中转模型');
       return Boolean(button && !button.disabled);
     });
     assert.equal(routeReads, 5, 'the first read exhausts bounded automatic retries before the explicit retry succeeds');
@@ -293,9 +293,9 @@ test('managed sync invalidates an opened catalog route cache before offering add
     await page.route('**/internal/v1/upstreams/managed-account/models/sync-routes**', async route => route.fulfill({ json: syncResponse() }));
     await page.goto(url);
     await page.getByRole('button', { name: '查看目录（1）', exact: true }).click();
-    await page.getByRole('button', { name: '添加路由', exact: true }).waitFor();
+    await page.getByRole('button', { name: '添加中转模型', exact: true }).waitFor();
     await page.getByRole('button', { name: '创建全部中转模型' }).click();
-    await page.getByRole('button', { name: '查看路由', exact: true }).waitFor();
+    await page.getByRole('button', { name: '查看中转模型', exact: true }).waitFor();
     assert.equal(routeReads, 2, 'a successful managed sync reloads the already-open route cache');
   } finally {
     await browser.close();
@@ -310,19 +310,19 @@ test('catalog add performs a real cross-page handoff without expanding route aut
     await page.goto(`${url}?handoff=1`);
     await page.evaluate(() => sessionStorage.setItem('mtc-route-focus-v1', JSON.stringify({ tenant: 'fixture-a', routeId: 'stale-focus' })));
     await page.getByRole('button', { name: '查看目录（3）', exact: true }).click();
-    await page.locator('.provider-catalog-models li', { hasText: 'catalog-model-fresh' }).getByRole('button', { name: '添加路由', exact: true }).click();
+    await page.locator('.provider-catalog-models li', { hasText: 'catalog-model-fresh' }).getByRole('button', { name: '添加中转模型', exact: true }).click();
     await page.waitForURL('**/e2e/fixtures/managed-model-handoff.html');
-    const workspace = page.getByRole('region', { name: '创建模型路由', exact: true });
-    await workspace.getByText('已根据目录模型预填草稿，确认后即可创建。', { exact: true }).waitFor();
-    assert.equal(await workspace.getByLabel('公开模型 · 必填', { exact: true }).inputValue(), 'catalog-model-fresh');
-    assert.equal(await workspace.getByLabel('上游模型', { exact: true }).inputValue(), 'catalog-model-fresh');
-    await workspace.getByText('Browse account', { exact: true }).waitFor();
+    const workspace = page.getByRole('region', { name: '创建中转模型', exact: true });
+    await workspace.getByText('已根据上游目录中的模型预填草稿，确认后即可创建。', { exact: true }).waitFor();
+    assert.equal(await workspace.getByLabel('客户端请求名 · 必填', { exact: true }).inputValue(), 'catalog-model-fresh');
+    assert.equal(await workspace.getByLabel('上游模型名', { exact: true }).inputValue(), 'catalog-model-fresh');
+    await workspace.getByRole('button', { name: '移除 Browse account', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('mtc-route-focus-v1')), null, 'a create handoff replaces stale route focus');
     await page.waitForFunction(() => {
-      const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent?.trim() === '创建路由');
+      const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent?.trim() === '创建中转模型');
       return Boolean(button && !button.disabled);
     });
-    await page.getByRole('button', { name: '创建路由', exact: true }).click();
+    await page.getByRole('button', { name: '创建中转模型', exact: true }).click();
     await page.waitForFunction(() => window.managedHandoffPayloads.length === 1);
     const payload = await page.evaluate(() => window.managedHandoffPayloads[0]);
     assert.equal(payload.public_model, 'catalog-model-fresh');
@@ -333,11 +333,11 @@ test('catalog add performs a real cross-page handoff without expanding route aut
     assert.deepEqual(payload.route_group_ids, []);
     assert.deepEqual(payload.granted_credential_ids, []);
     assert.equal(payload.protocol, 'anthropic');
-    await page.getByText('路由已创建', { exact: true }).waitFor();
-    await page.getByRole('button', { name: '创建模型路由', exact: true }).click();
-    const reopenedWorkspace = page.getByRole('region', { name: '创建模型路由', exact: true });
+    await page.getByText('中转模型已创建', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '创建中转模型', exact: true }).click();
+    const reopenedWorkspace = page.getByRole('region', { name: '创建中转模型', exact: true });
     await reopenedWorkspace.waitFor();
-    assert.equal(await reopenedWorkspace.getByText('路由已创建', { exact: true }).count(), 0, 'opening a new blank draft clears the previous creation result');
+    assert.equal(await reopenedWorkspace.getByText('中转模型已创建', { exact: true }).count(), 0, 'opening a new blank draft clears the previous creation result');
   } finally {
     await browser.close();
     await server.close();
@@ -367,7 +367,7 @@ test('catalog view handoff finds and focuses a route on the second cursor page',
     });
     await page.goto(`${url}?handoff=paged-focus`);
     await page.getByRole('button', { name: '查看目录（1）', exact: true }).click();
-    await page.getByRole('button', { name: '查看路由', exact: true }).click();
+    await page.getByRole('button', { name: '查看中转模型', exact: true }).click();
     await page.waitForURL('**/e2e/fixtures/managed-model-handoff.html?paged-focus=1');
 
     const focusedRoute = page.locator(`[data-route-id="${pagedFocusRouteId}"]`);
@@ -413,7 +413,7 @@ test('route handoff storage survives scope mismatch and cannot prefill a foreign
     });
     await foreign.goto(new URL('/e2e/fixtures/managed-model-handoff.html', url).href);
     assert.equal(await foreign.getByText('已从目录模型预填草稿，请确认后创建。', { exact: true }).count(), 0);
-    assert.equal(await foreign.getByRole('button', { name: '创建模型路由', exact: true }).getAttribute('aria-expanded'), 'false');
+    assert.equal(await foreign.getByRole('button', { name: '创建中转模型', exact: true }).getAttribute('aria-expanded'), 'false');
     assert.equal(await foreign.evaluate(() => window.managedHandoffPayloads.length), 0);
     await foreign.close();
   } finally {
@@ -494,7 +494,7 @@ test('success, unmatched, error, and deferred states offer only useful actions',
     await page.getByRole('alert').filter({ hasText: '价格同步遇到问题' }).waitFor();
     price = { status: 'deferred', currency: 'USD', imported: 0, preserved: 0, unmatched: 0, ambiguous: 0, failed_sources: [], error_code: 'managed_route_price_sync_deferred' };
     await sync.click();
-    await page.getByText('本次未同步价格，模型目录与路由结果不受影响。', { exact: true }).waitFor();
+    await page.getByText('本次未同步价格，模型目录与中转模型结果不受影响。', { exact: true }).waitFor();
   } finally {
     await browser.close();
     await server.close();
@@ -515,7 +515,7 @@ test('permission failures and unknown warnings show safe guidance without retryi
     await page.goto(url);
     const sync = page.getByRole('button', { name: '创建全部中转模型' });
     await sync.click();
-    await page.getByText('部分路由未完成核对', { exact: false }).waitFor();
+    await page.getByText('部分中转模型未完成核对', { exact: false }).waitFor();
     assert.equal(await page.getByText('future_private_warning', { exact: false }).count(), 0);
     await sync.click();
     await page.getByRole('alert').filter({ hasText: '当前凭据无法同步此账号' }).waitFor();

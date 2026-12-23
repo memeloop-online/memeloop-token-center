@@ -11474,6 +11474,15 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
         expected_updated_at: { type: integer, format: int64 }
+    CustomModelConfirmedAccounts:
+      type: array
+      uniqueItems: true
+      items: { type: string, format: uuid }
+      description: Confirms only the listed non-default overrides. Submitting a map without this array clears override confirmations. Omit both fields on edit to retain them. An unavailable override never falls back to the group model.
+    UpstreamModelsByAccount:
+      type: object
+      description: Sparse upstream model names keyed by explicit account UUID. Omit on edit to preserve retained overrides, or send an empty object to clear. Groups use upstream_model.
+      additionalProperties: { type: string, minLength: 1, maxLength: 500 }
     CreateModelRouteRequest:
       type: object
       additionalProperties: false
@@ -11503,6 +11512,8 @@ components:
           items: { type: string, format: uuid }
           default: []
         upstream_model: { type: string, minLength: 1, maxLength: 500 }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
+        custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000, default: 0 }
         enabled:
@@ -11545,7 +11556,7 @@ components:
         custom_model_confirmed:
           type: boolean
           default: false
-          description: Explicit operator acknowledgement required when the upstream model is absent from a complete synchronized catalog.
+          description: Confirms only the default model for groups and direct accounts without overrides.
     ReplaceModelRouteRequest:
       type: object
       additionalProperties: false
@@ -11574,6 +11585,8 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
         upstream_model: { type: string, minLength: 1, maxLength: 500 }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
+        custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000 }
         included_provider_group_ids:
@@ -11607,7 +11620,7 @@ components:
         custom_model_confirmed:
           type: boolean
           default: false
-          description: Explicit operator acknowledgement for a model absent from a complete synchronized catalog.
+          description: Confirms only the default model for groups and direct accounts without overrides.
         expected_updated_at: { type: integer, format: int64 }
         expected_grant_revision: { type: integer, format: int64, minimum: 0 }
     ReplaceModelRouteRoutingRequest:
@@ -11630,6 +11643,8 @@ components:
           maxItems: 500
           uniqueItems: true
           items: { type: string, format: uuid }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
+        custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         included_provider_group_ids:
           type: array
           maxItems: 500
@@ -11660,15 +11675,17 @@ components:
           items: { type: string, format: uuid }
         custom_model_confirmed:
           type: boolean
-          description: Explicit operator acknowledgement for a model absent from a complete synchronized catalog.
+          description: Confirms only the default model for groups and direct accounts without overrides.
         expected_updated_at: { type: integer, format: int64 }
         expected_grant_revision: { type: integer, format: int64, minimum: 0 }
     ModelRouteRouting:
       type: object
       additionalProperties: false
-      required: [route_id, upstream_account_ids, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, updated_at, grant_revision]
+      required: [route_id, upstream_account_ids, upstream_models_by_account, custom_model_confirmed_accounts, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, updated_at, grant_revision]
       properties:
         route_id: { type: string, format: uuid }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
+        custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         upstream_account_ids:
           type: array
           maxItems: 500
@@ -11764,7 +11781,7 @@ components:
     ModelRoute:
       type: object
       additionalProperties: false
-      required: [id, tenant_id, tenant_external_id, public_model, upstream_account_id, upstream_account_ids, upstream_model, protocol, priority, enabled, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, grant_revision, created_at, updated_at]
+      required: [id, tenant_id, tenant_external_id, public_model, upstream_account_id, upstream_account_ids, upstream_model, upstream_models_by_account, custom_model_confirmed_accounts, protocol, priority, enabled, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, grant_revision, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         tenant_id: { type: string, format: uuid }
@@ -11781,6 +11798,8 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
         upstream_model: { type: string }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
+        custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000 }
         enabled: { type: boolean }

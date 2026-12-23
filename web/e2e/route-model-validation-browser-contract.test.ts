@@ -55,7 +55,7 @@ for (const model of ['gpt-5.6-luna', 'gpt-5.6-terra']) for (const confirmed of [
     const retry = page.getByRole('button', { name: 'Retry', exact: true });
     await retry.waitFor();
     await assertPending();
-    assert.match(await page.locator('.catalog-status').textContent() ?? '', /lack a current catalog snapshot/);
+    assert.match(await page.locator('.catalog-status').textContent() ?? '', /lack a current upstream catalog/);
     response = 'ready';
     pendingRead = nextRead();
     await retry.focus();
@@ -97,7 +97,7 @@ for (const model of ['gpt-5.6-luna', 'gpt-5.6-terra']) for (const confirmed of [
     await assertPending(false);
     assert.equal(await retry.evaluate(element => element === document.activeElement), true);
     (await pendingRead)();
-    await page.waitForFunction(() => document.querySelector('.catalog-status')?.textContent?.includes('Select or enter'));
+    await page.waitForFunction(() => document.querySelector('.catalog-status')?.textContent?.includes('Choose a model from the upstream catalog'));
     assert.equal(await save.isDisabled(), true);
     pendingRead = nextRead();
     await picker.fill(`${model}-manual`);

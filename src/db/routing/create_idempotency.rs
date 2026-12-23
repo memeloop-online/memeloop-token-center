@@ -14,6 +14,10 @@ const ROUTE_CREATE_FINGERPRINT_DOMAIN: &str = "memeloop model route create v1";
 
 #[derive(Debug, Serialize)]
 struct RouteCreateFingerprint<'a> {
+    #[serde(skip_serializing_if = "super::types::AccountModels::is_empty")]
+    upstream_models_by_account: &'a super::types::AccountModels,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    custom_model_confirmed_accounts: &'a std::collections::BTreeSet<Uuid>,
     tenant_id: &'a str,
     public_model: &'a str,
     upstream_model: &'a str,
@@ -39,6 +43,7 @@ pub(super) enum RouteCreateClaim {
 /// avoids clone-heavy replay handling after association vectors are moved into
 /// their bounded forms.
 pub(super) struct RouteCreateFingerprintInput<'a> {
+    pub models: &'a super::types::Overrides,
     pub tenant_id: &'a str,
     pub public_model: &'a str,
     pub upstream_model: &'a str,
@@ -58,6 +63,8 @@ pub(super) fn request_fingerprint(
     input: RouteCreateFingerprintInput<'_>,
 ) -> Result<String, AppError> {
     let canonical = RouteCreateFingerprint {
+        upstream_models_by_account: &input.models.names,
+        custom_model_confirmed_accounts: &input.models.confirmed,
         tenant_id: input.tenant_id,
         public_model: input.public_model.trim(),
         upstream_model: input.upstream_model.trim(),

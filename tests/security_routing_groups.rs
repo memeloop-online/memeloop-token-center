@@ -161,6 +161,8 @@ async fn catalog_route(
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![account_id],
+            upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: Vec::new(),
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: Vec::new(),
@@ -534,6 +536,8 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![account_a.id],
+            upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: Vec::new(),
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: vec![route_group.id],
@@ -548,11 +552,13 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
         .create_routed_model_route(CreateRoutedModelRouteInput {
             tenant_external_id: "routing-a".to_owned(),
             public_model: "secure-generation-model".to_owned(),
-            upstream_model: "secure-upstream-model".to_owned(),
+            upstream_model: "not-in-account-catalog".to_owned(),
             protocol: "generation".to_owned(),
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![account_a.id],
+            upstream_models_by_account: [(account_a.id, "secure-upstream-model".into())].into(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: Vec::new(),
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: vec![route_group.id],
@@ -597,6 +603,8 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![retired.id],
+            upstream_models_by_account: Default::default(),
+            custom_model_confirmed_accounts: vec![],
             included_provider_group_ids: vec![provider_group.id],
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: vec![route_group.id],
@@ -683,6 +691,7 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
         .expect("resolve exact generation credential")
         .expect("exact credential is authorized for generation");
     assert_eq!(generation_before.route_id, generation_route.id);
+    assert_eq!(generation_before.upstream_model, "secure-upstream-model");
     let bridge_fallback_before = state
         .db
         .resolve_authorized_upstream_with_hint(
@@ -1316,6 +1325,8 @@ async fn exercise_group_routing_security(database_url: String, backend: &str) {
                 priority: 0,
                 enabled: true,
                 upstream_account_ids: vec![account_b.id],
+                upstream_models_by_account: Default::default(),
+                custom_model_confirmed_accounts: vec![],
                 included_provider_group_ids: vec![provider_group.id],
                 excluded_provider_group_ids: Vec::new(),
                 route_group_ids: Vec::new(),
