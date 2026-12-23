@@ -62,14 +62,15 @@ export function checkSummary(summary: string) {
 
 function main(args: string[]) {
   const [tag = '', revision = '', directory = '', mode = ''] = args;
-  if (!/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error('Expected a stable version tag');
-  const summary = readFileSync(`docs/releases/${tag}.md`, 'utf8').trim();
+  const summaryTag = tag.replace(/-rc\.[1-9]\d*$/u, '');
+  if (!/^v\d+\.\d+\.\d+$/.test(summaryTag)) throw new Error('Expected a version tag or numbered release candidate');
+  const summary = readFileSync(`docs/releases/${summaryTag}.md`, 'utf8').trim();
   checkSummary(summary);
   if (revision === '--check-summary' && args.length === 2) return;
   const preview = mode === '--preview';
   const repo = process.env.GITHUB_REPOSITORY;
   if (!repo || !/^[a-f0-9]{40}$/.test(revision) || !directory || args.length !== (preview ? 4 : 3)) {
-    throw new Error('Expected GITHUB_REPOSITORY, a stable version tag, revision and release asset directory');
+    throw new Error('Expected GITHUB_REPOSITORY, a version tag, revision and release asset directory');
   }
   if (run('git', 'rev-parse', '--is-shallow-repository') !== 'false' ||
       (!preview && run('git', 'rev-parse', `refs/tags/${tag}^{commit}`) !== revision) || run('git', 'rev-parse', 'HEAD') !== revision) {
