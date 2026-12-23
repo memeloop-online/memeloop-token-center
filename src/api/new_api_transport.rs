@@ -30,12 +30,30 @@ pub(in crate::api) fn gemini_generate_path(model: &str) -> String {
     format!("{GEMINI_GENERATE_PATH_PREFIX}{model}:generateContent")
 }
 
-pub(in crate::api) fn has_compaction_trigger(request: &Value) -> bool {
-    request["input"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| item["type"] == "compaction_trigger")
-    })
+#[derive(Default)]
+pub(in crate::api) struct CompactInput {
+    pub trigger: bool,
+    pub checkpoint: bool,
+}
+
+pub(in crate::api) fn compact_input(request: &Value) -> CompactInput {
+    let mut found = CompactInput::default();
+    if let Some(items) = request["input"].as_array() {
+        for item in items {
+            match item["type"].as_str() {
+                Some("compaction_trigger") => found.trigger = true,
+                Some("compaction") if gateway_checkpoint(item) => found.checkpoint = true,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn gateway_checkpoint(item: &Value) -> bool {
+    item["encrypted_content"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("mtc-compact-v1."))
 }
 
 /// The previous turn is fully represented only when the first input is
@@ -50,9 +68,7 @@ pub(in crate::api) fn detach_checkpoint_parent(request: &mut Value) {
     let first = &request["input"][0];
     if first["type"] == "compaction"
         && first["id"].as_str().and_then(|s| s.strip_prefix("cmp_")) == Some(previous)
-        && first["encrypted_content"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("mtc-compact-v1."))
+        && gateway_checkpoint(first)
         && let Some(object) = request.as_object_mut()
     {
         object.remove("previous_response_id");
@@ -63,16 +79,10 @@ pub(in crate::api) fn detach_checkpoint_parent(request: &mut Value) {
 pub(in crate::api) fn restore_checkpoints(
     request: &mut std::sync::Arc<Value>,
 ) -> Result<(), AppError> {
-    let Some(items) = request["input"].as_array() else {
-        return Ok(());
-    };
-    let Some(first) = items.iter().position(|item| item["type"] == "compaction") else {
-        return Ok(());
-    };
     let request = std::sync::Arc::make_mut(request);
     detach_checkpoint_parent(request);
     if let Some(items) = request["input"].as_array_mut() {
-        for item in &mut items[first..] {
+        for item in items {
             if item["type"] == "compaction"
                 && let Some(summary) = super::kimi_transport::responses::compaction_text(item)?
             {
