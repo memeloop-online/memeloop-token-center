@@ -4,7 +4,7 @@ import type { RJSFSchema } from '@rjsf/utils';
 import { api } from '../api';
 import { Notice, Button, Checkbox, FormSection, Input } from '../design-system';
 import { localizeSchema, useI18n } from '../i18n';
-import { tenantDisplayName } from '../tenantDisplayName';
+import { ProviderProxyOptions } from './ProviderSetup';
 import { upstreamFormTemplates } from './UpstreamFormTemplates';
 import { providerConfigSchema } from './providerEditSchema';
 import { safeValidator } from '../safeValidator';
@@ -122,12 +122,11 @@ export function AuthorizationCodeConnection({ token, tenant, provider, existing,
 
   return <section className="authorization-form">
     {confirmationDialog}<p className="field-hint">{existing ? copy.reauthorizeHelp : copy.help}</p>
-    <p>{t('providers.provider')}: {provider.display_name} · {t('operator.tenant')}: {tenantDisplayName(tenant, locale)}</p>
     {existing ? <FormSection title={providerConnectionCopy(locale).displayName}><p>{existing.name}</p>{onEditName && <Button appearance="secondary" type="button" disabled={connectionEditing || busy || Boolean(session) || submitted || saved.current} onClick={() => { if (!live.current || connectionEditing || inFlight.current || busy || session || submitted || saved.current) return; onEditName(); }}>{providerConnectionCopy(locale).editDisplayName}</Button>}</FormSection> : <FormSection title={t('connection.identitySection')}><label>{t('providers.name')}<Input required maxLength={200} disabled={busy || Boolean(session) || submitted} value={name} onChange={event => setName(event.target.value)} /></label></FormSection>}
     <p>{copy.network}: {existing ? copy.retainedNetwork : selectedGroup ? `${groupCopy.title} · ${selectedGroup.name}` : groupId ? groupCopy.refreshRequired : useProxy ? `${copy.proxy} · ${copy.private}` : copy.direct}</p>
     {existing && !session && !submitted && <Button appearance="primary" type="button" disabled={!token || !tenant || busy || connectionEditing} onClick={() => void start({})}>{t(busy ? 'common.loading' : 'common.startLogin')}</Button>}
     {!existing && !session && !submitted && <>
-      <FormSection title={t('connection.title')}>
+      <ProviderProxyOptions invalid={!groupValid || (useProxy && !isGenericProxyUrlInput(proxy.trim()))}>
         {groupsState.kind === 'ready' && groupAccess?.allowed && <>
           <p className="field-hint">{groupCopy.loginHint}</p>
           <TransportProxyGroupFields groups={groups} groupId={groupId} initialMember={initialMember} disabled={busy || !groupsReady} emptyLabel={groupCopy.noGroup} onGroupChange={value => { setGroupId(value); setInitialMember(''); if (value) { setUseProxy(false); setProxy(''); } }} onMemberChange={setInitialMember} />
@@ -139,7 +138,7 @@ export function AuthorizationCodeConnection({ token, tenant, provider, existing,
         {groupId && !groupAccess?.allowed && <p role="alert">{groupAccess?.reason ?? groupCopy.unavailable}</p>}
         <Checkbox label={t('connection.useAccountProxy')} checked={useProxy} disabled={busy} onChange={(_, data) => { setUseProxy(data.checked === true); setGroupId(''); setInitialMember(''); }} />
         {useProxy && <ProxyInput generic required value={proxy} onChange={setProxy} disabled={busy} hint={t('connection.oauthProxyHint')} />}
-      </FormSection>
+      </ProviderProxyOptions>
       <RjsfForm schema={providerConfigSchema(localizeSchema(connectionSchema(provider.config_schema as RJSFSchema, t('connection.endpointHint')), locale), locale)} formContext={{ providerConfigRoot: true }} formData={config} onChange={({ formData }) => setConfig(formData ?? {})} disabled={busy} validator={safeValidator} templates={upstreamFormTemplates} widgets={fluentFormWidgets} onSubmit={({ formData }) => void start(formData ?? {})}>
         <Button appearance="primary" type="submit" disabled={!token || !tenant || !name.trim() || busy || !groupValid || (useProxy && !isGenericProxyUrlInput(proxy.trim()))}>{t(busy ? 'common.loading' : 'common.startLogin')}</Button>
       </RjsfForm>

@@ -3,18 +3,15 @@ import { api, ApiError } from '../api';
 import { Button } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
-import type { ManagedModelSyncResponse } from '../types';
-import { ManagedSyncResponseError, managedSyncFeedback, parseManagedModelSync } from './managedModelSync';
+import { ManagedSyncResponseError, catalogOutcome, type CatalogAction } from './managedModelSync';
 
 interface SyncState {
   scope: string;
-  phase: 'idle' | 'syncing' | 'done' | 'failed';
-  result?: ManagedModelSyncResponse;
+  pending?: CatalogAction;
+  result?: ReturnType<typeof catalogOutcome>;
   message?: string;
-  retryable?: boolean;
 }
 
-/** First-screen per-account sync action: refreshes the complete catalog and reconciles managed routes. */
 export function ManagedModelSync({ accountId, tenant, token, disabled = false, onReconciled, onReviewModels, onReviewPricing, reviewModelsDisabled = false, reviewPricingDisabled = false }: {
   accountId: string;
   tenant: string;
@@ -28,22 +25,20 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
 }) {
   const { locale, t } = useI18n();
   const scope = JSON.stringify([accountId, tenant, token]);
-  const [state, setState] = useState<SyncState>({ scope, phase: 'idle' });
+  const [state, setState] = useState<SyncState>({ scope });
   const request = useRef<AbortController | undefined>(undefined);
   useLayoutEffect(() => {
-    if (state.scope === scope) return;
-    request.current?.abort();
-    request.current = undefined;
-    setState({ scope, phase: 'idle' });
-  }, [scope, state.scope]);
-  useLayoutEffect(() => () => { request.current?.abort(); }, []);
+    setState({ scope });
+    return () => {
+      request.current?.abort();
+      request.current = undefined;
+    };
+  }, [scope]);
 
-  const visible = state.scope === scope ? state : { scope, phase: 'idle' } as SyncState;
-  const syncing = visible.phase === 'syncing';
-  const result = visible.result;
-  const feedback = result ? managedSyncFeedback(result) : undefined;
-  const retry = visible.phase === 'failed' ? Boolean(visible.retryable) : Boolean(feedback?.retry);
-  const priceSync = result?.price_sync;
+  const { pending, result, message }: SyncState = state.scope === scope ? state : { scope };
+  const syncing = Boolean(pending);
+  const blocked = disabled || syncing || !token || !tenant || !accountId;
+  const priceSync = result?.price;
   const priceSummary = priceSync && priceSync.status !== 'deferred' ? t('managedSync.price.summary', {
     imported: formatNumber(priceSync.imported, locale),
     preserved: formatNumber(priceSync.preserved, locale),
@@ -72,16 +67,16 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
     return catalogTranslated === catalogKey ? t('managedSync.warning.unknown') : catalogTranslated;
   };
 
-  async function sync() {
-    if (disabled || syncing || request.current || !token || !tenant) return;
+  async function sync(action: CatalogAction) {
+    if (blocked || request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setState({ scope, phase: 'syncing', result: visible.result });
+    setState({ scope, pending: action, result });
     try {
       const query = new URLSearchParams({ tenant_external_id: tenant });
-      const synced = parseManagedModelSync(await api<unknown>(`/internal/v1/upstreams/${accountId}/models/sync-routes?${query}`, token, { method: 'POST', signal: controller.signal }));
+      const response = await api<unknown>(`/internal/v1/upstreams/${encodeURIComponent(accountId)}/models/${action}?${query}`, token, { method: 'POST', signal: controller.signal });
       if (controller.signal.aborted) return;
-      setState({ scope, phase: 'done', result: synced });
+      setState({ scope, result: catalogOutcome(action, accountId, response) });
       onReconciled?.();
     } catch (reason) {
       if (controller.signal.aborted) return;
@@ -92,9 +87,7 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
         : reason instanceof ApiError && (reason.status === 401 || reason.status === 403)
           ? t('managedSync.permissionDenied')
           : translated && translated !== key ? translated : t('managedSync.failed');
-      const retryable = !(reason instanceof ApiError && (reason.status === 401 || reason.status === 403
-        || reason.code === 'unsupported' || reason.code === 'credential_invalid' || reason.code === 'authentication_failed'));
-      setState({ scope, phase: 'failed', result: visible.result, message, retryable });
+      setState({ scope, result, message });
     } finally {
       if (request.current === controller) request.current = undefined;
     }
@@ -102,21 +95,29 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
 
   return <div className="managed-model-sync" aria-busy={syncing}>
     <div className="managed-model-sync-row">
-      <Button appearance="primary" type="button" disabled={disabled || syncing || !token || !tenant} onClick={() => void sync()}>{t(syncing ? 'managedSync.pending' : retry ? 'managedSync.retry' : 'managedSync.sync')}</Button>
+      <Button appearance="primary" type="button" disabled={blocked} onClick={() => void sync('sync')}>
+        {t(pending === 'sync' ? 'managedSync.pending' : 'managedSync.sync')}
+      </Button>
+      <Button appearance="secondary" type="button" disabled={blocked} onClick={() => void sync('sync-routes')}>
+        {t(pending === 'sync-routes' ? 'managedSync.creating' : 'managedSync.createAll')}
+      </Button>
       <span className="field-hint">{t('managedSync.hint')}</span>
     </div>
-    {syncing && <p className="muted" role="status">{t('managedSync.syncing')}</p>}
     {result && <div className="managed-model-sync-result">
-      <p role="status"><span className={`status ${feedback?.routesComplete ? 'ok' : 'pending'}`}>{t(feedback?.routesComplete ? 'managedSync.done' : 'managedSync.partial')}</span></p>
-      {visible.phase !== 'done' && <p className="muted">{t('managedSync.previous')}</p>}
-      <p>{t('managedSync.summary', {
-        count: formatNumber(result.catalog.models.length, locale),
+      {(pending || message) && <p className="muted">{t('managedSync.previous')}</p>}
+      <p role="status"><span className={`status ${result.complete ? 'ok' : 'pending'}`}>
+        {result.routes ? t(result.complete ? 'managedSync.done' : 'managedSync.partial')
+          : t('managedSync.catalogSummary', { status: t(`providerCatalog.status.${result.status}`), count: formatNumber(result.count, locale) })}
+      </span></p>
+      {result.error && <p role="alert" className="error">{t(`providerCatalog.error.${result.error}`)}</p>}
+      {result.routes && <p>{t('managedSync.summary', {
+        count: formatNumber(result.count, locale),
         added: formatNumber(result.routes.added, locale),
         disabled: formatNumber(result.routes.disabled, locale),
         restored: formatNumber(result.routes.restored, locale),
         unchanged: formatNumber(result.routes.unchanged, locale),
         skipped: formatNumber(result.routes.skipped, locale),
-      })}</p>
+      })}</p>}
       {priceSync?.status === 'deferred'
         ? <p className="muted">{t('managedSync.priceDeferred')}</p>
         : priceSync && <>
@@ -125,16 +126,16 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
           </p>
           {failedSources && <p className={priceSync.status === 'error' ? 'error' : 'muted'}>{failedSources}</p>}
         </>}
-      {priceSync && feedback?.reviewPrices && <p>{t(priceSync.status === 'deferred' ? 'managedSync.price.deferredHelp' : 'managedSync.price.reviewHelp')}</p>}
+      {priceSync && result.reviewPrices && <p>{t(priceSync.status === 'deferred' ? 'managedSync.price.deferredHelp' : 'managedSync.price.reviewHelp')}</p>}
       {priceSync && priceSync.status !== 'deferred' && priceSync.preserved > 0 && <p className="muted">{t('managedSync.price.preservedHelp')}</p>}
       <div className="row-actions">
-        {onReviewModels && <Button appearance="secondary" type="button" disabled={reviewModelsDisabled || syncing || !token || !tenant} onClick={() => { if (!reviewModelsDisabled && !syncing && token && tenant) onReviewModels(); }}>{t('managedSync.reviewModels')}</Button>}
-        {onReviewPricing && feedback?.reviewPrices && <Button appearance="secondary" type="button" disabled={reviewPricingDisabled || syncing || !token || !tenant} onClick={() => { if (!reviewPricingDisabled && !syncing && token && tenant) onReviewPricing(); }}>{t('managedSync.reviewPricing')}</Button>}
+        {onReviewModels && <Button appearance="secondary" type="button" disabled={reviewModelsDisabled || syncing || !token || !tenant} onClick={onReviewModels}>{t('managedSync.reviewModels')}</Button>}
+        {onReviewPricing && result.reviewPrices && <Button appearance="secondary" type="button" disabled={reviewPricingDisabled || syncing || !token || !tenant} onClick={onReviewPricing}>{t('managedSync.reviewPricing')}</Button>}
       </div>
-      {result.routes.warnings.length > 0 && <ul className="managed-model-sync-warnings">
+      {result.routes && result.routes.warnings.length > 0 && <ul className="managed-model-sync-warnings">
         {result.routes.warnings.map((warning) => <li key={warning}>{warningText(warning)}</li>)}
       </ul>}
     </div>}
-    {visible.phase === 'failed' && <p className="error" role="alert">{visible.message}</p>}
+    {message && <p className="error" role="alert">{message}</p>}
   </div>;
 }
