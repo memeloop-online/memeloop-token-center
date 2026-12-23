@@ -691,13 +691,17 @@ pub(super) async fn send_proxy_route(
         let status = result.response.status();
         let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
             && status == StatusCode::FORBIDDEN;
-        let direct_429 = status == StatusCode::TOO_MANY_REQUESTS
-            && (replayable_codex
-                || result.admission_authority == Some(SupplierAdmissionAuthority::DirectDeepSeek));
-        let direct_admission =
-            direct_429 || (replayable_codex && codex::quota::capacity_status(status));
+        let direct_admission = if replayable_codex
+            && (status == StatusCode::TOO_MANY_REQUESTS || codex::quota::capacity_status(status))
+        {
+            Some(SupplierAdmissionAuthority::ReplayableCodex)
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            result.admission_authority
+        } else {
+            None
+        };
         let preoutput = replayable_codex && result.preoutput_replay_proven;
-        if !kimi && !direct_admission && !preoutput {
+        if !kimi && direct_admission.is_none() && !preoutput {
             return Ok(result);
         }
         let retry_at =
@@ -718,17 +722,17 @@ pub(super) async fn send_proxy_route(
                     .and_then(|quota| quota.evidence.reset_at),
             )
         } else {
-            let (response, kind, evidence, rejected_before_execution) = if direct_admission {
-                codex::quota::inspect_direct_admission(result.response, replayable_codex, policy)
-                    .await
-            } else {
-                let policy = concurrency_policy_for_account(state, &route.route);
-                signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
-                codex::quota::inspect_supplier_quota(result.response, policy).await
-            };
+            let (response, kind, evidence, rejected_before_execution) =
+                if let Some(authority) = direct_admission {
+                    codex::quota::inspect_direct_admission(result.response, authority, policy).await
+                } else {
+                    let policy = concurrency_policy_for_account(state, &route.route);
+                    signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
+                    codex::quota::inspect_supplier_quota(result.response, policy).await
+                };
             result.response = response;
             let reset_at = evidence.reset_at;
-            if kimi || direct_429 {
+            if kimi || status == StatusCode::TOO_MANY_REQUESTS {
                 result.rejection_quota = Some((kind, evidence));
             }
             if !rejected_before_execution {

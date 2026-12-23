@@ -3,6 +3,8 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::api::proxy) enum SupplierAdmissionAuthority {
+    ReplayableCodex,
+    HttpJsonQueue,
     DirectDeepSeek,
 }
 
