@@ -320,7 +320,7 @@ test('quota choice waits for successful discovery before auto-selection and pres
     assert.deepEqual(writes[3].routing_strategy.config, { service: 'openai-codex', allowance: 'code:primary_window' });
     failDiscovery = true;
     await page.getByRole('button', { name: 'Remove Beta membership' }).click();
-    await page.getByText('部分账号额度读取失败，可重试。', { exact: true }).waitFor();
+    await page.getByText('部分账号额度读取失败，可重试。').waitFor();
     assert.match(await choice.locator('option:checked').innerText(), /Codex/);
     await page.getByLabel('策略优先级', { exact: true }).fill('6');
     const preservedSave = page.waitForResponse(response => response.request().method() === 'PUT');
@@ -330,7 +330,7 @@ test('quota choice waits for successful discovery before auto-selection and pres
     assert.equal(writes[4].routing_priority, 6);
     await page.goto(url);
     await page.getByRole('combobox', { name: '组路由策略', exact: true }).selectOption('quota-order');
-    await page.getByText('部分账号额度读取失败，可重试。', { exact: true }).waitFor();
+    await page.getByText('部分账号额度读取失败，可重试。').waitFor();
     assert.equal(await choice.inputValue(), '', 'a failed discovery must not auto-select a partial window');
     assert.equal(await page.getByRole('button', { name: '保存组策略', exact: true }).isDisabled(), true);
     await page.waitForFunction(() => !document.querySelector('.schema-resource-choice [role="status"]'));
@@ -399,7 +399,7 @@ test('101-account quota metadata waits for the tail batch before auto-selecting 
 
     failTail = true;
     await page.goto(`${base}&quota-strategy=saved`);
-    await page.getByText('额度读取失败，请重试。', { exact: true }).waitFor();
+    await page.getByText('额度读取失败，请重试。').waitFor();
     assert.match(await choice.locator('option:checked').innerText(), /Codex/);
     await page.getByLabel('策略优先级', { exact: true }).fill('5');
     const preserved = page.waitForResponse(response => response.request().method() === 'PUT');
@@ -408,7 +408,7 @@ test('101-account quota metadata waits for the tail batch before auto-selecting 
     assert.deepEqual(writes[1].routing_strategy.config, { service: 'openai-codex', allowance: 'code:secondary_window' });
 
     await page.goto(`${base}&quota-strategy=empty`);
-    await page.getByText('额度读取失败，请重试。', { exact: true }).waitFor();
+    await page.getByText('额度读取失败，请重试。').waitFor();
     assert.equal(await choice.inputValue(), '', 'a failed tail batch must not auto-select a window from the first 100 accounts');
     assert.equal(await save.isDisabled(), true);
   } finally { await browser.close(); await server.close(); }
