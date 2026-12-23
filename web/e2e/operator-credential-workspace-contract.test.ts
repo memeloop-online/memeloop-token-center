@@ -58,6 +58,8 @@ declare global {
         body?: string;
       }>;
       releaseIssue: (token: string) => void;
+      releaseServiceEdit: (status: number) => void;
+      releaseClientEdit: (status: number) => void;
       releaseRoutingResponse: (status: number) => void;
       releaseCredentialScopeA: () => void;
       releaseCredentialCursor: () => void;
@@ -613,6 +615,73 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
   }
 });
 
+
+test('pending client credential edits return immediately and late results stay outside replacement forms', { timeout: 90_000 }, async context => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required');
+    return context.skip('Chromium runtime required');
+  }
+  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  const fixture = `http://127.0.0.1:${address.port}/e2e/fixtures/operator-credential-workspace.html?scenario=client-form&multiple-policies&late-client-edit`;
+  try {
+    for (const outcome of [200, 503] as const) {
+      const page = await browser.newPage();
+      await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+      await page.goto(fixture);
+      await page.getByText('Research workspace', { exact: true }).waitFor();
+      const firstRow = page.getByRole('group', { name: 'Research workspace', exact: true });
+      await firstRow.getByRole('button', { name: 'More actions', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+      const firstEdit = page.locator('.credential-edit-panel');
+      await firstEdit.getByRole('textbox', { name: 'Credential alias', exact: true }).fill('Pending research rename');
+      await firstEdit.getByRole('button', { name: 'Save', exact: true }).click();
+      await page.waitForFunction(() => window.credentialFixture.requests.filter((request) => request.method === 'PATCH' && request.path.endsWith('/key-form/alias')).length === 1);
+
+      const journeyToggle = page.locator('.create-journey > .journey-heading [data-workspace-toggle]');
+      assert.equal(await journeyToggle.innerText(), 'Back');
+      assert.equal(await journeyToggle.isEnabled(), true, 'a pending credential edit must keep the shared Back entry available');
+      await journeyToggle.click();
+      if (outcome === 200) {
+        const secondRow = page.getByRole('group', { name: 'Other workspace', exact: true });
+        await secondRow.getByRole('button', { name: 'More actions', exact: true }).click();
+        await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+        const secondEdit = page.locator('.credential-edit-panel');
+        const secondAlias = secondEdit.getByRole('textbox', { name: 'Credential alias', exact: true });
+        await secondAlias.fill('Preserved replacement draft');
+        const loadsBeforeRelease = await page.evaluate(() => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/keys?')).length);
+        await page.evaluate(() => window.credentialFixture.releaseClientEdit(200));
+        await page.waitForFunction((count) => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/keys?')).length > count, loadsBeforeRelease);
+        assert.equal(await secondEdit.isVisible(), true, 'late success for credential A cannot close credential B');
+        assert.equal(await secondAlias.inputValue(), 'Preserved replacement draft', 'late success for credential A cannot replace credential B’s draft');
+        assert.equal(await page.getByText('Saved changes to Pending research rename.', { exact: true }).count(), 0, 'late success cannot publish into credential B’s editor');
+        await journeyToggle.click();
+        const renamed = page.getByRole('group', { name: 'Pending research rename', exact: true });
+        await renamed.waitFor();
+        await renamed.getByRole('button', { name: 'More actions', exact: true }).click();
+        assert.equal(await page.getByRole('menuitem', { name: 'Edit', exact: true }).isEnabled(), true, 'the completed edit releases its own row action');
+      } else {
+        const create = page.locator('.create-journey');
+        await create.locator(':scope > .journey-heading [data-workspace-toggle]').click();
+        await create.getByRole('button', { name: 'Bind an existing principal (optional)', exact: true }).click();
+        await create.getByRole('combobox', { name: 'Principal', exact: true }).fill('fixture-replacement-principal');
+        await create.locator('#root_alias').fill('Preserved new client form');
+        await create.locator('button[type="submit"]').click();
+        await page.getByText('mtc_fixture_created', { exact: true }).waitFor();
+        await page.evaluate(() => window.credentialFixture.releaseClientEdit(503));
+        await nextPaint(page);
+        assert.equal(await page.getByText('mtc_fixture_created', { exact: true }).isVisible(), true, 'a late edit failure cannot clear a newly issued one-time plaintext');
+        assert.equal(await page.getByText('fixture late client edit failed', { exact: false }).count(), 0, 'a late edit failure cannot publish into the replacement journey');
+        assert.equal(await page.locator('#root_alias').inputValue(), 'Preserved new client form', 'the new client form draft remains mounted behind the one-time display');
+      }
+      await page.close();
+    }
+  } finally { await browser.close(); await server.close(); }
+});
 
 test('service credential tenant filtering waits for complete pages and fences cancelled scope reads', { timeout: 60_000 }, async context => {
   const executablePath = await localChromiumExecutable();

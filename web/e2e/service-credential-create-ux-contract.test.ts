@@ -21,6 +21,8 @@ declare global {
         body?: string;
       }>;
       releaseIssue: (token: string) => void;
+      releaseServiceEdit: (status: number) => void;
+      releaseClientEdit: (status: number) => void;
       releaseRoutingResponse: (status: number) => void;
       releaseCredentialScopeA: () => void;
       releaseCredentialCursor: () => void;
