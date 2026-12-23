@@ -661,6 +661,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
       MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
+      MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
     services:
       postgres:
         image: ${{ (needs.changes.outputs.isolated != 'true' || github.triggering_actor != github.actor) && 'postgres:16-alpine' || '' }}
@@ -715,8 +716,6 @@ jobs:
             cargo test --locked --no-default-features --no-run --test plugin_product
           ) </dev/null >"$RUNNER_TEMP/host-build.log" 2>&1 &
       - uses: ./.github/actions/prepare-signed-host
-        env:
-          MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
         with:

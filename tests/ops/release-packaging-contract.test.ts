@@ -156,7 +156,10 @@ test('the signed host and release HTTP checks share the verified installer and g
   const install = read('.github/actions/install-signed-host-fixture/action.yml');
   assert.equal(occurrences(install, '--cosign-certificate-identity'), 1);
   assert.equal(occurrences(install, '--cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com'), 1);
-  assert.equal(occurrences(install, '--allowed-source "$FIXTURE_SOURCE"'), 1);
+  assert.equal(job.env!.MTC_GHCR_MIRROR, '${{ vars.MTC_GHCR_MIRROR }}');
+  assert.ok(install.includes('install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"'));
+  assert.ok(install.includes('"$install_source@$FIXTURE_DIGEST"'));
+  assert.equal(occurrences(install, '--allowed-source "$install_source"'), 1);
 });
 
 test('real object storage runs once and the combined nextest suite keeps its full proxy coverage', () => {
