@@ -409,6 +409,16 @@ impl Database {
                 "Control requires verified operator human grants schema 172",
             ));
         }
+        if matches!(role, CapabilityRole::Gateway | CapabilityRole::Control)
+            && self
+                .schema_track
+                .get()
+                .is_none_or(|track| track.linear_generation() < 177)
+        {
+            return Err(drift(
+                "Gateway and Control require verified model route context window schema 177",
+            ));
+        }
         self.verify_generation_receipt_capture().await?;
         Ok(report)
     }
