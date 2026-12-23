@@ -26,7 +26,7 @@ import type {
 } from '../../types';
 import { GroupManager, useGroups } from '../GroupManager';
 import { TransportProxyGroups } from '../TransportProxyGroupManager';
-import { RouteFields, emptyRouteDraft, explicitModels, routeRequest, type RouteDraft } from '../RelayModelEditor';
+import { RouteFields, emptyRouteDraft, explicitModels, routeRequest, validContextWindow, type RouteDraft } from '../RelayModelEditor';
 import { ResourceListStatusEmpty, ResourceListStatusFilterControl, useResourceListStatusFilter } from '../ResourceListStatusFilter';
 import { UpstreamNotes } from '../UpstreamNotes';
 import { ProviderModelCatalog } from '../ProviderModelCatalog';
@@ -1316,7 +1316,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       return !provider || provider.protocols.includes(draft.protocol);
     });
     return Boolean(writeTenant && catalogValid && compatible && candidates.length > 0 && draft.public_model.trim() && draft.upstream_model.trim()
-      && Number.isInteger(draft.priority) && Math.abs(draft.priority) <= 1000000);
+      && Number.isInteger(draft.priority) && Math.abs(draft.priority) <= 1000000 && validContextWindow(draft.context_window));
   };
   const beginEdit = (route: ModelRouteView) => {
     setWorkspaceOpen(true);
@@ -1332,6 +1332,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       upstream_model: route.upstream_model,
       protocol: route.protocol,
       priority: route.priority,
+      context_window: (route as ModelRouteView & { context_window?: number | null }).context_window ?? null,
       included_provider_group_ids: route.included_provider_group_ids ?? [],
       excluded_provider_group_ids: route.excluded_provider_group_ids ?? [],
       route_group_ids: route.route_group_ids ?? [],
