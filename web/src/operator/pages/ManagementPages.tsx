@@ -1486,6 +1486,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const keyRequestGeneration = useRef(0);
   const routeRequestGeneration = useRef(0);
   const keyRequest = useRef<CredentialListRequest | undefined>(undefined);
+  const pendingKeyRefresh = useRef<{ request: CredentialListRequest; promise: Promise<void>; resolve: () => void } | undefined>(undefined);
   const routeRequest = useRef<{ generation: number; scopeGeneration: number; controller: AbortController } | undefined>(undefined);
   const secretRequest = useRef<AbortController | undefined>(undefined);
   const secretOperation = useRef<symbol | undefined>(undefined);
@@ -1533,15 +1534,23 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   </AdvancedFormSection>;
   const sameListQuery = (left: CredentialListQuery, right: CredentialListQuery) => left.token === right.token
     && left.tenant === right.tenant && left.search === right.search && left.status === right.status && left.source === right.source;
-  const ownsKeyRequest = (request: CredentialListRequest) => ownsKeyListRequest(keyRequest.current?.identity, request.identity)
-    && scopeGeneration.current === request.identity.scopeGeneration
+  const keyRequestInScope = (request: CredentialListRequest) => scopeGeneration.current === request.identity.scopeGeneration
     && renderScope.current.generation === request.renderScopeGeneration
-    && scopeRef.current.token === request.query.token && scopeRef.current.tenant === request.query.tenant
+    && scopeRef.current.token === request.query.token && scopeRef.current.tenant === request.query.tenant;
+  const ownsKeyRequest = (request: CredentialListRequest) => ownsKeyListRequest(keyRequest.current?.identity, request.identity)
+    && keyRequestInScope(request)
     && sameListQuery(listQuery.current, request.query);
+  const clearPendingKeyRefresh = () => {
+    const pending = pendingKeyRefresh.current;
+    if (!pending) return;
+    pendingKeyRefresh.current = undefined;
+    pending.resolve();
+  };
   const startKeyRequest = (
     state: Extract<KeyListLoadState, 'initial-loading' | 'loading-more'> | undefined,
     query: CredentialListQuery = { ...listQuery.current },
   ) => {
+    clearPendingKeyRefresh();
     keyRequest.current?.controller.abort();
     const request: CredentialListRequest = {
       identity: { generation: ++keyRequestGeneration.current, scopeGeneration: scopeGeneration.current },
@@ -1552,6 +1561,17 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     keyRequest.current = request;
     if (state) setKeyListState(state);
     return request;
+  };
+  const finishKeyRequest = (request: CredentialListRequest) => {
+    if (keyRequest.current === request) keyRequest.current = undefined;
+    const pending = pendingKeyRefresh.current;
+    if (!pending || pending.request !== request) return;
+    pendingKeyRefresh.current = undefined;
+    if (!keyRequestInScope(request) || !sameListQuery(listQuery.current, request.query)) {
+      pending.resolve();
+      return;
+    }
+    void load(true).then(pending.resolve, pending.resolve);
   };
   const loadRoutes = async (loadToken: string, loadTenant: string, currentScopeGeneration: number) => {
     routeRequest.current?.controller.abort();
@@ -1580,12 +1600,27 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const load = async (preservePages = false) => {
     const query = { ...listQuery.current };
     if (!query.token) {
+      clearPendingKeyRefresh();
       keyRequest.current?.controller.abort(); keyRequest.current = undefined;
       routeRequest.current?.controller.abort(); routeRequest.current = undefined;
       loadedKeyPages.current = 0;
       setValues([]); setRoutes([]); setNextCursor(undefined); setKeyListState('idle'); setKeyError(''); setRouteError(''); setRoutesLoading(false);
       return;
     }
+    const activeRequest = keyRequest.current;
+    if (preservePages && activeRequest && keyRequestInScope(activeRequest)) {
+      const existingPending = pendingKeyRefresh.current;
+      let pending = existingPending?.request === activeRequest ? existingPending : undefined;
+      if (!pending) {
+        let resolve!: () => void;
+        const promise = new Promise<void>(done => { resolve = done; });
+        pending = { request: activeRequest, promise, resolve };
+        pendingKeyRefresh.current = pending;
+      }
+      await pending.promise;
+      return;
+    }
+    clearPendingKeyRefresh();
     const pagesToLoad = preservePages ? loadedKeyPages.current : 1;
     if (pagesToLoad === 0) return;
     const request = startKeyRequest(preservePages ? undefined : 'initial-loading', query);
@@ -1620,24 +1655,27 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       keyRequest.current = undefined;
       if (!preservePages) { loadedKeyPages.current = 0; setKeyListState('failed'); }
       setKeyError(reason instanceof ApiError && reason.status === 403 ? `${t('credentials.listPermission')} ${messageOf(reason, t('credentials.listPermission'))}` : messageOf(reason, t('common.requestFailed')));
+    } finally {
+      finishKeyRequest(request);
     }
   };
   useEffect(() => {
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
-    editLocks.current.clear(); setEditActions({}); loadedKeyPages.current = 0; editorGeneration.current += 1; routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
+    clearPendingKeyRefresh(); editLocks.current.clear(); setEditActions({}); loadedKeyPages.current = 0; editorGeneration.current += 1; routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
     setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant({ amount: '', source: '' }); setBusy('');
     setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setEditError(''); setListNotice(''); setWriteDenied(''); setEditNotice('');
     void loadRoutes(token, tenant, scopeGeneration.current);
     setCreationSource('all');
-    return () => { keyRequest.current?.controller.abort(); routeRequest.current?.controller.abort(); secretRequest.current?.abort(); };
+    return () => { clearPendingKeyRefresh(); keyRequest.current?.controller.abort(); routeRequest.current?.controller.abort(); secretRequest.current?.abort(); };
   }, [token, tenant, writeTenant]);
   useEffect(() => {
+    clearPendingKeyRefresh();
     loadedKeyPages.current = 0;
     setValues([]); setNextCursor(undefined); setKeyListState('initial-loading');
     setSelectedKeys([]);
     keyRequest.current?.controller.abort();
     const timer = window.setTimeout(() => void load(), search.trim() ? 250 : 0);
-    return () => { window.clearTimeout(timer); keyRequest.current?.controller.abort(); };
+    return () => { window.clearTimeout(timer); clearPendingKeyRefresh(); keyRequest.current?.controller.abort(); };
   }, [token, tenant, writeTenant, search, serverStatus, creationSource]);
   useEffect(() => { setSelectedKeys([]); }, [groupFilter]);
   const loadMore = async () => {
@@ -1660,6 +1698,8 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       if (!ownsKeyRequest(request) || request.controller.signal.aborted) return;
       keyRequest.current = undefined;
       setKeyListState('failed'); setKeyError(reason instanceof ApiError && reason.status === 403 ? `${t('credentials.listPermission')} ${messageOf(reason, t('credentials.listPermission'))}` : messageOf(reason, t('common.requestFailed')));
+    } finally {
+      finishKeyRequest(request);
     }
   };
   const nonStatusFilteredValues = values.filter((value) => {
@@ -1840,15 +1880,15 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         wrote = true;
       }
       if (!sameScope()) return;
+      setPolicyDrafts(drafts => {
+        const { [value.key_id]: _savedDraft, ...remaining } = drafts;
+        return remaining;
+      });
+      setAliasDrafts(drafts => {
+        const { [value.key_id]: _savedDraft, ...remaining } = drafts;
+        return remaining;
+      });
       if (current()) {
-        setPolicyDrafts(drafts => {
-          const { [value.key_id]: _savedDraft, ...remaining } = drafts;
-          return remaining;
-        });
-        setAliasDrafts(drafts => {
-          const { [value.key_id]: _savedDraft, ...remaining } = drafts;
-          return remaining;
-        });
         setMessage(t('credentials.editSaved', { alias: alias.trim() }));
         closeWorkspace();
       }

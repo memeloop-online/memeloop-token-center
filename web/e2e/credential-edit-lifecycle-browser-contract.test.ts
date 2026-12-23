@@ -105,6 +105,11 @@ test('client credential saves finish after Back while refreshes preserve current
     assert.equal(await editor.isVisible(), true, 'the late first save cannot close the replacement editor');
     assert.equal(await secondDraft.inputValue(), 'Preserved replacement draft', 'the late first save cannot replace the replacement draft');
     assert.equal(await completed.getByText('Saved changes to Renamed after Back.', { exact: true }).count(), 0, 'late completion does not publish into the replacement workspace');
+    await completed.locator('.create-journey > .journey-heading [data-workspace-toggle]').click();
+    await completed.getByRole('group', { name: 'Renamed after Back', exact: true }).waitFor();
+    editor = await openRowEditor(completed, 'Renamed after Back');
+    await editor.locator('#root_max_concurrency').waitFor();
+    assert.equal(await editor.locator('#root_max_concurrency').inputValue(), '1', 'a completed save clears its policy draft even after the editor was replaced');
     await completed.close();
 
     const partial = await open('scenario=client-form&multi-client-edit&fail-client-policy');
@@ -237,6 +242,32 @@ test('client credential saves finish after Back while refreshes preserve current
     assert.equal(await editor.isVisible(), true, 'a refresh preserves the object being edited');
     assert.equal(await retainedDraft.inputValue(), 'Retained across two-page refresh', 'a refresh preserves the active edit draft');
     await refresh.close();
+
+    const coalesced = await open('scenario=client-form&client-refresh&pending-client-more');
+    await coalesced.getByText('Refresh target 001', { exact: true }).waitFor();
+    await configureRefreshFilter(coalesced);
+    const beforeLoadMore = await snapshot(coalesced);
+    await coalesced.locator('.load-more button').click();
+    await coalesced.waitForFunction((count) => (window as unknown as { credentialFixture: FixtureSnapshot }).credentialFixture.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length > count, beforeLoadMore.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length);
+    const pendingMore = await snapshot(coalesced);
+    const pendingMoreReads = pendingMore.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length;
+    const pendingRow = coalesced.getByRole('group', { name: 'Refresh target 002', exact: true });
+    await pendingRow.getByRole('button', { name: 'More actions', exact: true }).click();
+    await coalesced.getByRole('menuitem', { name: 'Suspend credential', exact: true }).click();
+    await coalesced.getByText('Suspended Refresh target 002', { exact: true }).waitFor();
+    await nextPaint(coalesced);
+    const afterQueuedRefresh = await snapshot(coalesced);
+    assert.equal(afterQueuedRefresh.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length, pendingMoreReads, 'a later list refresh waits for the active cursor request');
+    const pendingLoadMore = coalesced.locator('.load-more button');
+    assert.equal(await pendingLoadMore.isDisabled(), true, 'the queued refresh does not replace loading-more with an actionable state');
+    assert.equal(await pendingLoadMore.innerText(), 'Loading');
+    await releaseClientListPage(coalesced);
+    await coalesced.waitForFunction((count) => (window as unknown as { credentialFixture: FixtureSnapshot }).credentialFixture.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length >= count + 2, pendingMoreReads);
+    const coalescedReads = (await snapshot(coalesced)).requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).slice(-2);
+    assert.equal(coalescedReads[0]!.path.includes('before_id='), false);
+    assert.equal(coalescedReads[1]!.path.includes('before_id='), true, 'the queued refresh reloads pages completed by the active cursor request');
+    assert.equal(await coalesced.locator('.load-more button').count(), 0, 'coalesced refresh completes instead of leaving the list in loading-more');
+    await coalesced.close();
 
     const staleRefresh = await open('scenario=client-form&client-refresh&late-client-refresh');
     await staleRefresh.getByText('Refresh target 001', { exact: true }).waitFor();

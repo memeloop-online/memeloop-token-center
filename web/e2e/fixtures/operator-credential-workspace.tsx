@@ -431,6 +431,10 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         .filter(row => !source || row.creation_source === source)
         .filter(row => row.created_at < beforeCreatedAt || (row.created_at === beforeCreatedAt && row.key_id < beforeId));
       const page = rows.slice(0, limit);
+      if (parameters.has('pending-client-more') && url.searchParams.has('before_id') && document.documentElement.dataset.deferFirstClientCursorPage !== 'true') {
+        document.documentElement.dataset.deferFirstClientCursorPage = 'true';
+        return new Promise<Response>(resolve => pendingClientListPages.push(() => resolve(json(page))));
+      }
       if (parameters.has('late-client-refresh') && document.documentElement.dataset.deferNextClientListRequest === 'true') {
         document.documentElement.dataset.deferNextClientListRequest = 'false';
         return new Promise<Response>(resolve => pendingClientListPages.push(() => resolve(json(page))));
