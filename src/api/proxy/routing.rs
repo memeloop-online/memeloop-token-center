@@ -904,7 +904,8 @@ mod compact_bridge_tests {
                 summary,
                 CompactBridge::Summary,
             ),
-            ("cbcnx", json!({}), summary, CompactBridge::Off),
+            ("cbcnx", json!({}), summary, CompactBridge::Summary),
+            ("openai-codex", json!({}), summary, CompactBridge::Off),
             (
                 "http-json",
                 json!({"responses_compact_v2_bridge": true}),
