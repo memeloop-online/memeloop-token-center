@@ -87,6 +87,16 @@ test('SSE framing policy fields stay in the runtime connection policy editor', (
   assert.equal(policy.properties.max_sse_terminal_hold_bytes.title, 'Maximum terminal hold (bytes)');
 });
 
+test('tenant-bound upstream creation offers public destinations without changing shared or edit schemas', () => {
+  const scope = { enum: ['public', 'private'], default: 'public' };
+  const schema = { properties: { network_scope: scope } };
+  const tenant = connectionSchema(schema, 'Endpoint', true);
+  assert.deepEqual(tenant.properties?.network_scope, { enum: ['public'], default: 'public' });
+  assert.deepEqual(scope.enum, ['public', 'private']);
+  assert.deepEqual(connectionSchema(schema, 'Endpoint', false).properties?.network_scope, scope);
+  assert.deepEqual(connectionSchema(schema, 'Endpoint').properties?.network_scope, scope);
+});
+
 test('Codex proxies mirror private backend ranges without narrowing generic hostname schemas', () => {
   for (const [url, valid] of [
     ['socks5h://10.0.0.10:1080', true], ['socks5h://100.64.0.16', true], ['socks5h://[fd00::1]:1080', true],
