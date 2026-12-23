@@ -15,9 +15,9 @@ export function ProviderPicker({ providers, value, disabled, onChange }: {
   providers: ProviderType[]; value: string; disabled: boolean; onChange: (id: string) => void;
 }) {
   const { t } = useI18n();
-  const options = providers.map(({ id, display_name }) => {
+  const options = providers.map(({ id, display_name, protocols }) => {
     const label = display_name || t('providerDirectory.other');
-    return { key: id, value: id, label, provider: label, upstream: '' };
+    return { key: id, value: id, label, provider: label, upstream: '', capabilities: protocols };
   });
   return <ModelPicker label={t('providers.provider')} disabled={disabled}
     value={options.some(option => option.value === value) ? value : ''} onChange={onChange}
