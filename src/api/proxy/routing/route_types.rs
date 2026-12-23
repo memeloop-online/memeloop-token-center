@@ -178,10 +178,7 @@ pub(in crate::api::proxy) struct ProxyRouteResponse {
     pub(in crate::api::proxy) codex_transient_bad_request: bool,
     pub(super) preoutput_replay_proven: bool,
     /// A bounded rejection inspection already done by this attempt.
-    pub(in crate::api::proxy) rejection_quota: Option<(
-        crate::db::UpstreamFailureKind,
-        crate::db::SupplierQuotaEvidence,
-    )>,
+    pub(in crate::api::proxy) rejection_quota: Option<super::codex::quota::StreamQuota>,
     pub(in crate::api::proxy) preoutput_quota: Option<super::codex::quota::StreamQuota>,
     pub(in crate::api::proxy) egress_selection: Option<super::codex::egress::FinalSelection>,
     pub(in crate::api::proxy) response: UpstreamResponse,

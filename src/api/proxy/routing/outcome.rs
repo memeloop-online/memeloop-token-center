@@ -59,8 +59,9 @@ pub(in crate::api::proxy) fn failover_disposition(
         (None, Some(ProxySendError::RetryableConnection(_))) => {
             FailoverDisposition::ConnectionNotDelivered
         }
-        (Some(StatusCode::TOO_MANY_REQUESTS), None) => FailoverDisposition::RateLimitRejected,
-        (Some(StatusCode::FORBIDDEN), None) => quota_disposition(quota_failure),
+        (Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN), None) => {
+            quota_disposition(quota_failure)
+        }
         _ => FailoverDisposition::Stop,
     }
 }
@@ -272,6 +273,14 @@ mod tests {
     fn only_explicit_non_delivery_or_rate_limit_rejection_permits_failover() {
         assert_eq!(
             failover_disposition(Some(StatusCode::TOO_MANY_REQUESTS), None, None),
+            FailoverDisposition::Stop
+        );
+        assert_eq!(
+            failover_disposition(
+                Some(StatusCode::TOO_MANY_REQUESTS),
+                None,
+                Some(UpstreamFailureKind::RateLimited)
+            ),
             FailoverDisposition::RateLimitRejected
         );
         assert_eq!(

@@ -2056,6 +2056,13 @@ fn dispatch_admitted_proxy_request<'a>(
                 cancellation.response_headers_received();
             }
             let mut stream_rejected = false;
+            let rate_limit_replay = result.as_ref().ok().and_then(|result| {
+                result
+                    .rejection_quota
+                    .as_ref()
+                    .filter(|quota| quota.rejected_before_execution)
+                    .map(|quota| quota.kind)
+            });
             let (result, rate_limit) = match result {
                 Ok(mut result)
                     if result.response.status() == StatusCode::FORBIDDEN
@@ -2064,7 +2071,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 {
                     let observed_at = unix_millis();
                     let (response, kind, evidence) = match result.rejection_quota.take() {
-                        Some((kind, evidence)) => (result.response, kind, evidence),
+                        Some(quota) => (result.response, quota.kind, quota.evidence),
                         None => {
                             routing::classify_account_supplier_quota(
                                 state,
@@ -2185,12 +2192,21 @@ fn dispatch_admitted_proxy_request<'a>(
                 last_dispatch = Some((active_route.route.account_id, active_route.route.route_id));
             }
             let failure = routing::classify_attempt_failure(&result, rate_limit);
+            // Health classification alone cannot authorize cross-account replay.
+            let replay_quota = if result
+                .as_ref()
+                .is_ok_and(|response| response.response.status() == StatusCode::TOO_MANY_REQUESTS)
+            {
+                rate_limit_replay
+            } else {
+                rate_limit
+            };
             routing::diagnostics::observe_send(
                 request_id,
                 selected_candidate_rank,
                 outbound_attempt,
                 &result,
-                rate_limit,
+                replay_quota,
                 model_rejected,
             );
             let candidate_unavailable = matches!(
@@ -2239,16 +2255,7 @@ fn dispatch_admitted_proxy_request<'a>(
                     })
                     .await;
             }
-            let shared_supplier_limit = result.as_ref().is_ok_and(|response| {
-                response.admission_authority
-                    == Some(routing::SupplierAdmissionAuthority::DirectDeepSeek)
-                    && response.response.status() == StatusCode::TOO_MANY_REQUESTS
-            });
-            let disposition = if shared_supplier_limit {
-                // Distinct keys/user_id are not evidence of independent supplier
-                // capacity. Preserve the actual rejection after the one retry.
-                routing::outcome::FailoverDisposition::Stop
-            } else if model_rejected {
+            let disposition = if model_rejected {
                 routing::outcome::FailoverDisposition::ModelRejected
             } else if stream_rejected {
                 routing::outcome::quota_disposition(rate_limit)
@@ -2256,7 +2263,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 routing::failover_disposition(
                     result.as_ref().ok().map(|result| result.response.status()),
                     result.as_ref().err(),
-                    rate_limit,
+                    replay_quota,
                 )
             };
             if disposition.is_definite_rejection() {

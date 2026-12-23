@@ -675,18 +675,37 @@ fn strict_preexecution_stream_error(
     safe_envelope && machine_temporary_error(error, policy)
 }
 
+const EXECUTION_FIELDS: [&str; 7] = [
+    "usage",
+    "output",
+    "choices",
+    "content",
+    "delta",
+    "item",
+    "tool_calls",
+];
+
+fn contains_execution_evidence(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            EXECUTION_FIELDS.contains(&key.as_str())
+                || matches!(
+                    key.as_str(),
+                    "output_text"
+                        | "finish_reason"
+                        | "tool_call"
+                        | "completion_tokens"
+                        | "output_tokens"
+                )
+                || contains_execution_evidence(value)
+        }),
+        Value::Array(items) => items.iter().any(contains_execution_evidence),
+        _ => false,
+    }
+}
+
 fn has_execution_evidence(value: &Value) -> bool {
-    [
-        "usage",
-        "output",
-        "choices",
-        "content",
-        "delta",
-        "item",
-        "tool_calls",
-    ]
-    .into_iter()
-    .any(|field| {
+    EXECUTION_FIELDS.into_iter().any(|field| {
         value
             .get(field)
             .is_some_and(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
@@ -769,20 +788,23 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await
+    let (response, kind, evidence, local, _) =
+        inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await;
+    (response, kind, evidence, local)
 }
 
 pub(in crate::api::proxy) async fn inspect_direct_admission(
     response: UpstreamResponse,
-    authority: SupplierAdmissionAuthority,
+    authority: Option<SupplierAdmissionAuthority>,
     policy: RetryPolicy<'_>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
     SupplierQuotaEvidence,
     bool,
+    bool,
 ) {
-    inspect_supplier_rejection(response, Some(authority), ConcurrencyPolicy::Legacy, policy).await
+    inspect_supplier_rejection(response, authority, ConcurrencyPolicy::Legacy, policy).await
 }
 
 fn direct_temporary_rejection(value: &Value, policy: Option<RetryPolicy<'_>>) -> bool {
@@ -915,6 +937,7 @@ async fn inspect_supplier_rejection(
     UpstreamFailureKind,
     SupplierQuotaEvidence,
     bool,
+    bool,
 ) {
     let codex = direct == Some(SupplierAdmissionAuthority::ReplayableCodex);
     let queue = direct == Some(SupplierAdmissionAuthority::HttpJsonQueue);
@@ -926,9 +949,16 @@ async fn inspect_supplier_rejection(
         )
     {
         let evidence = quota_evidence(response.headers(), None, unix_millis());
-        return (response, UpstreamFailureKind::RateLimited, evidence, false);
+        return (
+            response,
+            UpstreamFailureKind::RateLimited,
+            evidence,
+            false,
+            false,
+        );
     }
     let mut parts = response.into_parts();
+    parts.stream = Box::pin(parts.stream.fuse());
     let forbidden = parts.status == StatusCode::FORBIDDEN;
     let direct_429 = direct.is_some() && parts.status == StatusCode::TOO_MANY_REQUESTS;
     if (forbidden || codex_capacity)
@@ -955,6 +985,7 @@ async fn inspect_supplier_rejection(
                 reset_source: "unknown",
             },
             false,
+            false,
         );
     }
     let mut prefix = Vec::new();
@@ -972,7 +1003,7 @@ async fn inspect_supplier_rejection(
         if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
             tokio::task::yield_now().await;
         }
-        let next = if codex_capacity || queue {
+        let next = if codex_capacity || parts.status == StatusCode::TOO_MANY_REQUESTS {
             let Ok(next) = tokio::time::timeout_at(deadline, parts.stream.next()).await else {
                 break false;
             };
@@ -1013,10 +1044,7 @@ async fn inspect_supplier_rejection(
         && value
             .as_ref()
             .is_some_and(|value| concurrency_rejected_before_execution(value, concurrency));
-    let direct_rejected = (direct_429 || codex_capacity)
-        && complete
-        && !evidence.exhausted
-        && upstream_error::rejection_content_class(&parts.headers) == "json"
+    let intact = complete
         && parts
             .headers
             .get_all(header::CONTENT_ENCODING)
@@ -1024,7 +1052,20 @@ async fn inspect_supplier_rejection(
             .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
         && parts
             .content_length
-            .is_none_or(|length| length == body.len() as u64)
+            .is_none_or(|length| length == body.len() as u64);
+    // Even after the local retry budget is spent, a 429 with output is not
+    // permission to dispatch another POST. Preserve empty HTTP rate limits.
+    let can_switch = parts.status == StatusCode::TOO_MANY_REQUESTS
+        && intact
+        && direct != Some(SupplierAdmissionAuthority::DirectDeepSeek)
+        && (body.is_empty()
+            || value
+                .as_ref()
+                .is_some_and(|value| value.is_object() && !contains_execution_evidence(value)));
+    let direct_rejected = (direct_429 || codex_capacity)
+        && intact
+        && !evidence.exhausted
+        && upstream_error::rejection_content_class(&parts.headers) == "json"
         && value.as_ref().is_some_and(|value| {
             if queue {
                 return direct_429 && queue_rejected(value);
@@ -1054,6 +1095,7 @@ async fn inspect_supplier_rejection(
         kind,
         evidence,
         concurrency_rejected || direct_rejected,
+        can_switch,
     )
 }
 
@@ -1103,9 +1145,9 @@ mod tests {
                 content_length: None,
                 stream: Box::pin(stream::iter([Ok(Bytes::from(body.clone()))])),
             };
-            let (response, _, _, rejected) = inspect_direct_admission(
+            let (response, _, _, rejected, _) = inspect_direct_admission(
                 response,
-                SupplierAdmissionAuthority::HttpJsonQueue,
+                Some(SupplierAdmissionAuthority::HttpJsonQueue),
                 RetryPolicy::Legacy,
             )
             .await;
@@ -1313,7 +1355,7 @@ mod tests {
             assert_eq!(
                 inspect_direct_admission(
                     response,
-                    SupplierAdmissionAuthority::ReplayableCodex,
+                    Some(SupplierAdmissionAuthority::ReplayableCodex),
                     policy
                 )
                 .await

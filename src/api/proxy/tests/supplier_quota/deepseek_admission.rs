@@ -32,6 +32,59 @@ fn refusal() -> Value {
 }
 
 #[tokio::test]
+async fn http_json_queue_execution_evidence_stops_both_replay_paths() {
+    for (field, evidence, retry_first) in [
+        ("choices", json!([{"message":{"content":"started"}}]), false),
+        ("output", json!([{"type":"message"}]), true),
+        ("usage", json!({"completion_tokens":1}), false),
+    ] {
+        let primary = MockServer::start().await;
+        let standby = MockServer::start().await;
+        let busy = json!({"type":"error","error":{"type":"rate_limit_error","code":"sandmeta_pacing_busy"}});
+        let mut started = busy.clone();
+        started[field] = evidence;
+        let wire = started.clone();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        Mock::given(method("POST"))
+            .respond_with(move |_: &wiremock::Request| {
+                if retry_first && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(429)
+                        .insert_header("retry-after", "0")
+                        .set_body_json(&busy)
+                } else {
+                    ResponseTemplate::new(429)
+                        .insert_header(
+                            "retry-after",
+                            if field == "usage" { "invalid" } else { "0" },
+                        )
+                        .set_body_json(&wire)
+                }
+            })
+            .expect(if retry_first { 2 } else { 1 })
+            .mount(&primary)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(0)
+            .mount(&standby)
+            .await;
+        let fixture =
+            resilient_route_fixture("queue-executed", &[(primary.uri(), 0), (standby.uri(), 10)])
+                .await;
+        let pool = install_api_key_primary(&fixture, &primary.uri()).await;
+        let response = send_resilient_chat(&fixture, None, false).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), started);
+        primary.verify().await;
+        standby.verify().await;
+        pool.close().await;
+    }
+}
+
+#[tokio::test]
 async fn http_json_queue_retries_responses_via_chat_on_same_account() {
     let primary = MockServer::start().await;
     let calls = std::sync::atomic::AtomicUsize::new(0);
