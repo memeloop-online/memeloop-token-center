@@ -556,6 +556,7 @@ Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身�
   seed.clientCredential = rotated.key;
   await clientCredentialInput(page).fill(rotated.key);
   await page.getByRole('button', { name: '进入', exact: true }).click();
+  await clientCredentialInput(page).waitFor({ state: 'hidden' });
   await openAppRoute(page, 'portal', 'sessions');
   await visible(page.locator('.self-sessions .session-card').first());
   assert.equal((await page.locator('.self-sessions').textContent() ?? '').includes(seed.clientKeyId), false);
