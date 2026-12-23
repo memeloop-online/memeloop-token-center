@@ -232,8 +232,8 @@ test('client credential saves finish after Back while refreshes preserve current
     assert.ok(refreshReads.every(request => new URL(request.path, origin).searchParams.get('search') === 'refresh' && new URL(request.path, origin).searchParams.get('creation_source') === 'manual'), 'a save refresh keeps the active filters');
     assert.equal(refreshReads[0]!.path.includes('before_id='), false);
     assert.equal(refreshReads[1]!.path.includes('before_id='), true, 'a save refresh reloads every page the operator already loaded');
-    assert.equal(await refresh.getByRole('searchbox').inputValue(), 'refresh');
-    assert.equal(await refresh.getByRole('combobox', { name: 'Created via', exact: true }).inputValue(), 'manual');
+    assert.equal(await refresh.getByRole('searchbox', { includeHidden: true }).inputValue(), 'refresh');
+    assert.equal(await refresh.getByRole('combobox', { name: 'Created via', exact: true, includeHidden: true }).inputValue(), 'manual');
     assert.equal(await editor.isVisible(), true, 'a refresh preserves the object being edited');
     assert.equal(await retainedDraft.inputValue(), 'Retained across two-page refresh', 'a refresh preserves the active edit draft');
     await refresh.close();
@@ -258,9 +258,9 @@ test('client credential saves finish after Back while refreshes preserve current
     await nextPaint(staleRefresh);
     const afterLateLoad = await snapshot(staleRefresh);
     assert.equal(afterLateLoad.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length, beforeLateLoad.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length, 'a late old page cannot continue into discarded pages');
-    assert.equal(await staleRefresh.getByRole('searchbox').inputValue(), 'Refresh target 001', 'a late old list response cannot cancel the current filter');
-    assert.equal(await staleRefresh.getByRole('combobox', { name: 'Created via', exact: true }).inputValue(), 'manual');
-    assert.equal(await staleRefresh.getByRole('group', { name: 'Refresh target 002', exact: true }).count(), 0, 'a late old list response cannot overwrite the filtered page');
+    assert.equal(await staleRefresh.getByRole('searchbox', { includeHidden: true }).inputValue(), 'Refresh target 001', 'a late old list response cannot cancel the current filter');
+    assert.equal(await staleRefresh.getByRole('combobox', { name: 'Created via', exact: true, includeHidden: true }).inputValue(), 'manual');
+    assert.equal(await staleRefresh.getByRole('group', { name: 'Refresh target 002', exact: true, includeHidden: true }).count(), 0, 'a late old list response cannot overwrite the filtered page');
     assert.equal(await staleRefresh.getByText('Showing 1 of 1 loaded credentials.', { exact: true }).count(), 1, 'a late old broad page cannot restore discarded pagination');
     assert.equal(await editor.isVisible(), true, 'a late old list response cannot close the active editor');
     assert.equal(await staleDraft.inputValue(), 'Current draft survives stale page', 'a late old list response cannot discard the active draft');
