@@ -22,6 +22,7 @@ test('1024px compact sidebar keeps every visually hidden navigation label access
     const page = await browser.newPage({ viewport: { width: 1024, height: 720 } });
     await page.setContent(`<div class="product-app"><aside class="app-sidebar" aria-label="Operator"><div class="app-brand"><img alt=""><span><b>Token Center</b><small>Operator</small></span></div><nav class="app-navigation" aria-label="Operator"><section class="app-nav-section"><h2>Monitoring</h2><a class="app-nav-item" href="/operator?view=requests" aria-current="page" aria-label="Requests" title="Requests"><svg class="app-nav-icon" aria-hidden="true"></svg><span>Requests</span></a></section></nav><div class="app-sidebar-footer"><button type="button"><span>☀</span><b>Light theme</b></button></div></aside><div class="app-stage"></div></div>`);
     await page.addStyleTag({ path: appShellStylesPath });
+    await page.locator('.product-app').evaluate(node => node.classList.add('is-sidebar-collapsed'));
     const link = page.getByRole('link', { name: 'Requests', exact: true });
     await link.focus();
     assert.equal(await link.evaluate((element) => document.activeElement === element), true);
@@ -69,8 +70,8 @@ test('shell and route content share the exact 899/900/901 responsive boundary wi
         assert.equal(layout.heroDirection, 'column');
       } else {
         assert.equal(layout.sidebarPosition, 'sticky');
-        assert.equal(layout.sidebarWidth, 72);
-        assert.equal(layout.stageWidth, width - 72);
+        assert.equal(layout.sidebarWidth, 216);
+        assert.equal(layout.stageWidth, width - layout.sidebarWidth);
         assert.equal(layout.heroDirection, 'row');
       }
     }

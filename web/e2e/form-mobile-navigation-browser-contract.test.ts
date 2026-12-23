@@ -29,6 +29,15 @@ test('mobile navigation closes before editing and uses an opaque surface', { tim
     await page.waitForFunction(() => document.querySelector('.app-sidebar')!.getBoundingClientRect().right <= 0);
     assert.equal(await page.locator('.app-sidebar').evaluate(element => getComputedStyle(element).visibility), 'hidden');
     assert.equal(await page.locator('.app-stage').evaluate(element => (element as HTMLElement).inert), false);
+    await page.setViewportSize({ width: 1024, height: 1000 });
+    const toggle = page.locator('.app-sidebar-collapse');
+    const label = page.locator('.app-nav-item[aria-current="page"] span').first();
+    await label.waitFor({ state: 'visible' });
+    await toggle.click();
+    await label.waitFor({ state: 'hidden' });
+    await toggle.click();
+    await label.waitFor({ state: 'visible' });
+    await page.setViewportSize({ width: 320, height: 1000 });
     await editProviderAccount(page);
     assert.equal(await page.getByRole('heading', { name: '编辑 研发订阅', exact: true }).count(), 1);
     assert.equal(await page.locator('.create-journey input:not([type="hidden"])').evaluateAll(elements => elements.filter(element => (element as HTMLInputElement).value.includes('chatgpt.com')).length), 0);
