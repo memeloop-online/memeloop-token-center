@@ -69,6 +69,9 @@ concurrency:
 
 jobs:
   changes:
+    permissions:
+      contents: read
+      actions: read
     # Only read-only, Docker-free checks use the ephemeral pool. Forks, tags
     # and non-master dispatches stay on GitHub-hosted runners.
     runs-on: >-
@@ -102,6 +105,17 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
+      - name: Pick up the source snapshot as soon as the parallel upload finishes
+        if: runner.environment == 'self-hosted'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=ci-source-$GITHUB_SHA"
+          for delay in 1 2 4 8; do
+            artifacts=$(curl -fsS --max-time 5 -H "Authorization: Bearer $GH_TOKEN" "$url") || break
+            jq -e '.total_count > 0' <<< "$artifacts" >/dev/null && break
+            sleep "$delay"
+          done
       - id: source-download
         if: runner.environment == 'self-hosted'
         continue-on-error: true
