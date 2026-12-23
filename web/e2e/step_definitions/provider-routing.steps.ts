@@ -456,7 +456,8 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await assertVisible(page.getByRole('heading', { name: '上游服务', exact: true }));
   await onboarding.locator('[data-workspace-toggle]').click();
   await assertVisible(onboarding.getByRole('heading', { name: '新增上游', exact: true }));
-  await assertContains(onboarding, '修改连接或凭据会影响使用该账号的模型请求。');
+  await assertContains(onboarding, '选择 API 凭据或登录提供商账号。');
+  await assertVisible(onboarding.getByRole('button', { name: '返回账号列表', exact: true }));
   await assertVisible(onboarding.getByRole('button', { name: 'API 凭据', exact: true }));
   await onboarding.getByLabel('服务提供商').click();
   await assertVisible(onboarding.getByRole('option', { name: /Browser dual method/ }));
@@ -508,7 +509,8 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await setAppPreference(page, 'en');
   await assertAttribute(page.locator('html'), 'lang', 'en');
   await assertVisible(onboarding.getByRole('heading', { name: 'Add upstream', exact: true }));
-  await assertContains(onboarding, 'Connection or credential changes affect model requests using that account.');
+  await assertContains(onboarding, 'Use an API credential or sign in with a provider account.');
+  await assertVisible(onboarding.getByRole('button', { name: 'Back to account list', exact: true }));
   await assertVisible(onboarding.getByRole('button', { name: 'API credential', exact: true }));
   await assertVisible(onboarding.getByRole('button', { name: 'Account authorization', exact: true }));
   await assertVisible(onboarding.getByLabel('Service provider'));
