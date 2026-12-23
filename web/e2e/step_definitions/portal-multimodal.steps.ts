@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { openIndividualAuthorization } from './form-disclosure.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
-import type { Locator, Page } from 'playwright';
+import type { Locator, Page, Request } from 'playwright';
 import type { RequestListResponse, RequestView, SelfStats } from '../../src/types.js';
 import { emptyRequestFilters, requestsPath, statsPath, type RequestFilters } from '../../src/self/requestPaths.js';
 import { baseURL, eventually, generationMockCounts, model, requestJson, runtime, tenant } from '../support/runtime.js';
@@ -118,6 +118,11 @@ Then('自助门户显示自己的余额、速率、并发和预算快照', async
 When('下游用户筛选失败请求并打开详情', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
+  // Release the real stats request only after the list can be used.
+  await page.route('**/self/v1/stats*', async route => {
+    await page.locator('.self-history .request-table').waitFor({ state: 'visible' });
+    await route.continue();
+  }, { times: 1 });
   await completeSelfRequestQuery(page, emptyRequestFilters,
     () => openAppRoute(page, 'portal', 'requests'));
   // This scenario tests filters and invalid credentials; polling has its own contract.
@@ -127,6 +132,7 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   await assertAttribute(refresh.locator('[data-refresh-state]'), 'data-refresh-state', 'manual');
   await eventually(async () => assert.equal(await refresh.getByRole('button', { name: '刷新', exact: true }).isEnabled(), true));
   const filters = page.locator('.self-request-filter-panel');
+  await filters.getByRole('button', { name: /^筛选/ }).click();
   await filters.getByRole('button', { name: '高级筛选' }).click();
   await filters.getByLabel('上游 ID').fill(seed.upstreamId);
   await filters.getByLabel('路由 ID').fill(seed.routeId);
@@ -666,8 +672,21 @@ When('普通凭据用户通过中文亮色门户创建图片和两种视频任�
   });
   await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 390, height: 844 } });
   await clientCredentialInput(page).fill(observation.clientCredential);
-  await page.getByRole('button', { name: '进入', exact: true }).click();
-  await openAppRoute(page, 'portal', 'generate');
+  // Navigating straight to creation cancels only the outgoing overview reads.
+  const leavingOverview = (request: Request) => {
+    const url = new URL(request.url());
+    if (request.method() === 'GET' && url.origin === new URL(page.url()).origin
+      && ['/self/v1/key/limits', '/self/v1/stats', '/self/v1/requests'].includes(url.pathname)) {
+      this.expectedCredentialSupersessionAborts.add(request);
+    }
+  };
+  page.on('request', leavingOverview);
+  try {
+    await page.getByRole('button', { name: '进入', exact: true }).click();
+    await openAppRoute(page, 'portal', 'generate');
+  } finally {
+    page.off('request', leavingOverview);
+  }
   await assertVisible(page.getByRole('heading', { name: '创建多模态任务', exact: true }));
   const imageRequest = await submitPortalGeneration(page, 'image', observation.imageModel, '画一个明亮的橙色圆形', '5', { 宽度: '512', 高度: '512' });
   assert.deepEqual(imageRequest, {

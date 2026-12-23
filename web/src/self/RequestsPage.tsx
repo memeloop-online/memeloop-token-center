@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { Buckets, RequestTable } from '../components';
-import { Button, Disclosure, Field, Input, LoadingState, Select } from '../design-system';
+import { Button, Disclosure, Field, Input, LoadingState, Notice, Select } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
@@ -14,6 +14,10 @@ import './requestFilters.css';
 
 type FetchMode = 'replace' | 'append' | 'refresh';
 
+function activeRequestFilterCount(value: RequestFilters) {
+  return Object.values(value).filter((entry) => entry.trim()).length;
+}
+
 export function RequestsPage({ credential, credentialView, onError, onOpenRequest, onOpenSession }: {
   credential: string;
   credentialView: KeyView;
@@ -25,14 +29,36 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const [filters, setFilters] = useState<RequestFilters>(emptyRequestFilters);
   const [requests, setRequests] = useState<RequestView[]>([]);
   const [stats, setStats] = useState<SelfStats>();
+  const [statsError, setStatsError] = useState('');
+  const statsRead = useRef<{ path: string; controller: AbortController } | undefined>(undefined);
+  const [pageReady, setPageReady] = useState(false);
   const [hasOlder, setHasOlder] = useState(false);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [appliedCount, setAppliedCount] = useState(0);
   const appliedFilters = useRef<RequestFilters>(emptyRequestFilters);
   const requestSequence = useRef(0);
   const requestController = useRef<AbortController | undefined>(undefined);
   const inFlight = useRef(false);
   const historyLoaded = useRef(false);
+
+  async function refreshStats(filters: RequestFilters) {
+    const path = statsPath(filters);
+    if (statsRead.current?.path === path) return;
+    statsRead.current?.controller.abort();
+    const controller = new AbortController();
+    statsRead.current = { path, controller };
+    try {
+      const result = await api<SelfStats>(path, credential, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setStats(result);
+      setStatsError('');
+    } catch (reason) {
+      if (!controller.signal.aborted) setStatsError(selfErrorMessage(reason, t, t('common.requestFailed')));
+    } finally {
+      if (statsRead.current?.controller === controller) statsRead.current = undefined;
+    }
+  }
 
   async function fetchPage(nextFilters: RequestFilters, mode: FetchMode = 'replace') {
     const from = nextFilters.from ? new Date(nextFilters.from).getTime() : Number.NaN;
@@ -60,11 +86,14 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
         historyLoaded.current = true;
         return;
       }
-      const [page, pageStats] = await Promise.all([
-        api<RequestView[]>(requestsPath(nextFilters), credential, { signal: controller.signal }),
-        api<SelfStats>(statsPath(nextFilters), credential, { signal: controller.signal }),
-      ]);
+      const page = await api<RequestView[]>(requestsPath(nextFilters), credential, { signal: controller.signal });
       if (sequence !== requestSequence.current || controller.signal.aborted) return;
+      setPageReady(true);
+      if (statsPath(appliedFilters.current) !== statsPath(nextFilters)) {
+        setStats(undefined);
+        setStatsError('');
+      }
+      void refreshStats(nextFilters);
       if (mode === 'refresh') {
         if (historyLoaded.current) {
           // A loaded history window must never gain, lose or reorder rows from a
@@ -75,7 +104,6 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
           setRequests(page);
           setHasOlder(page.length === requestPageSize);
         }
-        setStats(pageStats);
         // A current successful poll is authoritative for this page and clears
         // a retryable error from an earlier poll. Stale responses returned
         // above, so they can never erase an error from the active identity.
@@ -83,10 +111,10 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
         return;
       }
       setRequests(page);
-      setStats(pageStats);
       setHasOlder(page.length === requestPageSize);
       historyLoaded.current = false;
       appliedFilters.current = nextFilters;
+      setAppliedCount(activeRequestFilterCount(nextFilters));
     } catch (reason) {
       if (sequence === requestSequence.current && !controller.signal.aborted) onError(selfErrorMessage(reason, t, t('common.requestFailed')));
     } finally {
@@ -107,11 +135,16 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     appliedFilters.current = emptyRequestFilters;
     setFilters(emptyRequestFilters);
     setRequests([]);
+    setPageReady(false);
+    setStatsError('');
     setStats(undefined);
     setHasOlder(false);
+    setAppliedCount(0);
     setRefreshing(false);
     void fetchPage(emptyRequestFilters);
     return () => {
+      statsRead.current?.controller.abort();
+      statsRead.current = undefined;
       requestSequence.current += 1;
       requestController.current?.abort();
       requestController.current = undefined;
@@ -123,7 +156,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     // Automatic ticks never interrupt an explicit apply / load-older in flight.
     if (inFlight.current || document.hidden) return;
     void fetchPage(appliedFilters.current, 'refresh');
-  }, stats !== undefined);
+  }, pageReady);
 
   function applyFilters(event: FormEvent) {
     event.preventDefault();
@@ -145,14 +178,19 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     setFilters((current) => ({ ...current, ...patch }));
   }
 
+  const filterTitle = appliedCount > 0
+    ? `${t('filter.open')} (${formatNumber(appliedCount, locale)})`
+    : t('filter.open');
+
   return <div className="self-page self-requests-page" data-self-page="requests">
+    {statsError && <Notice>{statsError}</Notice>}
     {stats && <RequestStatistics stats={stats} onModelSelect={model => filterBy({ model })} />}
     {stats && stats.errors.length > 0 && <article className="panel self-request-errors"><h2>{t('traffic.errors')}</h2><Buckets values={stats.errors} onSelect={(bucket) => filterBy({ status: 'error', errorCode: bucket.name })} /></article>}
     <article className="panel self-history">
       <div className="panel-title self-request-header">
         <div>
           <h2>{t('self.recent')}</h2>
-          <span>{t('self.loadedRequests', { count: formatNumber(requests.length, locale) })}</span>
+          {pageReady && <span>{t('self.loadedRequests', { count: formatNumber(requests.length, locale) })}</span>}
         </div>
         <div className="self-request-refresh">
           <RequestRefreshControl intervalMs={intervalMs} onIntervalChange={setIntervalMs} paused={paused} supportsLive={false} refreshing={refreshing} />
@@ -160,39 +198,43 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
             onClick={() => void fetchPage(appliedFilters.current, 'refresh')}>{t('usage.refresh')}</Button>
         </div>
       </div>
-      <form className="self-request-filter-panel" onSubmit={applyFilters}>
-        <div className="self-request-filter-grid">
-          <Field label={t('traffic.from')}><Input type="datetime-local" value={filters.from} onChange={(event) => patchFilters({ from: event.target.value })} /></Field>
-          <Field label={t('traffic.to')}><Input type="datetime-local" value={filters.to} onChange={(event) => patchFilters({ to: event.target.value })} /></Field>
-          <Field label={t('request.model')}><Input value={filters.model} onChange={(event) => patchFilters({ model: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-          <Field label={t('request.protocol')}><Input value={filters.protocol} onChange={(event) => patchFilters({ protocol: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-          <Field label={t('request.status')} className="self-request-field-narrow">
-            <Select value={filters.status} onChange={(event) => patchFilters({ status: event.target.value })}>
-              <option value="">{t('common.all')}</option>
-              <option value="success">{t('traffic.success')}</option>
-              <option value="error">{t('traffic.failure')}</option>
-              <option value="pending">{t('common.running')}</option>
-            </Select>
-          </Field>
-        </div>
-        <div className="self-request-advanced">
-          <Disclosure title={t('self.advancedFilters')}>
+      <div className="self-request-filter-panel">
+        <Disclosure title={filterTitle}>
+          <form className="self-request-filter-form" onSubmit={applyFilters}>
             <div className="self-request-filter-grid">
-              <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-              <Field label={t('traffic.upstreamId')}><Input value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
-              <Field label={t('traffic.routeId')}><Input value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
-              <Field label={t('traffic.minDuration')}><Input type="number" min={0} value={filters.minDurationMs} onChange={(event) => patchFilters({ minDurationMs: event.target.value })} /></Field>
-              <Field label={t('traffic.maxDuration')}><Input type="number" min={0} value={filters.maxDurationMs} onChange={(event) => patchFilters({ maxDurationMs: event.target.value })} /></Field>
-              <Field label={t('traffic.minCost')}><Input inputMode="decimal" value={filters.minCost} onChange={(event) => patchFilters({ minCost: event.target.value })} /></Field>
-              <Field label={t('traffic.maxCost')}><Input inputMode="decimal" value={filters.maxCost} onChange={(event) => patchFilters({ maxCost: event.target.value })} /></Field>
+              <Field label={t('traffic.from')}><Input type="datetime-local" value={filters.from} onChange={(event) => patchFilters({ from: event.target.value })} /></Field>
+              <Field label={t('traffic.to')}><Input type="datetime-local" value={filters.to} onChange={(event) => patchFilters({ to: event.target.value })} /></Field>
+              <Field label={t('request.model')}><Input value={filters.model} onChange={(event) => patchFilters({ model: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+              <Field label={t('request.protocol')}><Input value={filters.protocol} onChange={(event) => patchFilters({ protocol: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+              <Field label={t('request.status')} className="self-request-field-narrow">
+                <Select value={filters.status} onChange={(event) => patchFilters({ status: event.target.value })}>
+                  <option value="">{t('common.all')}</option>
+                  <option value="success">{t('traffic.success')}</option>
+                  <option value="error">{t('traffic.failure')}</option>
+                  <option value="pending">{t('common.running')}</option>
+                </Select>
+              </Field>
             </div>
-          </Disclosure>
-        </div>
-        <div className="self-request-filter-actions">
-          <Button appearance="primary" type="submit" disabled={loading}>{loading ? t('common.loading') : t('traffic.applyFilters')}</Button>
-          <Button appearance="secondary" type="button" onClick={clearFilters} disabled={loading}>{t('traffic.clearFilters')}</Button>
-        </div>
-      </form>
+            <div className="self-request-advanced">
+              <Disclosure title={t('self.advancedFilters')}>
+                <div className="self-request-filter-grid">
+                  <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+                  <Field label={t('traffic.upstreamId')}><Input value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
+                  <Field label={t('traffic.routeId')}><Input value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
+                  <Field label={t('traffic.minDuration')}><Input type="number" min={0} value={filters.minDurationMs} onChange={(event) => patchFilters({ minDurationMs: event.target.value })} /></Field>
+                  <Field label={t('traffic.maxDuration')}><Input type="number" min={0} value={filters.maxDurationMs} onChange={(event) => patchFilters({ maxDurationMs: event.target.value })} /></Field>
+                  <Field label={t('traffic.minCost')}><Input inputMode="decimal" value={filters.minCost} onChange={(event) => patchFilters({ minCost: event.target.value })} /></Field>
+                  <Field label={t('traffic.maxCost')}><Input inputMode="decimal" value={filters.maxCost} onChange={(event) => patchFilters({ maxCost: event.target.value })} /></Field>
+                </div>
+              </Disclosure>
+            </div>
+            <div className="self-request-filter-actions">
+              <Button appearance="primary" type="submit" disabled={loading}>{loading ? t('common.loading') : t('traffic.applyFilters')}</Button>
+              <Button appearance="secondary" type="button" onClick={clearFilters} disabled={loading}>{t('traffic.clearFilters')}</Button>
+            </div>
+          </form>
+        </Disclosure>
+      </div>
       <div aria-busy={loading || refreshing}>
         {loading && requests.length === 0 ? <LoadingState label={t('common.loading')} level="page" /> : <RequestTable requests={requests} currency={credentialView.currency} credentialAlias={credentialView.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
       </div>

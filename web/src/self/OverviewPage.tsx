@@ -1,5 +1,5 @@
 import { LocalSettlementNotice, localSettlementLabel } from '../LocalSettlementNotice';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { DataSurface, DetailTooltip, LoadingState } from '../design-system';
 import { Metric, RequestTable } from '../components';
@@ -25,40 +25,30 @@ export function OverviewPage({ credential, credentialView, onError, onOpenReques
   const [currentKey, setCurrentKey] = useState(credentialView);
   const [stats, setStats] = useState<SelfStats>();
   const [limits, setLimits] = useState<KeyLimitSnapshot>();
-  const [recentRequests, setRecentRequests] = useState<RequestView[]>([]);
-  const [loading, setLoading] = useState(true);
-  const sequence = useRef(0);
+  const [recentRequests, setRecentRequests] = useState<RequestView[] | null>();
 
   useEffect(() => {
-    const current = ++sequence.current;
+    const controller = new AbortController();
+    const { signal } = controller;
     const filters = { ...emptyRequestFilters, from: new Date(Date.now() - 86_400_000).toISOString() };
-    setLoading(true);
     onError('');
-    void Promise.allSettled([
-      api<KeyView>('/self/v1/key', credential),
-      api<KeyLimitSnapshot>('/self/v1/key/limits', credential),
-      api<SelfStats>(statsPath(filters), credential),
-      api<RequestView[]>(requestsPath(emptyRequestFilters, undefined, overviewRequestCount), credential),
-    ]).then((results) => {
-      if (current !== sequence.current) return;
-      const [nextKey, nextLimits, nextStats, nextRequests] = results;
-      if (nextKey.status === 'fulfilled') setCurrentKey(nextKey.value);
-      if (nextLimits.status === 'fulfilled') setLimits(nextLimits.value);
-      if (nextStats.status === 'fulfilled') setStats(nextStats.value);
-      if (nextRequests.status === 'fulfilled') setRecentRequests(nextRequests.value);
-      const failures = results.filter((result) => result.status === 'rejected');
-      if (failures.length === results.length) {
-        onError(selfErrorMessage(failures[0].reason, t, t('common.requestFailed')));
-      } else if (failures.length) {
-        onError(t('self.partialLoad', { count: formatNumber(failures.length, locale) }));
+    async function load<T>(path: string, show: (value: T) => void, failed?: () => void) {
+      try {
+        const value = await api<T>(path, credential, { signal });
+        if (!signal.aborted) show(value);
+      } catch (reason) {
+        if (signal.aborted) return;
+        failed?.();
+        onError(selfErrorMessage(reason, t, t('common.requestFailed')));
       }
-    }).finally(() => {
-      if (current === sequence.current) setLoading(false);
-    });
-    return () => { sequence.current += 1; };
+    }
+    void load<KeyView>('/self/v1/key', setCurrentKey);
+    void load<KeyLimitSnapshot>('/self/v1/key/limits', setLimits);
+    void load<SelfStats>(statsPath(filters), setStats);
+    void load<RequestView[]>(requestsPath(emptyRequestFilters, undefined, overviewRequestCount), setRecentRequests, () => setRecentRequests(null));
+    return () => controller.abort();
   }, [credential]);
 
-  if (loading && !stats && !limits) return <LoadingState label={t('common.loading')} level="page" variant="detail" />;
   const summary = stats?.summary;
   const balance = formatCompactCurrency(currentKey.available_balance, currentKey.currency, locale);
   const cost = formatCompactCurrency(summary?.total_cost, currentKey.currency, locale);
@@ -87,8 +77,9 @@ export function OverviewPage({ credential, credentialView, onError, onOpenReques
     </DataSurface>
     {limits && <DataSurface className="self-limit-snapshot"><LimitSnapshot value={limits} enforcementMode={currentKey.policy.enforcement_mode} /></DataSurface>}
     <DataSurface className="self-history self-overview-recent">
-      <div className="panel-title"><h2>{t('self.recent')}</h2><span>{locale === 'zh-CN' ? '不限时间 · ' : 'All time · '}{t('self.loadedRequests', { count: formatNumber(recentRequests.length, locale) })}</span></div>
-      <RequestTable requests={recentRequests} currency={currentKey.currency} credentialAlias={currentKey.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />
+      <div className="panel-title"><h2>{t('self.recent')}</h2>{recentRequests && <span>{locale === 'zh-CN' ? '不限时间 · ' : 'All time · '}{t('self.loadedRequests', { count: formatNumber(recentRequests.length, locale) })}</span>}</div>
+      {recentRequests === undefined && <LoadingState label={t('common.loading')} variant="detail" />}
+      {recentRequests && <RequestTable requests={recentRequests} currency={currentKey.currency} credentialAlias={currentKey.alias} onSelect={onOpenRequest} onOpenSession={onOpenSession} />}
     </DataSurface>
   </div>;
 }

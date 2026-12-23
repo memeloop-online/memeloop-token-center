@@ -66,20 +66,21 @@ export function UsagePage({ credential, credentialView, onError }: {
 
   useEffect(() => {
     const current = ++sequence.current;
+    const controller = new AbortController();
     const to = Date.now();
     const query = new URLSearchParams({ from_created_at: String(to - rangeMillis(range)), to_created_at: String(to), granularity: 'auto' });
     setRemote({ scope, status: 'loading' });
     onError('');
-    void api<SelfUsageAnalysis>(`/self/v1/usage-analysis?${query}`, credential).then((response) => {
-      if (current === sequence.current) setRemote({ scope, status: 'ready', value: response });
+    void api<SelfUsageAnalysis>(`/self/v1/usage-analysis?${query}`, credential, { signal: controller.signal }).then((response) => {
+      if (current === sequence.current && !controller.signal.aborted) setRemote({ scope, status: 'ready', value: response });
     }).catch((reason) => {
-      if (current === sequence.current) {
+      if (current === sequence.current && !controller.signal.aborted) {
         const message = selfErrorMessage(reason, t, t('common.requestFailed'));
         setRemote({ scope, status: 'error', message });
         onError(message);
       }
     });
-    return () => { sequence.current += 1; };
+    return () => { sequence.current += 1; controller.abort(); };
   }, [credential, range, refresh, scope]);
 
   const scopedRemote = remote?.scope === scope ? remote : { scope, status: 'loading' as const };
@@ -102,21 +103,25 @@ export function UsagePage({ credential, credentialView, onError }: {
   const weekdays = useMemo(() => Array.from({ length: 7 }, (_, day) => new Date(Date.UTC(2024, 0, 8 + day)).toLocaleDateString(locale, { weekday: 'short', timeZone: heatmapTimeZone })), [locale, heatmapTimeZone]);
   const heatmap = useMemo(() => heatmapOption(stats?.heatmap ?? [], 'requests', credentialView.currency, weekdays, t('usage.heatmapLabel'), formatters), [stats?.heatmap, credentialView.currency, weekdays, t, formatters]);
 
-  if (scopedRemote.status === 'loading') return <div className="self-page usage-page"><div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p></div></div><LoadingState label={t('common.loading')} level="page" /></div>;
-  if (scopedRemote.status === 'error') return <div className="self-page usage-page"><div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p></div><Button type="button" appearance="secondary" onClick={() => setRefresh((value) => value + 1)}>{t('usage.refresh')}</Button></div><Notice>{scopedRemote.message}</Notice></div>;
-  if (!stats) return <div className="empty">{t('common.noData')}</div>;
   return <div className="self-page self-usage-page usage-page" data-self-page="usage">
-    <div className="usage-heading"><div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p><span className="usage-time-zone">{bucketTimeZoneNote(locale, stats.time_zone)}</span></div><div className="usage-presets" role="group" aria-label={t('usage.timeRange')}>{(['24h', '7d', '30d'] as UsageRange[]).map((value) => <Button type="button" key={value} appearance={range === value ? 'primary' : 'secondary'} aria-pressed={range === value} onClick={() => setRange(value)}>{t(`usage.preset.${value}`)}</Button>)}</div></div>
-    <UsageSummaryMetrics stats={stats} currency={credentialView.currency} timeZone={timeZone} />
-    <Suspense fallback={<LoadingState label={t('common.loading')} level="section" variant="detail" />}>
-      <section className="usage-chart-grid self-usage-charts">
-        <ChartPanel timeZone={timeZone} title={t('usage.throughput')} values={stats.time_series}><EChart ariaLabel={t('usage.throughput')} locale={locale} option={throughput} timeZone={timeZone} /></ChartPanel>
-        <ChartPanel timeZone={timeZone} title={t('usage.latencyTrend')} values={stats.time_series}><EChart ariaLabel={t('usage.latencyTrend')} locale={locale} option={latency} timeZone={timeZone} /></ChartPanel>
-        <ChartPanel timeZone={timeZone} title={localSettlementTrendLabel(locale)} values={stats.time_series}><EChart ariaLabel={localSettlementTrendLabel(locale)} locale={locale} option={costs} timeZone={timeZone} /></ChartPanel>
-        <article className="panel usage-chart-card usage-heatmap-panel"><ChartDataView title={t('usage.heatmap')} metadata={<span>{heatmapTimeZone}</span>} data={<HeatmapDataTable currency={credentialView.currency} format={formatters} metric="requests" summary={t('usage.trendData')} timeZone={heatmapTimeZone} valueLabel={t('usage.requests')} values={stats.heatmap} weekdays={weekdays} />}>{stats.heatmap.length === 0 ? <div className="empty">{t('usage.noHeatmapData')}</div> : <><EChart ariaLabel={t('usage.heatmapLabel')} className="usage-echart-heatmap" locale={locale} option={heatmap} timeZone={heatmapTimeZone} /></>}</ChartDataView></article>
-      </section>
-    </Suspense>
-    <section className="two-column self-usage-breakdown"><DimensionTable title={t('usage.models')} values={stats.by_model} /><DimensionTable title={t('usage.protocols')} values={stats.by_protocol} /></section>
-    <section className="two-column self-usage-breakdown"><DimensionTable title={t('usage.statuses')} values={stats.by_status} /><DimensionTable title={t('usage.errors')} values={stats.errors} /></section>
+    <div className="usage-heading">
+      <div><h2>{t('usage.title')}</h2><p className="muted">{t('self.usageDescription')}</p>{stats && <span className="usage-time-zone">{bucketTimeZoneNote(locale, stats.time_zone)}</span>}</div>
+      <div className="usage-presets" role="group" aria-label={t('usage.timeRange')}>{(['24h', '7d', '30d'] as UsageRange[]).map((value) => <Button type="button" key={value} appearance={range === value ? 'primary' : 'secondary'} aria-pressed={range === value} onClick={() => setRange(value)}>{t(`usage.preset.${value}`)}</Button>)}</div>
+    </div>
+    {scopedRemote.status === 'loading' && <LoadingState label={t('common.loading')} level="section" variant="detail" />}
+    {scopedRemote.status === 'error' && <><Notice>{scopedRemote.message}</Notice><div className="button-row"><Button type="button" appearance="secondary" onClick={() => setRefresh((value) => value + 1)}>{t('usage.refresh')}</Button></div></>}
+    {stats && <>
+      <UsageSummaryMetrics stats={stats} currency={credentialView.currency} timeZone={timeZone} />
+      <Suspense fallback={<LoadingState label={t('common.loading')} level="section" variant="detail" />}>
+        <section className="usage-chart-grid self-usage-charts">
+          <ChartPanel timeZone={timeZone} title={t('usage.throughput')} values={stats.time_series}><EChart ariaLabel={t('usage.throughput')} locale={locale} option={throughput} timeZone={timeZone} /></ChartPanel>
+          <ChartPanel timeZone={timeZone} title={t('usage.latencyTrend')} values={stats.time_series}><EChart ariaLabel={t('usage.latencyTrend')} locale={locale} option={latency} timeZone={timeZone} /></ChartPanel>
+          <ChartPanel timeZone={timeZone} title={localSettlementTrendLabel(locale)} values={stats.time_series}><EChart ariaLabel={localSettlementTrendLabel(locale)} locale={locale} option={costs} timeZone={timeZone} /></ChartPanel>
+          <article className="panel usage-chart-card usage-heatmap-panel"><ChartDataView title={t('usage.heatmap')} metadata={<span>{heatmapTimeZone}</span>} data={<HeatmapDataTable currency={credentialView.currency} format={formatters} metric="requests" summary={t('usage.trendData')} timeZone={heatmapTimeZone} valueLabel={t('usage.requests')} values={stats.heatmap} weekdays={weekdays} />}>{stats.heatmap.length === 0 ? <div className="empty">{t('usage.noHeatmapData')}</div> : <><EChart ariaLabel={t('usage.heatmapLabel')} className="usage-echart-heatmap" locale={locale} option={heatmap} timeZone={heatmapTimeZone} /></>}</ChartDataView></article>
+        </section>
+      </Suspense>
+      <section className="two-column self-usage-breakdown"><DimensionTable title={t('usage.models')} values={stats.by_model} /><DimensionTable title={t('usage.protocols')} values={stats.by_protocol} /></section>
+      <section className="two-column self-usage-breakdown"><DimensionTable title={t('usage.statuses')} values={stats.by_status} /><DimensionTable title={t('usage.errors')} values={stats.errors} /></section>
+    </>}
   </div>;
 }

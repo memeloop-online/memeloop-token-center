@@ -5,7 +5,10 @@ import type { GenerationAsset, GenerationJob, RequestDetail } from '../types';
 
 export function RequestDetailDrawer({ detail, currency, onOpenSession, onClose }: { detail: RequestDetail; currency?: string; onOpenSession?: (sessionId: string) => void; onClose: () => void }) {
   const { t } = useI18n();
-  return <DrawerFrame title={detail.model} eyebrow={t('request.detail')} onClose={onClose}>
+  // The drawer opens after an async read; if the trigger control was unmounted
+  // meanwhile (list refresh, session surface swap), closing still returns focus
+  // to the request's inspect control via the stable row identity.
+  return <DrawerFrame title={detail.model} eyebrow={t('request.detail')} onClose={onClose} returnFocus={() => document.querySelector<HTMLElement>(`tr[data-request-id="${CSS.escape(detail.request_id)}"] .table-action`)}>
     <RequestDiagnostics request={detail} currency={currency} onOpenSession={onOpenSession} />
     <div className="request-diagnostics request-archive-diagnostics">
       <span><b>{t('self.archive')}</b>{detail.archive_complete ? t('request.archiveComplete') : t('request.archiveIncomplete')}</span>

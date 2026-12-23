@@ -53,7 +53,8 @@ test('credential-bound portal work is abortable and remounts on identity generat
   assert.match(generations, /setJobs\(\[\]\)/);
   assert.match(generations, /startCompletionPolling\(refresh, 1_000\)/);
   assert.doesNotMatch(generations, /setInterval/);
-  assert.match(overview, /api<KeyView>\('\/self\/v1\/key'/);
+  assert.match(overview, /['"]\/self\/v1\/key['"]/);
+  assert.match(overview, /return \(\) => controller\.abort\(\)/);
 });
 
 test('generation catalog selection cannot submit an arbitrary model', async () => {

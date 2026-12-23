@@ -13,3 +13,11 @@ export function selfErrorMessage(reason: unknown, t: (key: string) => string, fa
   }
   return reason instanceof Error && !(reason instanceof TypeError) ? reason.message : fallback;
 }
+
+export function selfLoginErrorMessage(reason: unknown, t: (key: string) => string, fallback: string) {
+  if (reason instanceof ApiError) {
+    if (reason.status === 404 || reason.code === 'not_found') return t('self.temporarilyUnavailable');
+    if (reason.status === 400 || reason.code === 'invalid_request') return t('self.invalidCredential');
+  }
+  return selfErrorMessage(reason, t, fallback);
+}
