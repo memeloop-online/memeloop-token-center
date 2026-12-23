@@ -37,7 +37,12 @@ interface FixtureState {
 }
 
 declare global {
-  interface Window { credentialFixture: FixtureState; releaseServiceDirectoryPage: (status: number) => void }
+  interface Window {
+    credentialFixture: FixtureState;
+    releaseServiceDirectoryPage: (status: number) => void;
+    releaseClientListPage: () => void;
+    releaseCredentialValueSave: (status: number) => void;
+  }
 }
 
 const parameters = new URLSearchParams(location.search);
@@ -61,10 +66,13 @@ const pendingServicePages: Array<(status: number) => void> = [];
 const pendingIssues: Array<(response: Response) => void> = [];
 const pendingServiceEdits: Array<(status: number) => void> = [];
 const pendingClientEdits: Array<(status: number) => void> = [];
+const pendingClientListPages: Array<() => void> = [];
+const pendingCredentialValueSaves: Array<(status: number) => void> = [];
 const pendingRouting: Array<(response: Response) => void> = [];
 let clientCredentialValue = 'mtc_client_copied';
 let clientCredentialGeneration = 1;
 const clientEditedAliases = new Map<string, string>();
+const clientCredentialStatuses = new Map<string, string>();
 const routingResponse = { key_id: 'key-form', route_ids: [], route_group_ids: [], effective_route_ids: [], grant_revision: 1, updated_at: 1 };
 const pendingCredentialScopeA: Array<(response: Response) => void> = [];
 const pendingCredentialCursor: Array<(response: Response) => void> = [];
@@ -108,6 +116,18 @@ window.credentialFixture = {
 window.releaseServiceDirectoryPage = status => {
   const resolve = pendingServicePages.shift();
   if (!resolve) throw new Error('no pending service directory page');
+  resolve(status);
+};
+
+window.releaseClientListPage = () => {
+  const resolve = pendingClientListPages.shift();
+  if (!resolve) throw new Error('no pending client credential list page');
+  resolve();
+};
+
+window.releaseCredentialValueSave = status => {
+  const resolve = pendingCredentialValueSaves.shift();
+  if (!resolve) throw new Error('no pending client credential value save');
   resolve(status);
 };
 
@@ -242,6 +262,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         scopes: Array.isArray(body.scopes) ? body.scopes : serviceEditState.scopes,
         tenant_external_id: body.tenant_external_id === undefined ? serviceEditState.tenant_external_id : body.tenant_external_id,
       };
+      if (parameters.has('fail-service-refresh')) document.documentElement.dataset.serviceRefreshAfterSave = 'true';
       return json(serviceEditState);
     };
     if (parameters.has('late-edit')) {
@@ -259,7 +280,11 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return new Promise<Response>(resolve => pendingServicePages.push(status => resolve(status === 200
       ? json([{ ...serviceEditState, created_at: 41 }]) : json({ error: { message: 'Fixture later service page unavailable' } }, status))));
   }
-  if (url.pathname === '/internal/v1/service-tokens') return json([
+  if (url.pathname === '/internal/v1/service-tokens') {
+    if (parameters.has('fail-service-refresh') && document.documentElement.dataset.serviceRefreshAfterSave === 'true') {
+      return json({ error: { message: 'fixture service refresh failed' } }, 503);
+    }
+    return json([
     {
       service_id: 'service-existing',
       name: scenario === 'service-edit' ? serviceEditState.name : 'Existing service credential',
@@ -275,26 +300,41 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       service_id: 'service-other', name: 'Other service credential', credential_generation: 1, credential_copy_available: false,
       fingerprint: 'fixture-other-fingerprint', scopes: ['requests:read'], tenant_external_id: 'tenant-a', status: 'active', created_at: 1_699_999_999_000,
     }] : []),
-  ]);
+    ]);
+  }
   if (scenario === 'client-copy' && url.pathname === '/internal/v1/keys/key-copy/routing') return json({ ...routingResponse, key_id: 'key-copy' });
   if (url.pathname === '/internal/v1/keys/key-copy/copy' && method === 'POST') {
     return json({ key_id: 'key-copy', credential_generation: clientCredentialGeneration, key: clientCredentialValue });
   }
   if (url.pathname === '/internal/v1/keys/key-copy/credential' && method === 'PUT') {
     const body = JSON.parse(String(init?.body));
-    if (body.expected_credential_generation !== undefined) {
-      if (body.expected_credential_generation !== clientCredentialGeneration) return json({ error: { message: 'fixture generation conflict' } }, 409);
-      if (body.key !== clientCredentialValue) clientCredentialGeneration += 1;
-      clientCredentialValue = body.key;
-      return json({ key_id: 'key-copy', credential_generation: clientCredentialGeneration, key: clientCredentialValue });
+    const respond = (status: number) => {
+      if (status !== 200) return json({ error: { message: 'fixture credential value save failed' } }, status);
+      if (body.expected_credential_generation !== undefined) {
+        if (body.expected_credential_generation !== clientCredentialGeneration) return json({ error: { message: 'fixture generation conflict' } }, 409);
+        if (body.key !== clientCredentialValue) clientCredentialGeneration += 1;
+        clientCredentialValue = body.key;
+        return json({ key_id: 'key-copy', credential_generation: clientCredentialGeneration, key: clientCredentialValue });
+      }
+      return body.key === 'mtc_client_known_original' ? json({}) : json({ error: { message: 'fixture original did not match' } }, 400);
+    };
+    if (parameters.has('pending-value-save')) {
+      return new Promise<Response>(resolve => pendingCredentialValueSaves.push(status => resolve(respond(status))));
     }
-    return body.key === 'mtc_client_known_original' ? json({}) : json({ error: { message: 'fixture original did not match' } }, 400);
+    return respond(200);
   }
   if (scenario === 'client-lifecycle' && url.pathname === '/internal/v1/keys/delete') {
     const body = JSON.parse(String(init?.body));
     if (body.tenant_external_id !== 'default' || body.key_ids.length > 100) return json({}, 400);
     for (const id of body.key_ids) deletedClientIds.add(id);
     return json({ deleted_key_ids: body.key_ids });
+  }
+  if (scenario === 'client-lifecycle' && url.pathname === '/internal/v1/keys/key-manual/alias' && method === 'PATCH') {
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    return new Promise<Response>(resolve => pendingClientEdits.push(status => {
+      if (status === 200) clientEditedAliases.set('key-manual', body.alias);
+      resolve(status === 200 ? json({}) : json({ error: { message: 'fixture pending client edit failed' } }, status));
+    }));
   }
   if (scenario === 'client-form') {
     if (url.pathname === '/internal/v1/upstreams' && parameters.has('account-catalog-failure') && document.documentElement.dataset.accountCatalogAvailable !== 'true') return json({ error: { message: 'fixture catalog unavailable' } }, 503);
@@ -345,19 +385,58 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       if (parameters.has('duplicate-alias')) return json({ error: { message: 'fixture duplicate alias' } }, 409);
       return json({ key_id: 'key-created', key: 'mtc_fixture_created' });
     }
-    if (url.pathname === '/internal/v1/keys/key-form/policy' && method === 'PUT') return json({});
+    if (url.pathname === '/internal/v1/keys/key-form/policy' && method === 'PUT') {
+      if (parameters.has('fail-client-policy')) return json({ error: { message: 'fixture client policy failed' } }, 503);
+      return json({});
+    }
     if (url.pathname === '/internal/v1/keys/key-form/alias' && method === 'PATCH') {
       const body = JSON.parse(String(init?.body ?? '{}'));
-      if (parameters.has('late-client-edit')) {
+      if (parameters.has('late-client-edit') || parameters.has('multi-client-edit')) {
         return new Promise<Response>(resolve => pendingClientEdits.push(status => {
           if (status === 200) clientEditedAliases.set('key-form', body.alias);
           resolve(status === 200 ? json({}) : json({ error: { message: 'fixture late client edit failed' } }, status));
         }));
       }
+      clientEditedAliases.set('key-form', body.alias);
+      return json({});
+    }
+    if (/^\/internal\/v1\/keys\/[^/]+\/status$/.test(url.pathname) && method === 'PATCH') {
+      const keyId = decodeURIComponent(url.pathname.split('/')[4]!);
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      clientCredentialStatuses.set(keyId, body.status);
+      if (parameters.has('late-client-refresh')) document.documentElement.dataset.deferNextClientListRequest = 'true';
       return json({});
     }
     if (/^\/internal\/v1\/keys\/[^/]+\/routing$/.test(url.pathname) && url.pathname !== '/internal/v1/keys/key-form/routing') {
       return json({ ...routingResponse, key_id: url.pathname.split('/')[4] });
+    }
+    if (url.pathname === '/internal/v1/keys' && parameters.has('client-refresh')) {
+      const search = url.searchParams.get('search')?.toLocaleLowerCase() ?? '';
+      const status = url.searchParams.get('status');
+      const source = url.searchParams.get('creation_source');
+      const beforeCreatedAt = Number(url.searchParams.get('before_created_at') ?? Number.MAX_SAFE_INTEGER);
+      const beforeId = url.searchParams.get('before_id') ?? 'ffffffff-ffff-ffff-ffff-ffffffffffff';
+      const limit = Number(url.searchParams.get('limit') ?? '101');
+      const rows = Array.from({ length: 101 }, (_, index) => {
+        const number = String(index + 1).padStart(3, '0');
+        const keyId = `refresh-${number}`;
+        return {
+          ...credential(`Refresh target ${number}`, 'tenant-a', keyId),
+          status: clientCredentialStatuses.get(keyId) ?? 'active',
+          creation_source: 'manual',
+          created_at: 10_000 - index,
+        };
+      })
+        .filter(row => !search || row.alias.toLocaleLowerCase().includes(search))
+        .filter(row => !status || row.status === status)
+        .filter(row => !source || row.creation_source === source)
+        .filter(row => row.created_at < beforeCreatedAt || (row.created_at === beforeCreatedAt && row.key_id < beforeId));
+      const page = rows.slice(0, limit);
+      if (parameters.has('late-client-refresh') && document.documentElement.dataset.deferNextClientListRequest === 'true') {
+        document.documentElement.dataset.deferNextClientListRequest = 'false';
+        return new Promise<Response>(resolve => pendingClientListPages.push(() => resolve(json(page))));
+      }
+      return json(page);
     }
     if (url.pathname === '/internal/v1/keys') return json([
       // Match the API's descending (created_at, key_id) keyset order.
@@ -379,7 +458,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     if (scenario === 'client-lifecycle') {
       const source = url.searchParams.get('creation_source');
       const rows = [
-        { ...credential('Manual workspace', 'default', 'key-manual'), creation_source: 'manual' },
+        { ...credential(clientEditedAliases.get('key-manual') ?? 'Manual workspace', 'default', 'key-manual'), creation_source: 'manual' },
         { ...credential('API workspace', 'default', 'key-api'), creation_source: 'api' },
       ];
       return json(rows.filter(row => !deletedClientIds.has(row.key_id) && (!source || row.creation_source === source)));
@@ -428,7 +507,12 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 function Fixture() {
   const [tenant, setTenant] = useState(initialTenant);
   const { locale, setLocale } = useI18n();
-  if (scenario === 'client-form') return <main style={{ maxWidth: 960, margin: '0 auto', padding: 12 }}><button data-change-locale type="button" onClick={() => setLocale(locale === 'en' ? 'zh-CN' : 'en')}>Switch language</button><CredentialsPage token="mts_fixture" tenant={tenant} /></main>;
+  if (scenario === 'client-form') return <main style={{ maxWidth: 960, margin: '0 auto', padding: 12 }}>
+    <button data-change-locale type="button" onClick={() => setLocale(locale === 'en' ? 'zh-CN' : 'en')}>Switch language</button>
+    {parameters.has('switch-tenant') && <button type="button" onClick={() => setTenant((current) => current === 'tenant-a' ? 'tenant-b' : 'tenant-a')}>Switch tenant</button>}
+    {parameters.has('switch-tenant') && <span>Tenant {tenant}</span>}
+    <CredentialsPage token="mts_fixture" tenant={tenant} />
+  </main>;
   if (scenario === 'service-plaintext' || scenario === 'service-scope-aba' || scenario === 'service-copy' || scenario === 'service-edit') {
     return <>
       {scenario === 'service-scope-aba' && <button type="button" onClick={() => setTenant((current) => current === 'tenant-a' ? 'tenant-b' : 'tenant-a')}>Switch tenant</button>}
@@ -438,6 +522,8 @@ function Fixture() {
   }
   return <>
     {(scenario === 'scope-race' || scenario === 'scope-lock') && <button type="button" onClick={() => setTenant('tenant-b')}>Switch tenant</button>}
+    {scenario === 'client-copy' && parameters.has('scope-switch') && <button type="button" onClick={() => setTenant((current) => current === 'tenant-a' ? 'tenant-b' : 'tenant-a')}>Switch tenant</button>}
+    {scenario === 'client-copy' && parameters.has('scope-switch') && <span>Tenant {tenant}</span>}
     <CredentialsPage token="mts_fixture" tenant={tenant} />
   </>;
 }

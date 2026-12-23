@@ -1412,6 +1412,21 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   </section></>;
 }
 
+interface CredentialListQuery {
+  token: string;
+  tenant: string;
+  search: string;
+  status: string;
+  source: string;
+}
+
+interface CredentialListRequest {
+  identity: KeyListRequestIdentity;
+  controller: AbortController;
+  query: CredentialListQuery;
+  renderScopeGeneration: number;
+}
+
 function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema, policySchema }: { token: string; tenant: string; writeTenant?: string; createSchema?: Record<string, unknown>; policySchema?: Record<string, unknown> }) {
   const { locale, t } = useI18n();
   const { confirm, confirmationDialog } = useConfirmDialog([token, tenant, writeTenant]);
@@ -1423,10 +1438,12 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const [routes, setRoutes] = useState<ModelRouteView[]>([]);
   type CredentialEditor = 'edit' | 'grant' | 'limits';
   const [workspace, setWorkspace] = useState<{ kind: 'create' } | { kind: CredentialEditor; keyId: string }>();
+  const [editError, setEditError] = useState('');
+  const [listNotice, setListNotice] = useState('');
   const activeEditorRegion = useRef<HTMLDivElement>(null);
   const editorGeneration = useRef(0);
   const activateEditor = (kind: CredentialEditor, keyId?: string) => { editorGeneration.current += 1; setWorkspace(keyId ? { kind, keyId } : undefined); };
-  const closeWorkspace = () => { editorGeneration.current += 1; setWorkspace(undefined); };
+  const closeWorkspace = () => { editorGeneration.current += 1; setEditError(''); setWorkspace(undefined); };
   const editingEdit = workspace?.kind === 'edit' ? workspace.keyId : undefined;
   const [routingDraft, setRoutingDraft] = useState<CredentialRoutingView>();
   const routingBaseline = useRef<CredentialRoutingView | undefined>(undefined);
@@ -1468,10 +1485,13 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const scopeGeneration = useRef(0);
   const keyRequestGeneration = useRef(0);
   const routeRequestGeneration = useRef(0);
-  const keyRequest = useRef<{ identity: KeyListRequestIdentity; controller: AbortController } | undefined>(undefined);
+  const keyRequest = useRef<CredentialListRequest | undefined>(undefined);
   const routeRequest = useRef<{ generation: number; scopeGeneration: number; controller: AbortController } | undefined>(undefined);
   const secretRequest = useRef<AbortController | undefined>(undefined);
   const secretOperation = useRef<symbol | undefined>(undefined);
+  const loadedKeyPages = useRef(0);
+  const listQuery = useRef<CredentialListQuery>({ token, tenant, search, status: serverStatus, source: creationSource });
+  listQuery.current = { token, tenant, search, status: serverStatus, source: creationSource };
   const visibleSecret = secret?.scopeGeneration === renderScope.current.generation ? secret : undefined;
   const secretPriority = useRef<HTMLDivElement>(null);
   const credentialSuccess = useRef<HTMLDivElement>(null);
@@ -1511,17 +1531,26 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       </Combobox>
     </label>
   </AdvancedFormSection>;
-  const ownsKeyRequest = (request: { identity: KeyListRequestIdentity; controller: AbortController }) => ownsKeyListRequest(keyRequest.current?.identity, request.identity)
+  const sameListQuery = (left: CredentialListQuery, right: CredentialListQuery) => left.token === right.token
+    && left.tenant === right.tenant && left.search === right.search && left.status === right.status && left.source === right.source;
+  const ownsKeyRequest = (request: CredentialListRequest) => ownsKeyListRequest(keyRequest.current?.identity, request.identity)
     && scopeGeneration.current === request.identity.scopeGeneration
-    && scopeRef.current.token === token && scopeRef.current.tenant === tenant;
-  const startKeyRequest = (state: Extract<KeyListLoadState, 'initial-loading' | 'loading-more'>) => {
+    && renderScope.current.generation === request.renderScopeGeneration
+    && scopeRef.current.token === request.query.token && scopeRef.current.tenant === request.query.tenant
+    && sameListQuery(listQuery.current, request.query);
+  const startKeyRequest = (
+    state: Extract<KeyListLoadState, 'initial-loading' | 'loading-more'> | undefined,
+    query: CredentialListQuery = { ...listQuery.current },
+  ) => {
     keyRequest.current?.controller.abort();
-    const request = {
+    const request: CredentialListRequest = {
       identity: { generation: ++keyRequestGeneration.current, scopeGeneration: scopeGeneration.current },
       controller: new AbortController(),
+      query,
+      renderScopeGeneration: renderScope.current.generation,
     };
     keyRequest.current = request;
-    setKeyListState(state);
+    if (state) setKeyListState(state);
     return request;
   };
   const loadRoutes = async (loadToken: string, loadTenant: string, currentScopeGeneration: number) => {
@@ -1548,43 +1577,62 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       setRouteError(messageOf(reason, t('common.requestFailed'))); setRoutesLoading(false);
     }
   };
-  const load = async () => {
-    const loadToken = token; const loadTenant = tenant;
-    if (!loadToken) {
+  const load = async (preservePages = false) => {
+    const query = { ...listQuery.current };
+    if (!query.token) {
       keyRequest.current?.controller.abort(); keyRequest.current = undefined;
       routeRequest.current?.controller.abort(); routeRequest.current = undefined;
+      loadedKeyPages.current = 0;
       setValues([]); setRoutes([]); setNextCursor(undefined); setKeyListState('idle'); setKeyError(''); setRouteError(''); setRoutesLoading(false);
       return;
     }
-    const request = startKeyRequest('initial-loading');
-    setKeyError('');
+    const pagesToLoad = preservePages ? loadedKeyPages.current : 1;
+    if (pagesToLoad === 0) return;
+    const request = startKeyRequest(preservePages ? undefined : 'initial-loading', query);
+    if (!preservePages) setKeyError('');
+    let collected: KeyView[] = [];
+    let next: KeyListCursor | undefined;
+    let cursor: KeyListCursor | undefined;
+    let loadedPages = 0;
     try {
-      const keyRows = await apiRead<KeyView[]>(keyListPath(loadTenant, undefined, { search, status: serverStatus, source: creationSource }), loadToken, { signal: request.controller.signal });
-      if (!ownsKeyRequest(request) || request.controller.signal.aborted) return;
-      const page = applyKeyPage([], keyRows);
-      keyRequest.current = undefined;
-      if (!page.ok) {
-        setNextCursor(undefined); setKeyListState('failed'); setKeyError(t('credentials.paginationStalled'));
-        return;
+      for (let index = 0; index < pagesToLoad; index += 1) {
+        const keyRows = await apiRead<KeyView[]>(keyListPath(query.tenant, cursor, { search: query.search, status: query.status, source: query.source }), query.token, { signal: request.controller.signal });
+        if (!ownsKeyRequest(request) || request.controller.signal.aborted) return;
+        const page = applyKeyPage(collected, keyRows, cursor);
+        if (!page.ok) {
+          keyRequest.current = undefined;
+          if (!preservePages) { loadedKeyPages.current = 0; setNextCursor(undefined); setKeyListState('failed'); }
+          setKeyError(t('credentials.paginationStalled'));
+          return;
+        }
+        collected = page.values;
+        next = page.nextCursor;
+        cursor = next;
+        loadedPages += 1;
+        if (!cursor) break;
       }
-      setValues(page.values); setNextCursor(page.nextCursor); setKeyListState(page.nextCursor ? 'more' : 'complete');
+      keyRequest.current = undefined;
+      loadedKeyPages.current = loadedPages;
+      setValues(collected); setNextCursor(next); setKeyListState(next ? 'more' : 'complete'); setKeyError('');
     }
     catch (reason) {
       if (!ownsKeyRequest(request) || request.controller.signal.aborted) return;
       keyRequest.current = undefined;
-      setKeyListState('failed'); setKeyError(reason instanceof ApiError && reason.status === 403 ? `${t('credentials.listPermission')} ${messageOf(reason, t('credentials.listPermission'))}` : messageOf(reason, t('common.requestFailed')));
+      if (!preservePages) { loadedKeyPages.current = 0; setKeyListState('failed'); }
+      setKeyError(reason instanceof ApiError && reason.status === 403 ? `${t('credentials.listPermission')} ${messageOf(reason, t('credentials.listPermission'))}` : messageOf(reason, t('common.requestFailed')));
     }
   };
   useEffect(() => {
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
-    editLocks.current.clear(); setEditActions({}); routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
+    editLocks.current.clear(); setEditActions({}); loadedKeyPages.current = 0; editorGeneration.current += 1; routingBaseline.current = undefined; scopeGeneration.current += 1; setValues([]); setRoutes([]); setRoutingDraft(undefined);
     setAliasDrafts({}); setPolicyErrors({}); setLimitSnapshots({}); setGranting(undefined); setGrant({ amount: '', source: '' }); setBusy('');
-    setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setWriteDenied(''); setEditNotice('');
+    setPolicyDrafts({}); setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); setGroupFilter('all'); setSearch(''); setNextCursor(undefined); setKeyListState('initial-loading'); setKeyError(''); setRouteError(''); setSecret(undefined); setMessage(''); setError(''); setEditError(''); setListNotice(''); setWriteDenied(''); setEditNotice('');
     void loadRoutes(token, tenant, scopeGeneration.current);
     setCreationSource('all');
     return () => { keyRequest.current?.controller.abort(); routeRequest.current?.controller.abort(); secretRequest.current?.abort(); };
   }, [token, tenant, writeTenant]);
   useEffect(() => {
+    loadedKeyPages.current = 0;
     setValues([]); setNextCursor(undefined); setKeyListState('initial-loading');
     setSelectedKeys([]);
     keyRequest.current?.controller.abort();
@@ -1594,11 +1642,11 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   useEffect(() => { setSelectedKeys([]); }, [groupFilter]);
   const loadMore = async () => {
     if (!canLoadMoreKeys(keyListState, Boolean(nextCursor), Boolean(keyRequest.current)) || !nextCursor || !token) return;
-    const loadToken = token; const loadTenant = tenant; const cursor = nextCursor;
+    const cursor = nextCursor;
     const request = startKeyRequest('loading-more');
     setKeyError('');
     try {
-      const keyRows = await apiRead<KeyView[]>(keyListPath(loadTenant, cursor, { search, status: serverStatus, source: creationSource }), loadToken, { signal: request.controller.signal });
+      const keyRows = await apiRead<KeyView[]>(keyListPath(request.query.tenant, cursor, { search: request.query.search, status: request.query.status, source: request.query.source }), request.query.token, { signal: request.controller.signal });
       if (!ownsKeyRequest(request) || request.controller.signal.aborted) return;
       const page = applyKeyPage(values, keyRows, cursor);
       keyRequest.current = undefined;
@@ -1606,6 +1654,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         setNextCursor(undefined); setKeyListState('failed'); setKeyError(t('credentials.paginationStalled'));
         return;
       }
+      loadedKeyPages.current += 1;
       setValues(page.values); setNextCursor(page.nextCursor); setKeyListState(page.nextCursor ? 'more' : 'complete');
     } catch (reason) {
       if (!ownsKeyRequest(request) || request.controller.signal.aborted) return;
@@ -1636,17 +1685,18 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   };
   const canManage = (value: KeyView) => canWrite && value.tenant_external_id === writeTenant;
   const deleteKeys = async (keyIds: string[]) => {
-    if (!canWrite || deleteLock.current || !keyIds.length || keyIds.length > 100 || keyIds.some(id => !values.some(value => value.key_id === id && canManage(value)))) return;
+    const deletableKeyIds = keyIds.filter(id => !editLocks.current.has(id));
+    if (!canWrite || deleteLock.current || !deletableKeyIds.length || deletableKeyIds.length > 100 || deletableKeyIds.some(id => !values.some(value => value.key_id === id && canManage(value)))) return;
     const operationScope = renderScope.current.generation;
     const current = () => renderScope.current.generation === operationScope;
     deleteLock.current = true;
     try {
-      if (!await confirm(t('credentials.deleteConfirmation', { count: formatNumber(keyIds.length, locale), tenant: writeTenant === 'default' ? t('operator.defaultTenant') : writeTenant })) || !current()) return;
+      if (!await confirm(t('credentials.deleteConfirmation', { count: formatNumber(deletableKeyIds.length, locale), tenant: writeTenant === 'default' ? t('operator.defaultTenant') : writeTenant })) || !current()) return;
       setBusy('delete-credentials'); setError(''); setMessage('');
-      const result = await api<{ deleted_key_ids: string[] }>('/internal/v1/keys/delete', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: writeTenant, key_ids: keyIds }) });
+      const result = await api<{ deleted_key_ids: string[] }>('/internal/v1/keys/delete', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: writeTenant, key_ids: deletableKeyIds }) });
       if (!current()) return;
       setSelectedKeys([]); closeWorkspace();
-      await load();
+      await load(true);
       if (current()) setMessage(t('credentials.deleted', { count: formatNumber(result.deleted_key_ids.length, locale) }));
     } catch (reason) {
       if (current()) setError(writeMutationFailure(reason));
@@ -1692,7 +1742,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       const result = await api<{ key: string }>(`/internal/v1/keys/${value.key_id}/rotate`, operationToken, { ...secretResponseRequestPolicy, method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, signal: controller.signal });
       if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
       showSecret({ value: result.key, kind: 'issued', alias: value.alias, displayId: crypto.randomUUID() });
-      setMessage(t('credentials.rotated', { alias: value.alias })); await load();
+      setMessage(t('credentials.rotated', { alias: value.alias })); await load(true);
     } catch (reason) {
       if (!controller.signal.aborted && ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) setError(writeMutationFailure(reason));
     } finally {
@@ -1735,7 +1785,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const routeGroupOptions = routeGroups.groups;
   const openCredentialEditor = async (value: KeyView) => {
     if (editLocks.current.has(value.key_id)) return;
-    setError(''); setMessage(''); setEditNotice('');
+    setError(''); setEditError(''); setMessage(''); setEditNotice(''); setListNotice('');
     activateEditor('edit', value.key_id);
     setRoutingDraft(undefined); routingBaseline.current = undefined; setPolicyErrors({});
     setAliasDrafts(drafts => drafts[value.key_id] === undefined ? { ...drafts, [value.key_id]: value.alias } : drafts);
@@ -1746,13 +1796,13 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       if (scopeRef.current.token !== operationToken || scopeRef.current.tenant !== operationTenant || editorGeneration.current !== generation) return;
       routingBaseline.current = routing;
       setRoutingDraft(routing);
-    } catch (reason) { if (scopeRef.current.token === operationToken && scopeRef.current.tenant === operationTenant && editorGeneration.current === generation) setError(messageOf(reason, t('common.requestFailed'))); }
+    } catch (reason) { if (scopeRef.current.token === operationToken && scopeRef.current.tenant === operationTenant && editorGeneration.current === generation) setEditError(messageOf(reason, t('common.requestFailed'))); }
   };
   const editSectionLabel = (section: CredentialEditSection) => section === 'alias' ? t('credentials.editSectionAlias') : section === 'policy' ? t('credentials.editSectionPolicy') : t('credentials.editSectionRouting');
   const saveCredentialEdit = async (value: KeyView) => {
     if (editLocks.current.has(value.key_id) || !canManage(value)) return;
     const alias = aliasDrafts[value.key_id] ?? value.alias;
-    if (!credentialAliasReady(alias)) { setError(t('credentials.editAliasRequired')); return; }
+    if (!credentialAliasReady(alias)) { setEditError(t('credentials.editAliasRequired')); return; }
     const policy = policyDrafts[value.key_id] ?? value.policy;
     const generation = editorGeneration.current;
     const operationToken = token; const operationTenant = tenant; const operationWriteTenant = writeTenant;
@@ -1769,49 +1819,53 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       const validation = validator.validateFormData(policy, policyFormSchema as RJSFSchema);
       if (validation.errors.length > 0) {
         setPolicyErrors({ [value.key_id]: validation.errorSchema ?? {} });
-        setError(t('credentials.editCheckFields'));
+        setEditError(t('credentials.editCheckFields'));
         return;
       }
     }
     if (operations.length === 0) { setEditNotice(t('credentials.editNoChanges')); return; }
     const operation = Symbol('credential-edit-save');
     editLocks.current.set(value.key_id, operation);
+    setSelectedKeys(current => current.filter(id => id !== value.key_id));
     setEditActions(currentActions => ({ ...currentActions, [value.key_id]: operations[0].section }));
-    setError(''); setMessage(''); setEditNotice('');
+    setEditError(''); setMessage(''); setEditNotice(''); setListNotice('');
     let failedSection: CredentialEditSection = operations[0].section;
     let wrote = false;
     try {
       for (const edit of operations) {
-        if (!current()) return;
+        if (!sameScope()) return;
         failedSection = edit.section;
         setEditActions(currentActions => ({ ...currentActions, [value.key_id]: edit.section }));
         await api(`/internal/v1/keys/${value.key_id}/${edit.suffix}`, operationToken, { method: edit.method, body: JSON.stringify(edit.body) });
         wrote = true;
-        if (!current()) {
-          if (sameScope()) await load();
-          return;
-        }
       }
-      setPolicyDrafts(drafts => {
-        const { [value.key_id]: _savedDraft, ...remaining } = drafts;
-        return remaining;
-      });
-      setAliasDrafts(drafts => {
-        const { [value.key_id]: _savedDraft, ...remaining } = drafts;
-        return remaining;
-      });
-      setMessage(t('credentials.editSaved', { alias: alias.trim() }));
-      closeWorkspace();
-      await load();
+      if (!sameScope()) return;
+      if (current()) {
+        setPolicyDrafts(drafts => {
+          const { [value.key_id]: _savedDraft, ...remaining } = drafts;
+          return remaining;
+        });
+        setAliasDrafts(drafts => {
+          const { [value.key_id]: _savedDraft, ...remaining } = drafts;
+          return remaining;
+        });
+        setMessage(t('credentials.editSaved', { alias: alias.trim() }));
+        closeWorkspace();
+      }
+      await load(true);
     } catch (reason) {
       if (!sameScope()) return;
+      const reasonText = reason instanceof ApiError && reason.status === 409 ? formJourneyCopy(locale).concurrentDraftPreserved : writeMutationFailure(reason);
+      const failure = `${t(wrote ? 'credentials.editPartialFailed' : 'credentials.editSectionFailed', { section: editSectionLabel(failedSection) })} ${reasonText}`;
       if (!current()) {
-        if (wrote) await load();
+        if (wrote) {
+          setListNotice(failure);
+          await load(true);
+        }
         return;
       }
-      const reasonText = reason instanceof ApiError && reason.status === 409 ? formJourneyCopy(locale).concurrentDraftPreserved : writeMutationFailure(reason);
-      setError(`${t('credentials.editSectionFailed', { section: editSectionLabel(failedSection) })} ${reasonText}`);
-      await load();
+      setEditError(failure);
+      if (wrote) await load(true);
     } finally {
       if (editLocks.current.get(value.key_id) === operation) {
         editLocks.current.delete(value.key_id);
@@ -1823,12 +1877,25 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     }
   };
   const activeCredential = workspace && workspace.kind !== 'create' ? values.find(value => value.key_id === workspace.keyId) : undefined;
+  const editorOperationToken = token;
+  const editorOperationTenant = tenant;
+  const editorOperationWriteTenant = writeTenant;
+  const editorOperationScope = renderScope.current.generation;
+  const editorOperationGeneration = editorGeneration.current;
+  const journeyError = workspace?.kind === 'edit' ? editError : error;
+  const selectedDeletableKeys = selectedKeys.filter(id => !editActions[id] && !editLocks.current.has(id));
   const credentialEditor = (value: KeyView) => <div ref={activeEditorRegion} className="credential-active-editor">
           {editingEdit === value.key_id && <div className="inline-editor form-panel credential-edit-panel"><h3>{t('credentials.editTitle', { alias: value.alias })}</h3>
             <Field label={t('schema.Credential alias')} required validationState={credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias) ? 'none' : 'error'} validationMessage={credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias) ? undefined : t('credentials.editAliasRequired')}>
               <Input value={aliasDrafts[value.key_id] ?? value.alias} maxLength={200} onChange={(event) => setAliasDrafts(drafts => ({ ...drafts, [value.key_id]: event.target.value }))} />
             </Field>
-            <ClientCredentialValueEditor key={`${token}\0${tenant}\0${value.key_id}\0${value.credential_generation}`} value={value} token={token} tenant={writeTenant ?? ''} disabled={!canManage(value) || Boolean(busy) || Boolean(editActions[value.key_id])} onSaved={async () => { setMessage(t('credentials.valueSaved')); await load(); }} />
+            <ClientCredentialValueEditor key={`${token}\0${tenant}\0${value.key_id}\0${value.credential_generation}`} value={value} token={token} tenant={writeTenant ?? ''} disabled={!canManage(value) || Boolean(busy) || Boolean(editActions[value.key_id])} onSaved={async () => {
+              if (renderScope.current.generation !== editorOperationScope || scopeRef.current.token !== editorOperationToken
+                || scopeRef.current.tenant !== editorOperationTenant || scopeRef.current.writeTenant !== editorOperationWriteTenant
+                || editorGeneration.current !== editorOperationGeneration) return;
+              setMessage(t('credentials.valueSaved'));
+              await load(true);
+            }} />
             {policyFormSchema && <section className="credential-edit-section" aria-label={t('credentials.editPolicy')}><h4>{t('credentials.editPolicy')}</h4><CredentialPolicySummary policy={value.policy} currency={value.currency} /><Form key={value.key_id} schema={localizeSchema(policyFormSchema as RJSFSchema, locale)} formData={policyDrafts[value.key_id] ?? value.policy} onChange={({ formData }) => { setPolicyDrafts(current => ({ ...current, [value.key_id]: formData })); setPolicyErrors(current => { const { [value.key_id]: _cleared, ...remaining } = current; return remaining; }); }} uiSchema={credentialPolicyUiSchema} fields={credentialFormFields} validator={validator} templates={credentialFormTemplates} widgets={fluentFormWidgets} extraErrors={policyErrors[value.key_id]}><></></Form></section>}
             <section className="credential-edit-section routing-editor" aria-label={t('credentials.routing')}><h4>{t('credentials.routing')}</h4><p className="muted">{t('credentials.routingHint')}</p>
               {routingDraft ? <>
@@ -1837,18 +1904,18 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
               </> : <LoadingState label={t('common.loading')} variant="detail" />}
             </section>
             {editNotice && <p className="muted" role="status">{editNotice}</p>}
-            <div className="journey-actions"><Button appearance="primary" type="button" disabled={!canWrite || Boolean(editActions[value.key_id]) || !credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias)} onClick={() => void saveCredentialEdit(value)}>{editActions[value.key_id] ? t('common.loading') : t('common.save')}</Button></div>
+            <div className="journey-actions"><Button appearance="primary" type="button" disabled={!canWrite || Boolean(editActions[value.key_id]) || !credentialAliasReady(aliasDrafts[value.key_id] ?? value.alias)} onClick={() => void saveCredentialEdit(value)}>{t('common.save')}</Button></div>
           </div>}
           {workspace?.kind === 'limits' && (limitSnapshots[value.key_id] ? <LimitSnapshot value={limitSnapshots[value.key_id]} enforcementMode={value.policy.enforcement_mode} /> : <><LoadingProgress active label={t('common.loading')} level="page" /><LoadingState label={t('common.loading')} variant="detail" /></>)}
-          {granting === value.key_id && value.account_id && <div className="inline-editor form-panel"><h3>{t('credentials.grantFor', { alias: value.alias })}</h3><Field label={<>{t('credentials.grantAmount')} ({value.currency})</>}><Input inputMode="decimal" value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></Field><Field label={t('credentials.grantSource')}><Input value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></Field><Button appearance="primary" type="button" disabled={!canWrite || Boolean(busy) || !isPositiveDecimal(grant.amount) || !grant.source.trim()} onClick={async () => { const amount = grant.amount.trim(); const source = grant.source.trim(); if (!await confirm(`${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`)) return; setBusy(`grant-${value.key_id}`); try { await api(`/internal/v1/accounts/${value.account_id}/grants`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ amount, source }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setGranting(undefined); setGrant({ amount: '', source: '' }); setMessage(t('credentials.granted')); await load(); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(messageOf(reason, t('common.requestFailed'))); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setBusy(''); } }}>{t('credentials.confirmGrant')}</Button></div>}
+          {granting === value.key_id && value.account_id && <div className="inline-editor form-panel"><h3>{t('credentials.grantFor', { alias: value.alias })}</h3><Field label={<>{t('credentials.grantAmount')} ({value.currency})</>}><Input inputMode="decimal" value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></Field><Field label={t('credentials.grantSource')}><Input value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></Field><Button appearance="primary" type="button" disabled={!canWrite || Boolean(busy) || !isPositiveDecimal(grant.amount) || !grant.source.trim()} onClick={async () => { const amount = grant.amount.trim(); const source = grant.source.trim(); if (!await confirm(`${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`)) return; setBusy(`grant-${value.key_id}`); try { await api(`/internal/v1/accounts/${value.account_id}/grants`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ amount, source }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setGranting(undefined); setGrant({ amount: '', source: '' }); setMessage(t('credentials.granted')); await load(true); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(messageOf(reason, t('common.requestFailed'))); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setBusy(''); } }}>{t('credentials.confirmGrant')}</Button></div>}
   </div>;
   return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} />{visibleSecret && <div ref={secretPriority} tabIndex={-1} className="credential-secret-priority">{visibleSecret.kind === 'issued' ? <IssuedCredential key={visibleSecret.displayId} value={visibleSecret.value} filename="client-credential.txt" onDismiss={dismissSecret} message={t('credentials.issued')} /> : <RevealedCredential key={visibleSecret.displayId} value={visibleSecret.value} message={t('credentials.copyReady', { alias: visibleSecret.alias ?? '' })} onDismiss={dismissSecret} onCopied={() => setMessage(t('credentials.copySuccess', { alias: visibleSecret.alias ?? '' }))} />}</div>}<section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('credentials.title')}</h2><p className="muted">{t('credentials.description')}</p></div><label>{t('request.status')}<Select aria-label={t('request.status')} value={serverStatus} onChange={event => setServerStatus(event.target.value)}><option value="active">{enumLabel(t, 'status', 'active')}</option><option value="all">{t('common.all')}</option><option value="suspended">{enumLabel(t, 'status', 'suspended')}</option><option value="revoked">{enumLabel(t, 'status', 'revoked')}</option></Select></label></div>
       <div className="credential-list-controls"><Field label={t('credentials.search')}><Input type="search" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('credentials.searchPlaceholder')} /></Field>{writeTenant && <Field label={t('credentials.groupFilter')}><Select value={groupFilter} onChange={(event) => setGroupFilter(event.target.value)}><option value="all">{t('common.all')}</option><option value="unassigned">{t('credentials.ungrouped')}</option>{credentialGroups.groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</Select></Field>}<Field label={t('credentials.source')}><Select value={creationSource} onChange={event => setCreationSource(event.target.value)}><option value="manual">{t('credentials.sourceManual')}</option><option value="api">{t('credentials.sourceApi')}</option><option value="unknown">{t('credentials.sourceUnknown')}</option><option value="all">{t('common.all')}</option></Select></Field></div>
-      {canWrite && <div className="row-actions"><Button appearance="subtle" disabled={Boolean(busy) || Boolean(visibleSecret) || !filteredValues.length} onClick={() => setSelectedKeys(filteredValues.filter(canManage).slice(-100).map(value => value.key_id))}>{t('credentials.selectPage')}</Button><Button appearance="subtle" disabled={Boolean(busy) || !selectedKeys.length} onClick={() => setSelectedKeys([])}>{t('credentials.clearSelection')}</Button><Button appearance="secondary" disabled={Boolean(busy) || Boolean(visibleSecret) || !selectedKeys.length} onClick={() => void deleteKeys(selectedKeys)}>{t(busy === 'delete-credentials' ? 'credentials.deleting' : 'credentials.deleteSelected', { count: formatNumber(selectedKeys.length, locale) })}</Button><span className="muted">{t('credentials.selectionHint')}</span></div>}
+      {canWrite && <div className="row-actions"><Button appearance="subtle" disabled={Boolean(busy) || Boolean(visibleSecret) || !filteredValues.some(value => canManage(value) && !editActions[value.key_id])} onClick={() => setSelectedKeys(filteredValues.filter(value => canManage(value) && !editActions[value.key_id]).slice(-100).map(value => value.key_id))}>{t('credentials.selectPage')}</Button><Button appearance="subtle" disabled={Boolean(busy) || !selectedKeys.length} onClick={() => setSelectedKeys([])}>{t('credentials.clearSelection')}</Button><Button appearance="secondary" disabled={Boolean(busy) || Boolean(visibleSecret) || !selectedDeletableKeys.length} onClick={() => void deleteKeys(selectedDeletableKeys)}>{t(busy === 'delete-credentials' ? 'credentials.deleting' : 'credentials.deleteSelected', { count: formatNumber(selectedDeletableKeys.length, locale) })}</Button><span className="muted">{t('credentials.selectionHint')}</span></div>}
       <LoadingProgress active={loadingKeys} label={t('credentials.loadingList')} level="page" />
       <div className="credential-list-summary" role={listPresentation === 'loading' ? undefined : 'status'}>{listPresentation === 'loading' ? <LoadingState label={t('credentials.loadingList')} variant="inline" /> : listPresentation === 'loading-more' ? t('credentials.loadingMore', { count: formatNumber(values.length, locale) }) : listPresentation === 'failed' ? t('credentials.loadFailed', { count: formatNumber(values.length, locale) }) : listPresentation === 'filtered' ? t('credentials.filteredLoaded', { shown: formatNumber(filteredValues.length, locale), loaded: formatNumber(values.length, locale) }) : listPresentation === 'more' ? t('credentials.loadedMore', { count: formatNumber(values.length, locale) }) : t('credentials.loadedComplete', { count: formatNumber(values.length, locale) })}</div>
-      {keyError && <Notice>{keyError}</Notice>}{routeError && <Notice>{routeError}</Notice>}{error && <Notice>{error}</Notice>}{credentialGroups.error && <Notice>{credentialGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{message && !workspace && <div ref={credentialSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
+      {keyError && <Notice>{keyError}</Notice>}{routeError && <Notice>{routeError}</Notice>}{error && <Notice>{error}</Notice>}{listNotice && <Notice>{listNotice}</Notice>}{credentialGroups.error && <Notice>{credentialGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{message && !workspace && <div ref={credentialSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
       <div className="account-list credential-compact-list">{filteredValues.length === 0 && (loadingKeys ? <LoadingState label={t('credentials.loadingList')} variant="list" /> : keyListState === 'failed' ? <div className="empty">{t('credentials.loadFailed', { count: formatNumber(values.length, locale) })}</div> : <ResourceListStatusEmpty totalCount={values.length} normalLabel={t('status.active')} empty={values.length === 0 ? t('credentials.empty') : t('credentials.noFilterResults')} />)}{filteredValues.map((value) => {
         const memberships = credentialGroups.groups.filter((group) => group.member_ids.includes(value.key_id));
         const budget = credentialBudgetPresentation(value, locale, t);
@@ -1866,19 +1933,19 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
             { id: 'limits', label: t('credentials.viewLimits'), disabled: !canReadLimits, onSelect: async () => {
               activateEditor('limits', value.key_id); const generation = editorGeneration.current;
               try { const snapshot = await api<KeyLimitSnapshot>(`/internal/v1/keys/${value.key_id}/limits`, token); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || editorGeneration.current !== generation) return; setLimitSnapshots(current => ({ ...current, [value.key_id]: snapshot })); }
-              catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && editorGeneration.current === generation) setError(messageOf(reason, t('common.requestFailed'))); }
+              catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && editorGeneration.current === generation) setEditError(messageOf(reason, t('common.requestFailed'))); }
             } },
             { id: 'rotate', label: t('credentials.rotate'), disabled: !canWrite || Boolean(editActions[value.key_id]) || (value.status ?? 'active') !== 'active', description: value.status === 'revoked' ? t('credentials.copyRevoked') : value.status === 'suspended' ? t('credentials.rotateSuspended') : undefined, onSelect: () => rotateCredential(value) },
             { id: 'grant', label: t('credentials.grant'), disabled: !canWrite || Boolean(editActions[value.key_id]) || !value.account_id || value.status === 'revoked', description: !value.account_id ? t('credentials.accountMissing') : undefined, onSelect: () => setGranting(value.key_id) },
             ...(value.status === 'revoked' ? [] : [{ id: 'status', label: value.status === 'active' ? t('credentials.suspend') : t('credentials.resume'), disabled: !canWrite || Boolean(editActions[value.key_id]), onSelect: async () => {
               const nextStatus = value.status === 'active' ? 'suspended' : 'active';
-              try { await api(`/internal/v1/keys/${value.key_id}/status`, token, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setMessage(t(nextStatus === 'active' ? 'credentials.resumed' : 'credentials.suspended', { alias: value.alias })); await load(); }
+              try { await api(`/internal/v1/keys/${value.key_id}/status`, token, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setMessage(t(nextStatus === 'active' ? 'credentials.resumed' : 'credentials.suspended', { alias: value.alias })); await load(true); }
               catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(writeMutationFailure(reason)); }
             } }]),
           ]} /></div>
         </div>})}</div>{keyListState === 'failed' ? <div className="load-more"><button type="button" className="secondary" onClick={() => void load()}>{t('credentials.retryLoad')}</button></div> : nextCursor && (keyListState === 'more' || keyListState === 'loading-more') && <div className="load-more"><button type="button" className="secondary" disabled={!canLoadMore} onClick={() => void loadMore()}>{loadingKeys ? t('common.loading') : t('credentials.loadMore')}</button></div>}</article>
-    <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => { editorGeneration.current += 1; setWorkspace(open ? { kind: 'create' } : undefined); }}>
-      {(error || routeError || routeGroups.error) && <Notice>{error || routeError || routeGroups.error}</Notice>}
+    <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => { if (open) { editorGeneration.current += 1; setWorkspace({ kind: 'create' }); } else { closeWorkspace(); setEditNotice(''); } }}>
+      {(journeyError || routeError || routeGroups.error) && <Notice>{journeyError || routeError || routeGroups.error}</Notice>}
       {message && workspace && <div className="notice success" role="status">{message}</div>}
       {activeCredential && credentialEditor(activeCredential)}
       <div hidden={workspace?.kind !== 'create'}>
@@ -1895,7 +1962,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
           const created = await api<{ key: string; key_id: string }>('/internal/v1/keys', operationToken, { ...secretResponseRequestPolicy, method: 'POST', body: JSON.stringify({ ...formData, tenant_external_id: operationWriteTenant, principal_external_id: credentialCreatePrincipal(formData?.alias, createPrincipalOverride), creation_source: 'manual', route_ids: newRouteIds, route_group_ids: newRouteGroupIds }), signal: controller.signal });
           if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
           setCreateCredentialDraft(undefined); setCreatePrincipalOverride(''); setNewRouteIds([]); setNewRouteGroupIds([]); showSecret({ value: created.key, kind: 'issued', displayId: crypto.randomUUID() });
-          setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes')); await load();
+          setMessage(t(newRouteIds.length || newRouteGroupIds.length ? 'credentials.created' : 'credentials.createdNoRoutes')); await load(true);
         } catch (reason) {
           if (!controller.signal.aborted && ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) setError(writeMutationFailure(reason));
         } finally {
@@ -1946,6 +2013,7 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
   const editGeneration = useRef(0);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [editError, setEditError] = useState('');
   const [createName, setCreateName] = useState('');
   const [createScopes, setCreateScopes] = useState<string[]>([]);
   const [createAttempted, setCreateAttempted] = useState(false);
@@ -1972,27 +2040,27 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
     && scopeRef.current.token === operationToken
     && scopeRef.current.tenant === operationTenant
     && scopeRef.current.writeTenant === operationWriteTenant;
-  const load = async (preserveError = false) => {
+  const load = async () => {
     listRequest.current?.abort();
     const controller = new AbortController();
     listRequest.current = controller;
     const sequence = ++loadSequence.current;
-    const loadToken = token; const loadTenant = tenant;
+    const loadToken = scopeRef.current.token; const loadTenant = scopeRef.current.tenant;
     if (!loadToken) { setValues([]); return; }
     try {
       const all = await loadAllControlPages('/internal/v1/service-tokens', controller.signal,
         (path, signal) => api<ServiceTokenView[]>(path, loadToken, { signal }), t('common.requestFailed'));
       if (controller.signal.aborted || sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
-      setValues(loadTenant ? all.filter((value) => !value.tenant_external_id || value.tenant_external_id === loadTenant) : all); if (!preserveError) setError(''); setListDenied('');
+      setValues(loadTenant ? all.filter((value) => !value.tenant_external_id || value.tenant_external_id === loadTenant) : all); setError(''); setListDenied('');
     } catch (reason) {
       if (controller.signal.aborted || sequence !== loadSequence.current || scopeRef.current.token !== loadToken || scopeRef.current.tenant !== loadTenant) return;
       if (reason instanceof ApiError && reason.status === 403) { setValues([]); setListDenied(`${t('services.listPermission')} ${messageOf(reason, '')}`.trim()); return; }
-      if (!preserveError) setError(messageOf(reason, t('common.requestFailed')));
+      setError(messageOf(reason, t('common.requestFailed')));
     }
   };
   useEffect(() => {
     secretRequest.current?.abort(); secretRequest.current = undefined; secretOperation.current = undefined; secretRef.current = undefined;
-    loadSequence.current += 1; editLocks.current.clear(); setEditActions({}); editGeneration.current += 1; setValues([]); setSecret(undefined); setBusy(''); setMessage(''); setError('');
+    loadSequence.current += 1; editLocks.current.clear(); setEditActions({}); editGeneration.current += 1; setValues([]); setSecret(undefined); setBusy(''); setMessage(''); setError(''); setEditError('');
     setCreateName(''); setCreateScopes([]); setCreateAttempted(false); setCreateOpen(false); setEditing(undefined); setEditNotice(''); setWriteDenied(''); setListDenied(''); void load();
     return () => { listRequest.current?.abort(); secretRequest.current?.abort(); };
   }, [token, tenant, writeTenant]);
@@ -2106,18 +2174,18 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
   const openServiceEditor = (value: ServiceTokenView) => {
     if (!canManage(value) || value.status === 'revoked' || editLocks.current.has(value.service_id)) return;
     editGeneration.current += 1;
-    setError(''); setMessage(''); setEditNotice('');
+    setError(''); setEditError(''); setMessage(''); setEditNotice('');
     setEditing(value); setEditName(value.name); setEditScopes([...value.scopes]); setEditTenant(value.tenant_external_id ?? ''); setEditAttempted(false);
   };
   const closeServiceEditor = () => {
     editGeneration.current += 1;
-    setEditing(undefined); setError(''); setMessage(''); setEditNotice('');
+    setEditing(undefined); setEditError(''); setMessage(''); setEditNotice('');
   };
   const saveServiceEdit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const target = editing;
     if (!target || editLocks.current.has(target.service_id) || visibleSecret) return;
-    setError(''); setMessage(''); setEditNotice('');
+    setError(''); setEditError(''); setMessage(''); setEditNotice('');
     setEditAttempted(true);
     const plan = serviceCredentialUpdatePlan(target, { name: editName, scopes: editScopes, tenant: editTenant });
     if (plan.status === 'invalid') return;
@@ -2133,15 +2201,16 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
       const updated = await api<ServiceTokenView>(`/internal/v1/service-tokens/${encodeURIComponent(target.service_id)}`, operationToken, { method: 'PATCH', body: JSON.stringify(plan.payload) });
       if (!sameScope()) return;
       if (updated.service_id !== target.service_id) throw new Error(t('common.requestFailed'));
-      setWriteDenied('');
       const stillEditing = ownsEditor();
       if (stillEditing) {
+        setWriteDenied('');
         editGeneration.current += 1;
+        setEditError('');
         setEditing(undefined); setMessage(t('services.updated', { name: updated.name }));
       }
-      await load(!stillEditing);
+      await load();
     } catch (reason) {
-      if (ownsEditor()) setError(mutationFailure(reason));
+      if (ownsEditor()) setEditError(mutationFailure(reason));
     } finally {
       if (editLocks.current.get(target.service_id) === operation) {
         editLocks.current.delete(target.service_id);
@@ -2183,7 +2252,7 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
     })}</div></article>
     {editing ? <CreateJourney className="service-credential-edit-workspace" title={`${t('services.editTitle')} · ${editing.name}`} description={t('services.description')} open showTrigger={false} closeLabel={t('common.back')} closePlacement="start" onOpenChange={(open) => { if (!open) closeServiceEditor(); }}>
       <form className="service-credential-create" noValidate onSubmit={(event) => void saveServiceEdit(event)}>
-      {error && <Notice>{error}</Notice>}
+      {editError && <Notice>{editError}</Notice>}
       <Field label={zh ? '名称' : 'Name'} required validationState={editAttempted && (!editName.trim() || new TextEncoder().encode(editName.trim()).length > 120) ? 'error' : 'none'} validationMessage={editAttempted && !editName.trim() ? (zh ? '请输入服务凭据名称。' : 'Enter a service credential name.') : editAttempted && new TextEncoder().encode(editName.trim()).length > 120 ? (zh ? '名称不能超过 120 个 UTF-8 字节。' : 'Name must be 120 UTF-8 bytes or fewer.') : undefined}>
         <Input value={editName} onChange={(event) => setEditName(event.target.value)} />
       </Field>

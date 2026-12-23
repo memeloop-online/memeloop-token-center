@@ -173,6 +173,31 @@ test('a pending service edit can return and a late result cannot close another e
   await page.locator('.credential-compact-row', { hasText: '待保存的服务身份' }).getByRole('button', { name: '编辑', exact: true }).waitFor();
 });
 
+test('a late service edit refresh failure stays on the list and preserves a replacement draft', { timeout: 60_000 }, async (context) => {
+  const page = await editFixturePage(context, 'scenario=service-edit&second-service&late-edit&fail-service-refresh');
+  if (!page) return;
+  const firstRow = page.locator('.credential-compact-row', { hasText: 'Existing service credential' });
+  await firstRow.getByRole('button', { name: '编辑', exact: true }).click();
+  const firstForm = page.locator('.service-credential-edit-workspace form.service-credential-create');
+  await firstForm.getByRole('textbox', { name: '名称', exact: true }).fill('待保存后刷新失败的服务身份');
+  await firstForm.getByRole('button', { name: '保存修改', exact: true }).click();
+  await page.waitForFunction(() => window.credentialFixture.requests.filter((request) => request.method === 'PATCH').length === 1);
+  await page.locator('.service-credential-edit-workspace > .journey-heading').getByRole('button', { name: '返回', exact: true }).click();
+
+  const secondRow = page.locator('.credential-compact-row', { hasText: 'Other service credential' });
+  await secondRow.getByRole('button', { name: '编辑', exact: true }).click();
+  const secondForm = page.locator('.service-credential-edit-workspace form.service-credential-create');
+  const replacementName = secondForm.getByRole('textbox', { name: '名称', exact: true });
+  await replacementName.fill('保留的新编辑草稿');
+  await page.evaluate(() => window.credentialFixture.releaseServiceEdit(200));
+
+  await page.getByText('fixture service refresh failed', { exact: false }).waitFor();
+  assert.equal(await secondForm.isVisible(), true, 'the late save and its failed list refresh cannot close the replacement editor');
+  assert.equal(await replacementName.inputValue(), '保留的新编辑草稿', 'the failed refresh cannot replace the replacement draft');
+  assert.equal(await secondForm.getByText('fixture service refresh failed', { exact: false }).count(), 0, 'the list refresh error does not become an error in the replacement editor');
+  assert.equal(await page.getByText('已更新 待保存后刷新失败的服务身份。', { exact: true }).count(), 0, 'a returned editor does not publish completion into the replacement workspace');
+});
+
 test('a late service edit failure preserves a new create draft and one-time plaintext', { timeout: 60_000 }, async (context) => {
   const page = await editFixturePage(context, 'scenario=service-edit&late-edit');
   if (!page) return;
@@ -240,9 +265,10 @@ test('a real 403 retires service credential write affordances with the capabilit
   await form.getByRole('button', { name: '保存修改', exact: true }).click();
   await page.getByRole('alert').getByText('当前凭据没有服务凭据写入权限', { exact: false }).waitFor();
   await page.getByRole('alert').getByText('fixture global service_tokens:write required', { exact: false }).waitFor();
+  assert.equal(await form.getByRole('button', { name: '保存修改', exact: true }).isEnabled(), false, 'the open editor stops offering the denied save');
+  await page.locator('.service-credential-edit-workspace > .journey-heading').getByRole('button', { name: '返回', exact: true }).click();
   assert.equal(await row.getByRole('button', { name: '编辑', exact: true }).isEnabled(), false, 'the observed 403 disables further edit affordances');
   assert.equal(await row.getByRole('button', { name: '轮换服务凭据', exact: true }).isEnabled(), false, 'the observed 403 disables other write affordances');
-  assert.equal(await form.getByRole('button', { name: '保存修改', exact: true }).isEnabled(), false, 'the open editor stops offering the denied save');
   assert.equal(await page.evaluate(() => window.credentialFixture.requests.filter((request) => request.method === 'PATCH').length), 1, 'the denial was one real attempt, not a loop');
 });
 
