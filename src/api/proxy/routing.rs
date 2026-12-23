@@ -685,19 +685,28 @@ pub(super) async fn send_proxy_route(
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
                 .await?
         };
-        if !recovery.can_claim(within_attempt_budget) {
+        let status = result.response.status();
+        let check_standby =
+            status == StatusCode::TOO_MANY_REQUESTS && route.inspect_stream_rejection;
+        let mut can_retry = recovery.can_claim(within_attempt_budget);
+        if !can_retry && !check_standby {
             return Ok(result);
         }
-        let status = result.response.status();
         let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
             && status == StatusCode::FORBIDDEN;
-        let direct_429 = status == StatusCode::TOO_MANY_REQUESTS
-            && (replayable_codex
-                || result.admission_authority == Some(SupplierAdmissionAuthority::DirectDeepSeek));
-        let direct_admission =
-            direct_429 || (replayable_codex && codex::quota::capacity_status(status));
+        let direct_admission = if replayable_codex
+            && (status == StatusCode::TOO_MANY_REQUESTS || codex::quota::capacity_status(status))
+        {
+            Some(SupplierAdmissionAuthority::ReplayableCodex)
+        } else if check_standby && route.codex.is_some() {
+            Some(SupplierAdmissionAuthority::CodexStatusOnly)
+        } else if status == StatusCode::TOO_MANY_REQUESTS {
+            result.admission_authority
+        } else {
+            None
+        };
         let preoutput = replayable_codex && result.preoutput_replay_proven;
-        if !kimi && !direct_admission && !preoutput {
+        if !kimi && direct_admission.is_none() && !preoutput && !check_standby {
             return Ok(result);
         }
         let retry_at =
@@ -705,6 +714,10 @@ pub(super) async fn send_proxy_route(
                 codex::quota::RetryAfter::Missing => None,
                 codex::quota::RetryAfter::Valid(at) => Some(at),
                 // Keep the original rejection if its required delay is unknown.
+                codex::quota::RetryAfter::Unusable if check_standby => {
+                    can_retry = false;
+                    None
+                }
                 codex::quota::RetryAfter::Unusable => return Ok(result),
             };
         let policy = codex::retry::policy_for(state, &route.route);
@@ -718,20 +731,31 @@ pub(super) async fn send_proxy_route(
                     .and_then(|quota| quota.evidence.reset_at),
             )
         } else {
-            let (response, kind, evidence, rejected_before_execution) = if direct_admission {
-                codex::quota::inspect_direct_admission(result.response, replayable_codex, policy)
+            let (response, kind, evidence, rejected_before_execution, can_switch) =
+                if direct_admission.is_some() || check_standby {
+                    codex::quota::inspect_direct_admission(
+                        result.response,
+                        direct_admission,
+                        policy,
+                    )
                     .await
-            } else {
-                let policy = concurrency_policy_for_account(state, &route.route);
-                signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
-                codex::quota::inspect_supplier_quota(result.response, policy).await
-            };
+                } else {
+                    let policy = concurrency_policy_for_account(state, &route.route);
+                    signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
+                    let (response, kind, evidence, local) =
+                        codex::quota::inspect_supplier_quota(result.response, policy).await;
+                    (response, kind, evidence, local, false)
+                };
             result.response = response;
             let reset_at = evidence.reset_at;
-            if kimi || direct_429 {
-                result.rejection_quota = Some((kind, evidence));
+            if kimi || status == StatusCode::TOO_MANY_REQUESTS {
+                result.rejection_quota = Some(codex::quota::StreamQuota {
+                    kind,
+                    evidence,
+                    rejected_before_execution: can_switch,
+                });
             }
-            if !rejected_before_execution {
+            if !can_retry || !rejected_before_execution {
                 return Ok(result);
             }
             retry_at.max(reset_at)
@@ -754,8 +778,9 @@ pub(super) async fn send_proxy_route(
             .result
             .take()
             .expect("rejection retained during wait");
-        if !current && let Some((kind, _)) = &mut result.rejection_quota {
-            *kind = UpstreamFailureKind::Authentication;
+        if !current && let Some(quota) = &mut result.rejection_quota {
+            quota.kind = UpstreamFailureKind::Authentication;
+            quota.rejected_before_execution = false;
         }
         if !retry || !current {
             return Ok(result);

@@ -446,6 +446,14 @@ where
                     sent,
                     response.url(),
                 )
+                .or_else(|| {
+                    (route.route.driver == "http-json"
+                        && route.route.credential.auth_kind() == "api_key"
+                        && sent == response.url()
+                        && response.status() == StatusCode::TOO_MANY_REQUESTS
+                        && upstream_error::rejection_content_class(response.headers()) == "json")
+                        .then_some(super::SupplierAdmissionAuthority::HttpJsonQueue)
+                })
             });
             let (response, egress_selection) = super::codex::egress::observe_response(
                 UpstreamResponse::Reqwest(response),

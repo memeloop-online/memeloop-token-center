@@ -1,5 +1,6 @@
 //! Classify structured supplier quota rejections while preserving response ownership.
 use super::super::super::*;
+use crate::api::proxy::routing::SupplierAdmissionAuthority;
 use crate::plugin::provider_forward::retry::RetryPolicy;
 use crate::{
     db::{SupplierQuotaEvidence, UpstreamFailureKind},
@@ -674,18 +675,37 @@ fn strict_preexecution_stream_error(
     safe_envelope && machine_temporary_error(error, policy)
 }
 
+const EXECUTION_FIELDS: [&str; 7] = [
+    "usage",
+    "output",
+    "choices",
+    "content",
+    "delta",
+    "item",
+    "tool_calls",
+];
+
+fn contains_execution_evidence(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            EXECUTION_FIELDS.contains(&key.as_str())
+                || matches!(
+                    key.as_str(),
+                    "output_text"
+                        | "finish_reason"
+                        | "tool_call"
+                        | "completion_tokens"
+                        | "output_tokens"
+                )
+                || contains_execution_evidence(value)
+        }),
+        Value::Array(items) => items.iter().any(contains_execution_evidence),
+        _ => false,
+    }
+}
+
 fn has_execution_evidence(value: &Value) -> bool {
-    [
-        "usage",
-        "output",
-        "choices",
-        "content",
-        "delta",
-        "item",
-        "tool_calls",
-    ]
-    .into_iter()
-    .any(|field| {
+    EXECUTION_FIELDS.into_iter().any(|field| {
         value
             .get(field)
             .is_some_and(|value| !value.is_null() && !value.as_array().is_some_and(Vec::is_empty))
@@ -768,26 +788,23 @@ pub(in crate::api::proxy) async fn inspect_supplier_quota(
     SupplierQuotaEvidence,
     bool,
 ) {
-    inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await
+    let (response, kind, evidence, local, _) =
+        inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await;
+    (response, kind, evidence, local)
 }
 
 pub(in crate::api::proxy) async fn inspect_direct_admission(
     response: UpstreamResponse,
-    require_machine_reason: bool,
+    authority: Option<SupplierAdmissionAuthority>,
     policy: RetryPolicy<'_>,
 ) -> (
     UpstreamResponse,
     UpstreamFailureKind,
     SupplierQuotaEvidence,
     bool,
+    bool,
 ) {
-    inspect_supplier_rejection(
-        response,
-        Some(require_machine_reason),
-        ConcurrencyPolicy::Legacy,
-        policy,
-    )
-    .await
+    inspect_supplier_rejection(response, authority, ConcurrencyPolicy::Legacy, policy).await
 }
 
 fn direct_temporary_rejection(value: &Value, policy: Option<RetryPolicy<'_>>) -> bool {
@@ -877,9 +894,42 @@ fn structured_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
             .all(|reason| *reason == SafeReason::RateLimited)
 }
 
+fn queue_rejected(value: &Value) -> bool {
+    // Only the error-only envelope with an explicit pacing refusal is replayable.
+    // A generic rate-limit type alone can also indicate exhausted credit.
+    let Some(root) = value.as_object() else {
+        return false;
+    };
+    let Some(error) = value["error"].as_object() else {
+        return false;
+    };
+    root.keys()
+        .all(|k| matches!(k.as_str(), "type" | "error" | "request_id"))
+        && error
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "code" | "message" | "request_id"))
+        && [root, error]
+            .iter()
+            .all(|obj| obj.get("request_id").is_none_or(Value::is_string))
+        && error
+            .get("message")
+            .is_none_or(|message| message == "当前模型请求较多，排队已满或等待超时，请稍后重试。")
+        && value["type"] == "error"
+        && value["error"]["type"] == "rate_limit_error"
+        && value["error"]["code"].as_str().is_some_and(|code| {
+            code == "pacing_busy"
+                || code.strip_suffix("_pacing_busy").is_some_and(|namespace| {
+                    !namespace.is_empty()
+                        && namespace
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+        })
+}
+
 async fn inspect_supplier_rejection(
     response: UpstreamResponse,
-    direct: Option<bool>,
+    direct: Option<SupplierAdmissionAuthority>,
     concurrency: ConcurrencyPolicy<'_>,
     policy: RetryPolicy<'_>,
 ) -> (
@@ -887,8 +937,11 @@ async fn inspect_supplier_rejection(
     UpstreamFailureKind,
     SupplierQuotaEvidence,
     bool,
+    bool,
 ) {
-    let codex_capacity = direct == Some(true) && capacity_status(response.status());
+    let codex = direct == Some(SupplierAdmissionAuthority::ReplayableCodex);
+    let queue = direct == Some(SupplierAdmissionAuthority::HttpJsonQueue);
+    let codex_capacity = codex && capacity_status(response.status());
     if !codex_capacity
         && !matches!(
             response.status(),
@@ -896,11 +949,20 @@ async fn inspect_supplier_rejection(
         )
     {
         let evidence = quota_evidence(response.headers(), None, unix_millis());
-        return (response, UpstreamFailureKind::RateLimited, evidence, false);
+        return (
+            response,
+            UpstreamFailureKind::RateLimited,
+            evidence,
+            false,
+            false,
+        );
     }
     let mut parts = response.into_parts();
+    parts.stream = Box::pin(parts.stream.fuse());
     let forbidden = parts.status == StatusCode::FORBIDDEN;
-    let direct_429 = direct.is_some() && parts.status == StatusCode::TOO_MANY_REQUESTS;
+    let status_only = direct == Some(SupplierAdmissionAuthority::CodexStatusOnly);
+    let direct_429 =
+        direct.is_some() && !status_only && parts.status == StatusCode::TOO_MANY_REQUESTS;
     if (forbidden || codex_capacity)
         && (upstream_error::rejection_content_class(&parts.headers) != "json"
             || parts
@@ -925,6 +987,7 @@ async fn inspect_supplier_rejection(
                 reset_source: "unknown",
             },
             false,
+            false,
         );
     }
     let mut prefix = Vec::new();
@@ -942,7 +1005,7 @@ async fn inspect_supplier_rejection(
         if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
             tokio::task::yield_now().await;
         }
-        let next = if codex_capacity {
+        let next = if codex_capacity || parts.status == StatusCode::TOO_MANY_REQUESTS {
             let Ok(next) = tokio::time::timeout_at(deadline, parts.stream.next()).await else {
                 break false;
             };
@@ -983,10 +1046,7 @@ async fn inspect_supplier_rejection(
         && value
             .as_ref()
             .is_some_and(|value| concurrency_rejected_before_execution(value, concurrency));
-    let direct_rejected = (direct_429 || codex_capacity)
-        && complete
-        && !evidence.exhausted
-        && upstream_error::rejection_content_class(&parts.headers) == "json"
+    let intact = complete
         && parts
             .headers
             .get_all(header::CONTENT_ENCODING)
@@ -994,11 +1054,37 @@ async fn inspect_supplier_rejection(
             .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
         && parts
             .content_length
-            .is_none_or(|length| length == body.len() as u64)
+            .is_none_or(|length| length == body.len() as u64);
+    // Even after the local retry budget is spent, a 429 with output is not
+    // permission to dispatch another POST. Preserve empty HTTP rate limits.
+    // Native Codex also rejects at the HTTP boundary with an HTML diagnostic
+    // or a reset before the first body byte. Never extend this to API keys.
+    let native_rejection = (codex || status_only)
+        && (matches!(
+            prefix.as_slice(),
+            [Err(upstream_response::UPSTREAM_HTTP2_RESET)]
+        ) || (intact
+            && upstream_error::rejection_content_class(&parts.headers) == "html"
+            && !body.contains(&b'{')
+            && !body.contains(&b'[')));
+    let can_switch = parts.status == StatusCode::TOO_MANY_REQUESTS
+        && direct != Some(SupplierAdmissionAuthority::DirectDeepSeek)
+        && (native_rejection
+            || (intact
+                && (body.is_empty()
+                    || value.as_ref().is_some_and(|value| {
+                        value.is_object() && !contains_execution_evidence(value)
+                    }))));
+    let direct_rejected = (direct_429 || codex_capacity)
+        && intact
+        && !evidence.exhausted
+        && upstream_error::rejection_content_class(&parts.headers) == "json"
         && value.as_ref().is_some_and(|value| {
-            (direct_429
-                && direct_temporary_rejection(value, (direct == Some(true)).then_some(policy)))
-                || (direct == Some(true)
+            if queue {
+                return direct_429 && queue_rejected(value);
+            }
+            (direct_429 && direct_temporary_rejection(value, codex.then_some(policy)))
+                || (codex
                     && value.as_object().is_some_and(|root| root.len() == 1)
                     && value
                         .get("error")
@@ -1022,6 +1108,7 @@ async fn inspect_supplier_rejection(
         kind,
         evidence,
         concurrency_rejected || direct_rejected,
+        can_switch,
     )
 }
 
@@ -1037,6 +1124,52 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_700_000_000_000;
+
+    #[tokio::test]
+    async fn http_json_queue_requires_complete_preexecution_error_and_preserves_wire() {
+        let busy = json!({"type":"error","error":{"type":"rate_limit_error","code":"sandmeta_pacing_busy"}});
+        let mut started = busy.clone();
+        started["usage"] = json!({"output_tokens":1});
+        let mut exhausted = busy.clone();
+        exhausted["error"]["code"] = json!("insufficient_quota");
+        let mut conflicting = busy.clone();
+        conflicting["error"]["message"] = json!("Insufficient Balance");
+        for (body, expected) in [
+            (busy.to_string(), true),
+            (conflicting.to_string(), false),
+            (started.to_string(), false),
+            (exhausted.to_string(), false),
+            (
+                json!({"error":{"type":"rate_limit_error"}}).to_string(),
+                false,
+            ),
+            (format!("{}\ndata: [DONE]", busy), false),
+            (busy.to_string().trim_end_matches('}').to_owned(), false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let response = UpstreamResponse::Prefetched {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: None,
+                stream: Box::pin(stream::iter([Ok(Bytes::from(body.clone()))])),
+            };
+            let (response, _, _, rejected, _) = inspect_direct_admission(
+                response,
+                Some(SupplierAdmissionAuthority::HttpJsonQueue),
+                RetryPolicy::Legacy,
+            )
+            .await;
+            assert_eq!(rejected, expected, "{body}");
+            let mut stream = response.into_parts().stream;
+            assert_eq!(stream.next().await.unwrap().unwrap(), Bytes::from(body));
+            assert!(stream.next().await.is_none());
+        }
+    }
 
     const CONCURRENCY_MESSAGE: &str = "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again.";
 
@@ -1233,7 +1366,13 @@ mod tests {
                 stream: Box::pin(stream::iter([Ok(Bytes::from(body.to_string()))])),
             };
             assert_eq!(
-                inspect_direct_admission(response, true, policy).await.3,
+                inspect_direct_admission(
+                    response,
+                    Some(SupplierAdmissionAuthority::ReplayableCodex),
+                    policy
+                )
+                .await
+                .3,
                 expected,
                 "{code}"
             );
