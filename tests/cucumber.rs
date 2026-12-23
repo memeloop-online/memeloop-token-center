@@ -5242,53 +5242,47 @@ async fn cache_tier_request_cost(world: &mut TokenCenterWorld, cost: f64, tokens
         world.response["usage"]["input_tokens_details"]["cached_tokens"],
         40
     );
-    for _ in 0..20 {
-        let stats = world
-            .client
-            .get(format!("{}/self/v1/stats", world.service_url))
-            .bearer_auth(&world.current_key)
-            .send()
-            .await
-            .expect("cache-aware stats")
-            .json::<Value>()
-            .await
-            .expect("cache-aware stats JSON");
-        if stats["summary"]["total_requests"] == 1 && stats["summary"]["total_cost"].is_string() {
-            assert_eq!(
-                stats["summary"]["input_tokens"]
-                    .as_i64()
-                    .unwrap_or_default()
-                    + stats["summary"]["output_tokens"]
-                        .as_i64()
-                        .unwrap_or_default(),
-                tokens
-            );
-            assert_eq!(
-                stats["summary"]["total_cost"],
-                Value::String(format!("{cost:.6}").trim_end_matches('0').to_owned())
-            );
-            let state = world.state.as_ref().expect("state");
-            let inspection = AnyPool::connect(&state.config.database_url)
-                .await
-                .expect("connect cache-aware request inspection pool");
-            let record = sqlx::query(
+    let record = settled_cache_record(world, cost, tokens).await;
+    assert_eq!(record.get::<i64, _>("cached_input_tokens"), 40);
+    assert_eq!(record.get::<i64, _>("cache_write_tokens"), 0);
+    assert_eq!(record.get::<i64, _>("output_tokens"), 20);
+    assert_eq!(record.get::<String, _>("service_tier"), "priority");
+    assert_eq!(record.get::<i64, _>("cost_micros"), 460);
+}
+
+async fn settled_cache_record(
+    world: &TokenCenterWorld,
+    cost: f64,
+    tokens: i64,
+) -> sqlx::any::AnyRow {
+    let stats = wait_for_settled_request_stats(world, 1).await;
+    assert_eq!(stats["summary"]["total_requests"], 1);
+    assert_eq!(
+        stats["summary"]["input_tokens"]
+            .as_i64()
+            .unwrap_or_default()
+            + stats["summary"]["output_tokens"]
+                .as_i64()
+                .unwrap_or_default(),
+        tokens
+    );
+    assert_eq!(
+        stats["summary"]["total_cost"],
+        Value::String(format!("{cost:.6}").trim_end_matches('0').to_owned())
+    );
+    let state = world.state.as_ref().expect("state");
+    let inspection = AnyPool::connect(&state.config.database_url)
+        .await
+        .expect("connect cache-aware request inspection pool");
+    let record = sqlx::query(
                 "SELECT input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, service_tier, cost_micros FROM request_records WHERE key_id = $1 ORDER BY created_at DESC LIMIT 1",
             )
             .bind(world.stable_key_id.expect("stable key id").to_string())
             .fetch_one(&inspection)
             .await
             .expect("cache-aware request record");
-            assert_eq!(record.get::<i64, _>("input_tokens"), 100);
-            assert_eq!(record.get::<i64, _>("cached_input_tokens"), 40);
-            assert_eq!(record.get::<i64, _>("cache_write_tokens"), 0);
-            assert_eq!(record.get::<i64, _>("output_tokens"), 20);
-            assert_eq!(record.get::<String, _>("service_tier"), "priority");
-            assert_eq!(record.get::<i64, _>("cost_micros"), 460);
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("cache-aware request did not settle");
+    assert_eq!(record.get::<i64, _>("input_tokens"), 100);
+    record
 }
 
 #[then(expr = "the cache-writing request costs {float} for {int} tokens")]
@@ -5302,53 +5296,12 @@ async fn cache_write_request_cost(world: &mut TokenCenterWorld, cost: f64, token
         world.response["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
         3
     );
-    for _ in 0..20 {
-        let stats = world
-            .client
-            .get(format!("{}/self/v1/stats", world.service_url))
-            .bearer_auth(&world.current_key)
-            .send()
-            .await
-            .expect("cache-write stats")
-            .json::<Value>()
-            .await
-            .expect("cache-write stats JSON");
-        if stats["summary"]["total_requests"] == 1 && stats["summary"]["total_cost"].is_string() {
-            assert_eq!(
-                stats["summary"]["input_tokens"]
-                    .as_i64()
-                    .unwrap_or_default()
-                    + stats["summary"]["output_tokens"]
-                        .as_i64()
-                        .unwrap_or_default(),
-                tokens
-            );
-            assert_eq!(
-                stats["summary"]["total_cost"],
-                Value::String(format!("{cost:.6}").trim_end_matches('0').to_owned())
-            );
-            let state = world.state.as_ref().expect("state");
-            let inspection = AnyPool::connect(&state.config.database_url)
-                .await
-                .expect("connect cache-write request inspection pool");
-            let record = sqlx::query(
-                "SELECT input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, service_tier, cost_micros FROM request_records WHERE key_id = $1 ORDER BY created_at DESC LIMIT 1",
-            )
-            .bind(world.stable_key_id.expect("stable key id").to_string())
-            .fetch_one(&inspection)
-            .await
-            .expect("cache-write request record");
-            assert_eq!(record.get::<i64, _>("input_tokens"), 100);
-            assert_eq!(record.get::<i64, _>("cached_input_tokens"), 30);
-            assert_eq!(record.get::<i64, _>("cache_write_tokens"), 10);
-            assert_eq!(record.get::<i64, _>("output_tokens"), 2);
-            assert_eq!(record.get::<String, _>("service_tier"), "default");
-            assert_eq!(record.get::<i64, _>("cost_micros"), 89);
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("cache-writing request did not settle");
+    let record = settled_cache_record(world, cost, tokens).await;
+    assert_eq!(record.get::<i64, _>("cached_input_tokens"), 30);
+    assert_eq!(record.get::<i64, _>("cache_write_tokens"), 10);
+    assert_eq!(record.get::<i64, _>("output_tokens"), 2);
+    assert_eq!(record.get::<String, _>("service_tier"), "default");
+    assert_eq!(record.get::<i64, _>("cost_micros"), 89);
 }
 
 #[when(expr = "the service records requests for tenants {string} and {string}")]
