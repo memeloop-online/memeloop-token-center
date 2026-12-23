@@ -10,7 +10,7 @@ impl Database {
     ) -> Result<(), AppError> {
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, tenant_external_id).await?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_route(&mut tx, &tenant_id, route_id, &[], &[]).await?;
         let row = sqlx::query("SELECT enabled, updated_at, archived_at FROM model_routes WHERE id = $1 AND tenant_id = $2")
             .bind(route_id.to_string()).bind(&tenant_id)
             .fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
@@ -26,6 +26,13 @@ impl Database {
             ));
         }
         let old = route_relation_snapshot(&mut tx, &tenant_id, route_id).await?;
+        lock_endpoints(
+            &mut tx,
+            &tenant_id,
+            &old.credential_ids,
+            &old.route_group_ids,
+        )
+        .await?;
         let now = unix_millis().max(expected_updated_at.saturating_add(1));
         let changed = sqlx::query("UPDATE model_routes SET archived_at = $1, updated_at = $1 WHERE id = $2 AND tenant_id = $3 AND enabled = 0 AND updated_at = $4 AND archived_at IS NULL")
             .bind(now).bind(route_id.to_string()).bind(&tenant_id).bind(expected_updated_at)

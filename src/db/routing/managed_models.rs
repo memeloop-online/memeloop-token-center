@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::super::{AppError, Database, DatabaseBackend, DiscoveredUpstreamModel, unix_millis};
 use super::associations::tenant_id;
-use super::grant_revisions::lock_routing_relation_writes;
+use super::grant_revisions::lock_catalog;
 use super::input::validate_route_fields;
 
 #[derive(Debug, Default, Serialize)]
@@ -43,7 +43,7 @@ impl Database {
     ) -> Result<ManagedModelRouteSyncResult, AppError> {
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, tenant_external_id).await?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_catalog(&mut tx, &tenant_id, account_id).await?;
         // Lock order agrees with catalog replacement and route editing.
         let account_sql = match self.backend {
             DatabaseBackend::PostgreSql => {

@@ -15,7 +15,8 @@ use super::equivalence::{
     find_equivalent_route_in_transaction, route_relations_match_in_transaction, same_ids,
 };
 use super::grant_revisions::{
-    compare_and_bump_route_grant_revision, lock_routing_relation_writes, route_grant_revision,
+    compare_and_bump_route_grant_revision, lock_create, lock_endpoints, lock_route,
+    route_grant_revision,
 };
 use super::input::{
     bounded_group_names, bounded_unique_ids, create_or_find_route_groups,
@@ -33,6 +34,24 @@ mod retirement;
 
 #[path = "archive.rs"]
 mod archive;
+
+async fn lock_replacement(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    tenant_id: &str,
+    route_id: Uuid,
+    credentials: &[Uuid],
+    groups: &[Uuid],
+) -> Result<super::associations::RouteRelationSnapshot, AppError> {
+    let old = route_relation_snapshot(tx, tenant_id, route_id).await?;
+    lock_endpoints(
+        tx,
+        tenant_id,
+        &[old.credential_ids.as_slice(), credentials].concat(),
+        &[old.route_group_ids.as_slice(), groups].concat(),
+    )
+    .await?;
+    Ok(old)
+}
 
 impl Database {
     pub async fn update_routed_model_route(
@@ -65,7 +84,7 @@ impl Database {
         }
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_route(&mut tx, &tenant_id, route_id, &upstream_ids, &included).await?;
         let current = sqlx::query("SELECT public_model, upstream_model, protocol, priority, created_at, enabled, updated_at FROM model_routes WHERE id = $1 AND tenant_id = $2 AND archived_at IS NULL")
             .bind(route_id.to_string()).bind(&tenant_id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
         let current_updated_at: i64 = current.try_get("updated_at")?;
@@ -143,7 +162,14 @@ impl Database {
         )
         .await?;
         route_groups = bounded_unique_ids(route_groups, "route groups")?;
-        let old_relations = route_relation_snapshot(&mut tx, &tenant_id, route_id).await?;
+        let old_relations = lock_replacement(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            &credential_ids,
+            &route_groups,
+        )
+        .await?;
         let direct_grants_changed = !same_ids(&old_relations.credential_ids, &credential_ids);
         compare_and_bump_route_grant_revision(
             &mut tx,
@@ -259,7 +285,6 @@ impl Database {
         let route_group_names = bounded_group_names(input.route_group_names.clone())?;
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
         let fingerprint = request_fingerprint(RouteCreateFingerprintInput {
             tenant_id: &tenant_id,
             public_model: &input.public_model,
@@ -275,6 +300,7 @@ impl Database {
             route_group_names: &route_group_names,
             granted_credential_ids: &credential_ids,
         })?;
+        lock_create(&mut tx, &tenant_id, Some(idempotency_key), &fingerprint).await?;
         let Some(route_id) = find_owned_route_create(
             &mut tx,
             &tenant_id,
@@ -346,35 +372,27 @@ impl Database {
         let route_group_names = bounded_group_names(input.route_group_names)?;
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        let fingerprint = request_fingerprint(RouteCreateFingerprintInput {
+            tenant_id: &tenant_id,
+            public_model: &input.public_model,
+            upstream_model: &input.upstream_model,
+            protocol: &input.protocol,
+            priority: input.priority,
+            enabled: input.enabled,
+            custom_model_confirmed: input.custom_model_confirmed,
+            upstream_account_ids: &upstream_ids,
+            included_provider_group_ids: &included,
+            excluded_provider_group_ids: &excluded,
+            route_group_ids: &route_groups,
+            route_group_names: &route_group_names,
+            granted_credential_ids: &credential_ids,
+        })?;
+        lock_create(&mut tx, &tenant_id, idempotency_key.as_ref(), &fingerprint).await?;
         let now = unix_millis();
-        let request_fingerprint = idempotency_key
-            .as_ref()
-            .map(|_| {
-                request_fingerprint(RouteCreateFingerprintInput {
-                    tenant_id: &tenant_id,
-                    public_model: &input.public_model,
-                    upstream_model: &input.upstream_model,
-                    protocol: &input.protocol,
-                    priority: input.priority,
-                    enabled: input.enabled,
-                    custom_model_confirmed: input.custom_model_confirmed,
-                    upstream_account_ids: &upstream_ids,
-                    included_provider_group_ids: &included,
-                    excluded_provider_group_ids: &excluded,
-                    route_group_ids: &route_groups,
-                    route_group_names: &route_group_names,
-                    granted_credential_ids: &credential_ids,
-                })
-            })
-            .transpose()?;
         let route_id = Uuid::now_v7();
         if let Some(idempotency_key) = idempotency_key.as_ref() {
-            let fingerprint = request_fingerprint.as_deref().ok_or(AppError::internal(
-                "routes_create_routed_model_route_with_idempotency_1",
-            ))?;
             if let Some(existing_route_id) =
-                find_owned_route_create(&mut tx, &tenant_id, idempotency_key, fingerprint, now)
+                find_owned_route_create(&mut tx, &tenant_id, idempotency_key, &fingerprint, now)
                     .await?
             {
                 tx.commit().await?;
@@ -388,6 +406,7 @@ impl Database {
                 });
             }
         }
+        lock_route(&mut tx, &tenant_id, route_id, &upstream_ids, &included).await?;
         require_members_tenant(&mut tx, "upstream_accounts", &upstream_ids, &tenant_id).await?;
         require_members_tenant(&mut tx, "provider_groups", &included, &tenant_id).await?;
         require_members_tenant(&mut tx, "provider_groups", &excluded, &tenant_id).await?;
@@ -402,6 +421,7 @@ impl Database {
         )
         .await?;
         route_groups = bounded_unique_ids(route_groups, "route groups")?;
+        lock_endpoints(&mut tx, &tenant_id, &credential_ids, &route_groups).await?;
         let disposition = if idempotency_key.is_some() {
             RouteCreateDisposition::Created
         } else if let Some(existing) = find_equivalent_route_in_transaction(
@@ -436,14 +456,11 @@ impl Database {
             RouteCreateDisposition::Created
         };
         if let Some(idempotency_key) = idempotency_key.as_ref() {
-            let fingerprint = request_fingerprint.as_deref().ok_or(AppError::internal(
-                "routes_create_routed_model_route_with_idempotency_2",
-            ))?;
             match claim_route_create(
                 &mut tx,
                 &tenant_id,
                 idempotency_key,
-                fingerprint,
+                &fingerprint,
                 route_id,
                 now,
             )
@@ -612,7 +629,7 @@ impl Database {
         }
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_route(&mut tx, &tenant_id, route_id, &upstream_ids, &included).await?;
         let route = sqlx::query(
             "SELECT upstream_model, enabled, updated_at FROM model_routes WHERE id = $1 AND tenant_id = $2 AND archived_at IS NULL",
         )
@@ -643,7 +660,14 @@ impl Database {
         )
         .await?;
         route_groups = bounded_unique_ids(route_groups, "route groups")?;
-        let old_relations = route_relation_snapshot(&mut tx, &tenant_id, route_id).await?;
+        let old_relations = lock_replacement(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            &credential_ids,
+            &route_groups,
+        )
+        .await?;
         let direct_grants_changed = !same_ids(&old_relations.credential_ids, &credential_ids);
         compare_and_bump_route_grant_revision(
             &mut tx,

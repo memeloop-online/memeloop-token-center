@@ -6,7 +6,7 @@ use uuid::Uuid;
 use super::super::{AppError, Database, parse_uuid, unix_millis};
 use super::grant_revisions::{
     bump_route_grant_revisions, compare_and_bump_credential_grant_revision,
-    credential_grant_revision, lock_routing_relation_writes,
+    credential_grant_revision, lock_reverse_routes,
 };
 use super::types::{CredentialRoutingView, ReplaceCredentialRoutingInput};
 
@@ -51,7 +51,7 @@ impl Database {
             return Err(AppError::NotFound);
         }
         // Serialize existence checks with archival, not just the inserts.
-        lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+        lock_reverse_routes(&mut tx, &tenant_id, key_id, false, &route_ids).await?;
         require_members_tenant(&mut tx, "model_routes", &route_ids, &tenant_id).await?;
         require_members_tenant(&mut tx, "route_groups", &route_group_ids, &tenant_id).await?;
 

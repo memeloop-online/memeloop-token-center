@@ -7,33 +7,155 @@ use crate::error::AppError;
 const CREDENTIAL_SUBJECT: &str = "credential";
 const ROUTE_SUBJECT: &str = "route";
 
-/// Serializes routing-grant replacement transactions for one tenant.
-///
-/// Both the credential-facing and route-facing editors replace complete edge
-/// sets.  Taking the same short-lived tenant row lock before discovering old
-/// reverse edges keeps those sets stable on PostgreSQL and SQLite alike.
-pub(crate) async fn lock_routing_relation_writes(
+// SQLite already holds BEGIN IMMEDIATE. On PostgreSQL take transaction locks
+// in phases: create identity, routes, catalog accounts, then reverse endpoints.
+// Sort inside each batch so opposite input orders cannot deadlock.
+async fn lock_keys(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
+    keys: Vec<String>,
+    shared: bool,
 ) -> Result<(), AppError> {
-    sqlx::query(
-        "INSERT INTO routing_relation_write_locks (tenant_id, generation) \
-         SELECT id, 0 FROM tenants WHERE id = $1 \
-         ON CONFLICT (tenant_id) DO NOTHING",
+    if keys.is_empty() || tx.as_mut().backend_name() != "PostgreSQL" {
+        return Ok(());
+    }
+    let sql = if shared {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1 || value, 0)) \
+         FROM jsonb_array_elements_text($2::jsonb) ORDER BY value COLLATE \"C\""
+    } else {
+        "SELECT pg_advisory_xact_lock(hashtextextended($1 || value, 0)) \
+         FROM jsonb_array_elements_text($2::jsonb) ORDER BY value COLLATE \"C\""
+    };
+    sqlx::query(sql)
+        .bind(format!("mtc:routing:{tenant_id}:"))
+        .bind(serde_json::json!(keys).to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_create(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    key: Option<&super::RouteCreateIdempotencyKey>,
+    fingerprint: &str,
+) -> Result<(), AppError> {
+    let identity = match key {
+        Some(key) => format!("request:{:?}", key.as_bytes()),
+        None => format!("equivalent:{fingerprint}"),
+    };
+    lock_keys(tx, tenant_id, vec![identity], false).await
+}
+
+pub(crate) async fn lock_catalog(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    account_id: Uuid,
+) -> Result<(), AppError> {
+    lock_keys(tx, tenant_id, vec![format!("account:{account_id}")], false).await
+}
+
+pub(crate) async fn lock_route(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    route_id: Uuid,
+    accounts: &[Uuid],
+    included: &[Uuid],
+) -> Result<(), AppError> {
+    if tx.as_mut().backend_name() != "PostgreSQL" {
+        return Ok(());
+    }
+    lock_keys(tx, tenant_id, vec![format!("route:{route_id}")], false).await?;
+    // Cover removed as well as added candidates, including group evidence.
+    let mut ids: Vec<String> = sqlx::query_scalar(
+        "SELECT upstream_account_id FROM model_route_upstream_accounts \
+         WHERE tenant_id = $1 AND model_route_id = $2 \
+         UNION SELECT upstream_account_id FROM upstream_account_provider_groups \
+         WHERE tenant_id = $1 AND provider_group_id IN (\
+           SELECT provider_group_id FROM model_route_included_provider_groups \
+           WHERE tenant_id = $1 AND model_route_id = $2 \
+           UNION SELECT jsonb_array_elements_text($3::jsonb)) \
+         UNION SELECT upstream_account_id FROM managed_model_routes \
+         WHERE tenant_id = $1 AND model_route_id = $2",
     )
     .bind(tenant_id)
-    .execute(&mut **tx)
+    .bind(route_id.to_string())
+    .bind(serde_json::json!(included).to_string())
+    .fetch_all(&mut **tx)
     .await?;
-    let locked = sqlx::query(
-        "UPDATE routing_relation_write_locks \
-         SET generation = CASE WHEN generation = 9223372036854775807 THEN 0 ELSE generation + 1 END \
-         WHERE tenant_id = $1",
+    ids.extend(accounts.iter().map(ToString::to_string));
+    ids.sort_unstable();
+    ids.dedup();
+    lock_keys(
+        tx,
+        tenant_id,
+        ids.iter().map(|id| format!("account:{id}")).collect(),
+        true,
     )
-    .bind(tenant_id)
-    .execute(&mut **tx)
+    .await
+}
+
+pub(crate) async fn lock_endpoints(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    credentials: &[Uuid],
+    groups: &[Uuid],
+) -> Result<(), AppError> {
+    let keys = credentials
+        .iter()
+        .map(|id| format!("credential:{id}"))
+        .chain(groups.iter().map(|id| format!("group:{id}")))
+        .collect();
+    lock_keys(tx, tenant_id, keys, false).await
+}
+
+// A route editor can add an edge between discovery and acquiring the
+// endpoint. Never replace an expanded set without owning every route lock.
+pub(crate) async fn lock_reverse_routes(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    endpoint: Uuid,
+    group: bool,
+    requested: &[Uuid],
+) -> Result<(), AppError> {
+    if tx.as_mut().backend_name() != "PostgreSQL" {
+        return Ok(());
+    }
+    let sql = if group {
+        "SELECT model_route_id FROM model_route_group_memberships WHERE tenant_id = $1 AND route_group_id = $2"
+    } else {
+        "SELECT model_route_id FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id IS NOT NULL"
+    };
+    let discover = || {
+        sqlx::query_scalar::<_, String>(sql)
+            .bind(tenant_id)
+            .bind(endpoint.to_string())
+    };
+    let mut routes = discover().fetch_all(&mut **tx).await?;
+    routes.extend(requested.iter().map(ToString::to_string));
+    routes.sort_unstable();
+    routes.dedup();
+    lock_keys(
+        tx,
+        tenant_id,
+        routes.iter().map(|id| format!("route:{id}")).collect(),
+        false,
+    )
     .await?;
-    if locked.rows_affected() != 1 {
-        return Err(AppError::NotFound);
+    if group {
+        lock_endpoints(tx, tenant_id, &[], &[endpoint]).await?;
+    } else {
+        lock_endpoints(tx, tenant_id, &[endpoint], &[]).await?;
+    }
+    if discover()
+        .fetch_all(&mut **tx)
+        .await?
+        .iter()
+        .any(|id| routes.binary_search(id).is_err())
+    {
+        return Err(AppError::Conflict(
+            "reload routing before replacing its members".into(),
+        ));
     }
     Ok(())
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::super::*;
 use crate::db::routing::{
-    bump_credential_grant_revisions, bump_route_grant_revisions, lock_routing_relation_writes,
+    bump_credential_grant_revisions, bump_route_grant_revisions, lock_reverse_routes,
 };
 use crate::plain_json::{decode_json, encode_json};
 
@@ -1002,7 +1002,6 @@ pub(crate) async fn replace_key_routing_grants_in_transaction(
             "credential routing grants cannot exceed 500 routes or route groups".into(),
         ));
     }
-    lock_routing_relation_writes(tx, tenant_id).await?;
     let key_exists = sqlx::query("SELECT id FROM key_records WHERE tenant_id = $1 AND id = $2")
         .bind(tenant_id)
         .bind(key_id.to_string())
@@ -1012,19 +1011,6 @@ pub(crate) async fn replace_key_routing_grants_in_transaction(
     if !key_exists {
         return Err(AppError::NotFound);
     }
-    let old_route_rows = sqlx::query(
-        "SELECT model_route_id FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id IS NOT NULL ORDER BY model_route_id",
-    )
-    .bind(tenant_id)
-    .bind(key_id.to_string())
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut affected_routes = old_route_rows
-        .into_iter()
-        .map(|row| parse_uuid(row.try_get("model_route_id")?))
-        .collect::<Result<BTreeSet<_>, AppError>>()?;
-    require_grant_members(tx, "model_routes", tenant_id, &routes).await?;
-    require_grant_members(tx, "route_groups", tenant_id, &groups).await?;
 
     if let Some(allowed_models) = legacy_allowed_models {
         let allowed = allowed_models
@@ -1059,6 +1045,21 @@ pub(crate) async fn replace_key_routing_grants_in_transaction(
             routes.insert(parse_uuid(row.try_get("id")?)?);
         }
     }
+    let requested = routes.iter().copied().collect::<Vec<_>>();
+    lock_reverse_routes(tx, tenant_id, key_id, false, &requested).await?;
+    require_grant_members(tx, "model_routes", tenant_id, &routes).await?;
+    require_grant_members(tx, "route_groups", tenant_id, &groups).await?;
+    let old_route_rows = sqlx::query(
+        "SELECT model_route_id FROM routing_grants WHERE tenant_id = $1 AND key_id = $2 AND model_route_id IS NOT NULL ORDER BY model_route_id",
+    )
+    .bind(tenant_id)
+    .bind(key_id.to_string())
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut affected_routes = old_route_rows
+        .into_iter()
+        .map(|row| parse_uuid(row.try_get("model_route_id")?))
+        .collect::<Result<BTreeSet<_>, AppError>>()?;
     affected_routes.extend(routes.iter().copied());
 
     sqlx::query("DELETE FROM routing_grants WHERE tenant_id = $1 AND key_id = $2")
