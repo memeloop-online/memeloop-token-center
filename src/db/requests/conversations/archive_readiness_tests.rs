@@ -1590,9 +1590,15 @@ async fn sqlite_busy_archive_yields_only_its_own_unfinished_claim() {
     writer.rollback().await.unwrap();
 
     let start = unix_millis();
-    db.defer_contended_sqlite_archive(owner, id, &error)
+    db.defer_transient_archive_failure(owner, id, &error)
         .await
         .unwrap();
+    assert_short_archive_retry(&fixture, owner, &error, start).await;
+}
+
+async fn assert_short_archive_retry(fixture: &Fixture, owner: Uuid, error: &AppError, start: i64) {
+    let db = &fixture.state.db;
+    let id = fixture.request_id;
     let until: i64 = sqlx::query_scalar(
         "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
          WHERE request_id=$1 AND projected_at IS NULL AND attempts=1
@@ -1604,10 +1610,61 @@ async fn sqlite_busy_archive_yields_only_its_own_unfinished_claim() {
     .unwrap();
     assert!((start + 1000..=unix_millis() + 2000).contains(&until));
     let replacement = fixture.claim().await;
-    db.defer_contended_sqlite_archive(owner, id, &error)
+    db.defer_transient_archive_failure(owner, id, error)
         .await
         .unwrap();
     fixture.assert_completed_by(replacement, true).await;
+    db.defer_transient_archive_failure(replacement, id, error)
+        .await
+        .unwrap();
+    let completed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_projection_outbox WHERE request_id=$1
+         AND projected_at IS NOT NULL AND statistics_outcome='session_body'
+         AND terminal_lease_owner IS NULL AND terminal_lease_expires_at IS NULL",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(completed, 1);
+}
+
+async fn transient_archive_read_contract(url: String) {
+    let fixture =
+        Fixture::new_with_source_order(url, false, None, None, ArchiveBeforeTerminal::Bound, true)
+            .await;
+    let db = &fixture.state.db;
+    let id = fixture.request_id;
+    let owner = fixture.claim_ready().await;
+    let denied = AppError::from(object_store::Error::PermissionDenied {
+        path: "test".into(),
+        source: Box::new(std::io::Error::other("denied")),
+    });
+    db.defer_transient_archive_failure(owner, id, &denied)
+        .await
+        .unwrap();
+    let start = unix_millis();
+    let error = Database::with_semantic_coverage_fault(
+        "raw_response_reference",
+        crate::worker::archive_session_body(&fixture.state, owner, id),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, AppError::Storage { code: "object_storage_failed", facts }
+        if facts.kind == Some("transport_or_service"))
+    );
+    assert_short_archive_retry(&fixture, owner, &error, start).await;
+}
+
+#[tokio::test]
+async fn sqlite_transient_object_read_yields_unfinished_archive() {
+    run_sqlite(transient_archive_read_contract).await;
+}
+
+#[tokio::test]
+async fn postgres_transient_object_read_yields_unfinished_archive() {
+    run_postgres(None, transient_archive_read_contract).await;
 }
 
 #[tokio::test]

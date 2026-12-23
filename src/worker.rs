@@ -1661,7 +1661,7 @@ pub async fn archive_session_body(
     if let Err(error) = &result
         && let Err(retry_error) = state
             .db
-            .defer_contended_sqlite_archive(lease_owner, request_id, error)
+            .defer_transient_archive_failure(lease_owner, request_id, error)
             .await
     {
         tracing::warn!(%request_id, %retry_error, "conversation archive retry scheduling failed");
@@ -1887,6 +1887,13 @@ async fn archive_session_body_with_result(
         Ok::<_, AppError>(bound)
     };
     tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation archive stage");
+    #[cfg(test)]
+    crate::db::Database::semantic_coverage_test_boundary("raw_response_reference").map_err(
+        |_| object_store::Error::Generic {
+            store: "test",
+            source: Box::new(std::io::Error::other("transient response reference read")),
+        },
+    )?;
     if let Some(response) = archive
         .raw_capture_reference(tenant_id, request_id, "response")
         .await?
