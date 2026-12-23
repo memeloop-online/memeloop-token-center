@@ -76,6 +76,10 @@ test('create and rotate keep authorized values visible and editable across keybo
         assert.equal(await editSecret.inputValue() === '', true, 'existing.config and reference defaults never prefill an editor');
         await edit.locator('button[type=submit]').click();
         assert.equal(await edit.getByRole('status', { name: 'Edit outcome' }).textContent(), 'unchanged');
+        if (await editSecret.isHidden()) {
+          await edit.locator('.form-journey-disclosure').filter({ has: page.locator('.secret-input input') })
+            .getByRole('button', { expanded: false }).click();
+        }
         await editSecret.fill('synthetic-replacement');
         assert.equal(await editSecret.getAttribute('type'), 'text');
         assert.equal(await editSecret.locator('..').getByRole('button').count(), 0);
