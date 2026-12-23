@@ -1343,7 +1343,7 @@ where
     E: Executor<'e, Database = Any>,
 {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT (SELECT COUNT(*) FROM {route_reference}) AS model_route_count, (SELECT COUNT(*) FROM request_records history WHERE history.tenant_id = $2 AND history.upstream_account_id = $1) AS request_history_count, (SELECT COUNT(*) FROM generation_jobs history WHERE history.tenant_id = $2 AND history.upstream_account_id = $1) AS generation_history_count, ({import_reference}) AS imported_for_audit",
+        "SELECT (SELECT COUNT(*) FROM {route_reference}) AS model_route_count, (SELECT COUNT(*) FROM request_records history WHERE history.tenant_id = $2 AND history.upstream_account_id = $1) AS request_history_count, (SELECT COUNT(*) FROM generation_jobs history WHERE history.tenant_id = $2 AND history.upstream_account_id = $1) AS generation_history_count, CAST(CASE WHEN {import_reference} THEN 1 ELSE 0 END AS BIGINT) AS imported_for_audit",
         route_reference = UPSTREAM_MODEL_ROUTE_REFERENCE_SQL,
         import_reference = UPSTREAM_IMPORT_REFERENCE_EXISTS_SQL,
     )))
@@ -1355,7 +1355,7 @@ where
         row.try_get("model_route_count")?,
         row.try_get("request_history_count")?,
         row.try_get("generation_history_count")?,
-        row.try_get("imported_for_audit")?,
+        row.try_get::<i64, _>("imported_for_audit")? != 0,
     ))
 }
 
@@ -1368,7 +1368,7 @@ where
     E: Executor<'e, Database = Any>,
 {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM {route_reference}) AS has_model_routes, ({import_reference}) AS imported_for_audit",
+        "SELECT CAST(CASE WHEN EXISTS (SELECT 1 FROM {route_reference}) THEN 1 ELSE 0 END AS BIGINT) AS has_model_routes, CAST(CASE WHEN {import_reference} THEN 1 ELSE 0 END AS BIGINT) AS imported_for_audit",
         route_reference = UPSTREAM_MODEL_ROUTE_REFERENCE_SQL,
         import_reference = UPSTREAM_IMPORT_REFERENCE_EXISTS_SQL,
     )))
@@ -1377,8 +1377,8 @@ where
     .fetch_one(executor)
     .await?;
     Ok((
-        row.try_get("has_model_routes")?,
-        row.try_get("imported_for_audit")?,
+        row.try_get::<i64, _>("has_model_routes")? != 0,
+        row.try_get::<i64, _>("imported_for_audit")? != 0,
     ))
 }
 

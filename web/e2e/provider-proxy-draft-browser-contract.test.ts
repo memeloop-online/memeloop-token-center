@@ -420,7 +420,7 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       page.on('pageerror', error => errors.push(error.message));
       let deleted = false;
       let listedTenant = 'fixture-a';
-      let deletionMode: 'failed' | 'ready' | 'late' = 'failed';
+      let deletionMode: 'failed' | 'ready' | 'late-success' | 'late-failure' = 'failed';
       let releaseDelete: (() => void) | undefined;
       let deleteStarted: (() => void) | undefined;
       const account = (id: string, tenant: string) => ({ id, tenant_external_id: tenant, name: id === firstId ? 'Primary account' : 'Second account', driver: 'http-json', auth_kind: 'api_key', connection_method: 'api_key', credential_generation: 7, credential_expires_at: null, status: 'active', can_rotate: false, can_reauthorize: false, can_refresh: false, route_count: 0, config: {}, created_at: id === firstId ? 2 : 1, updated_at: 2 });
@@ -434,8 +434,8 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
           assert.equal(url.pathname, `/internal/v1/upstreams/${firstId}`);
           assert.equal(url.searchParams.get('tenant_external_id'), 'fixture-a');
           assert.equal(url.searchParams.get('expected_updated_at'), '2');
-          if (deletionMode === 'failed') return route.fulfill({ status: 409, json: { error: { message: 'Fixture deletion rejected' } } });
-          if (deletionMode === 'late') await new Promise<void>(resolve => { releaseDelete = resolve; deleteStarted?.(); });
+          if (deletionMode === 'late-success' || deletionMode === 'late-failure') await new Promise<void>(resolve => { releaseDelete = resolve; deleteStarted?.(); });
+          if (deletionMode === 'failed' || deletionMode === 'late-failure') return route.fulfill({ status: 409, json: { error: { message: 'Fixture deletion rejected' } } });
           deleted = true;
           return route.fulfill({ json: {} });
         }
@@ -444,7 +444,7 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
           return route.fulfill({ json: [...(!deleted && tenant === 'fixture-a' ? [account(firstId, tenant)] : []), account(secondId, tenant)] });
         }
         if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [{ id: 'http-json', display_name: 'Fixture provider', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: {} } }] });
-        if (url.pathname.endsWith('/deletion-readiness')) return route.fulfill({ json: { can_delete: true, requires_disabled: false, model_route_count: 0, imported_for_audit: false } });
+        assert.ok(!url.pathname.endsWith('/deletion-readiness'), 'deleting an account uses one confirmed write');
         if (url.pathname.endsWith('/models')) return route.fulfill({ json: { account_id: url.pathname.split('/')[4], credential_generation: 7, status: 'ready', models: [], disabled_models: [] } });
         if (url.pathname.endsWith('/access')) return route.fulfill({ json: { can_manage: false } });
         if (url.pathname.includes('monitoring')) return route.fulfill({ json: { top_upstream_models: [] } });
@@ -488,6 +488,11 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       await details.getByRole('button', { name: chinese ? '危险操作' : 'Danger zone', exact: true }).click();
       const remove = details.getByRole('button', { name: chinese ? '删除' : 'Remove', exact: true });
       const proceed = page.getByRole('dialog').getByRole('button', { name: chinese ? '确认继续' : 'Confirm and continue', exact: true });
+      page.on('request', observeWrite);
+      await remove.click();
+      await page.getByRole('dialog').getByRole('button', { name: chinese ? '取消' : 'Cancel', exact: true }).click();
+      page.off('request', observeWrite);
+      assert.deepEqual(credentialWrites, [], 'cancelling deletion makes no write');
       await remove.click(); await proceed.click();
       await details.getByRole('alert').filter({ hasText: 'Fixture deletion rejected' }).waitFor();
       assert.equal(await details.count(), 1, 'a rejected deletion retains the account workspace');
@@ -498,20 +503,35 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       assert.equal(await page.locator('.provider-detail-workspace').count(), 0, 'deleted accounts never remain as fallback details');
       await page.locator(`[data-manage-account-trigger="${secondId}"]`).waitFor();
       await page.screenshot({ path: `${artifacts}/accounts-list--deleted--${locale}--${width}x${height}--light.png`, fullPage: true });
-      deleted = false; deletionMode = 'late';
+      // Reuse the locale and viewport matrix instead of repeating late-response subcases.
+      const lateDeletionCase = chinese
+        ? (width === 1440 ? 'same-tenant-success' : 'cross-tenant')
+        : (width === 1440 ? 'cross-tenant' : 'same-tenant-failure');
+      deleted = false;
+      deletionMode = lateDeletionCase === 'same-tenant-failure' ? 'late-failure' : 'late-success';
       await page.goto(fixture);
       await manageProviderAccount(page, firstId);
       await details.getByRole('button', { name: chinese ? '危险操作' : 'Danger zone', exact: true }).click();
       const pending = new Promise<void>(resolve => { deleteStarted = resolve; });
       await remove.click(); await proceed.click(); await pending;
-      await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
+      if (lateDeletionCase === 'cross-tenant') await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
       const secondDetails = await manageProviderAccount(page, secondId);
       const completed = page.waitForResponse(response => response.request().method() === 'DELETE');
-      assert.ok(releaseDelete); releaseDelete(); await completed;
+      const refreshed = lateDeletionCase === 'same-tenant-success'
+        ? page.waitForResponse(response => response.request().method() === 'GET' && new URL(response.url()).pathname === '/internal/v1/upstreams')
+        : undefined;
+      assert.ok(releaseDelete); releaseDelete();
+      assert.equal((await completed).status(), lateDeletionCase === 'same-tenant-failure' ? 409 : 200);
+      if (refreshed) {
+        await refreshed;
+        await page.locator(`[data-upstream-id="${firstId}"]`).waitFor({ state: 'detached' });
+      }
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-      assert.equal(await secondDetails.isVisible(), true, 'late deletion of A cannot close the new B workspace');
+      assert.equal(await secondDetails.isVisible(), true, `${lateDeletionCase} response for A cannot close the new B workspace`);
       assert.equal(await secondDetails.getByRole('heading', { name: 'Second account', exact: true }).count(), 1);
-      assert.equal(await page.locator('.notice.success').count(), 0, 'late deletion does not publish into another scope');
+      assert.equal(await secondDetails.getByRole('button', { name: chinese ? '编辑' : 'Edit', exact: true }).isEnabled(), true, `${lateDeletionCase} response for A cannot disable B`);
+      assert.equal(await page.locator('.notice.success').count(), 0, `${lateDeletionCase} response for A cannot publish a success notice into B`);
+      assert.equal(await secondDetails.getByRole('alert').count(), 0, `${lateDeletionCase} response for A cannot publish an error into B`);
       assert.deepEqual(errors, []);
       await page.close();
     }
