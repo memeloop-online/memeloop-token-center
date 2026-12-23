@@ -17,6 +17,12 @@ const request = (request_id: string, created_at: number, model = request_id) => 
 });
 const firstPage = Array.from({ length: 50 }, (_, index) => request(`second-${String(index).padStart(2, '0')}`, 1_000 - index));
 
+function deferredRoute() {
+  let resolve!: (route: Route) => void;
+  const promise = new Promise<Route>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 test('self request polling is accessible, identity-safe, visibility-aware, and history-stable', { timeout: 45_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
   const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
@@ -132,8 +138,125 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
     const sessionsCadence = page.getByRole('slider', { name: 'Refresh cadence', exact: true });
     assert.equal(await sessionsCadence.inputValue(), '2', 'Requests and Sessions share the cadence preference');
+    const surface = page.locator('.self-sessions');
+    await surface.getByText('No matching sessions or unlinked requests').waitFor();
+    await surface.getByText(/^0 loaded/).waitFor();
     await page.getByRole('tab', { name: 'Recent requests', exact: true }).click();
     assert.equal(await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).inputValue(), '2');
+    await page.evaluate(() => localStorage.removeItem('mtc.self.request-refresh-ms.v1'));
+    const summary = {
+      session_id: 'fixture-session', session_name: 'Retained session', task_kind: null,
+      cluster_id: null, unlinked: false, key_id: 'fixture-key', key_alias: 'Fixture key',
+      model: 'fixture-model', protocol: 'openai', last_status: 'success', last_activity_at: 1000,
+      active_requests: 0, requests: 1, errors: 0, input_tokens: 2, output_tokens: 3,
+      avg_duration_ms: 20, costs: [], archived_only_requests: 0, archived_only_errors: 0,
+      archived_only_input_tokens: 0, archived_only_output_tokens: 0, archived_only_avg_duration_ms: null,
+    };
+    const snapshot = { generated_at: 1, sessions: [summary], next_cursor: null };
+    const denied = { status: 403, json: { error: { code: 'forbidden' } } };
+    const detail = { session_id: summary.session_id, cluster_id: null, unlinked: false, requests: [], edges: [], has_more: false, next_cursor: null, edges_truncated: false };
+    let detailAvailable = false;
+    let reads = 0;
+    const firstList = deferredRoute();
+    const pendingRefresh = deferredRoute();
+    await page.route(/\/self\/v1\/sessions(?:\/fixture-session)?\?/, route => {
+      if (new URL(route.request().url()).pathname.endsWith('/fixture-session')) {
+        return route.fulfill(detailAvailable ? { json: detail } : { status: 404, json: { error: { code: 'not_found' } } });
+      }
+      reads++;
+      if (reads === 1) return firstList.resolve(route);
+      if (reads === 2) return route.fulfill({ json: snapshot });
+      if (reads === 3) return pendingRefresh.resolve(route);
+      return route.fulfill(denied);
+    });
+    await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
+    assert.equal(await sessionsCadence.getAttribute('aria-valuetext'), '5m', 'Sessions default to five minutes without an explicit preference');
+    const initial = await firstList.promise;
+    await surface.locator('.session-list-skeleton').waitFor();
+    assert.equal(await surface.getByText(/^0 loaded/).count(), 0);
+    assert.equal(await surface.evaluate(element => getComputedStyle(element).boxShadow), 'none');
+    await initial.fulfill(denied);
+    const listError = surface.getByText('This credential cannot read the requested self-service data.');
+    const region = page.locator('.session-detail-region');
+    const retry = region.getByRole('button', { name: 'Retry loading session details' });
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    await listError.waitFor();
+    assert.equal(await surface.getByText(/^0 loaded/).count(), 0);
+    assert.equal(await surface.getByText('No matching sessions or unlinked requests').count(), 0);
+    await refresh.click();
+    await retry.waitFor();
+    await surface.getByText(/^1 loaded/).waitFor();
+    assert.equal(await surface.locator('.session-card, .session-browser').count(), 0);
+    assert.equal(await listError.count(), 0);
+    await refresh.click();
+    const held = await pendingRefresh.promise;
+    const failedDetail = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/fixture-session'));
+    await retry.click();
+    await failedDetail;
+    await retry.waitFor();
+    await held.fulfill({ json: snapshot });
+    await refresh.click();
+    await listError.waitFor();
+    assert.equal(await retry.isVisible(), true, 'list success and failure both preserve the detail error');
+    await region.getByRole('button', { name: 'Close', exact: true }).click();
+    await retry.waitFor({ state: 'detached' });
+    assert.equal(await listError.isVisible(), true, 'closing the detail only clears its own error');
+
+    const session = surface.locator('.session-table .session-open').filter({ hasText: 'Retained session' });
+    detailAvailable = true;
+    await session.click();
+    await region.locator('.session-detail').waitFor();
+    detailAvailable = false;
+    await session.click();
+    await retry.waitFor();
+    assert.equal(await region.locator('.session-detail').isVisible(), true, 'failed reselection retains the previous detail');
+    detailAvailable = true;
+    const recovered = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/fixture-session') && response.ok());
+    await retry.click();
+    const retryUrl = new URL((await recovered).url());
+    assert.equal(retryUrl.searchParams.has('before_request_id'), false);
+    assert.equal(retryUrl.searchParams.has('before_created_at'), false);
+    await retry.waitFor({ state: 'detached' });
+    assert.equal(await listError.isVisible(), true, 'successful detail retry preserves the list error');
+
+    const history = Array.from({ length: 100 }, (_, index) => ({
+      ...summary,
+      session_name: index < 80 ? null : 'Shared name',
+      session_id: `fixture-${index}-${String(index % 50).padStart(8, '0')}`,
+    }));
+    await page.route(/\/self\/v1\/sessions(?:\/fixture-[0-9-]+)?\?/, route => {
+      const url = new URL(route.request().url());
+      if (!url.pathname.endsWith('/sessions')) return route.fulfill({ json: { ...detail, session_id: url.pathname.split('/').at(-1) } });
+      const older = url.searchParams.has('before_session_id');
+      return route.fulfill({ json: {
+        generated_at: 2, sessions: older ? history.slice(50) : history.slice(0, 50),
+        next_cursor: older ? null : { before_session_id: history[49]!.session_id, before_key_id: summary.key_id, before_last_activity_at: 1000 },
+      } });
+    });
+    await refresh.click();
+    const rows = surface.locator('.session-table .session-open');
+    const labels = () => rows.evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label')));
+    const older = surface.getByRole('button', { name: 'Load older sessions' });
+    await older.waitFor();
+    const firstLabels = await labels();
+    assert.equal(new Set(firstLabels).size, 50);
+    await older.click();
+    await surface.getByText(/^100 loaded/).waitFor();
+    const allLabels = await labels();
+    assert.deepEqual(allLabels.slice(0, 50), firstLabels);
+    assert.equal(new Set(allLabels).size, 100);
+    for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(viewport);
+      assert.ok(await surface.locator('.session-table-scroll').evaluate(element => element.scrollHeight <= element.clientHeight + 1));
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+    }
+    const chosen = rows.nth(51);
+    await chosen.click();
+    await page.waitForFunction(() => document.activeElement?.classList.contains('session-detail-region'));
+    assert.ok((await chosen.innerText()).endsWith('#00000001-2'));
+    assert.ok((await region.locator('.session-detail-heading h2').innerText()).endsWith('#00000001-2'));
+    await region.locator('.session-detail-heading').getByRole('button', { name: 'Close' }).click();
+    assert.ok(await chosen.evaluate(element => element === document.activeElement));
   } finally { await browser.close(); await server.close(); }
 });
 

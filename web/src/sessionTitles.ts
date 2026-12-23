@@ -10,6 +10,31 @@ type Observation = Pick<ConversationRequest, 'created_at' | 'request_id'> & {
 type TitleInput = { requests: readonly Observation[] };
 type Translate = (key: string, variables?: Record<string, string | number>) => string;
 
+/** Disambiguate unnamed and repeated titles within a single credential's list. */
+export function portalSessionMarkers(sessions: readonly LogicalSessionSummary[]) {
+  const names = new Set<string>();
+  const repeated = new Set<string>();
+  for (const session of sessions) {
+    const name = session.session_name?.trim();
+    if (!name || session.unlinked) continue;
+    if (names.has(name)) repeated.add(name);
+    names.add(name);
+  }
+  const markers = new Map<string, string>();
+  const occurrences = new Map<string, number>();
+  for (const session of sessions) {
+    const name = session.session_name?.trim();
+    // The unlinked bucket is per credential, not a session with its own ID.
+    if (session.unlinked || (name && !repeated.has(name))) continue;
+    const suffix = session.session_id.slice(-8).replace(/[^a-z0-9]/gi, '').toUpperCase();
+    const token = suffix || '0';
+    const count = (occurrences.get(token) ?? 0) + 1;
+    occurrences.set(token, count);
+    markers.set(session.session_id, ` · #${token}${count > 1 ? `-${count}` : ''}`);
+  }
+  return markers;
+}
+
 function later(left: Observation, right: Observation) {
   return left.created_at > right.created_at || (left.created_at === right.created_at && left.request_id.localeCompare(right.request_id) > 0);
 }

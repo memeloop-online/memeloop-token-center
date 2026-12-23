@@ -3,28 +3,35 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createSessionContextLoader } from '../sessionContextReader.js';
 import { api } from '../api';
 import { readArchiveRange, type ArchiveRangeLoader } from '../archiveRange';
-import { Button } from '../design-system';
+import { Button, Notice } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
+import { defaultSessionRefreshInterval } from '../operator/sessionRefresh';
 import { SessionDetailSurface, SessionList } from '../SessionViews';
+import { portalSessionMarkers } from '../sessionTitles';
 import type { KeyView, LogicalSessionCursor, LogicalSessionDetail, LogicalSessionListResponse, LogicalSessionSummary, RequestDetail, RequestView } from '../types';
 import { selfErrorMessage } from './errors';
 import { sessionDetailPath, sessionsPath } from './requestPaths';
 import { useSelfRequestRefresh } from './useSelfRequestRefresh';
 import './requestFilters.css';
+import '../styles/request-surfaces.css';
 
-export function SessionsPage({ credential, credentialView, focusSessionId, onError, onOpenRequest }: {
+export function SessionsPage({ credential, credentialView, focusSessionId, onOpenRequest }: {
   credential: string;
   credentialView: KeyView;
   focusSessionId?: string;
-  onError: (message: string) => void;
   onOpenRequest: (request: RequestView) => void;
 }) {
   const { locale, t } = useI18n();
   const [sessions, setSessions] = useState<LogicalSessionSummary[]>([]);
+  const markers = useMemo(() => portalSessionMarkers(sessions), [sessions]);
+  const listRegion = useRef<HTMLDivElement>(null);
+  const detailRegion = useRef<HTMLDivElement>(null);
+  const focusDetail = useRef(false);
   const [nextCursor, setNextCursor] = useState<LogicalSessionCursor | null>(null);
-  const [generatedAt, setGeneratedAt] = useState(0);
+  const [generatedAt, setGeneratedAt] = useState<number>();
+  const hasSnapshot = generatedAt !== undefined;
   const [selected, setSelected] = useState<LogicalSessionSummary>();
   const [detail, setDetail] = useState<LogicalSessionDetail>();
   const contextLoader = useMemo(() => detail ? createSessionContextLoader(detail.session_id, credential, (requestId, content) =>
@@ -33,10 +40,14 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
   const semanticLoader = useMemo(() => detail ? createSemanticViewLoader(credential, requestId =>
     `/self/v1/sessions/${encodeURIComponent(detail.session_id)}/requests/${encodeURIComponent(requestId)}/semantic-view`,
   ) : undefined, [detail?.session_id, credential]);
-  const [loading, setLoading] = useState(false);
+  const [listLoading, setListLoading] = useState(true);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const loading = listLoading || detailLoading;
   const [refreshing, setRefreshing] = useState(false);
   const listSequence = useRef(0);
   const detailSequence = useRef(0);
+  const [listError, setListError] = useState('');
+  const [detailError, setDetailError] = useState<{ operation: 'select' | 'earlier'; message: string }>();
   const listController = useRef<AbortController | undefined>(undefined);
   const detailController = useRef<AbortController | undefined>(undefined);
   const listInFlight = useRef(false);
@@ -55,10 +66,11 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     listController.current = controller;
     listInFlight.current = true;
     if (mode === 'refresh') setRefreshing(true);
-    else { setLoading(true); onError(''); }
+    else setListLoading(true);
     try {
       const response = await api<LogicalSessionListResponse>(sessionsPath(before, before ? undefined : focusSessionId), credential, { signal: controller.signal });
       if (sequence !== listSequence.current || controller.signal.aborted) return;
+      setListError('');
       if (mode === 'refresh') {
         if (historyLoaded.current) {
           const fresh = new Map(response.sessions.map((session) => [session.session_id, session]));
@@ -70,7 +82,6 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
           setSelected((current) => current ? response.sessions.find((session) => session.session_id === current.session_id) ?? current : current);
         }
         setGeneratedAt(response.generated_at);
-        onError('');
         return;
       }
       setSessions((current) => {
@@ -85,20 +96,43 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
       if (!before && focusSessionId) {
         const focused = response.sessions.find((session) => session.session_id === focusSessionId);
         if (focused) void selectSession(focused);
-        else onError(t('self.resourceMissing'));
+        else setListError(t('self.resourceMissing'));
       } else if (!before && response.sessions[0]) {
         void selectSession(response.sessions[0]);
       }
     } catch (reason) {
-      if (sequence === listSequence.current && !controller.signal.aborted) onError(selfErrorMessage(reason, t, t('common.requestFailed')));
+      if (sequence === listSequence.current && !controller.signal.aborted) setListError(selfErrorMessage(reason, t, t('common.requestFailed')));
     } finally {
       if (listController.current === controller) listInFlight.current = false;
       if (sequence === listSequence.current) {
-        setLoading(false);
+        setListLoading(false);
         setRefreshing(false);
       }
     }
   }
+
+  function closeSession() {
+    focusDetail.current = false;
+    detailSequence.current += 1;
+    detailController.current?.abort();
+    setDetailError(undefined);
+    setDetailLoading(false);
+    setDetail(undefined);
+    setSelected(undefined);
+  }
+
+  function returnToList() {
+    const row = listRegion.current?.querySelector<HTMLElement>('.session-open[aria-pressed="true"]');
+    closeSession();
+    row?.focus();
+  }
+
+  useEffect(() => {
+    if (!focusDetail.current || !selected || detailLoading || (!detail && !detailError)) return;
+    focusDetail.current = false;
+    detailRegion.current?.focus({ preventScroll: true });
+    detailRegion.current?.scrollIntoView({ block: 'start' });
+  }, [selected, detailLoading, detail, detailError]);
 
   async function selectSession(session: LogicalSessionSummary) {
     const sequence = ++detailSequence.current;
@@ -106,15 +140,18 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     const controller = new AbortController();
     detailController.current = controller;
     setSelected(session);
-    setLoading(true);
-    onError('');
+    setDetailError(undefined);
+    setDetail((current) => current?.session_id === session.session_id ? current : undefined);
+    setDetailLoading(true);
     try {
       const response = await api<LogicalSessionDetail>(sessionDetailPath(session.session_id), credential, { signal: controller.signal });
       if (sequence === detailSequence.current && !controller.signal.aborted) setDetail(response);
     } catch (reason) {
-      if (sequence === detailSequence.current && !controller.signal.aborted) onError(selfErrorMessage(reason, t, t('common.requestFailed')));
+      if (sequence === detailSequence.current && !controller.signal.aborted) {
+        setDetailError({ operation: 'select', message: selfErrorMessage(reason, t, t('common.requestFailed')) });
+      }
     } finally {
-      if (sequence === detailSequence.current) setLoading(false);
+      if (sequence === detailSequence.current) setDetailLoading(false);
     }
   }
 
@@ -124,8 +161,8 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
     detailController.current?.abort();
     const controller = new AbortController();
     detailController.current = controller;
-    setLoading(true);
-    onError('');
+    setDetailError(undefined);
+    setDetailLoading(true);
     try {
       const page = await api<LogicalSessionDetail>(sessionDetailPath(selected.session_id, detail.next_cursor), credential, { signal: controller.signal });
       if (sequence !== detailSequence.current || controller.signal.aborted) return;
@@ -141,26 +178,25 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
         };
       });
     } catch (reason) {
-      if (sequence === detailSequence.current && !controller.signal.aborted) onError(selfErrorMessage(reason, t, t('common.requestFailed')));
+      if (sequence === detailSequence.current && !controller.signal.aborted) {
+        setDetailError({ operation: 'earlier', message: selfErrorMessage(reason, t, t('common.requestFailed')) });
+      }
     } finally {
-      if (sequence === detailSequence.current) setLoading(false);
+      if (sequence === detailSequence.current) setDetailLoading(false);
     }
   }
 
   useEffect(() => {
     listSequence.current += 1;
-    detailSequence.current += 1;
     listController.current?.abort();
-    detailController.current?.abort();
+    closeSession();
+    setListError('');
     setSessions([]);
     setNextCursor(null);
-    setGeneratedAt(0);
-    setSelected(undefined);
-    setDetail(undefined);
+    setGeneratedAt(undefined);
     setRefreshing(false);
     historyLoaded.current = false;
     listInFlight.current = false;
-    setLoading(true);
     void fetchSessions();
     return () => {
       listSequence.current += 1;
@@ -173,24 +209,34 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onErr
   const { intervalMs, paused, setIntervalMs } = useSelfRequestRefresh(() => {
     if (listInFlight.current || document.hidden) return;
     void fetchSessions(undefined, 'refresh');
-  }, generatedAt > 0);
+  }, hasSnapshot, defaultSessionRefreshInterval);
 
   return <div className="self-page self-sessions-page" data-self-page="sessions">
-    <article className="panel self-sessions">
+    <article className="panel request-page-surface self-sessions">
       <div className="panel-title self-session-header">
-        <div><h2>{t('sessions.selfTitle')}</h2><span>{t('sessions.loaded', { count: formatNumber(sessions.length, locale) })}{generatedAt > 0 && ` · ${t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}`}</span></div>
+        <div><h2>{t('sessions.selfTitle')}</h2>{hasSnapshot && <span>{t('sessions.loaded', { count: formatNumber(sessions.length, locale) })}{generatedAt > 0 && ` · ${t('sessions.generatedAt', { time: new Date(generatedAt).toLocaleString(locale) })}`}</span>}</div>
         <div className="self-request-refresh">
           <RequestRefreshControl intervalMs={intervalMs} onIntervalChange={setIntervalMs} paused={paused} supportsLive={false} refreshing={refreshing} />
-          <Button appearance="secondary" type="button" disabled={loading || refreshing} onClick={() => void fetchSessions(undefined, 'refresh')}>{t('sessions.refreshNow')}</Button>
+          <Button appearance="secondary" type="button" disabled={loading || refreshing} onClick={() => void fetchSessions(undefined, hasSnapshot ? 'refresh' : 'replace')}>{t('sessions.refreshNow')}</Button>
         </div>
       </div>
-      <div className="session-workspace self-session-workspace">
-        <section className="session-browser" aria-label={t('sessions.recent')}>
-          <SessionList values={sessions} loading={loading} showCredential={false} selected={selected} layout="sidebar" onSelect={(session) => void selectSession(session)} />
+      <div className="session-workspace session-table-workspace">
+        <div ref={listRegion}>
+          {listError && <Notice>{listError}</Notice>}
+          {(hasSnapshot || listLoading) && <SessionList values={sessions} markers={markers} loading={listLoading} showCredential={false} selected={selected} layout="table" onSelect={(session) => {
+            focusDetail.current = true;
+            void selectSession(session);
+          }} />}
           {nextCursor && <div className="load-more"><button type="button" className="secondary" disabled={loading} onClick={() => void fetchSessions(nextCursor, 'append')}>{loading ? t('common.loading') : t('sessions.loadOlder')}</button></div>}
-        </section>
-        <div className="session-detail-region">
-          {detail && <SessionDetailSurface detail={detail} summary={selected} currency={credentialView.currency} loading={loading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { setDetail(undefined); setSelected(undefined); onOpenRequest(request); }} onClose={() => { setDetail(undefined); setSelected(undefined); }} />}
+        </div>
+        <div className="session-detail-region" ref={detailRegion} tabIndex={-1}>
+          {detailError && selected && <Notice action={<>
+            {detailError.operation === 'earlier'
+              ? <Button appearance="secondary" onClick={() => void fetchEarlierDetail()}>{t('sessions.retryEarlier')}</Button>
+              : <Button appearance="secondary" onClick={() => void selectSession(selected)}>{t('sessions.retryDetail')}</Button>}
+            {!detail && <Button appearance="secondary" onClick={returnToList}>{t('common.close')}</Button>}
+          </>}>{detailError.message}</Notice>}
+          {detail && <SessionDetailSurface detail={detail} marker={markers.get(detail.session_id)} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={returnToList} />}
         </div>
       </div>
     </article>
