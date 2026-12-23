@@ -32,12 +32,6 @@ export const emptyRouteDraft: RouteDraft = {
   included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [], route_group_names: [], granted_credential_ids: [], custom_model_confirmed: false,
 };
 
-function contextWindowNumber(value: string) {
-  const text = value.trim();
-  if (!text) return null;
-  return /^\d+$/.test(text) ? Number(text) : Number.NaN;
-}
-
 export function validContextWindow(value: number | null) {
   return value === null || (Number.isSafeInteger(value) && value > 0);
 }
@@ -134,7 +128,7 @@ export function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
       .map(([id, name]) => [id, name.trim()]),
   );
   const confirmed = new Set(draft.custom_model_confirmed_accounts);
-  return { ...request, context_window: draft.context_window, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed,
+  return { ...request, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed,
     custom_model_confirmed_accounts: Object.keys(upstream_models_by_account).filter(id => confirmed.has(id)) };
 }
 
@@ -219,15 +213,12 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
   ];
   const priorityValid = Number.isInteger(draft.priority) && Math.abs(draft.priority) <= 1000000;
   const contextWindowValid = validContextWindow(draft.context_window);
-  const [contextWindowText, setContextWindowText] = useState(draft.context_window === null ? '' : String(draft.context_window));
-  useLayoutEffect(() => {
-    if (!Object.is(contextWindowNumber(contextWindowText), draft.context_window)) {
-      setContextWindowText(draft.context_window === null || !Number.isFinite(draft.context_window) ? '' : String(draft.context_window));
-    }
-  }, [contextWindowText, draft.context_window]);
   return <div className="route-form-sections form-journey">
     <FormSection title={t('routes.identitySection')} description={t('routes.identityHint')}>
     <label>{t('routes.publicModel')} · {t('connection.required')}<Input required value={draft.public_model} onChange={(_, data) => onChange({ ...draft, public_model: data.value })} /></label>
+    <label>{t('routes.contextWindowLabel')}<Input type="number" min={1} step={1} inputMode="numeric" aria-invalid={!contextWindowValid} aria-describedby={contextWindowHintId} placeholder={t('routes.contextWindowInherited')} value={draft.context_window == null || Number.isNaN(draft.context_window) ? '' : String(draft.context_window)} onChange={({ target }) => {
+      onChange({ ...draft, context_window: target.value === '' && !target.validity.badInput ? null : target.valueAsNumber });
+    }} /></label><small id={contextWindowHintId} className={contextWindowValid ? 'field-hint' : 'field-error'}>{t(contextWindowValid ? 'routes.contextWindowHint' : 'routes.contextWindowInvalid')}</small>
     </FormSection><FormSection title={t('routes.upstreamSection')}>
     <MultiCombobox label={t('routes.explicitUpstreams')} options={upstreamOptions} value={selections(draft.upstream_account_ids, upstreamOptions)} onChange={(selected) => {
       const upstream_account_ids = selected.map((item) => item.value);
@@ -293,13 +284,8 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
         </div>;
       })}
     </div>}
-    <AdvancedFormSection action title={journey.priority} invalid={!priorityValid || !contextWindowValid}>
+    <AdvancedFormSection action title={journey.priority} invalid={!priorityValid}>
     <label>{t('routes.priority')}<Input type="number" required step={1} aria-invalid={!priorityValid} aria-describedby={priorityHintId} min={-1000000} max={1000000} value={Number.isNaN(draft.priority) ? '' : String(draft.priority)} onChange={(event) => onChange({ ...draft, priority: event.target.valueAsNumber })} /></label><small id={priorityHintId} className={priorityValid ? 'field-hint' : 'field-error'}>{t('routes.priorityHint')}</small>
-    <label>{t('routes.contextWindowLabel')}<Input inputMode="numeric" aria-invalid={!contextWindowValid} aria-describedby={contextWindowHintId} placeholder={t('routes.contextWindowInherited')} value={contextWindowText} onChange={(event) => {
-      const value = event.target.value;
-      setContextWindowText(value);
-      onChange({ ...draft, context_window: contextWindowNumber(value) });
-    }} /></label><small id={contextWindowHintId} className={contextWindowValid ? 'field-hint' : 'field-error'}>{t(contextWindowValid ? 'routes.contextWindowHint' : 'routes.contextWindowInvalid')}</small>
     </AdvancedFormSection>
     </FormSection><AdvancedFormSection action title={journey.routeAccess} description={t('routes.accessHint')}>
     <MultiCombobox label={t('routes.routeGroups')} options={routeGroupOptions} value={routeGroupValue} onChange={(selected) => onChange({ ...draft, route_group_ids: selected.filter((item) => !item.created).map((item) => item.value), route_group_names: selected.filter((item) => item.created).map((item) => item.label) })} placeholder={t('routes.searchOrCreateRouteGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} allowCreate createLabel={(name) => t('routes.createRouteGroupNamed', { name })} hint={t('routes.routeGroupsHint')} />

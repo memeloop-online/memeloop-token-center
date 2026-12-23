@@ -1332,7 +1332,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
       upstream_model: route.upstream_model,
       protocol: route.protocol,
       priority: route.priority,
-      context_window: (route as ModelRouteView & { context_window?: number | null }).context_window ?? null,
+      context_window: route.context_window ?? null,
       included_provider_group_ids: route.included_provider_group_ids ?? [],
       excluded_provider_group_ids: route.excluded_provider_group_ids ?? [],
       route_group_ids: route.route_group_ids ?? [],
