@@ -27,14 +27,12 @@ export function ModelRouteTable({ token, routes, tenant, upstreams, providers, p
   actions?: (route: ModelRouteView) => ReactNode;
 }) {
   const { t, locale } = useI18n();
-  const todayLabel = locale === 'zh-CN' ? '今日模型调用量' : 'Today’s model requests';
-  const todayHint = locale === 'zh-CN'
-    ? `按 ${displayTimeZone()} 当地日期统计原始准入模型；同模型路由共享模型合计，并非单路由调用量。— 表示尚无完整统计。`
-    : `Native admission model totals for the local day in ${displayTimeZone()}; routes for the same model share its total, not a route-specific count. — means complete counts are unavailable.`;
+  const todayLabel = t('routes.today');
+  const todayHint = t('routes.todayHint', { zone: displayTimeZone() });
   const today = useRouteModelRequests(token, tenant, t('common.requestFailed'));
   const todayIndex = today.state.kind === 'ready' ? today.state.value : undefined;
   const countHint = todayHint + (todayIndex?.asOf != null
-    ? ` ${locale === 'zh-CN' ? '统计快照' : 'Snapshot'}: ${new Date(todayIndex.asOf).toLocaleString(locale)}` : '');
+    ? ` ${t('routes.countTime', { time: new Date(todayIndex.asOf).toLocaleString(locale) })}` : '');
   const sourceIndex = useMemo(() => routeSourceIndex(upstreams, providerGroups, providers, locale), [upstreams, providerGroups, providers, locale]);
   const routeGroupNames = useMemo(() => new Map(routeGroups.map(group => [group.id, group.name])), [routeGroups]);
   const columns = useMemo<TableColumn<ModelRouteView>[]>(() => [
