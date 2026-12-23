@@ -333,8 +333,8 @@ async fn next_sendable_proxy_route(
     let state = request.state;
     let request_id = request.request_id;
     let outbound_attempt = outbound_attempts.saturating_add(1);
-    let strict_choice_count_is_incompatible = matches!(request.protocol, Protocol::OpenAiChat)
-        && openai_chat_choice_count(request.request_json)? != 1;
+    // Admission validated Chat `n` and uses one choice for all other protocols.
+    let strict_choice_count_is_incompatible = output_choice_count != 1;
     let mut summary = CandidatePreparationSummary::default();
     let transient_candidate = None;
     // The primary route was planned before request admission and needs its
@@ -342,8 +342,8 @@ async fn next_sendable_proxy_route(
     // loop by next_planned_proxy_candidate; that diagnostic read already
     // checks the exact route, account, revision, and credential generation, so
     // refreshing it again would only add a serial database wait.
-    while let Some((mut planned, snapshot_validated)) = match planned_candidate.take() {
-        Some(planned) => Some((planned, false)),
+    while let Some((mut planned, is_primary)) = match planned_candidate.take() {
+        Some(planned) => Some((planned, true)),
         None => next_planned_proxy_candidate(
             request,
             candidates,
@@ -351,7 +351,7 @@ async fn next_sendable_proxy_route(
             &mut summary,
         )
         .await?
-        .map(|planned| (planned, true)),
+        .map(|planned| (planned, false)),
     } {
         *candidate_rank = (*candidate_rank).saturating_add(1);
         let rank = *candidate_rank;
@@ -367,12 +367,12 @@ async fn next_sendable_proxy_route(
             );
             continue;
         }
-        let (readiness, checkout) = if snapshot_validated {
-            (PreparedRouteReadiness::Ready, None)
-        } else {
+        let (readiness, checkout) = if is_primary {
             planned
                 .refresh_for_dispatch(state, rank == 1 && outbound_attempts == 0)
                 .await?
+        } else {
+            (PreparedRouteReadiness::Ready, None)
         };
         if readiness != PreparedRouteReadiness::Ready {
             drop(checkout);
@@ -416,8 +416,18 @@ async fn next_sendable_proxy_route(
             failover_reason = Some(UpstreamHealthReason::Unavailable);
             continue;
         }
+        // The one-shot primary supplied the admitted bounds. Refresh rejects
+        // driver/config changes and does not alter the planned payload or limits.
         let (next_input_token_ceiling, next_output_token_ceiling, next_output_token_limit) =
-            candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?;
+            if is_primary && *assigned_route == (planned.route.account_id, planned.route.route_id) {
+                (
+                    *input_token_ceiling,
+                    *output_token_ceiling,
+                    *output_token_limit,
+                )
+            } else {
+                candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?
+            };
         // Scoped quota and legacy account quota were consumed by the existing
         // candidate snapshot. Customer forwarding never starts a probe.
         let admission = UpstreamAttemptAdmission::Observed;
