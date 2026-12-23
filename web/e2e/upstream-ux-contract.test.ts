@@ -107,7 +107,7 @@ test('proxy writes stay versioned, capability-gated and secret-free; model IA pr
   assert.match(source, /expected_credential_generation: account.credential_generation/);
   assert.match(source, /'Idempotency-Key': crypto.randomUUID\(\)/);
   assert.doesNotMatch(source, /localStorage|sessionStorage|console\./);
-  const forms = await readFile(new URL('../src/operator/pages/ManagementPages.tsx', import.meta.url), 'utf8');
+  const forms = await readFile(new URL('../src/operator/RelayModelEditor.tsx', import.meta.url), 'utf8');
   assert.match(forms, /Number.isInteger\(draft.priority\) && Math.abs\(draft.priority\) <= 1000000/);
   for (const section of ['identitySection', 'upstreamSection']) assert.ok(forms.includes(`<FormSection title={t('routes.${section}')}`));
   assert.ok(forms.includes('<AdvancedFormSection action title={journey.routeAccess}'), 'route access stays available behind advanced settings');

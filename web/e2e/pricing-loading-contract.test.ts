@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 const source = readFileSync(new URL('../src/operator/pages/ManagementPages.tsx', import.meta.url), 'utf8');
-const pricing = source.slice(source.indexOf('function Pricing('), source.indexOf('interface RouteDraft'));
+const pricing = source.slice(source.indexOf('function Pricing('), source.indexOf('function RouteWorkspace('));
 const page = source.slice(source.indexOf('export function PricingPage('), source.indexOf('export function RoutesPage('));
 
 test('manual schemas are fetched only when the collapsed editor is opened', () => {

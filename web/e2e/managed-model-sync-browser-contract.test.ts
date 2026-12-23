@@ -144,9 +144,9 @@ test('managed sync shows per-account catalog, route, and price outcomes', { time
     warnings = ['sync_in_progress', 'operator_route_preserved', 'complete_catalog_unsupported'];
     await sync.click();
     await page.getByText('请检查中转模型', { exact: true }).waitFor();
-    await page.getByText('另一次同步正在进行，本次跳过路由核对，请稍后重试。', { exact: true }).waitFor();
-    await page.getByText('部分路由由管理员手动管理，已保持原样。', { exact: true }).waitFor();
-    await page.getByText('此接入方式无法确认目录完整性，本次跳过路由核对。', { exact: true }).waitFor();
+    await page.getByText('另一次同步正在进行，本次跳过中转模型核对，请稍后重试。', { exact: true }).waitFor();
+    await page.getByText('部分中转模型由管理员手动管理，已保持原样。', { exact: true }).waitFor();
+    await page.getByText('此接入方式无法确认上游目录是否完整，本次跳过中转模型核对。', { exact: true }).waitFor();
 
     warnings = [];
     legacyPricing = true;
@@ -316,7 +316,7 @@ test('catalog add performs a real cross-page handoff without expanding route aut
     await workspace.getByText('已根据上游目录中的模型预填草稿，确认后即可创建。', { exact: true }).waitFor();
     assert.equal(await workspace.getByLabel('客户端请求名 · 必填', { exact: true }).inputValue(), 'catalog-model-fresh');
     assert.equal(await workspace.getByLabel('上游模型名', { exact: true }).inputValue(), 'catalog-model-fresh');
-    await workspace.getByText('Browse account', { exact: true }).waitFor();
+    await workspace.getByRole('button', { name: '移除 Browse account', exact: true }).waitFor();
     assert.equal(await page.evaluate(() => sessionStorage.getItem('mtc-route-focus-v1')), null, 'a create handoff replaces stale route focus');
     await page.waitForFunction(() => {
       const button = [...document.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent?.trim() === '创建中转模型');
@@ -494,7 +494,7 @@ test('success, unmatched, error, and deferred states offer only useful actions',
     await page.getByRole('alert').filter({ hasText: '价格同步遇到问题' }).waitFor();
     price = { status: 'deferred', currency: 'USD', imported: 0, preserved: 0, unmatched: 0, ambiguous: 0, failed_sources: [], error_code: 'managed_route_price_sync_deferred' };
     await sync.click();
-    await page.getByText('本次未同步价格，模型目录与路由结果不受影响。', { exact: true }).waitFor();
+    await page.getByText('本次未同步价格，模型目录与中转模型结果不受影响。', { exact: true }).waitFor();
   } finally {
     await browser.close();
     await server.close();
