@@ -64,7 +64,7 @@ pub(super) fn conversation_hints(
     // A prior compaction checkpoint in input is history, not a new trigger.
     let compaction = matches!(protocol, Protocol::OpenAiResponsesCompact)
         || (matches!(protocol, Protocol::OpenAiResponses)
-            && crate::api::new_api_transport::has_compaction_trigger(body))
+            && crate::api::new_api_transport::compact_input(body).trigger)
         || headers
             .get("x-mtc-compaction")
             .and_then(|value| value.to_str().ok())
