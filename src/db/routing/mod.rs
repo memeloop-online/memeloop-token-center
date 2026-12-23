@@ -30,7 +30,8 @@ pub(in crate::db) use associations::{
 };
 pub(in crate::db) use catalog_policy::record_group_catalog_evidence;
 pub(crate) use grant_revisions::{
-    bump_credential_grant_revisions, bump_route_grant_revisions, lock_routing_relation_writes,
+    bump_credential_grant_revisions, bump_route_grant_revisions, lock_catalog, lock_endpoints,
+    lock_reverse_routes, lock_route,
 };
 pub(crate) use health::{
     TransientHealthSignal, UpstreamAttemptAdmission, UpstreamFailureKind,

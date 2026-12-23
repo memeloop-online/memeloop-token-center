@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use sqlx::{Any, Row, Transaction};
 use uuid::Uuid;
 
-use super::super::routing::{bump_model_route_relation_timestamps, lock_routing_relation_writes};
+use super::super::routing::{bump_model_route_relation_timestamps, lock_reverse_routes};
 use super::super::{AppError, Database, unix_millis};
 use super::types::{GroupKind, GroupView, ReplaceGroupMembersInput};
 
@@ -27,7 +27,7 @@ impl Database {
             .ok_or(AppError::NotFound)?
             .try_get("id")?;
         if kind == GroupKind::Route {
-            lock_routing_relation_writes(&mut tx, &tenant_id).await?;
+            lock_reverse_routes(&mut tx, &tenant_id, group_id, true, &member_ids).await?;
         }
         let group_sql = format!("SELECT updated_at FROM {groups} WHERE id = $1 AND tenant_id = $2");
         let updated_at: i64 = sqlx::query(sqlx::AssertSqlSafe(group_sql))

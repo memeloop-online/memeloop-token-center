@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::db::routing::{lock_routing_relation_writes, record_group_catalog_evidence};
+use crate::db::routing::{lock_catalog, record_group_catalog_evidence};
 
 pub const MODEL_CATALOG_TTL_MILLIS: i64 = 24 * 60 * 60 * 1_000;
 
@@ -315,7 +315,7 @@ impl Database {
             ));
         }
         let mut transaction = self.begin_write_transaction().await?;
-        // Route association writers take the tenant relation lock before they
+        // Route association writers share the account catalog lock before they
         // inspect or replace candidate edges.  Take that same lock before the
         // account row lock so catalog pruning observes one committed
         // association generation and cannot publish stale bound removal after
@@ -329,7 +329,7 @@ impl Database {
         .await?
         .ok_or(AppError::NotFound)?
         .try_get("tenant_id")?;
-        lock_routing_relation_writes(&mut transaction, &tenant_id).await?;
+        lock_catalog(&mut transaction, &tenant_id, account_id).await?;
         let account_sql = match self.backend {
             DatabaseBackend::PostgreSql => {
                 "SELECT a.tenant_id, a.credential_generation, a.driver, a.config_json, a.updated_at FROM upstream_accounts a JOIN tenants t ON t.id = a.tenant_id WHERE a.id = $1 AND t.external_id = $2 FOR UPDATE OF a"

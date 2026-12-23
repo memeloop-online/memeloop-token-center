@@ -1886,7 +1886,7 @@ async fn wait_for_postgres_transaction_blocked_by(
                    ON blocker.application_name = $1 \
                   AND blocker.pid = ANY(pg_blocking_pids(waiting.pid)) \
                  WHERE waiting.state = 'active' AND waiting.wait_event_type = 'Lock' \
-                   AND waiting.wait_event = 'transactionid'",
+                   AND waiting.wait_event = 'advisory'",
             )
             .bind(blocker_application_name)
             .fetch_one(pool)
@@ -1926,13 +1926,14 @@ async fn postgres_catalog_race_fixture(
     let observer = sqlx::AnyPool::connect(database_url)
         .await
         .expect("connect PostgreSQL catalog observer");
+    // Measure steady-state concurrency, not the first insert of a missing fence.
     sqlx::query(
         "INSERT INTO routing_relation_write_locks (tenant_id, generation) VALUES ($1, 0) ON CONFLICT (tenant_id) DO NOTHING",
     )
     .bind(account.tenant_id.to_string())
     .execute(&observer)
     .await
-    .expect("seed committed tenant relation lock");
+    .expect("seed committed compatibility fence");
     let route = memeloop_token_center::db::Database::connect_with_max(database_url, 2)
         .await
         .expect("connect PostgreSQL route writer");
@@ -1952,6 +1953,15 @@ async fn postgres_route_then_catalog_keeps_missing_custom_bound_unknown() {
     let label = format!("route-first-{unique}");
     let (route_database, catalog_database, observer, tenant, custom_model, account) =
         postgres_catalog_race_fixture(&database_url, &label).await;
+    let other =
+        postgres_codex_account(&catalog_database, &tenant, &format!("other-{unique}")).await;
+    let other_lease = Uuid::now_v7();
+    assert!(
+        catalog_database
+            .claim_upstream_model_catalog_sync(other.id, &tenant, 1, other_lease)
+            .await
+            .unwrap()
+    );
     let mut serial_guard = sqlx::AnyConnection::connect(&database_url)
         .await
         .expect("connect route-first serial guard");
@@ -2007,6 +2017,32 @@ async fn postgres_route_then_catalog_keeps_missing_custom_bound_unknown() {
             .await
     });
     wait_for_postgres_advisory_pause(&observer, &paused_application).await;
+
+    // The paused route must not hold up another account in this tenant.
+    let models = [DiscoveredUpstreamModel {
+        model_id: "catalog-model".to_owned(),
+        protocol: "openai".to_owned(),
+        context_window: Some(272_000),
+        reservation_token_bound: Some(272_000),
+        reservation_bound_source: Some("mtc_context_window_bound".to_owned()),
+    }];
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            catalog_database.replace_upstream_model_catalog(
+                other.id,
+                &tenant,
+                1,
+                other_lease,
+                "codex_models",
+                &models
+            )
+        )
+        .await
+        .expect("unrelated catalog must not wait for the paused route")
+        .unwrap(),
+        ReplaceModelCatalogResult::Replaced
+    );
 
     let lease = Uuid::now_v7();
     assert!(
