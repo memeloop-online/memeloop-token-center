@@ -1170,6 +1170,7 @@ function Pricing({ token, tenant, writeTenant = tenant, schemas, schemasLoading 
 }
 
 interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstream_model' | 'protocol' | 'priority'> {
+  upstream_models_by_account: Record<string, string>;
   upstream_account_id: string;
   upstream_account_ids: string[];
   included_provider_group_ids: string[];
@@ -1180,6 +1181,7 @@ interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstream_mod
   custom_model_confirmed: boolean;
 }
 const emptyRouteDraft: RouteDraft = {
+  upstream_models_by_account: {},
   public_model: '', upstream_account_id: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0,
   included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [], route_group_names: [], granted_credential_ids: [], custom_model_confirmed: false,
 };
@@ -1261,9 +1263,20 @@ function ExactCredentialCombobox({ token, tenant, credentials, value, onChange, 
   return <MultiCombobox label={t('routes.exactCredentials')} options={credentialOptions} value={selections(value, credentialOptions)} onChange={(selected) => { onSelectionLabels?.(Object.fromEntries(selected.filter(item => credentialOptions.some(option => option.value === item.value)).map(item => [item.value, item.label]))); onChange(selected.map((item) => item.value)); }} placeholder={t('routes.searchCredentials')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.exactCredentialsHint')} onQueryChange={searchCredential} loading={search.loading} loadingText={t('routes.credentialSearchLoading')} error={search.error} retryLabel={t('common.retry')} onRetry={() => searchCredential(search.query)} />;
 }
 
+function explicitModels(ids: string[], models: Record<string, string> = {}) {
+  const selected = new Set(ids);
+  return Object.fromEntries(Object.entries(models).filter(([id]) => selected.has(id)));
+}
+
 function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
   const { upstream_account_id: _legacyAccountId, ...request } = draft;
-  return { ...request, custom_model_confirmed: customModelConfirmed };
+  const upstream_model = draft.upstream_model.trim();
+  const upstream_models_by_account = Object.fromEntries(
+    Object.entries(explicitModels(draft.upstream_account_ids, draft.upstream_models_by_account))
+      .filter(([, name]) => name.trim() && name.trim() !== upstream_model)
+      .map(([id, name]) => [id, name.trim()]),
+  );
+  return { ...request, upstream_model, upstream_models_by_account, custom_model_confirmed: customModelConfirmed };
 }
 
 function RouteFields({ token, tenant, draft, existingSelection, upstreams, providers, providerGroups, routeGroups, credentials, onChange, onCatalogValidity }: {
@@ -1299,6 +1312,25 @@ function RouteFields({ token, tenant, draft, existingSelection, upstreams, provi
     : knownProtocols.filter((protocol) => candidateProtocolSets.every((values) => values?.includes(protocol)));
   const selectedManagedProtocol = inferManagedRouteProtocol(draft.protocol);
   const protocolCompatible = selectedManagedProtocol !== undefined && supportedByAll.includes(selectedManagedProtocol);
+  const models = draft.upstream_models_by_account;
+  const defaultIds = candidateIds.filter(id => !models[id]?.trim());
+  const splitCatalog = defaultIds.length !== candidateIds.length;
+  const [checks, setChecks] = useState<Record<string, { valid: boolean; allowCustom: boolean }>>({});
+  const report = (id: string) => (valid: boolean, allowCustom: boolean) =>
+    setChecks(previous => ({ ...previous, [id]: { valid, allowCustom } }));
+  const activeChecks = candidateIds.map(id => checks[models[id]?.trim() ? id : '']);
+  const valid = protocolCompatible && candidateIds.length > 0 && activeChecks.every(check => check?.valid);
+  const allowCustom = activeChecks.some(check => check?.allowCustom);
+  const notifyValidity = useRef(onCatalogValidity);
+  useLayoutEffect(() => { notifyValidity.current = onCatalogValidity; }, [onCatalogValidity]);
+  useLayoutEffect(() => { notifyValidity.current(valid, allowCustom); }, [valid, allowCustom]);
+  const changeDefault = (upstream_model: string) => onChange({
+    ...draft, upstream_model,
+    public_model: !draft.public_model.trim() || draft.public_model === draft.upstream_model ? upstream_model : draft.public_model,
+    custom_model_confirmed: false,
+  });
+  const pickerProps = { token, tenant, upstreams, providers, protocol: draft.protocol, customModelConfirmed: draft.custom_model_confirmed };
+  const defaultLabel = zh ? '默认上游模型（含组账号）' : 'Default upstream model (including groups)';
   const singleProtocol = candidateIds.length > 0
     ? knownProtocols.filter((protocol) => candidateProtocolSets.every((values) => values && values.length > 0 && values.includes(protocol)))
     : [];
@@ -1322,7 +1354,7 @@ function RouteFields({ token, tenant, draft, existingSelection, upstreams, provi
     <MultiCombobox label={t('routes.explicitUpstreams')} options={upstreamOptions} value={selections(draft.upstream_account_ids, upstreamOptions)} onChange={(selected) => {
       const upstream_account_ids = selected.map((item) => item.value);
       const upstream_account_id = upstream_account_ids[0] ?? '';
-      onChange({ ...draft, upstream_account_id, upstream_account_ids });
+      onChange({ ...draft, upstream_account_id, upstream_account_ids, upstream_models_by_account: explicitModels(upstream_account_ids, models) });
     }} placeholder={t('routes.searchUpstreams')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.explicitUpstreamsHint')} />
     <AdvancedFormSection action title={journey.candidates} description={journey.candidatesHint}>
     <div className="route-group-grid">
@@ -1332,7 +1364,41 @@ function RouteFields({ token, tenant, draft, existingSelection, upstreams, provi
     </AdvancedFormSection>
     <div className="route-protocol-field"><div className="route-protocol-heading"><label htmlFor={protocolId}>{t('routes.protocol')}</label><DetailTooltip content={t('routes.protocolCompatibilityHint')}><Button appearance="subtle" type="button">{journey.protocolHelp}</Button></DetailTooltip></div><Select id={protocolId} aria-invalid={!protocolCompatible} value={draft.protocol} onChange={(event) => onChange({ ...draft, protocol: event.target.value })}>{knownProtocols.map((protocol) => <option disabled={candidateIds.length > 0 && !supportedByAll.includes(protocol)} key={protocol} value={protocol}>{protocol === 'generation' ? t('routes.generation') : protocol === 'openai-audio' ? 'OpenAI Audio' : protocol === 'anthropic' ? 'Anthropic' : 'OpenAI'}</option>)}</Select></div>
     {!protocolCompatible && <p className="field-error" role="alert">{t('routes.protocolIncompatible')}</p>}
-    <UpstreamModelCombobox token={token} tenant={tenant} upstreams={upstreams} providers={providers} accountIds={draft.upstream_account_ids} includedProviderGroupIds={draft.included_provider_group_ids} excludedProviderGroupIds={draft.excluded_provider_group_ids} syncAccountIds={candidateIds} protocol={draft.protocol} value={draft.upstream_model} onChange={(upstream_model) => onChange({ ...draft, upstream_model, public_model: !draft.public_model.trim() || draft.public_model === draft.upstream_model ? upstream_model : draft.public_model, custom_model_confirmed: false })} onProtocolInferred={(protocol) => { const inferredProtocol = inferManagedRouteProtocol(protocol); if (inferredProtocol && draft.protocol !== inferredProtocol) onChange({ ...draft, protocol: inferredProtocol }); }} customModelConfirmed={draft.custom_model_confirmed} existingSelection={existingSelection} onValidityChange={(valid, allowCustom) => onCatalogValidity(valid && protocolCompatible, allowCustom)} />
+    {splitCatalog && !defaultIds.length
+      ? <label>{defaultLabel}<Input required value={draft.upstream_model} onChange={(_, data) => changeDefault(data.value)} /></label>
+      : <div role="group" aria-label={defaultLabel}>
+        <UpstreamModelCombobox {...pickerProps} existingSelection={existingSelection}
+          accountIds={splitCatalog ? defaultIds : draft.upstream_account_ids}
+          includedProviderGroupIds={splitCatalog ? [] : draft.included_provider_group_ids}
+          excludedProviderGroupIds={splitCatalog ? [] : draft.excluded_provider_group_ids}
+          syncAccountIds={defaultIds} value={draft.upstream_model} onChange={changeDefault}
+          onProtocolInferred={(protocol) => { const inferredProtocol = inferManagedRouteProtocol(protocol); if (inferredProtocol && draft.protocol !== inferredProtocol) onChange({ ...draft, protocol: inferredProtocol }); }}
+          onValidityChange={report('')} />
+      </div>}
+    {draft.upstream_account_ids.length > 0 && <div className="route-group-grid">
+      <small className="field-hint">{zh ? '组内账号使用默认模型。直接选择的账号可单独选择或输入模型名，留空沿用默认值。' : 'Group members use the default model. For directly selected accounts, choose or enter a model name, or leave it blank to use the default.'}</small>
+      {selections(draft.upstream_account_ids, upstreamOptions).map(({ value: id, label }) => {
+        const editingModel = models[id] !== undefined;
+        const update = (name?: string) => {
+          const next = { ...models };
+          if (name === undefined) delete next[id];
+          else next[id] = name;
+          onChange({ ...draft, upstream_models_by_account: next });
+        };
+        return <div key={id} role="group" aria-label={label}>
+          <div className="route-protocol-heading">
+            <strong>{label}</strong>
+            <Button type="button" appearance="subtle" onClick={() => update(editingModel ? undefined : '')}>
+              {editingModel ? (zh ? '恢复默认' : 'Use default') : (zh ? '单独设置' : 'Set model')}
+            </Button>
+          </div>
+          {editingModel && <UpstreamModelCombobox {...pickerProps} accountIds={[id]} syncAccountIds={[id]}
+            includedProviderGroupIds={[]} excludedProviderGroupIds={[]} value={models[id]}
+            existingSelection={existingSelection && Boolean(models[id])}
+            onChange={update} onValidityChange={report(id)} />}
+        </div>;
+      })}
+    </div>}
     <AdvancedFormSection action title={journey.priority} invalid={!priorityValid}>
     <label>{t('routes.priority')}<Input type="number" required step={1} aria-invalid={!priorityValid} aria-describedby={priorityHintId} min={-1000000} max={1000000} value={Number.isNaN(draft.priority) ? '' : String(draft.priority)} onChange={(event) => onChange({ ...draft, priority: event.target.valueAsNumber })} /></label><small id={priorityHintId} className={priorityValid ? 'field-hint' : 'field-error'}>{t('routes.priorityHint')}</small>
     </AdvancedFormSection>
@@ -1345,8 +1411,13 @@ function RouteFields({ token, tenant, draft, existingSelection, upstreams, provi
     <section className="form-journey-preview" aria-label={journey.preview}>
       <h4>{journey.preview}</h4>
       <dl><div><dt>{t('routes.publicModel')}</dt><dd>{draft.public_model.trim() || journey.noModel}</dd></div>
-        <div><dt>{t('routes.upstreamModel')}</dt><dd>{draft.upstream_model.trim() || journey.noModel}</dd></div>
-        <div><dt>{t('routes.upstream')}</dt><dd>{candidateIds.length ? candidateIds.map(id => { const account = upstreams.find(value => value.id === id); const label = `${account?.name?.trim() || (zh ? '未知账号' : 'Unknown account')} · ${providerDisplayName(account?.driver, providers, locale)}`; return <DetailTooltip key={id} content={label}><span tabIndex={0} className="route-scope-item">{label}</span></DetailTooltip>; }) : journey.noUpstream}</dd></div>
+        <div><dt>{splitCatalog ? defaultLabel : t('routes.upstreamModel')}</dt><dd>{draft.upstream_model.trim() || journey.noModel}</dd></div>
+        <div><dt>{t('routes.upstream')}</dt><dd>{candidateIds.length ? candidateIds.map(id => {
+          const account = upstreams.find(value => value.id === id);
+          const model = models[id]?.trim() || draft.upstream_model.trim() || journey.noModel;
+          const label = `${account?.name?.trim() || (zh ? '未知账号' : 'Unknown account')} · ${providerDisplayName(account?.driver, providers, locale)}${splitCatalog ? ` → ${model}` : ''}`;
+          return <DetailTooltip key={id} content={label}><span tabIndex={0} className="route-scope-item">{label}</span></DetailTooltip>;
+        }) : journey.noUpstream}</dd></div>
         <div><dt>{t('routes.routeGroups')} ({formatNumber(routeGroupValue.length, locale)})</dt><dd>{routeGroupValue.length ? routeGroupValue.map(group => <DetailTooltip key={group.value} content={group.created ? (zh ? '保存时创建此路由组' : 'Create this route group on save') : `${zh ? '路由组 ID' : 'Route group ID'}: ${group.value}`}><span tabIndex={0} className="route-scope-item">{group.created ? `${group.label} (${zh ? '待创建' : 'New'})` : routeGroups.find(value => value.id === group.value)?.name ?? (zh ? '未知路由组' : 'Unknown route group')}</span></DetailTooltip>) : (zh ? '未加入路由组' : 'No route groups selected')}<p className="field-hint">{zh ? '已授权这些组的凭据可使用此路由；组成员变化会影响访问范围。' : 'Credentials granted these groups can use this route; changing group members changes access.'}</p></dd></div>
         <div><dt>{zh ? '直接授权凭据' : 'Direct credential grants'} ({formatNumber(draft.granted_credential_ids.length, locale)})</dt><dd>{draft.granted_credential_ids.length ? draft.granted_credential_ids.map(id => <DetailTooltip key={id} content={`${zh ? '凭据 ID' : 'Credential ID'}: ${id}`}><span tabIndex={0} className="route-scope-item">{credentials.find(value => value.key_id === id)?.alias ?? (credentialLabels?.scope === labelScope ? credentialLabels.labels[id] : undefined) ?? (zh ? '未取得凭据名称' : 'Credential name unavailable')}</span></DetailTooltip>) : (zh ? '无直接授权；路由组授权单独生效。' : 'No direct grants; route-group grants apply independently.')}</dd></div></dl>
     </section>
@@ -1518,10 +1589,12 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setCredentialsRequested(true);
     setEditing(route);
     setEditCatalog({ valid: false, allowCustom: false });
+    const accountIds = route.upstream_account_ids ?? (route.upstream_account_id ? [route.upstream_account_id] : []);
     setEditForm({
       public_model: route.public_model,
+      upstream_models_by_account: explicitModels(accountIds, route.upstream_models_by_account),
       upstream_account_id: route.upstream_account_id ?? route.upstream_account_ids?.[0] ?? '',
-      upstream_account_ids: route.upstream_account_ids ?? (route.upstream_account_id ? [route.upstream_account_id] : []),
+      upstream_account_ids: accountIds,
       upstream_model: route.upstream_model,
       protocol: route.protocol,
       priority: route.priority,
