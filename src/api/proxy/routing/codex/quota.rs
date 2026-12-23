@@ -875,11 +875,24 @@ fn structured_temporary_error(error: &serde_json::Map<String, Value>) -> bool {
 fn queue_rejected(value: &Value) -> bool {
     // Only the error-only envelope with an explicit pacing refusal is replayable.
     // A generic rate-limit type alone can also indicate exhausted credit.
-    value.as_object().is_some_and(|root| root.len() == 2)
+    let Some(root) = value.as_object() else {
+        return false;
+    };
+    let Some(error) = value["error"].as_object() else {
+        return false;
+    };
+    root.keys()
+        .all(|k| matches!(k.as_str(), "type" | "error" | "request_id"))
+        && error
+            .keys()
+            .all(|k| matches!(k.as_str(), "type" | "code" | "message" | "request_id"))
+        && [root, error]
+            .iter()
+            .all(|obj| obj.get("request_id").is_none_or(Value::is_string))
+        && error
+            .get("message")
+            .is_none_or(|message| message == "当前模型请求较多，排队已满或等待超时，请稍后重试。")
         && value["type"] == "error"
-        && value["error"]
-            .as_object()
-            .is_some_and(|error| error.len() == 2)
         && value["error"]["type"] == "rate_limit_error"
         && value["error"]["code"].as_str().is_some_and(|code| {
             code == "pacing_busy"
@@ -1064,8 +1077,11 @@ mod tests {
         started["usage"] = json!({"output_tokens":1});
         let mut exhausted = busy.clone();
         exhausted["error"]["code"] = json!("insufficient_quota");
+        let mut conflicting = busy.clone();
+        conflicting["error"]["message"] = json!("Insufficient Balance");
         for (body, expected) in [
             (busy.to_string(), true),
+            (conflicting.to_string(), false),
             (started.to_string(), false),
             (exhausted.to_string(), false),
             (

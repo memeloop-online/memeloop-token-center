@@ -1,6 +1,10 @@
 use super::*;
 
 async fn install_direct_primary(fixture: &ResilientRouteFixture) -> sqlx::AnyPool {
+    install_api_key_primary(fixture, "https://api.deepseek.com").await
+}
+
+async fn install_api_key_primary(fixture: &ResilientRouteFixture, base_url: &str) -> sqlx::AnyPool {
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let credential = UpstreamCredential::ApiKey {
         value: "fixture-deepseek-key".into(),
@@ -10,8 +14,8 @@ async fn install_direct_primary(fixture: &ResilientRouteFixture) -> sqlx::AnyPoo
     let sealed =
         crate::provider::seal_credential(&credential, fixture.state.config.key_pepper.as_bytes())
             .unwrap();
-    sqlx::query("UPDATE upstream_accounts SET auth_kind='api_key',config_json=json_set(config_json,'$.base_url','https://api.deepseek.com') WHERE id=$1")
-        .bind(fixture.accounts[0].to_string()).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE upstream_accounts SET auth_kind='api_key',config_json=json_set(config_json,'$.base_url',$2) WHERE id=$1")
+        .bind(fixture.accounts[0].to_string()).bind(base_url).execute(&pool).await.unwrap();
     sqlx::query(
         "UPDATE upstream_credentials SET credential_ciphertext=$1 WHERE upstream_account_id=$2",
     )
@@ -25,6 +29,53 @@ async fn install_direct_primary(fixture: &ResilientRouteFixture) -> sqlx::AnyPoo
 
 fn refusal() -> Value {
     json!({"error":{"message":"Rate limit exceeded","type":"rate_limit_error","code":null,"param":null}})
+}
+
+#[tokio::test]
+async fn http_json_queue_retries_responses_via_chat_on_same_account() {
+    let primary = MockServer::start().await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(move |_: &wiremock::Request| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("retry-after", "0").set_body_json(json!({
+                    "type":"error", "request_id":"req-example",
+                    "error":{"message":"当前模型请求较多，排队已满或等待超时，请稍后重试。",
+                        "type":"rate_limit_error","code":"sandmeta_pacing_busy","request_id":"req-example"}
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id":"chatcmpl-test","object":"chat.completion","model":"upstream-0","created":1,
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"queue recovered"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}
+                }))
+            }
+        })
+        .expect(2).mount(&primary).await;
+    let fixture = resilient_route_fixture("http-json-queue", &[(primary.uri(), 0)]).await;
+    let pool = install_api_key_primary(&fixture, &primary.uri()).await;
+    sqlx::query("UPDATE upstream_accounts SET config_json=json_set(config_json,'$.responses_transport','chat_completions') WHERE id=$1")
+        .bind(fixture.accounts[0].to_string()).execute(&pool).await.unwrap();
+    let request = Request::post("/v1/responses")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
+        .body(Body::from(
+            json!({"model":fixture.model,"input":"queue","stream":false}).to_string(),
+        ))
+        .unwrap();
+    let response = router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["output"][0]["content"][0]["text"], "queue recovered");
+    primary.verify().await;
+    pool.close().await;
 }
 
 #[tokio::test]
