@@ -1,4 +1,5 @@
 import { ModelRouteTable } from '../ModelRouteTable';
+import { lazy, Suspense } from 'react';
 import { ClientCredentialValueEditor } from '../ClientCredentialValueEditor';
 import { HealthProbeSettings } from '../HealthProbeSettings';
 import { useConfirmDialog } from '../../useConfirmDialog';
@@ -1352,11 +1353,14 @@ function RouteFields({ token, tenant, draft, existingSelection, upstreams, provi
   </div>;
 }
 
+const RouteFlow = lazy(() => import('../RouteFlow'));
+
 function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, providers, catalogReady = false, catalogLoading = false, catalogError = '', onRetryCatalog, renderModelRouteActions }: {
   token: string; tenant: string; writeTenant?: string; upstreams: UpstreamAccount[]; providers: ProviderType[];
   catalogReady?: boolean; catalogLoading?: boolean; catalogError?: string; onRetryCatalog?: () => void;
   renderModelRouteActions?: (route: ModelRouteView) => ReactNode;
 }) {
+  const [showFlow, setShowFlow] = useState(false);
   const { locale, t } = useI18n();
   const [modelSearch, setModelSearch] = useState('');
   const focusedRoute = useRef('');
@@ -1573,6 +1577,13 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     <GroupManager kind="provider" token={token} tenant={writeTenant} groups={providerGroups.groups} resources={scopedUpstreams.map((value) => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} accountsComplete={accountCatalogComplete} onChanged={providerGroups.load} />
     <GroupManager kind="route" token={token} tenant={writeTenant} groups={routeGroups.groups} accounts={scopedUpstreams.map(value => ({ value: value.id, label: value.name, description: providerDisplayName(value.driver, providers, locale) }))} routes={manageableRoutes} providerGroups={providerGroups.groups} resources={groupRouteOptions} accountsComplete={accountCatalogComplete} routesComplete={routesComplete && providerGroups.complete} onChanged={async () => { await Promise.all([routeGroups.load(), load()]); }} />
   </section>
+  {writeTenant && <div>
+    <Button aria-expanded={showFlow} onClick={() => { setShowFlow(!showFlow); setCredentialsRequested(true); }}>{t('routes.flow')}</Button>
+    {showFlow && <Suspense fallback={<LoadingState label={t('common.loading')} variant="detail" />}>
+      <RouteFlow key={writeTenant} tenant={writeTenant} token={token} routes={manageableRoutes} upstreams={scopedUpstreams}
+        providers={providerGroups.groups} groups={routeGroups.groups} clients={credentials} />
+    </Suspense>}
+  </div>}
   <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
   <section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('routes.title')}</h2><p className="muted">{t('routes.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>{error && <Notice>{error}</Notice>}{providerGroups.error && <Notice>{providerGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{credentialError && <Notice>{credentialError}</Notice>}{message && <div ref={successNotice} tabIndex={-1} className="notice success" role="status">{message}</div>}<ModelRouteTable token={token} routes={statusFilter.values} tenant={tenant} upstreams={upstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups}

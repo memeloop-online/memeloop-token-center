@@ -39,7 +39,7 @@ interface EChartProps {
   onClick?: (event: EChartClick) => void;
   option: EChartsCoreOption;
   style?: CSSProperties;
-  timeZone: string;
+  timeZone?: string;
 }
 
 function chartTheme(mode: 'light' | 'dark') {
@@ -101,7 +101,7 @@ export function EChart({ ariaLabel, className = '', locale, onClick, option, sty
   }, [option]);
 
   return <div
-    aria-label={`${ariaLabel} (${timeZone})`}
+    aria-label={timeZone ? `${ariaLabel} (${timeZone})` : ariaLabel}
     className={`usage-echart ${className}`.trim()}
     ref={hostRef}
     role="img"
