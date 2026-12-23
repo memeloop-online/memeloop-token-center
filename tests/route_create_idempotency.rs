@@ -243,6 +243,10 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
         "public_model": " route-create-owned ",
         "upstream_account_ids": [fixture.secondary_upstream_id, fixture.upstream_id, fixture.upstream_id],
         "upstream_model": " unlisted-route-create-idempotency-model ",
+        "upstream_models_by_account": {
+            (fixture.upstream_id.to_string()): "unlisted-route-create-idempotency-model",
+            (fixture.secondary_upstream_id.to_string()): " secondary-model "
+        },
         "protocol": "openai",
         "priority": 0,
         "route_group_names": ["Route Create Owned Group", " route create owned group "],
@@ -259,9 +263,12 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(disposition(&headers), "created");
     assert_ne!(owned_route["id"], legacy_id);
+    let overrides = json!({(fixture.secondary_upstream_id.to_string()): "secondary-model"});
+    assert_eq!(owned_route["upstream_models_by_account"], overrides);
 
     let mut normalized_replay = owned_body.clone();
     normalized_replay["public_model"] = json!("route-create-owned");
+    normalized_replay["upstream_models_by_account"] = overrides.clone();
     normalized_replay["upstream_account_ids"] =
         json!([fixture.upstream_id, fixture.secondary_upstream_id]);
     normalized_replay["upstream_model"] = json!("unlisted-route-create-idempotency-model");
@@ -276,6 +283,17 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
     assert_eq!(status, StatusCode::OK);
     assert_eq!(disposition(&headers), "reused");
     assert_eq!(replay["id"], owned_route["id"]);
+
+    let mut changed_models = normalized_replay.clone();
+    changed_models["upstream_models_by_account"] = json!({});
+    let (status, _, _) = request_json(
+        fixture.state.clone(),
+        &fixture.write_token,
+        changed_models,
+        Some(operation_key),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
 
     let mut conflicting = normalized_replay;
     conflicting["priority"] = json!(1);
@@ -537,6 +555,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
                 protocol: "openai".to_owned(),
                 priority: 1,
                 upstream_account_ids: vec![fixture.upstream_id, fixture.secondary_upstream_id],
+                upstream_models_by_account: None,
                 included_provider_group_ids: Vec::new(),
                 excluded_provider_group_ids: Vec::new(),
                 route_group_ids: vec![owned_group_id],
@@ -551,6 +570,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
         )
         .await
         .expect("update owned route");
+    assert_eq!(json!(updated_route.1.upstream_models_by_account), overrides);
     let (status, headers, updated_route_replay) = request_json(
         fixture.state.clone(),
         &fixture.write_token,
@@ -627,6 +647,7 @@ async fn exercise_route_create_idempotency(database_url: String, tenant: String)
                 protocol: "openai".to_owned(),
                 priority: 1,
                 upstream_account_ids: vec![primary_upstream_id],
+                upstream_models_by_account: None,
                 included_provider_group_ids: Vec::new(),
                 excluded_provider_group_ids: Vec::new(),
                 route_group_ids: vec![owned_group_id],

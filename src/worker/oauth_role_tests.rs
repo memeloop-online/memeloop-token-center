@@ -181,6 +181,7 @@ async fn three_role_contract() {
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![ids[0]],
+            upstream_models_by_account: Default::default(),
             included_provider_group_ids: vec![],
             excluded_provider_group_ids: vec![],
             route_group_ids: vec![],

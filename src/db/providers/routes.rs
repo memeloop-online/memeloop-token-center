@@ -481,21 +481,29 @@ impl Database {
         upstream_account_id: Option<Uuid>,
         key_material: &[u8],
     ) -> Result<Option<ResolvedUpstream>, AppError> {
-        let sql = if upstream_account_id.is_some() {
-            "SELECT r.id AS route_id, r.upstream_model, a.id AS account_id, a.updated_at AS transport_revision, a.credential_generation, a.driver, a.config_json, c.credential_ciphertext FROM model_routes r JOIN upstream_accounts a ON a.id = r.upstream_account_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > $5) WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = $3 AND a.id = $4 AND r.enabled = 1 AND r.archived_at IS NULL AND a.status = 'active' ORDER BY r.priority ASC, r.id ASC LIMIT 1"
-        } else {
-            "SELECT r.id AS route_id, r.upstream_model, a.id AS account_id, a.updated_at AS transport_revision, a.credential_generation, a.driver, a.config_json, c.credential_ciphertext FROM model_routes r JOIN upstream_accounts a ON a.id = r.upstream_account_id JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > $4) WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = $3 AND r.enabled = 1 AND r.archived_at IS NULL AND a.status = 'active' ORDER BY r.priority ASC, r.id ASC LIMIT 1"
-        };
-        let query = sqlx::query(sql)
-            .bind(tenant_id.to_string())
-            .bind(public_model)
-            .bind(protocol);
-        let query = if let Some(account_id) = upstream_account_id {
-            query.bind(account_id.to_string()).bind(unix_millis())
-        } else {
-            query.bind(unix_millis())
-        };
-        let row = query.fetch_optional(&self.pool).await?;
+        let row = sqlx::query(
+            "SELECT r.id AS route_id, COALESCE(d.upstream_model, r.upstream_model) AS upstream_model,
+                    a.id AS account_id, a.updated_at AS transport_revision, a.credential_generation,
+                    a.driver, a.config_json, c.credential_ciphertext
+             FROM model_routes r
+             JOIN upstream_accounts a ON a.tenant_id = r.tenant_id AND a.id = r.upstream_account_id
+             LEFT JOIN model_route_upstream_accounts d ON d.tenant_id = r.tenant_id
+              AND d.model_route_id = r.id AND d.upstream_account_id = a.id
+             JOIN upstream_credentials c ON c.upstream_account_id = a.id
+              AND c.generation = a.credential_generation AND c.revoked_at IS NULL
+              AND (c.expires_at IS NULL OR c.expires_at > $5)
+             WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = $3
+               AND a.id = COALESCE($4, r.upstream_account_id)
+               AND r.enabled = 1 AND r.archived_at IS NULL AND a.status = 'active'
+             ORDER BY r.priority ASC, r.id ASC LIMIT 1",
+        )
+        .bind(tenant_id.to_string())
+        .bind(public_model)
+        .bind(protocol)
+        .bind(upstream_account_id.map(|id| id.to_string()))
+        .bind(unix_millis())
+        .fetch_optional(&self.pool)
+        .await?;
         let Some(row) = row else {
             return Ok(None);
         };

@@ -190,6 +190,7 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
             "route_group_names": ["route-group-a"],
             "granted_credential_ids": [key_a.key_id],
             "upstream_model": "custom-a",
+            "upstream_models_by_account": {(account_a.id.to_string()): "account-a-only"},
             "protocol": "openai",
             "priority": 0,
             "custom_model_confirmed": true
@@ -229,6 +230,11 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
     assert_eq!(listed.len(), 1, "tenant filter must scope the base page");
     let listed = &listed[0];
     assert_eq!(listed["id"], route_a["id"]);
+    assert_eq!(listed["upstream_model"], "custom-a");
+    assert_eq!(
+        listed["upstream_models_by_account"],
+        json!({(account_a.id.to_string()): "account-a-only"})
+    );
     assert_ne!(listed["id"], route_b["id"]);
     assert_eq!(
         strings(listed, "upstream_account_ids"),
@@ -255,6 +261,31 @@ async fn model_route_list_batches_enrichment_and_keeps_tenants_isolated() {
     assert_eq!(strings(listed, "route_group_ids").len(), 1);
     assert!(listed.get("credential_group_ids").is_none());
     assert!(!listed.to_string().contains(&account_b.id.to_string()));
+
+    let route_id = listed["id"].as_str().unwrap();
+    let path = format!("/internal/v1/model-routes/{route_id}/routing");
+    let mut edit = json!({
+        "tenant_external_id": "list-tenant-a",
+        "upstream_account_ids": listed["upstream_account_ids"],
+        "included_provider_group_ids": listed["included_provider_group_ids"],
+        "excluded_provider_group_ids": listed["excluded_provider_group_ids"],
+        "route_group_ids": listed["route_group_ids"],
+        "granted_credential_ids": listed["granted_credential_ids"],
+        "expected_updated_at": listed["updated_at"],
+        "expected_grant_revision": listed["grant_revision"],
+        "custom_model_confirmed": true,
+        "upstream_models_by_account": {(account_b.id.to_string()): "unselected"}
+    });
+    let (status, _) = request_json(&state, "PUT", &path, &service.token, Some(edit.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    edit["upstream_models_by_account"] = json!({});
+    let (status, saved) = request_json(&state, "PUT", &path, &service.token, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["upstream_models_by_account"], json!({}));
+    assert_eq!(
+        saved["granted_credential_ids"],
+        listed["granted_credential_ids"]
+    );
 }
 
 #[tokio::test]

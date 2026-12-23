@@ -26,6 +26,7 @@ pub(super) struct ReplaceRouteRoutingRequest {
     tenant_external_id: String,
     #[serde(default)]
     upstream_account_ids: Vec<Uuid>,
+    upstream_models_by_account: Option<std::collections::BTreeMap<Uuid, String>>,
     #[serde(default)]
     included_provider_group_ids: Vec<Uuid>,
     #[serde(default)]
@@ -68,6 +69,7 @@ pub(super) async fn replace_route_routing(
             .replace_route_routing(
                 route_id,
                 ReplaceRouteRoutingInput {
+                    upstream_models_by_account: body.upstream_models_by_account,
                     tenant_external_id: body.tenant_external_id,
                     upstream_account_ids: body.upstream_account_ids,
                     included_provider_group_ids: body.included_provider_group_ids,

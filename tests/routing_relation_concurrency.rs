@@ -76,6 +76,7 @@ async fn exercise_relation_cas(database_url: String, tenant: &str) {
             priority: 0,
             enabled: true,
             upstream_account_ids: vec![account.id],
+            upstream_models_by_account: Default::default(),
             included_provider_group_ids: Vec::new(),
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: vec![route_group.id],
@@ -113,6 +114,7 @@ async fn exercise_relation_cas(database_url: String, tenant: &str) {
         ReplaceRouteRoutingInput {
             tenant_external_id: tenant.to_owned(),
             upstream_account_ids: vec![account.id],
+            upstream_models_by_account: None,
             included_provider_group_ids: Vec::new(),
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: vec![route_group.id],
@@ -201,6 +203,7 @@ async fn exercise_relation_cas(database_url: String, tenant: &str) {
         ReplaceRouteRoutingInput {
             tenant_external_id: tenant.to_owned(),
             upstream_account_ids: vec![account.id],
+            upstream_models_by_account: None,
             included_provider_group_ids: Vec::new(),
             excluded_provider_group_ids: Vec::new(),
             route_group_ids: Vec::new(),

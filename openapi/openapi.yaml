@@ -11474,6 +11474,10 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
         expected_updated_at: { type: integer, format: int64 }
+    UpstreamModelsByAccount:
+      type: object
+      description: Sparse upstream model names keyed by explicit account UUID. Omit on edit to preserve retained overrides, or send an empty object to clear. Groups use upstream_model.
+      additionalProperties: { type: string, minLength: 1, maxLength: 500 }
     CreateModelRouteRequest:
       type: object
       additionalProperties: false
@@ -11503,6 +11507,7 @@ components:
           items: { type: string, format: uuid }
           default: []
         upstream_model: { type: string, minLength: 1, maxLength: 500 }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000, default: 0 }
         enabled:
@@ -11574,6 +11579,7 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
         upstream_model: { type: string, minLength: 1, maxLength: 500 }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000 }
         included_provider_group_ids:
@@ -11630,6 +11636,7 @@ components:
           maxItems: 500
           uniqueItems: true
           items: { type: string, format: uuid }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         included_provider_group_ids:
           type: array
           maxItems: 500
@@ -11666,9 +11673,10 @@ components:
     ModelRouteRouting:
       type: object
       additionalProperties: false
-      required: [route_id, upstream_account_ids, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, updated_at, grant_revision]
+      required: [route_id, upstream_account_ids, upstream_models_by_account, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, updated_at, grant_revision]
       properties:
         route_id: { type: string, format: uuid }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         upstream_account_ids:
           type: array
           maxItems: 500
@@ -11764,7 +11772,7 @@ components:
     ModelRoute:
       type: object
       additionalProperties: false
-      required: [id, tenant_id, tenant_external_id, public_model, upstream_account_id, upstream_account_ids, upstream_model, protocol, priority, enabled, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, grant_revision, created_at, updated_at]
+      required: [id, tenant_id, tenant_external_id, public_model, upstream_account_id, upstream_account_ids, upstream_model, upstream_models_by_account, protocol, priority, enabled, included_provider_group_ids, excluded_provider_group_ids, route_group_ids, granted_credential_ids, candidate_upstream_account_ids, custom_model_confirmed, grant_revision, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         tenant_id: { type: string, format: uuid }
@@ -11781,6 +11789,7 @@ components:
           uniqueItems: true
           items: { type: string, format: uuid }
         upstream_model: { type: string }
+        upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000 }
         enabled: { type: boolean }

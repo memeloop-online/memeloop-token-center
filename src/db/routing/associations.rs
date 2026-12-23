@@ -18,6 +18,7 @@ pub(super) struct RouteAssociationReplacement<'a> {
     pub(super) route_id: Uuid,
     pub(super) tenant_id: &'a str,
     pub(super) upstream_model: &'a str,
+    pub(super) models: &'a super::types::AccountModels,
     pub(super) upstream_ids: &'a [Uuid],
     pub(super) included_provider_group_ids: &'a [Uuid],
     pub(super) excluded_provider_group_ids: &'a [Uuid],
@@ -147,6 +148,7 @@ pub(super) async fn replace_route_associations(
         route_id,
         tenant_id,
         upstream_model,
+        models,
         upstream_ids,
         included_provider_group_ids,
         excluded_provider_group_ids,
@@ -155,8 +157,15 @@ pub(super) async fn replace_route_associations(
         custom_model_confirmed,
     } = replacement;
     if custom_model_confirmed {
-        ensure_explicit_custom_reservation_bounds(tx, tenant_id, upstream_model, upstream_ids)
+        for id in upstream_ids {
+            ensure_explicit_custom_reservation_bounds(
+                tx,
+                tenant_id,
+                models.get(id).map_or(upstream_model, String::as_str),
+                std::slice::from_ref(id),
+            )
             .await?;
+        }
     }
     sqlx::query(
         "DELETE FROM model_route_group_catalog_evidence \
@@ -196,7 +205,7 @@ pub(super) async fn replace_route_associations(
         tx,
         tenant_id,
         route_id,
-        upstream_model,
+        (upstream_model, models),
         upstream_ids,
         now,
         custom_model_confirmed,
@@ -328,7 +337,7 @@ async fn insert_upstream_accounts(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     route_id: Uuid,
-    upstream_model: &str,
+    (upstream_model, models): (&str, &super::types::AccountModels),
     account_ids: &[Uuid],
     now: i64,
     custom_model_confirmed: bool,
@@ -349,7 +358,11 @@ async fn insert_upstream_accounts(
                 .bind(tenant_id)
                 .bind(route_id.to_string())
                 .bind(account_id.to_string())
-                .bind(upstream_model)
+                .bind(
+                    models
+                        .get(account_id)
+                        .map_or(upstream_model, String::as_str),
+                )
                 .bind(now)
                 .bind(catalog_policy);
         }

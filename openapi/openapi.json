@@ -26108,6 +26108,15 @@
           }
         }
       },
+      "UpstreamModelsByAccount": {
+        "type": "object",
+        "description": "Sparse upstream model names keyed by explicit account UUID. Omit on edit to preserve retained overrides, or send an empty object to clear. Groups use upstream_model.",
+        "additionalProperties": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        }
+      },
       "CreateModelRouteRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -26175,6 +26184,9 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 500
+          },
+          "upstream_models_by_account": {
+            "$ref": "#/components/schemas/UpstreamModelsByAccount"
           },
           "protocol": {
             "type": "string",
@@ -26329,6 +26341,9 @@
             "minLength": 1,
             "maxLength": 500
           },
+          "upstream_models_by_account": {
+            "$ref": "#/components/schemas/UpstreamModelsByAccount"
+          },
           "protocol": {
             "type": "string",
             "enum": [
@@ -26462,6 +26477,9 @@
               "format": "uuid"
             }
           },
+          "upstream_models_by_account": {
+            "$ref": "#/components/schemas/UpstreamModelsByAccount"
+          },
           "included_provider_group_ids": {
             "type": "array",
             "maxItems": 500,
@@ -26533,6 +26551,7 @@
         "required": [
           "route_id",
           "upstream_account_ids",
+          "upstream_models_by_account",
           "included_provider_group_ids",
           "excluded_provider_group_ids",
           "route_group_ids",
@@ -26546,6 +26565,9 @@
           "route_id": {
             "type": "string",
             "format": "uuid"
+          },
+          "upstream_models_by_account": {
+            "$ref": "#/components/schemas/UpstreamModelsByAccount"
           },
           "upstream_account_ids": {
             "type": "array",
@@ -26748,6 +26770,7 @@
           "upstream_account_id",
           "upstream_account_ids",
           "upstream_model",
+          "upstream_models_by_account",
           "protocol",
           "priority",
           "enabled",
@@ -26796,6 +26819,9 @@
           },
           "upstream_model": {
             "type": "string"
+          },
+          "upstream_models_by_account": {
+            "$ref": "#/components/schemas/UpstreamModelsByAccount"
           },
           "protocol": {
             "type": "string",

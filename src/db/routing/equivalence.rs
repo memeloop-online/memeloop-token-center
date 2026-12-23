@@ -4,7 +4,30 @@ use sqlx::{Any, Row, Transaction};
 use uuid::Uuid;
 
 use super::super::{AppError, parse_uuid};
+use super::types::AccountModels;
 use crate::provider::ModelRouteView;
+
+pub(super) const DIRECT_MODELS: &str =
+    "SELECT d.upstream_account_id, d.upstream_model, r.upstream_model AS default_model
+     FROM model_route_upstream_accounts d
+     JOIN model_routes r ON r.id = d.model_route_id AND r.tenant_id = d.tenant_id
+     WHERE d.tenant_id = $1 AND d.model_route_id = $2 ORDER BY d.upstream_account_id";
+
+pub(super) fn direct_models(
+    rows: Vec<sqlx::any::AnyRow>,
+) -> Result<(Vec<Uuid>, AccountModels), AppError> {
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut models = AccountModels::new();
+    for row in rows {
+        let id = parse_uuid(row.try_get("upstream_account_id")?)?;
+        ids.push(id);
+        let model: String = row.try_get("upstream_model")?;
+        if model != row.try_get::<String, _>("default_model")? {
+            models.insert(id, model);
+        }
+    }
+    Ok((ids, models))
+}
 
 pub(super) fn same_ids(left: &[Uuid], right: &[Uuid]) -> bool {
     left.iter().copied().collect::<BTreeSet<_>>() == right.iter().copied().collect::<BTreeSet<_>>()
@@ -17,6 +40,7 @@ pub(super) async fn find_equivalent_route_in_transaction(
     tenant_external_id: &str,
     public_model: &str,
     upstream_model: &str,
+    models: &AccountModels,
     protocol: &str,
     priority: i64,
     enabled: bool,
@@ -46,6 +70,7 @@ pub(super) async fn find_equivalent_route_in_transaction(
             tx,
             tenant_id,
             route_id,
+            models,
             upstream_ids,
             included,
             excluded,
@@ -78,6 +103,7 @@ pub(super) async fn route_relations_match_in_transaction(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     route_id: Uuid,
+    models: &AccountModels,
     upstream_ids: &[Uuid],
     included: &[Uuid],
     excluded: &[Uuid],
@@ -85,13 +111,16 @@ pub(super) async fn route_relations_match_in_transaction(
     credential_ids: &[Uuid],
     custom_model_confirmed: bool,
 ) -> Result<bool, AppError> {
-    let actual_upstreams = select_route_ids_in_transaction(
-        tx,
-        "SELECT upstream_account_id AS id FROM model_route_upstream_accounts WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY upstream_account_id",
-        tenant_id,
-        route_id,
-    )
-    .await?;
+    let (actual_upstreams, actual_models) = direct_models(
+        sqlx::query(DIRECT_MODELS)
+            .bind(tenant_id)
+            .bind(route_id.to_string())
+            .fetch_all(&mut **tx)
+            .await?,
+    )?;
+    if &actual_models != models {
+        return Ok(false);
+    }
     let actual_included = select_route_ids_in_transaction(
         tx,
         "SELECT provider_group_id AS id FROM model_route_included_provider_groups WHERE tenant_id = $1 AND model_route_id = $2 ORDER BY provider_group_id",

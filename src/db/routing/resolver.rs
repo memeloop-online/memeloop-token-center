@@ -169,7 +169,7 @@ impl Database {
              JOIN upstream_credentials c ON c.upstream_account_id = a.id AND c.generation = a.credential_generation AND c.revoked_at IS NULL AND (c.expires_at IS NULL OR c.expires_at > $4)
              WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = 'generation'
                AND candidate.upstream_account_id = $3
-             ORDER BY r.priority, r.id LIMIT 1",
+             ORDER BY r.priority, r.id, (candidate.upstream_model = r.upstream_model) LIMIT 1",
         )
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -411,7 +411,7 @@ impl Database {
                      AND g.route_group_id IS NOT NULL AND membership.model_route_id = r.id
                  )
                )
-             ORDER BY r.priority ASC, r.id ASC, a.id ASC
+             ORDER BY r.priority ASC, r.id ASC, a.id ASC, (candidates.upstream_model = r.upstream_model)
              LIMIT $5",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
             key_pair_rank = key_pair_rank_sql(signals, 4, "candidates.upstream_model"),
@@ -622,18 +622,19 @@ impl Database {
     ) -> Result<Vec<AnyRow>, AppError> {
         let limit = PROXY_ROUTING_POLICY.candidate_query_limit();
         let configured = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT r.id AS route_id, r.priority, link.scheduling_weight, r.upstream_model,
+            "SELECT r.id AS route_id, r.priority, link.scheduling_weight,
+                    COALESCE(link.upstream_model, r.upstream_model) AS upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
                     {availability_rank} AS probe_rank, {key_pair_rank} AS key_pair_rank
              FROM model_routes r
              JOIN (
                SELECT direct.tenant_id, direct.model_route_id, direct.upstream_account_id,
-                      direct.scheduling_weight
+                      direct.scheduling_weight, direct.upstream_model
                FROM model_route_upstream_accounts direct
                UNION ALL
                SELECT included.tenant_id, included.model_route_id, member.upstream_account_id,
-                      100 AS scheduling_weight
+                      100 AS scheduling_weight, NULL
                FROM model_route_included_provider_groups included
                JOIN upstream_account_provider_groups member
                  ON member.tenant_id = included.tenant_id
@@ -648,9 +649,9 @@ impl Database {
                ON service_probe.upstream_account_id = a.id
               AND service_probe.credential_generation = a.credential_generation
               AND service_probe.transport_revision = a.updated_at
-              AND service_probe.actual_model = r.upstream_model
+              AND service_probe.actual_model = COALESCE(link.upstream_model, r.upstream_model)
              LEFT JOIN upstream_supplier_availability quota
-               ON quota.upstream_account_id = a.id AND quota.upstream_model = r.upstream_model
+               ON quota.upstream_account_id = a.id AND quota.upstream_model = COALESCE(link.upstream_model, r.upstream_model)
               AND quota.credential_generation = a.credential_generation AND quota.transport_revision = a.updated_at
              LEFT JOIN upstream_account_health legacy
                ON legacy.upstream_account_id = a.id AND legacy.credential_generation = a.credential_generation
@@ -667,10 +668,10 @@ impl Database {
                      AND g.route_group_id IS NOT NULL AND membership.model_route_id = r.id
                  )
                )
-             ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC
+             ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC, (link.upstream_model IS NULL)
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "r.upstream_model"),
+            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "COALESCE(link.upstream_model, r.upstream_model)"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -791,6 +792,8 @@ impl Database {
                 LEFT JOIN upstream_credentials credential
                   ON credential.upstream_account_id = account.id AND credential.generation = account.credential_generation
                 WHERE route.id = $1
+                ORDER BY (route_candidate.upstream_model = route.upstream_model)
+                LIMIT 1
              ) SELECT readiness, upstream_model, driver, expires_at,
                       CASE WHEN readiness = 'ready' THEN config_json ELSE NULL END AS config_json,
                       CASE WHEN readiness = 'ready' THEN credential_ciphertext ELSE NULL END AS credential_ciphertext

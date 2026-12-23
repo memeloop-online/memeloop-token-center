@@ -29,33 +29,33 @@ WITH selected_routes(route_id) AS MATERIALIZED (
 SELECT 'upstream_account' AS relation_kind,
        association.model_route_id AS route_id,
        association.upstream_account_id AS related_id,
-       CAST(NULL AS BIGINT) AS numeric_value
+       CAST(NULL AS BIGINT) AS numeric_value, association.upstream_model AS direct_model
 FROM model_route_upstream_accounts association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
 UNION ALL
 SELECT 'included_provider_group', association.model_route_id,
-       association.provider_group_id, CAST(NULL AS BIGINT)
+       association.provider_group_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_included_provider_groups association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
 UNION ALL
 SELECT 'excluded_provider_group', association.model_route_id,
-       association.provider_group_id, CAST(NULL AS BIGINT)
+       association.provider_group_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_excluded_provider_groups association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
 UNION ALL
 SELECT 'route_group', association.model_route_id,
-       association.route_group_id, CAST(NULL AS BIGINT)
+       association.route_group_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_group_memberships association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
 UNION ALL
 SELECT 'granted_credential', grant_edge.model_route_id,
-       grant_edge.key_id, CAST(NULL AS BIGINT)
+       grant_edge.key_id, CAST(NULL AS BIGINT), NULL
 FROM routing_grants grant_edge
 JOIN selected_routes selected ON selected.route_id = grant_edge.model_route_id
 WHERE grant_edge.model_route_id IS NOT NULL
 UNION ALL
 SELECT 'candidate_upstream_account', candidate.model_route_id,
-       candidate.upstream_account_id, CAST(NULL AS BIGINT)
+       candidate.upstream_account_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_eligible_upstream_accounts candidate
 JOIN selected_routes selected ON selected.route_id = candidate.model_route_id
 JOIN upstream_accounts account
@@ -64,19 +64,19 @@ JOIN upstream_accounts account
  AND account.status = 'active'
 UNION ALL
 SELECT 'custom_model_confirmed', association.model_route_id,
-       association.upstream_account_id, CAST(NULL AS BIGINT)
+       association.upstream_account_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_upstream_accounts association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
 WHERE association.catalog_policy = 'explicit_custom'
 UNION ALL
 SELECT 'custom_model_confirmed', association.model_route_id,
-       association.provider_group_id, CAST(NULL AS BIGINT)
+       association.provider_group_id, CAST(NULL AS BIGINT), NULL
 FROM model_route_included_provider_groups association
 JOIN selected_routes selected ON selected.route_id = association.model_route_id
 WHERE association.catalog_policy = 'explicit_custom'
 UNION ALL
 SELECT 'grant_revision', revision.model_route_id,
-       CAST(NULL AS TEXT), revision.revision
+       CAST(NULL AS TEXT), revision.revision, NULL
 FROM routing_grant_relation_revisions revision
 JOIN selected_routes selected ON selected.route_id = revision.model_route_id
 WHERE revision.subject_kind = 'route'
@@ -89,6 +89,7 @@ pub(crate) struct EnrichedModelRouteView {
     pub route: ModelRouteView,
     pub route_id: Uuid,
     pub upstream_account_ids: Vec<Uuid>,
+    pub upstream_models_by_account: super::types::AccountModels,
     pub included_provider_group_ids: Vec<Uuid>,
     pub excluded_provider_group_ids: Vec<Uuid>,
     pub route_group_ids: Vec<Uuid>,
@@ -100,7 +101,7 @@ pub(crate) struct EnrichedModelRouteView {
 
 #[derive(Default)]
 struct RouteAssociations {
-    upstream_account_ids: BTreeSet<Uuid>,
+    direct_models: super::types::AccountModels,
     included_provider_group_ids: BTreeSet<Uuid>,
     excluded_provider_group_ids: BTreeSet<Uuid>,
     route_group_ids: BTreeSet<Uuid>,
@@ -157,7 +158,9 @@ impl Database {
             let kind: String = row.try_get("relation_kind")?;
             match kind.as_str() {
                 "upstream_account" => {
-                    route.upstream_account_ids.insert(parse_related_id(&row)?);
+                    route
+                        .direct_models
+                        .insert(parse_related_id(&row)?, row.try_get("direct_model")?);
                 }
                 "included_provider_group" => {
                     route
@@ -192,13 +195,18 @@ impl Database {
             .into_iter()
             .map(|route| {
                 let route_id = route.id;
-                let association = associations
+                let mut association = associations
                     .remove(&route_id)
                     .ok_or(AppError::internal("list_list_enriched_model_routes_page_3"))?;
+                let upstream_account_ids = association.direct_models.keys().copied().collect();
+                association
+                    .direct_models
+                    .retain(|_, model| *model != route.upstream_model);
                 Ok(EnrichedModelRouteView {
                     route,
                     route_id,
-                    upstream_account_ids: association.upstream_account_ids.into_iter().collect(),
+                    upstream_account_ids,
+                    upstream_models_by_account: association.direct_models,
                     included_provider_group_ids: association
                         .included_provider_group_ids
                         .into_iter()
