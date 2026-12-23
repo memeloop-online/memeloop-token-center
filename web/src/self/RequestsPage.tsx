@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { Buckets, RequestTable } from '../components';
 import { Button, Disclosure, Field, Input, LoadingState, Notice, Select } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
-import type { KeyView, RequestView, SelfStats } from '../types';
+import type { KeyView, ModelCatalogResponse, RequestView, SelfStats } from '../types';
 import { selfErrorMessage } from './errors';
 import { emptyRequestFilters, requestPageSize, requestsPath, statsPath, type RequestFilters } from './requestPaths';
 import { useSelfRequestRefresh } from './useSelfRequestRefresh';
@@ -41,6 +41,26 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const requestController = useRef<AbortController | undefined>(undefined);
   const inFlight = useRef(false);
   const historyLoaded = useRef(false);
+  const [modelNames, setModelNames] = useState<string[]>([]);
+  const modelCatalogController = useRef<AbortController | undefined>(undefined);
+  const modelCatalogLoaded = useRef(false);
+  const modelListId = useId();
+
+  async function loadModelNames() {
+    if (modelCatalogLoaded.current || modelCatalogController.current) return;
+    const controller = new AbortController();
+    modelCatalogController.current = controller;
+    try {
+      const response = await api<ModelCatalogResponse>('/v1/models', credential, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setModelNames([...new Set(response.data.map((item) => item.id).filter(Boolean))]);
+      modelCatalogLoaded.current = true;
+    } catch {
+      // Exact model entry remains available; focusing the field again retries suggestions.
+    } finally {
+      if (modelCatalogController.current === controller) modelCatalogController.current = undefined;
+    }
+  }
 
   async function refreshStats(filters: RequestFilters) {
     const path = statsPath(filters);
@@ -141,6 +161,10 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
     setHasOlder(false);
     setAppliedCount(0);
     setRefreshing(false);
+    modelCatalogController.current?.abort();
+    modelCatalogController.current = undefined;
+    modelCatalogLoaded.current = false;
+    setModelNames([]);
     void fetchPage(emptyRequestFilters);
     return () => {
       statsRead.current?.controller.abort();
@@ -149,6 +173,8 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
       requestController.current?.abort();
       requestController.current = undefined;
       inFlight.current = false;
+      modelCatalogController.current?.abort();
+      modelCatalogController.current = undefined;
     };
   }, [credential]);
 
@@ -204,7 +230,10 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
             <div className="self-request-filter-grid">
               <Field label={t('traffic.from')}><Input type="datetime-local" value={filters.from} onChange={(event) => patchFilters({ from: event.target.value })} /></Field>
               <Field label={t('traffic.to')}><Input type="datetime-local" value={filters.to} onChange={(event) => patchFilters({ to: event.target.value })} /></Field>
-              <Field label={t('request.model')}><Input value={filters.model} onChange={(event) => patchFilters({ model: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
+              <Field label={t('request.model')}>
+                <Input list={modelListId} value={filters.model} onFocus={() => void loadModelNames()} onChange={(event) => patchFilters({ model: event.target.value })} placeholder={t('self.exactMatch')} />
+                <datalist id={modelListId}>{modelNames.map((name) => <option key={name} value={name} />)}</datalist>
+              </Field>
               <Field label={t('request.protocol')}><Input value={filters.protocol} onChange={(event) => patchFilters({ protocol: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
               <Field label={t('request.status')} className="self-request-field-narrow">
                 <Select value={filters.status} onChange={(event) => patchFilters({ status: event.target.value })}>
