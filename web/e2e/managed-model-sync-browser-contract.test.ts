@@ -92,6 +92,12 @@ test('primary action updates only the account catalog', { timeout: 60_000 }, asy
     await panel.getByRole('button', { name: '检查模型价格' }).waitFor();
     await panel.getByRole('button', { name: '查看模型目录' }).click();
     assert.equal(posts.length, 1);
+    await page.evaluate(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.reload();
+    await panel.getByRole('button', { name: 'Create all relay models', exact: true }).waitFor();
+    await panel.getByRole('button', { name: 'Sync model catalog', exact: true }).click();
+    await panel.getByText('Model catalog · Synced · 68', { exact: true }).waitFor();
+    await panel.getByRole('button', { name: 'View model catalog', exact: true }).waitFor();
   } finally {
     await browser.close();
     await server.close();

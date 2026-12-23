@@ -38,7 +38,6 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
   const { pending, result, message }: SyncState = state.scope === scope ? state : { scope };
   const syncing = Boolean(pending);
   const blocked = disabled || syncing || !token || !tenant || !accountId;
-  const zh = locale === 'zh-CN';
   const priceSync = result?.price;
   const priceSummary = priceSync && priceSync.status !== 'deferred' ? t('managedSync.price.summary', {
     imported: formatNumber(priceSync.imported, locale),
@@ -97,18 +96,18 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
   return <div className="managed-model-sync" aria-busy={syncing}>
     <div className="managed-model-sync-row">
       <Button appearance="primary" type="button" disabled={blocked} onClick={() => void sync('sync')}>
-        {pending === 'sync' ? t('managedSync.pending') : zh ? '同步模型目录' : 'Sync model catalog'}
+        {t(pending === 'sync' ? 'managedSync.pending' : 'managedSync.sync')}
       </Button>
       <Button appearance="secondary" type="button" disabled={blocked} onClick={() => void sync('sync-routes')}>
-        {pending === 'sync-routes' ? (zh ? '正在创建中转模型…' : 'Creating relay models…') : zh ? '创建全部中转模型' : 'Create all relay models'}
+        {t(pending === 'sync-routes' ? 'managedSync.creating' : 'managedSync.createAll')}
       </Button>
-      <span className="field-hint">{zh ? '同步目录不会创建中转模型。可在账号详情中勾选创建，或在此全部创建。' : 'Syncing the catalog does not create relay models. Select models in account details or create them all here.'}</span>
+      <span className="field-hint">{t('managedSync.hint')}</span>
     </div>
     {result && <div className="managed-model-sync-result">
       {(pending || message) && <p className="muted">{t('managedSync.previous')}</p>}
       <p role="status"><span className={`status ${result.complete ? 'ok' : 'pending'}`}>
-        {result.routes ? (result.complete ? (zh ? '中转模型处理完成' : 'Relay models processed') : (zh ? '请检查中转模型' : 'Review relay models'))
-          : `${zh ? '模型目录' : 'Model catalog'} · ${t(`providerCatalog.status.${result.status}`)} · ${formatNumber(result.count, locale)}`}
+        {result.routes ? t(result.complete ? 'managedSync.done' : 'managedSync.partial')
+          : t('managedSync.catalogSummary', { status: t(`providerCatalog.status.${result.status}`), count: formatNumber(result.count, locale) })}
       </span></p>
       {result.error && <p role="alert" className="error">{t(`providerCatalog.error.${result.error}`)}</p>}
       {result.routes && <p>{t('managedSync.summary', {
@@ -130,7 +129,7 @@ export function ManagedModelSync({ accountId, tenant, token, disabled = false, o
       {priceSync && result.reviewPrices && <p>{t(priceSync.status === 'deferred' ? 'managedSync.price.deferredHelp' : 'managedSync.price.reviewHelp')}</p>}
       {priceSync && priceSync.status !== 'deferred' && priceSync.preserved > 0 && <p className="muted">{t('managedSync.price.preservedHelp')}</p>}
       <div className="row-actions">
-        {onReviewModels && <Button appearance="secondary" type="button" disabled={reviewModelsDisabled || syncing || !token || !tenant} onClick={onReviewModels}>{zh ? '查看模型目录' : 'View model catalog'}</Button>}
+        {onReviewModels && <Button appearance="secondary" type="button" disabled={reviewModelsDisabled || syncing || !token || !tenant} onClick={onReviewModels}>{t('managedSync.reviewModels')}</Button>}
         {onReviewPricing && result.reviewPrices && <Button appearance="secondary" type="button" disabled={reviewPricingDisabled || syncing || !token || !tenant} onClick={onReviewPricing}>{t('managedSync.reviewPricing')}</Button>}
       </div>
       {result.routes && result.routes.warnings.length > 0 && <ul className="managed-model-sync-warnings">
