@@ -282,21 +282,16 @@ async fn contract(url: &str) {
             .await
             .unwrap();
     assert_eq!(nodes_before, PREFIX as i64);
-    let mut expected_nodes = PREFIX;
-    let mut requests = Vec::new();
+    let expected_nodes = PREFIX + OBSERVATIONS;
+    let mut body = base_body.clone();
     for index in 0..OBSERVATIONS {
-        let mut messages = base.clone();
         // Half are growing continuations, half are siblings with the same long prefix.
-        for tail in 0..=index / 2 {
-            messages.push(json!({"role":"assistant", "content":format!("tail {tail}")}));
-        }
-        if index % 2 == 1 {
-            messages.push(json!({"role":"user", "content":format!("branch {index}")}));
-            expected_nodes += 1;
+        let entry = if index % 2 == 0 {
+            json!({"role":"assistant", "content":format!("tail {}", index / 2)})
         } else {
-            expected_nodes += 1;
-        }
-        let body = json!({"input": messages});
+            json!({"role":"user", "content":format!("branch {index}")})
+        };
+        body["input"].as_array_mut().unwrap().push(entry);
         let request = Uuid::now_v7();
         assert_eq!(
             observe(
@@ -325,7 +320,9 @@ async fn contract(url: &str) {
             encoded.len() < 128,
             "reference storage must stay independent of prefix length"
         );
-        requests.push(request);
+        if index % 2 == 1 {
+            body["input"].as_array_mut().unwrap().pop().unwrap();
+        }
     }
     let nodes_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM context_nodes WHERE tenant_id = $1")
