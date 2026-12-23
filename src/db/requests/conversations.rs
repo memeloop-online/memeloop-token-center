@@ -1289,9 +1289,9 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<(), AppError> {
-        // A rolled-back writer conflict says nothing about archive health.
-        // Spread retries across the first two rollback tiers, even after a
-        // long wait for captures. Never sleep with a connection or lock held.
+        // Spread transient storage and writer retries across the first two
+        // rollback tiers, even after a long wait for captures. Never sleep
+        // with a connection or lock held.
         let delay_ms = 1000 + (request_id.as_u128() % 1001) as i64;
         self.defer_session_body_retry(lease_owner, request_id, Some(delay_ms))
             .await

@@ -123,6 +123,36 @@ impl From<ConversationContentError> for AppError {
 }
 
 impl Database {
+    // A failed renewal or object read can end a worker before the final
+    // archive transaction. Do not leave a stopped worker's five-minute
+    // claim in place. The normal deferral CAS excludes completed, already
+    // deferred and reassigned rows; never replay a write in this task.
+    pub(crate) async fn defer_transient_archive_failure(
+        &self,
+        owner: Uuid,
+        request: Uuid,
+        error: &AppError,
+    ) -> Result<(), AppError> {
+        let transient = match error {
+            AppError::Storage {
+                code: "object_storage_failed",
+                facts,
+            } => facts.kind == Some("transport_or_service"),
+            AppError::Internal {
+                code: "database_operation_failed",
+                facts,
+            } => {
+                matches!(self.backend, DatabaseBackend::Sqlite)
+                    && facts.kind == Some("database_busy")
+            }
+            _ => false,
+        };
+        if transient {
+            self.defer_busy_session_body_archive(owner, request).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn release_conversation_archive_lease(
         &self,
         request_id: Uuid,
