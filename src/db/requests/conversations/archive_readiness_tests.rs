@@ -1667,6 +1667,65 @@ async fn postgres_transient_object_read_yields_unfinished_archive() {
     run_postgres(None, transient_archive_read_contract).await;
 }
 
+async fn archive_pool_exhaustion_contract(url: String) {
+    use std::time::Duration;
+
+    let fixture =
+        Fixture::new_with_source_order(url, false, None, None, ArchiveBeforeTerminal::Bound, true)
+            .await;
+    let id = fixture.request_id;
+    let owner = fixture.claim_ready().await;
+    // Only constrain this worker. Keep the real auxiliary persistence pool
+    // and an independent observer for the durable handoff.
+    let mut worker = fixture.state.clone();
+    worker.db.pool = worker
+        .db
+        .pool
+        .options()
+        .clone()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_lazy_with(worker.db.pool.connect_options().as_ref().clone())
+        .into();
+    let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut attempt = Box::pin(BEFORE_LOCATOR_CHECKOUT.scope(
+        gate.clone(),
+        crate::worker::archive_session_body(&worker, owner, id),
+    ));
+    tokio::select! {
+        result = &mut attempt => panic!("worker exited before locator checkout: {result:?}"),
+        _ = gate.wait() => {}
+    }
+    let held = worker.db.pool.acquire().await.unwrap();
+    let start = unix_millis();
+    let error = tokio::time::timeout(Duration::from_secs(5), async {
+        let (_, result) = tokio::join!(gate.wait(), attempt);
+        result.unwrap_err()
+    })
+    .await
+    .expect("claim handoff must not queue on the exhausted worker pool");
+    assert!(
+        matches!(&error, AppError::Capacity { code: "database_pool_exhausted", facts }
+        if facts.kind == Some("pool_timeout"))
+    );
+    assert_short_archive_retry(&fixture, owner, &error, start).await;
+    drop(held);
+}
+
+#[tokio::test]
+async fn sqlite_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
+    run_sqlite(archive_pool_exhaustion_contract).await;
+}
+
+#[tokio::test]
+async fn postgres_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
+    run_postgres(
+        Some("archive pool handoff regression requires CI PostgreSQL"),
+        archive_pool_exhaustion_contract,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn sqlite_session_body_waits_for_capture_and_both_uploads() {
     run_sqlite(readiness_contract).await;

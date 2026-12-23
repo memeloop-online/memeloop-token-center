@@ -34,6 +34,11 @@ mod semantic_order_tests;
 #[cfg(test)]
 mod archive_readiness_tests;
 
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_LOCATOR_CHECKOUT: std::sync::Arc<tokio::sync::Barrier>;
+}
+
 use super::super::session_rollup::{
     RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
 };
@@ -1193,6 +1198,11 @@ impl Database {
         &self,
         request_id: Uuid,
     ) -> Result<Option<SessionBodyLocators>, AppError> {
+        #[cfg(test)]
+        if let Ok(gate) = BEFORE_LOCATOR_CHECKOUT.try_with(Clone::clone) {
+            gate.wait().await;
+            gate.wait().await;
+        }
         let mut connection = self.pool.acquire().await?;
         let result = Self::session_body_locators_on(&mut connection, request_id).await;
         if result.is_ok() {

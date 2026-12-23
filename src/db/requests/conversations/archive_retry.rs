@@ -134,6 +134,10 @@ impl Database {
         error: &AppError,
     ) -> Result<(), AppError> {
         let transient = match error {
+            AppError::Capacity {
+                code: "database_pool_exhausted",
+                facts,
+            } => facts.kind == Some("pool_timeout"),
             AppError::Storage {
                 code: "object_storage_failed",
                 facts,
