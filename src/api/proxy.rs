@@ -2338,7 +2338,6 @@ fn dispatch_admitted_proxy_request<'a>(
                     } else if let Some(selection) = &result.egress_selection {
                         selection.select();
                     }
-                    note_in_flight_stage(&buffered_request, "upstream_response_body");
                     break (
                         active_route,
                         result.response,
@@ -2469,6 +2468,12 @@ fn dispatch_admitted_proxy_request<'a>(
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
         let sse_memory = (status.is_success() && is_sse && !validated_compact && !buffer_codex_response)
             .then(|| buffered_request.memory.start_sse_streaming());
+        // Direct SSE hands the unread body straight to stream_response, which
+        // records response_delivery. Avoid a competing stage write and its
+        // history export; buffered and error paths still read the body here.
+        if sse_memory.is_none() {
+            note_in_flight_stage(&buffered_request, "upstream_response_body");
+        }
         drop(request_json);
         active_route.release_request_buffers();
         if let Some(conversation) = buffered_request.conversation.as_ref() {
