@@ -2,6 +2,8 @@
 
 正式版本使用 `MAJOR.MINOR.PATCH`，Git 标签为 `vMAJOR.MINOR.PATCH`。不兼容变更升级主版本，兼容功能升级次版本，兼容修复升级补丁版本。以 Cargo 包版本为准，同步锁文件、Web 与 SDK、OpenAPI、Helm 版本及默认镜像标签。按 [模板](template.md) 在版本提交内准备双语说明。CI 会校验版本一致性。
 
+正式版本的候选标签为 `vMAJOR.MINOR.PATCH-rc.N`，其中 `N` 是从 `1` 开始递增的正整数，每个候选使用新标签。候选复用正式版本的双语说明 `docs/releases/vMAJOR.MINOR.PATCH.md` 和现有构建、校验与附件生成链路；GitHub Release 标记为预发布并明确不设为 latest，使正式版本保持 latest。
+
 冻结候选并完成验收后，发布负责人仅对已核准的完整提交创建新标签。不得移动或复用历史标签。标签触发 CI 构建、签验和发布；同一提交重新构建的摘要可能变化，正式产物仍须单独核验。GitHub Release 的 `release-identity.json` 将版本、标签、提交和两个镜像引用绑定在一起。
 
 ## 按版本取证

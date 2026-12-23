@@ -619,7 +619,11 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.deepEqual(new Set(Array.isArray(githubRelease?.needs) ? githubRelease.needs : []), new Set(['changes', 'memory-binary', 'verify-ghcr-release']));
   assert.match(String(githubRelease?.if), /is_version_tag == 'true'/);
   assert.ok(githubRelease?.steps?.some((step) => step.run?.includes('create-github-release-assets.ts')));
-  assert.ok(githubRelease?.steps?.some((step) => step.run?.includes('gh release create')));
+  const releaseStep = githubRelease?.steps?.find((step) => step.run?.includes('gh release create'));
+  assert.ok(releaseStep);
+  assert.match(String(releaseStep?.run), /--prerelease --latest=false/);
+  assert.match(String(releaseStep?.run), /release_flags=\(--latest\)/);
+  assert.equal(releaseStep?.env?.IS_PRERELEASE, '${{ needs.changes.outputs.is_prerelease }}');
   const packaging = parsed.jobs?.packaging;
   const backupIf = "needs.changes.outputs.backup == 'true'";
   for (const name of backupPackagingSteps) {
@@ -645,7 +649,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.ok(Object.hasOwn(workflow.on ?? {}, 'workflow_dispatch'));
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
-  const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', backup: 'true', plugin_installer: 'true', is_version_tag: 'false' };
+  const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', backup: 'true', plugin_installer: 'true', notes_tag: 'v1.0.0', is_version_tag: 'false', is_prerelease: 'false' };
   const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };

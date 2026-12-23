@@ -90,7 +90,9 @@ jobs:
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
       version_tag: ${{ steps.release.outputs.version_tag }}
+      notes_tag: ${{ steps.release.outputs.notes_tag }}
       is_version_tag: ${{ steps.release.outputs.is_version_tag }}
+      is_prerelease: ${{ steps.release.outputs.is_prerelease }}
     steps:
       - name: Verify runner isolation and allocate a job-local directory
         id: scratch
@@ -171,7 +173,7 @@ jobs:
         run: node scripts/ci/resolve-release-metadata.ts "$GITHUB_REF" "$GITHUB_OUTPUT"
       - name: Require a completed bilingual summary before building release inputs
         env:
-          VERSION_TAG: v${{ steps.release.outputs.version }}
+          VERSION_TAG: ${{ steps.release.outputs.notes_tag }}
         run: node scripts/ci/github-release-notes.ts "$VERSION_TAG" --check-summary
 
   repository-security:
@@ -1849,6 +1851,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION_TAG: ${{ needs.changes.outputs.version_tag }}
+          IS_PRERELEASE: ${{ needs.changes.outputs.is_prerelease }}
         run: |
           if gh release view "$VERSION_TAG" >/dev/null 2>&1; then
             echo "Release $VERSION_TAG already exists; refusing to overwrite immutable assets" >&2
@@ -1858,10 +1861,16 @@ jobs:
           node scripts/ci/resolve-rollback-images.ts "$RUNNER_TEMP/github-release-assets" "$VERSION_TAG" "$GITHUB_SHA"
           node scripts/ci/github-release-notes.ts "$VERSION_TAG" "$GITHUB_SHA" "$RUNNER_TEMP/github-release-assets"
           mapfile -d '' assets < <(find "$RUNNER_TEMP/github-release-assets" -maxdepth 1 -type f ! -name RELEASE.md -print0 | sort -z)
+          if [[ "$IS_PRERELEASE" == 'true' ]]; then
+            release_flags=(--prerelease --latest=false)
+          else
+            release_flags=(--latest)
+          fi
           gh release create "$VERSION_TAG" "${assets[@]}" \
             --verify-tag \
             --title "MemeLoop Token Center $VERSION_TAG" \
-            --notes-file "$RUNNER_TEMP/github-release-assets/RELEASE.md"
+            --notes-file "$RUNNER_TEMP/github-release-assets/RELEASE.md" \
+            "${release_flags[@]}"
 
   packaging:
     needs: changes
@@ -1886,7 +1895,7 @@ jobs:
         id: preview
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          VERSION_TAG: v${{ needs.changes.outputs.version }}
+          VERSION_TAG: ${{ needs.changes.outputs.notes_tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if git diff --quiet "$BASE_SHA" HEAD -- "docs/releases/$VERSION_TAG.md" scripts/ci/github-release-notes.ts &&

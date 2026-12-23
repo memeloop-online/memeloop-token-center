@@ -7,7 +7,7 @@ const scope = 'rollback image resolution';
 const [directory = '', tag = '', source] = process.argv.slice(2);
 requireCanonicalDirectory(directory, scope, 'release assets');
 const revision = requireRevision(source, scope);
-if (!/^v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/.test(tag)) fail(scope, 'expected a stable version tag');
+if (!/^v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-rc\.[1-9]\d*)?$/.test(tag)) fail(scope, 'expected a version tag or numbered release candidate');
 const sums = readFileSync(join(directory, 'SHA256SUMS'), 'utf8').split('\n');
 function verified(name: string): string {
   const data = readFileSync(join(directory, name));

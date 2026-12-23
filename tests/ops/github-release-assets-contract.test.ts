@@ -29,15 +29,32 @@ test('release version stays synchronized across product metadata', () => {
   assert.ok(readFileSync(join(repository, 'openapi/openapi.yaml'), 'utf8').includes(`\n  version: ${releaseVersion}\n`));
 });
 
-test('version metadata accepts only the Cargo version tag', () => {
+test('version metadata accepts the Cargo version and numbered release candidates', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'mtc-release-version-'));
   try {
     const output = join(temporary, 'output');
     writeFileSync(output, '');
     run(process.execPath, ['scripts/ci/resolve-release-metadata.ts', `refs/tags/v${releaseVersion}`, output], { cwd: repository });
     const values = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
-    assert.deepEqual(values, { version: releaseVersion, version_tag: `v${releaseVersion}`, is_version_tag: 'true' });
+    assert.deepEqual(values, {
+      version: releaseVersion,
+      version_tag: `v${releaseVersion}`,
+      notes_tag: `v${releaseVersion}`,
+      is_version_tag: 'true',
+      is_prerelease: 'false',
+    });
+    writeFileSync(output, '');
+    const rcVersion = `${releaseVersion}-rc.7`;
+    run(process.execPath, ['scripts/ci/resolve-release-metadata.ts', `refs/tags/v${rcVersion}`, output], { cwd: repository });
+    assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2))), {
+      version: rcVersion,
+      version_tag: `v${rcVersion}`,
+      notes_tag: `v${releaseVersion}`,
+      is_version_tag: 'true',
+      is_prerelease: 'true',
+    });
     rejected(process.execPath, ['scripts/ci/resolve-release-metadata.ts', `refs/tags/v${releaseVersion}-mismatch`, output], { cwd: repository });
+    rejected(process.execPath, ['scripts/ci/resolve-release-metadata.ts', `refs/tags/v${releaseVersion}-rc.0`, output], { cwd: repository });
   } finally { rmSync(temporary, { recursive: true, force: true }); }
 });
 
@@ -105,6 +122,21 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
     const rollback = resolveImages();
     for (const image of images) assert.ok(rollback.includes(image.reference));
 
+    const rcVersion = `${releaseVersion}-rc.7`;
+    const rcIdentityPath = join(output, 'release-identity.json');
+    const stableIdentityText = readFileSync(rcIdentityPath, 'utf8');
+    const stableIdentity = JSON.parse(stableIdentityText) as Record<string, unknown>;
+    const rcIdentity = JSON.stringify({ ...stableIdentity, version: rcVersion, tag: `v${rcVersion}` });
+    writeFileSync(rcIdentityPath, rcIdentity);
+    const sumsPath = join(output, 'SHA256SUMS');
+    const stableSumsText = readFileSync(sumsPath, 'utf8');
+    const rcSum = `${createHash('sha256').update(rcIdentity).digest('hex')}  release-identity.json`;
+    writeFileSync(sumsPath, `${stableSumsText.split('\n').filter((line) => !line.endsWith('  release-identity.json')).join('\n')}\n${rcSum}\n`);
+    const rcRollback = run(process.execPath, ['scripts/ci/resolve-rollback-images.ts', output, `v${rcVersion}`, revision], { cwd: repository });
+    for (const image of images) assert.ok(rcRollback.includes(image.reference));
+    writeFileSync(rcIdentityPath, stableIdentityText);
+    writeFileSync(sumsPath, stableSumsText);
+
     for (const name of ['release-identity.json', 'ghcr-release-manifest.json']) {
       const path = join(output, name);
       const original = readFileSync(path, 'utf8');
@@ -132,6 +164,7 @@ test('GitHub release assets contain raw binaries, runnable archives, checksums, 
 
 test('release summaries are checked offline before building', () => {
   run(process.execPath, ['scripts/ci/github-release-notes.ts', `v${releaseVersion}`, '--check-summary']);
+  run(process.execPath, ['scripts/ci/github-release-notes.ts', `v${releaseVersion}-rc.1`, '--check-summary']);
   assert.throws(() => checkSummary('## 中文\n\n## English\n\nReady'), /editorial/);
   assert.throws(() => checkSummary(readFileSync(join(repository, 'docs/releases/template.md'), 'utf8')), /editorial/);
 });
