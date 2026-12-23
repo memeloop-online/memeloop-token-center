@@ -121,12 +121,14 @@ impl Database {
             }
             desired.insert((model, protocol));
         }
-        let owned = sqlx::query("SELECT managed.upstream_model, managed.protocol, managed.model_route_id, managed.managed_updated_at, managed.disabled_reason, managed.operator_override, route.updated_at, route.enabled, route.archived_at FROM managed_model_routes managed LEFT JOIN model_routes route ON route.id = managed.model_route_id AND route.tenant_id = managed.tenant_id WHERE managed.tenant_id = $1 AND managed.upstream_account_id = $2")
+        let owned = sqlx::query("SELECT managed.upstream_model, managed.protocol, managed.model_route_id, managed.managed_updated_at, managed.operator_override, route.updated_at, route.archived_at FROM managed_model_routes managed LEFT JOIN model_routes route ON route.id = managed.model_route_id AND route.tenant_id = managed.tenant_id WHERE managed.tenant_id = $1 AND managed.upstream_account_id = $2")
             .bind(&tenant_id).bind(account_id.to_string()).fetch_all(&mut *tx).await?;
         for row in owned {
             let model: String = row.try_get("upstream_model")?;
             let protocol: String = row.try_get("protocol")?;
-            let present = desired.remove(&(model.clone(), protocol.clone()));
+            if !desired.remove(&(model, protocol)) {
+                continue;
+            }
             let route_id: Option<String> = row.try_get("model_route_id")?;
             let updated_at: Option<i64> = row.try_get("updated_at")?;
             let managed_updated_at: i64 = row.try_get("managed_updated_at")?;
@@ -137,11 +139,6 @@ impl Database {
                 || updated_at != Some(managed_updated_at)
                 || archived_at.is_some()
             {
-                // Persist the hand-off even if an operator later happens to
-                // restore the original fields. Deleted rows remain tombstones.
-                sqlx::query("UPDATE managed_model_routes SET operator_override = 1 WHERE tenant_id = $1 AND upstream_account_id = $2 AND upstream_model = $3 AND protocol = $4")
-                    .bind(&tenant_id).bind(account_id.to_string()).bind(&model).bind(&protocol)
-                    .execute(&mut *tx).await?;
                 result.skipped += 1;
                 if !result
                     .warnings
@@ -152,31 +149,7 @@ impl Database {
                 }
                 continue;
             }
-            let enabled = row.try_get::<i64, _>("enabled")? != 0;
-            let reason: Option<String> = row.try_get("disabled_reason")?;
-            let next = if !present && enabled {
-                result.disabled += 1;
-                Some((false, Some("catalog_missing")))
-            } else if present && !enabled && reason.as_deref() == Some("catalog_missing") {
-                result.restored += 1;
-                Some((true, None))
-            } else {
-                result.unchanged += 1;
-                None
-            };
-            if let Some((enabled, reason)) = next {
-                let now = unix_millis().max(managed_updated_at.saturating_add(1));
-                let changed = sqlx::query("UPDATE model_routes SET enabled = $1, updated_at = $2 WHERE id = $3 AND tenant_id = $4 AND updated_at = $5 AND archived_at IS NULL")
-                    .bind(i64::from(enabled)).bind(now).bind(&route_id).bind(&tenant_id).bind(managed_updated_at)
-                    .execute(&mut *tx).await?;
-                if changed.rows_affected() != 1 {
-                    return Err(AppError::Conflict(
-                        "model route changed during synchronization".into(),
-                    ));
-                }
-                sqlx::query("UPDATE managed_model_routes SET managed_updated_at = $1, disabled_reason = $2 WHERE model_route_id = $3 AND tenant_id = $4")
-                    .bind(now).bind(reason).bind(&route_id).bind(&tenant_id).execute(&mut *tx).await?;
-            }
+            result.unchanged += 1;
         }
         for (model, protocol) in desired {
             let route_id = Uuid::now_v7().to_string();
