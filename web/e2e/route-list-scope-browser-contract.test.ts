@@ -291,18 +291,24 @@ test('route model daily totals use one scoped DST-day batch, exact identities an
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-list-scope.html?scale=101&daily=1`);
     const table = page.locator('.model-route-list');
     await page.waitForFunction(() => window.dailyModelReads.length === 1 && window.tableScale.pageReads === 2);
-    await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
+    await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '101');
     assert.ok(await table.locator('tbody tr[data-route-id]').count() < 101, 'the complete paged directory stays windowed while stats are pending');
     const trace = await page.evaluate(() => window.dailyModelReads[0]);
     assert.deepEqual(trace, { tenant: 'fixture', from: Date.parse('2026-03-08T05:00:00Z'),
       to: Date.parse('2026-03-09T04:00:00Z') - 1, bearer: false, credentials: 'same-origin' });
     await page.evaluate(() => window.releaseDailyModelCounts());
     const hot = table.locator('[data-route-id="00000000-0000-4000-8000-000000000063"]');
-    await hot.locator('[data-model-requests-today]').getByText('42', { exact: true }).waitFor();
     const hotPeer = table.locator('[data-route-id="00000000-0000-4000-8000-000000000064"]');
+    const summary = table.locator('tbody tr').filter({ has: page.getByText('Shared daily model', { exact: true }) })
+      .filter({ has: page.locator('button[aria-expanded]') });
+    await summary.getByRole('cell', { name: '42', exact: true }).waitFor();
+    assert.equal(await summary.getAttribute('aria-rowindex'), '2', 'the shared model ranks first and counts requests only once');
+    assert.equal(await hot.or(hotPeer).count(), 0, 'individual sources are initially collapsed');
+    await summary.getByRole('button', { expanded: false }).click();
+    await hot.locator('[data-model-requests-today]').getByText('42', { exact: true }).waitFor();
     assert.equal(await hotPeer.locator('[data-model-requests-today]').innerText(), '42', 'same model routes share one model count without adding it twice');
-    assert.equal(await hot.getAttribute('aria-rowindex'), '2', 'a model from the second route page ranks first');
-    assert.equal(await hotPeer.getAttribute('aria-rowindex'), '3');
+    assert.equal(await hot.getAttribute('aria-rowindex'), '3');
+    assert.equal(await hotPeer.getAttribute('aria-rowindex'), '4');
     const todayHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Today’s model requests', exact: true }) });
     assert.equal(await todayHeader.getAttribute('aria-sort'), 'descending');
     for (const id of ['000000000000', '000000000001']) {
