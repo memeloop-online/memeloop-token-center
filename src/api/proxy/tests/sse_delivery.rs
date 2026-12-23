@@ -2,6 +2,43 @@ use super::*;
 
 mod incomplete_usage;
 
+#[tokio::test]
+async fn direct_sse_records_only_delivery_before_the_first_body_chunk() {
+    let fixture = codex_route_fixture("direct-sse-stage").await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE observed_stages (stage TEXT NOT NULL);
+         CREATE TRIGGER observe_stage AFTER UPDATE OF in_flight_stage ON request_records
+         WHEN NEW.in_flight_stage IN ('upstream_response_body', 'response_delivery')
+         BEGIN INSERT INTO observed_stages VALUES (NEW.in_flight_stage); END;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (endpoint, release, upstream) =
+        gated_sse_upstream(completed_codex_sse("direct delivery").into_bytes()).await;
+    let response = send_codex_route_to_endpoint(
+        &fixture,
+        endpoint,
+        "/v1/responses",
+        json!({"model": fixture.model, "input": "stream", "stream": true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    fixture.state.routing_persistence.drain_for_test().await;
+    let stages: Vec<String> = sqlx::query_scalar("SELECT stage FROM observed_stages")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stages, ["response_delivery"]);
+    release.send(()).unwrap();
+    to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    upstream.await.unwrap();
+    pool.close().await;
+}
+
 pub(super) async fn gated_sse_upstream(
     body: Vec<u8>,
 ) -> (
