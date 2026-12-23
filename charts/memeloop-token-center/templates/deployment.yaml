@@ -51,7 +51,10 @@ spec:
   revisionHistoryLimit: {{ $.Values.revisionHistoryLimit }}
   strategy:
     type: {{ $.Values.deploymentStrategy }}
-    {{- if and $runtimeWriter (eq $.Values.deploymentStrategy "RollingUpdate") }}
+    {{- if and (or (eq $role "gateway") (eq $role "control") (eq $role "all")) (eq $.Values.deploymentStrategy "RollingUpdate") }}
+    # Serving roles keep every Ready replica until its replacement is Ready.
+    # A replacement waiting on an unavailable plugin volume leaves the
+    # previous ReplicaSet serving.
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
