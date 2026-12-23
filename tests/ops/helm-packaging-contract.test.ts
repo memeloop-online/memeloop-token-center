@@ -363,11 +363,9 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       assert.equal(deployment.spec.template.spec.initContainers.find(item => item.name === 'prepare-plugin-inventory')!.image, expected, `${role}: init/runtime image compatibility`);
     }
     count('default', 'type: RollingUpdate', 3); count('recreate', 'type: Recreate', 3); lacks('recreate', 'rollingUpdate:');
-    for (const key of ['default', 'runtime', 'runtimeGatewayCache', 'observed']) {
+    for (const key of ['default', 'runtimeAll', 'observed']) {
       for (const deployment of parseAllDocuments(output[key]!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment')) {
         const role = deployment.spec.template.metadata.labels['app.kubernetes.io/component'];
-        // Serving roles keep every Ready replica until its replacement is Ready,
-        // including when a replacement waits on an unavailable plugin volume.
         assert.deepEqual(deployment.spec.strategy?.rollingUpdate, ['gateway', 'control', 'all'].includes(role) ? { maxUnavailable: 0, maxSurge: 1 } : undefined, `${key}/${role}: rolling update availability`);
       }
     }
