@@ -397,7 +397,6 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
           resolve(status === 200 ? json({}) : json({ error: { message: 'fixture late client edit failed' } }, status));
         }));
       }
-      clientEditedAliases.set('key-form', body.alias);
       return json({});
     }
     if (/^\/internal\/v1\/keys\/[^/]+\/status$/.test(url.pathname) && method === 'PATCH') {

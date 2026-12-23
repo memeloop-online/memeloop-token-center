@@ -191,7 +191,8 @@ test('a late service edit refresh failure stays on the list and preserves a repl
   await replacementName.fill('保留的新编辑草稿');
   await page.evaluate(() => window.credentialFixture.releaseServiceEdit(200));
 
-  await page.getByText('fixture service refresh failed', { exact: false }).waitFor();
+  const listError = page.locator('.management-layout > article').getByText('fixture service refresh failed', { exact: false });
+  await listError.waitFor({ state: 'attached' });
   assert.equal(await secondForm.isVisible(), true, 'the late save and its failed list refresh cannot close the replacement editor');
   assert.equal(await replacementName.inputValue(), '保留的新编辑草稿', 'the failed refresh cannot replace the replacement draft');
   assert.equal(await secondForm.getByText('fixture service refresh failed', { exact: false }).count(), 0, 'the list refresh error does not become an error in the replacement editor');
