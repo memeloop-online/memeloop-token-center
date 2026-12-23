@@ -82,7 +82,12 @@ impl Database {
             expected_transport_revision,
             expected_credential_generation,
         );
-        let (row, checkout) = match self.queued_read(&self.pool.dispatch_reads, key).await? {
+        // A caller arriving during SQL must see a fresh revocation check.
+        // Register that cohort before wakeup so a fast checkout cannot split it.
+        let (row, checkout) = match self
+            .queue_generation(&self.pool.dispatch_reads, key, true)
+            .await?
+        {
             Read::Shared(row) => (row, None),
             Read::Query(mut connection, sender) => {
                 connection.query_phase(false);
@@ -823,7 +828,7 @@ impl Database {
         // Only share the encrypted row with peers queued before SQL starts.
         // Each request still decrypts and validates its own transport.
         let row = match self
-            .queued_read(&self.pool.group_reads.details, key)
+            .queue_generation(&self.pool.group_reads.details, key, true)
             .await?
         {
             Read::Shared(row) => row,
@@ -1261,6 +1266,43 @@ fn weighted_rendezvous_score(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dispatch_readers_during_sql_share_only_the_next_snapshot() {
+        use crate::db::queued_reads::Read;
+
+        let db = Database::connect_with_max("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let account = Uuid::now_v7();
+        let Read::Query(held, active) = db
+            .queue_generation(&db.pool.dispatch_reads, (account, 1, 1), true)
+            .await
+            .unwrap()
+        else {
+            panic!("expected the initial checkout");
+        };
+        let refresh = || Box::pin(db.reload_dispatch_snapshot(account, 1, 1, b"test"));
+        let mut leader = refresh();
+        let mut delayed = refresh();
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert!(futures_util::poll!(&mut delayed).is_pending());
+        active.send(None).unwrap();
+        drop(active);
+        // Neither reader may accept the result from SQL already in flight.
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        held.finish();
+        assert!(leader.await.unwrap().is_none());
+        // Keep the only connection occupied: the delayed reader must already
+        // have the new missing-account result without another checkout.
+        let held = db.pool.acquire().await.unwrap();
+        assert!(matches!(
+            futures_util::poll!(&mut delayed),
+            std::task::Poll::Ready(Ok(None))
+        ));
+        held.finish();
+    }
 
     fn candidate(account_id: Uuid) -> RoutingCandidate {
         RoutingCandidate {
