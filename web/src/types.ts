@@ -722,6 +722,7 @@ export interface ServiceTokenView {
 }
 
 export interface ModelRouteView {
+  upstream_models_by_account?: Record<string, string>;
   id: string;
   tenant_id?: string;
   tenant_external_id?: string;

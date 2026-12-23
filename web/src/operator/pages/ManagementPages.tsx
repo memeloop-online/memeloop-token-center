@@ -1,5 +1,5 @@
 import { ModelRouteTable } from '../ModelRouteTable';
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useDeferredValue } from 'react';
 import { ClientCredentialValueEditor } from '../ClientCredentialValueEditor';
 import { HealthProbeSettings } from '../HealthProbeSettings';
 import { useConfirmDialog } from '../../useConfirmDialog';
@@ -1471,7 +1471,18 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     setForm({ ...emptyRouteDraft, upstream_account_id: prefill.accountId, upstream_account_ids: [prefill.accountId], upstream_model: prefill.upstreamModel, public_model: prefill.publicModel, protocol: prefill.protocol });
     setWorkspaceOpen(true); setCredentialsRequested(true); setMessage(t('routes.prefilled'));
   }, [catalogReady, token, tenant, writeTenant, upstreams, providers, editing, workspaceOpen, t]);
-  const searchedRoutes = useMemo(() => routes.filter(route => `${route.public_model} ${route.upstream_model}`.toLocaleLowerCase(locale).includes(modelSearch.trim().toLocaleLowerCase(locale))), [routes, modelSearch, locale]);
+  const search = useDeferredValue(modelSearch.trim().toLocaleLowerCase(locale));
+  const [assignedOnly, setAssignedOnly] = useState(false);
+  const searchIndex = useMemo(() => routes.map(route => ({
+    route,
+    assigned: Boolean(route.route_group_ids?.length || route.granted_credential_ids?.length),
+    names: [route.public_model, route.upstream_model, ...Object.values(route.upstream_models_by_account ?? {})].join(' ').toLocaleLowerCase(locale),
+  })), [routes, locale]);
+  const searchedRoutes = useMemo(() => {
+    if (!assignedOnly && !search) return routes;
+    return searchIndex.filter(({ route, assigned, names }) => (assigned || !assignedOnly || route.id === focusRouteId)
+      && names.includes(search)).map(item => item.route);
+  }, [routes, searchIndex, search, assignedOnly, focusRouteId]);
   const statusFilter = useResourceListStatusFilter('model-routes', tenant, searchedRoutes, (route) => route.enabled);
 
   useEffect(() => {
@@ -1580,11 +1591,16 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   {writeTenant && <div>
     <Button aria-expanded={showFlow} onClick={() => { setShowFlow(!showFlow); setCredentialsRequested(true); }}>{t('routes.flow')}</Button>
     {showFlow && <Suspense fallback={<LoadingState label={t('common.loading')} variant="detail" />}>
-      <RouteFlow key={writeTenant} tenant={writeTenant} token={token} routes={manageableRoutes} upstreams={scopedUpstreams}
-        providers={providerGroups.groups} groups={routeGroups.groups} clients={credentials} />
+      {routesComplete && accountCatalogComplete
+        ? <RouteFlow key={writeTenant} tenant={writeTenant} token={token} routes={manageableRoutes} upstreams={scopedUpstreams}
+            providers={providerGroups.groups} groups={routeGroups.groups} clients={credentials} />
+        : (routesLoading || catalogLoading) && <LoadingState label={t('common.loading')} variant="detail" />}
     </Suspense>}
   </div>}
-  <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
+  <div className="routing-group-managers">
+    <Field label={t('routes.searchModels')}><Input value={modelSearch} onChange={(_, data) => setModelSearch(data.value)} /></Field>
+    <Checkbox checked={assignedOnly} onChange={(_, data) => setAssignedOnly(data.checked === true)} label={t('routes.assignedOnly')} />
+  </div>
   <section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('routes.title')}</h2><p className="muted">{t('routes.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>{error && <Notice>{error}</Notice>}{providerGroups.error && <Notice>{providerGroups.error}</Notice>}{routeGroups.error && <Notice>{routeGroups.error}</Notice>}{credentialError && <Notice>{credentialError}</Notice>}{message && <div ref={successNotice} tabIndex={-1} className="notice success" role="status">{message}</div>}<ModelRouteTable token={token} routes={statusFilter.values} tenant={tenant} upstreams={upstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups}
       focusRouteId={focusRouteId} busy={busy} canManage={canManage} onEdit={beginEdit} onToggle={(route, enabled) => void setEnabled(route, enabled)} onArchive={route => void remove(route)} actions={renderModelRouteActions} />

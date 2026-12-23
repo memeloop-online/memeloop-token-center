@@ -3,7 +3,7 @@ import { use } from 'echarts/core';
 import { GraphChart } from 'echarts/charts';
 import { EChart } from '../charts/EChart';
 import { apiRead } from '../api';
-import { Field, LoadingState, Notice, Select } from '../design-system';
+import { Button, Field, LoadingState, Notice, Select } from '../design-system';
 import { useI18n } from '../i18n';
 import type { CredentialRoutingView, GroupView, KeyView, ModelRouteView, UpstreamAccount } from '../types';
 import { queryForTenant } from './scope/operatorShared';
@@ -24,6 +24,7 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
   const { t, locale } = useI18n();
   const [key, setKey] = useState('');
   const [model, setModel] = useState('');
+  const [page, setPage] = useState(0);
   const [grant, setGrant] = useState<CredentialRoutingView>();
   const [failed, setFailed] = useState(false);
   const client = clients.find(c => c.key_id === key);
@@ -57,15 +58,20 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
         if (!account || account.status !== 'active') continue;
         const sources = providers.filter(g => route.included_provider_group_ids?.includes(g.id) && g.member_ids.includes(id))
           .map(g => g.name);
-        if (route.upstream_account_ids?.includes(id) || route.upstream_account_id === id) sources.unshift(t('routes.flowDirect'));
+        if (route.upstream_account_ids?.includes(id) ?? (route.upstream_account_id === id)) sources.unshift(t('routes.flowDirect'));
         for (const source of sources) for (const via of grants) {
-          paths.push([account.name, source, route.upstream_model + '\n' + t(route.custom_model_confirmed ? 'routes.flowCustom' : 'routes.flowCatalog'),
+          const modelName = route.upstream_models_by_account?.[id] ?? route.upstream_model;
+          paths.push([account.name, source, modelName + '\n' + t(route.custom_model_confirmed ? 'routes.flowCustom' : 'routes.flowCatalog'),
             route.public_model, via, client.alias]);
         }
       }
     }
   }
-  const data = paths.flatMap((path, row) => path.map((name, col) => ({
+  const pageSize = 8;
+  const pages = Math.ceil(paths.length / pageSize);
+  const current = Math.max(0, Math.min(page, pages - 1));
+  const visible = paths.slice(current * pageSize, (current + 1) * pageSize);
+  const data = visible.flatMap((path, row) => path.map((name, col) => ({
     id: `${row}:${col}`, name, x: col * 180, y: row * 84, category: col,
   })));
   const option = {
@@ -85,18 +91,25 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
   return <section aria-label={t('routes.flow')}>
     <p className="muted">{t('routes.flowHint')}</p>
     <div className="routing-group-managers">
-      <Field label={t('routes.flowClient')}><Select value={key} onChange={e => { setKey(e.target.value); setModel(''); }}>
+      <Field label={t('routes.flowClient')}><Select value={key} onChange={e => { setKey(e.target.value); setModel(''); setPage(0); }}>
         <option value="">{t('routes.flowClient')}</option>
         {clients.map(c => <option key={c.key_id} value={c.key_id}>{c.alias}</option>)}
       </Select></Field>
-      {selected && <Field label={t('routes.flowModel')}><Select value={selected} onChange={e => setModel(e.target.value)}>
+      {selected && <Field label={t('routes.flowModel')}><Select value={selected} onChange={e => { setModel(e.target.value); setPage(0); }}>
         {models.map(name => <option key={name}>{name}</option>)}
       </Select></Field>}
     </div>
     {client && (failed ? <Notice>{t('common.requestFailed')}</Notice>
       : grant?.key_id !== key ? <LoadingState label={t('common.loading')} variant="detail" />
       : !paths.length ? <p>{t('routes.flowEmpty')}</p>
-      : <div style={{ overflowX: 'auto' }}><EChart ariaLabel={paths.map(path => path.join(' → ')).join('; ')}
-        locale={locale} option={option} style={{ minWidth: 1080, height: paths.length * 84 + 12 }} /></div>)}
+      : <>
+        {pages > 1 && <div className="row-actions">
+          <Button disabled={!current} onClick={() => setPage(current - 1)}>{t('routes.prevPage')}</Button>
+          <span>{current + 1} / {pages}</span>
+          <Button disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>{t('routes.nextPage')}</Button>
+        </div>}
+        <div style={{ overflowX: 'auto' }}><EChart ariaLabel={visible.map(path => path.join(' → ')).join('; ')}
+          locale={locale} option={option} style={{ minWidth: 1080, height: visible.length * 84 + 12 }} /></div>
+      </>)}
   </section>;
 }
