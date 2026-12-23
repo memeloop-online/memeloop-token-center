@@ -1614,6 +1614,7 @@ impl Database {
         key_id: Uuid,
         reservation_id: Uuid,
         stage: &'static str,
+        created_at: Option<i64>,
     ) -> Result<(), AppError> {
         if crate::model::recorded_in_flight_stage(Some(stage.to_owned())).is_none() {
             return Err(AppError::internal(
@@ -1634,9 +1635,14 @@ impl Database {
             }
         }
         let request_id = request_id.to_string();
-        let partition = super::request_partition(&self.pool, self.backend, &request_id)
-            .await?
-            .qualified();
+        let partition = super::partition::request_partition_with_created_at(
+            &self.pool,
+            self.backend,
+            &request_id,
+            created_at,
+        )
+        .await?
+        .qualified();
         let query = match self.backend {
             DatabaseBackend::PostgreSql => sqlx::query(sqlx::AssertSqlSafe(
                 postgres_in_flight_stage_update_sql(&partition),

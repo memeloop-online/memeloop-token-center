@@ -91,6 +91,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
                 key_id,
                 reservation_id,
                 "upstream_response_headers",
+                None,
             )
             .await
             .unwrap();
@@ -102,6 +103,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
             key.key_id,
             reservation.id,
             "upstream_response_headers",
+            None,
         )
         .await
         .unwrap();
@@ -143,6 +145,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
                 key.key_id,
                 reservation.id,
                 "upstream_response_headers",
+                Some(created_at),
             ),
         )
         .await
@@ -172,6 +175,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
                 key.key_id,
                 reservation.id,
                 stage,
+                None,
             )
             .await
             .unwrap();
@@ -211,6 +215,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
                 key.key_id,
                 reservation.id,
                 "delivery_prepared",
+                None,
             )
             .await
             .is_err()
@@ -224,6 +229,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
             key.key_id,
             reservation.id,
             "upstream_response_body",
+            None,
         )
         .await
         .unwrap();
@@ -270,6 +276,7 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
                 key.key_id,
                 reservation.id,
                 stage,
+                None,
             )
             .await
             .unwrap();

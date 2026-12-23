@@ -189,6 +189,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     let pending_terminals = state.pending_terminals.clone();
     let status_code = i64::from(status.as_u16());
     let BufferedRequest {
+        request_created_at,
         archive_write_scope,
         session_preference,
         memory_admission_wait,
@@ -240,6 +241,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             );
             upstream_attempt.complete(terminal).await;
             let request = BufferedRequest {
+                request_created_at,
                 archive_write_scope,
                 session_preference,
                 state: &background_state,
