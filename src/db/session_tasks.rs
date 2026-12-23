@@ -57,7 +57,7 @@ impl Database {
         if parents.is_empty() {
             return Err(AppError::BadRequest("parents must be nonempty".into()));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_transaction().await?;
         lock_session_tenant(&mut tx, tenant).await?;
         for parent in parents {
             if parent.child_thread_id == parent.parent_thread_id
@@ -123,7 +123,7 @@ impl Database {
         tenant: Uuid,
         identities: &[SessionIdentity],
     ) -> Result<Value, AppError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_transaction().await?;
         lock_session_tenant(&mut tx, tenant).await?;
         let mut queued = 0u64;
         let mut results = Vec::new();
@@ -232,7 +232,7 @@ impl Database {
                     .into(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_transaction().await?;
         lock_session_tenant(&mut tx, tenant).await?;
         require_session(&mut tx, tenant, identity).await?;
         if update.source == "codex" {
@@ -324,7 +324,7 @@ impl Database {
                 "invalid relationship or missing parent evidence".into(),
             ));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_write_transaction().await?;
         lock_session_tenant(&mut tx, tenant).await?;
         require_session(&mut tx, tenant, identity).await?;
         require_session(&mut tx, tenant, target).await?;
@@ -572,15 +572,28 @@ async fn validate_session_parents(
 }
 
 async fn lock_session_tenant(tx: &mut Transaction<'_, Any>, tenant: Uuid) -> Result<(), AppError> {
-    let changed = sqlx::query("UPDATE tenants SET external_id=external_id WHERE id=$1")
-        .bind(tenant.to_string())
-        .execute(&mut **tx)
-        .await?
-        .rows_affected();
-    if changed == 0 {
+    if !lock_session_metadata(tx, &tenant.to_string()).await? {
         return Err(AppError::NotFound);
     }
     Ok(())
+}
+
+// Serialize graph edits and merges without publishing a tenant change.
+// SQLite already reserves the writer at transaction start.
+pub(super) async fn lock_session_metadata(
+    tx: &mut Transaction<'_, Any>,
+    tenant: &str,
+) -> Result<bool, AppError> {
+    let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT id FROM tenants WHERE id=$1 FOR NO KEY UPDATE"
+    } else {
+        "SELECT id FROM tenants WHERE id=$1"
+    };
+    Ok(sqlx::query(sql)
+        .bind(tenant)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some())
 }
 
 async fn require_session(

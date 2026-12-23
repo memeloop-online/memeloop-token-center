@@ -5,6 +5,36 @@ use super::{AppError, Database, TenantManagementView, unix_millis};
 
 const DEFAULT_TENANT: &str = "default";
 
+pub(super) async fn resolve_tenant_id(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    external: &str,
+    now: i64,
+    create: bool,
+) -> Result<String, AppError> {
+    // KEY SHARE protects the identity while allowing session metadata edits.
+    let lookup = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT id FROM tenants WHERE external_id=$1 FOR KEY SHARE"
+    } else {
+        "SELECT id FROM tenants WHERE external_id=$1"
+    };
+    if let Some(id) = sqlx::query_scalar(lookup)
+        .bind(external)
+        .fetch_optional(&mut **tx)
+        .await?
+    {
+        return Ok(id);
+    }
+    if !create {
+        return Err(AppError::NotFound);
+    }
+    sqlx::query("INSERT INTO tenants (id, external_id, created_at) VALUES ($1,$2,$3) ON CONFLICT(external_id) DO NOTHING")
+        .bind(Uuid::now_v7().to_string()).bind(external).bind(now).execute(&mut **tx).await?;
+    Ok(sqlx::query_scalar(lookup)
+        .bind(external)
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
 // Deletion is the sole destructive lifecycle operation. Renaming and
 // archiving preserve a tenant's stable UUID and all tenant-owned history.
 // The final DELETE is also protected by database foreign keys against a

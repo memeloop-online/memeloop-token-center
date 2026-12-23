@@ -150,7 +150,6 @@ impl Database {
         } else {
             credential
         };
-        let tenant_candidate = Uuid::now_v7();
         let mut config_json = serde_json::to_string(&input.config)
             .map_err(|_| AppError::internal("accounts_create_upstream_account_with_transport_1"))?;
         let credential_ciphertext = credential
@@ -191,19 +190,9 @@ impl Database {
                 .await?;
         }
 
-        sqlx::query(
-            "INSERT INTO tenants (id, external_id, created_at) VALUES ($1, $2, $3) ON CONFLICT(external_id) DO NOTHING",
-        )
-        .bind(tenant_candidate.to_string())
-        .bind(&input.tenant_external_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        let tenant_id: String = sqlx::query("SELECT id FROM tenants WHERE external_id = $1")
-            .bind(&input.tenant_external_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get("id")?;
+        let tenant_id =
+            crate::db::tenants::resolve_tenant_id(&mut tx, &input.tenant_external_id, now, true)
+                .await?;
         if input.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER {
             super::native_oauth_imports::lock_native_oauth_import_tenant(
                 self.backend,

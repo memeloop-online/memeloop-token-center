@@ -114,19 +114,8 @@ impl Database {
             ));
         }
         let mut tx = self.begin_write_transaction().await?;
-        sqlx::query(
-            "INSERT INTO tenants (id, external_id, created_at) VALUES ($1, $2, $3) ON CONFLICT(external_id) DO NOTHING",
-        )
-        .bind(Uuid::now_v7().to_string())
-        .bind(&tenant_external_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-        let tenant_id: String = sqlx::query("SELECT id FROM tenants WHERE external_id = $1")
-            .bind(&tenant_external_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get("id")?;
+        let tenant_id =
+            crate::db::tenants::resolve_tenant_id(&mut tx, &tenant_external_id, now, true).await?;
         lock_native_oauth_import_tenant(self.backend, &mut tx, &tenant_id).await?;
 
         let inventory_sql = match self.backend {
