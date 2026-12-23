@@ -13,8 +13,8 @@ import { formatCurrency, formatNumber, formatPercent } from '../../format';
 import { localizeSchema, useI18n } from '../../i18n';
 import { tenantDisplayName } from '../../tenantDisplayName';
 import { LimitSnapshot } from '../../LimitSnapshot';
-import { ModelPicker } from '../../ModelPicker';
-import { schemaFormFields, schemaFormTemplates } from '../../SchemaTemplates';
+import { DirectProviderSetup, ProviderPicker, ProviderProxyOptions } from '../ProviderSetup';
+import { schemaFormTemplates } from '../../SchemaTemplates';
 import { SecureSchemaField } from '../../SecureSchemaField';
 import { prepareSecretForm } from '../../secretSchema';
 import { safeValidator as validator } from '../../safeValidator';
@@ -295,7 +295,8 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     navigateWorkspace();
   }
   const providerGroups = useGroups('provider', token, writeTenant);
-  const provider = directProviders.find((value) => value.id === driver) ?? directProviders[0];
+  const provider = directProviders.find((value) => value.id === driver)
+    ?? directProviders.find(value => value.id === 'http-json') ?? directProviders[0];
   const schema = useMemo<RJSFSchema | undefined>(() => {
     if (!provider) return undefined;
     const config = connectionSchema(provider.config_schema as RJSFSchema, t('connection.endpointHint')) as { properties?: Record<string, unknown> };
@@ -306,7 +307,6 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     if (!credential) return undefined;
     return providerEditSchema(localizeSchema({ type: 'object', required: ['name', 'config', 'credential'], properties: {
       name: { type: 'string', title: t('providers.name') },
-      driver: { type: 'string', default: provider.id, readOnly: true },
       config: { ...config, title: 'Connection configuration' },
       credential: { ...credential, title: 'Access credential' },
     } } as RJSFSchema, locale), locale);
@@ -336,7 +336,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     setProviderCreateDrafts(drafts => ({ ...drafts, [submittedDraftKey]: formData }));
     try {
       const credential = createCredential(provider.id, formData.credential);
-      const result = await api<UpstreamAccount>('/internal/v1/upstreams', token, { method: 'POST', body: JSON.stringify({ ...formData, credential, tenant_external_id: writeTenant }) });
+      const result = await api<UpstreamAccount>('/internal/v1/upstreams', token, { method: 'POST', body: JSON.stringify({ ...formData, driver: provider.id, credential, tenant_external_id: writeTenant }) });
       if (!current()) return;
       setProviderCreateDrafts(drafts => { const remaining = { ...drafts }; delete remaining[submittedDraftKey]; return remaining; });
       setProviderCreateGeneration(generation => generation + 1);
@@ -378,23 +378,6 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
     ? prepareSecretForm(editSchema, validator, { name: editing.name, config: editing.config }).formData as Record<string, unknown>
     : undefined, [editing, editSchema]);
   const providerEditValidator = useMemo(() => providerSettingsValidator(validator, providerEditInitialData?.config), [providerEditInitialData]);
-  const draftCredential = (providerCreateDrafts[providerDraftKey] ?? createControlledDraft)?.credential as { type?: string } | undefined;
-  const uiSchema = {
-    driver: { 'ui:widget': 'hidden' },
-    credential: {
-      ...(provider?.id === 'http-json' ? { type: { 'ui:widget': 'hidden' } } : {}),
-      ...(provider?.id === 'http-json' && draftCredential?.type === 'api_key' ? { value: { 'ui:help': t('providers.optionalApiKey') } } : {}),
-      header: { 'ui:help': formJourneyCopy(locale).authenticationHeaderHint },
-      prefix: { 'ui:help': formJourneyCopy(locale).authenticationPrefixHint, 'ui:emptyValue': '' },
-    },
-    config: {
-      oauth: { 'ui:widget': 'hidden' },
-      ...(provider?.id === 'comfyui' ? {
-        workflow_template: { 'ui:field': 'JsonObject' },
-        parameter_schema: { 'ui:field': 'JsonObject' },
-      } : {}),
-    },
-  };
   useEffect(() => {
     returnFocus.current = undefined;
     navigateWorkspace();
@@ -746,10 +729,15 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
         <Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'direct'} className={method === 'direct' ? 'active' : ''} onClick={() => setMethod('direct')}>{t('providers.direct')}</Button>
         <Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'authorization'} className={method === 'authorization' ? 'active' : ''} onClick={() => setMethod('authorization')}>{t('providers.oauth')}</Button>
       </div>}
-      {method === 'direct' ? <>
-        <ModelPicker label={t('providers.provider')} disabled={Boolean(busy)} value={provider?.id ?? ''} onChange={setDriver} groupBy="none" popupLabel={t('providers.directory')} searchPlaceholder={t('providers.searchDirectory')} searchAriaLabel={t('providers.searchDirectory')} emptyText={t('providers.directoryEmpty')} options={directProviders.map(value => ({ key: value.id, value: value.id, label: value.display_name, provider: value.display_name, upstream: '', capabilities: value.protocols }))} />
-        {schema ? <Form key={`${providerDraftKey}-${providerCreateGeneration}`} schema={schema} uiSchema={uiSchema} disabled={Boolean(busy)} formData={providerCreateDrafts[providerDraftKey] ?? createControlledDraft} onChange={({ formData }) => { if (providerCreateScope.current.key === providerCreateScopeKey && !providerCreateLock.current) setProviderCreateDrafts(drafts => ({ ...drafts, [providerDraftKey]: formData ?? {} })); }} formContext={{ providerCreate: true, fluentSecrets: true }} fields={schemaFormFields} validator={validator} widgets={fluentFormWidgets} templates={upstreamFormTemplates} onSubmit={({ formData }) => void createProvider(formData)}><Button appearance="primary" type="submit" disabled={!writeTenant || !token || Boolean(busy)}>{t(busy === 'create-provider' ? 'common.loading' : 'providers.create')}</Button></Form> : <div className="empty">{t('providers.schemaMissing')}</div>}
-      </> : <AuthorizationConnection key={`${providerScopeKey}-${providerCreateGeneration}`} token={token} tenant={writeTenant} providers={providers} active={providerWorkspaceActive} onLock={setProviderAuthorizationLocked} onChanged={async account => {
+      {method === 'direct' ? <DirectProviderSetup key={`${providerDraftKey}-${providerCreateGeneration}`}
+        Form={Form} providers={directProviders} provider={provider} schema={schema}
+        busy={Boolean(busy)} saving={busy === 'create-provider'} canSave={Boolean(writeTenant && token)}
+        draft={providerCreateDrafts[providerDraftKey] ?? createControlledDraft} onProvider={setDriver}
+        onDraft={data => {
+          if (providerCreateScope.current.key === providerCreateScopeKey && !providerCreateLock.current)
+            setProviderCreateDrafts(drafts => ({ ...drafts, [providerDraftKey]: data }));
+        }} onSave={createProvider} />
+      : <AuthorizationConnection key={`${providerScopeKey}-${providerCreateGeneration}`} token={token} tenant={writeTenant} providers={providers} active={providerWorkspaceActive} onLock={setProviderAuthorizationLocked} onChanged={async account => {
         const attempt = providerScope.current;
         if (!ownsWorkspace() || attempt.key !== providerScopeKey) return;
         await reloadAccounts(Boolean(account), true);
@@ -976,14 +964,16 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       {connectionEditing && <p role="status">{journeyCopy.proxyEditing}</p>}
     </>}
     {oauthProviders.length === 0 ? <div className="empty">{t('providers.noAdapter')}</div> : <>
-    <ModelPicker label={t('providers.provider')} disabled={Boolean(existing) || authorizing || polling || listLoading || Boolean(session) || nativeLocked || listRetry || Boolean(savedAccount.current)} value={providerChoice} onChange={(next) => { setProviderChoice(next); setName(oauthProviders.find(value => value.id === next)?.display_name ?? ''); reset(); }} groupBy="none" popupLabel={t('providers.directory')} searchPlaceholder={t('providers.searchDirectory')} searchAriaLabel={t('providers.searchDirectory')} emptyText={t('providers.directoryEmpty')} options={oauthProviders.map(value => ({ key: value.id, value: value.id, label: value.display_name, provider: value.display_name, upstream: '', capabilities: value.protocols }))} />
+    {!existing && <ProviderPicker providers={oauthProviders} value={providerChoice}
+      disabled={authorizing || polling || listLoading || Boolean(session) || nativeLocked || listRetry || Boolean(savedAccount.current)}
+      onChange={next => { setProviderChoice(next); setName(oauthProviders.find(value => value.id === next)?.display_name ?? ''); reset(); }} />}
     {selectedProvider?.oauth_adapter?.flow_kind === 'authorization_code_pkce' ? <AuthorizationCodeConnection key={`${token}\0${tenant}\0${selectedProvider.id}`} token={token} tenant={tenant} provider={selectedProvider} existing={existing} connectionEditing={connectionEditing} onChanged={onChanged} onLock={setNativeLocked} onEditName={onEditName} /> : <>
     {existing ? <FormSection title={providerConnectionCopy(locale).displayName}><p>{existing.name}</p>{onEditName && <Button appearance="secondary" type="button" disabled={connectionEditing || authorizing || polling || listLoading || Boolean(session) || nativeLocked || listRetry || Boolean(savedAccount.current)} onClick={() => { if (!active || connectionEditing || authorizing || polling || pollLock.current || listLoading || session || nativeLocked || listRetry || savedAccount.current) return; onEditName(); }}>{providerConnectionCopy(locale).editDisplayName}</Button>}</FormSection> : <FormSection title={t('connection.identitySection')}><label>{t('providers.connectionName')} · {t('connection.required')}<Input required maxLength={200} disabled={authorizing || polling || listLoading || Boolean(session)} value={name} onChange={(event) => setName(event.target.value)} /></label></FormSection>}
-    {proxyMode !== 'none' && !existing && !session && <FormSection title={t('connection.title')}>
-      {!existing && <Checkbox checked={useProxy} disabled={authorizing} label={t('connection.useAccountProxy')} onChange={(_, data) => setUseProxy(data.checked === true)} />}
+    {proxyMode !== 'none' && !existing && !session && <ProviderProxyOptions invalid={!proxyValid}>
+      <Checkbox checked={useProxy} disabled={authorizing} label={t('connection.useAccountProxy')} onChange={(_, data) => setUseProxy(data.checked === true)} />
       {needsProxy && <ProxyInput required value={proxyUrl} onChange={setProxyUrl} disabled={authorizing} hint={t('connection.oauthProxyHint')} />}
-      {!existing && !useProxy && <p className="field-hint">{t('connection.directEgress')}</p>}
-    </FormSection>}
+      {!useProxy && <p className="field-hint">{t('connection.directEgress')}</p>}
+    </ProviderProxyOptions>}
     {selectedProvider && selectedProvider.source !== 'builtin' && !session ? <Form key={selectedProvider.id} schema={providerConfigSchema(localizeSchema(connectionSchema(selectedProvider.config_schema as RJSFSchema, t('connection.endpointHint')), locale), locale)} formData={existing?.config} readonly={Boolean(existing)} formContext={{ providerConfigRoot: true }} validator={validator} templates={upstreamFormTemplates} widgets={fluentFormWidgets} onSubmit={({ formData }) => void start(formData)}><Button appearance="primary" type="submit" disabled={!tenant || authorizing || connectionEditing || listRetry || Boolean(savedAccount.current) || !proxyValid}>{t('common.startLogin')}</Button></Form> : <div className="button-row">
       <Button appearance="primary" type="button" onClick={() => void start()} disabled={!tenant || !name.trim() || connectionEditing || authorizing || polling || listLoading || Boolean(session) || listRetry || Boolean(savedAccount.current) || !proxyValid}>{authorizing ? t('common.loading') : isKimi && existing ? providerConnectionCopy(locale).signInAgain : t('common.startLogin')}</Button>
       {session && !expired && <>

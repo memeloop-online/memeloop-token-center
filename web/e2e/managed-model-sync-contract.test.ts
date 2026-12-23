@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  findManagedRoute, inferManagedRouteProtocol, managedSyncFeedback, managedSyncTone, parseManagedModelSync,
+  catalogOutcome, findManagedRoute, inferManagedRouteProtocol, parseManagedModelSync,
 } from '../src/operator/managedModelSync.js';
 import type { ManagedModelSyncResponse, ModelRouteView, UpstreamModelPriceSyncResult } from '../src/types.js';
 
@@ -56,12 +56,20 @@ test('managed sync parser rejects partial or shaped-wrong payloads', () => {
   ]) assert.throws(() => parseManagedModelSync(value), /invalid managed sync response/);
 });
 
-test('warnings mark the outcome partial even when counters look clean', () => {
-  assert.equal(managedSyncTone(response()), 'success');
-  assert.equal(managedSyncTone(response({ warnings: ['catalog_not_ready'] })), 'partial');
-  assert.equal(managedSyncTone(response({ skipped: 1 })), 'success', 'protected entries without warnings stay a clean success');
-  assert.equal(managedSyncTone({ ...response(), price_sync: priceSync({ status: 'partial', unmatched: 1 }) }), 'partial');
-  assert.equal(managedSyncTone({ ...response(), price_sync: priceSync({ status: 'error', imported: 0, error_code: 'price_sync_failed' }) }), 'partial');
+test('catalog sync stores only a scoped summary and rejects the other action’s payload', () => {
+  const { catalog, price_sync } = response();
+  const payload = { ...catalog, price_sync };
+  const summary = catalogOutcome('sync', 'account', payload);
+  assert.equal(summary.count, 1);
+  assert.equal(summary.routes, undefined);
+  assert.equal(summary.price.status, 'ready');
+  assert.equal('models' in summary, false);
+  assert.equal(catalogOutcome('sync', 'account', { ...payload, status: 'stale' }).complete, false);
+  assert.throws(() => catalogOutcome('sync', 'other', payload));
+  assert.throws(() => catalogOutcome('sync', 'account', catalog));
+  assert.throws(() => catalogOutcome('sync', 'account', response()));
+  assert.throws(() => catalogOutcome('sync-routes', 'account', payload));
+  assert.throws(() => catalogOutcome('sync-routes', 'other', response()));
 });
 
 test('catalog protocols preserve supported values and only map the explicit wildcard', () => {
@@ -88,14 +96,12 @@ test('managed route lookup matches tenant account, model, and protocol together'
 });
 
 
-test('managed feedback separates route success from price review and meaningful retry', () => {
-  assert.deepEqual(managedSyncFeedback(response()), { routesComplete: true, reviewPrices: false, retry: false });
-  const unmatched = { ...response(), price_sync: priceSync({ status: 'partial', unmatched: 49, preserved: 2 }) };
-  assert.deepEqual(managedSyncFeedback(unmatched), { routesComplete: true, reviewPrices: true, retry: false });
-  assert.equal(managedSyncFeedback({ ...unmatched, price_sync: { ...unmatched.price_sync, failed_sources: ['models.dev', 'litellm'] } }).retry, true);
-  assert.deepEqual(managedSyncFeedback({ ...response(), price_sync: priceSync({ status: 'error', error_code: 'price_sync_failed' }) }), { routesComplete: true, reviewPrices: true, retry: true });
-  assert.deepEqual(managedSyncFeedback({ ...response(), price_sync: { status: 'deferred', currency: 'USD', imported: 0, preserved: 0, unmatched: 0, ambiguous: 0, failed_sources: [], error_code: 'managed_route_price_sync_deferred' } }), { routesComplete: true, reviewPrices: true, retry: false });
-  assert.equal(managedSyncFeedback(response({ warnings: ['complete_catalog_unsupported'] })).retry, false);
-  assert.equal(managedSyncFeedback(response({ warnings: ['sync_in_progress'] })).retry, true);
-  assert.equal(managedSyncFeedback(response({ warnings: ['future_warning'] })).routesComplete, false);
+test('managed feedback separates route success from price review', () => {
+  const outcome = (value: unknown) => catalogOutcome('sync-routes', 'account', value);
+  assert.equal(outcome(response()).reviewPrices, false);
+  assert.equal(outcome(response({ skipped: 1 })).complete, true);
+  assert.equal(outcome(response({ warnings: ['future_warning'] })).complete, false);
+  const unmatched = outcome({ ...response(), price_sync: priceSync({ status: 'partial', unmatched: 49 }) });
+  assert.equal(unmatched.complete, true);
+  assert.equal(unmatched.reviewPrices, true);
 });

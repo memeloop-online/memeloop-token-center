@@ -478,7 +478,7 @@ async fn timeout_preserves_routes_and_releases_the_directory_lease_for_retry() {
 }
 
 #[tokio::test]
-async fn only_catalog_missing_routes_restore_and_noop_manual_disable_is_protected() {
+async fn creating_missing_models_preserves_existing_operator_choices() {
     let (state, _directory) = state().await;
     let tenant = "managed-manual";
     let account = account(&state, tenant, "http://127.0.0.1:18081").await;
@@ -494,13 +494,14 @@ async fn only_catalog_missing_routes_restore_and_noop_manual_disable_is_protecte
         .reconcile_managed_model_routes(account, tenant, 1, &missing)
         .await
         .unwrap();
-    assert_eq!(result.disabled, 3);
+    assert_eq!(result.disabled, 0);
+    assert_eq!(result.added, 1);
     let routes = state.db.list_model_routes(Some(tenant)).await.unwrap();
     let manual = routes
         .iter()
         .find(|route| route.public_model == "manual")
         .unwrap();
-    assert!(!manual.enabled);
+    assert!(routes.iter().all(|route| route.enabled));
     state
         .db
         .set_model_route_enabled(manual.id, tenant, false, manual.updated_at)
@@ -509,6 +510,11 @@ async fn only_catalog_missing_routes_restore_and_noop_manual_disable_is_protecte
     let deleted = routes
         .iter()
         .find(|route| route.public_model == "deleted")
+        .unwrap();
+    let deleted = state
+        .db
+        .set_model_route_enabled(deleted.id, tenant, false, deleted.updated_at)
+        .await
         .unwrap();
     state
         .db
@@ -527,7 +533,7 @@ async fn only_catalog_missing_routes_restore_and_noop_manual_disable_is_protecte
         .reconcile_managed_model_routes(account, tenant, 1, &returned)
         .await
         .unwrap();
-    assert_eq!(result.restored, 1);
+    assert_eq!(result.restored, 0);
     assert_eq!(result.added, 0);
     assert_eq!(result.skipped, 2);
     let routes = state.db.list_model_routes(Some(tenant)).await.unwrap();

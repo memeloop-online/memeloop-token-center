@@ -72,6 +72,38 @@ async function stubBrowseCatalog(page: Page) {
   });
 }
 
+test('primary action updates only the account catalog', { timeout: 60_000 }, async () => {
+  const { server, browser, page, url } = await openFixture();
+  try {
+    const posts: string[] = [];
+    await stubBrowseCatalog(page);
+    await page.route('**/internal/v1/upstreams/managed-account/models/**', route => {
+      const request = route.request();
+      const target = new URL(request.url());
+      posts.push(`${request.method()} ${target.pathname}${target.search}`);
+      const { catalog, price_sync } = syncResponse({ models: 68 });
+      return route.fulfill({ json: { ...catalog, price_sync } });
+    });
+    await page.goto(url);
+    const panel = page.locator('.managed-model-sync');
+    await panel.getByRole('button', { name: '同步模型目录', exact: true }).click();
+    await panel.getByText('模型目录 · 已同步 · 68', { exact: true }).waitFor();
+    assert.deepEqual(posts, ['POST /internal/v1/upstreams/managed-account/models/sync?tenant_external_id=fixture-a']);
+    await panel.getByRole('button', { name: '检查模型价格' }).waitFor();
+    await panel.getByRole('button', { name: '查看模型目录' }).click();
+    assert.equal(posts.length, 1);
+    await page.evaluate(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.reload();
+    await panel.getByRole('button', { name: 'Create all relay models', exact: true }).waitFor();
+    await panel.getByRole('button', { name: 'Sync model catalog', exact: true }).click();
+    await panel.getByText('Model catalog · Synced · 68', { exact: true }).waitFor();
+    await panel.getByRole('button', { name: 'View model catalog', exact: true }).waitFor();
+  } finally {
+    await browser.close();
+    await server.close();
+  }
+});
+
 test('managed sync shows per-account catalog, route, and price outcomes', { timeout: 60_000 }, async () => {
   const { server, browser, page, url } = await openFixture();
   try {
@@ -99,10 +131,10 @@ test('managed sync shows per-account catalog, route, and price outcomes', { time
     });
     await page.goto(url);
 
-    const sync = page.locator('.managed-model-sync-row').getByRole('button');
+    const sync = page.getByRole('button', { name: '创建全部中转模型' });
     await sync.waitFor({ state: 'visible' });
     await sync.click();
-    await page.getByText('模型目录与中转模型已同步', { exact: true }).waitFor();
+    await page.getByText('中转模型处理完成', { exact: true }).waitFor();
     await page.getByText('目录 2 个模型 · 新增 1 · 停用 0 · 恢复 0 · 保留 1 · 跳过 0', { exact: true }).waitFor();
     await page.getByText('1 个价格未匹配 · 3 个待确认 · 更新 7 · 保留 2 · 未匹配 1 · 待确认 3', { exact: true }).waitFor();
     await page.getByText('本次未能读取价格源：litellm。可稍后重新同步，或检查现有价格。', { exact: true }).waitFor();
@@ -111,10 +143,10 @@ test('managed sync shows per-account catalog, route, and price outcomes', { time
 
     warnings = ['sync_in_progress', 'operator_route_preserved', 'complete_catalog_unsupported'];
     await sync.click();
-    await page.getByText('模型目录与中转模型需要检查', { exact: true }).waitFor();
-    await page.getByText('另一次同步正在进行，本次跳过中转模型核对，请稍后重试。', { exact: true }).waitFor();
-    await page.getByText('部分中转模型由管理员手动管理，已保持原样。', { exact: true }).waitFor();
-    await page.getByText('此接入方式无法确认上游目录是否完整，本次跳过中转模型核对。', { exact: true }).waitFor();
+    await page.getByText('请检查中转模型', { exact: true }).waitFor();
+    await page.getByText('另一次同步正在进行，本次跳过路由核对，请稍后重试。', { exact: true }).waitFor();
+    await page.getByText('部分路由由管理员手动管理，已保持原样。', { exact: true }).waitFor();
+    await page.getByText('此接入方式无法确认目录完整性，本次跳过路由核对。', { exact: true }).waitFor();
 
     warnings = [];
     legacyPricing = true;
@@ -151,12 +183,12 @@ test('a tenant switch discards an in-flight managed sync instead of polluting th
       });
     });
     await page.goto(url);
-    await page.getByRole('button', { name: '同步模型', exact: true }).click();
-    await page.getByText('正在同步模型目录与中转模型…', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '创建全部中转模型' }).click();
+    await page.getByText('正在创建中转模型…', { exact: true }).waitFor();
     await syncStarted;
 
     await page.getByRole('button', { name: '切换租户', exact: true }).click();
-    await page.getByText('正在同步模型目录与中转模型…', { exact: true }).waitFor({ state: 'detached' });
+    await page.getByText('正在创建中转模型…', { exact: true }).waitFor({ state: 'detached' });
     releaseSync();
     await page.waitForTimeout(500);
     assert.equal(await page.getByText('目录 9 个模型', { exact: false }).count(), 0, 'a stale sync response must stay hidden after the tenant switch');
@@ -262,7 +294,7 @@ test('managed sync invalidates an opened catalog route cache before offering add
     await page.goto(url);
     await page.getByRole('button', { name: '查看目录（1）', exact: true }).click();
     await page.getByRole('button', { name: '添加中转模型', exact: true }).waitFor();
-    await page.getByRole('button', { name: '同步模型', exact: true }).click();
+    await page.getByRole('button', { name: '创建全部中转模型' }).click();
     await page.getByRole('button', { name: '查看中转模型', exact: true }).waitFor();
     assert.equal(routeReads, 2, 'a successful managed sync reloads the already-open route cache');
   } finally {
@@ -408,35 +440,29 @@ test('managed price review actions are scoped and retries retain prior results w
       return route.fulfill({ status: 502, json: { error: { code: 'unknown_vendor_error', message: 'private payload must not appear' } } });
     });
     await page.goto(url);
-    await page.getByRole('button', { name: '同步模型', exact: true }).click();
-    await page.getByText('模型目录与中转模型已同步', { exact: true }).waitFor();
-    assert.equal(await page.locator('.managed-model-sync-row button').count(), 1);
-    assert.equal(await page.getByRole('button', { name: '同步模型', exact: true }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 1);
+    await page.getByRole('button', { name: '创建全部中转模型' }).click();
+    await page.getByText('中转模型处理完成', { exact: true }).waitFor();
     await page.getByText('49 个价格未匹配 · 更新 17 · 保留 2 · 未匹配 49 · 待确认 0', { exact: true }).waitFor();
     await page.getByText('原有价格已保留，未被覆盖。', { exact: true }).waitFor();
     await page.getByText('未匹配表示本次没找到新价格', { exact: false }).waitFor();
     await page.evaluate(() => sessionStorage.setItem('mtc-route-draft-prefill-v1', 'existing-draft'));
-    await page.getByRole('button', { name: '查看模型与中转模型', exact: true }).click();
+    await page.getByRole('button', { name: '查看模型目录', exact: true }).click();
     assert.deepEqual(JSON.parse(await page.locator('#last-action').textContent() ?? '{}'), { kind: 'models', accountId: 'managed-account', tenant: 'fixture-a' });
     await page.getByRole('button', { name: '检查模型价格', exact: true }).click();
     assert.deepEqual(JSON.parse(await page.locator('#last-action').textContent() ?? '{}'), { kind: 'pricing', accountId: 'managed-account', tenant: 'fixture-a' });
     assert.equal(await page.evaluate(() => sessionStorage.getItem('mtc-route-draft-prefill-v1')), 'existing-draft', 'review actions do not overwrite route draft handoffs');
     await page.evaluate(() => {
-      const retry = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.trim() === '重新同步模型');
+      const retry = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent?.trim() === '创建全部中转模型');
       retry?.click(); retry?.click();
     });
-    await page.getByText('正在同步模型目录与中转模型…', { exact: true }).waitFor();
+    await page.getByText('正在创建中转模型…', { exact: true }).waitFor();
     assert.equal(posts, 2);
-    assert.equal(await page.locator('.managed-model-sync-row button').count(), 1);
-    assert.equal(await page.getByRole('button', { name: '同步中…', exact: true }).isDisabled(), true);
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 0);
+    assert.equal(await page.locator('.managed-model-sync-row button:disabled').count(), 2);
     assert.equal(await page.getByText('目录 68 个模型', { exact: false }).count(), 1);
     assert.equal(await page.getByRole('button', { name: '检查模型价格', exact: true }).isDisabled(), true);
     releaseRetry();
     await page.getByRole('alert').filter({ hasText: '未能取得本次同步结果' }).waitFor();
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 1);
-    assert.equal(await page.getByRole('button', { name: '同步模型', exact: true }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: '创建全部中转模型' }).isEnabled(), true);
     assert.equal(await page.getByText('目录 68 个模型', { exact: false }).count(), 1);
     assert.equal(await page.getByText('unknown_vendor_error', { exact: false }).count(), 0);
     assert.equal(await page.getByText('private payload', { exact: false }).count(), 0);
@@ -456,23 +482,19 @@ test('success, unmatched, error, and deferred states offer only useful actions',
     let price: ManagedModelSyncResponse['price_sync'] = { status: 'ready', currency: 'USD', imported: 2, preserved: 0, unmatched: 0, ambiguous: 0, failed_sources: [], error_code: null };
     await page.route('**/internal/v1/upstreams/managed-account/models/sync-routes**', route => route.fulfill({ json: { ...syncResponse(), price_sync: price } }));
     await page.goto(url);
-    const sync = page.locator('.managed-model-sync-row').getByRole('button');
+    const sync = page.getByRole('button', { name: '创建全部中转模型' });
     await sync.click();
     await page.getByText('价格同步完成', { exact: false }).waitFor();
     assert.equal(await page.getByRole('button', { name: '检查模型价格', exact: true }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 0);
     price = { ...price, status: 'partial', unmatched: 49 };
     await sync.click();
     await page.getByRole('button', { name: '检查模型价格', exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 0);
     price = { ...price, status: 'error', error_code: 'price_sync_failed' };
     await sync.click();
     await page.getByRole('alert').filter({ hasText: '价格同步遇到问题' }).waitFor();
-    await page.getByRole('button', { name: '重新同步模型', exact: true }).waitFor();
     price = { status: 'deferred', currency: 'USD', imported: 0, preserved: 0, unmatched: 0, ambiguous: 0, failed_sources: [], error_code: 'managed_route_price_sync_deferred' };
     await sync.click();
-    await page.getByText('本次未同步价格，模型目录与中转模型结果不受影响。', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 0);
+    await page.getByText('本次未同步价格，模型目录与路由结果不受影响。', { exact: true }).waitFor();
   } finally {
     await browser.close();
     await server.close();
@@ -491,13 +513,12 @@ test('permission failures and unknown warnings show safe guidance without retryi
       return route.fulfill({ status: 403, json: { error: { code: 'private_permission_code', message: 'private permission payload' } } });
     });
     await page.goto(url);
-    const sync = page.locator('.managed-model-sync-row').getByRole('button');
+    const sync = page.getByRole('button', { name: '创建全部中转模型' });
     await sync.click();
     await page.getByText('部分中转模型未完成核对', { exact: false }).waitFor();
     assert.equal(await page.getByText('future_private_warning', { exact: false }).count(), 0);
     await sync.click();
     await page.getByRole('alert').filter({ hasText: '当前凭据无法同步此账号' }).waitFor();
-    assert.equal(await page.getByRole('button', { name: '重新同步模型', exact: true }).count(), 0);
     assert.equal(await page.getByText('private permission', { exact: false }).count(), 0);
     assert.equal(posts, 2);
     assert.equal(await sync.isEnabled(), true, 'a manual sync remains available after permissions are corrected outside this page');
@@ -572,16 +593,14 @@ test('full ProvidersPage review buttons open account details and the real pricin
     page.on('pageerror', error => pageErrors.push(error.message));
     await page.goto(`${url}?full-page=1`);
     const account = page.locator('[data-upstream-id="managed-account"]');
-    const sync = account.locator('.managed-model-sync-row').getByRole('button');
+    const sync = account.getByRole('button', { name: '创建全部中转模型' });
     await sync.click();
-    await account.getByText('模型目录与中转模型已同步', { exact: true }).waitFor();
-    assert.equal(await account.getByRole('button', { name: '重新同步模型', exact: true }).count(), 1);
-    assert.equal(await account.getByRole('button', { name: '同步模型', exact: true }).count(), 0);
+    await account.getByText('中转模型处理完成', { exact: true }).waitFor();
     await sync.click();
     await account.getByRole('alert').filter({ hasText: '当前凭据无法同步此账号' }).waitFor();
     assert.equal(await sync.isEnabled(), true, 'manual retry remains possible after an external permission correction');
     await page.evaluate(() => sessionStorage.setItem('mtc-route-draft-prefill-v1', 'existing-draft'));
-    const models = account.getByRole('button', { name: '查看模型与中转模型', exact: true });
+    const models = account.getByRole('button', { name: '查看模型目录', exact: true });
     assert.equal(await models.isEnabled(), true, 'read navigation stays available after write denial');
     await models.click();
     const detail = page.getByRole('region', { name: 'Managed account · 管理账号', exact: true });
@@ -629,8 +648,8 @@ test('full ProvidersPage read denial uses existing catalog and pricing error sta
     const { reads, posts, unexpectedWrites } = await stubProvidersPage(page, { denyReads: true });
     await page.goto(`${url}?full-page=1`);
     const account = page.locator('[data-upstream-id="managed-account"]');
-    await account.getByRole('button', { name: '同步模型', exact: true }).click();
-    await account.getByRole('button', { name: '查看模型与中转模型', exact: true }).click();
+    await account.getByRole('button', { name: '创建全部中转模型' }).click();
+    await account.getByRole('button', { name: '查看模型目录', exact: true }).click();
     const detail = page.getByRole('region', { name: 'Managed account · 管理账号', exact: true });
     assert.equal(await detail.getAttribute('id'), 'provider-details-managed-account');
     await detail.getByRole('alert').filter({ hasText: 'No permission to read this model catalog.' }).waitFor();
