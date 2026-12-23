@@ -188,10 +188,9 @@ test('upstream create groups configuration and retains advanced and secret draft
     await page.goto(`${origin}/e2e/fixtures/form-journey.html?workflows&provider-workflow&provider-create-shape`);
     const workspace = page.locator('.create-journey');
     await workspace.locator('[data-workspace-toggle]').click();
-    const advanced = workspace.getByRole('button', { name: '高级网络与用量设置', exact: true });
-    const capabilities = workspace.getByRole('button', { name: '协议、图片与视频设置', exact: true });
+    const advanced = workspace.getByRole('button', { name: '其他可选设置', exact: true });
     const headers = workspace.getByRole('button', { name: '自定义认证请求头', exact: true });
-    for (const disclosure of [advanced, capabilities, headers]) assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
+    for (const disclosure of [advanced, headers]) assert.equal(await disclosure.getAttribute('aria-expanded'), 'false');
     assert.equal(await workspace.getByLabel('Vendor setup').isVisible(), true);
     assert.equal(await workspace.locator('#root_config_stream_usage_contract').isVisible(), true);
     assert.equal(await workspace.locator('#root_credential_proxy_network_scope').isVisible(), false);
@@ -205,10 +204,8 @@ test('upstream create groups configuration and retains advanced and secret draft
     await advanced.click();
     await workspace.locator('#root_config_timeout_seconds').fill('75');
     await workspace.locator('#root_config_reservation_token_bounds_model-x').fill('72000');
-    await advanced.click();
-    await capabilities.click();
     await workspace.locator('#root_config_responses_transport').selectOption('chat_completions');
-    await capabilities.click();
+    await advanced.click();
     await headers.click();
     await workspace.locator('#root_credential_header').fill('x-api-key');
     await workspace.locator('#root_credential_prefix').fill('Token ');
@@ -219,10 +216,11 @@ test('upstream create groups configuration and retains advanced and secret draft
     await workspace.getByRole('button', { name: 'Account authorization', exact: true }).click();
     await workspace.getByRole('button', { name: 'API credential', exact: true }).click();
     assert.equal(await workspace.locator('#root_credential_value').inputValue(), 'fixture-only-api-secret');
-    await workspace.getByRole('button', { name: 'Advanced network and usage settings', exact: true }).click();
+    const options = workspace.getByRole('button', { name: 'Other optional settings', exact: true });
+    await options.click();
     assert.equal(await workspace.locator('#root_config_timeout_seconds').inputValue(), '75');
     assert.equal(await workspace.locator('#root_config_reservation_token_bounds_model-x').inputValue(), '72000');
-    await workspace.getByRole('button', { name: 'Advanced network and usage settings', exact: true }).click();
+    await options.click();
     await workspace.getByRole('button', { name: 'Custom authentication headers', exact: true }).click();
     assert.equal(await workspace.locator('#root_credential_header').inputValue(), 'x-api-key');
     assert.equal(await workspace.locator('#root_credential_prefix').inputValue(), 'Token ');
@@ -331,7 +329,7 @@ test('catalog API-key creation preserves empty prefixes, locks submits and separ
     await page.waitForFunction(() => window.formJourneyWrites === 1);
     assert.equal(await submit.isEnabled(), false);
     assert.equal(await workspace.getByRole('button', { name: 'Account authorization', exact: true }).isEnabled(), false);
-    assert.equal(await workspace.getByRole('button', { name: 'Service provider 自部署模型', exact: true }).isEnabled(), false);
+    assert.equal(await workspace.getByRole('button', { name: /^Service provider/ }).count(), 0);
     assert.equal(await workspace.locator('[data-workspace-toggle]').isEnabled(), false);
     await page.evaluate(() => window.releaseFormProviderCreate(400));
     stage = 'failed-create-draft';
