@@ -667,7 +667,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
   });
   await exactCredentialField.getByRole('button', { name: '重试', exact: true }).click();
   await retriedExactCredential;
-  const exactCredentialOption = exactCredentialField.getByRole('option').filter({ hasText: seed.clientKeyId });
+  const exactCredentialOption = exactCredentialField.getByRole('option', { name: 'Browser E2E credential', exact: true });
   await assertCount(exactCredentialOption, 1);
   await exactCredentials.press('ArrowDown');
   await eventually(async () => {
