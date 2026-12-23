@@ -211,7 +211,7 @@ pub(super) fn plan_proxy_route(
         protocol,
         request_json,
         passthrough_responses && responses_chat.is_none(),
-        state.providers.client_summary_instruction(&route.config),
+        state.providers.client_summary_instruction(),
         &mut forwarded_json,
     )?;
     let compact_v2_bridge = compact != CompactBridge::Off;
@@ -880,7 +880,7 @@ mod compact_bridge_tests {
     }
 
     #[test]
-    fn http_json_compaction_bridge_requires_account_opt_in() {
+    fn dedicated_compaction_takes_precedence_over_client_summaries() {
         let request = json!({
             "model": "public-model",
             "stream": true,
@@ -891,20 +891,24 @@ mod compact_bridge_tests {
             ]
         });
         let request = Arc::new(request);
-        for (driver, config, expected_bridge) in [
-            ("http-json", json!({}), false),
+        let summary = Some("Summarize this conversation.");
+        for (driver, config, instruction, expected) in [
+            ("http-json", json!({}), None, CompactBridge::Off),
+            ("http-json", json!({}), summary, CompactBridge::Summary),
             (
                 "http-json",
                 json!({"responses_compact_v2_bridge": false}),
-                false,
+                summary,
+                CompactBridge::Summary,
             ),
-            ("cbcnx", json!({}), false),
+            ("cbcnx", json!({}), summary, CompactBridge::Off),
             (
                 "http-json",
                 json!({"responses_compact_v2_bridge": true}),
-                true,
+                summary,
+                CompactBridge::Dedicated,
             ),
-            ("new-api", json!({}), true),
+            ("new-api", json!({}), summary, CompactBridge::Dedicated),
         ] {
             let route = route(driver, config);
             let mut forwarded = forward_native_request(&route, &request);
@@ -913,27 +917,30 @@ mod compact_bridge_tests {
                 Protocol::OpenAiResponses,
                 &request,
                 true,
-                None,
+                instruction,
                 &mut forwarded,
             )
             .unwrap();
-            assert_eq!(
-                bridge == CompactBridge::Dedicated,
-                expected_bridge,
-                "{driver}"
-            );
+            assert_eq!(bridge, expected, "{driver}");
             assert_eq!(
                 upstream_path_for(Protocol::OpenAiResponses, bridge, false),
-                if expected_bridge {
+                if expected == CompactBridge::Dedicated {
                     "/v1/responses/compact"
                 } else {
                     "/v1/responses"
                 },
                 "{driver}"
             );
-            if expected_bridge {
+            if expected != CompactBridge::Off {
                 assert_eq!(forwarded["stream"], false);
-                assert_eq!(forwarded["input"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    forwarded["input"].as_array().unwrap().len(),
+                    if expected == CompactBridge::Summary {
+                        2
+                    } else {
+                        1
+                    }
+                );
                 assert!(forwarded.get("tools").is_none());
             } else {
                 let mut original = (*request).clone();

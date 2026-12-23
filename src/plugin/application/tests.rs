@@ -1384,18 +1384,13 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
         .await
         .unwrap();
     let snapshot = authority.request_snapshot().await.unwrap().unwrap();
-    let config = json!({"responses_summary_plugin":"client-fixture"});
     assert_eq!(
-        ProviderCatalog::builtins().client_summary_instruction(&config),
+        ProviderCatalog::builtins().client_summary_instruction(),
         None
     );
     assert_eq!(
-        snapshot.providers.client_summary_instruction(&config),
+        snapshot.providers.client_summary_instruction(),
         Some("Summarize the conversation.")
-    );
-    assert_eq!(
-        snapshot.providers.client_summary_instruction(&json!({})),
-        None
     );
 }
 

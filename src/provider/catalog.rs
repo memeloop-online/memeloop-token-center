@@ -433,7 +433,7 @@ pub struct ProviderCatalog {
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
-    client_summaries: Arc<std::collections::BTreeMap<String, String>>,
+    responses_v2_summary: Option<Arc<str>>,
     signed_catalogs: Arc<std::collections::BTreeMap<String, SignedCatalog>>,
     catalog_refresh_drivers: Arc<std::collections::BTreeSet<String>>,
 }
@@ -645,11 +645,6 @@ impl ProviderCatalog {
             ]
         });
         let mut http_json_config_schema = config_schema.clone();
-        http_json_config_schema["properties"]["responses_summary_plugin"] = json!({
-            "title": "Client context summary plugin",
-            "type": "string",
-            "description": "Installed client plugin ID for summarizing context through regular Responses. The checkpoint contains readable, encoded conversation history."
-        });
         http_json_config_schema["properties"]["responses_compact_v2_bridge"] = json!({
             "title": "Responses compact v2 bridge",
             "type": "boolean",
@@ -1099,7 +1094,7 @@ impl ProviderCatalog {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
             signed_forward: Arc::default(),
-            client_summaries: Arc::default(),
+            responses_v2_summary: None,
             signed_catalogs: Arc::default(),
             catalog_refresh_drivers: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![BuiltinManagedOAuthRegistration {
@@ -1300,8 +1295,12 @@ impl ProviderCatalog {
                 summary_instruction,
             }) = manifest.contributions.client_compaction
             {
-                Arc::make_mut(&mut self.client_summaries)
-                    .insert(manifest.id.clone(), summary_instruction);
+                if self.responses_v2_summary.is_some() {
+                    return Err(AppError::Conflict(
+                        "Multiple client plugins provide Responses v2 compaction".into(),
+                    ));
+                }
+                self.responses_v2_summary = Some(summary_instruction.into());
             }
             if let Some(refresh) = manifest.contributions.model_catalog_refresh {
                 Arc::make_mut(&mut self.catalog_refresh_drivers).insert(refresh.provider_id);
@@ -1416,9 +1415,8 @@ impl ProviderCatalog {
             .transpose()
     }
 
-    pub(crate) fn client_summary_instruction(&self, config: &Value) -> Option<&str> {
-        let id = config.get("responses_summary_plugin")?.as_str()?;
-        self.client_summaries.get(id).map(String::as_str)
+    pub(crate) fn client_summary_instruction(&self) -> Option<&str> {
+        self.responses_v2_summary.as_deref()
     }
 
     pub(crate) fn bound_forward_plan(
