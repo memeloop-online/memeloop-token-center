@@ -909,6 +909,82 @@ async fn sqlite_route_create_idempotency_is_owned_and_concurrent_safe() {
 }
 
 #[tokio::test]
+async fn postgres_headerless_create_waits_for_legacy_writer_and_reuses_committed_route() {
+    let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let fixture = route_create_fixture(
+        database_url.clone(),
+        format!("route-create-mixed-{}", Uuid::now_v7()),
+    )
+    .await;
+    let (status, _, original) = request_json(
+        fixture.state.clone(),
+        &fixture.write_token,
+        create_body(&fixture, "before-legacy-write"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pool = AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .unwrap();
+    let mut legacy = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar(
+        "UPDATE routing_relation_write_locks SET generation = generation + 1 \
+         WHERE tenant_id = (SELECT id FROM tenants WHERE external_id = $1) \
+         RETURNING pg_backend_pid()",
+    )
+    .bind(&fixture.tenant)
+    .fetch_one(&mut *legacy)
+    .await
+    .unwrap();
+    // Publish an equivalent route under the old mutex. Before commit the
+    // new search sees no match, exactly as for an uncommitted legacy insert.
+    sqlx::query("UPDATE model_routes SET public_model = $1 WHERE id = $2")
+        .bind("mixed-headerless")
+        .bind(original["id"].as_str().unwrap())
+        .execute(&mut *legacy)
+        .await
+        .unwrap();
+    let create = request_json(
+        fixture.state.clone(),
+        &fixture.write_token,
+        create_body(&fixture, "mixed-headerless"),
+        None,
+    );
+    tokio::pin!(create);
+    let blocked = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            )
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut create => panic!("create completed before the legacy writer committed"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), blocked) => {
+            result.expect("legacy writer must block the headerless create");
+        }
+    }
+    legacy.commit().await.unwrap();
+    let (status, headers, reused) = create.await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(disposition(&headers), "equivalent_unowned");
+    assert_eq!(reused["id"], original["id"]);
+}
+
+#[tokio::test]
 async fn postgres_route_create_idempotency_is_owned_and_concurrent_safe_when_configured() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;

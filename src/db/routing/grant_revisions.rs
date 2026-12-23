@@ -7,6 +7,43 @@ use crate::error::AppError;
 const CREDENTIAL_SUBJECT: &str = "credential";
 const ROUTE_SUBJECT: &str = "route";
 
+// Rolling upgrade/rollback bridge for writers that still UPDATE generation.
+// FOR KEY SHARE would allow that non-key UPDATE. FOR SHARE excludes it but
+// lets all new writers proceed together. Keep discovery in a later statement
+// so READ COMMITTED sees the legacy writer's committed edges after a wait.
+async fn share_legacy_fence(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+) -> Result<(), AppError> {
+    if tx.as_mut().backend_name() != "PostgreSQL" {
+        return Ok(());
+    }
+    const SHARE: &str =
+        "SELECT tenant_id FROM routing_relation_write_locks WHERE tenant_id = $1 FOR SHARE";
+    if sqlx::query(SHARE)
+        .bind(tenant_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_none()
+    {
+        // Tenants created after migration 48 may have no row. If another
+        // transaction inserts first, lock its row under a fresh snapshot.
+        sqlx::query(
+            "INSERT INTO routing_relation_write_locks (tenant_id, generation) \
+             SELECT id, 0 FROM tenants WHERE id = $1 ON CONFLICT (tenant_id) DO NOTHING",
+        )
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(SHARE)
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(AppError::NotFound)?;
+    }
+    Ok(())
+}
+
 // SQLite already holds BEGIN IMMEDIATE. On PostgreSQL take transaction locks
 // in phases: create identity, routes, catalog accounts, then reverse endpoints.
 // Sort inside each batch so opposite input orders cannot deadlock.
@@ -40,6 +77,7 @@ pub(super) async fn lock_create(
     key: Option<&super::RouteCreateIdempotencyKey>,
     fingerprint: &str,
 ) -> Result<(), AppError> {
+    share_legacy_fence(tx, tenant_id).await?;
     let identity = match key {
         Some(key) => format!("request:{:?}", key.as_bytes()),
         None => format!("equivalent:{fingerprint}"),
@@ -52,10 +90,23 @@ pub(crate) async fn lock_catalog(
     tenant_id: &str,
     account_id: Uuid,
 ) -> Result<(), AppError> {
+    share_legacy_fence(tx, tenant_id).await?;
     lock_keys(tx, tenant_id, vec![format!("account:{account_id}")], false).await
 }
 
 pub(crate) async fn lock_route(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    route_id: Uuid,
+    accounts: &[Uuid],
+    included: &[Uuid],
+) -> Result<(), AppError> {
+    share_legacy_fence(tx, tenant_id).await?;
+    lock_route_candidates(tx, tenant_id, route_id, accounts, included).await
+}
+
+// Create already acquired the compatibility fence before replay lookup.
+pub(super) async fn lock_route_candidates(
     tx: &mut Transaction<'_, Any>,
     tenant_id: &str,
     route_id: Uuid,
@@ -118,6 +169,7 @@ pub(crate) async fn lock_reverse_routes(
     group: bool,
     requested: &[Uuid],
 ) -> Result<(), AppError> {
+    share_legacy_fence(tx, tenant_id).await?;
     if tx.as_mut().backend_name() != "PostgreSQL" {
         return Ok(());
     }

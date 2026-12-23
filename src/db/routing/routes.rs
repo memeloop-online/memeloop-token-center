@@ -406,7 +406,14 @@ impl Database {
                 });
             }
         }
-        lock_route(&mut tx, &tenant_id, route_id, &upstream_ids, &included).await?;
+        super::grant_revisions::lock_route_candidates(
+            &mut tx,
+            &tenant_id,
+            route_id,
+            &upstream_ids,
+            &included,
+        )
+        .await?;
         require_members_tenant(&mut tx, "upstream_accounts", &upstream_ids, &tenant_id).await?;
         require_members_tenant(&mut tx, "provider_groups", &included, &tenant_id).await?;
         require_members_tenant(&mut tx, "provider_groups", &excluded, &tenant_id).await?;

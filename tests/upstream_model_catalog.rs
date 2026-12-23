@@ -1925,6 +1925,14 @@ async fn postgres_catalog_race_fixture(
     let observer = sqlx::AnyPool::connect(database_url)
         .await
         .expect("connect PostgreSQL catalog observer");
+    // Measure steady-state concurrency, not the first insert of a missing fence.
+    sqlx::query(
+        "INSERT INTO routing_relation_write_locks (tenant_id, generation) VALUES ($1, 0) ON CONFLICT (tenant_id) DO NOTHING",
+    )
+    .bind(account.tenant_id.to_string())
+    .execute(&observer)
+    .await
+    .expect("seed committed compatibility fence");
     let route = memeloop_token_center::db::Database::connect_with_max(database_url, 2)
         .await
         .expect("connect PostgreSQL route writer");
