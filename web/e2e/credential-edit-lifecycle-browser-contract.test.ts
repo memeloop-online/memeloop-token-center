@@ -260,7 +260,7 @@ test('client credential saves finish after Back while refreshes preserve current
     assert.equal(afterQueuedRefresh.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length, pendingMoreReads, 'a later list refresh waits for the active cursor request');
     const pendingLoadMore = coalesced.locator('.load-more button');
     assert.equal(await pendingLoadMore.isDisabled(), true, 'the queued refresh does not replace loading-more with an actionable state');
-    assert.equal(await pendingLoadMore.innerText(), 'Loading');
+    assert.equal(await pendingLoadMore.innerText(), 'Loading…');
     await releaseClientListPage(coalesced);
     await coalesced.waitForFunction((count) => (window as unknown as { credentialFixture: FixtureSnapshot }).credentialFixture.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length >= count + 2, pendingMoreReads);
     const coalescedReads = (await snapshot(coalesced)).requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).slice(-2);
