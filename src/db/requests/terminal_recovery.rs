@@ -463,7 +463,7 @@ impl Database {
             return Ok(RecoveryAttempt::Observed(current));
         }
         let applied = self
-            .write_terminal_stats_with_recovery(owner, identity.request_id, mode)
+            .write_terminal_stats_with_recovery(owner, identity.request_id.into(), mode)
             .await
             .0?;
         // A deferred or changed source is not authorization to try the writer

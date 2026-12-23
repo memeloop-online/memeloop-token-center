@@ -129,7 +129,10 @@ mod tests {
             .await
             .unwrap();
         let (result, t) = db
-            .write_claimed_terminal_stats_with_timings(uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+            .write_claimed_terminal_stats_with_timings(
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4().into(),
+            )
             .await;
         assert!(result.is_err());
         assert_eq!(t.failure_stage, Some(0));

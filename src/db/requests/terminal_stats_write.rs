@@ -20,6 +20,21 @@ pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 const LIVE_STATS_WINDOW_MILLIS: i64 = 15 * 60 * 1_000;
 
 #[derive(Clone, Copy)]
+pub(crate) struct TerminalStatsClaim {
+    pub(crate) request_id: Uuid,
+    account_projected: bool,
+}
+
+impl From<Uuid> for TerminalStatsClaim {
+    fn from(request_id: Uuid) -> Self {
+        Self {
+            request_id,
+            account_projected: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum TerminalWriteMode {
     Worker,
     Exact(super::TerminalRecoveryIdentity),
@@ -687,6 +702,19 @@ impl Database {
         lease_owner: Uuid,
         limit: i64,
     ) -> Result<Vec<Uuid>, AppError> {
+        Ok(self
+            .claim_terminal_stats_batch(lease_owner, limit)
+            .await?
+            .into_iter()
+            .map(|claim| claim.request_id)
+            .collect())
+    }
+
+    pub(crate) async fn claim_terminal_stats_batch(
+        &self,
+        lease_owner: Uuid,
+        limit: i64,
+    ) -> Result<Vec<TerminalStatsClaim>, AppError> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
@@ -734,7 +762,7 @@ impl Database {
                 ("", "completed_at, request_id")
             };
             let statement = format!(
-                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id"
+                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id, account_projected_at"
             );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(lease_owner.to_string())
@@ -758,7 +786,11 @@ impl Database {
                     tracing::error!(sqlstate, "terminal statistics write claim database failure");
                 })?;
             for row in rows {
-                tasks.push(row.try_get::<String, _>("request_id")?);
+                tasks.push((
+                    row.try_get::<String, _>("request_id")?,
+                    row.try_get::<Option<i64>, _>("account_projected_at")?
+                        .is_some(),
+                ));
             }
         }
         transaction.commit().await?;
@@ -767,7 +799,12 @@ impl Database {
         let claimed = tasks.len();
         let valid: Vec<_> = tasks
             .into_iter()
-            .filter_map(|id| parse_uuid(id).ok())
+            .filter_map(|(id, account_projected)| {
+                Some(TerminalStatsClaim {
+                    request_id: parse_uuid(id).ok()?,
+                    account_projected,
+                })
+            })
             .collect();
         if valid.len() != claimed {
             tracing::error!(
@@ -783,7 +820,7 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<bool, AppError> {
-        self.write_claimed_terminal_stats_with_timings(lease_owner, request_id)
+        self.write_claimed_terminal_stats_with_timings(lease_owner, request_id.into())
             .await
             .0
     }
@@ -791,21 +828,24 @@ impl Database {
     pub(crate) async fn write_claimed_terminal_stats_with_timings(
         &self,
         lease_owner: Uuid,
-        request_id: Uuid,
+        claim: TerminalStatsClaim,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
-        self.write_terminal_stats_with_recovery(lease_owner, request_id, TerminalWriteMode::Worker)
+        self.write_terminal_stats_with_recovery(lease_owner, claim, TerminalWriteMode::Worker)
             .await
     }
 
     pub(super) async fn write_terminal_stats_with_recovery(
         &self,
         lease_owner: Uuid,
-        request_id: Uuid,
+        claim: TerminalStatsClaim,
         mode: TerminalWriteMode,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
+        let request_id = claim.request_id;
         let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
-        if !self
+        // A committed account receipt skips a second checkout on retries.
+        // The locked stats read below still requires the live receipt and lease.
+        if !claim.account_projected && !self
             .apply_terminal_account_receipt(lease_owner, request_id)
             .await?
         {
@@ -829,7 +869,7 @@ impl Database {
             // Keep the original tuple version as a short-lived fence if the
             // prepared notification must move to a cursor-only transaction.
             DatabaseBackend::PostgreSql => "SELECT xmin::text AS receipt_version, tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR UPDATE",
-            DatabaseBackend::Sqlite => "UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome",
+            DatabaseBackend::Sqlite => "SELECT tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3",
         })
         .bind(&request_id)
         .bind(&owner)
@@ -841,6 +881,9 @@ impl Database {
             transaction.commit().await?;
             return Ok(false);
         };
+        if task.try_get::<Option<i64>, _>("account_projected_at")?.is_none() {
+            return Err(AppError::Conflict("terminal statistics receipt lacks account acknowledgement".into()));
+        }
         timings.enter(StatsWriteStage::FactWrite);
         let created_at: i64 = task.try_get("created_at")?;
         let pruned = statistics_pruned_in_transaction(&mut transaction, created_at).await?;
@@ -1082,7 +1125,12 @@ impl Database {
     ) -> Result<bool, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = unix_millis();
-        let task = sqlx::query("UPDATE terminal_projection_outbox SET lease_owner = lease_owner WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 RETURNING reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome")
+        // Lock without rewriting the row or firing history triggers. SQLite
+        // already serializes writers at BEGIN IMMEDIATE.
+        let task = sqlx::query(match self.backend {
+            DatabaseBackend::PostgreSql => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR NO KEY UPDATE",
+            DatabaseBackend::Sqlite => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3",
+        })
             .bind(request_id.to_string()).bind(lease_owner.to_string()).bind(now).fetch_optional(&mut *transaction).await?;
         let Some(task) = task else {
             return Ok(false);
