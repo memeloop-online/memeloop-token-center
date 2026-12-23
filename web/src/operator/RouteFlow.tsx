@@ -80,7 +80,7 @@ export default function RouteFlow({ tenant, token, routes, upstreams, providers,
       for (const id of route.candidate_upstream_account_ids ?? []) {
         const account = accounts.get(id);
         if (!account || account.status !== 'active') continue;
-        const override = route.upstream_models_by_account?.[id];
+        const override = direct.has(id) ? route.upstream_models_by_account?.[id] : undefined;
         const sources = override ? [] : (sourceGroups.get(id) ?? []).filter(g => included.has(g.id)).map(g => g.name);
         if (direct.has(id)) sources.unshift(t('routes.flowDirect'));
         if (!sources.length) continue;
