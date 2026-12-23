@@ -411,7 +411,7 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   const synchronizedModels = page.waitForResponse((response) => response.url().includes(`/internal/v1/upstreams/${seed.upstreamId}/models/sync`) && response.request().method() === 'POST');
   await routeEditor.getByRole('button', { name: '同步模型', exact: true }).click();
   assert.equal((await synchronizedModels).status(), 200);
-  await assertContains(routeEditor.locator('.catalog-status'), '已同步 1 个候选提供商的模型目录');
+  await assertContains(routeEditor.locator('.catalog-status'), '已同步 1 个上游账号的模型目录');
   const catalogSearch = page.waitForResponse((response) => {
     const url = new URL(response.url());
     return url.pathname === '/internal/v1/upstream-models' && url.searchParams.get('q') === 'mock-provider-model-v2';
