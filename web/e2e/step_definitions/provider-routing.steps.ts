@@ -9,6 +9,7 @@ import { assertWindowedRequestCount } from '../support/windowed-table.js';
 import { setAppPreference, openAppRoute } from './app-route.support.js';
 import { openIndividualAuthorization } from './form-disclosure.support.js';
 import { withCredentialListRead } from './dogfood.support.js';
+import { directoryPath, waitForOverview } from './operator-directory.support.js';
 
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
 When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
@@ -303,10 +304,20 @@ When('管理员维护统一上游和模型路由', async function (this: Dogfood
   await assertNoCount(proxyGroupsLink);
   // A tenant operator cannot navigate to global proxy groups. A saved URL
   // must resolve to the first permitted page without mounting the workspace.
-  const bookmarked = await page.goto(new URL('/proxy-groups', page.url()).href);
-  assert.equal(bookmarked?.status(), 200);
-  await page.waitForURL(url => url.pathname === '/');
-  await page.locator('.overview-trends .overview-trend-grid').waitFor();
+  const directoryReads = new Map<string, Request>();
+  const trackDirectory = (request: Request) => {
+    const path = directoryPath(request);
+    if (path) directoryReads.set(path, request);
+  };
+  page.on('request', trackDirectory);
+  try {
+    const bookmarked = await page.goto(new URL('/proxy-groups', page.url()).href);
+    assert.equal(bookmarked?.status(), 200);
+    await page.waitForURL(url => url.pathname === '/');
+    await waitForOverview(page, { phase: 'proxy-groups bookmark redirect', directoryReads });
+  } finally {
+    page.off('request', trackDirectory);
+  }
   assert.deepEqual(quotaReads, []);
   const proxyGroups = page.locator('.proxy-groups-page');
   await assertNoCount(proxyGroupsLink);
