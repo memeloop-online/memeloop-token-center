@@ -26,10 +26,19 @@ function StrategyFixture() {
     <GroupManager kind={kind} token="test" tenant="tenant" resources={[]} onChanged={async () => {}} groups={[group]} /></>;
 }
 function ResourceFixture() {
-  const [group, setGroup] = useState<GroupView>({ ...initial, member_ids: ['alpha', 'beta', 'gamma'], member_count: 3 });
-  return <><button onClick={() => setGroup(current => ({ ...current, member_ids: ['alpha', 'gamma'], updated_at: current.updated_at + 1 }))}>Remove Beta membership</button>
+  const parameters = new URLSearchParams(location.search);
+  const manyAccounts = parameters.get('accounts') === '101';
+  const resources = manyAccounts
+    ? Array.from({ length: 101 }, (_, index) => ({ value: `account-${String(index).padStart(3, '0')}`, label: `Account ${String(index).padStart(3, '0')}`, description: 'OpenAI' }))
+    : [{ value: 'alpha', label: 'Alpha account', description: 'OpenAI' }, { value: 'beta', label: 'Beta account', description: 'Anthropic' }, { value: 'gamma', label: 'Gamma account', description: 'Google' }, { value: 'outside', label: 'Outside group' }];
+  const memberIds = manyAccounts ? resources.map(resource => resource.value) : ['alpha', 'beta', 'gamma'];
+  const routingStrategy = parameters.has('quota-strategy')
+    ? { plugin_id: 'quota-order', config: parameters.get('quota-strategy') === 'saved' ? { service: 'openai-codex', allowance: 'code:secondary_window' } : { service: '', allowance: '' } }
+    : null;
+  const [group, setGroup] = useState<GroupView>({ ...initial, member_ids: memberIds, member_count: memberIds.length, routing_strategy: routingStrategy });
+  return <>{!manyAccounts && <button onClick={() => setGroup(current => ({ ...current, member_ids: ['alpha', 'gamma'], updated_at: current.updated_at + 1 }))}>Remove Beta membership</button>}
     <GroupManager kind="provider" token="test" tenant="tenant" groups={[group]} onChanged={async () => {}}
-      resources={[{ value: 'alpha', label: 'Alpha account', description: 'OpenAI' }, { value: 'beta', label: 'Beta account', description: 'Anthropic' }, { value: 'gamma', label: 'Gamma account', description: 'Google' }, { value: 'outside', label: 'Outside group' }]} /></>;
+      resources={resources} /></>;
 }
 activateOperatorFixtureSession('test');
 createRoot(document.getElementById('root')!).render(<MtcFluentProvider><I18nProvider>{new URLSearchParams(location.search).has('resources')

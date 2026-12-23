@@ -2444,7 +2444,8 @@ export function RoutesPage({ token, tenant, writeTenant, renderModelRouteActions
     t('common.requestFailed'),
   );
   const catalog = resource.state.kind === 'ready' ? resource.state.value : undefined;
-  const catalogLoading = Boolean(token) && (!catalog || (resource.state.kind === 'ready' && resource.state.refreshing === true));
+  const catalogLoading = Boolean(token) && (resource.state.kind === 'idle' || resource.state.kind === 'loading'
+    || (resource.state.kind === 'ready' && resource.state.refreshing === true));
   const catalogError = resource.state.kind === 'failed'
     ? resource.state.message
     : resource.state.kind === 'ready' ? resource.state.refreshError ?? '' : '';

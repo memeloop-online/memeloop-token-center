@@ -23,6 +23,7 @@ const parameters = new URLSearchParams(location.search);
 const releases = new Map<string, Set<() => void>>();
 const savedRoutes = new Map<string, Record<string, unknown>>();
 let routeTailFailuresRemaining = parameters.has('fail-route-tail-until-retry') ? 4 : 0;
+let catalogFailuresRemaining = parameters.has('fail-catalog-until-retry') ? 1 : 0;
 activateOperatorFixtureSession('mts_route_loading');
 window.routeLoadingFixture = {
   calls: [],
@@ -124,6 +125,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 
   const tenant = url.searchParams.get('tenant_external_id') ?? 'tenant-route-loading';
   if (url.pathname === '/internal/v1/provider-types') {
+    if (catalogFailuresRemaining > 0) { catalogFailuresRemaining -= 1; return json({ error: { message: 'Fixture catalog failed' } }, 503); }
     if (parameters.has('hold-candidates') && tenant === 'tenant-route-loading') await waitForRelease('candidates', signal, call);
     return json([{ id: 'fixture', display_name: 'Fixture provider', protocols: ['openai'] }]);
   }

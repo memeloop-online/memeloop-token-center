@@ -302,3 +302,31 @@ test('route focus waits for its later page and tenant switches abort pending rou
     assert.equal(await switched.locator('[data-route-id^="tenant-route-loading-"]').count(), 0);
   } finally { await browser.close(); await server.close(); }
 });
+
+
+test('route first catalog failure clears the section loading state and retries', { timeout: 45_000 }, async context => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
+    return context.skip('Chromium runtime required');
+  }
+  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0, strictPort: false } });
+  await server.listen();
+  const address = server.httpServer?.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ executablePath, headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/route-loading.html?fail-catalog-until-retry`);
+    const notice = page.getByRole('alert').filter({ hasText: 'Fixture catalog failed' });
+    await notice.waitFor();
+    await page.locator('[data-route-id="route-loading-fixture"]').waitFor();
+    assert.equal(await page.locator('.mtc-loading-progress[data-loading-active]').count(), 0, 'a failed first catalog read must stop the section loading state');
+    await notice.getByRole('button', { name: 'Retry', exact: true }).click();
+    await notice.waitFor({ state: 'detached' });
+    await page.waitForFunction(() => window.routeLoadingFixture.calls.filter(call => new URL(call, 'http://fixture').pathname === '/internal/v1/provider-types').length >= 2);
+    await page.waitForFunction(() => !document.querySelector('.mtc-loading-progress[data-loading-active]'));
+    assert.equal(await page.locator('.mtc-loading-progress[data-loading-active]').count(), 0, 'a successful catalog retry returns to a settled loading state');
+  } finally { await browser.close(); await server.close(); }
+});

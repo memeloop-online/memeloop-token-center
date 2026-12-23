@@ -236,7 +236,7 @@ test('localized resource strategy searches real group accounts, orders by keyboa
   } finally { await browser.close(); await server.close(); }
 });
 
-test('quota choice automatically configures a unique real window and maps one choice to both stored fields', { timeout: 45_000 }, async context => {
+test('quota choice waits for successful discovery before auto-selection and preserves saved windows on failure', { timeout: 45_000 }, async context => {
   if (!existsSync(chromium.executablePath())) {
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     context.skip('Chromium not installed'); return;
@@ -252,6 +252,7 @@ test('quota choice automatically configures a unique real window and maps one ch
     let multiple = false;
     let failMetadata = false;
     let emptyMetadata = false;
+    let failDiscovery = false;
     let releaseSlow!: () => void;
     const slowAccounts = new Promise<void>(resolve => { releaseSlow = resolve; });
     await page.route('**/internal/v1/**', async route => {
@@ -268,6 +269,7 @@ test('quota choice automatically configures a unique real window and maps one ch
       } else if (url.includes('/quota?')) {
         assert.ok(emptyMetadata, 'persisted windows configure directly');
         const upstream_account_id = /upstreams\/([^/]+)\/quota/.exec(url)![1];
+        if (failDiscovery && upstream_account_id === 'gamma') { await route.fulfill({ status: 503, json: { error: { message: 'unavailable' } } }); return; }
         if (upstream_account_id !== 'alpha') await slowAccounts;
         await route.fulfill({ json: { upstream_account_id, provider: 'openai-codex', windows: [{ id: 'code:primary_window', label: 'code:primary_window', period_seconds: 604800 }] } });
       } else if (url.endsWith('/upstreams/quota/batch')) {
@@ -307,13 +309,107 @@ test('quota choice automatically configures a unique real window and maps one ch
     failMetadata = false; emptyMetadata = true; multiple = false;
     await page.goto(url);
     await page.getByRole('combobox', { name: '组路由策略', exact: true }).selectOption('quota-order');
-    await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('.schema-resource-choice select')?.selectedOptions[0]?.textContent === 'Codex · 周额度');
-    await page.getByRole('button', { name: '保存组策略', exact: true }).click();
-    await page.getByText('组策略已保存', { exact: true }).waitFor();
-    assert.deepEqual(writes[3].routing_strategy.config, { service: 'openai-codex', allowance: 'code:primary_window' });
+    await choice.locator('option').filter({ hasText: 'Codex · 周额度' }).waitFor({ state: 'attached' });
+    assert.equal(await choice.inputValue(), '', 'a partial discovery result must not auto-select while other accounts are pending');
+    assert.equal(await page.getByRole('button', { name: '保存组策略', exact: true }).isDisabled(), true);
     releaseSlow();
+    await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('.schema-resource-choice select')?.selectedOptions[0]?.textContent === 'Codex · 周额度');
+    const discoverySave = page.waitForResponse(response => response.request().method() === 'PUT');
+    await page.getByRole('button', { name: '保存组策略', exact: true }).click();
+    await discoverySave;
+    assert.deepEqual(writes[3].routing_strategy.config, { service: 'openai-codex', allowance: 'code:primary_window' });
+    failDiscovery = true;
+    await page.getByRole('button', { name: 'Remove Beta membership' }).click();
+    await page.getByText('部分账号额度读取失败，可重试。', { exact: true }).waitFor();
+    assert.match(await choice.locator('option:checked').innerText(), /Codex/);
+    await page.getByLabel('策略优先级', { exact: true }).fill('6');
+    const preservedSave = page.waitForResponse(response => response.request().method() === 'PUT');
+    await page.getByRole('button', { name: '保存组策略', exact: true }).click();
+    await preservedSave;
+    assert.deepEqual(writes[4].routing_strategy.config, { service: 'openai-codex', allowance: 'code:primary_window' });
+    assert.equal(writes[4].routing_priority, 6);
+    await page.goto(url);
+    await page.getByRole('combobox', { name: '组路由策略', exact: true }).selectOption('quota-order');
+    await page.getByText('部分账号额度读取失败，可重试。', { exact: true }).waitFor();
+    assert.equal(await choice.inputValue(), '', 'a failed discovery must not auto-select a partial window');
+    assert.equal(await page.getByRole('button', { name: '保存组策略', exact: true }).isDisabled(), true);
     await page.waitForFunction(() => !document.querySelector('.schema-resource-choice [role="status"]'));
     await page.setViewportSize({ width: 390, height: 844 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  } finally { await browser.close(); await server.close(); }
+});
+
+
+test('101-account quota metadata waits for the tail batch before auto-selecting and blocks it when the tail fails', { timeout: 60_000 }, async context => {
+  if (!existsSync(chromium.executablePath())) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
+    context.skip('Chromium not installed'); return;
+  }
+  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'zh-CN'));
+    const writes: Record<string, any>[] = [];
+    let failTail = false;
+    let releaseTail!: () => void;
+    const tailGate = new Promise<void>(resolve => { releaseTail = resolve; });
+    let tailStarted!: () => void;
+    const tailRequested = new Promise<void>(resolve => { tailStarted = resolve; });
+    await page.route('**/internal/v1/**', async route => {
+      const url = route.request().url();
+      if (url.endsWith('/plugins/group-routing-strategies')) await route.fulfill({ json: [{ id: 'quota-order', version: 'group-routing-v1', default: { service: '', allowance: '' }, schema: {
+        type: 'object', title: '优先使用即将重置的账号', properties: { service: { type: 'string' }, allowance: { type: 'string' } },
+        'x-resource-choice': { source: 'group-quota-windows', bindings: { service: 'provider', allowance: 'window_id' }, autoSelectSingle: true },
+      } }] });
+      else if (url.endsWith('/upstreams/quota/windows')) {
+        const body = route.request().postDataJSON() as { account_ids: string[]; tenant_external_id: string };
+        assert.equal(body.tenant_external_id, 'tenant');
+        assert.deepEqual(body.account_ids, Array.from({ length: body.account_ids.length }, (_, index) => `account-${String((body.account_ids.length === 100 ? 0 : 100) + index).padStart(3, '0')}`));
+        if (body.account_ids.length === 1) {
+          tailStarted();
+          await tailGate;
+          if (failTail) { await route.fulfill({ status: 503, json: { error: { message: 'tail unavailable' } } }); return; }
+        }
+        await route.fulfill({ json: { results: body.account_ids.map(upstream_account_id => ({ upstream_account_id, provider: 'openai-codex',
+          windows: [{ id: 'code:primary_window', label: 'code:primary_window', period_seconds: 604800 }] })) } });
+      } else if (route.request().method() === 'PUT') {
+        writes.push(route.request().postDataJSON());
+        await route.fulfill({ json: { id: 'group', name: 'Group', member_ids: Array.from({ length: 101 }, (_, index) => `account-${String(index).padStart(3, '0')}`), member_count: 101, created_at: 1, updated_at: 2,
+          strategy_version: 3, routing_strategy: writes.at(-1)?.routing_strategy, routing_priority: writes.at(-1)?.routing_priority } });
+      } else await route.fulfill({ json: [] });
+    });
+    const base = `http://127.0.0.1:${address.port}/e2e/fixtures/group-strategy.html?resources&accounts=101`;
+    const choice = page.getByRole('combobox', { name: '优先使用的额度', exact: true });
+    const save = page.getByRole('button', { name: '保存组策略', exact: true });
+    await page.goto(`${base}&quota-strategy=empty`);
+    await tailRequested;
+    await choice.locator('option').filter({ hasText: 'Codex · 周额度' }).waitFor({ state: 'attached' });
+    assert.equal(await choice.inputValue(), '', 'the first 100 accounts must not auto-select while the tail batch is pending');
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await page.locator('.schema-resource-choice [role="status"]').count(), 1);
+    releaseTail();
+    await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('.schema-resource-choice select')?.selectedOptions[0]?.textContent === 'Codex · 周额度');
+    const savedNew = page.waitForResponse(response => response.request().method() === 'PUT');
+    await save.click();
+    await savedNew;
+    assert.deepEqual(writes[0].routing_strategy.config, { service: 'openai-codex', allowance: 'code:primary_window' });
+
+    failTail = true;
+    await page.goto(`${base}&quota-strategy=saved`);
+    await page.getByText('额度读取失败，请重试。', { exact: true }).waitFor();
+    assert.match(await choice.locator('option:checked').innerText(), /Codex/);
+    await page.getByLabel('策略优先级', { exact: true }).fill('5');
+    const preserved = page.waitForResponse(response => response.request().method() === 'PUT');
+    await save.click();
+    await preserved;
+    assert.deepEqual(writes[1].routing_strategy.config, { service: 'openai-codex', allowance: 'code:secondary_window' });
+
+    await page.goto(`${base}&quota-strategy=empty`);
+    await page.getByText('额度读取失败，请重试。', { exact: true }).waitFor();
+    assert.equal(await choice.inputValue(), '', 'a failed tail batch must not auto-select a window from the first 100 accounts');
+    assert.equal(await save.isDisabled(), true);
   } finally { await browser.close(); await server.close(); }
 });
