@@ -135,7 +135,7 @@ When('下游用户筛选失败请求并打开详情', async function (this: Dogf
   await filters.getByRole('button', { name: /^筛选/ }).click();
   await filters.getByRole('button', { name: '高级筛选' }).click();
   await filters.getByLabel('上游 ID').fill(seed.upstreamId);
-  await filters.getByLabel('路由 ID').fill(seed.routeId);
+  await filters.getByLabel('中转模型 ID').fill(seed.routeId);
   await filters.getByLabel('最低费用').fill('0');
   await filters.getByLabel('最高费用').fill('1000');
   const priced = await completeSelfRequestQuery(page, {
@@ -477,7 +477,7 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   await openAppRoute(page, 'operator', 'routes');
   const routeForm = page.locator('.create-journey');
   await routeForm.locator('[data-workspace-toggle]').click();
-  await routeForm.getByLabel('公开模型').fill(imageModel);
+  await routeForm.getByLabel('客户端请求名').fill(imageModel);
   await routeForm.getByLabel('协议').selectOption('generation');
   const imageUpstreamPicker = routeForm.getByRole('combobox', { name: '上游账号', exact: true });
   await imageUpstreamPicker.fill('Browser UI ComfyUI');
@@ -498,12 +498,12 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
       && url.searchParams.get('account_ids') === comfyUpstream.id
       && url.searchParams.get('q') === 'browser-workflow-v1';
   }, { timeout: 10_000 });
-  await routeForm.getByLabel('上游模型').fill('browser-workflow-v1');
+  await routeForm.getByLabel('上游模型名').fill('browser-workflow-v1');
   const imageCatalogResponse = await imageCatalogResponsePromise;
   assert.equal(imageCatalogResponse.status(), 200, await imageCatalogResponse.text());
   assert.deepEqual((await imageCatalogResponse.json()).data, [], 'the workflow model is manually entered, not offered by the catalog');
   assert.equal(await routeForm.locator('.model-combobox input[type="checkbox"]').count(), 0);
-  const createImageRouteButton = routeForm.getByRole('button', { name: '创建路由', exact: true });
+  const createImageRouteButton = routeForm.getByRole('button', { name: '创建中转模型', exact: true });
   await eventually(async () => assert.equal(await createImageRouteButton.isEnabled(), true), 30_000,
     'the image route did not become valid after selecting its upstream model');
   const imageRouteResponsePromise = page.waitForResponse((response) => response.url().endsWith('/internal/v1/model-routes') && response.request().method() === 'POST');
@@ -514,8 +514,8 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   assert.equal(imageRouteResponse.status(), 201, await imageRouteResponse.text());
   const imageRoute = await imageRouteResponse.json() as { id: string };
   assert.match(imageRoute.id, uuidPattern);
-  await assertContains(page.getByRole('status').filter({ hasText: '路由已创建' }), '路由已创建');
-  await assertCount(page.getByRole('status').filter({ hasText: '路由已创建' }), 1);
+  await assertContains(page.getByRole('status').filter({ hasText: '中转模型已创建' }), '中转模型已创建');
+  await assertCount(page.getByRole('status').filter({ hasText: '中转模型已创建' }), 1);
 
   // Reopen a persisted custom route through the real editor. Its saved consent
   // must not survive a candidate change, even when the original scope returns.
@@ -531,7 +531,7 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   assert.equal(await editSave.isEnabled(), false, 'changing accounts must clear persisted custom consent');
   await imageEditor.getByRole('button', { name: '移除 Browser UI Seedance', exact: true }).click();
   assert.equal(await editSave.isEnabled(), false, 'returning to the saved account set must not revive consent');
-  const editedModel = imageEditor.getByRole('combobox', { name: '上游模型', exact: true });
+  const editedModel = imageEditor.getByRole('combobox', { name: '上游模型名', exact: true });
   await editedModel.fill('');
   assert.equal(await editSave.isEnabled(), false, 'an empty model cannot authorize submission');
   await editedModel.fill('browser-workflow-v1');
@@ -542,11 +542,11 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   assert.equal(editResponse.status(), 200, await editResponse.text());
   assert.equal(editResponse.request().postDataJSON().custom_model_confirmed, true);
   assert.deepEqual(editResponse.request().postDataJSON().upstream_account_ids, [comfyUpstream.id]);
-  await assertContains(page.getByRole('status').filter({ hasText: '路由已更新' }), '路由已更新');
-  await assertCount(page.getByRole('status').filter({ hasText: '路由已更新' }), 1);
+  await assertContains(page.getByRole('status').filter({ hasText: '中转模型已更新' }), '中转模型已更新');
+  await assertCount(page.getByRole('status').filter({ hasText: '中转模型已更新' }), 1);
 
   await routeForm.locator('[data-workspace-toggle]').click();
-  await routeForm.getByLabel('公开模型').fill(videoModel);
+  await routeForm.getByLabel('客户端请求名').fill(videoModel);
   await routeForm.getByLabel('协议').selectOption('generation');
   const upstreamPicker = routeForm.getByRole('combobox', { name: '上游账号', exact: true });
   await upstreamPicker.fill('Browser UI Seedance');
@@ -567,12 +567,12 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
       && url.searchParams.get('account_ids') === seedanceUpstream.id
       && url.searchParams.get('q') === 'seedance-browser-v1';
   }, { timeout: 10_000 });
-  await routeForm.getByLabel('上游模型').fill('seedance-browser-v1');
+  await routeForm.getByLabel('上游模型名').fill('seedance-browser-v1');
   const videoCatalogResponse = await videoCatalogResponsePromise;
   assert.equal(videoCatalogResponse.status(), 200, await videoCatalogResponse.text());
   assert.deepEqual((await videoCatalogResponse.json()).data, [], 'the video model is manually entered, not offered by the catalog');
   assert.equal(await routeForm.locator('.model-combobox input[type="checkbox"]').count(), 0);
-  const createVideoRouteButton = routeForm.getByRole('button', { name: '创建路由', exact: true });
+  const createVideoRouteButton = routeForm.getByRole('button', { name: '创建中转模型', exact: true });
   await eventually(async () => assert.equal(await createVideoRouteButton.isEnabled(), true), 30_000,
     'the video route did not become valid after selecting its upstream model');
   const routeResponsePromise = page.waitForResponse((response) => response.url().endsWith('/internal/v1/model-routes') && response.request().method() === 'POST');
@@ -583,8 +583,8 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   assert.equal(routeResponse.status(), 201);
   const videoRoute = await routeResponse.json() as { id: string };
   assert.match(videoRoute.id, uuidPattern);
-  await assertContains(page.getByRole('status').filter({ hasText: '路由已创建' }), '路由已创建');
-  await assertCount(page.getByRole('status').filter({ hasText: '路由已创建' }), 1);
+  await assertContains(page.getByRole('status').filter({ hasText: '中转模型已创建' }), '中转模型已创建');
+  await assertCount(page.getByRole('status').filter({ hasText: '中转模型已创建' }), 1);
 
   await openAppRoute(page, 'operator', 'pricing');
   const manualPricing = page.locator('.manual-pricing');
@@ -618,7 +618,7 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   await credentialForm.locator('#root_currency').selectOption('USD');
   await credentialForm.locator('#root_initial_balance').fill('10');
   await assertNoCount(credentialForm.locator('#root_policy_allowed_models'));
-  const newCredentialRoutes = credentialPanel.getByRole('combobox', { name: '具体路由', exact: true });
+  const newCredentialRoutes = credentialPanel.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
   await openIndividualAuthorization(credentialPanel, 'model');
   await newCredentialRoutes.fill(imageModel);
   await newCredentialRoutes.press('Enter');

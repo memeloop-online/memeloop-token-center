@@ -19,7 +19,7 @@ test('route grant identity, candidate count and unavailable reasons are independ
   assert.match(options[0].label, /^Sol/);
   assert.equal(options[2].label.includes('Same name'), false, 'model is the primary label, not the account chain');
   assert.match(options[2].details, /提供商: Kimi; 账号: Same name/);
-  assert.match(options[2].details, /上游模型: sol/);
+  assert.match(options[2].details, /上游模型名: sol/);
   assert.match(options[3].description!, /已停用/);
   assert.match(options[4].description!, /无可用候选账号/);
   assert.match(options[5].description!, /候选目录未知/);

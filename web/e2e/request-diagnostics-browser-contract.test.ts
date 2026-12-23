@@ -164,7 +164,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     assert.doesNotMatch(historicalGapText, /Completed at/, 'completion is supplemental timing information, not another permanent row');
     assert.match(historicalGapText, /Reading the upstream response timed out/, 'a terminal-only failure presents its recorded cause without any error code');
     assert.match(historicalGapText, /Final upstreamNot recorded/);
-    assert.doesNotMatch(historicalGapText, /Final upstream ID|Final route ID/, 'missing technical values do not occupy empty rows');
+    assert.doesNotMatch(historicalGapText, /Final upstream ID|Final relay model ID/, 'missing technical values do not occupy empty rows');
     assert.doesNotMatch(historicalGapText, /Cache read|Cache write/, 'missing historical cache fields must remain absent rather than becoming zero-valued rows');
     assert.match(await historicalGapDiagnostics.locator('.request-token-total').getAttribute('aria-label') ?? '', /Input tokens: 160.*Output tokens: 32/, 'known input/output remain available when historical cache telemetry is missing');
     assert.match(await historicalGapDiagnostics.locator('.request-token-primary').innerText(), /Uncached input\s*—[\s\S]*Output\s*—/);
@@ -186,7 +186,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     'the focused routing details stay below the request header');
     const routingTooltip = page.getByRole('tooltip').filter({ hasText: 'Service account:' });
     await routingTooltip.waitFor();
-    assert.doesNotMatch(await routingTooltip.innerText(), new RegExp(`${upstreamId}|${routeId}|Final upstream ID|Final route ID`), 'routine tooltips do not expose internal identifiers');
+    assert.doesNotMatch(await routingTooltip.innerText(), new RegExp(`${upstreamId}|${routeId}|Final upstream ID|Final relay model ID`), 'routine tooltips do not expose internal identifiers');
     assert.match(await routingTooltip.innerText(), /Protocol: OpenAI/);
     assert.ok((await routingTooltip.innerText()).includes('Production Codex · csil.ai.automation@example.test'), 'the tooltip retains the complete account even when its row label truncates');
     assert.match(await recordedRow.locator('.request-token-primary').innerText(), /Uncached input\s*100[\s\S]*Output\s*32/);

@@ -147,8 +147,8 @@ test('operator guidance gives user actions instead of development reports and ke
   assert.match(english['quota.resetNotIntegrated'], /Manage its quota with the model service provider/);
   assert.match(chinese['quota.resetOperationError'], /尚未确认.*不要重复发起/);
   assert.match(english['quota.resetOperationError'], /not confirmed.*do not start another reset/i);
-  assert.match(chinese['managedSync.warning.catalog_not_ready'], /路由保持不变.*重新同步模型/);
-  assert.match(english['managedSync.warning.catalog_not_ready'], /Routes are unchanged.*syncing models again/);
+  assert.match(chinese['managedSync.warning.catalog_not_ready'], /中转模型保持不变.*重新同步模型/);
+  assert.match(english['managedSync.warning.catalog_not_ready'], /Relay models are unchanged.*syncing models again/);
   for (const key of ['quota.resetDiscoveryPending', 'quota.resetDiscoveryFailed', 'quota.resetNotIntegrated', 'settings.noEnabledRouteHint', 'settings.filterAssistantRouteHint'] as const) {
     for (const catalog of [chinese, english]) assert.doesNotMatch(catalog[key], /重置能力|展开此处|尚未接入|提供商声明|上游探测|not yet integrated|provider declaration|this control never probes/i);
   }
@@ -170,8 +170,8 @@ test('provider settings explain user choices through shared bilingual guidance',
     assert.doesNotMatch([copy.advancedConnectionHint, copy.timeoutsHint, catalog['connection.capabilitiesHint'], catalog['quota.readUnsupported']].join('\n'), /现有字段完整保留|校验失败会自动展开|尚无可用的额度读取能力|Existing fields are preserved|validation errors reveal|not yet available/i);
     assert.doesNotMatch(catalog['connection.capabilitiesSection'], /契约|contracts/i);
   }
-  assert.equal(translationCatalogs['zh-CN']['routes.catalogReady'], '选择或输入要使用的模型。');
-  assert.equal(translationCatalogs.en['routes.catalogReady'], 'Select or enter the model to use.');
+  assert.equal(translationCatalogs['zh-CN']['routes.catalogReady'], '从上游目录选择模型，或直接输入上游模型名。');
+  assert.equal(translationCatalogs.en['routes.catalogReady'], 'Choose a model from the upstream catalog or enter an upstream model name.');
   assert.match(formJourneyCopy('zh-CN').advancedConnectionHint, /不确定时保持原值/);
   assert.match(formJourneyCopy('en').advancedConnectionHint, /Keep the current values if unsure/);
   assert.match(translationCatalogs['zh-CN']['connection.capabilitiesHint'], /收起后会保留已填写内容/);

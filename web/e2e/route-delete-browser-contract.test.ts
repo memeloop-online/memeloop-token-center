@@ -20,10 +20,10 @@ test('route deletion permanently removes configuration and explains retained his
     const route = page.locator('[data-route-id=\"existing-route\"]');
     await route.getByRole('button', { name: '删除', exact: true }).click();
     const confirmation = page.getByRole('dialog');
-    await confirmation.getByText(/永久删除路由 saved-route 的配置/).waitFor();
+    await confirmation.getByText(/永久删除中转模型 saved-route 的配置/).waitFor();
     await confirmation.getByText(/历史请求和费用记录保留/).waitFor();
     await confirmation.getByRole('button', { name: '确认继续', exact: true }).click();
-    await page.getByText('路由配置已删除，历史请求和费用记录保留', { exact: true }).waitFor();
+    await page.getByText('中转模型配置已删除，历史请求和费用记录保留', { exact: true }).waitFor();
     assert.deepEqual(await page.evaluate(() => window.routeScopeDeletes), [{
       path: '/internal/v1/model-routes/existing-route',
       query: '?tenant_external_id=fixture&expected_updated_at=42',

@@ -142,7 +142,7 @@ test('route first page and route groups render independently while edits preserv
     await firstRow.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.getByRole('region', { name: 'Edit fixture-public-model', exact: true });
     await editor.waitFor();
-    const publicModel = editor.getByRole('textbox', { name: /^Public model/ });
+    const publicModel = editor.getByRole('textbox', { name: /^Client request name/ });
     await publicModel.fill('Edited while catalogs load');
 
     await page.evaluate(() => window.routeLoadingFixture.release('route-groups'));
@@ -168,7 +168,7 @@ test('route first page and route groups render independently while edits preserv
 
     await page.waitForFunction(() => window.routeLoadingFixture.calls.filter((call) => call.includes('before_created_at')).length >= 2);
     await page.evaluate(() => window.routeLoadingFixture.release('route-tail'));
-    await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill('Last page route model');
+    await page.getByRole('textbox', { name: 'Search client request names or upstream model names', exact: true }).fill('Last page route model');
     await page.locator('[data-route-id="tenant-route-loading-route-100"]').waitFor();
     assert.equal(await page.locator('.model-route-list tbody tr[data-route-id]').count(), 1, 'complete search still reaches the final route page');
   } finally { await browser.close(); await server.close(); }
@@ -245,7 +245,7 @@ test('route pagination failure stays visible through editing and retries to the 
 
     await firstRow.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.getByRole('region', { name: 'Edit fixture-public-model', exact: true });
-    const publicModel = editor.getByRole('textbox', { name: /^Public model/ });
+    const publicModel = editor.getByRole('textbox', { name: /^Client request name/ });
     await publicModel.fill('Draft preserved during retry');
     assert.equal(await notice.isVisible(), true, 'opening and editing a route must not clear the pagination failure');
 

@@ -29,7 +29,7 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
     await page.getByRole('button', { name: '编辑', exact: true }).click();
     const workspace = page.locator('.create-journey');
     assert.equal(await page.locator('.management-layout > article:not(.create-journey) .inline-editor').count(), 0);
-    const name = workspace.getByLabel(/公开模型/);
+    const name = workspace.getByLabel(/客户端请求名/);
     await name.fill('research-model-edited');
     const save = workspace.getByRole('button', { name: '保存', exact: true });
     await page.evaluate(() => { window.failNextFormWrite = true; });
@@ -43,15 +43,15 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
     assert.equal(await workspace.getAttribute('data-open'), 'false');
     assert.equal(await page.locator('.notice.success').evaluate(element => document.activeElement === element), true);
     await workspace.locator('[data-workspace-toggle]').click();
-    await workspace.getByLabel(/公开模型/).fill('research-created');
+    await workspace.getByLabel(/客户端请求名/).fill('research-created');
     const account = workspace.getByRole('combobox', { name: '上游账号', exact: true });
     await account.fill('研发订阅'); await account.press('ArrowDown'); await account.press('Enter'); await account.press('Escape');
-    const model = workspace.getByRole('combobox', { name: '上游模型', exact: true });
+    const model = workspace.getByRole('combobox', { name: '上游模型名', exact: true });
     await model.fill('fixture-model');
     await page.waitForFunction(() => { const button = document.querySelector<HTMLButtonElement>('.create-journey .journey-actions button'); return Boolean(button && !button.disabled); });
     await page.screenshot({ path: `${artifacts}/route-picker-appshell-1440.png`, fullPage: true });
     await model.press('Escape');
-    const create = workspace.getByRole('button', { name: '创建路由', exact: true });
+    const create = workspace.getByRole('button', { name: '创建中转模型', exact: true });
     for (const theme of ['light', 'dark']) for (const width of [320, 390, 1440]) {
       await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
       await page.setViewportSize({ width, height: 1000 });
@@ -144,7 +144,7 @@ test('AppShell workspaces retain failed drafts, return after success, and priori
     await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
     await page.waitForFunction(() => window.credentialFixture.requests.some(request => request.path.includes('/key-form/routing')));
     await page.evaluate(() => window.credentialFixture.releaseRoutingResponse(200));
-    const groupGrant = page.locator('.routing-editor').getByRole('combobox', { name: '路由组', exact: true });
+    const groupGrant = page.locator('.routing-editor').getByRole('combobox', { name: '模型组', exact: true });
     await groupGrant.fill('Research group');
     await groupGrant.press('ArrowDown');
     await groupGrant.press('Enter');

@@ -169,7 +169,7 @@ test('large route and request tables retain stable actions with a viewport-sized
         }
         assert.equal(initial.pageReads, kind === 'routes' ? Math.floor(size / 100) + 1 : 0);
         if (!baseline && kind === 'routes') {
-          const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Public model', exact: true }) });
+          const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Client request name', exact: true }) });
           await modelHeader.getByRole('button').click();
           assert.equal(await modelHeader.getAttribute('aria-sort'), 'ascending');
         }
@@ -198,17 +198,17 @@ test('large route and request tables retain stable actions with a viewport-sized
           const editorName = `Edit Scale model ${String(size - 1).padStart(6, '0')}`;
           const editor = page.getByRole('region', { name: editorName, exact: true });
           await editor.waitFor();
-          assert.equal(await editor.getByRole('textbox', { name: /^Public model/ }).inputValue(), `Scale model ${String(size - 1).padStart(6, '0')}`);
+          assert.equal(await editor.getByRole('textbox', { name: /^Client request name/ }).inputValue(), `Scale model ${String(size - 1).padStart(6, '0')}`);
           await page.locator('.create-journey[data-open="true"]').getByRole('button', { name: 'Close', exact: true }).click();
           await editor.waitFor({ state: 'hidden' });
           const filterStarted = performance.now();
-          await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
+          await page.getByRole('textbox', { name: 'Search client request names or upstream model names', exact: true }).fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
           await page.waitForFunction(({ selector, expected }) => {
             const rows = document.querySelectorAll(`${selector} tbody tr[data-route-id]`);
             return rows.length === 1 && rows[0].getAttribute('data-route-id') === expected;
           }, { selector: '.model-route-list', expected: id(size - 1) });
           filterMs = performance.now() - filterStarted;
-          await page.getByRole('textbox', { name: 'Search model names', exact: true }).fill('');
+          await page.getByRole('textbox', { name: 'Search client request names or upstream model names', exact: true }).fill('');
           await page.waitForFunction(({ count, baseline }) => {
             const table = document.querySelector('.model-route-list');
             return baseline ? table?.querySelectorAll('tbody tr[data-route-id]').length === count : table?.getAttribute('aria-rowcount') === String(count + 1);
@@ -217,7 +217,7 @@ test('large route and request tables retain stable actions with a viewport-sized
           await table.locator(`[${attribute}="${id(0)}"]`).waitFor();
         }
         if (!baseline) {
-          const modelLabel = kind === 'routes' ? 'Public model' : 'Model';
+          const modelLabel = kind === 'routes' ? 'Client request name' : 'Model';
           const sortHeader = table.locator('th').filter({ has: page.getByRole('button', { name: modelLabel, exact: true }) });
           const columnFilter = sortHeader.getByRole('textbox', { name: kind === 'requests' ? 'Filter Model' : `Filter: ${modelLabel}`, exact: true });
           await columnFilter.fill(`Scale model ${String(size - 1).padStart(6, '0')}`);
@@ -311,7 +311,7 @@ test('route model daily totals use one scoped DST-day batch, exact identities an
     await page.setViewportSize({ width: 390, height: 844 });
     assert.ok(await page.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth) <= window.innerWidth + 1),
       'daily counts keep the page within the narrow viewport while the table can scroll');
-    const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Public model', exact: true }) });
+    const modelHeader = table.locator('th').filter({ has: page.getByRole('button', { name: 'Client request name', exact: true }) });
     await modelHeader.getByRole('textbox').fill('Scale model 000002');
     await table.locator('tbody tr[data-route-id]').first().locator('[data-model-requests-today]').getByText('—', { exact: true }).waitFor();
     await modelHeader.getByRole('textbox').fill('');
