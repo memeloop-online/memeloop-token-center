@@ -481,21 +481,20 @@ impl Database {
         lock_create(&mut tx, &tenant_id, idempotency_key.as_ref(), &fingerprint).await?;
         let now = unix_millis();
         let route_id = Uuid::now_v7();
-        if let Some(idempotency_key) = idempotency_key.as_ref() {
-            if let Some(existing_route_id) =
+        if let Some(idempotency_key) = idempotency_key.as_ref()
+            && let Some(existing_route_id) =
                 find_owned_route_create(&mut tx, &tenant_id, idempotency_key, &fingerprint, now)
                     .await?
-            {
-                tx.commit().await?;
-                let (route, routing) = self
-                    .load_routed_model_route(existing_route_id, &input.tenant_external_id)
-                    .await?;
-                return Ok(CreateRoutedModelRouteResult {
-                    route,
-                    routing,
-                    disposition: RouteCreateDisposition::Reused,
-                });
-            }
+        {
+            tx.commit().await?;
+            let (route, routing) = self
+                .load_routed_model_route(existing_route_id, &input.tenant_external_id)
+                .await?;
+            return Ok(CreateRoutedModelRouteResult {
+                route,
+                routing,
+                disposition: RouteCreateDisposition::Reused,
+            });
         }
         super::grant_revisions::lock_route_candidates(
             &mut tx,
