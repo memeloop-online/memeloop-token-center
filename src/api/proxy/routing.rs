@@ -698,6 +698,8 @@ pub(super) async fn send_proxy_route(
             && (status == StatusCode::TOO_MANY_REQUESTS || codex::quota::capacity_status(status))
         {
             Some(SupplierAdmissionAuthority::ReplayableCodex)
+        } else if check_standby && route.codex.is_some() {
+            Some(SupplierAdmissionAuthority::CodexStatusOnly)
         } else if status == StatusCode::TOO_MANY_REQUESTS {
             result.admission_authority
         } else {

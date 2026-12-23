@@ -960,7 +960,9 @@ async fn inspect_supplier_rejection(
     let mut parts = response.into_parts();
     parts.stream = Box::pin(parts.stream.fuse());
     let forbidden = parts.status == StatusCode::FORBIDDEN;
-    let direct_429 = direct.is_some() && parts.status == StatusCode::TOO_MANY_REQUESTS;
+    let status_only = direct == Some(SupplierAdmissionAuthority::CodexStatusOnly);
+    let direct_429 =
+        direct.is_some() && !status_only && parts.status == StatusCode::TOO_MANY_REQUESTS;
     if (forbidden || codex_capacity)
         && (upstream_error::rejection_content_class(&parts.headers) != "json"
             || parts
@@ -1055,13 +1057,24 @@ async fn inspect_supplier_rejection(
             .is_none_or(|length| length == body.len() as u64);
     // Even after the local retry budget is spent, a 429 with output is not
     // permission to dispatch another POST. Preserve empty HTTP rate limits.
+    // Native Codex also rejects at the HTTP boundary with an HTML diagnostic
+    // or a reset before the first body byte. Never extend this to API keys.
+    let native_rejection = (codex || status_only)
+        && (matches!(
+            prefix.as_slice(),
+            [Err(upstream_response::UPSTREAM_HTTP2_RESET)]
+        ) || (intact
+            && upstream_error::rejection_content_class(&parts.headers) == "html"
+            && !body.contains(&b'{')
+            && !body.contains(&b'[')));
     let can_switch = parts.status == StatusCode::TOO_MANY_REQUESTS
-        && intact
         && direct != Some(SupplierAdmissionAuthority::DirectDeepSeek)
-        && (body.is_empty()
-            || value
-                .as_ref()
-                .is_some_and(|value| value.is_object() && !contains_execution_evidence(value)));
+        && (native_rejection
+            || (intact
+                && (body.is_empty()
+                    || value.as_ref().is_some_and(|value| {
+                        value.is_object() && !contains_execution_evidence(value)
+                    }))));
     let direct_rejected = (direct_429 || codex_capacity)
         && intact
         && !evidence.exhausted
