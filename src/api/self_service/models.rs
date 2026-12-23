@@ -15,12 +15,33 @@ pub(in crate::api) struct ModelsQuery {
 
 #[derive(Default)]
 struct ModelCapabilities {
+    context_window: Option<u64>,
     modalities: std::collections::BTreeSet<String>,
     openai_inputs: Option<&'static [&'static str]>,
     openai_inputs_unknown: bool,
     generation_schema: Option<Value>,
     generation_schema_initialized: bool,
     generation_schema_conflicted: bool,
+}
+
+fn provider_window(provider: &crate::provider::ProviderType, upstream_model: &str) -> Option<u64> {
+    catalog::profile(&provider.id, upstream_model)
+        .map(|profile| profile.window)
+        .or_else(|| {
+            provider
+                .codex_model_capabilities
+                .as_ref()?
+                .fallback_context_window
+        })
+}
+
+fn observe_window(window: &mut Option<u64>, tokens: Option<i64>, fallback: Option<u64>) {
+    let known = tokens
+        .and_then(|value| u64::try_from(value).ok())
+        .filter(|value| *value > 0);
+    if let Some(value) = known.or(fallback) {
+        *window = Some(window.map_or(value, |previous| previous.min(value)));
+    }
 }
 
 impl ModelCapabilities {
@@ -79,6 +100,11 @@ pub(in crate::api) async fn list_models(
             continue;
         };
         let capabilities = models.entry(source.public_model).or_default();
+        observe_window(
+            &mut capabilities.context_window,
+            source.context_window,
+            provider_window(provider, &source.upstream_model),
+        );
         if source.protocol == "openai" {
             capabilities.observe_openai_inputs(&source.driver, &source.upstream_model);
         }
@@ -118,6 +144,9 @@ pub(in crate::api) async fn list_models(
                 ("owned_by".to_owned(), Value::String("memeloop".to_owned())),
                 ("modalities".to_owned(), json!(capabilities.modalities)),
             ]);
+            if let Some(tokens) = capabilities.context_window {
+                model.insert("context_window".to_owned(), json!(tokens));
+            }
             if let Some(inputs) = capabilities.input_modalities() {
                 model.insert("input_modalities".to_owned(), json!(inputs));
             }
@@ -152,12 +181,21 @@ fn anthropic_models_page(
             "Anthropic model discovery accepts one cursor at a time".into(),
         ));
     }
-    let models = sources
+    let mut windows = BTreeMap::new();
+    for source in sources
         .iter()
-        .filter(|source| source.protocol == "anthropic" && providers.get(&source.driver).is_some())
-        .map(|source| source.public_model.clone())
-        .collect::<std::collections::BTreeSet<_>>();
-    let models = models.into_iter().collect::<Vec<_>>();
+        .filter(|source| source.protocol == "anthropic")
+    {
+        let Some(provider) = providers.get(&source.driver) else {
+            continue;
+        };
+        observe_window(
+            windows.entry(source.public_model.clone()).or_default(),
+            source.context_window,
+            provider_window(provider, &source.upstream_model),
+        );
+    }
+    let models = windows.keys().cloned().collect::<Vec<_>>();
     let (start, end, reverse_page) = match (before_id, after_id) {
         (Some(before_id), None) => {
             let end = anthropic_model_cursor(&models, before_id)?;
@@ -181,12 +219,18 @@ fn anthropic_models_page(
     let first_id = page.first().cloned();
     let last_id = page.last().cloned();
     Ok(json!({
-        "data": page.into_iter().map(|id| json!({
-            "type": "model",
-            "id": id.clone(),
-            "display_name": id,
-            "created_at": "1970-01-01T00:00:00Z"
-        })).collect::<Vec<_>>(),
+        "data": page.into_iter().map(|id| {
+            let mut info = json!({
+                "type": "model",
+                "id": id,
+                "display_name": id,
+                "created_at": "1970-01-01T00:00:00Z"
+            });
+            if let Some(tokens) = windows[&id] {
+                info["context_window"] = json!(tokens);
+            }
+            info
+        }).collect::<Vec<_>>(),
         "has_more": has_more,
         "first_id": first_id,
         "last_id": last_id
@@ -207,6 +251,8 @@ fn anthropic_model_cursor(models: &[String], cursor: &str) -> Result<usize, AppE
 
 #[derive(Default)]
 struct CodexModelAvailability {
+    native_window: Option<u64>,
+    native_window_known: bool,
     openai_source_seen: bool,
     openai_multi_agent_v2: bool,
     codex_model_capabilities: Option<crate::provider::CodexModelCapabilities>,
@@ -235,7 +281,12 @@ fn codex_models_response(
                     if client.as_ref()? < &semver::Version::new(0, profile.min_minor, 0) {
                         return None;
                     }
-                    return Some(native_alias_info(&model, profile));
+                    let mut info = native_alias_info(&model, profile);
+                    if availability.native_window_known {
+                        info["context_window"] = json!(availability.native_window);
+                        info["max_context_window"] = json!(availability.native_window);
+                    }
+                    return Some(info);
                 }
                 should_advertise_codex_model(&model, &availability).then(|| codex_model_info(
                     &model,
@@ -342,6 +393,13 @@ fn codex_model_availability(
         }
         let native = source.driver == crate::oauth::codex_device::PROVIDER_DRIVER;
         if native {
+            let profile = catalog::profile(&source.driver, &source.upstream_model);
+            availability.native_window_known |= source.context_window.is_some();
+            observe_window(
+                &mut availability.native_window,
+                source.context_window,
+                profile.as_ref().map(|p| p.window),
+            );
             // Every source must name the same upstream. A conflicting row
             // permanently invalidates the alias, independent of row order.
             let qualified = source
@@ -353,8 +411,7 @@ fn codex_model_availability(
             if !qualified || crate::provider::is_bundled_codex_model_slug(&source.public_model) {
                 availability.native_alias = None;
             } else if !availability.native_source_seen {
-                availability.native_alias =
-                    catalog::profile(&source.driver, &source.upstream_model);
+                availability.native_alias = profile;
             }
             availability.native_source_seen = true;
         } else {
@@ -378,7 +435,7 @@ fn codex_model_availability(
             availability.openai_multi_agent_v2 = compatible;
         }
         if !native && compatible {
-            let Some(capabilities) = capabilities else {
+            let Some(mut capabilities) = capabilities else {
                 // A compatible third-party candidate without its complete
                 // versioned capability declaration must poison the alias.
                 // Do not let a later source repopulate it based on ordering.
@@ -389,6 +446,12 @@ fn codex_model_availability(
             if availability.third_party_capabilities_invalid {
                 continue;
             }
+            let fallback = capabilities.fallback_context_window.take();
+            observe_window(
+                &mut capabilities.fallback_context_window,
+                source.context_window,
+                fallback,
+            );
             let merged = match availability.codex_model_capabilities.take() {
                 Some(left) => merge_codex_model_capabilities(left, capabilities),
                 None => Some(capabilities),
@@ -641,10 +704,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_windows_merge_by_public_name_before_codex_publication() {
+        let providers = crate::provider::ProviderCatalog::builtins();
+        let source = |name: &str, window| crate::db::GrantedModelCapabilitySource {
+            context_window: window,
+            public_model: name.into(),
+            upstream_model: "kimi-k3".into(),
+            protocol: "openai".into(),
+            driver: "kimi-oauth".into(),
+            config_json: "{}".into(),
+        };
+        let mut sources = [
+            source("relay-a", Some(131_072)),
+            source("relay-a", Some(32_768)),
+            source("relay-b", Some(524_288)),
+            source("relay-c", None),
+            source("relay-c", Some(524_288)),
+        ];
+        for _ in 0..2 {
+            let response = codex_models_response(&providers, &sources, "0.154.0");
+            let anthropic =
+                sources
+                    .each_ref()
+                    .map(|item| crate::db::GrantedModelCapabilitySource {
+                        protocol: "anthropic".into(),
+                        ..source(&item.public_model, item.context_window)
+                    });
+            let page = anthropic_models_page(&providers, &anthropic, 10, None, None).unwrap();
+            for (index, expected) in [32_768, 524_288, 262_144].into_iter().enumerate() {
+                assert_eq!(page["data"][index]["context_window"], expected);
+                assert_eq!(response["models"][index]["context_window"], expected);
+                assert_eq!(response["models"][index]["max_context_window"], expected);
+            }
+            sources.reverse();
+        }
+    }
+
+    #[test]
     fn native_alias_requires_one_known_profile_and_a_compatible_client() {
         let providers = crate::provider::ProviderCatalog::builtins();
         let source =
             |name: &str, model: &str, driver: &str| crate::db::GrantedModelCapabilitySource {
+                context_window: None,
                 public_model: name.into(),
                 upstream_model: model.into(),
                 protocol: "openai".into(),
@@ -708,6 +809,7 @@ mod tests {
             driver: &str,
         ) -> crate::db::GrantedModelCapabilitySource {
             crate::db::GrantedModelCapabilitySource {
+                context_window: None,
                 public_model: model.into(),
                 upstream_model: "private-upstream-name".into(),
                 protocol: protocol.into(),
@@ -927,6 +1029,7 @@ mod tests {
         let providers = crate::provider::ProviderCatalog::builtins();
         let sources =
             ["kimi-k3", "kimi-k3-256k"].map(|model| crate::db::GrantedModelCapabilitySource {
+                context_window: None,
                 public_model: model.into(),
                 upstream_model: model.into(),
                 protocol: "openai".into(),
@@ -959,6 +1062,7 @@ mod tests {
     fn codex_catalog_treats_native_and_declared_kimi_routes_as_multi_agent_compatible() {
         fn source(model: &str, driver: &str) -> crate::db::GrantedModelCapabilitySource {
             crate::db::GrantedModelCapabilitySource {
+                context_window: None,
                 public_model: model.into(),
                 upstream_model: "private-upstream-name".into(),
                 protocol: "openai".into(),
@@ -1082,6 +1186,7 @@ mod tests {
     fn codex_catalog_fails_closed_when_any_compatible_third_party_candidate_lacks_capabilities() {
         fn source(model: &str, driver: &str) -> crate::db::GrantedModelCapabilitySource {
             crate::db::GrantedModelCapabilitySource {
+                context_window: None,
                 public_model: model.into(),
                 upstream_model: "private-upstream-name".into(),
                 protocol: "openai".into(),

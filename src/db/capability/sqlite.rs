@@ -257,7 +257,7 @@ impl Database {
         if last.is_some_and(|version| version >= 175) {
             crate::db::migrations::validate_sqlite_archive_event_capability(&mut tx).await?;
         }
-        if last == Some(176) {
+        if last.is_some_and(|version| version >= 176) {
             let column = sqlx::query(
                 r#"SELECT type, "notnull", dflt_value, pk FROM pragma_table_info('archive_staging_attempts') WHERE name='historical_retirement'"#,
             )
@@ -280,11 +280,27 @@ impl Database {
                 ));
             }
         }
+        if last.is_some_and(|version| version >= 177) {
+            let columns: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('model_routes')
+                 WHERE name='context_window' AND upper(type)='BIGINT'
+                   AND [notnull]=0 AND dflt_value IS NULL AND pk=0",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if columns != 1 {
+                return Err(sqlx::Error::Protocol(
+                    "SQLite model route context window column signature differs".into(),
+                ));
+            }
+        }
         tx.commit().await?;
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(176) {
+            if last == Some(177) {
+                super::SchemaTrack::Linear177
+            } else if last == Some(176) {
                 super::SchemaTrack::Linear176
             } else if last == Some(175) {
                 super::SchemaTrack::Linear175
@@ -352,7 +368,7 @@ mod tests {
         db.migrate().await.unwrap();
         assert_eq!(
             db.schema_track.get(),
-            Some(&crate::db::capability::SchemaTrack::Linear176)
+            Some(&crate::db::capability::SchemaTrack::Linear177)
         );
         let db = db
             .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)

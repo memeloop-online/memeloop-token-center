@@ -13,6 +13,7 @@ import { providerDisplayName } from './providerDisplayName';
 import { messageOf } from './scope/operatorShared';
 
 export interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstream_model' | 'protocol' | 'priority'> {
+  context_window: number | null;
   upstream_models_by_account: Record<string, string>;
   upstream_account_id: string;
   upstream_account_ids: string[];
@@ -27,9 +28,13 @@ export interface RouteDraft extends Pick<ModelRouteView, 'public_model' | 'upstr
 export const emptyRouteDraft: RouteDraft = {
   upstream_models_by_account: {},
   custom_model_confirmed_accounts: [],
-  public_model: '', upstream_account_id: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0,
+  public_model: '', upstream_account_id: '', upstream_account_ids: [], upstream_model: '', protocol: 'openai', priority: 0, context_window: null,
   included_provider_group_ids: [], excluded_provider_group_ids: [], route_group_ids: [], route_group_names: [], granted_credential_ids: [], custom_model_confirmed: false,
 };
+
+export function validContextWindow(value: number | null) {
+  return value === null || (Number.isSafeInteger(value) && value > 0);
+}
 
 function selections(ids: string[], options: ComboboxOption[]) {
   const byId = new Map(options.map(option => [option.value, option]));
@@ -144,6 +149,7 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
   const knownProtocols = managedRouteProtocols;
   const journey = formJourneyCopy(locale);
   const priorityHintId = useId();
+  const contextWindowHintId = useId();
   const protocolId = useId();
   const labelScope = JSON.stringify([token, tenant]);
   const [credentialLabels, setCredentialLabels] = useState<{ scope: string; labels: Record<string, string> }>();
@@ -206,9 +212,13 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
     ...draft.route_group_names.map((name) => ({ value: `new:${name}`, label: name, created: true })),
   ];
   const priorityValid = Number.isInteger(draft.priority) && Math.abs(draft.priority) <= 1000000;
+  const contextWindowValid = validContextWindow(draft.context_window);
   return <div className="route-form-sections form-journey">
     <FormSection title={t('routes.identitySection')} description={t('routes.identityHint')}>
     <label>{t('routes.publicModel')} · {t('connection.required')}<Input required value={draft.public_model} onChange={(_, data) => onChange({ ...draft, public_model: data.value })} /></label>
+    <label>{t('routes.contextWindowLabel')}<Input type="number" min={1} step={1} inputMode="numeric" aria-invalid={!contextWindowValid} aria-describedby={contextWindowHintId} placeholder={t('routes.contextWindowInherited')} value={draft.context_window == null || Number.isNaN(draft.context_window) ? '' : String(draft.context_window)} onChange={({ target }) => {
+      onChange({ ...draft, context_window: target.value === '' && !target.validity.badInput ? null : target.valueAsNumber });
+    }} /></label><small id={contextWindowHintId} className={contextWindowValid ? 'field-hint' : 'field-error'}>{t(contextWindowValid ? 'routes.contextWindowHint' : 'routes.contextWindowInvalid')}</small>
     </FormSection><FormSection title={t('routes.upstreamSection')}>
     <MultiCombobox label={t('routes.explicitUpstreams')} options={upstreamOptions} value={selections(draft.upstream_account_ids, upstreamOptions)} onChange={(selected) => {
       const upstream_account_ids = selected.map((item) => item.value);
@@ -293,6 +303,7 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
           const label = `${account?.name?.trim() || t('routes.listUnknownAccount')} · ${providerDisplayName(account?.driver, providers, locale)}${splitCatalog ? ` → ${model}` : ''}`;
           return <DetailTooltip key={id} content={label}><span tabIndex={0} className="route-scope-item">{label}</span></DetailTooltip>;
         }) : journey.noUpstream}</dd></div>
+        <div><dt>{t('routes.contextWindowLabel')}</dt><dd>{draft.context_window === null ? t('routes.contextWindowInherited') : contextWindowValid ? formatNumber(draft.context_window, locale) : '—'}</dd></div>
         <div><dt>{t('routes.routeGroups')} ({formatNumber(routeGroupValue.length, locale)})</dt>
           <dd>{routeGroupValue.length ? routeGroupValue.map(group => <span className="route-scope-item" key={group.value}>
             {group.created ? t('routes.newGroup', { name: group.label }) : routeGroups.find(value => value.id === group.value)?.name ?? t('routes.listUnknownGroup')}

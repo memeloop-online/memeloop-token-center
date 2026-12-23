@@ -64,6 +64,7 @@ async fn create_route(state: &AppState, tenant: &str, input: RouteFixtureInput<'
     state
         .db
         .create_routed_model_route(CreateRoutedModelRouteInput {
+            context_window: None,
             tenant_external_id: tenant.to_owned(),
             public_model: input.public_model.to_owned(),
             upstream_model: input.upstream_model.to_owned(),

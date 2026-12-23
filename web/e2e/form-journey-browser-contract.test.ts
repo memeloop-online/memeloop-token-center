@@ -52,12 +52,15 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
     await page.locator('.create-journey [data-workspace-toggle]').click();
     const priority = page.getByRole('button', { name: '优先级设置', exact: true });
     await priority.click();
-    const input = page.locator('.route-form-sections input[type="number"]');
+    const input = page.getByRole('spinbutton', { name: '优先级', exact: true });
+    const contextWindow = page.getByRole('spinbutton', { name: '上下文窗口（词元）', exact: true });
+    await contextWindow.fill('131072');
     await input.fill('7'); await priority.click(); await priority.click();
     assert.equal(await input.inputValue(), '7');
     const routeToggle = page.locator('.create-journey [data-workspace-toggle]');
     await routeToggle.click(); await routeToggle.click();
     assert.equal(await input.inputValue(), '7', 'closing the workspace preserves its draft');
+    assert.equal(await contextWindow.inputValue(), '131072');
     await page.getByRole('region', { name: '配置预览' }).waitFor();
     const sourceSection = page.locator('.route-form-sections > .mtc-form-section').nth(1);
     const accessSection = page.locator('.route-form-sections > .form-journey-disclosure');

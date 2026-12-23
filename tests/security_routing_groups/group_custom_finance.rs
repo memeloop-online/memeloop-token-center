@@ -63,6 +63,7 @@ async fn exercise(database_url: String) {
     let included = group(&state, &tenant, "dynamic").await;
     members(&state, &pool, &tenant, included, vec![account.id]).await;
     let input = CreateRoutedModelRouteInput {
+        context_window: None,
         tenant_external_id: tenant.clone(),
         public_model: "secure-route-model".into(),
         upstream_model: model.clone(),

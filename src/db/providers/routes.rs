@@ -79,7 +79,7 @@ impl Database {
         // reads while the final join retains the historical authorization and
         // fields semantics.
         let rows = sqlx::query(
-            "WITH page AS MATERIALIZED (SELECT r.id, r.tenant_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r WHERE r.archived_at IS NULL AND EXISTS (SELECT 1 FROM tenants visible_tenant WHERE visible_tenant.id = r.tenant_id) AND ($1 = '' OR r.tenant_id = (SELECT scoped_tenant.id FROM tenants scoped_tenant WHERE scoped_tenant.external_id = $1)) AND (r.created_at < $2 OR (r.created_at = $2 AND r.id < $3)) ORDER BY r.created_at DESC, r.id DESC LIMIT $4) SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM page r JOIN tenants t ON t.id = r.tenant_id ORDER BY r.created_at DESC, r.id DESC",
+            "WITH page AS MATERIALIZED (SELECT r.id, r.tenant_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.context_window, r.enabled, r.created_at, r.updated_at FROM model_routes r WHERE r.archived_at IS NULL AND EXISTS (SELECT 1 FROM tenants visible_tenant WHERE visible_tenant.id = r.tenant_id) AND ($1 = '' OR r.tenant_id = (SELECT scoped_tenant.id FROM tenants scoped_tenant WHERE scoped_tenant.external_id = $1)) AND (r.created_at < $2 OR (r.created_at = $2 AND r.id < $3)) ORDER BY r.created_at DESC, r.id DESC LIMIT $4) SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.context_window, r.enabled, r.created_at, r.updated_at FROM page r JOIN tenants t ON t.id = r.tenant_id ORDER BY r.created_at DESC, r.id DESC",
         )
         .bind(tenant_external_id.unwrap_or_default())
         .bind(before_created_at)
@@ -143,7 +143,7 @@ impl Database {
         .await?;
         if inserted.rows_affected() == 0 {
             let existing = sqlx::query(
-                "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = $3 AND r.priority = $4",
+                "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.context_window, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.tenant_id = $1 AND r.public_model = $2 AND r.protocol = $3 AND r.priority = $4",
             )
             .bind(&tenant_id)
             .bind(input.public_model.trim())
@@ -183,6 +183,7 @@ impl Database {
             upstream_model: input.upstream_model.trim().to_owned(),
             protocol: input.protocol,
             priority: input.priority,
+            context_window: None,
             enabled: true,
             created_at: now,
             updated_at: now,
@@ -217,7 +218,7 @@ impl Database {
         )
         .await?;
         let current = sqlx::query(
-            "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
+            "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.context_window, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
         )
         .bind(route_id.to_string())
         .bind(tenant_external_id)
@@ -312,6 +313,7 @@ impl Database {
             upstream_model: upstream_model.to_owned(),
             protocol: input.protocol,
             priority: input.priority,
+            context_window: current_view.context_window,
             enabled: current_view.enabled,
             created_at: current_view.created_at,
             updated_at,
@@ -333,7 +335,7 @@ impl Database {
             .ok_or(AppError::NotFound)?;
         lock_route(&mut tx, &tenant_id, route_id, &[], &[]).await?;
         let current = sqlx::query(
-            "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
+            "SELECT r.id, r.tenant_id, t.external_id AS tenant_external_id, r.public_model, r.upstream_account_id, r.upstream_model, r.protocol, r.priority, r.context_window, r.enabled, r.created_at, r.updated_at FROM model_routes r JOIN tenants t ON t.id = r.tenant_id WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
         )
         .bind(route_id.to_string())
         .bind(tenant_external_id)
@@ -557,6 +559,7 @@ fn model_route_view(row: AnyRow) -> Result<ModelRouteView, AppError> {
         upstream_model: row.try_get("upstream_model")?,
         protocol: row.try_get("protocol")?,
         priority: row.try_get("priority")?,
+        context_window: row.try_get("context_window")?,
         enabled: row.try_get::<i64, _>("enabled")? != 0,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,

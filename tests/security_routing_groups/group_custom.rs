@@ -134,6 +134,7 @@ async fn exercise(database_url: String) {
             .await
             .unwrap();
     let input = CreateRoutedModelRouteInput {
+        context_window: None,
         tenant_external_id: tenant.clone(),
         public_model: "secure-route-model".to_owned(),
         upstream_model: "group-private-model".to_owned(),
@@ -301,6 +302,7 @@ async fn exercise(database_url: String) {
 
     let routing = state.db.route_routing(route, &tenant).await.unwrap();
     let update = UpdateRoutedModelRouteInput {
+        context_window: None,
         tenant_external_id: tenant.clone(),
         public_model: input.public_model.clone(),
         upstream_model: input.upstream_model.clone(),

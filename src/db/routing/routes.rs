@@ -30,6 +30,15 @@ use super::types::{
 };
 use crate::provider::ModelRouteView;
 
+fn validate_context_window(window: Option<i64>) -> Result<(), AppError> {
+    if window.is_some_and(|tokens| tokens <= 0) {
+        return Err(AppError::BadRequest(
+            "context_window must be positive".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[path = "retirement.rs"]
 mod retirement;
 
@@ -133,6 +142,7 @@ impl Database {
         route_id: Uuid,
         input: UpdateRoutedModelRouteInput,
     ) -> Result<(ModelRouteView, RouteRoutingView), AppError> {
+        validate_context_window(input.context_window)?;
         validate_route_fields(
             &input.public_model,
             &input.upstream_model,
@@ -159,7 +169,7 @@ impl Database {
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id = tenant_id(&mut tx, &input.tenant_external_id).await?;
         lock_route(&mut tx, &tenant_id, route_id, &upstream_ids, &included).await?;
-        let current = sqlx::query("SELECT public_model, upstream_model, protocol, priority, created_at, enabled, updated_at FROM model_routes WHERE id = $1 AND tenant_id = $2 AND archived_at IS NULL")
+        let current = sqlx::query("SELECT public_model, upstream_model, protocol, priority, context_window, created_at, enabled, updated_at FROM model_routes WHERE id = $1 AND tenant_id = $2 AND archived_at IS NULL")
             .bind(route_id.to_string()).bind(&tenant_id).fetch_optional(&mut *tx).await?.ok_or(AppError::NotFound)?;
         let current_updated_at: i64 = current.try_get("updated_at")?;
         let models = edit_models(
@@ -177,7 +187,8 @@ impl Database {
                 == input.public_model.trim()
                 && current.try_get::<String, _>("upstream_model")? == input.upstream_model.trim()
                 && current.try_get::<String, _>("protocol")? == input.protocol
-                && current.try_get::<i64, _>("priority")? == input.priority;
+                && current.try_get::<i64, _>("priority")? == input.priority
+                && current.try_get::<Option<i64>, _>("context_window")? == input.context_window;
             let created_at: i64 = current.try_get("created_at")?;
             let enabled = current.try_get::<i64, _>("enabled")? != 0;
             let names_resolved = resolve_existing_route_group_names(
@@ -221,6 +232,7 @@ impl Database {
                         upstream_model: input.upstream_model.trim().to_owned(),
                         protocol: input.protocol,
                         priority: input.priority,
+                        context_window: input.context_window,
                         enabled,
                         created_at,
                         updated_at: current_updated_at,
@@ -265,9 +277,9 @@ impl Database {
         )
         .await?;
         let legacy_account_id = upstream_ids.first().copied().unwrap_or_else(Uuid::nil);
-        let changed = sqlx::query("UPDATE model_routes SET public_model = $1, upstream_account_id = $2, upstream_model = $3, protocol = $4, priority = $5, updated_at = $6 WHERE id = $7 AND tenant_id = $8 AND updated_at = $9")
+        let changed = sqlx::query("UPDATE model_routes SET public_model = $1, upstream_account_id = $2, upstream_model = $3, protocol = $4, priority = $5, updated_at = $6, context_window = $7 WHERE id = $8 AND tenant_id = $9 AND updated_at = $10")
             .bind(input.public_model.trim()).bind(legacy_account_id.to_string()).bind(input.upstream_model.trim())
-            .bind(&input.protocol).bind(input.priority).bind(now).bind(route_id.to_string()).bind(&tenant_id).bind(current_updated_at)
+            .bind(&input.protocol).bind(input.priority).bind(now).bind(input.context_window).bind(route_id.to_string()).bind(&tenant_id).bind(current_updated_at)
             .execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Err(AppError::Conflict(
@@ -315,6 +327,7 @@ impl Database {
             upstream_model: input.upstream_model.trim().to_owned(),
             protocol: input.protocol,
             priority: input.priority,
+            context_window: input.context_window,
             enabled,
             created_at,
             updated_at: now,
@@ -344,6 +357,7 @@ impl Database {
         input: &CreateRoutedModelRouteInput,
         idempotency_key: &RouteCreateIdempotencyKey,
     ) -> Result<Option<CreateRoutedModelRouteResult>, AppError> {
+        validate_context_window(input.context_window)?;
         validate_route_fields(
             &input.public_model,
             &input.upstream_model,
@@ -384,6 +398,7 @@ impl Database {
             upstream_model: &input.upstream_model,
             protocol: &input.protocol,
             priority: input.priority,
+            context_window: input.context_window,
             enabled: input.enabled,
             custom_model_confirmed: input.custom_model_confirmed,
             upstream_account_ids: &upstream_ids,
@@ -440,6 +455,7 @@ impl Database {
         input: CreateRoutedModelRouteInput,
         idempotency_key: Option<RouteCreateIdempotencyKey>,
     ) -> Result<CreateRoutedModelRouteResult, AppError> {
+        validate_context_window(input.context_window)?;
         validate_route_fields(
             &input.public_model,
             &input.upstream_model,
@@ -479,6 +495,7 @@ impl Database {
             upstream_model: &input.upstream_model,
             protocol: &input.protocol,
             priority: input.priority,
+            context_window: input.context_window,
             enabled: input.enabled,
             custom_model_confirmed: input.custom_model_confirmed
                 && (idempotency_key.is_some() || uses_default),
@@ -541,6 +558,7 @@ impl Database {
             &models,
             &input.protocol,
             input.priority,
+            input.context_window,
             input.enabled,
             input.custom_model_confirmed,
             &upstream_ids,
@@ -592,10 +610,11 @@ impl Database {
         // This compatibility column is no longer used for candidate selection.
         // A nil UUID explicitly represents a provider-group-only route.
         let legacy_account_id = upstream_ids.first().copied().unwrap_or_else(Uuid::nil);
-        sqlx::query("INSERT INTO model_routes (id, tenant_id, public_model, upstream_account_id, upstream_model, protocol, priority, enabled, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")
+        sqlx::query("INSERT INTO model_routes (id, tenant_id, public_model, upstream_account_id, upstream_model, protocol, priority, enabled, created_at, updated_at, context_window) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)")
             .bind(route_id.to_string()).bind(&tenant_id).bind(input.public_model.trim())
             .bind(legacy_account_id.to_string()).bind(input.upstream_model.trim())
             .bind(&input.protocol).bind(input.priority).bind(i64::from(input.enabled)).bind(now).bind(now)
+            .bind(input.context_window)
             .execute(&mut *tx).await?;
         let old_relations = route_relation_snapshot(&mut tx, &tenant_id, route_id).await?;
         compare_and_bump_route_grant_revision(
@@ -647,6 +666,7 @@ impl Database {
             upstream_model: input.upstream_model.trim().to_owned(),
             protocol: input.protocol,
             priority: input.priority,
+            context_window: input.context_window,
             enabled: input.enabled,
             created_at: now,
             updated_at: now,
@@ -666,7 +686,7 @@ impl Database {
     ) -> Result<(ModelRouteView, RouteRoutingView), AppError> {
         let row = sqlx::query(
             "SELECT r.tenant_id, r.public_model, r.upstream_account_id, r.upstream_model, \
-                    r.protocol, r.priority, r.enabled, r.created_at, r.updated_at \
+                    r.protocol, r.priority, r.context_window, r.enabled, r.created_at, r.updated_at \
              FROM model_routes r \
              JOIN tenants t ON t.id = r.tenant_id \
              WHERE r.id = $1 AND t.external_id = $2 AND r.archived_at IS NULL",
@@ -687,6 +707,7 @@ impl Database {
             upstream_model: row.try_get("upstream_model")?,
             protocol: row.try_get("protocol")?,
             priority: row.try_get("priority")?,
+            context_window: row.try_get("context_window")?,
             enabled: row.try_get::<i64, _>("enabled")? != 0,
             created_at: row.try_get("created_at")?,
             updated_at,

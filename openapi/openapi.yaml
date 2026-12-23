@@ -11515,6 +11515,7 @@ components:
         upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
+        context_window: { type: [integer, 'null'], format: int64, minimum: 1 }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000, default: 0 }
         enabled:
           type: boolean
@@ -11588,6 +11589,7 @@ components:
         upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
+        context_window: { type: [integer, 'null'], format: int64, minimum: 1 }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000 }
         included_provider_group_ids:
           type: array
@@ -11801,6 +11803,7 @@ components:
         upstream_models_by_account: { $ref: '#/components/schemas/UpstreamModelsByAccount' }
         custom_model_confirmed_accounts: { $ref: '#/components/schemas/CustomModelConfirmedAccounts' }
         protocol: { type: string, enum: [openai, anthropic, openai-audio, generation] }
+        context_window: { type: [integer, 'null'], format: int64, minimum: 1 }
         priority: { type: integer, format: int64, minimum: -1000000, maximum: 1000000 }
         enabled: { type: boolean }
         included_provider_group_ids:
@@ -13873,6 +13876,7 @@ components:
             properties:
               id: { type: string }
               object: { const: model }
+              context_window: { type: [integer, 'null'], format: int64, minimum: 1 }
               owned_by: { const: memeloop }
               modalities:
                 type: array
@@ -13899,6 +13903,7 @@ components:
       properties:
         type: { const: model }
         id: { type: string }
+        context_window: { type: [integer, 'null'], format: int64, minimum: 1 }
         display_name: { type: string }
         created_at: { type: string, format: date-time }
     OpenAIChatRequest:
