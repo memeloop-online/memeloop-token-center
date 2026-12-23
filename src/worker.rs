@@ -1649,7 +1649,7 @@ pub async fn archive_session_body(
     lease_owner: Uuid,
     request_id: Uuid,
 ) -> Result<bool, AppError> {
-    archive_session_body_with_lease(
+    let result = archive_session_body_with_lease(
         &state.db,
         &state.archive,
         lease_owner,
@@ -1657,7 +1657,16 @@ pub async fn archive_session_body(
         false,
         None,
     )
-    .await
+    .await;
+    if let Err(error) = &result
+        && let Err(retry_error) = state
+            .db
+            .defer_contended_sqlite_archive(lease_owner, request_id, error)
+            .await
+    {
+        tracing::warn!(%request_id, %retry_error, "conversation archive retry scheduling failed");
+    }
+    result
 }
 
 /// Exact repair keeps the same durable retry transition while returning its

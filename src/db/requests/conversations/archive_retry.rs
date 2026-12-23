@@ -123,6 +123,27 @@ impl From<ConversationContentError> for AppError {
 }
 
 impl Database {
+    // Contention can end a worker before the final archive transaction (even
+    // at the first renewal). Do not leave a stopped worker's five-minute
+    // claim in place. The normal deferral CAS excludes completed, already
+    // deferred and reassigned rows; never replay a write in this task.
+    pub(crate) async fn defer_contended_sqlite_archive(
+        &self,
+        owner: Uuid,
+        request: Uuid,
+        error: &AppError,
+    ) -> Result<(), AppError> {
+        if matches!(self.backend, DatabaseBackend::Sqlite)
+            && matches!(error,
+                AppError::Internal { code: "database_operation_failed", facts }
+                    if facts.kind == Some("database_busy")
+            )
+        {
+            self.defer_busy_session_body_archive(owner, request).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn release_conversation_archive_lease(
         &self,
         request_id: Uuid,

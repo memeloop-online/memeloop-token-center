@@ -1563,6 +1563,54 @@ async fn readiness_contract(database_url: String) {
 }
 
 #[tokio::test]
+async fn sqlite_busy_archive_yields_only_its_own_unfinished_claim() {
+    let (_directory, url) = sqlite_database();
+    let fixture = Fixture::new_with_source_order(
+        url.clone(),
+        false,
+        None,
+        None,
+        ArchiveBeforeTerminal::Bound,
+        true,
+    )
+    .await;
+    let db = &fixture.state.db;
+    let id = fixture.request_id;
+    let owner = fixture.claim_ready().await;
+    let contender = Database::connect_with_max(&url, 1).await.unwrap();
+    sqlx::query("PRAGMA busy_timeout = 0")
+        .execute(&contender.pool)
+        .await
+        .unwrap();
+    let writer = db.begin_write_transaction().await.unwrap();
+    let error = contender
+        .renew_session_body_archive(owner, id)
+        .await
+        .unwrap_err();
+    writer.rollback().await.unwrap();
+
+    let start = unix_millis();
+    db.defer_contended_sqlite_archive(owner, id, &error)
+        .await
+        .unwrap();
+    let until: i64 = sqlx::query_scalar(
+        "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+         WHERE request_id=$1 AND projected_at IS NULL AND attempts=1
+           AND lease_owner='terminal-v118' AND terminal_lease_owner IS NULL",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!((start + 1000..=unix_millis() + 2000).contains(&until));
+    let replacement = fixture.claim().await;
+    db.defer_contended_sqlite_archive(owner, id, &error)
+        .await
+        .unwrap();
+    fixture.assert_completed_by(replacement, true).await;
+}
+
+#[tokio::test]
 async fn sqlite_session_body_waits_for_capture_and_both_uploads() {
     run_sqlite(readiness_contract).await;
 }

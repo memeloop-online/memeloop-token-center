@@ -8329,6 +8329,11 @@ async fn wait_for_key_conversation_archive(
         loop {
             let rows = sqlx::query(
                 "SELECT o.request_id, o.projected_at, o.statistics_outcome, o.attempts,
+                    CASE WHEN o.terminal_lease_expires_at IS NOT NULL
+                        THEN o.terminal_lease_expires_at ELSE o.lease_expires_at END AS retry_or_lease_until,
+                    CAST(CASE WHEN COALESCE(o.terminal_lease_owner, NULLIF(o.lease_owner, 'terminal-v118'))
+                        IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS claimed,
+                    CAST(CASE WHEN o.semantic_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS prepared,
                     request_spool.state AS request_archive_state,
                     response_spool.state AS response_archive_state,
                     CAST(CASE WHEN EXISTS (
@@ -8354,6 +8359,10 @@ async fn wait_for_key_conversation_archive(
                 "projected_at": row.get::<Option<i64>, _>("projected_at"),
                 "outcome": row.get::<Option<String>, _>("statistics_outcome"),
                 "attempts": row.get::<i64, _>("attempts"),
+                "claimed": row.get::<i64, _>("claimed"),
+                "prepared": row.get::<i64, _>("prepared"),
+                "retry_or_lease_ms": row.get::<Option<i64>, _>("retry_or_lease_until")
+                    .map(|until| until.saturating_sub(memeloop_token_center::db::unix_millis())),
                 "request_archive_state": row.get::<Option<String>, _>("request_archive_state"),
                 "response_archive_state": row.get::<Option<String>, _>("response_archive_state"),
                 "observed": row.get::<i64, _>("observed"),
