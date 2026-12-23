@@ -384,6 +384,15 @@ pub(super) async fn observe_claim<T>(
     result
 }
 
+#[cfg(test)]
+pub(crate) async fn upload_next_for_test(state: &AppState, owner: Uuid) -> Result<(), AppError> {
+    if let Some(task) = super::observed_claim_for_test(&state.db, owner).await? {
+        let mut phase = "staging_begin";
+        upload(state, &task, &mut phase).await?;
+    }
+    Ok(())
+}
+
 async fn upload(
     state: &AppState,
     task: &ArchiveSpoolTask,

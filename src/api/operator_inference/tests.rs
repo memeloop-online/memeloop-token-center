@@ -627,6 +627,7 @@ async fn assert_inference_archive(
     .unwrap()
     .unwrap();
     drop(writers);
+    let owner = Uuid::now_v7();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let refs = state
@@ -670,8 +671,10 @@ async fn assert_inference_archive(
                 assert_eq!(&archived_response, response);
                 break;
             }
-            crate::response_archive_spool::process_one_for_test(state).await;
-            tokio::task::yield_now().await;
+            crate::response_archive_spool::upload_next_for_test(state, owner)
+                .await
+                .expect("upload operator response");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
@@ -684,8 +687,9 @@ async fn assert_inference_archive(
         loop {
             // This fixture has no worker. Publish delayed source/terminal
             // events before statistics and only then claim the body.
+            crate::response_archive_spool::upload_next_for_test(state, owner)
+                .await.expect("upload response and hand off archive reference");
             state.db.publish_pending_proxy_started_events().await.unwrap();
-            let owner = Uuid::now_v7();
             for pending_id in state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap() {
                 state.db.write_claimed_terminal_stats_task(owner, pending_id).await.unwrap();
             }
@@ -697,13 +701,13 @@ async fn assert_inference_archive(
             .await
             .unwrap();
             if pending != 0 {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 continue;
             }
             for task in state.db.claim_conversation_archive_tasks(owner, 32).await.unwrap() {
                 // Match the production worker: durable terminal receipts carry
                 // metadata seeds, so store their original source first.
-                crate::worker::archive_session_body(state, owner, task.request_id).await.unwrap();
+                crate::worker::recover_claimed_session_body(state, owner, task.request_id).await.unwrap();
             }
             use sqlx::Row;
             let observation = sqlx::query("SELECT explicit_session_id, turn_id, parent_turn_id, leaf_node_hash FROM conversation_observations WHERE request_id = $1")
@@ -738,7 +742,7 @@ async fn assert_inference_archive(
                 assert_eq!(row.get::<Option<String>, _>("leaf_node_hash").as_deref(), expected_prefix.last().map(|node| node.node_hash.as_str()));
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }).await.expect("operator inference conversation archive");
     pool.close().await;
