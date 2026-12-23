@@ -16,12 +16,12 @@ pub fn authenticated_key_scope(key: &AuthenticatedKey) -> HistoryScope {
 }
 
 pub(crate) async fn list_if_enabled(
-    state: &crate::AppState,
+    db: &crate::db::Database,
     scope: HistoryScope,
     filter: &RequestListFilter,
     paged: bool,
 ) -> Result<Option<serde_json::Value>, crate::error::AppError> {
-    let Some(client) = state.db.history_reader().await? else {
+    let Some(client) = db.history_reader().await? else {
         return Ok(None);
     };
     let query = query_from_request_filter(scope, filter)?;
@@ -29,11 +29,11 @@ pub(crate) async fn list_if_enabled(
 }
 
 pub(crate) async fn statistics_if_enabled(
-    state: &crate::AppState,
+    db: &crate::db::Database,
     scope: HistoryScope,
     filter: &crate::db::StatsFilter,
 ) -> Result<Option<crate::model::OperatorStats>, crate::error::AppError> {
-    let Some(client) = state.db.history_reader().await? else {
+    let Some(client) = db.history_reader().await? else {
         return Ok(None);
     };
     let query = query_from_stats_filter(scope, filter)?;

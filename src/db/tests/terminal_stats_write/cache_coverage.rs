@@ -76,7 +76,7 @@ async fn legacy_coverage_contract(database: &Database) {
         transaction.commit().await.unwrap();
     }
     database.migrate().await.unwrap();
-    for (to, expected) in [(0, 1), (86_399_999, 5)] {
+    for (to, expected) in [(0, 1), (86_399_999, 5), (30 * 86_400_000_i64, 5)] {
         let stats = database
             .stats_filtered(
                 key.key_id,

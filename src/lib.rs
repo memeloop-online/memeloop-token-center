@@ -104,6 +104,7 @@ pub struct AppState {
     // Enabled only on explicitly assembled human-facing control routes.
     pub(crate) operator_browser_auth: bool,
     pub db: Database,
+    pub(crate) observation_db: Arc<Database>,
     pub(crate) persistence_db: Database,
     pub(crate) persistence: Arc<api::proxy::persistence::Persistence>,
     pub(crate) routing_persistence: Arc<api::proxy::persistence::Persistence>,
@@ -499,6 +500,7 @@ impl AppState {
             service_auth_role: None,
             operator_browser_auth: false,
             request_body_backup: None,
+            observation_db: Arc::new(db.observation_reader()),
             db,
             persistence_db,
             persistence,
