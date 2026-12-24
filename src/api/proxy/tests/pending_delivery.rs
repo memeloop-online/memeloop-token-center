@@ -1717,6 +1717,15 @@ async fn unknown_failure_retries_operational_write() {
     .await
     .unwrap();
     assert_eq!(effects, (1, 0, 1));
+    // An older durable copy can predate the local unknown annotation. Once
+    // the operational and unknown writes are acknowledged, its exact digest
+    // must not restart reconciliation on each scan.
+    let mut before_annotation = replay.clone();
+    before_annotation["reconciliation_required"] = json!(false);
+    assert!(
+        !Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, before_annotation)).await
+    );
+    assert!(recovery.awaiting_evidence_for_test(receipt_id));
     assert!(!Box::pin(recovery.recover_snapshot_for_test(&fixture.state.db, replay.clone())).await);
     assert!(recovery.awaiting_evidence_for_test(receipt_id));
     sqlx::query("CREATE TRIGGER no_unknown_replay BEFORE UPDATE OF unknown_reason ON pending_proxy_settlements WHEN NEW.unknown_reason IS NOT NULL BEGIN SELECT RAISE(ABORT, 'UNCHANGED_EVIDENCE_MUST_NOT_WRITE'); END")
