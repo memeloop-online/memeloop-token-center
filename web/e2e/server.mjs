@@ -14,7 +14,8 @@ const baseURL = new URL(process.env.MTC_E2E_BASE_URL ?? 'http://127.0.0.1:41739'
 const listenHost = baseURL.hostname;
 const listenPort = baseURL.port || '80';
 const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
-const testDirectory = mkdtempSync(join(tmpdir(), 'memeloop-token-center-e2e-'));
+// Keep SQLite, its WAL and the spool on the job volume, as in the Rust suite.
+const testDirectory = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'memeloop-token-center-e2e-'));
 const requestSpoolPath = join(testDirectory, 'request-spool');
 mkdirSync(requestSpoolPath, { mode: 0o700 });
 const pluginRoot = join(testDirectory, 'plugins');
