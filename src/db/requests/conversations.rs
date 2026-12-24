@@ -34,6 +34,11 @@ mod semantic_order_tests;
 #[cfg(test)]
 mod archive_readiness_tests;
 
+#[cfg(test)]
+tokio::task_local! {
+    static BEFORE_LOCATOR_CHECKOUT: std::sync::Arc<tokio::sync::Barrier>;
+}
+
 use super::super::session_rollup::{
     RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
 };
@@ -1193,6 +1198,11 @@ impl Database {
         &self,
         request_id: Uuid,
     ) -> Result<Option<SessionBodyLocators>, AppError> {
+        #[cfg(test)]
+        if let Ok(gate) = BEFORE_LOCATOR_CHECKOUT.try_with(Clone::clone) {
+            gate.wait().await;
+            gate.wait().await;
+        }
         let mut connection = self.pool.acquire().await?;
         let result = Self::session_body_locators_on(&mut connection, request_id).await;
         if result.is_ok() {
@@ -1280,8 +1290,7 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<(), AppError> {
-        self.defer_session_body_retry(lease_owner, request_id, None)
-            .await
+        Self::defer_session_body_retry(&self.pool, lease_owner, request_id, None).await
     }
 
     async fn defer_busy_session_body_archive(
@@ -1289,16 +1298,22 @@ impl Database {
         lease_owner: Uuid,
         request_id: Uuid,
     ) -> Result<(), AppError> {
-        // Spread transient storage and writer retries across the first two
-        // rollback tiers, even after a long wait for captures. Never sleep
-        // with a connection or lock held.
-        let delay_ms = 1000 + (request_id.as_u128() % 1001) as i64;
-        self.defer_session_body_retry(lease_owner, request_id, Some(delay_ms))
-            .await
+        Self::defer_session_body_retry(
+            &self.pool,
+            lease_owner,
+            request_id,
+            Some(Self::busy_retry_ms(request_id)),
+        )
+        .await
     }
 
-    async fn defer_session_body_retry(
-        &self,
+    fn busy_retry_ms(request_id: Uuid) -> i64 {
+        // Spread transient storage and writer retries across the first two tiers.
+        1000 + (request_id.as_u128() % 1001) as i64
+    }
+
+    async fn defer_session_body_retry<'e>(
+        executor: impl sqlx::Executor<'e, Database = Any>,
         lease_owner: Uuid,
         request_id: Uuid,
         delay_ms: Option<i64>,
@@ -1311,7 +1326,7 @@ impl Database {
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
         .bind(delay_ms)
-        .execute(&self.pool)
+        .execute(executor)
         .await?;
         Ok(())
     }

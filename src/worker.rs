@@ -1658,10 +1658,13 @@ pub async fn archive_session_body(
         None,
     )
     .await;
+    // A failed locator checkout can leave the worker pool fully occupied.
+    // Hand back the claim through the existing independent archive writer;
+    // never queue this cleanup behind foreground work or replay the body.
     if let Err(error) = &result
         && let Err(retry_error) = state
-            .db
-            .defer_transient_archive_failure(lease_owner, request_id, error)
+            .persistence_db
+            .defer_transient_archive_failure(&state.db, lease_owner, request_id, error)
             .await
     {
         tracing::warn!(%request_id, %retry_error, "conversation archive retry scheduling failed");
