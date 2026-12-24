@@ -336,6 +336,11 @@ impl Snapshot {
         Ok(())
     }
 
+    fn client_disconnected(&self) -> bool {
+        self.terminal_cause.as_deref()
+            == Some(crate::model::RequestTerminalCause::ClientDisconnected.as_str())
+    }
+
     fn financial_evidence_unavailable(&self) -> bool {
         self.usage_basis != Some(crate::model::RequestUsageBasis::ProviderReported)
             && !self.transport_not_delivered
@@ -469,7 +474,7 @@ impl ReceiptWrites {
 struct Pending {
     snapshot: Arc<Snapshot>,
     activity: Option<ProxyLifecycleActivity>,
-    disconnected_owner: Option<(tokio::time::Instant, super::owner::RequestOwnerLease)>,
+    disconnected_owner: Option<super::owner::RequestOwnerLease>,
     retained: Option<Box<dyn Send>>,
     running: bool,
     retry_after: tokio::time::Instant,
@@ -815,6 +820,7 @@ impl Journal {
                         if let Some(entry) = pending.get_mut(&receipt_id) {
                             entry.operational_running = false;
                             entry.operational_attempted = true;
+                            entry.disconnected_owner = None;
                             entry.snapshot.request_id
                         } else {
                             continue;
@@ -991,12 +997,13 @@ impl Journal {
         };
         writes
             .operational
-            .get_or_try_init(|| Self::write_operational(database, &snapshot))
+            .get_or_try_init(|| self.write_operational(database, &snapshot))
             .await
             .copied()
     }
 
     async fn write_operational(
+        &self,
         database: &Database,
         snapshot: &Snapshot,
     ) -> Result<(), crate::error::AppError> {
@@ -1017,14 +1024,20 @@ impl Journal {
             crate::error::AppError::Conflict("operational observation unavailable".into())
         })?;
         let expected_digest = snapshot.operational_digest()?;
-        let ack = database
-            .record_pending_proxy_operational_terminal(
-                claim,
-                receipt_id,
-                terminal,
-                snapshot.attribution(),
-            )
-            .await?;
+        let attribution = snapshot.attribution();
+        let ack = if snapshot.client_disconnected() {
+            database
+                .observe_disconnect_write(claim, receipt_id, terminal, attribution, || {
+                    if self.release_disconnected_owner(receipt_id) {
+                        tracing::warn!(%request_id, %receipt_id, "disconnect writer stalled; released renewal");
+                    }
+                })
+                .await?
+        } else {
+            database
+                .record_pending_proxy_operational_terminal(claim, receipt_id, terminal, attribution)
+                .await?
+        };
         if ack.request_id != request_id
             || ack.reservation_id != claim.reservation_id
             || ack.fence != claim.fence
@@ -1211,10 +1224,17 @@ impl Journal {
             && !entry.writes.operational.initialized()
             && let Some(owner) = activity.owner.take()
         {
-            let until = tokio::time::Instant::now()
-                + Duration::from_millis(crate::db::REQUEST_OWNER_LEASE_MILLIS as u64);
-            entry.disconnected_owner = Some((until, owner));
+            entry.disconnected_owner = Some(owner);
         }
+    }
+
+    fn release_disconnected_owner(&self, receipt_id: Uuid) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&receipt_id)
+            .and_then(|entry| entry.disconnected_owner.take())
+            .is_some()
     }
 
     pub(crate) fn attach_activity(
@@ -1507,20 +1527,6 @@ impl Journal {
         database: &Database,
         entry: &mut Pending,
     ) {
-        // The journal also visits running writers on every retry tick. Never
-        // renew indefinitely if the writer stalls or cannot confirm a commit.
-        if let Some((until, _)) = &entry.disconnected_owner
-            && (*until <= tokio::time::Instant::now() || entry.writes.operational.initialized())
-        {
-            if !entry.writes.operational.initialized() {
-                tracing::warn!(
-                    request_id = %entry.snapshot.request_id,
-                    receipt_id = %entry.snapshot.receipt_id,
-                    "disconnect renewal window ended before operational acknowledgement"
-                );
-            }
-            entry.disconnected_owner = None;
-        }
         if entry.snapshot.claim.is_none()
             || entry.operational_running
             || entry.operational_reconcile
@@ -1550,8 +1556,11 @@ impl Journal {
                     ))?;
                 writes
                     .operational
-                    .get_or_try_init(|| Self::write_operational(&database, &snapshot))
+                    .get_or_try_init(|| journal.write_operational(&database, &snapshot))
                     .await?;
+                if snapshot.client_disconnected() {
+                    journal.release_disconnected_owner(receipt_id);
+                }
                 if snapshot.financial_evidence_unavailable() {
                     writes.mark_unknown(&database, claim).await?;
                 }
@@ -1566,11 +1575,6 @@ impl Journal {
             if let Some(entry) = pending.get_mut(&receipt_id) {
                 entry.operational_running = false;
                 entry.operational_attempted = true;
-                if writes.operational.initialized()
-                    || matches!(&result, Err(crate::error::AppError::Conflict(_)))
-                {
-                    entry.disconnected_owner = None;
-                }
                 match result {
                     Ok(()) => {
                         if snapshot.financial_evidence_unavailable() {
@@ -1578,6 +1582,7 @@ impl Journal {
                         }
                     }
                     Err(crate::error::AppError::Conflict(_)) => {
+                        entry.disconnected_owner = None;
                         entry.operational_reconcile = true;
                         tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), financial_state = "unknown", "terminal observation authority conflict; receipt retained for arbitration");
                     }
