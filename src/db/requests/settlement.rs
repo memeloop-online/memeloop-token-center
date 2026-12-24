@@ -1229,17 +1229,25 @@ pub(crate) async fn resize_usage_reservation_in_transaction(
     } else {
         None
     };
-    let current = sqlx::query(
+    // Keep the reservation locked through snapshot replacement without
+    // creating a throwaway PostgreSQL tuple. SQLite needs the writer lock.
+    let lock_sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT reserved_micros, reserved_tokens, rate_window_start, enforcement_mode, tpm_window_applied
+         FROM usage_reservations
+         WHERE id = $1 AND account_id = $2 AND key_id = $3 AND status = 'reserved'
+         FOR NO KEY UPDATE"
+    } else {
         "UPDATE usage_reservations SET reserved_tokens = reserved_tokens
          WHERE id = $1 AND account_id = $2 AND key_id = $3 AND status = 'reserved'
-         RETURNING reserved_micros, reserved_tokens, rate_window_start, enforcement_mode, tpm_window_applied",
-    )
-    .bind(reservation.id.to_string())
-    .bind(reservation.account_id.to_string())
-    .bind(reservation.key_id.to_string())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| AppError::Conflict("proxy reservation is no longer active".into()))?;
+         RETURNING reserved_micros, reserved_tokens, rate_window_start, enforcement_mode, tpm_window_applied"
+    };
+    let current = sqlx::query(lock_sql)
+        .bind(reservation.id.to_string())
+        .bind(reservation.account_id.to_string())
+        .bind(reservation.key_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| AppError::Conflict("proxy reservation is no longer active".into()))?;
     let old_micros: i64 = current.try_get("reserved_micros")?;
     let old_tokens: i64 = current.try_get("reserved_tokens")?;
     let rate_window_start: i64 = current.try_get("rate_window_start")?;
