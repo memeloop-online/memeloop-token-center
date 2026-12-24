@@ -95,7 +95,7 @@ test('credential route access retries incomplete catalogs and finds models beyon
     await page.getByText('Research workspace', { exact: true }).waitFor();
     await page.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.inline-editor .routing-editor');
-    await editor.getByRole('button', { name: 'Individual model grants (1)', exact: true }).click();
+    await editor.getByRole('group', { name: 'Individual model grants (1)', exact: true }).waitFor();
     const input = editor.getByRole('combobox', { name: 'Individual relay models', exact: true });
     await input.fill('gpt-6-astra');
     await editor.getByRole('alert').first().waitFor();
@@ -427,7 +427,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       const reopenedEdit = client.locator('.inline-editor.form-panel');
       const existingRouting = reopenedEdit.locator('.routing-editor');
       await existingRouting.getByRole('region', { name: english ? 'Authorization scope preview' : '授权范围预览' }).getByText(/Spark disabled/, { exact: false }).waitFor();
-      await existingRouting.getByRole('button', { name: english ? 'Individual model grants (1)' : '单独授权模型（1）', exact: true }).click();
+      await existingRouting.getByRole('group', { name: english ? 'Individual model grants (1)' : '单独授权模型（1）', exact: true }).waitFor();
       assert.match(await existingRouting.locator('.selection-chip').innerText(), /Spark disabled/, 'an unavailable existing grant stays selected');
       assert.equal(await existingRouting.locator('.selection-chip button').isEnabled(), true, 'the existing disabled grant remains explicitly removable');
       await reopenedEdit.getByRole('button', { name: english ? 'Save' : '保存', exact: true }).click();
@@ -451,8 +451,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       const routes = create.getByRole('combobox', { name: english ? 'Individual relay models' : '单独授权的中转模型', exact: true });
       const groups = create.getByRole('combobox', { name: english ? 'Model groups' : '模型组', exact: true });
       await groups.waitFor();
-      assert.equal(await routes.isVisible(), false, 'route groups are the primary authorization choice; direct model grants remain available on demand');
-      await create.getByRole('button', { name: english ? 'Individual model grants (0)' : '单独授权模型（0）', exact: true }).click();
+      assert.equal(await routes.isVisible(), true, 'individual models are visible alongside model groups');
       await routes.fill('Spark disabled');
       assert.equal(await client.getByRole('option').count(), 0, 'unselected disabled routes are absent, not a wall of unusable search results');
       await routes.press('Enter');
@@ -565,7 +564,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     const pagedPreview = pagedRouting.getByRole('region', { name: 'Authorization scope preview' });
     await pagedPreview.getByText(/Spark disabled/, { exact: false }).waitFor();
     assert.equal(await pagedPreview.getByText(/Unknown relay model/).count(), 0, 'a grant stored beyond the first catalog page resolves its route name once paging completes');
-    await pagedRouting.getByRole('button', { name: 'Individual model grants (1)', exact: true }).click();
+    await pagedRouting.getByRole('group', { name: 'Individual model grants (1)', exact: true }).waitFor();
     assert.match(await pagedRouting.locator('.selection-chip').innerText(), /Spark disabled/, 'the paged-in grant stays selected under its own name');
     await pagedCatalog.close();
 

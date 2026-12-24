@@ -140,7 +140,7 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       await discard.waitFor({ state: 'detached' });
       assert.equal(await name.inputValue(), 'Kimi OAuth 0142', 'dirty confirmation retains the name draft');
       assert.deepEqual(await editor.locator('.rjsf fieldset.mtc-form-section > legend').allTextContents(),
-        [text.identity, text.network, text.authentication, text.routing], 'the complete editor starts with account and connection, not the model catalog');
+        [text.identity, text.network, chinese ? '高级网络与用量设置' : 'Advanced network and usage settings', text.authentication, text.routing], 'the complete editor starts with account and connection, not the model catalog');
       assert.equal(await editor.evaluate(element => {
         const form = element.querySelector('.rjsf')!;
         const catalog = element.querySelector('.provider-model-catalog')!;

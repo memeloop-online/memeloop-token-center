@@ -153,8 +153,9 @@ test('real form composition keeps OAuth proxy optional and route drafts across w
         assert.equal(await page.getByRole('button', { name: locale === 'en' ? 'Edit' : '编辑', exact: true }).isVisible(), true);
         for (const width of [320, 1440]) {
           await page.setViewportSize({ width, height: 1000 });
-          await page.getByRole('menu').waitFor();
-          await page.screenshot({ path: `${artifacts}/credential-menu-${locale}-dark-${width}-round3.png`, fullPage: true });
+          const actions = page.locator('.credential-row-actions').first();
+          await actions.getByRole('button', { name: locale === 'en' ? 'Edit' : '编辑', exact: true }).waitFor();
+          assert.equal(await actions.evaluate(node => node.scrollWidth <= node.clientWidth), true);
         }
         assert.equal(await page.evaluate(() => window.credentialFixture.requests.filter(request => request.method !== 'GET').length), 0);
       } else assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);

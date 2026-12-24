@@ -188,7 +188,7 @@ test('tenant copy stays action-focused and its active locale keys are not orphan
     assert.doesNotMatch(Object.values(catalog).join('\n'), staleCopy, `${locale} tenant copy must not expose product-design discussion`);
   }
   assert.match(operator, /\{ route: 'tenants', label: 'nav\.tenants', domId: 'tenants' \}/);
-  assert.match(operator, /const visibleNavigation = navigation\.map\(.*?\.filter\(item => allowedRoutes\.has\(item\.route\)\)/s);
+  assert.match(operator, /const visibleNavigation = navigation\.filter\(item => allowedRoutes\.has\(item\.route\)\)/);
   assert.match(operator, /visibleNavigation\.map\(\(item\).*t\(item\.label\)/s);
   for (const key of [
     'tenants.title', 'tenants.description', 'tenants.create', 'tenants.name', 'tenants.rename', 'tenants.archive', 'tenants.restore', 'tenants.delete',
