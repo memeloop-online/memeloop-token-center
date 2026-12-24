@@ -358,7 +358,7 @@ mod tests {
 
     #[tokio::test]
     async fn small_candidate_wait_reuses_the_charged_parse_under_full_budget() {
-        for rewritten in [false, true] {
+        for (rewritten, contention) in [(false, false), (true, true), (false, true)] {
             let budget = ProxyMemoryBudget::gateway(256 * 1024);
             let admission = RequestSpoolAdmission::new(std::env::temp_dir());
             let original = serde_json::json!({"model":"original", "input":"x".repeat(4096)});
@@ -388,8 +388,25 @@ mod tests {
             let held = budget.try_reserve_ingress_bytes(capacity - used).unwrap();
             assert_eq!(budget.snapshot().0, capacity);
 
+            let peer = budget.reservation();
+            let mut waiting = Box::pin(peer.reserve_source_json(1024, 4));
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            let mut waiting = contention.then_some(waiting);
             let queued =
                 QueuedJson::park(value, Some((&source, credit)), rewritten, &target).unwrap();
+            if contention && !rewritten {
+                assert!(matches!(&queued, QueuedJson::Replayable(_, None)));
+                assert!(matches!(
+                    futures_util::poll!(waiting.as_mut().unwrap()),
+                    std::task::Poll::Ready(Some(_))
+                ));
+                drop((waiting, peer, held));
+                assert_eq!(queued.resume(target.clone()).await.unwrap(), original);
+                drop((target, source, ingress));
+                assert_eq!(budget.snapshot().0, 0);
+                continue;
+            }
+            drop((waiting, peer));
             assert!(
                 budget.try_reserve_ingress_bytes(1).is_none(),
                 "pressure must not revoke a charged single-page result"
