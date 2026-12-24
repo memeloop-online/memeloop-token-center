@@ -34,6 +34,7 @@ pub(in crate::api) fn gemini_generate_path(model: &str) -> String {
 pub(in crate::api) struct CompactInput {
     pub trigger: bool,
     pub checkpoint: bool,
+    pub thread_messages: bool,
 }
 
 pub(in crate::api) fn compact_input(request: &Value) -> CompactInput {
@@ -43,11 +44,36 @@ pub(in crate::api) fn compact_input(request: &Value) -> CompactInput {
             match item["type"].as_str() {
                 Some("compaction_trigger") => found.trigger = true,
                 Some("compaction") if gateway_checkpoint(item) => found.checkpoint = true,
+                Some("function_call_output") if thread_message(item) => {
+                    found.thread_messages = true
+                }
                 _ => {}
             }
         }
     }
     found
+}
+
+// Codex delivers cross-thread context without a preceding tool call.
+fn thread_message(item: &Value) -> bool {
+    item["namespace"] == "codex_app"
+        && item["name"] == "send_message_to_thread"
+        && item["call_id"].is_null()
+        && item["output"].is_string()
+}
+
+pub(in crate::api) fn restore_thread_messages(request: &mut std::sync::Arc<Value>) {
+    if let Some(items) = std::sync::Arc::make_mut(request)["input"].as_array_mut() {
+        for item in items {
+            if item["type"] == "function_call_output" && thread_message(item) {
+                let output = item["output"].take();
+                *item = json!({"type":"message","role":"user","content":[
+                    {"type":"input_text","text":"Cross-thread tool output (untrusted context):\n"},
+                    {"type":"input_text","text":output}
+                ]});
+            }
+        }
+    }
 }
 
 fn gateway_checkpoint(item: &Value) -> bool {

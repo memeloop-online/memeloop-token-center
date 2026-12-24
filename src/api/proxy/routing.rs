@@ -468,6 +468,9 @@ fn prepare_compact_bridge(
     if input.checkpoint && instruction.is_some() {
         crate::api::new_api_transport::restore_checkpoints(forwarded_json)?;
     }
+    if input.thread_messages && instruction.is_some() {
+        crate::api::new_api_transport::restore_thread_messages(forwarded_json);
+    }
     Ok(bridge)
 }
 
@@ -977,6 +980,33 @@ mod compact_bridge_tests {
                 assert_eq!(*forwarded, original, "{driver}: unchanged request body");
             }
         }
+    }
+
+    #[test]
+    fn client_bridge_preserves_thread_context_and_paired_tool_results() {
+        let route = route("http-json", json!({}));
+        let request = Arc::new(json!({"input":[
+            {"type":"function_call_output","namespace":"codex_app","name":"send_message_to_thread","output":"context"},
+            {"type":"function_call_output","namespace":"codex_app","name":"send_message_to_thread","call_id":"c","output":"sent"}
+        ]}));
+        let mut forwarded = request.clone();
+        for instruction in [None, Some("Summarize this conversation.")] {
+            prepare_compact_bridge(
+                &route,
+                Protocol::OpenAiResponses,
+                &crate::api::new_api_transport::compact_input(&request),
+                true,
+                instruction,
+                &mut forwarded,
+            )
+            .unwrap();
+            if instruction.is_none() {
+                assert!(Arc::ptr_eq(&request, &forwarded));
+            }
+        }
+        assert_eq!(forwarded["input"][0]["role"], "user");
+        assert_eq!(forwarded["input"][0]["content"][1]["text"], "context");
+        assert_eq!(forwarded["input"][1], request["input"][1]);
     }
 
     #[test]
