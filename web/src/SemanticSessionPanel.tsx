@@ -18,8 +18,12 @@ export function SemanticSessionPanel({ detail, loader, initialRequestId }: { det
   const requests = detail.requests;
   // The linked request can predate the loaded detail page. Its semantic endpoint
   // is scoped to the session and does not require paging through newer requests.
-  const [requestId, setRequestId] = useState(initialRequestId ?? requests.at(-1)?.request_id ?? '');
-  const selected = requests.find(request => request.request_id === requestId);
+  const [selection, setRequestId] = useState(initialRequestId ?? requests.at(-1)?.request_id ?? '');
+  const selected = requests.find(request => request.request_id === selection)
+    ?? (selection === initialRequestId ? undefined : requests.at(-1));
+  const requestId = selected?.request_id ?? initialRequestId ?? '';
+  // Forget an evicted manual selection so loading history cannot resurrect it.
+  if (selection !== requestId) setRequestId(requestId);
   const { page: visiblePage, error, loading, refresh, earlier, newer, hasNewer, host } = useSemanticPages(loader, requestId);
   const [exportError, setExportError] = useState<Error | null>(null);
   const exportActive = useRef<AbortController | null>(null);

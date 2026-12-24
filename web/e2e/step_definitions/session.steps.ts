@@ -525,8 +525,14 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
   const ready = await observations.get(this)!.sessionReadyRequests!;
   const path = `/self/v1/sessions/${encodeURIComponent(ready.sessionId)}`;
   const { requests } = await requestJson<{ requests: Array<{ request_id: string }> }>(path, { credential });
-  assert.ok(requests.length > 1);
+  assert.equal(requests.length, 4);
   const target = requests[0].request_id;
+  // Exercise real cursor pagination with the four committed turns.
+  await page.route(url => url.pathname === path, route => {
+    const url = new URL(route.request().url());
+    url.searchParams.set('limit', '2');
+    return route.continue({ url: url.href });
+  });
   await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 1440, height: 900 } });
   await clientCredentialInput(page).fill(credential);
   await enterPortalOverview(page);
@@ -539,8 +545,28 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
   assert.equal(response.status(), 200);
   const context = page.locator('.self-sessions .session-detail select');
   assert.equal(await context.inputValue(), target);
+  assert.equal(await context.locator('option').count(), 3, 'the linked turn remains available outside the latest page');
+  const earlier = page.locator('.self-sessions .session-detail').getByRole('button', { name: '加载更早请求' });
+  await earlier.click();
+  await earlier.waitFor({ state: 'detached' });
   const labels = await context.locator('option').allTextContents();
   assert.equal(new Set(labels).size, requests.length);
+  const checkContext = async (id: string, action: () => Promise<unknown>) => {
+    const [read] = await Promise.all([
+      page.waitForResponse(`${new URL(response.url()).origin}${path}/requests/${id}/semantic-view`),
+      action(),
+    ]);
+    assert.equal(read.status(), 200);
+    assert.equal(await context.inputValue(), id);
+  };
+  const manual = requests[1].request_id;
+  const latest = requests.at(-1)!.request_id;
+  await checkContext(manual, () => context.selectOption(manual));
+  await checkContext(latest, () => page.locator('.self-sessions .session-open[aria-pressed="true"]').click());
+  assert.equal(await context.locator(`option[value="${manual}"]`).count(), 0);
+  await earlier.click();
+  await earlier.waitFor({ state: 'detached' });
+  assert.equal(await context.inputValue(), latest);
 });
 
 Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身份被拒', async function (this: DogfoodWorld) {
