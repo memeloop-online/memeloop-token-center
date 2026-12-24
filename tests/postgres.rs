@@ -13,6 +13,47 @@ use serde_json::json;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn concurrent_weekly_renewals_fund_one_cycle() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let db = Database::connect_with_max(&url, 4).await.unwrap();
+    db.migrate().await.unwrap();
+    let key = db
+        .create_key(
+            CreateKeyInput {
+                tenant_external_id: format!("weekly-{}", Uuid::now_v7()),
+                principal_external_id: "member".into(),
+                alias: "weekly".into(),
+                currency: "USD".into(),
+                policy: KeyPolicy {
+                    weekly_budget: Some("7".into()),
+                    ..Default::default()
+                },
+                initial_balance: Decimal::ZERO,
+                idempotency_key: None,
+            },
+            b"postgres budget pepper longer than thirty-two bytes",
+        )
+        .await
+        .unwrap();
+    let later = unix_millis() + 8 * 86_400_000;
+    let (a, b) = tokio::try_join!(
+        db.renew_weekly_budgets(later),
+        db.renew_weekly_budgets(later)
+    )
+    .unwrap();
+    assert_eq!(a + b, 1);
+    assert_eq!(
+        db.key_limit_snapshot(key.key_id)
+            .await
+            .unwrap()
+            .available_balance,
+        "7"
+    );
+}
+
+#[tokio::test]
 async fn postgres_budget_reservations_and_settlement_replays_are_serialized() {
     let Ok(database_url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;

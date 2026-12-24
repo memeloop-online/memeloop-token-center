@@ -996,11 +996,18 @@ async fn reserve_usage_contract_with_id_in_transaction(
     } else {
         0
     };
-    let weekly_settled = if key.policy.weekly_budget.is_some() {
-        key_budget_rolling_weekly_settled(tx, key.key_id, now).await?
+    let (weekly_settled, week_end) = if key.policy.weekly_budget.is_some() {
+        key_budget_weekly_settled(tx, key.key_id, now).await?
     } else {
-        0
+        (0, None)
     };
+    // Drain reservations from the closing week before the Worker renews it.
+    if week_end.is_some_and(|end| end <= now) {
+        return Err(AppError::LimitExceeded {
+            reason: LimitReason::WeeklyBudgetExhausted,
+            retry_after_seconds: Some(1),
+        });
+    }
     for (configured_budget, settled, reason, retry_after_seconds) in [
         (
             key.policy.daily_budget.as_deref(),
@@ -1012,7 +1019,7 @@ async fn reserve_usage_contract_with_id_in_transaction(
             key.policy.weekly_budget.as_deref(),
             weekly_settled,
             LimitReason::WeeklyBudgetExhausted,
-            Some(1),
+            week_end.map(|end| retry_after_until(end, now)),
         ),
         (
             key.policy.lifetime_budget.as_deref(),
@@ -1033,7 +1040,9 @@ async fn reserve_usage_contract_with_id_in_transaction(
             .saturating_add(reserved_micros)
             > budget_micros
         {
-            let retry_after_seconds = if reason == LimitReason::WeeklyBudgetExhausted {
+            let retry_after_seconds = if reason == LimitReason::WeeklyBudgetExhausted
+                && week_end.is_none()
+            {
                 let cutoff = now.saturating_sub(7 * 86_400_000);
                 let oldest: Option<i64> = sqlx::query(
                     "SELECT MIN(settled_at) AS oldest FROM key_budget_usage_events WHERE key_id = $1 AND settled_at >= $2",
@@ -1305,10 +1314,10 @@ pub(crate) async fn resize_usage_reservation_in_transaction(
     } else {
         0
     };
-    let weekly_settled = if key.policy.weekly_budget.is_some() {
-        key_budget_rolling_weekly_settled(tx, key.key_id, now).await?
+    let (weekly_settled, week_end) = if key.policy.weekly_budget.is_some() {
+        key_budget_weekly_settled(tx, key.key_id, now).await?
     } else {
-        0
+        (0, None)
     };
     for (configured_budget, settled, reason, retry_after_seconds) in [
         (
@@ -1321,7 +1330,7 @@ pub(crate) async fn resize_usage_reservation_in_transaction(
             key.policy.weekly_budget.as_deref(),
             weekly_settled,
             LimitReason::WeeklyBudgetExhausted,
-            Some(1),
+            Some(week_end.map_or(1, |end| retry_after_until(end, now))),
         ),
         (
             key.policy.lifetime_budget.as_deref(),
@@ -1719,7 +1728,9 @@ async fn settle_token_usage_with_explicit_charge(
         0
     };
     let weekly_settled = if policy.weekly_budget.is_some() {
-        key_budget_rolling_weekly_settled(tx, reservation.key_id, now).await?
+        key_budget_weekly_settled(tx, reservation.key_id, now)
+            .await?
+            .0
     } else {
         0
     };
@@ -1863,7 +1874,7 @@ async fn settle_token_usage_with_explicit_charge(
     let mut entitlement_usage = actual_micros;
     if entitlement_usage > 0 {
         let cycles = sqlx::query(
-            "SELECT c.id, c.funded_micros - c.consumed_micros AS remaining_micros FROM entitlement_cycles c JOIN subscription_entitlements e ON e.id = c.entitlement_id WHERE e.account_id = $1 AND e.status = 'active' AND e.current_cycle_id = c.id AND c.status = 'active' AND c.period_start <= $2 AND c.period_end > $3 AND c.funded_micros > c.consumed_micros ORDER BY c.period_end ASC, c.id ASC",
+            "SELECT c.id, c.funded_micros - c.consumed_micros AS remaining_micros FROM entitlement_cycles c JOIN subscription_entitlements e ON e.id = c.entitlement_id WHERE e.account_id = $1 AND e.status = 'active' AND e.current_cycle_id = c.id AND c.status = 'active' AND c.period_start <= $2 AND (c.period_end > $3 OR e.provider='weekly-budget') AND c.funded_micros > c.consumed_micros ORDER BY c.period_end ASC, c.id ASC",
         )
         .bind(reservation.account_id.to_string())
         .bind(now)
@@ -1920,16 +1931,23 @@ async fn key_budget_daily_settled(
     .try_get("amount")?)
 }
 
-async fn key_budget_rolling_weekly_settled(
+async fn key_budget_weekly_settled(
     tx: &mut Transaction<'_, Any>,
     key_id: Uuid,
     now: i64,
-) -> Result<i64, AppError> {
+) -> Result<(i64, Option<i64>), AppError> {
     let cutoff = now.saturating_sub(7 * 86_400_000);
     let first_full_day = cutoff / 86_400_000 + 1;
     let first_full_day_at = first_full_day.saturating_mul(86_400_000);
-    Ok(sqlx::query(
-        "SELECT CAST(COALESCE((SELECT SUM(settled_micros) FROM key_budget_daily_rollups WHERE key_id = $1 AND day_bucket >= $2), 0) + COALESCE((SELECT SUM(amount_micros) FROM key_budget_usage_events WHERE key_id = $3 AND settled_at >= $4 AND settled_at < $5), 0) AS BIGINT) AS amount",
+    let row = sqlx::query(
+        "WITH current_week AS (
+            SELECT c.consumed_micros,c.period_end FROM subscription_entitlements e
+            JOIN entitlement_cycles c ON c.id=e.current_cycle_id
+            WHERE e.account_id=(SELECT account_id FROM key_records WHERE id=$1)
+            AND e.external_subscription_id=$1 AND e.provider='weekly-budget' AND e.status='active'
+         ) SELECT (SELECT period_end FROM current_week) AS period_end,
+         CAST(COALESCE((SELECT consumed_micros FROM current_week),
+         COALESCE((SELECT SUM(settled_micros) FROM key_budget_daily_rollups WHERE key_id = $1 AND day_bucket >= $2), 0) + COALESCE((SELECT SUM(amount_micros) FROM key_budget_usage_events WHERE key_id = $3 AND settled_at >= $4 AND settled_at < $5), 0)) AS BIGINT) AS amount",
     )
     .bind(key_id.to_string())
     .bind(first_full_day)
@@ -1937,8 +1955,8 @@ async fn key_budget_rolling_weekly_settled(
     .bind(cutoff)
     .bind(first_full_day_at)
     .fetch_one(&mut **tx)
-    .await?
-    .try_get("amount")?)
+    .await?;
+    Ok((row.try_get("amount")?, row.try_get("period_end")?))
 }
 
 pub(crate) fn price_token_usage(
