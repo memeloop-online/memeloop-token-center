@@ -165,8 +165,8 @@ pub(crate) struct CapturedJson {
 
 impl CapturedJson {
     /// Only an unchanged value from this exact spool can be reconstructed
-    /// after revocation. Single-page values remain directly retained under
-    /// their existing charge until routing resumes; larger values stay
+    /// after revocation. Keep single-page values unless another replay
+    /// is already waiting for memory at park time; larger values stay
     /// revocable so memory pressure can reclaim them during the wait.
     pub(crate) fn park(
         value: Value,
@@ -181,6 +181,10 @@ impl CapturedJson {
             digest: source.digest(),
         };
         if source.len() <= PAGE_BYTES {
+            // Dropping the charge wakes a replay before the routing wait.
+            if parsed.credit.source_json_waiting() {
+                return None;
+            }
             return Some(Self {
                 storage: CapturedJsonStorage::Retained(parsed),
             });

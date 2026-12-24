@@ -27,6 +27,7 @@ pub(in crate::gateway_body) struct AllocationPool {
     state: Arc<Mutex<State>>,
     pub(super) streaming: std::sync::atomic::AtomicUsize,
     pub(super) source_json_released: tokio::sync::Notify,
+    pub(super) source_json_waiters: std::sync::atomic::AtomicUsize,
 }
 
 pub(in crate::gateway_body) struct Registration {
@@ -93,6 +94,7 @@ impl AllocationPool {
             state: Arc::new(Mutex::new(State::default())),
             streaming: Default::default(),
             source_json_released: tokio::sync::Notify::new(),
+            source_json_waiters: Default::default(),
         }
     }
 

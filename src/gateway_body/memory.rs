@@ -1290,6 +1290,10 @@ impl ProxyMemoryReservation {
         self.permits.available_permits() >= (bytes + room) / self.unit_bytes
     }
 
+    pub(super) fn source_json_waiting(&self) -> bool {
+        self.permits.source_json_waiters.load(Ordering::Acquire) != 0
+    }
+
     /// Wait without joining the semaphore FIFO: a large JSON waiter must not
     /// prevent active requests from acquiring small response buffers and releasing
     /// their JSON owners. The caller retains only its locally replayable source.
@@ -1306,6 +1310,15 @@ impl ProxyMemoryReservation {
         // Keep speculative parsers paused across retries. Otherwise a new
         // capture may build a tree only to have the next timer revoke it.
         let pressure = self.permits.pressure();
+        // Only signal actual replay contention, not ordinary ingress pressure.
+        // Cancellation must restore single-page reuse as well as success.
+        struct Waiting<'a>(&'a AtomicUsize);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let mut waiting = None;
         // Only unbudgeted bodies enter the spool's resident queue. Scanning it
         // cannot return allocation permits. Wake one replay on actual release;
         // stagger bounded retries for direct permit drops and differently sized
@@ -1323,6 +1336,12 @@ impl ProxyMemoryReservation {
                 }
                 return Some(working);
             }
+            waiting.get_or_insert_with(|| {
+                self.permits
+                    .source_json_waiters
+                    .fetch_add(1, Ordering::AcqRel);
+                Waiting(&self.permits.source_json_waiters)
+            });
             let retry = std::time::Duration::from_millis(retry_ms);
             if tokio::time::timeout(retry, released.notified())
                 .await
