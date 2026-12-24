@@ -9,13 +9,15 @@ import { schemaFormTemplates } from '../SchemaTemplates';
 import { safeValidator as validator } from '../safeValidator';
 import type { GenerationJob, ModelCatalogItem, ModelCatalogResponse } from '../types';
 import { selfErrorMessage } from './errors';
-import { buildGenerationInput, generationNeedsDuration } from './generationRequest';
+import { availableGenerationKinds, buildGenerationInput, generationNeedsDuration, type GenerationKind } from './generationRequest';
 import './generationPages.css';
 
 export function GeneratePage({ credential, onError }: { credential: string; onError: (message: string) => void }) {
   const { locale, t } = useI18n();
   const [models, setModels] = useState<ModelCatalogItem[]>([]);
-  const [kind, setKind] = useState<'image' | 'video'>('image');
+  const [preferredKind, setKind] = useState<GenerationKind>('image');
+  const kinds = useMemo(() => availableGenerationKinds(models), [models]);
+  const kind = kinds.includes(preferredKind) ? preferredKind : kinds[0] ?? preferredKind;
   const [model, setModel] = useState('');
   const [prompt, setPrompt] = useState('');
   const [duration, setDuration] = useState('5');
@@ -132,8 +134,12 @@ export function GeneratePage({ credential, onError }: { credential: string; onEr
     <article className="panel form-panel generation-create">
       <div className="panel-title"><h2>{t('self.createGeneration')}</h2></div>
       {message && <div className="notice success" role="status">{message}</div>}
-      <Field label={t('self.generationKind')}><Select value={kind} disabled={!catalogAvailable} onChange={(event) => { setKind(event.target.value as 'image' | 'video'); setModel(''); setParameters({}); }}><option value="image" disabled={catalogAvailable && !models.some((item) => item.modalities?.includes('image'))}>{t('self.image')}</option><option value="video" disabled={catalogAvailable && !models.some((item) => item.modalities?.includes('video'))}>{t('self.video')}</option></Select></Field>
-      {loading ? <LoadingState label={t('common.loading')} level="page" variant="detail" /> : !catalogAvailable ? <div className="notice warning" role="status">{catalogError || t('common.requestFailed')} <button type="button" className="secondary" onClick={() => void loadCatalog()}>{t('common.retry')}</button></div> : generationModels.length === 0 ? <div className="notice warning" role="status">{t('self.noModelsForModality', { modality: t(`self.${kind}`) })}</div> : <form onSubmit={submit}>
+      {kinds.length > 0 && <Field label={t('self.generationKind')}>
+        <Select value={kind} onChange={(event) => { setKind(event.target.value as GenerationKind); setModel(''); setParameters({}); }}>
+          {kinds.map(value => <option key={value} value={value}>{t(`self.${value}`)}</option>)}
+        </Select>
+      </Field>}
+      {loading ? <LoadingState label={t('common.loading')} level="page" variant="detail" /> : !catalogAvailable ? <div className="notice warning" role="status">{catalogError || t('common.requestFailed')} <button type="button" className="secondary" onClick={() => void loadCatalog()}>{t('common.retry')}</button></div> : kinds.length === 0 ? <div className="notice warning" role="status">{t('self.noGenerationModels')}</div> : <form onSubmit={submit}>
         <ModelPicker label={t('self.generationModel')} value={model} onChange={(value) => { setModel(value); setParameters({}); }} options={generationModels.map((allowedModel) => ({ key: allowedModel.id, value: allowedModel.id, label: allowedModel.id, provider: allowedModel.owned_by || t('modelPicker.unknown'), upstream: t('modelPicker.unknown'), description: allowedModel.modalities?.join(' · ') }))} />
         <Field label={t('self.generationPrompt')}><Textarea value={prompt} onChange={(event) => setPrompt(event.target.value)} /></Field>
         {generationNeedsDuration(kind, selectedModel) && <Field label={t('self.generationDuration')}><Input type="number" min="1" max="60" step="1" value={duration} onChange={(event) => setDuration(event.target.value)} /></Field>}

@@ -2,6 +2,10 @@ import type { ModelCatalogItem } from '../types.js';
 
 export type GenerationKind = 'image' | 'video';
 
+export function availableGenerationKinds(models: readonly ModelCatalogItem[]): GenerationKind[] {
+  return (['image', 'video'] as const).filter(kind => models.some(model => model.modalities?.includes(kind)));
+}
+
 function generationDriver(model: ModelCatalogItem | undefined): string | undefined {
   const capabilityDriver = model?.capabilities?.generation_driver;
   return typeof model?.driver === 'string'
