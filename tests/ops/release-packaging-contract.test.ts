@@ -34,7 +34,8 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(writer?.if, "steps.arc.outputs.writer == 'true'");
   assert.equal(reader?.if, "steps.arc.outputs.writer == 'false'");
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
-  assert.deepEqual(writer?.with, { path: 'target', key: '${{ steps.arc.outputs.target }}' });
+  assert.deepEqual(writer?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
+  assert.ok(arc.run?.includes('target/debug/deps/*.*'));
   assert.deepEqual(reader?.with, writer?.with);
 });
 
