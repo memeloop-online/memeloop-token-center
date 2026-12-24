@@ -144,13 +144,21 @@ test('independent proxy save updates concurrency metadata without dropping the p
     await page.evaluate(() => { window.deferNextFormProxyRead = true; });
     const pendingDetail = await manageProviderAccount(page);
     await page.waitForFunction(() => !window.deferNextFormProxyRead);
-    const back = pendingDetail.getByRole('button', { name: '返回账号列表', exact: true });
-    assert.equal(await back.isEnabled(), true, 'reading proxy policy must not block navigation');
-    await pendingDetail.getByRole('button', { name: '危险操作', exact: true }).click();
-    await pendingDetail.getByRole('button', { name: '删除', exact: true }).click();
-    await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
-    await back.click();
-    await page.evaluate(() => window.releaseFormProxyRead());
+    try {
+      const back = pendingDetail.getByRole('button', { name: '返回账号列表', exact: true });
+      assert.equal(await back.isEnabled(), true, 'reading proxy policy must not block navigation');
+      await pendingDetail.getByRole('button', { name: '危险操作', exact: true }).click();
+      await pendingDetail.getByRole('button', { name: '删除', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
+      await back.click();
+      await pendingDetail.waitFor({ state: 'detached' });
+    } finally {
+      await page.evaluate(() => {
+        window.releaseFormProxyRead();
+        return new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+      });
+    }
+    assert.equal(await pendingDetail.count(), 0, 'late policy data must not reopen account details');
     assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);
     assert.equal(await row.locator('[data-manage-account-trigger]').evaluate(button => button === document.activeElement), true);
     await row.getByRole('button', { name: '管理账号', exact: true }).click();
