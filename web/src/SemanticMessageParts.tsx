@@ -186,6 +186,8 @@ function VisibleParts({ loader, request, instance, revision }: { loader: Semanti
   return <div className="semantic-atom-content">
     {error && <p role="alert">{error}</p>}
     {loading && <p role="status">{zh ? '正在读取消息…' : 'Loading message…'}</p>}
+    {page && !loading && !error && position === 0 && !page.next_cursor && page.parts.length === 0 &&
+      <p className="mtc-secondary-text">{zh ? '此消息未返回正文。' : 'No content was returned for this message.'}</p>}
     {page?.parts.map(part => <VisiblePart key={JSON.stringify([revision, instance.instance_id, part.part_index])} part={part} loader={loader} request={request} instance={instance} revision={revision} />)}
     {position > 0 && <Button appearance="secondary" disabled={loading} onClick={() => void read(history.current[position - 1], position - 1)}>{zh ? '前面的内容' : 'Previous parts'}</Button>}
     {page?.next_cursor && <Button appearance="secondary" disabled={loading} onClick={() => void read(page.next_cursor!, position + 1)}>{zh ? '后续内容' : 'More parts'}</Button>}

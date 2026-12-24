@@ -519,6 +519,30 @@ Then('其他凭据事件和无事件重连不会污染已打开的会话', async
   await eventually(async () => assert.match(await page.locator('.session-live-state').textContent() ?? '', /正在重新连接/), 4_000);
 });
 
+Then('从自助请求列表打开较早请求时读取该条会话正文', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const credential = runtime.requireSeed().sessionClientCredential;
+  const ready = await observations.get(this)!.sessionReadyRequests!;
+  const path = `/self/v1/sessions/${encodeURIComponent(ready.sessionId)}`;
+  const { requests } = await requestJson<{ requests: Array<{ request_id: string }> }>(path, { credential });
+  assert.ok(requests.length > 1);
+  const target = requests[0].request_id;
+  await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 1440, height: 900 } });
+  await clientCredentialInput(page).fill(credential);
+  await enterPortalOverview(page);
+  await openAppRoute(page, 'portal', 'requests');
+  const [response] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname.startsWith(`${path}/requests/`) && r.url().endsWith('/semantic-view')),
+    page.locator(`tr[data-request-id="${target}"] .request-session-cell button`).click(),
+  ]);
+  assert.equal(new URL(response.url()).pathname, `${path}/requests/${target}/semantic-view`);
+  assert.equal(response.status(), 200);
+  const context = page.locator('.self-sessions .session-detail select');
+  assert.equal(await context.inputValue(), target);
+  const labels = await context.locator('option').allTextContents();
+  assert.equal(new Set(labels).size, requests.length);
+});
+
 Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身份被拒', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
