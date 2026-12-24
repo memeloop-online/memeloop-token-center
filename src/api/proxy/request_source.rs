@@ -400,13 +400,15 @@ mod tests {
                     futures_util::poll!(waiting.as_mut().unwrap()),
                     std::task::Poll::Ready(Some(_))
                 ));
-                drop((waiting, peer, held));
+                drop(waiting);
+                drop((peer, held));
                 assert_eq!(queued.resume(target.clone()).await.unwrap(), original);
                 drop((target, source, ingress));
                 assert_eq!(budget.snapshot().0, 0);
                 continue;
             }
-            drop((waiting, peer));
+            drop(waiting);
+            drop(peer);
             assert!(
                 budget.try_reserve_ingress_bytes(1).is_none(),
                 "pressure must not revoke a charged single-page result"
