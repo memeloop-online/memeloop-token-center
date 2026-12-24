@@ -385,7 +385,8 @@ mod tests {
         ));
         let restored = queued.resume(target.clone()).await.unwrap();
         assert_eq!(restored["model"], "original");
-        drop((restored, waiting, peer, target, source));
+        drop(waiting);
+        drop((restored, peer, target, source));
         assert_eq!(budget.snapshot().0, 0);
     }
 
