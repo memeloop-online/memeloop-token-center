@@ -52,7 +52,8 @@ function granted(access: OperatorAccess | undefined, route: OperatorRouteKey) {
 
 export function needsOperatorTenant(access: OperatorAccess | undefined) {
   return operatorRouteKeys.some(route => needsTenant(route, access) && granted(access, route))
-    || granted(access, 'plugins');
+    || granted(access, 'plugins')
+    || (granted(access, 'service-credentials') && Boolean(access?.scopes?.includes('service_tokens:write')));
 }
 
 export function operatorRoutesFor(access: OperatorAccess | undefined, hasTenant: boolean) {

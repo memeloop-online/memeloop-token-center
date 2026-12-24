@@ -52,6 +52,7 @@ test('workspace access follows required reads, tenant binding and global authori
   assert.deepEqual(operatorRoutesFor(tenant, false), []);
   const service = { authorizationScope: 'global', scopes: ['service_tokens:read'] } as const;
   assert.equal(needsOperatorTenant(service), false);
+  assert.equal(needsOperatorTenant({ ...service, scopes: ['service_tokens:read', 'service_tokens:write', 'tenants:read'] }), true);
   assert.deepEqual(operatorRoutesFor(service, false), ['service-credentials']);
   assert.deepEqual(operatorRoutesFor({ ...tenant, scopes: ['providers:read', 'providers:write'] }, true), ['providers']);
   assert.deepEqual(operatorRoutesFor({ ...service, scopes: ['providers:read', 'providers:write'] }, true), ['providers', 'proxy-groups']);
