@@ -391,13 +391,13 @@ upstream.on('error', (error) => {
 });
 
 upstream.listen(mockPort, '127.0.0.1', async () => {
+  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
   if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
     try {
       oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });
       process.send?.({ type: 'oidc-fixture', origin: oidcFixture.origin, issuer: oidcFixture.issuer, chromiumHome: oidcFixture.chromiumHome, ca: oidcFixture.ca });
     } catch { process.stderr.write('synthetic OIDC HTTPS fixture initialization failed (requires openssl and certutil)\n'); await stop(1); return; }
   }
-  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
   const prebuiltBinary = process.env.MTC_E2E_BINARY;
   application = spawn(
     prebuiltBinary || 'cargo',
