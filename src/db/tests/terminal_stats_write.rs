@@ -929,6 +929,22 @@ async fn replay_after_source_deletion(database: &Database, metered: bool, accoun
     );
     assert_counts(database, request_id, reservation.id, 1).await;
     let terminal_events = projected_event_ids(database, request_id).await;
+    // The ACK's RETURNING row must supply the entire event even after the
+    // original request was deleted and a previous owner lost its lease.
+    let matching: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_events e JOIN terminal_projection_outbox t
+         ON e.request_id=t.request_id AND e.tenant_id=t.tenant_id AND e.key_id=t.key_id
+         WHERE t.request_id=$1 AND t.projected_at IS NOT NULL AND e.event_kind='projected'
+           AND e.protocol=t.protocol AND e.model=t.model AND e.status_code=t.status_code
+           AND e.duration_ms=t.duration_ms AND e.input_tokens=t.input_tokens
+           AND e.output_tokens=t.output_tokens AND e.cost_micros=t.cost_micros
+           AND COALESCE(e.error_code,'')=t.error_code",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    assert_eq!(matching, 1);
     assert!(
         database
             .archive_claimed_conversation_task(conversation_owner, request_id)
