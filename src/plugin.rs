@@ -149,7 +149,11 @@ pub struct PluginManifest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "protocol", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientCompaction {
-    ResponsesV2 { summary_instruction: String },
+    ResponsesV2 {
+        summary_instruction: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        developer_as_system_models: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -2783,11 +2787,15 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     }
     if let Some(ClientCompaction::ResponsesV2 {
         summary_instruction,
+        developer_as_system_models,
     }) = &manifest.contributions.client_compaction
-        && summary_instruction.trim().is_empty()
+        && (summary_instruction.trim().is_empty()
+            || developer_as_system_models
+                .iter()
+                .any(|model| model.trim().is_empty()))
     {
         return Err(AppError::BadRequest(
-            "empty client summary instruction".into(),
+            "empty client summary instruction or model".into(),
         ));
     }
     validate_operator_ui_contributions(manifest)?;

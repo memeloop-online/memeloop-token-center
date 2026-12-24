@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { on } from 'node:events';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { readFile } from 'node:fs/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { dirname, resolve } from 'node:path';
@@ -301,37 +303,64 @@ class E2ERuntime {
     process.env.MTC_E2E_OIDC_FIXTURE ??= '1';
     const serverPath = fileURLToPath(new URL('../server.mjs', import.meta.url));
     const webRoot = resolve(dirname(serverPath), '..');
+    const needsOidc = process.env.MTC_E2E_OIDC_FIXTURE === '1';
+    if (needsOidc) assert.ok(process.env.MTC_E2E_BINARY, 'OIDC browser contract requires the existing GHA-built binary');
+    const startup = new AbortController();
     const server = spawn(process.execPath, [serverPath], {
       cwd: webRoot,
       env: { ...process.env, MTC_E2E_SERVICE_TOKEN: bootstrapToken },
       stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
     });
-    const oidcReady = process.env.MTC_E2E_OIDC_FIXTURE === '1' ? new Promise<void>((resolveReady, reject) => {
-      assert.ok(process.env.MTC_E2E_BINARY, 'OIDC browser contract requires the existing GHA-built binary');
-      const onMessage = (message: unknown) => {
-        if (!message || typeof message !== 'object' || !('type' in message) || message.type !== 'oidc-fixture') return;
-        const value = message as Record<string, unknown>;
-        if (![value.origin, value.issuer, value.chromiumHome, value.ca].every(field => typeof field === 'string')) {
-          reject(new Error('Invalid synthetic OIDC runtime metadata')); return;
-        }
-        this.oidc = { origin: value.origin as string, issuer: value.issuer as string, chromiumHome: value.chromiumHome as string, ca: value.ca as string };
-        server.off('message', onMessage); resolveReady();
-      };
-      server.on('message', onMessage);
-      server.once('exit', () => reject(new Error('OIDC fixture exited before HTTPS readiness')));
-      server.once('error', () => reject(new Error('OIDC fixture could not start')));
-    }) : undefined;
     this.server = server;
+    let phase = 'mock port ownership';
+    const deadline = setTimeout(() => {
+      startup.abort(new Error(`browser e2e startup exceeded 300 seconds: ${phase}`));
+    }, 300_000);
     this.serverExit = new Promise((resolveExit) => {
-      server.once('exit', (code, signal) => resolveExit({ code, signal }));
+      server.once('exit', (code, signal) => {
+        resolveExit({ code, signal });
+        startup.abort(new Error(`browser e2e server exited before readiness (${code ?? signal}): ${phase}`));
+      });
+      server.once('error', (error) => {
+        if (!server.pid) resolveExit({ code: null, signal: null });
+        startup.abort(error);
+      });
     });
-    await Promise.all([this.waitUntilMockOwned(), oidcReady]);
-    if (this.oidc) {
-      // route.fetch runs in this Node process, outside Chromium's NSS store.
-      this.originalNodeCertificates = getCACertificates('default');
-      setDefaultCACertificates([...this.originalNodeCertificates, await readFile(this.oidc.ca, 'utf8')]);
+    const { signal } = startup;
+    try {
+      let mockOwned = false;
+      for await (const [raw] of on(server, 'message', { signal })) {
+        if (!raw || typeof raw !== 'object') continue;
+        const message = raw as Record<string, unknown>;
+        if (message.type === 'mock-listening') {
+          mockOwned = true;
+          if (typeof message.databasePath === 'string') this.databasePath = message.databasePath;
+        } else if (needsOidc && message.type === 'oidc-fixture') {
+          const { origin, issuer, chromiumHome, ca } = message;
+          if (typeof origin !== 'string' || typeof issuer !== 'string'
+            || typeof chromiumHome !== 'string' || typeof ca !== 'string') {
+            throw new Error('Invalid synthetic OIDC runtime metadata');
+          }
+          this.oidc = { origin, issuer, chromiumHome, ca };
+        }
+        if (mockOwned && (!needsOidc || this.oidc)) break;
+        if (mockOwned) phase = 'OIDC HTTPS fixture';
+      }
+      if (this.oidc) {
+        phase = 'OIDC certificate loading';
+        // route.fetch runs in this Node process, outside Chromium's NSS store.
+        this.originalNodeCertificates = getCACertificates('default');
+        const ca = await readFile(this.oidc.ca, { encoding: 'utf8', signal });
+        setDefaultCACertificates([...this.originalNodeCertificates, ca]);
+      }
+      phase = '/readyz';
+      await this.waitUntilReady(signal, reason => { phase = `/readyz: ${reason}`; });
+    } catch (error) {
+      signal.throwIfAborted();
+      throw error;
+    } finally {
+      clearTimeout(deadline);
     }
-    await this.waitUntilReady();
     this.seed = await seedThroughHttp();
     if (this.oidc) {
       await seedOidcIdentity({ controlOrigin: baseURL.origin, bootstrapToken, tenant });
@@ -412,50 +441,23 @@ class E2ERuntime {
     return this.seed;
   }
 
-  private async waitUntilReady(): Promise<void> {
-    const deadline = Date.now() + 300_000;
-    let lastReason = 'service did not respond';
-    while (Date.now() < deadline) {
-      const exit = await Promise.race([
-        this.serverExit!.then((value) => value),
-        delay(0).then(() => undefined),
-      ]);
-      if (exit) throw new Error(`browser e2e server exited before readiness (${exit.code ?? exit.signal})`);
+  private async waitUntilReady(signal: AbortSignal, report: (reason: string) => void): Promise<void> {
+    for (;;) {
       try {
         // Liveness can succeed while the static shell is serving initialization
         // failures. Fixture writes must wait for database/application readiness.
-        const response = await fetch(new URL('/readyz', baseURL), { signal: AbortSignal.timeout(2_000) });
+        const response = await fetch(new URL('/readyz', baseURL), {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+        });
+        signal.throwIfAborted();
         if (response.ok) return;
-        lastReason = `readiness endpoint returned ${response.status}`;
+        report(`readiness endpoint returned ${response.status}`);
       } catch (reason) {
-        lastReason = reason instanceof Error ? reason.message : String(reason);
+        signal.throwIfAborted();
+        report(reason instanceof Error ? reason.message : String(reason));
       }
-      await delay(250);
+      await sleep(250, undefined, { signal });
     }
-    throw new Error(`browser e2e service was not ready within 300 seconds: ${lastReason}`);
-  }
-
-  private async waitUntilMockOwned(): Promise<void> {
-    const server = this.server!;
-    const exit = this.serverExit!;
-    await Promise.race([
-      new Promise<void>((resolveReady) => {
-        const onMessage = (message: unknown) => {
-          if (!message || typeof message !== 'object' || !('type' in message)
-            || message.type !== 'mock-listening') return;
-          if ('databasePath' in message && typeof message.databasePath === 'string') this.databasePath = message.databasePath;
-          server.off('message', onMessage);
-          resolveReady();
-        };
-        server.on('message', onMessage);
-      }),
-      exit.then(({ code, signal }) => {
-        throw new Error(`browser e2e server exited before owning its mock port (${code ?? signal})`);
-      }),
-      delay(10_000).then(() => {
-        throw new Error('browser e2e server did not acquire its mock port within 10 seconds');
-      }),
-    ]);
   }
 
   private async waitUntilPortsReleased(): Promise<void> {

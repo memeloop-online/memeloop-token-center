@@ -63,7 +63,11 @@ fn thread_message(item: &Value) -> bool {
 }
 
 pub(in crate::api) fn restore_thread_messages(request: &mut std::sync::Arc<Value>) {
-    if let Some(items) = std::sync::Arc::make_mut(request)["input"].as_array_mut() {
+    restore_owned_thread_messages(std::sync::Arc::make_mut(request));
+}
+
+pub(in crate::api) fn restore_owned_thread_messages(request: &mut Value) {
+    if let Some(items) = request.get_mut("input").and_then(Value::as_array_mut) {
         for item in items {
             if item["type"] == "function_call_output" && thread_message(item) {
                 let output = item["output"].take();

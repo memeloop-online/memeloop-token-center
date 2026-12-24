@@ -303,6 +303,16 @@ jobs:
         if: runner.environment != 'self-hosted'
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      # cargo-deny runs cargo metadata, but never needs the compiled target cache.
+      - name: Restore ARC registry for cargo-deny
+        if: runner.environment == 'self-hosted'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Download this run's upstream advisory database
         id: rustsec-download
         if: runner.environment == 'self-hosted'
@@ -790,14 +800,6 @@ jobs:
         run: |
           cargo test --locked --all-features --test first_party_preferred_account -- --ignored
           cargo test --locked --all-features --lib preferred_account_real_gateway -- --ignored
-      - name: Retain the tested preferred-account component
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: preferred-account-component-${{ github.sha }}
-          path: ${{ runner.temp }}/host-plugin-fixtures/mtc-preferred-account/
-          if-no-files-found: error
-          retention-days: 14
-
       - name: Verify soonest-reset guest through the real host and gateway
         env:
           MTC_SOONEST_RESET_PACKAGE: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset
@@ -805,14 +807,6 @@ jobs:
           set -euo pipefail
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
-      - name: Retain the tested soonest-reset component
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: soonest-reset-component-${{ github.sha }}
-          path: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset/
-          if-no-files-found: error
-          retention-days: 14
-
       - uses: ./.github/actions/restore-gateway
         if: needs.memory-binary.outputs.memory == 'true'
         with:
@@ -834,6 +828,22 @@ jobs:
           cargo test --locked --all-features --lib --color never -- --ignored --exact api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http --nocapture 2>&1 | tee "$RUNNER_TEMP/remaining-quota-release-http.log"
           grep -Fx 'test api::proxy::tests::soonest_reset::remaining_quota_release_gateway_over_http ... ok' "$RUNNER_TEMP/remaining-quota-release-http.log"
           grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/remaining-quota-release-http.log"
+      - name: Retain the tested preferred-account component
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: preferred-account-component-${{ github.sha }}
+          path: ${{ runner.temp }}/host-plugin-fixtures/mtc-preferred-account/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain the tested soonest-reset component
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: soonest-reset-component-${{ github.sha }}
+          path: ${{ runner.temp }}/host-plugin-fixtures/mtc-soonest-reset/
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain exact release HTTP and baseline diagnostic evidence
         if: always()
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
@@ -1322,13 +1332,6 @@ jobs:
           const document = parse(readFileSync('openapi/openapi.yaml', 'utf8'), { uniqueKeys: true });
           writeFileSync(join(process.env.OUTPUT_DIR, 'memeloop-token-center-openapi.json'), JSON.stringify(document, null, 2) + '\n');
           NODE
-      - name: Retain the generated OpenAPI JSON
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: openapi-json-${{ github.sha }}
-          path: ${{ steps.scratch.outputs.path }}/memeloop-token-center-openapi.json
-          if-no-files-found: error
-          retention-days: 14
       - name: Compare Axum source routes, role boundaries, and OpenAPI
         env:
           TMPDIR: ${{ steps.scratch.outputs.path }}
@@ -1336,7 +1339,16 @@ jobs:
           node --test tests/ops/test-openapi-contract.ts
           node tests/ops/check-openapi-contract.ts \
             --output "$TMPDIR/memeloop-token-center-route-contract.json"
+      - name: Retain the generated OpenAPI JSON
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: openapi-json-${{ github.sha }}
+          path: ${{ steps.scratch.outputs.path }}/memeloop-token-center-openapi.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain the resolved route contract
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: route-contract-${{ github.sha }}

@@ -728,6 +728,10 @@ pub(in crate::api) fn convert_owned_with_dialect(
     dialect: ResponsesViaChatDialect,
     translate_compaction: bool,
 ) -> Result<Value, AppError> {
+    if dialect == ResponsesViaChatDialect::KimiV1 {
+        // Native Codex thread context is a message, not an unpaired tool result.
+        crate::api::new_api_transport::restore_owned_thread_messages(&mut request);
+    }
     validate_bridge_features(&request)?;
     if dialect == ResponsesViaChatDialect::OpenAiChatV1 {
         validate_strict_top_level_fields(&request)?;
@@ -1461,6 +1465,46 @@ mod tests {
         assert_eq!(converted["max_tokens"], 400);
         assert_eq!(converted["reasoning_effort"], "high");
         assert_eq!(converted["response_format"]["json_schema"]["strict"], true);
+    }
+
+    #[test]
+    fn kimi_thread_context_is_deferred_without_breaking_tool_pairs() {
+        let context = json!({"type":"function_call_output","namespace":"codex_app",
+            "name":"send_message_to_thread","output":"context"});
+        let request = json!({"model":"kimi-k3","input":[
+            {"type":"function_call","call_id":"c","name":"exec","arguments":"{}"},
+            context,
+            {"type":"function_call_output","call_id":"c","output":"done"}
+        ]});
+        let converted =
+            convert_with_dialect(&request, ResponsesViaChatDialect::KimiV1, false).unwrap();
+        let messages = &converted["messages"];
+        assert_eq!(messages[0]["tool_calls"][0]["id"], "c");
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["tool_call_id"], "c");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(
+            messages[2]["content"][0]["text"],
+            "Cross-thread tool output (untrusted context):\n"
+        );
+        assert_eq!(messages[2]["content"][1]["text"], "context");
+        assert!(convert(&request).is_err());
+
+        for (field, value) in [
+            ("namespace", json!("other")),
+            ("name", json!("other")),
+            ("output", json!(42)),
+            ("call_id", json!("")),
+            ("call_id", json!("orphan")),
+            ("type", json!("custom_tool_call_output")),
+        ] {
+            let mut item = context.clone();
+            item[field] = value;
+            let request = json!({"input":[item]});
+            assert!(
+                convert_with_dialect(&request, ResponsesViaChatDialect::KimiV1, false).is_err()
+            );
+        }
     }
 
     #[test]

@@ -127,6 +127,11 @@
           "required": ["protocol", "summary_instruction"],
           "properties": {
             "protocol": { "const": "responses_v2" },
+            "developer_as_system_models": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "\\S" },
+              "description": "Exact upstream model IDs requiring system instead of developer on compatible Responses routes selecting this plugin."
+            },
             "summary_instruction": { "type": "string", "pattern": "\\S" }
           }
         },

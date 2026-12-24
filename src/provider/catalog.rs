@@ -434,6 +434,7 @@ pub struct ProviderCatalog {
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
     responses_v2_summary: Option<Arc<str>>,
+    responses_role_policy: Option<(Arc<str>, Arc<[String]>)>,
     signed_catalogs: Arc<std::collections::BTreeMap<String, SignedCatalog>>,
     catalog_refresh_drivers: Arc<std::collections::BTreeSet<String>>,
 }
@@ -1095,6 +1096,7 @@ impl ProviderCatalog {
             signed_refresh: Arc::default(),
             signed_forward: Arc::default(),
             responses_v2_summary: None,
+            responses_role_policy: None,
             signed_catalogs: Arc::default(),
             catalog_refresh_drivers: Arc::default(),
             builtin_managed_oauth: Arc::new(vec![BuiltinManagedOAuthRegistration {
@@ -1293,6 +1295,7 @@ impl ProviderCatalog {
                 .ok_or(AppError::Forbidden)?;
             if let Some(crate::plugin::ClientCompaction::ResponsesV2 {
                 summary_instruction,
+                developer_as_system_models,
             }) = manifest.contributions.client_compaction
             {
                 if self.responses_v2_summary.is_some() {
@@ -1301,6 +1304,10 @@ impl ProviderCatalog {
                     ));
                 }
                 self.responses_v2_summary = Some(summary_instruction.into());
+                self.responses_role_policy = Some((
+                    manifest.id.clone().into(),
+                    developer_as_system_models.into(),
+                ));
             }
             if let Some(refresh) = manifest.contributions.model_catalog_refresh {
                 Arc::make_mut(&mut self.catalog_refresh_drivers).insert(refresh.provider_id);
@@ -1417,6 +1424,14 @@ impl ProviderCatalog {
 
     pub(crate) fn client_summary_instruction(&self) -> Option<&str> {
         self.responses_v2_summary.as_deref()
+    }
+
+    pub(crate) fn developer_as_system(&self, selected: Option<&str>, model: &str) -> bool {
+        self.responses_role_policy
+            .as_ref()
+            .is_some_and(|(id, models)| {
+                selected == Some(id.as_ref()) && models.iter().any(|name| name == model)
+            })
     }
 
     pub(crate) fn bound_forward_plan(
