@@ -373,14 +373,19 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
             .await
             .unwrap();
     assert!(delivery_marker.is_none(), "claim is not delivery evidence");
-    sqlx::query("UPDATE usage_reservations SET created_at = $1 WHERE id = $2")
-        .bind(unix_millis() - 31 * 60 * 1000)
-        .bind(f.reservation.id.to_string())
+    sqlx::query("UPDATE request_records SET proxy_owner_expires_at = 0 WHERE id = $1")
+        .bind(f.owner.request_id.to_string())
         .execute(&f.database.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE request_records SET proxy_owner_expires_at = 0 WHERE id = $1")
-        .bind(f.owner.request_id.to_string())
+    // An expired lease alone cannot release an admission with a dispatch claim.
+    assert_eq!(
+        f.database.release_orphaned_reservations(10).await.unwrap(),
+        0
+    );
+    sqlx::query("UPDATE usage_reservations SET created_at = $1 WHERE id = $2")
+        .bind(unix_millis() - 31 * 60 * 1000)
+        .bind(f.reservation.id.to_string())
         .execute(&f.database.pool)
         .await
         .unwrap();

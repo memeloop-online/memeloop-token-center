@@ -16,6 +16,9 @@ pub(crate) struct OrphanReservationScan {
     reservation_cutoff: Option<i64>,
     settled_request_after: Option<(i64, String, String, String)>,
     settled_request_cutoff: Option<i64>,
+    expired_after: Option<(i64, String)>,
+    expired_until: Option<i64>,
+    expired_done: bool,
     request_done: bool,
     reserved_done: bool,
     settled_done: bool,
@@ -23,7 +26,7 @@ pub(crate) struct OrphanReservationScan {
 
 impl OrphanReservationScan {
     pub(crate) fn has_more(&self) -> bool {
-        !(self.request_done && self.reserved_done && self.settled_done)
+        !(self.request_done && self.reserved_done && self.settled_done && self.expired_done)
     }
 }
 
@@ -256,10 +259,55 @@ impl Database {
                 candidates.push((id, row.try_get("settled_created_at")?));
             }
         }
+        // A caller can disappear during admission COMMIT, before its cancellation
+        // guard is armed. Page the live-owner index before checking dispatch.
+        // Keep the ordinary 30-minute grace for requests without a lease.
+        if !scan.expired_done {
+            let until = *scan.expired_until.get_or_insert(now);
+            let (expires, id) = scan
+                .expired_after
+                .as_ref()
+                .map_or((i64::MIN, ""), |(t, id)| (*t, id.as_str()));
+            let page = sqlx::query(
+                "SELECT q.id, q.proxy_owner_expires_at, u.id AS reserved_id, u.created_at
+                 FROM (SELECT id, key_id, reservation_id, proxy_owner_expires_at,
+                              proxy_owner_token, in_flight_stage, submission_started_at
+                       FROM request_records WHERE completed_at IS NULL
+                         AND proxy_owner_expires_at IS NOT NULL AND proxy_owner_expires_at <= $1
+                         AND (proxy_owner_expires_at, id) > ($2, $3)
+                       ORDER BY proxy_owner_expires_at, id LIMIT $4) q
+                 LEFT JOIN usage_reservations u ON u.id=q.reservation_id AND u.key_id=q.key_id
+                   AND u.status='reserved' AND u.created_at >= $5 AND u.reserved_units=0
+                   AND q.proxy_owner_token IS NOT NULL AND q.in_flight_stage IS NULL
+                   AND q.submission_started_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.request_id=q.id)
+                 ORDER BY q.proxy_owner_expires_at, q.id",
+            )
+            .bind(until)
+            .bind(expires)
+            .bind(id)
+            .bind(limit)
+            .bind(cutoff)
+            .fetch_all(&self.pool)
+            .await?;
+            scan.expired_done = page.is_empty();
+            for row in page {
+                scan.expired_after =
+                    Some((row.try_get("proxy_owner_expires_at")?, row.try_get("id")?));
+                if let Some(id) = row.try_get::<Option<String>, _>("reserved_id")? {
+                    candidates.push((id, row.try_get("created_at")?));
+                }
+            }
+        }
         let mut released = 0_u64;
         for (candidate_id, candidate_created) in candidates {
             let rows = sqlx::query(
-            "SELECT r.id, r.account_id, r.key_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.reserved_units, r.billing_unit, r.micros_per_unit, r.rate_window_start, q.id AS request_id, q.created_at AS request_created_at, q.tenant_id AS request_tenant_id, q.error_code AS pending_error_code, q.input_tokens AS pending_input_tokens, q.output_tokens AS pending_output_tokens, q.service_tier AS pending_service_tier FROM usage_reservations r LEFT JOIN request_records q ON q.reservation_id = r.id WHERE (r.status = 'reserved' OR (r.status = 'settled' AND q.id IS NOT NULL)) AND r.created_at < $1 AND r.id = $3 AND r.created_at = $4 AND q.completed_at IS NULL AND q.submission_started_at IS NULL AND (q.proxy_owner_expires_at IS NULL OR q.proxy_owner_expires_at <= $2) AND NOT EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.reservation_id = r.id AND p.state = 'pending') AND NOT EXISTS (SELECT 1 FROM generation_jobs g WHERE g.reservation_id = r.id) AND NOT EXISTS (SELECT 1 FROM synchronous_image_idempotency s WHERE s.reservation_id = r.id AND s.status = 'pending' AND s.lease_expires_at > $2)",
+            "SELECT r.id, r.account_id, r.key_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.reserved_units, r.billing_unit, r.micros_per_unit, r.rate_window_start, q.id AS request_id, q.created_at AS request_created_at, q.tenant_id AS request_tenant_id, q.error_code AS pending_error_code, q.input_tokens AS pending_input_tokens, q.output_tokens AS pending_output_tokens, q.service_tier AS pending_service_tier FROM usage_reservations r LEFT JOIN request_records q ON q.reservation_id = r.id WHERE (r.status = 'reserved' OR (r.status = 'settled' AND q.id IS NOT NULL))
+              AND (r.created_at < $1 OR (r.status='reserved' AND r.reserved_units=0 AND q.key_id=r.key_id
+                   AND q.proxy_owner_token IS NOT NULL AND q.proxy_owner_expires_at <= $2
+                   AND q.in_flight_stage IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.request_id=q.id)))
+              AND r.id = $3 AND r.created_at = $4 AND q.completed_at IS NULL AND q.submission_started_at IS NULL AND (q.proxy_owner_expires_at IS NULL OR q.proxy_owner_expires_at <= $2) AND NOT EXISTS (SELECT 1 FROM pending_proxy_settlements p WHERE p.reservation_id = r.id AND p.state = 'pending') AND NOT EXISTS (SELECT 1 FROM generation_jobs g WHERE g.reservation_id = r.id) AND NOT EXISTS (SELECT 1 FROM synchronous_image_idempotency s WHERE s.reservation_id = r.id AND s.status = 'pending' AND s.lease_expires_at > $2)",
         )
         .bind(cutoff)
         .bind(now)
