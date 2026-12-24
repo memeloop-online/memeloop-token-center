@@ -50,6 +50,20 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
         )
         .await
         .unwrap();
+    // Set up metrics access before the streams start writing to SQLite.
+    let service = fixture
+        .state
+        .db
+        .create_service_token(
+            CreateServiceTokenInput {
+                name: "lifecycle-metrics".to_owned(),
+                scopes: vec!["metrics:read".to_owned()],
+                tenant_external_id: None,
+            },
+            fixture.state.config.key_pepper.as_bytes(),
+        )
+        .await
+        .unwrap();
     let mut streams = Vec::new();
     for expected in 1..=65 {
         let response = tokio::time::timeout(
@@ -80,19 +94,6 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     );
     let (used, limit, _, _) = fixture.state.proxy_memory_budget.snapshot();
     assert!(used < limit);
-    let service = fixture
-        .state
-        .db
-        .create_service_token(
-            CreateServiceTokenInput {
-                name: "lifecycle-metrics".to_owned(),
-                scopes: vec!["metrics:read".to_owned()],
-                tenant_external_id: None,
-            },
-            fixture.state.config.key_pepper.as_bytes(),
-        )
-        .await
-        .unwrap();
     let metrics = router_for_role(fixture.state.clone(), RuntimeRole::Gateway)
         .oneshot(
             Request::get("/metrics")
