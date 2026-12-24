@@ -25,7 +25,7 @@ interface NavigationSection {
 
 type IconName = 'overview' | 'requests' | 'sessions' | 'usage' | 'generations' | 'generate'
   | 'providers' | 'routes' | 'pricing' | 'tenants' | 'credentials' | 'service-credentials' | 'plugins' | 'settings'
-  | 'activity' | 'chart' | 'database' | 'heart' | 'plug' | 'shield';
+  | 'activity' | 'chart' | 'database' | 'heart' | 'plug' | 'shield' | 'account';
 
 const labels = {
   'zh-CN': {
@@ -52,28 +52,23 @@ function label(locale: Locale, key: keyof typeof labels.en) {
   return labels[locale][key];
 }
 
-function identityEntry(allowedRoutes?: ReadonlySet<string>): 'tenants' | 'service-credentials' {
-  return allowedRoutes && !allowedRoutes.has('tenants') ? 'service-credentials' : 'tenants';
-}
-
 function navigation(surface: AppSurface, locale: Locale, pluginNavigation: PluginNavigationSection[], allowedRoutes?: ReadonlySet<string>): NavigationSection[] {
   const item = (route: AppRouteKey, icon: IconName = route as IconName, primary = false): NavigationItem => ({
     route,
     icon,
     primary,
-    label: route === 'tenants' ? identityCopy(locale).title : route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : label(locale, route as keyof typeof labels.en),
+    label: route === 'identity' ? identityCopy(locale).personal : route === 'tenants' ? identityCopy(locale).title : route === 'proxy-groups' ? transportProxyGroupCopy(locale).pageTitle : label(locale, route as keyof typeof labels.en),
   });
   if (surface === 'portal') return [
     { id: 'workspace', label: label(locale, 'workspace'), items: [item('overview'), item('requests'), item('sessions'), item('usage')] },
     { id: 'creation', label: label(locale, 'creation'), items: [item('generations'), item('generate', 'generate', true)] },
     { id: 'system', label: label(locale, 'system'), items: [item('system-settings', 'settings')] },
   ];
-  const identity: NavigationItem = { ...item('tenants'), route: identityEntry(allowedRoutes) };
   const sections: NavigationSection[] = [
     { id: 'monitoring', label: label(locale, 'monitoring'), items: [item('overview'), item('requests'), item('sessions'), item('usage')] },
     { id: 'traffic', label: label(locale, 'traffic'), items: [item('providers'), item('proxy-groups', 'plug'), item('routes'), item('pricing')] },
-    { id: 'identity', label: label(locale, 'identity'), items: [identity, item('credentials')] },
-    { id: 'system', label: label(locale, 'system'), items: [item('plugins'), item('system-settings', 'settings')] },
+    { id: 'identity', label: label(locale, 'identity'), items: [item('identity', 'account'), item('tenants'), item('credentials')] },
+    { id: 'system', label: label(locale, 'system'), items: [item('service-credentials'), item('plugins'), item('system-settings', 'settings')] },
   ];
   for (const pluginSection of pluginNavigation) {
     const pluginItems = pluginSection.items.map((entry) => ({ route: entry.route as AppRouteKey, label: entry.label, icon: entry.icon as IconName }));
@@ -89,6 +84,7 @@ function navigation(surface: AppSurface, locale: Locale, pluginNavigation: Plugi
 
 function NavIcon({ name }: { name: IconName }) {
   const paths: Record<IconName, ReactNode> = {
+    account: <><circle cx="12" cy="7" r="4" /><path d="M4 21a8 8 0 0 1 16 0" /></>,
     overview: <><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /></>,
     requests: <><path d="M4 7h16M4 12h11M4 17h8" /><path d="m17 15 3 3-3 3" /></>,
     sessions: <><circle cx="8" cy="8" r="3" /><circle cx="17" cy="16" r="3" /><path d="M10.5 9.7 14.5 14M5.5 10.5 4 18h10" /></>,
@@ -140,9 +136,8 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   const mobileCloseRef = useRef<HTMLButtonElement>(null);
   const restoreMobileFocus = useRef(true);
   const previousRoute = useRef(route);
-  const navigationRoute = surface === 'operator' && route === 'service-credentials'
-    ? identityEntry(allowedRoutes) : surface === 'operator' && route === 'generations' ? 'requests' : route;
-  const activeLabel = route === 'identity' ? identityCopy(locale).title : navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
+  const navigationRoute = surface === 'operator' && route === 'generations' ? 'requests' : route;
+  const activeLabel = navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
   const routeErrorCopy: RouteErrorCopy = {
     eyebrow: label(locale, 'errorEyebrow'),
     title: label(locale, 'errorTitle'),

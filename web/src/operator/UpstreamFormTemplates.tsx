@@ -4,7 +4,6 @@ import ObjectFieldTemplate from '@rjsf/core/lib/components/templates/ObjectField
 import { schemaFormTemplates } from '../SchemaTemplates';
 import { useI18n } from '../i18n';
 import { FormSection } from '../design-system';
-import { JourneyDisclosure as AdvancedFormSection } from './JourneyDisclosure';
 import { formJourneyCopy } from './formJourneyCopy';
 import { AdditionalPropertyTemplate, AddPropertyButton } from './AdditionalPropertyTemplate';
 import './operatorFormSurfaces.css';
@@ -42,8 +41,8 @@ function UpstreamObjectTemplate(props: ObjectFieldTemplateProps) {
     return <div className="upstream-form-sections">
       <div hidden>{props.properties.filter(field => fixedNames.includes(field.name)).map(field => field.content)}</div>
       <ObjectFieldTemplate {...props} title="" description={undefined} properties={main} />
-      {proxy.length > 0 && <AdvancedFormSection title={t('providers.proxyOptions')} invalid={proxy.some(field => Boolean(props.errorSchema?.[field.name]))}>{proxy.map(field => field.content)}</AdvancedFormSection>}
-      {advanced.length > 0 && <AdvancedFormSection title={copy.advancedAuthentication} description={copy.advancedAuthenticationHint} invalid={advanced.some(field => Boolean(props.errorSchema?.[field.name]))}>{advanced.map(field => field.content)}</AdvancedFormSection>}
+      {proxy.length > 0 && <FormSection title={t('providers.proxyOptions')}>{proxy.map(field => field.content)}</FormSection>}
+      {advanced.length > 0 && <FormSection title={copy.advancedAuthentication} description={copy.advancedAuthenticationHint}>{advanced.map(field => field.content)}</FormSection>}
     </div>;
   }
   if (props.fieldPathId.path.at(-1) === 'config' || (props.fieldPathId.path.length === 0 && props.registry.formContext?.providerConfigRoot)) {
@@ -59,8 +58,8 @@ function UpstreamObjectTemplate(props: ObjectFieldTemplateProps) {
           {primary.map(field => field.content)}
           {props.registry.formContext.providerConnection}
         </FormSection>
-        {retries.length > 0 && <AdvancedFormSection action title={copy.timeouts} description={copy.timeoutsHint} invalid={retries.some(field => Boolean(props.errorSchema?.[field.name]))}>{retries.map(field => field.content)}</AdvancedFormSection>}
-        {(advanced.length > 0 || canExpand(props.schema, props.uiSchema, props.formData)) && <AdvancedFormSection title={copy.advancedConnection} description={copy.advancedConnectionHint} invalid={advanced.some(field => Boolean(props.errorSchema?.[field.name]))}><ObjectFieldTemplate {...props} title="" description={undefined} properties={advanced} /></AdvancedFormSection>}
+        {retries.length > 0 && <FormSection title={copy.timeouts} description={copy.timeoutsHint}>{retries.map(field => field.content)}</FormSection>}
+        {(advanced.length > 0 || canExpand(props.schema, props.uiSchema, props.formData)) && <FormSection title={copy.advancedConnection} description={copy.advancedConnectionHint}><ObjectFieldTemplate {...props} title="" description={undefined} properties={advanced} /></FormSection>}
       </div>;
     }
     const visible = props.properties.filter(field => !field.hidden);
@@ -74,9 +73,9 @@ function UpstreamObjectTemplate(props: ObjectFieldTemplateProps) {
       </FormSection>}
       {credential && props.fieldPathId.path.length === 1 && <FormSection title={t('providers.authentication')}>{credential}</FormSection>}
       {(optional.length > 0 || canExpand(props.schema, props.uiSchema, props.formData)) &&
-        <AdvancedFormSection title={t('providers.otherOptions')} invalid={optional.some(field => Boolean(props.errorSchema?.[field.name]))}>
+        <FormSection title={t('providers.otherOptions')}>
           <ObjectFieldTemplate {...props} title="" description={undefined} properties={optional} />
-        </AdvancedFormSection>}
+        </FormSection>}
     </div>;
   }
   return <ObjectFieldTemplate {...props} />;

@@ -112,9 +112,7 @@ test('client credential creation names the principal once and binds existing pri
       };
       await reopenCreate();
       await aliasInput.fill(english ? 'Research second key' : '研发第二个凭据');
-      const bindingToggle = create.getByRole('button', { name: english ? 'Bind an existing principal (optional)' : '绑定已有主体（可选）', exact: true });
-      await bindingToggle.click();
-      assert.equal(await bindingToggle.getAttribute('aria-expanded'), 'true', 'the optional binding disclosure opens');
+      await create.getByRole('group', { name: english ? 'Bind an existing principal (optional)' : '绑定已有主体（可选）', exact: true }).waitFor();
       const principal = create.getByRole('combobox', { name: english ? 'Principal' : '用户主体', exact: true });
       await principal.click();
       await page.getByRole('option', { name: 'tenant-a-principal', exact: true }).click();
@@ -132,7 +130,6 @@ test('client credential creation names the principal once and binds existing pri
       page.once('dialog', dialog => dialog.accept());
       await page.locator('.one-time .one-time-close').click();
 
-      // The binding disclosure stays mounted and open across creations.
       await reopenCreate();
       await aliasInput.fill(english ? 'Side project' : '旁支项目');
       await principal.fill(english ? 'custom-owner' : '自定义主体');
@@ -157,7 +154,7 @@ test('client credential creation names the principal once and binds existing pri
     const paddedCreate = padded.locator('.create-journey');
     await paddedCreate.locator(':scope > .journey-heading [data-workspace-toggle]').click();
     await paddedCreate.locator('#root_alias').fill('Legacy owner key');
-    await paddedCreate.getByRole('button', { name: 'Bind an existing principal (optional)', exact: true }).click();
+    await paddedCreate.getByRole('group', { name: 'Bind an existing principal (optional)', exact: true }).waitFor();
     await paddedCreate.getByRole('combobox', { name: 'Principal', exact: true }).click();
     // The accessible name collapses whitespace; the submitted identity must not.
     const paddedOption = padded.getByRole('option').filter({ hasText: 'padded-owner' });

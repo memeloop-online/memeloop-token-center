@@ -30,7 +30,7 @@ test('route account metadata, explicit help and access preview preserve the exac
     assert.match(await page.locator('.shared-model-popover').innerText(), /Kimi Code/);
     await model.press('ArrowDown'); await model.press('Enter'); await model.press('Escape');
     await page.locator('.create-journey[data-open="true"]').getByLabel(/客户端请求名/).fill('kimi-personal');
-    await page.getByRole('button', { name: '3. 模型访问授权', exact: true }).click();
+    await page.getByRole('group', { name: '3. 模型访问授权', exact: true }).waitFor();
     const groups = page.getByRole('combobox', { name: '所属模型组', exact: true });
     await groups.fill('个人模型组'); await groups.press('Enter'); await groups.press('Escape');
     await groups.fill('待建模型组'); await groups.press('Enter'); await groups.press('Escape');
@@ -39,7 +39,7 @@ test('route account metadata, explicit help and access preview preserve the exac
     assert.match(await preview.innerText(), /个人模型组/);
     assert.match(await preview.innerText(), /待建模型组（新建）/);
     assert.match(await preview.innerText(), /单独授权凭据（0）/);
-    await page.getByRole('button', { name: '单独授权凭据（0）', exact: true }).click();
+    await page.getByRole('group', { name: '单独授权凭据（0）', exact: true }).waitFor();
     const credentials = page.getByRole('combobox', { name: '授权给具体凭据', exact: true });
     await credentials.fill('00000000-0000-4000-8000-000000000042');
     const credentialOption = page.locator('.multi-combobox-popover [role="option"]').filter({ hasText: '精确查找凭据' }); await credentialOption.waitFor();
@@ -48,8 +48,8 @@ test('route account metadata, explicit help and access preview preserve the exac
     assert.match(await preview.innerText(), /精确查找凭据/, 'exact-lookup labels outside the initial page reach the preview');
     assert.equal((await preview.innerText()).includes('00000000-0000-4000-8000-000000000042'), false);
     assert.equal((await preview.innerText()).includes('团队账号'), false);
-    const priority = page.getByRole('button', { name: '优先级设置', exact: true });
-    await priority.click(); const number = page.getByRole('spinbutton', { name: '优先级', exact: true }); await number.fill('7'); await priority.click(); await priority.click(); assert.equal(await number.inputValue(), '7'); await priority.click();
+    await page.getByRole('group', { name: '优先级设置', exact: true }).waitFor();
+    const number = page.getByRole('spinbutton', { name: '优先级', exact: true }); await number.fill('7'); assert.equal(await number.inputValue(), '7');
     for (const [width, theme] of [[390, 'light'], [1440, 'dark']] as const) {
       await page.setViewportSize({ width, height: 1000 }); await page.evaluate(theme => { document.documentElement.dataset.theme = theme; }, theme);
       const help = page.getByRole('button', { name: '协议兼容性说明', exact: true });

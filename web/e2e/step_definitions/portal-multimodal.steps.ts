@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { openIndividualAuthorization } from './form-disclosure.support.js';
+import { waitForIndividualAuthorization } from './form-authorization.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
 import type { Locator, Page, Request } from 'playwright';
@@ -409,7 +409,7 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   const comfyForm = onboarding.locator('form');
   await comfyForm.locator('#root_name').fill('Browser UI ComfyUI');
   await comfyForm.locator('#root_config_base_url').fill(mockBaseUrl);
-  await comfyForm.getByRole('button', { name: '其他可选设置', exact: true }).click();
+  await comfyForm.getByRole('group', { name: '其他可选设置', exact: true }).waitFor();
   await comfyForm.locator('#root_config_network_scope').selectOption('public');
   await comfyForm.locator('#root_config_workflow_id').fill('browser-workflow-v1');
   const workflowEditor = comfyForm.getByLabel('工作流模板', { exact: true });
@@ -614,12 +614,12 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   await credentialPanel.locator('[data-workspace-toggle]').click();
   const credentialForm = credentialPanel.locator('form');
   await credentialForm.locator('#root_alias').fill('Browser multimodal credential');
-  await credentialPanel.getByRole('button', { name: '用量与预算', exact: true }).click();
+  await credentialPanel.getByRole('group', { name: '用量与预算', exact: true }).waitFor();
   await credentialForm.locator('#root_currency').selectOption('USD');
   await credentialForm.locator('#root_initial_balance').fill('10');
   await assertNoCount(credentialForm.locator('#root_policy_allowed_models'));
   const newCredentialRoutes = credentialPanel.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
-  await openIndividualAuthorization(credentialPanel, 'model');
+  await waitForIndividualAuthorization(credentialPanel, 'model');
   await newCredentialRoutes.fill(imageModel);
   await newCredentialRoutes.press('Enter');
   await newCredentialRoutes.fill(videoModel);

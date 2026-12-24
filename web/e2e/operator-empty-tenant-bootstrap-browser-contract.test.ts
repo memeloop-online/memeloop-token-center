@@ -144,7 +144,7 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
   });
 }
 
-test('a service-only account opens the permitted identity tab without reading unrelated directories', { timeout: 45_000 }, async context => {
+test('a service-only account opens service credentials without reading unrelated directories', { timeout: 45_000 }, async context => {
   if (!existsSync(chromium.executablePath())) {
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     context.skip('Chromium not installed'); return;
@@ -168,11 +168,12 @@ test('a service-only account opens the permitted identity tab without reading un
     await page.waitForURL('**/service-credentials');
     const links = page.locator('.app-sidebar nav a[href^="/"]');
     assert.equal(await page.locator('.app-sidebar nav a[target="_blank"][href^="https://"]').count(), 1);
-    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/service-credentials', '/system-settings']);
-    await page.locator('.identity-workspace [role=tab]').first().waitFor();
-    assert.equal(await page.locator('.identity-workspace [role=tab]').count(), 2);
+    assert.deepEqual(await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href'))), ['/identity', '/service-credentials', '/system-settings']);
+    await page.locator('#operator-panel-service-credentials').waitFor();
+    assert.equal(await page.locator('.identity-workspace').count(), 0);
     await page.locator('.app-account').click();
     await page.waitForURL('**/identity');
+    await page.locator('.app-navigation a[href="/identity"][aria-current="page"]').waitFor();
     await page.locator('.identity-session-details').waitFor();
     assert.equal(await page.locator('.identity-workspace button:not([role=tab])').count(), 1);
     await page.locator('.app-navigation a[href="/system-settings"]').click();

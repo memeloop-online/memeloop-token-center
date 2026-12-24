@@ -66,10 +66,10 @@
 @media (width <= 768px) {
   .mtc-fluent-root { --mtc-space-section: 16px; --mtc-touch-target: 44px; }
   /* Keep form entry readable without browser zoom or a second inner frame. */
-  :is(.form-panel, .operator-form-section, .rjsf, .fui-Field) :is(.fui-Input, .fui-Select__select) {
+  :is(.form-panel, .mtc-form-section, .rjsf, .fui-Field) :is(.fui-Input, .fui-Select__select) {
     min-height: var(--mtc-touch-target, 44px);
   }
-  :is(.form-panel, .operator-form-section, .rjsf, .fui-Field) :is(.fui-Input__input, .fui-Select__select, .fui-Textarea__textarea) {
+  :is(.form-panel, .mtc-form-section, .rjsf, .fui-Field) :is(.fui-Input__input, .fui-Select__select, .fui-Textarea__textarea) {
     font-size: 16px;
   }
 }

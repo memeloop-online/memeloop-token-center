@@ -1,4 +1,4 @@
-import { openProxyOptions } from './support/provider-proxy-options.js';
+import { proxyCheckbox } from './support/provider-proxy-options.js';
 import assert from 'node:assert/strict';
 import { credentialProxySelection } from './fixtures/transport-proxy-entities.js';
 import { editProviderAccount } from './support/provider-account-navigation.js';
@@ -73,7 +73,7 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
       const start = page.getByRole('button', { name: '开始登录', exact: true });
       if (profile.source === 'plugin') await page.getByLabel(/Cloud workspace/).fill('workspace-a');
       assert.equal(await start.isEnabled(), true, 'directly connected environments can start every OAuth flow without a proxy');
-      await (await openProxyOptions(page)).check();
+      await (await proxyCheckbox(page)).check();
       const proxy = page.getByLabel(/^代理地址/);
       assert.equal(await start.isDisabled(), true);
       await proxy.fill('socks5h://8.8.8.8:1080'); assert.equal(await start.isDisabled(), true);
@@ -105,14 +105,14 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
     }
     for (const profile of profiles) {
       const { page, posts } = await open(profile);
-      const proxy = await openProxyOptions(page);
+      const proxy = await proxyCheckbox(page);
       assert.equal(await proxy.isChecked(), false);
       await proxy.check();
       await page.getByLabel(/^代理地址/).fill('socks5h://10.0.0.8:1080');
       await choose(page, profile.display_name === 'Codex' ? 'Claude' : 'Codex');
       await choose(page, profile.display_name);
       if (profile.source === 'plugin') await page.getByLabel(/Cloud workspace/).fill('workspace-direct');
-      const resetProxy = await openProxyOptions(page, 'zh-CN', false);
+      const resetProxy = await proxyCheckbox(page);
       assert.equal(await resetProxy.isChecked(), false, 'switching providers clears network choice');
       await resetProxy.check();
       assert.equal(await page.getByLabel(/^代理地址/).inputValue(), '', 'switching providers clears the proxy address');
@@ -121,7 +121,7 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
       await page.getByText('MOCK-CODE', { exact: true }).waitFor({ state: 'visible' });
       assert.equal(posts.length, 1); assert.equal('proxy_url' in posts[0].body, false, 'direct choice never carries a prior provider proxy'); await page.close();
       const existing = await open(profile, true);
-      assert.equal(await existing.page.getByRole('button', { name: '代理设置（可选）', exact: true }).count(), 0);
+      assert.equal(await existing.page.getByRole('group', { name: '代理设置（可选）', exact: true }).count(), 0);
       assert.equal(await existing.page.getByRole('checkbox', { name: '使用账号网络代理' }).count(), 0);
       await existing.page.getByRole('button', { name: '开始登录', exact: true }).click();
       await existing.page.getByText('MOCK-CODE', { exact: true }).waitFor({ state: 'visible' });

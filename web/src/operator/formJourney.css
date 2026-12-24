@@ -58,9 +58,6 @@
 .form-journey-preview dl > div { display: grid; grid-template-columns: minmax(96px, 1fr) minmax(0, 2fr); gap: 12px; }
 .form-journey-preview dt { color: var(--picker-muted); }
 .form-journey-preview dd { margin: 0; overflow-wrap: anywhere; }
-.form-journey-disclosure button[aria-expanded]:focus-visible { outline: 2px solid var(--form-focus); outline-offset: 3px; }
-.form-journey-disclosure button[aria-expanded]::after { inset: 0; }
-@media (max-width: 600px) { .form-journey-disclosure button[aria-expanded] { min-height: 44px; } }
 .authorization-form .button-row { display: flex; flex-wrap: wrap; gap: 12px; }
 @media (max-width: 480px) { .authorization-form .button-row { flex-direction: column; } .authorization-form .button-row > * { width: 100%; } }
 @media (max-width: 480px) { .form-journey-preview dl > div { grid-template-columns: 1fr; gap: 4px; } }

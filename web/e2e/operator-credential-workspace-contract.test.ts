@@ -93,10 +93,9 @@ test('credential route access retries incomplete catalogs and finds models beyon
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-credential-workspace.html?scenario=client-form&route-pages&route-page-failure`);
     await page.getByText('Research workspace', { exact: true }).waitFor();
-    await page.getByRole('button', { name: 'More actions', exact: true }).click();
-    await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+    await page.getByRole('button', { name: 'Edit', exact: true }).click();
     const editor = page.locator('.inline-editor .routing-editor');
-    await editor.getByRole('button', { name: 'Individual model grants (1)', exact: true }).click();
+    await editor.getByRole('group', { name: 'Individual model grants (1)', exact: true }).waitFor();
     const input = editor.getByRole('combobox', { name: 'Individual relay models', exact: true });
     await input.fill('gpt-6-astra');
     await editor.getByRole('alert').first().waitFor();
@@ -142,9 +141,8 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     assert.doesNotMatch(await allTenantBalance.innerText(), /9,223,372,036,854/, 'a large prepaid balance stays compact in the row');
     assert.match(await allTenantBalance.getAttribute('title') ?? '', /9,223,372,036,854\.775807/, 'the complete prepaid balance remains available in the tooltip');
     assert.equal(await allTenants.getByText('key-all', { exact: true }).count(), 0, 'technical credential IDs are not part of the list reading path');
-    await allTenants.getByRole('button', { name: 'More actions', exact: true }).click();
-    assert.equal(await allTenants.getByRole('menuitem', { name: 'Edit', exact: true }).isDisabled(), true);
-    const limits = allTenants.getByRole('menuitem', { name: 'Current limit state', exact: true });
+    assert.equal(await allTenants.getByRole('button', { name: 'Edit', exact: true }).isDisabled(), true);
+    const limits = allTenants.getByRole('button', { name: 'Current limit state', exact: true });
     assert.equal(await limits.isDisabled(), false, 'stable key ID permits a read-only limit lookup without selecting a tenant');
     await limits.click();
     await allTenants.waitForFunction(() => window.credentialFixture.calls.some((call) => call.endsWith('/keys/key-all/limits')));
@@ -162,22 +160,17 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await clientCopy.goto(fixture('client-copy'));
     await clientCopy.getByText('Copyable client', { exact: true }).waitFor();
     await clientCopy.getByText(translationCatalogs.en['policy.unlimited'], { exact: true }).waitFor();
-    await clientCopy.getByRole('button', { name: 'More actions', exact: true }).click();
-    await clientCopy.getByRole('menuitem', { name: 'Current limit state', exact: true }).click();
+    await clientCopy.getByRole('button', { name: 'Current limit state', exact: true }).click();
     const unlimitedSnapshot = clientCopy.locator('.limit-snapshot');
     await unlimitedSnapshot.getByText('Unlimited', { exact: true }).waitFor();
     await unlimitedSnapshot.getByRole('heading', { name: 'Recorded costs', exact: true }).waitFor();
     assert.equal(await unlimitedSnapshot.getByText('RPM', { exact: true }).count(), 0);
     await clientCopy.locator('.create-journey [data-workspace-toggle]').getByText('Close', { exact: true }).click();
     await clientCopy.getByRole('button', { name: 'Copy credential', exact: true }).click();
-    const copyPanel = clientCopy.locator('.credential-secret-priority');
-    await copyPanel.getByText('mtc_client_copied', { exact: true }).waitFor();
-    await clientCopy.getByRole('status').filter({ hasText: 'Copyable client credential is ready. Select the value or use Copy credential.' }).waitFor();
+    await clientCopy.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+    assert.equal(await clientCopy.locator('.credential-secret-priority,.credential-revealed-value').count(), 0);
     assert.equal(await clientCopy.getByRole('dialog').count(), 0, 'copy is a direct, confirmation-free action');
-    assert.equal(await clientCopy.locator('html').getAttribute('data-copied-fixture-credential'), null, 'fetching a credential never writes it to the clipboard implicitly');
-    await copyPanel.getByRole('button', { name: 'Copy credential', exact: true }).click();
-    await clientCopy.getByRole('status').filter({ hasText: 'Copied Copyable client credential.' }).waitFor();
-    assert.equal(await clientCopy.locator('html').getAttribute('data-copied-fixture-credential'), 'true', 'the explicit panel copy uses the original value, not the credential ID');
+    assert.equal(await clientCopy.locator('html').getAttribute('data-copied-fixture-credential'), 'true', 'one click copies the credential value');
     const copyRequest = await clientCopy.evaluate(() => window.credentialFixture.requests.find((request) => request.path.endsWith('/keys/key-copy/copy')));
     assert.deepEqual(copyRequest, {
       method: 'POST',
@@ -188,9 +181,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       hasSignal: true,
     });
     assert.equal(await clientCopy.evaluate(() => window.credentialFixture.requests.some(request => request.path.endsWith('/rotate'))), false, 'copy never rotates the credential');
-    await copyPanel.getByRole('button', { name: 'Close', exact: true }).click();
-    await clientCopy.getByRole('button', { name: 'More actions', exact: true }).click();
-    await clientCopy.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+    await clientCopy.getByRole('button', { name: 'Edit', exact: true }).click();
     const valueEditor = clientCopy.getByRole('region', { name: 'Credential value', exact: true });
     const actualValue = valueEditor.getByLabel('Original credential value', { exact: true });
     await actualValue.waitFor();
@@ -209,7 +200,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await manualCopy.getByText('Copyable client', { exact: true }).waitFor();
     await manualCopy.getByRole('button', { name: 'Copy credential', exact: true }).click();
     await manualCopy.getByText('mtc_client_copied', { exact: true }).waitFor();
-    await manualCopy.locator('.credential-secret-priority').getByRole('button', { name: 'Copy credential', exact: true }).click();
+    assert.equal(await manualCopy.locator('.credential-compact-row .credential-revealed-value').count(), 1);
     await manualCopy.getByRole('alert').filter({ hasText: 'Clipboard access is unavailable. Select the value above and copy it manually.' }).waitFor();
     assert.equal(await manualCopy.locator('.credential-revealed-value').evaluate((element) => getComputedStyle(element).userSelect), 'all', 'the revealed original remains selectable when clipboard access is unavailable');
     assert.equal(await manualCopy.getByRole('dialog').count(), 0);
@@ -394,8 +385,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       const english = locale === 'en';
       const modeLabel = english ? 'Metering and limit mode' : '计量与限额模式';
       await client.getByText(english ? 'Research workspace' : '研发工作区', { exact: true }).waitFor();
-      await client.getByRole('button', { name: english ? 'More actions' : '更多操作', exact: true }).click();
-      await client.getByRole('menuitem', { name: english ? 'Edit' : '编辑', exact: true }).click();
+      await client.getByRole('button', { name: english ? 'Edit' : '编辑', exact: true }).click();
       const edit = client.locator('.inline-editor.form-panel');
       const principal = edit.getByRole('textbox', { name: english ? 'Principal' : '用户主体', exact: true });
       assert.equal(await principal.count(), 0, 'the editable form no longer repeats the read-only principal');
@@ -433,12 +423,11 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       assert.equal(await client.evaluate(() => window.credentialFixture.requests.filter(request => request.method === 'PUT' && request.path.endsWith('/routing')).length), 0, 'an untouched routing section is never rewritten');
       await client.getByText(english ? 'Saved changes to Research workspace renamed.' : '已保存对 研发工作区改名 的修改。', { exact: true }).waitFor();
 
-      await client.getByRole('button', { name: english ? 'More actions' : '更多操作', exact: true }).click();
-      await client.getByRole('menuitem', { name: english ? 'Edit' : '编辑', exact: true }).click();
+      await client.getByRole('button', { name: english ? 'Edit' : '编辑', exact: true }).click();
       const reopenedEdit = client.locator('.inline-editor.form-panel');
       const existingRouting = reopenedEdit.locator('.routing-editor');
       await existingRouting.getByRole('region', { name: english ? 'Authorization scope preview' : '授权范围预览' }).getByText(/Spark disabled/, { exact: false }).waitFor();
-      await existingRouting.getByRole('button', { name: english ? 'Individual model grants (1)' : '单独授权模型（1）', exact: true }).click();
+      await existingRouting.getByRole('group', { name: english ? 'Individual model grants (1)' : '单独授权模型（1）', exact: true }).waitFor();
       assert.match(await existingRouting.locator('.selection-chip').innerText(), /Spark disabled/, 'an unavailable existing grant stays selected');
       assert.equal(await existingRouting.locator('.selection-chip button').isEnabled(), true, 'the existing disabled grant remains explicitly removable');
       await reopenedEdit.getByRole('button', { name: english ? 'Save' : '保存', exact: true }).click();
@@ -462,10 +451,14 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       const routes = create.getByRole('combobox', { name: english ? 'Individual relay models' : '单独授权的中转模型', exact: true });
       const groups = create.getByRole('combobox', { name: english ? 'Model groups' : '模型组', exact: true });
       await groups.waitFor();
-      assert.equal(await routes.isVisible(), false, 'route groups are the primary authorization choice; direct model grants remain available on demand');
-      await create.getByRole('button', { name: english ? 'Individual model grants (0)' : '单独授权模型（0）', exact: true }).click();
+      assert.equal(await routes.isVisible(), true, 'individual models are visible alongside model groups');
       await routes.fill('Spark disabled');
-      assert.equal(await client.getByRole('option').count(), 0, 'unselected disabled routes are absent, not a wall of unusable search results');
+      const modelList = create.getByRole('listbox', { name: english ? 'Individual relay models' : '单独授权的中转模型', exact: true });
+      // An empty listbox has no height. The visible empty state is its sibling.
+      await modelList.waitFor({ state: 'attached' });
+      await modelList.locator('..').locator('.combobox-empty').waitFor();
+      const modelOptions = modelList.getByRole('option');
+      assert.equal(await modelOptions.count(), 0, 'disabled routes are absent from the model picker');
       await routes.press('Enter');
       assert.equal(await create.locator('.selection-chip').count(), 0, 'disabled routes cannot become implicit new grants');
       await client.mouse.move(0, 0);
@@ -475,9 +468,10 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       await routes.press('ArrowDown');
       assert.match(await routes.evaluate(input => document.getElementById(input.getAttribute('aria-activedescendant')!)?.textContent ?? ''), /Team Kimi/, 'ArrowDown stays on an available account route');
       await routes.fill('Research model');
-      await client.getByRole('option').filter({ hasText: 'Personal Kimi' }).waitFor();
-      assert.equal(await client.getByRole('option').count(), 2, 'seven inactive copies are hidden while the two active accounts stay distinct');
-      assert.equal(await client.getByRole('option').filter({ hasText: 'Personal Kimi' }).locator('span').textContent(), 'Research model', 'distinct account descriptions and inactive history do not add technical suffixes');
+      const personalModel = modelOptions.filter({ hasText: 'Personal Kimi' });
+      await personalModel.waitFor();
+      assert.equal(await modelOptions.count(), 2, 'seven inactive copies are hidden while the two active accounts stay distinct');
+      assert.equal(await personalModel.locator('span').textContent(), 'Research model', 'distinct account descriptions and inactive history do not add technical suffixes');
       await routes.fill('Personal Kimi');
       await routes.press('ArrowDown');
       await routes.press('Enter');
@@ -497,9 +491,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       assert.equal(await create.locator('.schema-array').count(), 0, 'routing IDs have one named control each');
       assert.equal(await create.getByText('Unsupported field schema', { exact: false }).count(), 0);
       await create.locator('#root_alias').fill('Created client');
-      await create.getByRole('button', { name: english ? 'Bind an existing principal (optional)' : '绑定已有主体（可选）', exact: true }).click();
       await create.getByRole('combobox', { name: english ? 'Principal' : '用户主体', exact: true }).fill('fixture-principal');
-      await create.getByRole('button', { name: english ? 'Usage and budget' : '用量与预算', exact: true }).click();
       const createMode = create.getByRole('combobox', { name: modeLabel, exact: true });
       await create.locator('#root_policy_max_concurrency').focus();
       await client.keyboard.press('Tab');
@@ -539,8 +531,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       client.once('dialog', dialog => dialog.accept());
       await client.getByRole('button', { name: english ? 'Close' : '关闭', exact: true }).click();
       const existingRow = client.getByRole('group', { name: english ? 'Research workspace' : '研发工作区', exact: true });
-      await existingRow.getByRole('button', { name: english ? 'More actions' : '更多操作', exact: true }).click();
-      await client.getByRole('menuitem', { name: english ? 'Rotate credential' : '轮换凭据', exact: true }).click();
+      await existingRow.getByRole('button', { name: english ? 'Rotate credential' : '轮换凭据', exact: true }).click();
       await client.getByRole('dialog').getByRole('button', { name: english ? 'Confirm and continue' : '确认继续', exact: true }).click();
       await client.getByText('mtc_fixture_rotated', { exact: true }).waitFor();
       assert.equal(await client.evaluate(() => window.credentialFixture.requests.filter(request => request.method === 'POST' && request.path === '/internal/v1/keys/key-form/rotate').length), 1, 'rotation is one business write');
@@ -551,8 +542,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await policies.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await policies.goto(`${fixture('client-form')}&multiple-policies=1`);
     const openPolicy = async (alias: string) => {
-      await policies.locator('.credential-compact-row').filter({ has: policies.getByText(alias, { exact: true }) }).getByRole('button', { name: 'More actions', exact: true }).click();
-      await policies.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+      await policies.locator('.credential-compact-row').filter({ has: policies.getByText(alias, { exact: true }) }).getByRole('button', { name: 'Edit', exact: true }).click();
       await policies.locator('.inline-editor #root_max_concurrency').waitFor();
     };
     await openPolicy('Other workspace');
@@ -575,13 +565,12 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await pagedCatalog.goto(`${fixture('client-form')}&paged-route-catalog`);
     await pagedCatalog.getByText('Research workspace', { exact: true }).waitFor();
     await pagedCatalog.waitForFunction(() => window.credentialFixture.calls.some((call) => call.startsWith('/internal/v1/model-routes?') && call.includes('before_created_at=')), undefined, { timeout: 10_000 });
-    await pagedCatalog.getByRole('button', { name: 'More actions', exact: true }).click();
-    await pagedCatalog.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+    await pagedCatalog.getByRole('button', { name: 'Edit', exact: true }).click();
     const pagedRouting = pagedCatalog.locator('.inline-editor .routing-editor');
     const pagedPreview = pagedRouting.getByRole('region', { name: 'Authorization scope preview' });
     await pagedPreview.getByText(/Spark disabled/, { exact: false }).waitFor();
     assert.equal(await pagedPreview.getByText(/Unknown relay model/).count(), 0, 'a grant stored beyond the first catalog page resolves its route name once paging completes');
-    await pagedRouting.getByRole('button', { name: 'Individual model grants (1)', exact: true }).click();
+    await pagedRouting.getByRole('group', { name: 'Individual model grants (1)', exact: true }).waitFor();
     assert.match(await pagedRouting.locator('.selection-chip').innerText(), /Spark disabled/, 'the paged-in grant stays selected under its own name');
     await pagedCatalog.close();
 
@@ -590,8 +579,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await exactCatalog.goto(`${fixture('client-form')}&paged-route-catalog-exact`);
     await exactCatalog.getByText('Research workspace', { exact: true }).waitFor();
     await exactCatalog.waitForFunction(() => window.credentialFixture.calls.filter((call) => call.startsWith('/internal/v1/model-routes?') && call.includes('before_created_at=')).length === 2, undefined, { timeout: 10_000 });
-    await exactCatalog.getByRole('button', { name: 'More actions', exact: true }).click();
-    await exactCatalog.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+    await exactCatalog.getByRole('button', { name: 'Edit', exact: true }).click();
     const exactRouting = exactCatalog.locator('.inline-editor .routing-editor');
     const exactPreview = exactRouting.getByRole('region', { name: 'Authorization scope preview' });
     await exactPreview.getByText(/Spark disabled/, { exact: false }).waitFor();
@@ -635,8 +623,7 @@ test('pending client credential edits return immediately and late results stay o
       await page.goto(fixture);
       await page.getByText('Research workspace', { exact: true }).waitFor();
       const firstRow = page.getByRole('group', { name: 'Research workspace', exact: true });
-      await firstRow.getByRole('button', { name: 'More actions', exact: true }).click();
-      await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+      await firstRow.getByRole('button', { name: 'Edit', exact: true }).click();
       const firstEdit = page.locator('.credential-edit-panel');
       await firstEdit.getByRole('textbox', { name: 'Credential alias', exact: true }).fill('Pending research rename');
       await firstEdit.getByRole('button', { name: 'Save', exact: true }).click();
@@ -648,8 +635,7 @@ test('pending client credential edits return immediately and late results stay o
       await journeyToggle.click();
       if (outcome === 200) {
         const secondRow = page.getByRole('group', { name: 'Other workspace', exact: true });
-        await secondRow.getByRole('button', { name: 'More actions', exact: true }).click();
-        await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+        await secondRow.getByRole('button', { name: 'Edit', exact: true }).click();
         const secondEdit = page.locator('.credential-edit-panel');
         const secondAlias = secondEdit.getByRole('textbox', { name: 'Credential alias', exact: true });
         await secondAlias.fill('Preserved replacement draft');
@@ -662,12 +648,10 @@ test('pending client credential edits return immediately and late results stay o
         await journeyToggle.click();
         const renamed = page.getByRole('group', { name: 'Pending research rename', exact: true });
         await renamed.waitFor();
-        await renamed.getByRole('button', { name: 'More actions', exact: true }).click();
-        assert.equal(await page.getByRole('menuitem', { name: 'Edit', exact: true }).isEnabled(), true, 'the completed edit releases its own row action');
+        assert.equal(await renamed.getByRole('button', { name: 'Edit', exact: true }).isEnabled(), true, 'the completed edit releases its own row action');
       } else {
         const create = page.locator('.create-journey');
         await create.locator(':scope > .journey-heading [data-workspace-toggle]').click();
-        await create.getByRole('button', { name: 'Bind an existing principal (optional)', exact: true }).click();
         await create.getByRole('combobox', { name: 'Principal', exact: true }).fill('fixture-replacement-principal');
         await create.locator('#root_alias').fill('Preserved new client form');
         await create.locator('button[type="submit"]').click();

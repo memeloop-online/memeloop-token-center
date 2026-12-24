@@ -1,4 +1,4 @@
-import { openProxyOptions } from './support/provider-proxy-options.js';
+import { proxyCheckbox } from './support/provider-proxy-options.js';
 import assert from 'node:assert/strict';
 import { credentialProxySelection } from './fixtures/transport-proxy-entities.js';
 import { editProviderAccount, manageProviderAccount } from './support/provider-account-navigation.js';
@@ -140,7 +140,7 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       await discard.waitFor({ state: 'detached' });
       assert.equal(await name.inputValue(), 'Kimi OAuth 0142', 'dirty confirmation retains the name draft');
       assert.deepEqual(await editor.locator('.rjsf fieldset.mtc-form-section > legend').allTextContents(),
-        [text.identity, text.network, text.authentication, text.routing], 'the complete editor starts with account and connection, not the model catalog');
+        [text.identity, text.network, chinese ? '高级网络与用量设置' : 'Advanced network and usage settings', text.authentication, text.routing], 'the complete editor starts with account and connection, not the model catalog');
       assert.equal(await editor.evaluate(element => {
         const form = element.querySelector('.rjsf')!;
         const catalog = element.querySelector('.provider-model-catalog')!;
@@ -329,10 +329,10 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
       const { page, writes, state, text, releaseList } = await open({ reauthorize });
       assert.equal(await page.getByRole('button', { name: text.start, exact: true }).isEnabled(), true, 'Kimi permits direct login without a proxy');
       if (reauthorize) {
-        assert.equal(await page.getByRole('button', { name: '代理设置（可选）', exact: true }).count(), 0);
+        assert.equal(await page.getByRole('group', { name: '代理设置（可选）', exact: true }).count(), 0);
         assert.equal(await page.getByRole('checkbox', { name: '使用账号网络代理' }).count(), 0, 'reauthorization reuses the stored transport');
       } else {
-        assert.equal(await (await openProxyOptions(page)).isChecked(), false);
+        assert.equal(await (await proxyCheckbox(page)).isChecked(), false);
       }
       await page.getByRole('button', { name: text.start, exact: true }).click();
       await page.getByText('MOCK-KIMI', { exact: true }).waitFor();
@@ -395,7 +395,7 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
     assert.equal(expired.writes.length, 1, 'returning to settings does not automatically start another login');
     await expired.page.close();
     const english = await open({ locale: 'en', omitExpiry: true });
-    assert.equal(await (await openProxyOptions(english.page, 'en')).isChecked(), false);
+    assert.equal(await (await proxyCheckbox(english.page, 'en')).isChecked(), false);
     await english.page.getByRole('button', { name: english.text.start, exact: true }).click();
     await english.page.getByText('MOCK-KIMI', { exact: true }).waitFor();
     await english.page.getByText(english.text.security, { exact: false }).first().waitFor();

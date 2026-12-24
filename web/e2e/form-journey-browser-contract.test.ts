@@ -1,4 +1,4 @@
-import { openProxyOptions } from './support/provider-proxy-options.js';
+import { proxyCheckbox } from './support/provider-proxy-options.js';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +6,7 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
 
-test('real form composition keeps OAuth proxy optional and route drafts across disclosure', { timeout: 60_000 }, async () => {
+test('real form composition keeps OAuth proxy optional and route drafts across workspace changes', { timeout: 60_000 }, async () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const server = await createServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen();
@@ -23,7 +23,7 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
     await page.getByRole('button', { name: '新增上游', exact: true }).click();
     await page.getByRole('button', { name: '账户授权', exact: true }).click();
     assert.equal(await page.getByRole('button', { name: '开始登录', exact: true }).isEnabled(), true, 'direct network environments can start Codex login');
-    const proxy = await openProxyOptions(page);
+    const proxy = await proxyCheckbox(page);
     await proxy.check();
     assert.equal(await page.getByRole('button', { name: '开始登录', exact: true }).isEnabled(), false, 'enabling the proxy waits for a valid address');
     await page.locator('.authorization-form .secret-input input').fill('socks5://100.64.0.20:1080');
@@ -43,19 +43,16 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
     }
     assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);
     await page.getByRole('button', { name: 'API 凭据', exact: true }).click();
-    const optional = page.getByRole('button', { name: '其他可选设置', exact: true });
-    assert.equal(await optional.getAttribute('aria-expanded'), 'false');
-    await optional.click();
+    await page.getByRole('group', { name: '其他可选设置', exact: true }).waitFor();
     assert.equal(await page.locator('.upstream-form-sections input[id$="_timeout_seconds"]').inputValue(), '30');
     await page.screenshot({ path: `${artifacts}/providers-direct-dark-1440.png`, fullPage: true });
     await page.goto(`${origin}/e2e/fixtures/form-journey.html?view=routes`);
     await page.locator('.create-journey [data-workspace-toggle]').click();
-    const priority = page.getByRole('button', { name: '优先级设置', exact: true });
-    await priority.click();
+    await page.getByRole('group', { name: '优先级设置', exact: true }).waitFor();
     const input = page.getByRole('spinbutton', { name: '优先级', exact: true });
     const contextWindow = page.getByRole('spinbutton', { name: '上下文窗口（词元）', exact: true });
     await contextWindow.fill('131072');
-    await input.fill('7'); await priority.click(); await priority.click();
+    await input.fill('7');
     assert.equal(await input.inputValue(), '7');
     const routeToggle = page.locator('.create-journey [data-workspace-toggle]');
     await routeToggle.click(); await routeToggle.click();
@@ -63,7 +60,7 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
     assert.equal(await contextWindow.inputValue(), '131072');
     await page.getByRole('region', { name: '配置预览' }).waitFor();
     const sourceSection = page.locator('.route-form-sections > .mtc-form-section').nth(1);
-    const accessSection = page.locator('.route-form-sections > .form-journey-disclosure');
+    const accessSection = page.getByRole('group', { name: '3. 模型访问授权', exact: true });
     const sourceBounds = await sourceSection.boundingBox();
     const accessBounds = await accessSection.boundingBox();
     assert.ok(sourceBounds && accessBounds && accessBounds.y >= sourceBounds.y + sourceBounds.height, 'authorization follows the complete source/model step, including on desktop');
@@ -71,16 +68,14 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
     assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);
     await page.goto(`${origin}/e2e/fixtures/operator-credential-workspace.html?scenario=client-form`);
     await page.locator('.create-journey [data-workspace-toggle]').click();
-    await page.locator('.create-journey').getByRole('button', { name: '用量与预算', exact: true }).click();
-    const budgets = page.getByRole('button', { name: '可选用量限制', exact: true });
-    assert.equal(await budgets.getAttribute('aria-expanded'), 'false');
-    await budgets.click();
+    await page.locator('.create-journey').getByRole('group', { name: '用量与预算', exact: true }).waitFor();
+    await page.getByRole('group', { name: '可选用量限制', exact: true }).waitFor();
     const daily = page.locator('#root_policy_daily_budget');
-    await daily.fill('12.5'); await budgets.click(); await budgets.click();
+    await daily.fill('12.5');
     assert.equal(await daily.inputValue(), '12.5');
     await page.locator('#root_alias').fill('Unsaved client draft');
     await page.locator('[data-change-locale]').click();
-    await page.getByRole('button', { name: 'Usage and budget', exact: true }).waitFor();
+    await page.getByRole('group', { name: 'Usage and budget', exact: true }).waitFor();
     assert.equal(await page.locator('#root_alias').inputValue(), 'Unsaved client draft');
     assert.equal(await daily.inputValue(), '12.5', 'locale changes preserve the budget draft');
     const credentialToggle = page.locator('.create-journey [data-workspace-toggle]');
@@ -155,13 +150,12 @@ test('real form composition keeps OAuth proxy optional and route drafts across d
           await page.setViewportSize({ width, height: 1000 });
           await page.screenshot({ path: `${artifacts}/credential-list-${locale}-${theme}-${width}-round3.png`, fullPage: true });
         }
-        assert.equal(await page.getByRole('menuitem', { name: locale === 'en' ? 'Edit' : '编辑', exact: true }).isVisible(), false);
-        await page.getByRole('button', { name: locale === 'en' ? 'More actions' : '更多操作', exact: true }).click();
-        assert.equal(await page.getByRole('menuitem', { name: locale === 'en' ? 'Edit' : '编辑', exact: true }).isVisible(), true);
+        assert.equal(await page.getByRole('button', { name: locale === 'en' ? 'Edit' : '编辑', exact: true }).isVisible(), true);
         for (const width of [320, 1440]) {
           await page.setViewportSize({ width, height: 1000 });
-          await page.getByRole('menu').waitFor();
-          await page.screenshot({ path: `${artifacts}/credential-menu-${locale}-dark-${width}-round3.png`, fullPage: true });
+          const actions = page.locator('.credential-row-actions').first();
+          await actions.getByRole('button', { name: locale === 'en' ? 'Edit' : '编辑', exact: true }).waitFor();
+          assert.equal(await actions.evaluate(node => node.scrollWidth <= node.clientWidth), true);
         }
         assert.equal(await page.evaluate(() => window.credentialFixture.requests.filter(request => request.method !== 'GET').length), 0);
       } else assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);

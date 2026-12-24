@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useI18n } from '../i18n';
 import { MultiCombobox, type ComboboxOption } from './MultiCombobox';
-import { JourneyDisclosure } from './JourneyDisclosure';
+import { FormSection } from '../design-system';
 
 export function CredentialAuthorizationFields({ routes, groups, routeIds, groupIds, onRoutes, onGroups, routesLoading = false, routesError = '', onRetryRoutes, missingRouteOption }: {
   routes: ComboboxOption[]; groups: ComboboxOption[]; routeIds: string[]; groupIds: string[];
@@ -33,9 +33,9 @@ export function CredentialAuthorizationFields({ routes, groups, routeIds, groupI
   const routeSummary = selectedRoutes.map(item => item.label).join(' · ');
   return <div className="credential-authorization-fields">
     <MultiCombobox label={t('credentials.routeGroups')} options={groups} value={selectedGroups} onChange={items => onGroups(items.map(item => item.value))} placeholder={t('credentials.searchRouteGroups')} emptyText={emptyText(groups, selectedGroups, groupQuery, 'credentials.allRouteGroupsSelected', 'credentials.noRouteGroupsAvailable')} removeLabel={name => t('groups.removeMember', { name })} hint={t('credentials.existingGroupsOnly')} onQueryChange={setGroupQuery} />
-    <JourneyDisclosure action title={t('credentials.additionalRoutes', { count: routeIds.length })} description={t('credentials.additionalRoutesHint')}>
+    <FormSection title={t('credentials.additionalRoutes', { count: routeIds.length })} description={t('credentials.additionalRoutesHint')}>
       <MultiCombobox label={t('credentials.exactRoutes')} options={routeOptions} value={selectedRoutes} onChange={items => onRoutes(items.map(item => item.value))} placeholder={t('credentials.searchRoutes')} emptyText={emptyText(routeOptions, selectedRoutes, routeQuery, 'credentials.allRoutesSelected', 'credentials.noRoutesAvailable')} removeLabel={name => t('groups.removeMember', { name })} onQueryChange={setRouteQuery} loading={routesLoading} loadingText={t('credentials.routesLoading')} error={routesError ? t('credentials.routesLoadFailed') : ''} retryLabel={t('credentials.retryRoutes')} onRetry={onRetryRoutes} />
-    </JourneyDisclosure>
+    </FormSection>
     {routeIds.length > 0 && <p className="credential-route-selection-summary" title={t('credentials.selectedRouteSummary', { names: routeSummary })}>{t('credentials.selectedRouteSummary', { names: routeSummary })}</p>}
   </div>;
 }

@@ -4,7 +4,8 @@
    an intentionally flat workspace. */
 :root[data-theme] .app-main-content[data-surface='operator']:is(
   [data-route='providers'], [data-route='routes'], [data-route='pricing'],
-  [data-route='credentials'], [data-route='plugins'], [data-route='system-settings']
+  [data-route='credentials'], [data-route='service-credentials'], [data-route='identity'],
+  [data-route='tenants'], [data-route='plugins'], [data-route='system-settings']
 ) :is(
   .provider-layout > .panel,
   .management-layout > .panel,
@@ -22,7 +23,7 @@
 
 /* Rows are separated once, not boxed inside an already grouped list. */
 :root[data-theme] .app-main-content[data-surface='operator']:is(
-  [data-route='routes'], [data-route='credentials'], [data-route='plugins']
+  [data-route='routes'], [data-route='credentials'], [data-route='service-credentials'], [data-route='plugins']
 ) .managed-resource {
   background: transparent;
   border: 0;
@@ -31,7 +32,7 @@
   padding: var(--spacingVerticalL) 0;
 }
 :root[data-theme] .app-main-content[data-surface='operator']:is(
-  [data-route='routes'], [data-route='credentials'], [data-route='plugins']
+  [data-route='routes'], [data-route='credentials'], [data-route='service-credentials'], [data-route='plugins']
 ) .managed-resource + .managed-resource {
   border-top: 1px solid var(--colorNeutralStroke2);
 }
@@ -55,8 +56,8 @@
 /* Old schema sections can out-specificity the existing flat journey styles.
    Preserve fieldset/legend semantics, replace the extra frame with spacing. */
 :root[data-theme] .app-main-content[data-surface='operator']:is(
-  [data-route='providers'], [data-route='routes'], [data-route='pricing'], [data-route='credentials']
-) .create-journey :is(.operator-form-section, .operator-form-advanced, .upstream-advanced) {
+  [data-route='providers'], [data-route='routes'], [data-route='pricing'], [data-route='credentials'], [data-route='service-credentials']
+) .create-journey .mtc-form-section {
   background: transparent;
   border: 0;
   border-radius: 0;

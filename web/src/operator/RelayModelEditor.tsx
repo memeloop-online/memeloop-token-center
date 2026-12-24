@@ -4,7 +4,6 @@ import { Button, DetailTooltip, FormSection, Input, Select } from '../design-sys
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
 import type { GroupView, KeyView, ModelRouteView, ProviderType, UpstreamAccount } from '../types';
-import { JourneyDisclosure as AdvancedFormSection } from './JourneyDisclosure';
 import { MultiCombobox, type ComboboxOption } from './MultiCombobox';
 import { UpstreamModelCombobox } from './UpstreamModelCombobox';
 import { formJourneyCopy } from './formJourneyCopy';
@@ -227,12 +226,12 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
       onChange({ ...draft, upstream_account_id, upstream_account_ids, upstream_models_by_account: explicitModels(upstream_account_ids, models),
         custom_model_confirmed_accounts: draft.custom_model_confirmed_accounts.filter(id => upstream_account_ids.includes(id)) });
     }} placeholder={t('routes.searchUpstreams')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.explicitUpstreamsHint')} />
-    <AdvancedFormSection action title={journey.candidates} description={journey.candidatesHint}>
+    <FormSection title={journey.candidates} description={journey.candidatesHint}>
     <div className="route-group-grid">
       <MultiCombobox label={t('routes.includeProviderGroups')} options={providerGroupOptions} value={selections(draft.included_provider_group_ids, providerGroupOptions)} onChange={(selected) => onChange({ ...draft, included_provider_group_ids: selected.map((item) => item.value) })} placeholder={t('routes.searchProviderGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} />
       <MultiCombobox label={t('routes.excludeProviderGroups')} options={providerGroupOptions} value={selections(draft.excluded_provider_group_ids, providerGroupOptions)} onChange={(selected) => onChange({ ...draft, excluded_provider_group_ids: selected.map((item) => item.value) })} placeholder={t('routes.searchProviderGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} hint={t('routes.exclusionWins')} />
     </div>
-    </AdvancedFormSection>
+    </FormSection>
     <div className="route-protocol-field"><div className="route-protocol-heading"><label htmlFor={protocolId}>{t('routes.protocol')}</label><DetailTooltip content={t('routes.protocolCompatibilityHint')}><Button appearance="subtle" type="button">{journey.protocolHelp}</Button></DetailTooltip></div><Select id={protocolId} aria-invalid={!protocolCompatible} value={draft.protocol} onChange={(event) => onChange({ ...draft, protocol: event.target.value })}>{knownProtocols.map((protocol) => <option disabled={candidateIds.length > 0 && !supportedByAll.includes(protocol)} key={protocol} value={protocol}>{protocol === 'generation' ? t('routes.generation') : protocol === 'openai-audio' ? 'OpenAI Audio' : protocol === 'anthropic' ? 'Anthropic' : 'OpenAI'}</option>)}</Select></div>
     {!protocolCompatible && <p className="field-error" role="alert">{t('routes.protocolIncompatible')}</p>}
     {splitCatalog && !defaultIds.length
@@ -284,15 +283,15 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
         </div>;
       })}
     </div>}
-    <AdvancedFormSection action title={journey.priority} invalid={!priorityValid}>
+    <FormSection title={journey.priority}>
     <label>{t('routes.priority')}<Input type="number" required step={1} aria-invalid={!priorityValid} aria-describedby={priorityHintId} min={-1000000} max={1000000} value={Number.isNaN(draft.priority) ? '' : String(draft.priority)} onChange={(event) => onChange({ ...draft, priority: event.target.valueAsNumber })} /></label><small id={priorityHintId} className={priorityValid ? 'field-hint' : 'field-error'}>{t('routes.priorityHint')}</small>
-    </AdvancedFormSection>
-    </FormSection><AdvancedFormSection action title={journey.routeAccess} description={t('routes.accessHint')}>
+    </FormSection>
+    </FormSection><FormSection title={journey.routeAccess} description={t('routes.accessHint')}>
     <MultiCombobox label={t('routes.routeGroups')} options={routeGroupOptions} value={routeGroupValue} onChange={(selected) => onChange({ ...draft, route_group_ids: selected.filter((item) => !item.created).map((item) => item.value), route_group_names: selected.filter((item) => item.created).map((item) => item.label) })} placeholder={t('routes.searchOrCreateRouteGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} allowCreate createLabel={(name) => t('routes.createRouteGroupNamed', { name })} hint={t('routes.routeGroupsHint')} />
-    <AdvancedFormSection action title={t('routes.individualGrants', { count: draft.granted_credential_ids.length })} description={t('routes.individualGrantsHint')}>
+    <FormSection title={t('routes.individualGrants', { count: draft.granted_credential_ids.length })} description={t('routes.individualGrantsHint')}>
       <ExactCredentialCombobox token={token} tenant={tenant} credentials={credentials} value={draft.granted_credential_ids} onChange={(granted_credential_ids) => onChange({ ...draft, granted_credential_ids })} onSelectionLabels={labels => setCredentialLabels({ scope: labelScope, labels })} />
-    </AdvancedFormSection>
-    </AdvancedFormSection>
+    </FormSection>
+    </FormSection>
     <section className="form-journey-preview" aria-label={journey.preview}>
       <h4>{journey.preview}</h4>
       <dl><div><dt>{t('routes.publicModel')}</dt><dd>{draft.public_model.trim() || journey.noModel}</dd></div>

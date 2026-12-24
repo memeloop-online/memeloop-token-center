@@ -24,7 +24,7 @@ createRoot(document.getElementById('root')!).render(<MtcFluentProvider>
       </article>
     </div>
     <article className="create-journey" data-open="true"><div className="form-panel">
-      <fieldset className="operator-form-section"><legend>身份与归属</legend><label>名称<Input value="草稿名称" readOnly /></label></fieldset>
+      <fieldset className="mtc-form-section"><legend>身份与归属</legend><label>名称<Input value="草稿名称" readOnly /></label></fieldset>
     </div></article>
     <div className="upstream-quota-window" data-testid="excluded-quota">额度组件保持现有框线</div>
   </main>

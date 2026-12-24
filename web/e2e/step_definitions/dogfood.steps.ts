@@ -97,8 +97,7 @@ Then('管理员在原值读取期间保存别名后凭据原值不变且可查�
   await assertContains(resource, 'Browser E2E credential');
 
   const openCredentialEditor = async () => {
-    await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-    await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+    await resource.getByRole('button', { name: '编辑', exact: true }).click();
     return page.locator('.credential-active-editor .inline-editor').filter({ hasText: '编辑' });
   };
   // Hold only the initial read so saving the alias must work before it returns.
@@ -134,8 +133,7 @@ Then('管理员在原值读取期间保存别名后凭据原值不变且可查�
   const limitsResponse = page.waitForResponse((response) =>
     response.url().endsWith(`/internal/v1/keys/${seed.clientKeyId}/limits`) &&
     response.request().method() === 'GET');
-  await resource.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '当前额度状态', exact: true }).click();
+  await resource.getByRole('button', { name: '当前额度状态', exact: true }).click();
   const limits = await limitsResponse;
   assert.equal(limits.status(), 200);
   const snapshot = await limits.json();
