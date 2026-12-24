@@ -144,15 +144,28 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
             );
             continue;
         }
-        let route = match request
+        let context = proxy_diagnostics::Context::for_request(request.request_id);
+        // Includes shared-reader wait and credential hydration, not just SQL.
+        let load = proxy_diagnostics::Phase::account(
+            context,
+            "authorized_candidate_detail",
+            Some(candidate.account_id),
+            Some(candidate.credential_generation),
+        );
+        let loaded = request
             .state
             .db
             .load_authorized_upstream_candidate_diagnostic(
                 &candidate,
                 request.state.config.key_pepper.as_bytes(),
             )
-            .await
-        {
+            .await;
+        if loaded.is_ok() {
+            load.finish("completed", None, None);
+        } else {
+            load.finish("failed", None, None);
+        }
+        let route = match loaded {
             Ok((Some(route), _)) => route,
             Ok((None, reason)) => {
                 let reason = reason.unwrap_or("snapshot_unavailable");
@@ -249,11 +262,23 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
             );
             continue;
         }
+        let planning = proxy_diagnostics::Phase::account(
+            context,
+            "authorized_candidate_plan",
+            Some(account_id),
+            Some(candidate.credential_generation),
+        );
         let planned = plan_proxy_route(ProxyRoutePlanInput {
             request,
             route,
             preparation_now: unix_millis(),
         });
+        let outcome = if planned.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        };
+        planning.finish(outcome, None, None);
         match planned {
             Ok(planned) => return Ok(Some(planned)),
             Err(AppError::CompactionProducerUnavailable) => {

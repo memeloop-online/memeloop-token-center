@@ -245,6 +245,10 @@ async fn prepare_authorized_proxy_routes(
     // never combine an old route plan with a new credential generation.
     if primary.is_none() && !*snapshot_refresh_used && !summary.stale_pairs.is_empty() {
         *snapshot_refresh_used = true;
+        let refresh = proxy_diagnostics::Phase::new(
+            proxy_diagnostics::Context::for_request(request.request_id),
+            "authorized_candidate_refresh",
+        );
         let mut refreshed = Box::pin(request.state.db.refresh_authorized_dispatch_candidates(
             request.key.key_id,
             request.key.tenant_id,
@@ -253,6 +257,7 @@ async fn prepare_authorized_proxy_routes(
             selection,
         ))
         .await?;
+        refresh.finish("completed", None, None);
         // Preserve request pins and group-policy narrowing from the first pass.
         refreshed.retain(|candidate| {
             summary
