@@ -33,7 +33,9 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
         { ...builtinApiKeyCredential, title: 'API key through an account proxy', required: ['type', 'value', 'proxy_url'], properties: { ...builtinApiKeyCredential.properties, type: { const: 'api_key_proxy' }, proxy_url: { type: 'string', writeOnly: true } } },
       ] } };
       const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
-      await page.route('**/*', route => {
+      let releaseList!: () => void;
+      const listGate = new Promise<void>(resolve => { releaseList = resolve; });
+      await page.route('**/*', async route => {
         const request = route.request(); const url = new URL(request.url());
         assert.equal(url.origin, origin);
         if (!url.pathname.startsWith('/internal/')) return route.continue();
@@ -47,7 +49,10 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
           return route.fulfill({ status: 400, json: {} });
         }
         if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [provider] });
-        if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: writes.length ? [account] : [] });
+        if (url.pathname === '/internal/v1/upstreams') {
+          if (writes.length) await listGate;
+          return route.fulfill({ json: writes.length ? [account] : [] });
+        }
         if (url.pathname.endsWith('/models')) return route.fulfill({ json: { account_id: account.id, credential_generation: account.credential_generation, status: 'unknown', last_attempt_at: null, last_success_at: null, expires_at: null, error_code: null, models: [], disabled_models: [] } });
         return route.fulfill({ json: [] });
       });
@@ -64,6 +69,10 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
       const detail = page.locator('.provider-detail-workspace');
       const pending = zh ? '已停用 · API 密钥待填写' : 'Disabled · API key needed';
       await detail.getByText(pending, { exact: true }).waitFor();
+      await detail.getByRole('button', { name: zh ? '危险操作' : 'Danger zone', exact: true }).click();
+      assert.equal(await detail.getByRole('button', { name: zh ? '删除' : 'Remove', exact: true }).isEnabled(), true,
+        'a confirmed creation must release account actions before the directory refresh completes');
+      releaseList();
       assert.deepEqual(writes, [{ method: 'POST', path: '/internal/v1/upstreams', body: {
         name: account.name, driver: account.driver, tenant_external_id: account.tenant_external_id, config: account.config, credential: { type: 'api_key', pending: true },
       } }]);

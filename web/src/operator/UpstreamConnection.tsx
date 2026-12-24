@@ -48,6 +48,7 @@ type UpstreamConnectionProps = {
   onSaved?: (account: UpstreamAccount) => void;
   embedded?: boolean;
   readOnOpen?: boolean;
+  blockOwnerOnRead?: boolean;
 };
 
 function EndpointSummary({ account, embedded = false }: { account: UpstreamAccount; embedded?: boolean }) {
@@ -65,6 +66,7 @@ export function UpstreamConnection(props: UpstreamConnectionProps) {
       <NetworkProxyPolicyWorkspace key={`${props.token}\0${props.tenant}\0${props.account.id}\0${props.account.credential_generation}`}
         token={props.token} tenant={props.tenant} accounts={[props.account]} initialAccountId={props.account.id}
         onChanged={props.onChanged} closeRequest={closeRequest} embedded disabled={props.disabled} onEditingChange={props.onEditingChange}
+        blockOwnerOnRead={props.blockOwnerOnRead}
         onPolicySaved={saved => {
           if (saved.account_id !== props.account.id || saved.tenant_external_id !== props.tenant) return;
           props.onSaved?.({

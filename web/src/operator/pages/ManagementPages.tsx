@@ -290,7 +290,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
   useLayoutEffect(() => {
     if (busy || workspace?.kind === 'rotation' || workspace?.kind === 'reauthorization') return;
     const pending = returnFocus.current;
-    // Keep a visible focus target while the scoped policy read disables actions.
+    // Keep a visible focus target while a proxy draft or write owns the workspace.
     if (proxyEditing.current) {
       const active = document.activeElement;
       if (pending && workspace?.kind === 'account' && (!active || active === document.body || active.matches(':disabled'))) detailHeading.current?.focus();
@@ -371,8 +371,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
       if (isPendingApiKey(result)) openAccount(result);
       else returnToAccountList();
       setMessage(t('providers.created', { name: result.name || String(formData.name ?? '') }));
-      try { await onChanged(true); if (current()) setProviderListRetry(false); }
-      catch (reason) { if (current()) { setProviderListRetry(!(reason instanceof AccountListRefreshError)); setError(reason instanceof AccountListRefreshError ? '' : t('providers.savedListUnavailable')); } }
+      void reloadCreatedProviderList();
     } catch (reason) { if (current()) setError(messageOf(reason, t('common.requestFailed'))); }
     finally {
       if (providerCreateLock.current === attempt) providerCreateLock.current = undefined;
@@ -380,15 +379,14 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     }
   }
   async function reloadCreatedProviderList() {
-    if (providerCreateLock.current) return;
-    const attempt = providerScope.current;
-    providerCreateLock.current = attempt;
-    setBusy('reload-created-provider');
-    try { await onChanged(true); if (providerScope.current === attempt) { setProviderListRetry(false); setError(''); } }
-    catch (reason) { if (providerScope.current === attempt) { setProviderListRetry(!(reason instanceof AccountListRefreshError)); setError(reason instanceof AccountListRefreshError ? '' : t('providers.savedListUnavailable')); } }
-    finally {
-      if (providerCreateLock.current === attempt) providerCreateLock.current = undefined;
-      if (providerScope.current === attempt) setBusy('');
+    const generation = workspaceGeneration.current;
+    setProviderListRetry(false);
+    setError('');
+    try { await onChanged(true); }
+    catch (reason) {
+      if (!sameScope() || workspaceGeneration.current !== generation || reason instanceof AccountListRefreshError) return;
+      setProviderListRetry(true);
+      setError(t('providers.savedListUnavailable'));
     }
   }
   const rotateProvider = rotating ? providers.find((value) => value.id === rotating.driver) : undefined;
@@ -658,7 +656,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
             <ProviderAccountStatus account={value} />
             {needsReauthorization && reauthorizationAction(value, true)}
             <ProviderAccountIdentity account={value} />
-            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
+            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
             {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
           </div>
