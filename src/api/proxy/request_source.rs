@@ -55,7 +55,8 @@ impl QueuedJson {
                 use crate::api::proxy_diagnostics::{Context, Phase};
                 let replay = Phase::new(Context::current(), "request_json_replay");
                 let length = source.len();
-                let result = parse(source, memory).await;
+                // The first parse already consumed the one-shot capture.
+                let result = parse_replay_with_shape(source, memory, 0, 0).await;
                 replay.finish(
                     result
                         .as_ref()
@@ -353,6 +354,38 @@ mod tests {
         let value = parse(source.clone(), credit.clone()).await.unwrap();
         let queued = QueuedJson::park(value, Some((&source, credit)), false, &ingress).unwrap();
         drop((queued, source, ingress));
+        assert_eq!(budget.snapshot().0, 0);
+    }
+
+    #[tokio::test]
+    async fn notified_peer_can_start_without_discarding_the_parked_tree() {
+        let budget = ProxyMemoryBudget::gateway(256 * 1024);
+        let admission = RequestSpoolAdmission::new(std::env::temp_dir());
+        let wire = Bytes::from_static(br#"{"model":"original","input":"hello"}"#);
+        let source = Arc::new(
+            admission
+                .capture(axum::body::Body::from(wire.clone()), wire.len(), None)
+                .await
+                .unwrap(),
+        );
+        let credit = budget.reservation();
+        let value = parse(source.clone(), credit.clone()).await.unwrap();
+        let target = budget.reservation();
+        let peer = budget.reservation();
+        let (used, capacity, _, _) = budget.snapshot();
+        let held = budget.try_reserve_ingress_bytes(capacity - used).unwrap();
+        let mut waiting = Box::pin(peer.reserve_source_json(source.len(), source.json_nodes()));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(held);
+        let queued = QueuedJson::park(value, Some((&source, credit)), false, &target).unwrap();
+        assert!(matches!(&queued, QueuedJson::Replayable(_, Some(_))));
+        assert!(matches!(
+            futures_util::poll!(&mut waiting),
+            std::task::Poll::Ready(Some(_))
+        ));
+        let restored = queued.resume(target.clone()).await.unwrap();
+        assert_eq!(restored["model"], "original");
+        drop((restored, waiting, peer, target, source));
         assert_eq!(budget.snapshot().0, 0);
     }
 

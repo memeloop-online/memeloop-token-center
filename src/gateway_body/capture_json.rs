@@ -182,7 +182,7 @@ impl CapturedJson {
         };
         if source.len() <= PAGE_BYTES {
             // Dropping the charge wakes a replay before the routing wait.
-            if parsed.credit.source_json_waiting() {
+            if parsed.credit.should_yield_json(parsed.length, parsed.nodes) {
                 return None;
             }
             return Some(Self {
