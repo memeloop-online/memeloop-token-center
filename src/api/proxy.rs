@@ -2048,21 +2048,25 @@ fn dispatch_admitted_proxy_request<'a>(
                     upstream_model: &active_route.route.upstream_model,
                 },
             );
+            let prepare = proxy_diagnostics::Phase::new(diagnostic_context, "prepare_dispatch");
             if let Err(error) = cancellation
                 .prepare_dispatch(&buffered_request, checkout, first)
                 .await
             {
+                prepare.finish(error.diagnostic_category(), None, None);
                 attempt.finish(error.diagnostic_category(), None, None);
                 let response = error.into_response();
                 cancellation.record_dispatch_failure(&response);
                 return Ok(response);
             }
+            prepare.finish("completed", None, None);
             IndependentProbeTarget::validate_target(&active_route.route)?;
             active_route.inspect_stream_rejection = !route_candidates.as_slice().is_empty()
                 || !deferred_shared_probes.is_empty()
                 || independent_probe::TARGET.try_with(|_| ()).is_ok();
             let additional_attempts_before = preexecution_recovery.additional_attempts();
             let within_attempt_budget = attempt_budget.terminal_reason(outbound_attempt).is_none();
+            let send = proxy_diagnostics::Phase::new(diagnostic_context, "send_proxy_route");
             let result = attempt_budget
                 .send(
                     routing::codex::RESPONSE_ARCHIVE_IDENTITY.scope(
@@ -2086,6 +2090,15 @@ fn dispatch_admitted_proxy_request<'a>(
                     active_route.wait_for_compaction,
                 )
                 .await;
+            send.finish(
+                if result.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                },
+                result.as_ref().ok().map(|r| r.response.status().as_u16()),
+                None,
+            );
             if result.is_ok() {
                 cancellation.response_headers_received();
             }
