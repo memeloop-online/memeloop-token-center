@@ -34,14 +34,20 @@ pub(super) async fn enqueue(
     insert_frozen(tx, request, created_at, legacy).await
 }
 
-pub(super) async fn enqueue_proxy(
+pub(super) struct ProxyDuty<'a> {
+    pub request: &'a NewRequest,
+    pub legacy: bool,
+    pub envelope: String,
+}
+
+pub(super) async fn enqueue_proxy<'a>(
     tx: &mut Transaction<'_, Any>,
-    request: &NewRequest,
+    request: &'a NewRequest,
     created_at: i64,
     upstream_model: Option<&str>,
     key: &AuthenticatedKey,
     legacy: bool,
-) -> Result<(), AppError> {
+) -> Result<Option<ProxyDuty<'a>>, AppError> {
     mark_legacy(tx, request, created_at, legacy).await?;
     let draft = frozen_draft(request, created_at);
     let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
@@ -95,7 +101,17 @@ pub(super) async fn enqueue_proxy(
             },"capture":"pending"}).to_string()
         }
     };
-    insert_envelope(tx, request, created_at, legacy, envelope).await
+    // Owned PostgreSQL admissions can carry this frozen duty into the
+    // private reservation INSERT. Never extend the prepaid lock interval.
+    if !key.policy.enforcement_mode.enforces_prepaid_limits() {
+        return Ok(Some(ProxyDuty {
+            request,
+            legacy,
+            envelope,
+        }));
+    }
+    insert_envelope(tx, request, created_at, legacy, envelope).await?;
+    Ok(None)
 }
 
 // Retirement is one-way. Only writers that can still create a legacy marker
@@ -142,7 +158,7 @@ async fn insert_frozen(
     insert_envelope(tx, request, created_at, legacy, envelope).await
 }
 
-async fn insert_envelope(
+pub(super) async fn insert_envelope(
     tx: &mut Transaction<'_, Any>,
     request: &NewRequest,
     created_at: i64,
