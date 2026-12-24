@@ -236,7 +236,10 @@ impl Database {
                     .bind(self.request_owner_now(&mut tx).await?)
                     .bind(claim.owner_token.to_string());
             }
-            let authority = lookup.fetch_optional(&mut *tx).await?.ok_or_else(conflict)?;
+            let authority = lookup
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(conflict)?;
             for (column, expected) in [
                 ("tenant_id", claim.tenant_id.to_string()),
                 ("key_id", claim.key_id.to_string()),
