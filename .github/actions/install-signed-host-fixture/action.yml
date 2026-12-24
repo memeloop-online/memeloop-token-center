@@ -59,7 +59,8 @@ runs:
              ! jq -e -Rs 'split("\n") | any(.[]; fromjson? |
                .mtc_plugin_install == 1 and .stage == "install" and
                (.category == "registry" or (.category == "signature" and
-                .cosign_operation == "verify" and .exit_code == 10 and .stderr_class == "unclassified")))' "$log" >/dev/null; then
+                .cosign_operation == "verify" and (.exit_code == 1 or .exit_code == 10) and
+                .stderr_class == "unclassified")))' "$log" >/dev/null; then
             exit "$status"
           fi
           echo "::warning::Retrying signed fixture installation once in ${attempt}s with the same digest and signature verification"
