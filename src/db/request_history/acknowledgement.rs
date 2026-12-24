@@ -97,33 +97,109 @@ pub(super) async fn record_receipts<'a>(
 // materialized input is also how both deletes share one delivery parameter.
 // A NULL legacy row needs proof from the actual immutable DELETE, not merely
 // a matching row visible at the beginning of the statement.
-const POSTGRES_ACK: &str = "
-WITH input AS MATERIALIZED (
-    SELECT $1::bigint AS revision, $2::text AS source, $3::text AS request_id,
-           $4::text AS tenant_id, $5::text AS key_id, $6::bigint AS created_at,
-           $7::text AS frozen,
-           (SELECT snapshot FROM request_history_export
-            WHERE revision=$1 AND source=$2 AND request_id=$3 AND tenant_id=$4
-              AND key_id=$5 AND created_at=$6 FOR UPDATE) AS previous
+const BINDS_PER_DELIVERY: usize = 7;
+
+fn postgres_ack(count: usize) -> String {
+    let values = (0..count)
+        .map(|i| {
+            let n = i * BINDS_PER_DELIVERY;
+            format!(
+                "({i},${}::bigint,${}::text,${}::text,${}::text,${}::text,${}::bigint,${}::text)",
+                n + 1,
+                n + 2,
+                n + 3,
+                n + 4,
+                n + 5,
+                n + 6,
+                n + 7
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "
+WITH batch(pos,revision,source,request_id,tenant_id,key_id,created_at,frozen) AS (VALUES {values}),
+input AS MATERIALIZED (
+    SELECT b.*, (SELECT e.snapshot FROM request_history_export e
+            WHERE (e.revision,e.source,e.request_id,e.tenant_id,e.key_id,e.created_at)
+                = (b.revision,b.source,b.request_id,b.tenant_id,b.key_id,b.created_at)
+            FOR UPDATE) AS previous
+    FROM batch b ORDER BY b.pos
 ), immutable AS (
     DELETE FROM request_history_immutable_outbox i USING input p
     WHERE (i.revision,i.source,i.request_id,i.tenant_id,i.key_id,i.created_at)
         = (p.revision,p.source,p.request_id,p.tenant_id,p.key_id,p.created_at)
-      AND i.delivery_snapshot=p.frozen RETURNING 1
+      AND i.delivery_snapshot=p.frozen RETURNING p.pos
 ), legacy AS (
     DELETE FROM request_history_export e USING input p
     WHERE (e.revision,e.source,e.request_id,e.tenant_id,e.key_id,e.created_at)
         = (p.revision,p.source,p.request_id,p.tenant_id,p.key_id,p.created_at)
-      AND (e.snapshot=p.frozen OR (e.snapshot IS NULL AND EXISTS (SELECT 1 FROM immutable)))
-    RETURNING 1
+      AND (e.snapshot=p.frozen OR (e.snapshot IS NULL AND EXISTS
+           (SELECT 1 FROM immutable i WHERE i.pos=p.pos)))
+    RETURNING p.pos
 )
-SELECT (SELECT count(*) FROM immutable) + (SELECT count(*) FROM legacy),
-       CASE WHEN previous <> frozen THEN previous END FROM input";
+SELECT CASE WHEN i.pos IS NOT NULL OR l.pos IS NOT NULL THEN 1 ELSE 0 END,
+       CASE WHEN previous <> frozen THEN previous END
+FROM input p LEFT JOIN immutable i USING(pos) LEFT JOIN legacy l USING(pos)
+ORDER BY p.pos"
+    )
+}
+
+pub(super) async fn remove_deliveries<'a>(
+    tx: &mut Transaction<'_, Any>,
+    mut snapshots: &[&'a HistorySnapshot],
+) -> Result<Vec<&'a HistorySnapshot>, HistoryError> {
+    let mut acknowledged = Vec::new();
+    if tx.as_mut().backend_name() != "PostgreSQL" {
+        for &snapshot in snapshots {
+            if remove_sqlite(tx, snapshot).await? {
+                acknowledged.push(snapshot);
+            }
+        }
+        return Ok(acknowledged);
+    }
+    while !snapshots.is_empty() {
+        // Never target a journal row twice in one statement. A later attempt
+        // must see the preceding delete, including any legacy compatibility fix.
+        let mut revisions = std::collections::HashSet::new();
+        let count = snapshots
+            .iter()
+            // Respect the worker batch size up to PostgreSQL's Bind field limit.
+            .take(usize::from(u16::MAX) / BINDS_PER_DELIVERY)
+            .take_while(|s| revisions.insert(s.revision))
+            .count();
+        let (batch, rest) = snapshots.split_at(count);
+        snapshots = rest;
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(postgres_ack(count)));
+        for snapshot in batch {
+            let id = &snapshot.identity;
+            query = query
+                .bind(snapshot.revision)
+                .bind(&id.source)
+                .bind(id.request_id.to_string())
+                .bind(id.tenant_id.to_string())
+                .bind(id.key_id.to_string())
+                .bind(id.created_at)
+                .bind(serde_json::to_string(snapshot)?);
+        }
+        let rows = query.fetch_all(&mut **tx).await?;
+        if rows.len() != count {
+            return Err(HistoryError::Invalid("history acknowledgement batch"));
+        }
+        for (&snapshot, row) in batch.iter().zip(rows) {
+            let removed = row.try_get::<i32, _>(0)? != 0;
+            if finish_delivery(tx, snapshot, removed, row.try_get(1)?).await? {
+                acknowledged.push(snapshot);
+            }
+        }
+    }
+    Ok(acknowledged)
+}
 
 const DELETE_LEGACY: &str = "DELETE FROM request_history_export WHERE revision=$1 AND source=$2
     AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND snapshot=$7";
 
-pub(super) async fn remove_delivery(
+async fn remove_sqlite(
     tx: &mut Transaction<'_, Any>,
     snapshot: &HistorySnapshot,
 ) -> Result<bool, HistoryError> {
@@ -138,15 +214,7 @@ pub(super) async fn remove_delivery(
             .bind(id.created_at)
     };
     let frozen = serde_json::to_string(snapshot)?;
-    let (mut acknowledged, previous): (bool, Option<String>) = if tx.as_mut().backend_name()
-        == "PostgreSQL"
-    {
-        let row = bind(POSTGRES_ACK)
-            .bind(&frozen)
-            .fetch_one(&mut **tx)
-            .await?;
-        (row.try_get::<i64, _>(0)? != 0, row.try_get(1)?)
-    } else {
+    let (acknowledged, previous) = {
         // SQLite cannot use a data-modifying CTE. The transaction's
         // writer lock covers both journals and the compatibility check.
         let immutable = bind("DELETE FROM request_history_immutable_outbox WHERE revision=$1 AND source=$2 AND request_id=$3 AND tenant_id=$4 AND key_id=$5 AND created_at=$6 AND delivery_snapshot=$7")
@@ -165,6 +233,15 @@ pub(super) async fn remove_delivery(
                 .flatten(),
         )
     };
+    finish_delivery(tx, snapshot, acknowledged, previous).await
+}
+
+async fn finish_delivery(
+    tx: &mut Transaction<'_, Any>,
+    snapshot: &HistorySnapshot,
+    mut acknowledged: bool,
+    previous: Option<String>,
+) -> Result<bool, HistoryError> {
     // A pre-upgrade snapshot may omit a newly defaulted field. Compare
     // decoded content, then delete only the exact observed legacy bytes.
     if let Some(previous) = previous {
@@ -172,7 +249,14 @@ pub(super) async fn remove_delivery(
         if crate::request_history::canonical_hash(&decoded)?
             == crate::request_history::canonical_hash(snapshot)?
         {
-            acknowledged |= bind(DELETE_LEGACY)
+            let id = &snapshot.identity;
+            acknowledged |= sqlx::query(DELETE_LEGACY)
+                .bind(snapshot.revision)
+                .bind(&id.source)
+                .bind(id.request_id.to_string())
+                .bind(id.tenant_id.to_string())
+                .bind(id.key_id.to_string())
+                .bind(id.created_at)
                 .bind(previous)
                 .execute(&mut **tx)
                 .await?
@@ -186,6 +270,13 @@ pub(super) async fn remove_delivery(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn remove_delivery(
+        tx: &mut Transaction<'_, Any>,
+        snapshot: &HistorySnapshot,
+    ) -> Result<bool, HistoryError> {
+        Ok(!remove_deliveries(tx, &[snapshot]).await?.is_empty())
+    }
 
     async fn acknowledge_once(db: &Database, snapshot: &HistorySnapshot) -> bool {
         let mut tx = db.pool.begin().await.unwrap();
@@ -273,7 +364,7 @@ mod tests {
             read_model: Value::Null,
         };
         let frozen = serde_json::to_string(&snapshot).unwrap();
-        assert_eq!(POSTGRES_ACK.matches("$7").count(), 1);
+        assert_eq!(postgres_ack(1).matches("$7").count(), 1);
         eprintln!(
             "ACK JSON bind bytes: legacy={} postgres={}",
             frozen.len() * 3,
@@ -307,7 +398,33 @@ mod tests {
         let mut stale = snapshot.clone();
         stale.revision -= 1;
         assert!(!remove_delivery(&mut tx, &stale).await.unwrap());
-        assert!(remove_delivery(&mut tx, &snapshot).await.unwrap());
+        // An adjacent NULL legacy row cannot borrow this delivery's proof.
+        let mut adjacent = stale.clone();
+        adjacent.identity.request_id = Uuid::now_v7();
+        sqlx::query(LEGACY)
+            .bind(adjacent.revision)
+            .bind(&id.source)
+            .bind(adjacent.identity.request_id.to_string())
+            .bind(id.tenant_id.to_string())
+            .bind(id.key_id.to_string())
+            .bind(id.created_at)
+            .bind(None::<String>)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let removed = remove_deliveries(&mut tx, &[&snapshot, &adjacent, &snapshot])
+            .await
+            .unwrap();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].revision, snapshot.revision);
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM request_history_export WHERE revision=$1 AND snapshot IS NULL",
+        )
+        .bind(adjacent.revision)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(remaining, 1);
         assert!(!remove_delivery(&mut tx, &snapshot).await.unwrap());
 
         record_receipts(&mut tx, [&snapshot, &stale]).await.unwrap();
