@@ -141,6 +141,18 @@ test('independent proxy save updates concurrency metadata without dropping the p
       assert.equal(await page.locator('.provider-detail-workspace').count(), 0, 'returning unmounts account details');
       assert.equal(await row.locator('[data-manage-account-trigger]').evaluate(button => button === document.activeElement), true);
     }
+    await page.evaluate(() => { window.deferNextFormProxyRead = true; });
+    const pendingDetail = await manageProviderAccount(page);
+    await page.waitForFunction(() => !window.deferNextFormProxyRead);
+    const back = pendingDetail.getByRole('button', { name: '返回账号列表', exact: true });
+    assert.equal(await back.isEnabled(), true, 'reading proxy policy must not block navigation');
+    await pendingDetail.getByRole('button', { name: '危险操作', exact: true }).click();
+    await pendingDetail.getByRole('button', { name: '删除', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click();
+    await back.click();
+    await page.evaluate(() => window.releaseFormProxyRead());
+    assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);
+    assert.equal(await row.locator('[data-manage-account-trigger]').evaluate(button => button === document.activeElement), true);
     await row.getByRole('button', { name: '管理账号', exact: true }).click();
     const detailProxy = page.locator('.provider-detail-workspace').getByLabel(/^固定出口\s*\*?$/);
     await detailProxy.focus();
