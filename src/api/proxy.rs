@@ -812,6 +812,7 @@ fn requested_service_tier(
 
 fn note_in_flight_stage(request: &BufferedRequest<'_>, stage: &'static str) {
     let db = request.state.routing_persistence_db.clone();
+    let created_at = request.request_created_at;
     let (request_id, tenant_id, key_id, reservation_id) = (
         request.request_id,
         request.tenant_id,
@@ -822,16 +823,23 @@ fn note_in_flight_stage(request: &BufferedRequest<'_>, stage: &'static str) {
         .state
         .routing_persistence
         .submit_observation(1024, async move {
-            db.record_proxy_in_flight_stage(request_id, tenant_id, key_id, reservation_id, stage)
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(
-                        %request_id,
-                        stage,
-                        error_category = error.diagnostic_category(),
-                        "in-flight request stage was not stored"
-                    );
-                })
+            db.record_proxy_in_flight_stage(
+                request_id,
+                tenant_id,
+                key_id,
+                reservation_id,
+                stage,
+                created_at,
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(
+                    %request_id,
+                    stage,
+                    error_category = error.diagnostic_category(),
+                    "in-flight request stage was not stored"
+                );
+            })
         });
 }
 
@@ -1645,6 +1653,7 @@ async fn route_parsed_request(
         return Err(AppError::internal("initial_proxy_owner_missing"));
     };
     super::early_request::mark_admitted();
+    let request_created_at = Some(initial_owner.2);
     cancellation.arm(
         state.db.clone(),
         state.pending_terminals.clone(),
@@ -1682,6 +1691,7 @@ async fn route_parsed_request(
     );
     drop(body);
     let buffered_request = BufferedRequest {
+        request_created_at,
         archive_write_scope: Some(crate::archive::TrustedArchiveWriteScope::from(&key)),
         session_preference: conversation.as_ref().and_then(|conversation| {
             Some(session_preferences::identity(
@@ -3242,6 +3252,7 @@ async fn prepare_terminal_conversation(
 }
 
 struct BufferedRequest<'a> {
+    request_created_at: Option<i64>,
     archive_write_scope: Option<crate::archive::TrustedArchiveWriteScope>,
     session_preference: Option<[u8; 32]>,
     state: &'a AppState,

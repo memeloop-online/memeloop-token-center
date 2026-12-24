@@ -118,6 +118,7 @@ async fn native_kimi_buffered_usage_with_route(output_tokens: i64, route: Option
         .await
         .unwrap();
     let mut request = BufferedRequest {
+        request_created_at: None,
         archive_write_scope: route
             .filter(|(_, present)| *present)
             .map(|_| crate::archive::TrustedArchiveWriteScope::from(&key)),

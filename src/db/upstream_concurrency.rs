@@ -181,6 +181,7 @@ mod tests {
                 key.key_id,
                 reservation.id,
                 "upstream_response_body",
+                None,
             )
             .await
             .unwrap();
