@@ -1350,7 +1350,8 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
     let manifest = json!({
         "id":"client-fixture","version":"1.0.0","wit_version":"0.2.0","wasm":null,
         "contributions":{"client_compaction":{
-            "protocol":"responses_v2","summary_instruction":"Summarize the conversation."
+            "protocol":"responses_v2","summary_instruction":"Summarize the conversation.",
+            "developer_as_system_models":["compat"]
         }}
     });
     std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
@@ -1392,6 +1393,17 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
         snapshot.providers.client_summary_instruction(),
         Some("Summarize the conversation.")
     );
+    for (selected, model, expected) in [
+        (Some("client-fixture"), "compat", true),
+        (Some("client-fixture"), "gpt-native", false),
+        (Some("other"), "compat", false),
+        (None, "compat", false),
+    ] {
+        assert_eq!(
+            snapshot.providers.developer_as_system(selected, model),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

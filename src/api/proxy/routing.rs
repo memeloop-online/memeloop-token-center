@@ -219,6 +219,20 @@ pub(super) fn plan_proxy_route(
         state.providers.client_summary_instruction(),
         &mut forwarded_json,
     )?;
+    if http_json
+        && responses_protocol
+        && responses_chat.is_none()
+        && !responses_via_anthropic
+        && state.providers.developer_as_system(
+            route
+                .config
+                .get("responses_summary_plugin")
+                .and_then(Value::as_str),
+            &route.upstream_model,
+        )
+    {
+        adapt_developer_messages(&mut forwarded_json);
+    }
     let compact_v2_bridge = compact != CompactBridge::Off;
     let wrap_compact_as_sse =
         compact_v2_bridge && request_json.get("stream").and_then(Value::as_bool) == Some(true);
@@ -414,6 +428,25 @@ enum CompactBridge {
     Off,
     Dedicated,
     Summary,
+}
+
+fn adapt_developer_messages(request: &mut Arc<Value>) {
+    let developer = |item: &Value| {
+        item["role"] == "developer" && item.get("type").is_none_or(|kind| kind == "message")
+    };
+    let Some(first) = request["input"]
+        .as_array()
+        .and_then(|items| items.iter().position(developer))
+    else {
+        return;
+    };
+    if let Some(items) = Arc::make_mut(request)["input"].as_array_mut() {
+        for item in &mut items[first..] {
+            if developer(item) {
+                item["role"] = Value::from("system");
+            }
+        }
+    }
 }
 
 fn prepare_compact_bridge(
@@ -980,6 +1013,28 @@ mod compact_bridge_tests {
                 assert_eq!(*forwarded, original, "{driver}: unchanged request body");
             }
         }
+    }
+
+    #[test]
+    fn developer_adaptation_changes_only_message_roles_in_place() {
+        let original = Arc::new(json!({"input":[
+            {"role":"developer","content":"first"},
+            {"role":"user","content":"question"},
+            {"type":"function_call","call_id":"c","arguments":"{}"},
+            {"type":"function_call_output","call_id":"c","output":"result"},
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"next"}]},
+            {"type":"other","role":"developer"}
+        ]}));
+        let mut forwarded = original.clone();
+        adapt_developer_messages(&mut forwarded);
+        let mut expected = (*original).clone();
+        for index in [0, 4] {
+            expected["input"][index]["role"] = json!("system");
+        }
+        assert_eq!(*forwarded, expected);
+        let shared = forwarded.clone();
+        adapt_developer_messages(&mut forwarded);
+        assert!(Arc::ptr_eq(&shared, &forwarded));
     }
 
     #[test]
