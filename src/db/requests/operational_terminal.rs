@@ -202,23 +202,44 @@ impl Database {
             if owned.is_none() {
                 return Err(conflict());
             }
+            // Take a fresh snapshot after waiting for the owner lock: a competing
+            // writer may have committed this receipt while we were waiting.
+            let pending = if self.can_drain_deferred_terminal_events() {
+                "o.finished_event_pending"
+            } else {
+                "CAST(NULL AS BIGINT)"
+            };
+            let expiry = if require_expired {
+                "AND q.completed_at IS NULL AND q.proxy_owner_expires_at <= $5
+                 AND q.proxy_owner_token = $6 AND o.request_id IS NULL"
+            } else {
+                ""
+            };
+            let mut lookup = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,
+                        p.fence,p.contract_digest,p.contract_json,p.state,
+                        q.protocol,q.model,o.receipt_id,o.operational_digest,o.status_code,
+                        o.error_code,o.stage,{pending} AS finished_event_pending
+                 FROM request_records q
+                 JOIN pending_proxy_settlements p ON p.request_id=q.id
+                 LEFT JOIN proxy_operational_terminals o ON o.request_id=q.id
+                 WHERE q.id=$1 AND q.created_at={created_at} AND q.tenant_id=$2
+                   AND q.key_id=$3 AND q.reservation_id=$4 {expiry}"
+            )))
+            .persistent(false)
+            .bind(claim.request_id.to_string())
+            .bind(claim.tenant_id.to_string())
+            .bind(claim.key_id.to_string())
+            .bind(claim.reservation_id.to_string());
             if require_expired {
-                let now = self.request_owner_now(&mut tx).await?;
-                let eligible = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.created_at = {created_at} AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.proxy_owner_token = $7 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")))
-                .persistent(false)
-                .bind(claim.request_id.to_string()).bind(created_at).bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string()).bind(now).bind(claim.owner_token.to_string())
-                .fetch_optional(&mut *tx).await?;
-                if eligible.is_none() {
-                    return Err(conflict());
-                }
+                lookup = lookup
+                    .bind(self.request_owner_now(&mut tx).await?)
+                    .bind(claim.owner_token.to_string());
             }
-            let authority = sqlx::query(
-            "SELECT tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state FROM pending_proxy_settlements WHERE request_id = $1",
-        )
-        .bind(claim.request_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(conflict)?;
+            let authority = lookup
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(conflict)?;
             for (column, expected) in [
                 ("tenant_id", claim.tenant_id.to_string()),
                 ("key_id", claim.key_id.to_string()),
@@ -258,18 +279,9 @@ impl Database {
             {
                 return Err(conflict());
             }
-            let existing = sqlx::query(if self.can_drain_deferred_terminal_events() {
-                "SELECT receipt_id, operational_digest, status_code, error_code, stage, finished_event_pending FROM proxy_operational_terminals WHERE request_id = $1"
-            } else {
-                "SELECT receipt_id, operational_digest, status_code, error_code, stage, CAST(NULL AS BIGINT) AS finished_event_pending FROM proxy_operational_terminals WHERE request_id = $1"
-            })
-        .bind(claim.request_id.to_string())
-        .fetch_optional(&mut *tx)
-        .await?;
-            if let Some(row) = existing.as_ref()
-                && row.try_get::<String, _>("receipt_id")? == receipt_id.to_string()
-            {
-                if row.try_get::<String, _>("operational_digest")? != operational_digest {
+            let existing = authority.try_get::<Option<String>, _>("receipt_id")?;
+            if existing.as_ref() == Some(&receipt_id.to_string()) {
+                if authority.try_get::<String, _>("operational_digest")? != operational_digest {
                     return Err(conflict());
                 }
                 super::terminal_stats_write::enqueue_unknown_terminal_stats_write_in_transaction(
@@ -291,7 +303,8 @@ impl Database {
                         ids.map(|pair| pair.1.to_string()),
                     ),
                 };
-                if let Some(row) = existing {
+                if let Some(previous_receipt) = existing {
+                    let row = &authority;
                     // Expiry closes a connection, not the financial claim. Only
                     // the subsequently applied receipt can supersede that marker.
                     if require_expired
@@ -330,7 +343,7 @@ impl Database {
                 .bind(&terminal.stage).bind(terminal.completed_at).bind(terminal.duration_ms)
                 .bind(terminal.first_output_ms).bind(terminal.generation_duration_ms)
                 .bind(&terminal.response_object).bind(&ids.0).bind(&ids.1).bind(unix_millis())
-                .bind(claim.request_id.to_string()).bind(created_at).bind(row.try_get::<String, _>("receipt_id")?)
+                .bind(claim.request_id.to_string()).bind(created_at).bind(previous_receipt)
                 .execute(&mut *tx).await?;
                     if updated.rows_affected() != 1 {
                         return Err(conflict());
@@ -391,36 +404,34 @@ impl Database {
             Some(created_at),
         )
         .await?;
-                    let draft_cursor = crate::db::RequestEventCursor {
-                        event_id: Uuid::nil().to_string(),
-                        event_at: terminal.completed_at,
-                    };
                     let pending_started = super::lifecycle::prepare_pending_started_in_transaction(
                         &mut tx,
                         &claim.request_id.to_string(),
                         !self.legacy163_mode()?,
                     )
                     .await?;
-                    let draft_row = sqlx::query(sqlx::AssertSqlSafe(format!(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('finished' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST($3 AS BIGINT) AS status_code, CAST($4 AS BIGINT) AS duration_ms, CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(0 AS BIGINT) AS cost_micros, CAST($5 AS TEXT) AS error_code FROM request_records WHERE id = $6 AND created_at = $7 AND created_at = {created_at} AND tenant_id = $8 AND key_id = $9"#)))
-                .persistent(false)
-                .bind(&draft_cursor.event_id).bind(draft_cursor.event_at).bind(terminal.status_code)
-                .bind(terminal.duration_ms).bind(&terminal.error_code)
-                .bind(claim.request_id.to_string()).bind(created_at)
-                .bind(claim.tenant_id.to_string()).bind(claim.key_id.to_string())
-                .fetch_optional(&mut *tx).await?;
-                    let prepared = match draft_row.as_ref() {
-                        Some(row) => Some(
-                            crate::db::history_immutable_outbox::EventDraft::from_row(row)?
-                                .prepare(&mut tx)
-                                .await?,
-                        ),
-                        None => None,
-                    };
+                    let finished = crate::db::history_immutable_outbox::EventDraft {
+                        event_id: Uuid::nil().to_string(),
+                        tenant_id: claim.tenant_id.to_string(),
+                        key_id: claim.key_id.to_string(),
+                        request_id: claim.request_id.to_string(),
+                        event_at: terminal.completed_at,
+                        event_kind: "finished".into(),
+                        protocol: authority.try_get("protocol")?,
+                        model: authority.try_get("model")?,
+                        status_code: Some(terminal.status_code),
+                        duration_ms: Some(terminal.duration_ms),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cost_micros: 0,
+                        error_code: terminal.error_code.clone(),
+                    }
+                    .prepare(&mut tx)
+                    .await?;
                     if self
                         .defer_terminal_events_for_request(&mut tx, &claim.request_id.to_string())
                         .await?
                     {
-                        let finished = prepared.ok_or_else(conflict)?;
                         let envelope =
                             crate::db::history_immutable_outbox::FrozenOperationalEvents::freeze(
                                 &mut tx,
@@ -451,7 +462,7 @@ impl Database {
                         crate::db::history_immutable_outbox::PreparedEventCapture::publish_pair(
                             &mut tx,
                             pending_started,
-                            prepared,
+                            Some(finished),
                             terminal.completed_at,
                             terminal.completed_at,
                         )

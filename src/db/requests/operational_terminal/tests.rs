@@ -1060,6 +1060,35 @@ async fn mixed_operational_cost_contract(fixture: Fixture) {
 }
 
 #[tokio::test]
+async fn sqlite_operational_replay_publishes_one_finished_event_with_locked_request_fields() {
+    let f = Fixture::sqlite().await;
+    let terminal = f.operational(502);
+    let receipt = Uuid::now_v7();
+    let ack = f.record(receipt, &terminal).await.unwrap();
+    assert_eq!(f.record(receipt, &terminal).await.unwrap(), ack);
+
+    let events = sqlx::query_as::<_, (String, String, i64, i64, Option<String>)>(
+        "SELECT protocol,model,status_code,duration_ms,error_code
+         FROM request_events WHERE request_id=$1 AND event_kind='finished'",
+    )
+    .bind(f.claim.request_id.to_string())
+    .fetch_all(&f.database.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        vec![(
+            "openai".to_owned(),
+            "operational-model".to_owned(),
+            terminal.status_code,
+            terminal.duration_ms,
+            terminal.error_code,
+        )]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn operational_failure_is_visible_without_settling_unknown_usage_or_releasing_hold() {
     for status in [499, 502] {
         let Some(f) = Fixture::postgres().await else {
