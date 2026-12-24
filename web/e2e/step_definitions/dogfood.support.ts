@@ -91,6 +91,23 @@ export async function assertOperatorTenantScope(
   return pickerExpectation === 'visible' ? tenantPicker : undefined;
 }
 
+export async function enterPortalOverview(page: Page) {
+  const origin = new URL(page.url()).origin;
+  // Login validates the key once; the overview then reads a fresh balance.
+  let keyReads = 0;
+  const reads = ['/self/v1/key', '/self/v1/key/limits', '/self/v1/stats', '/self/v1/requests'].map(async path => {
+    const response = await page.waitForResponse(response => {
+      const url = new URL(response.url());
+      if (response.request().method() !== 'GET' || url.origin !== origin || url.pathname !== path) return false;
+      return path !== '/self/v1/key' || ++keyReads === 2;
+    });
+    assert.equal(response.status(), 200, path);
+    assert.equal(await response.finished(), null, path);
+  });
+  await Promise.all([...reads, page.getByRole('button', { name: '进入', exact: true }).click()]);
+  await assertVisible(page.locator('.self-overview .self-limit-snapshot'));
+}
+
 export function clientCredentialInput(scope: Page | Locator): Locator {
   return scope.getByLabel(/^(客户端凭据|Client credential)$/, { exact: true });
 }
