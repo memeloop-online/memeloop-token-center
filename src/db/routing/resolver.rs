@@ -95,16 +95,9 @@ impl Database {
             expected_transport_revision,
             expected_credential_generation,
         );
-        // A caller arriving during SQL must see a fresh revocation check.
-        // Register that cohort before wakeup so a fast checkout cannot split it.
-        let (row, checkout) = match self
-            .queue_generation_with(&self.pool.dispatch_reads, key, true, checkout)
-            .await?
-        {
-            Read::Shared(row) => (row, None),
-            Read::Query(mut connection, sender) => {
-                connection.query_phase(false);
-                let row = sqlx::query(
+        let refresh = async |mut connection: crate::db::request_connection::RequestConnection| {
+            connection.query_phase(false);
+            let row = sqlx::query(
                     "SELECT account.updated_at AS transport_revision,
                             account.credential_generation, account.driver,
                             account.config_json, credential.credential_ciphertext, credential.expires_at
@@ -125,11 +118,25 @@ impl Database {
                 .fetch_optional(&mut *connection)
                 .await?
                 .map(std::sync::Arc::new);
-                let checkout = self.completed_read(connection);
-                // Only the encrypted row crosses requests. The reader retains
-                // the checkout and every caller uses its own key material.
-                let _ = sender.send(row.clone());
-                (row, Some(checkout))
+            Ok::<_, sqlx::Error>((row, Some(self.completed_read(connection))))
+        };
+        // A committed billing socket can revalidate immediately and continue
+        // to the claim. Joining another reader would surrender that socket
+        // and queue the entire cohort behind new billing transactions.
+        let (row, checkout) = if let Some(connection) = self.take_admission_connection(checkout) {
+            refresh(*connection).await?
+        } else {
+            match self
+                .queue_generation(&self.pool.dispatch_reads, key, true)
+                .await?
+            {
+                Read::Shared(row) => (row, None),
+                Read::Query(connection, sender) => {
+                    let result = refresh(connection).await?;
+                    // Only the encrypted row crosses requests.
+                    let _ = sender.send(result.0.clone());
+                    result
+                }
             }
         };
         let Some(row) = row else {
