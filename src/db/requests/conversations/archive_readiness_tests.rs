@@ -1742,9 +1742,15 @@ async fn archive_pool_exhaustion_contract(url: String) {
     .await
     .unwrap();
     assert_eq!(retained, 1);
-    for connection in held_aux {
-        connection.finish();
+    // The handoff uses try_acquire. Dropping a checkout only schedules its
+    // return; the worker timeout is not a barrier for those return tasks.
+    for mut connection in held_aux {
+        connection.return_to_pool().await;
     }
+    assert!(
+        auxiliary.pool.num_idle() > 0,
+        "handoff needs an idle auxiliary slot"
+    );
     let start = unix_millis();
     let error = tokio::time::timeout(Duration::from_secs(5), async {
         let (_, result) = tokio::join!(gate.wait(), attempt);
