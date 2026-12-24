@@ -49,13 +49,23 @@ pub(super) async fn enqueue_proxy(
     let preparation = async {
         // Freeze the authenticated alias and principal, not a later owner
         // of the same key. If even this read fails, keep identity unknown.
-        sqlx::query("LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT")
-            .execute(&mut *savepoint).await?;
-        let (tenant_external_id, principal_external_id): (String, String) = sqlx::query_as(
-            "SELECT t.external_id,p.external_id FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id=$2 WHERE t.id=$1"
-        ).bind(key.tenant_id.to_string()).bind(key.principal_id.to_string()).fetch_one(&mut *savepoint).await?;
+        // One exchange inside the savepoint. Only typed UUIDs enter the script.
+        let identity = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT;
+             SELECT t.external_id AS tenant_external_id, p.external_id AS principal_external_id
+             FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id='{}'
+             WHERE t.id='{}'",
+            key.principal_id, key.tenant_id,
+        )))
+        .fetch_all(&mut *savepoint)
+        .await?
+        .pop()
+        .ok_or(sqlx::Error::RowNotFound)?;
         credential = Some(crate::model::RequestCredentialIdentityView {
-            tenant_external_id, principal_external_id, key_id: key.key_id, key_alias: key.alias.clone(),
+            tenant_external_id: identity.try_get("tenant_external_id")?,
+            principal_external_id: identity.try_get("principal_external_id")?,
+            key_id: key.key_id,
+            key_alias: key.alias.clone(),
         });
         draft.clone().prepare_proxy_start(
             &mut savepoint,
