@@ -1321,13 +1321,6 @@ jobs:
           const document = parse(readFileSync('openapi/openapi.yaml', 'utf8'), { uniqueKeys: true });
           writeFileSync(join(process.env.OUTPUT_DIR, 'memeloop-token-center-openapi.json'), JSON.stringify(document, null, 2) + '\n');
           NODE
-      - name: Retain the generated OpenAPI JSON
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: openapi-json-${{ github.sha }}
-          path: ${{ steps.scratch.outputs.path }}/memeloop-token-center-openapi.json
-          if-no-files-found: error
-          retention-days: 14
       - name: Compare Axum source routes, role boundaries, and OpenAPI
         env:
           TMPDIR: ${{ steps.scratch.outputs.path }}
@@ -1335,7 +1328,16 @@ jobs:
           node --test tests/ops/test-openapi-contract.ts
           node tests/ops/check-openapi-contract.ts \
             --output "$TMPDIR/memeloop-token-center-route-contract.json"
+      - name: Retain the generated OpenAPI JSON
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: openapi-json-${{ github.sha }}
+          path: ${{ steps.scratch.outputs.path }}/memeloop-token-center-openapi.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Retain the resolved route contract
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: route-contract-${{ github.sha }}
