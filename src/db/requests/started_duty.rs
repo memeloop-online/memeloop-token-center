@@ -67,15 +67,18 @@ pub(super) async fn enqueue_proxy(
             key_id: key.key_id,
             key_alias: key.alias.clone(),
         });
-        draft.clone().prepare_proxy_start(
-            &mut savepoint,
-            request.upstream_account_id,
-            request.model_route_id,
-            upstream_model,
-            credential.clone(),
-        )
-        .await
-    }.await;
+        draft
+            .clone()
+            .prepare_proxy_start(
+                &mut savepoint,
+                request.upstream_account_id,
+                request.model_route_id,
+                upstream_model,
+                credential.clone(),
+            )
+            .await
+    }
+    .await;
     let envelope = match preparation {
         Ok(prepared) => {
             savepoint.commit().await?;
