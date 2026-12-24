@@ -259,6 +259,7 @@ impl Database {
             follower: None,
         };
         if let Some(mut previous) = previous {
+            drop(checkout.take());
             while previous.changed().await.is_ok() {}
         }
         let connection = match self.take_admission_connection(checkout) {
@@ -305,10 +306,20 @@ mod tests {
         else {
             panic!("first reader lost ownership");
         };
+        // The next reader owns a generation but must wait for this sender.
+        let checkout = db.completed_read(connection);
+        let mut next = Box::pin(db.queue_generation_with(&reads, 1, true, Some(checkout)));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let available = tokio::time::timeout(std::time::Duration::from_secs(2), db.pool.acquire())
+            .await
+            .expect("the next generation held a checkout while waiting")
+            .unwrap();
+        available.finish();
+        drop(next);
         sender.send(true).unwrap();
         drop(sender);
         assert!(matches!(follower.await.unwrap(), Read::Shared(true)));
-        connection.finish();
+        assert!(reads.lock().unwrap().is_empty());
         db.close().await;
     }
 
