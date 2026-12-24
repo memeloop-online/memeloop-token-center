@@ -211,7 +211,11 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
   const [preferredMethod, setMethod] = useState<'direct' | 'authorization'>('direct');
   const directProviders = providers.filter(supportsDirectConnection);
   const hasLogin = providers.some(provider => provider.oauth_adapter);
-  const method = !hasLogin ? 'direct' : directProviders.length === 0 ? 'authorization' : preferredMethod;
+  const hasDirect = directProviders.length > 0;
+  const canChooseMethod = hasLogin && hasDirect;
+  const addHint = canChooseMethod ? t('providers.addHint')
+    : hasLogin ? t('providers.addLoginHint') : hasDirect ? t('providers.addDirectHint') : '';
+  const method = canChooseMethod ? preferredMethod : hasLogin ? 'authorization' : 'direct';
   const workspaceAccountId = workspace && workspace.kind !== 'create' ? workspace.account.id : undefined;
   useEffect(() => { onReadFeedbackOwnerChange(false); }, [providerScopeKey, workspace?.kind, workspaceAccountId, method, onReadFeedbackOwnerChange]);
   const [driver, setDriver] = useState('');
@@ -708,7 +712,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       void onChanged(true).catch(reason => { if (!(reason instanceof AccountListRefreshError) && providerMounted.current && providerScope.current === renderScope && workspaceGeneration.current === returnedGeneration) setMessage(upstreamRotationCopy(locale).reloadFailed); });
     }} /> : <CreateJourney className={editing ? 'provider-edit-workspace' : reauthorizing ? 'provider-reauthorization-workspace' : ''}
       title={editing ? t('providers.editFor', { name: editing.name }) : reauthorizing ? t('providers.reauthorizeFor', { name: reauthorizing.name }) : t('providers.add')}
-      description={editing ? connectionCopy.editHint : reauthorizing ? authorizationJourneyCopy(locale, reauthorizing.driver).purpose : t('providers.addHint')}
+      description={editing ? connectionCopy.editHint : reauthorizing ? authorizationJourneyCopy(locale, reauthorizing.driver).purpose : addHint}
       closePlacement="start" closeLabel={editing || reauthorizing ? undefined : t('providerDirectory.close')}
       open={providerWorkspaceActive} busy={Boolean(busy) || proxyEditorOpen} showTrigger={!detailAccount} onOpenChange={(open) => { if (proxyEditorOpen) return; if (!open && reauthorizing) { returnFromReauthorization(); return; } if (!open && editing) { void leaveProviderSettings(() => { returnToAccount(editing, 'inline-edit'); }); return; } if (open) { returnFocus.current = undefined; navigateWorkspace({ kind: 'create' }); } else returnToAccountList(); }}>
       {editing && message && <div className="notice success" role="status">{message}</div>}
@@ -717,7 +721,7 @@ function UpstreamProviders({ renderResetSettings, token, tenant, writeTenant = t
       <AuthorizationConnection key={`${token}\0${writeTenant}\0reauthorize-${reauthorizing.id}`} token={token} tenant={writeTenant} providers={providers} existing={reauthorizing} onEditName={() => { if (!ownsWorkspace() || !canManage(reauthorizing) || busy || proxyEditorOpen) return; setProviderEditDraft(undefined); setError(''); setMessage(''); navigateWorkspace({ kind: 'settings', account: reauthorizing }); }} onConnectionChanged={onChanged} onAccountSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'reauthorization' && current.account.id === updated.id ? { ...current, account: updated } : current); }} onEditingChange={updateProxyEditing} onChanged={async updated => { if (!ownsWorkspace()) return; await reloadAccounts(Boolean(updated), true); if (!ownsWorkspace()) return; returnFromReauthorization(updated); setProviderEditDraft(undefined); setMessage(authorizationJourneyCopy(locale).saved); }} />
       <Button appearance="secondary" type="button" disabled={Boolean(busy) || proxyEditorOpen} onClick={() => returnFromReauthorization()}>{authorizationJourneyCopy(locale).back}</Button>
     </> : <>
-      {hasLogin && directProviders.length > 0 && <div className="segmented" role="group" aria-label={t('providers.method')}>
+      {canChooseMethod && <div className="segmented" role="group" aria-label={t('providers.method')}>
         <Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'direct'} className={method === 'direct' ? 'active' : ''} onClick={() => setMethod('direct')}>{t('providers.direct')}</Button>
         <Button appearance="secondary" type="button" disabled={Boolean(busy) || providerAuthorizationLocked} aria-pressed={method === 'authorization'} className={method === 'authorization' ? 'active' : ''} onClick={() => setMethod('authorization')}>{t('providers.oauth')}</Button>
       </div>}
