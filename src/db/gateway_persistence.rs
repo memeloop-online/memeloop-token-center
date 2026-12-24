@@ -216,7 +216,7 @@ impl Database {
         source: &Arc<crate::gateway_body::request_spool::RequestSpool>,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
-        checkout: Option<super::AdmissionConnection>,
+        owner: super::AdmissionOwner<'_>,
     ) -> Result<StartedProxyRequest, AppError> {
         let request_id = input.request_id;
         let tenant_id = input.key.tenant_id;
@@ -226,13 +226,19 @@ impl Database {
         {
             return Err(AppError::internal("gateway_request_source_identity"));
         }
+        #[cfg(test)]
+        let capture_before_dispatch = TEST_CAPTURE_BEFORE_DISPATCH
+            .try_with(|persistence| Arc::ptr_eq(persistence, &self.gateway_persistence))
+            .unwrap_or(false);
+        #[cfg(test)]
+        let owner = match owner {
+            super::AdmissionOwner::Dispatch(slot) if capture_before_dispatch => {
+                super::AdmissionOwner::Initialize(slot.take())
+            }
+            owner => owner,
+        };
         let started = self
-            .start_proxy_forwarding_admission(
-                input,
-                upstream_model,
-                output_token_limit,
-                super::AdmissionOwner::Initialize(checkout),
-            )
+            .start_proxy_forwarding_admission(input, upstream_model, output_token_limit, owner)
             .await?;
         self.gateway_persistence
             .accepted
@@ -244,10 +250,7 @@ impl Database {
         };
         source.retain_for_archive(self.clone(), identity);
         #[cfg(test)]
-        if TEST_CAPTURE_BEFORE_DISPATCH
-            .try_with(|persistence| Arc::ptr_eq(persistence, &self.gateway_persistence))
-            .unwrap_or(false)
-        {
+        if capture_before_dispatch {
             let success = source.upload_outcome().await;
             self.complete_request_source(
                 identity,

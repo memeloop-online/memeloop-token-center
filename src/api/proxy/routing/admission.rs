@@ -5,6 +5,7 @@ use crate::{
 };
 
 pub(in crate::api::proxy) struct NextSendableProxyRouteInput<'a> {
+    pub(in crate::api::proxy) billing_checkout: Option<crate::db::AdmissionConnection>,
     pub(in crate::api::proxy) request: ProxyRequestContext<'a>,
     pub(in crate::api::proxy) price: &'a ModelPrice,
     pub(in crate::api::proxy) reservation: &'a mut UsageReservation,

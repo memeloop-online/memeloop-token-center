@@ -174,6 +174,17 @@ impl Database {
         key: K,
         reserve_next: bool,
     ) -> Result<Read<K, V>, sqlx::Error> {
+        self.queue_generation_with(reads, key, reserve_next, None)
+            .await
+    }
+
+    pub(super) async fn queue_generation_with<K: Eq + Hash + Clone, V: Clone>(
+        &self,
+        reads: &Reads<K, V>,
+        key: K,
+        reserve_next: bool,
+        mut checkout: Option<super::AdmissionConnection>,
+    ) -> Result<Read<K, V>, sqlx::Error> {
         let (sender, previous) = 'elect: loop {
             let (mut receiver, accepting) = {
                 let mut queue = reads.lock().unwrap();
@@ -209,6 +220,8 @@ impl Database {
                     }
                 }
             };
+            // A follower must never pin a socket while the leader queues.
+            drop(checkout.take());
             if accepting {
                 let mut waiter = Pending {
                     reads,
@@ -246,9 +259,13 @@ impl Database {
             follower: None,
         };
         if let Some(mut previous) = previous {
+            drop(checkout.take());
             while previous.changed().await.is_ok() {}
         }
-        let connection = Box::pin(self.acquire_request_connection("executor_acquire")).await?;
+        let connection = match self.take_admission_connection(checkout) {
+            Some(connection) => *connection,
+            None => Box::pin(self.acquire_request_connection("executor_acquire")).await?,
+        };
         reads
             .lock()
             .unwrap()
@@ -269,6 +286,42 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dispatch_follower_returns_the_only_checkout_before_waiting() {
+        let db = Database::connect_with_max("sqlite::memory:", 1)
+            .await
+            .unwrap();
+        let checkout = db.completed_read(db.pool.acquire().await.unwrap());
+        let reads: Reads<u8, bool> = Reads::default();
+        let mut owner = Box::pin(db.queue_generation(&reads, 1, true));
+        assert!(futures_util::poll!(&mut owner).is_pending());
+        let mut follower = Box::pin(db.queue_generation_with(&reads, 1, true, Some(checkout)));
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        let Read::Query(connection, sender) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), owner)
+                .await
+                .expect("a follower must not starve the elected reader")
+                .unwrap()
+        else {
+            panic!("first reader lost ownership");
+        };
+        // The next reader owns a generation but must wait for this sender.
+        let checkout = db.completed_read(connection);
+        let mut next = Box::pin(db.queue_generation_with(&reads, 1, true, Some(checkout)));
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let available = tokio::time::timeout(std::time::Duration::from_secs(2), db.pool.acquire())
+            .await
+            .expect("the next generation held a checkout while waiting")
+            .unwrap();
+        available.finish();
+        drop(next);
+        sender.send(true).unwrap();
+        drop(sender);
+        assert!(matches!(follower.await.unwrap(), Read::Shared(true)));
+        assert!(reads.lock().unwrap().is_empty());
+        db.close().await;
+    }
 
     #[tokio::test]
     async fn last_cancelled_price_subscriber_cleans_up_unclaimed_checkout() {

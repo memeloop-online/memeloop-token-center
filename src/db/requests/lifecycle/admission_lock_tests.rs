@@ -703,7 +703,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let diagnostics = fixture.database.pool.diagnostics();
     let returned = diagnostics.return_requested.load(Ordering::Relaxed);
     let transfers = diagnostics.transaction_transfers.load(Ordering::Relaxed);
-    let (price, checkout) = fixture
+    let (price, mut checkout) = fixture
         .database
         .model_price_for_admission("admission-model", "USD", true)
         .await
@@ -735,11 +735,12 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
             input(),
             Some("primary"),
             None,
-            AdmissionOwner::Initialize(checkout),
+            AdmissionOwner::Dispatch(&mut checkout),
         )
         .await
         .unwrap();
-    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
+    assert!(checkout.is_some());
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     assert_eq!(
         diagnostics.return_requested.load(Ordering::Relaxed),
         returned
@@ -748,6 +749,28 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         diagnostics.transaction_transfers.load(Ordering::Relaxed),
         transfers + 1
     );
+    // Saturate the rest of the pool. A fresh read must still reject the
+    // nonexistent account without returning to the checkout queue.
+    let db = &fixture.database;
+    let mut held = Vec::new();
+    for _ in 1..db.pool.options().get_max_connections() {
+        held.push(db.pool.acquire().await.unwrap());
+    }
+    let snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        db.reload_dispatch_snapshot_with(assignment.0, 1, 1, b"test", checkout),
+    )
+    .await
+    .expect("dispatch must use the committed checkout")
+    .unwrap();
+    assert!(snapshot.is_none());
+    assert_eq!(
+        diagnostics.return_requested.load(Ordering::Relaxed),
+        returned + 1
+    );
+    for connection in held {
+        connection.finish();
+    }
     let (owner, _, request_created_at) = started.initial_owner.unwrap();
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);
@@ -868,6 +891,46 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     .execute(&fixture.contender.pool)
     .await
     .unwrap();
+    // A command tag is not a commit acknowledgement. Fail at the deferred
+    // boundary and require both the stage and the new fence to roll back.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_dispatch_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'dispatch commit rejected'; END $$;
+         CREATE CONSTRAINT TRIGGER reject_dispatch_commit AFTER INSERT ON pending_proxy_settlements
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_dispatch_commit();",
+    )
+    .execute(&fixture.contender.pool)
+    .await
+    .unwrap();
+    let dispatch_pool = fixture.contender.pool.diagnostics();
+    let transfers = dispatch_pool.transaction_transfers.load(Ordering::Relaxed);
+    assert!(
+        fixture
+            .contender
+            .claim_dispatch(
+                &owner,
+                10,
+                20,
+                None,
+                Some(request_created_at),
+                None,
+                Some(first()),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(dispatch_stage().await, initial_stage);
+    let claims: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_proxy_settlements WHERE request_id=$1")
+            .bind(request_id.to_string())
+            .fetch_one(&fixture.contender.pool)
+            .await
+            .unwrap();
+    assert_eq!(claims, 0);
+    sqlx::query("DROP TRIGGER reject_dispatch_commit ON pending_proxy_settlements")
+        .execute(&fixture.contender.pool)
+        .await
+        .unwrap();
     // A reservation-only writer must not block the first dispatch while it
     // holds the request lock. Keep the independent lock through claim commit.
     let mut independent = fixture.database.pool.begin().await.unwrap();
@@ -876,6 +939,10 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         .fetch_one(&mut *independent)
         .await
         .unwrap();
+    let checkout = fixture
+        .contender
+        .completed_read(fixture.contender.pool.acquire().await.unwrap());
+    let returned = dispatch_pool.return_requested.load(Ordering::Relaxed);
     let initial = tokio::time::timeout(
         Duration::from_secs(3),
         fixture.contender.claim_dispatch(
@@ -884,13 +951,22 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
             20,
             None,
             Some(request_created_at),
-            None,
+            Some(checkout),
             Some(first()),
         ),
     )
     .await
     .expect("dispatch waited on an independent reservation lock")
     .unwrap();
+    assert_eq!(
+        dispatch_pool.return_requested.load(Ordering::Relaxed),
+        returned + 1
+    );
+    assert_eq!(
+        dispatch_pool.transaction_transfers.load(Ordering::Relaxed),
+        transfers,
+        "an exact first dispatch must not send a separate BEGIN/COMMIT",
+    );
     independent.rollback().await.unwrap();
     sqlx::query("DROP TRIGGER require_inline_claim ON pending_proxy_settlements")
         .execute(&fixture.contender.pool)

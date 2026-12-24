@@ -674,11 +674,13 @@ impl Database {
         input: StartProxyRequest<'_>,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
-        owner: AdmissionOwner,
+        owner: AdmissionOwner<'_>,
     ) -> Result<StartedProxyRequest, AppError> {
         let publish = self.legacy163_mode()?;
         let retry_owner = match &owner {
-            AdmissionOwner::Initialize(_) => AdmissionOwner::Initialize(None),
+            AdmissionOwner::Initialize(_) | AdmissionOwner::Dispatch(_) => {
+                AdmissionOwner::Initialize(None)
+            }
             AdmissionOwner::Unowned => AdmissionOwner::Unowned,
         };
         let mut result = self
@@ -891,10 +893,18 @@ impl Database {
         publish_started: bool,
         upstream_model: Option<&str>,
         output_token_limit: Option<i64>,
-        owner: AdmissionOwner,
+        owner: AdmissionOwner<'_>,
     ) -> Result<StartedProxyRequest, AppError> {
+        let mut dispatch = None;
         let (initialize_owner, checkout) = match owner {
             AdmissionOwner::Unowned => (false, None),
+            AdmissionOwner::Dispatch(slot) => {
+                let checkout = slot.take();
+                if archive.is_none() && matches!(self.backend, DatabaseBackend::PostgreSql) {
+                    dispatch = Some(slot);
+                }
+                (true, checkout.filter(|_| archive.is_none()))
+            }
             // Preparing an inline archive can wait for other resources.
             AdmissionOwner::Initialize(connection) => {
                 (true, connection.filter(|_| archive.is_none()))
@@ -956,30 +966,33 @@ impl Database {
             None => None,
         };
         let archive_admission = RequestArchiveAdmission::Captured;
-        let (mut transaction, now, mut hold) =
-            if let Some(reservation) = budget_reservation.as_ref() {
-                let (tx, now, hold) = self
-                    .reserved_spool_transaction(reservation, "request_admission")
-                    .await
-                    .map_err(|error| match error {
-                        error @ AppError::Capacity { .. } => error,
-                        other => other.retarget_capacity(
-                            "request_archive_reservation_failed",
-                            crate::error::ErrorFacts::new().phase("request_admission"),
-                        ),
-                    })?;
-                (tx, now, Some(hold))
-            } else {
-                (
-                    Box::pin(self.begin_write_transaction_with(checkout))
-                        .await
-                        .map_err(|error| {
-                            admission_failure(input.request_id, "pool_begin", error.into())
-                        })?,
-                    unix_millis(),
-                    None,
-                )
-            };
+        let mut committed_socket = None;
+        let (mut transaction, now, mut hold) = if let Some(reservation) =
+            budget_reservation.as_ref()
+        {
+            let (tx, now, hold) = self
+                .reserved_spool_transaction(reservation, "request_admission")
+                .await
+                .map_err(|error| match error {
+                    error @ AppError::Capacity { .. } => error,
+                    other => other.retarget_capacity(
+                        "request_archive_reservation_failed",
+                        crate::error::ErrorFacts::new().phase("request_admission"),
+                    ),
+                })?;
+            (tx, now, Some(hold))
+        } else {
+            (
+                Box::pin(self.begin_write_for_handoff(
+                    checkout,
+                    dispatch.is_some().then_some(&mut committed_socket),
+                ))
+                .await
+                .map_err(|error| admission_failure(input.request_id, "pool_begin", error.into()))?,
+                unix_millis(),
+                None,
+            )
+        };
         // Claim this request's private identity before locking the shared key
         // budget. A slow/contended locator or request insert must not hold up
         // unrelated reservations on the same key. These rows remain invisible
@@ -1206,6 +1219,15 @@ impl Database {
         tracing::debug!(phase="request_admission", request_id=%input.request_id, stage="commit_known", outcome="committed", "request admission committed");
         if let Some(reservation) = budget_reservation.as_ref() {
             reservation.release().await;
+        }
+        if let (Some(slot), Some(socket)) = (dispatch, committed_socket) {
+            *slot = Some(self.completed_read(
+                crate::db::request_connection::RequestConnection::new(
+                    socket,
+                    self.backend,
+                    self.pool.diagnostics().clone(),
+                ),
+            ));
         }
         Ok(StartedProxyRequest {
             reservation,

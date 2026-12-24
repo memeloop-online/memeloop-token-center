@@ -61,6 +61,18 @@ impl Database {
             .map(|(snapshot, _)| snapshot))
     }
 
+    #[cfg(test)]
+    pub(crate) async fn reload_dispatch_snapshot(
+        &self,
+        account: Uuid,
+        revision: i64,
+        generation: i64,
+        key_material: &[u8],
+    ) -> Result<Option<DispatchSnapshot>, AppError> {
+        self.reload_dispatch_snapshot_with(account, revision, generation, key_material, None)
+            .await
+    }
+
     /// Reloads one coherent account/config/credential snapshot immediately
     /// before an outbound attempt. The expected revision and generation bind
     /// this read to the tuple used during request preparation.
@@ -68,12 +80,13 @@ impl Database {
     /// `None` is a normal readiness transition (rotation, reconfiguration,
     /// inactive, revoked, or expired); malformed encrypted/configured material
     /// remains an explicit error and must not be hidden by failover.
-    pub(crate) async fn reload_dispatch_snapshot(
+    pub(crate) async fn reload_dispatch_snapshot_with(
         &self,
         upstream_account_id: Uuid,
         expected_transport_revision: i64,
         expected_credential_generation: i64,
         key_material: &[u8],
+        checkout: Option<crate::db::AdmissionConnection>,
     ) -> Result<Option<DispatchSnapshot>, AppError> {
         use crate::db::queued_reads::Read;
 
@@ -85,7 +98,7 @@ impl Database {
         // A caller arriving during SQL must see a fresh revocation check.
         // Register that cohort before wakeup so a fast checkout cannot split it.
         let (row, checkout) = match self
-            .queue_generation(&self.pool.dispatch_reads, key, true)
+            .queue_generation_with(&self.pool.dispatch_reads, key, true, checkout)
             .await?
         {
             Read::Shared(row) => (row, None),

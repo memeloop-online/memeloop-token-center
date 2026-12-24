@@ -229,7 +229,7 @@ fn contract(
     };
     Ok(contract_value(
         owner,
-        terms,
+        &terms,
         input_ceiling,
         output_ceiling,
         tier,
@@ -238,7 +238,7 @@ fn contract(
 
 fn contract_value(
     owner: &ProxyRequestOwner,
-    terms: ContractTerms,
+    terms: &ContractTerms,
     input_ceiling: i64,
     output_ceiling: i64,
     tier: &str,
@@ -259,6 +259,14 @@ fn contract_value(
 }
 
 const INSERT_CLAIM: &str = "INSERT INTO pending_proxy_settlements (request_id, tenant_id, key_id, account_id, reservation_id, owner_token, fence, contract_digest, contract_json, state, created_at, updated_at)";
+
+// Recheck the tuple version after a lock wait. A candidate switch touches
+// the request first, even when the only change is in the reservation price.
+fn dispatch_version(partition: &str) -> String {
+    format!(
+        "AND (tableoid, ctid::text) = (SELECT tableoid, ctid::text FROM request_records WHERE id = $1 {partition})"
+    )
+}
 
 // API journal integration is a separate owner/PR. These entry points must land
 // without requiring an output-path writer to edit the database implementation.
@@ -292,7 +300,7 @@ impl Database {
         output_token_ceiling: i64,
         requested_service_tier: Option<&str>,
         request_created_at: Option<i64>,
-        checkout: Option<crate::db::AdmissionConnection>,
+        mut checkout: Option<crate::db::AdmissionConnection>,
         first: Option<FirstDispatch<'_>>,
     ) -> Result<PendingProxySettlementClaim, AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
@@ -300,21 +308,100 @@ impl Database {
         }
         let tier = requested_service_tier.unwrap_or("default");
         validate_service_tier(tier)?;
+        let claim = |account_id, fence, contract_digest| PendingProxySettlementClaim {
+            request_id: owner.request_id,
+            tenant_id: owner.tenant_id,
+            key_id: owner.key_id,
+            account_id,
+            reservation_id: owner.reservation_id,
+            owner_token: owner.token,
+            fence,
+            contract_digest,
+            input_token_ceiling,
+            output_token_ceiling,
+            requested_service_tier: tier.to_owned(),
+        };
         let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
-        let proposed = first
-            .filter(|_| postgres && request_created_at.is_some())
-            .and_then(|hint| hint.terms().ok())
-            .map(|terms| {
-                contract_value(
-                    owner,
-                    terms,
-                    input_token_ceiling,
-                    output_token_ceiling,
-                    tier,
-                )
-            })
-            .map(|value| encode(&value))
-            .transpose()?;
+        if postgres
+            && self.gateway_archive_retry_deadline().is_none()
+            && let Some(at) = request_created_at
+            && let Some(partition) = dispatch_partition(at)
+            && let Some(terms) = first.and_then(|hint| hint.terms().ok())
+            && let Some(tokens) = input_token_ceiling.checked_add(output_token_ceiling)
+        {
+            let (json, digest) = encode(&contract_value(
+                owner,
+                &terms,
+                input_token_ceiling,
+                output_token_ceiling,
+                tier,
+            ))?;
+            let fence = Uuid::now_v7();
+            // A single implicit transaction is safe only for an exact new
+            // claim. Lock before sampling the lease clock, then compare every
+            // predicted contract term with the database (including price bytes).
+            // A miss writes neither a claim nor a stage. Never lock the
+            // reservation while holding the request row.
+            let sql = format!(
+                "WITH locked AS MATERIALIZED (
+                    SELECT proxy_owner_expires_at FROM request_records
+                    WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4
+                      AND proxy_owner_token=$5 AND completed_at IS NULL AND submission_started_at IS NULL
+                      {partition} {version}
+                      AND created_at=(SELECT created_at FROM request_record_locators
+                                      WHERE id=$1 AND tenant_id=$2 AND key_id=$3)
+                      AND upstream_account_id=$10 AND model_route_id=$11 AND upstream_model=$12
+                    FOR NO KEY UPDATE
+                 ), matched AS MATERIALIZED (
+                    SELECT r.account_id, locked.proxy_owner_expires_at, {clock} AS owner_now
+                    FROM locked CROSS JOIN usage_reservations r
+                    WHERE r.id=$4 AND r.key_id=$3 AND r.status='reserved'
+                      AND r.account_id=$13 AND r.enforcement_mode=$14 AND r.reserved_micros=$15
+                      AND r.reserved_tokens=$16 AND r.reserved_units=0 AND r.price_snapshot_json=$17
+                 ), inserted AS (
+                    {INSERT_CLAIM}
+                    SELECT $1,$2,$3,account_id,$4,$5,$7,$8,$9,'pending',owner_now,owner_now
+                    FROM matched WHERE proxy_owner_expires_at > owner_now
+                    ON CONFLICT(request_id) DO NOTHING RETURNING fence
+                 )
+                 UPDATE request_records SET in_flight_stage='upstream_response_headers'
+                 FROM inserted WHERE id=$1 {partition}",
+                version = dispatch_version(&partition),
+                clock = self.request_owner_clock_sql(),
+            );
+            let mut connection = match self.take_admission_connection(checkout.take()) {
+                Some(connection) => *connection,
+                None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
+            };
+            connection.query_phase(false);
+            // Drain through ReadyForQuery before dispatch. SQL/commit errors
+            // propagate; only a confirmed no-op can enter the fallback.
+            let result = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(owner.request_id.to_string())
+                .bind(owner.tenant_id.to_string())
+                .bind(owner.key_id.to_string())
+                .bind(owner.reservation_id.to_string())
+                .bind(owner.token.to_string())
+                .bind(at)
+                .bind(fence.to_string())
+                .bind(&digest)
+                .bind(json)
+                .bind(terms.upstream_account_id)
+                .bind(terms.model_route_id)
+                .bind(terms.upstream_model)
+                .bind(terms.account_id.to_string())
+                .bind(terms.mode)
+                .bind(terms.reserved_micros)
+                .bind(tokens)
+                .bind(terms.price_snapshot)
+                .execute(&mut *connection)
+                .await?;
+            if result.rows_affected() == 1 {
+                connection.finish();
+                return Ok(claim(terms.account_id, fence, digest));
+            }
+            checkout = Some(self.completed_read(connection));
+        }
         let mut tx = Box::pin(self.begin_write_transaction_with(checkout)).await?;
         // Same first row as finalization and the orphan CAS: a stale orphan
         // selection must recheck our responsibility after acquiring this row.
@@ -344,7 +431,6 @@ impl Database {
             // supplying a constant for plan-time partition pruning.
             partition.push_str(" AND created_at = (SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3)");
         }
-        let proposed = proposed.filter(|_| timestamp.is_some());
         let lock_query = |version: &str| {
             format!(
                 "UPDATE request_records SET in_flight_stage = 'upstream_response_headers' WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND reservation_id = $4 AND proxy_owner_token = $5 AND completed_at IS NULL AND submission_started_at IS NULL {partition} {version} RETURNING proxy_owner_expires_at,upstream_account_id,model_route_id,upstream_model"
@@ -360,31 +446,13 @@ impl Database {
         // the statement snapshot. Never pair a newer request with older prices.
         let combined = if postgres {
             // Keep the version comparison a rechecked filter, not a TID scan key.
-            let version = format!(
-                "AND (tableoid, ctid::text) = (SELECT tableoid, ctid::text FROM request_records WHERE id = $1 {partition})"
-            );
+            let version = dispatch_version(&partition);
             let update = lock_query(&version);
             let snapshot = format!(
                 "SELECT owned.*, {projection} FROM owned CROSS JOIN usage_reservations r
                  WHERE r.id = $4 AND r.key_id = $3 AND r.status = 'reserved'"
             );
-            // Only speculate on a new row. Never replace an existing fence
-            // using caller data. The locked snapshot below remains authoritative.
-            Some(if proposed.is_some() {
-                format!(
-                    "WITH owned AS ({update}), snapshot AS ({snapshot}),
-                    inserted AS (
-                        {INSERT_CLAIM}
-                        SELECT $1,$2,$3,account_id,$4,$5,$7,$8,$9,'pending',owner_now,owner_now
-                        FROM snapshot WHERE proxy_owner_expires_at > owner_now
-                        ON CONFLICT(request_id) DO NOTHING RETURNING fence
-                    )
-                    SELECT snapshot.*, inserted.fence AS inserted_fence
-                    FROM snapshot LEFT JOIN inserted ON TRUE"
-                )
-            } else {
-                format!("WITH owned AS ({update}) {snapshot}")
-            })
+            Some(format!("WITH owned AS ({update}) {snapshot}"))
         } else {
             None
         };
@@ -402,14 +470,7 @@ impl Database {
             }
         };
         let snapshot = if let Some(query) = combined {
-            let mut statement = update(query);
-            if let Some((json, digest)) = &proposed {
-                statement = statement
-                    .bind(Uuid::now_v7().to_string())
-                    .bind(digest)
-                    .bind(json);
-            }
-            statement.fetch_optional(&mut *tx).await?
+            update(query).fetch_optional(&mut *tx).await?
         } else {
             None
         };
@@ -452,18 +513,7 @@ impl Database {
             tier,
         )?;
         let (contract_json, contract_digest) = encode(&contract)?;
-        // A stale prediction is corrected in this transaction before commit.
-        // A pre-existing claim always takes the original conflict/fence checks.
-        let inserted = match (&proposed, &snapshot) {
-            (Some((json, _)), Some(row)) if json == &contract_json => {
-                row.try_get::<Option<String>, _>("inserted_fence")?
-            }
-            _ => None,
-        };
-        let fence = if let Some(fence) = inserted {
-            fence
-        } else {
-            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        let fence = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "{INSERT_CLAIM}
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10)
              ON CONFLICT(request_id) DO UPDATE SET
@@ -480,25 +530,12 @@ impl Database {
             .bind(owner.key_id.to_string()).bind(account_id.to_string()).bind(owner.reservation_id.to_string())
             .bind(owner.token.to_string()).bind(Uuid::now_v7().to_string()).bind(&contract_digest)
             .bind(contract_json).bind(now).fetch_optional(&mut *tx).await?
-            .ok_or_else(conflict)?
-        };
+            .ok_or_else(conflict)?;
         let fence = parse_uuid(fence)?;
         // Do not write delivery_prepared/started: registration is neither
         // downstream delivery evidence nor a prohibition on route failover.
         tx.commit().await?;
-        Ok(PendingProxySettlementClaim {
-            request_id: owner.request_id,
-            tenant_id: owner.tenant_id,
-            key_id: owner.key_id,
-            account_id,
-            reservation_id: owner.reservation_id,
-            owner_token: owner.token,
-            fence,
-            contract_digest,
-            input_token_ceiling,
-            output_token_ceiling,
-            requested_service_tier: tier.to_owned(),
-        })
+        Ok(claim(account_id, fence, contract_digest))
     }
 
     pub(crate) async fn mark_pending_proxy_settlement_unknown(
