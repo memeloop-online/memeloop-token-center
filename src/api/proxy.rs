@@ -312,6 +312,7 @@ async fn next_sendable_proxy_route(
     input: NextSendableProxyRouteInput<'_>,
 ) -> Result<Option<SelectedProxyRoute>, AppError> {
     let NextSendableProxyRouteInput {
+        mut billing_checkout,
         request,
         price,
         reservation,
@@ -368,7 +369,11 @@ async fn next_sendable_proxy_route(
         }
         let (readiness, checkout) = if is_primary {
             planned
-                .refresh_for_dispatch(state, rank == 1 && outbound_attempts == 0)
+                .refresh_for_dispatch(
+                    state,
+                    rank == 1 && outbound_attempts == 0,
+                    billing_checkout.take(),
+                )
                 .await?
         } else {
             (PreparedRouteReadiness::Ready, None)
@@ -1619,13 +1624,19 @@ async fn route_parsed_request(
     };
     // Neither the candidate nor the group snapshot queues need storage for
     // a billing transaction. Allocate only the selected admission at handoff.
+    let mut billing_checkout = checkout;
+    let owner = if route_plan.primary.is_component() || route_plan.primary.is_codex() {
+        crate::db::AdmissionOwner::Initialize(billing_checkout.take())
+    } else {
+        crate::db::AdmissionOwner::Dispatch(&mut billing_checkout)
+    };
     let started = if let Some(source) = archival_source {
         Box::pin(state.db.start_proxy_request_with_source(
             input,
             source,
             Some(&primary.upstream_model),
             output_token_limit,
-            checkout,
+            owner,
         ))
         .await
     } else {
@@ -1633,7 +1644,7 @@ async fn route_parsed_request(
             input,
             Some(&primary.upstream_model),
             output_token_limit,
-            crate::db::AdmissionOwner::Initialize(checkout),
+            owner,
         ))
         .await
     };
@@ -1732,6 +1743,7 @@ async fn route_parsed_request(
             .memory
             .finalize_request(recovery_wait_deadline)
     {
+        drop(billing_checkout);
         retained_admission.finish("rejected", Some(503), None);
         state
             .metrics
@@ -1802,6 +1814,7 @@ async fn route_parsed_request(
         buffered_request,
         cancellation,
         primary,
+        billing_checkout,
         remaining_candidates,
         output_choice_count,
         upstream_account_id,
@@ -1833,6 +1846,7 @@ fn dispatch_admitted_proxy_request<'a>(
     mut buffered_request: BufferedRequest<'a>,
     cancellation: &'a mut lifecycle::CancellationGuard,
     primary: PlannedProxyRoute,
+    mut billing_checkout: Option<crate::db::AdmissionConnection>,
     remaining_candidates: std::vec::IntoIter<AuthorizedUpstreamCandidate>,
     output_choice_count: i64,
     upstream_account_id: Option<Uuid>,
@@ -1877,6 +1891,7 @@ fn dispatch_admitted_proxy_request<'a>(
             mut upstream_attempt,
         ) = loop {
             if let Some(reason) = attempt_budget.terminal_reason(outbound_attempts) {
+                drop(billing_checkout);
                 tracing::warn!(%request_id, outbound_attempts, stage = reason,
                 policy_version = attempt_budget.version, "proxy request budget exhausted");
                 return finish_unavailable(&buffered_request, reason, last_dispatch).await;
@@ -1884,6 +1899,7 @@ fn dispatch_admitted_proxy_request<'a>(
             let selection =
                 proxy_diagnostics::Phase::new(diagnostic_context, "candidate_selection");
             let selected = match next_sendable_proxy_route(NextSendableProxyRouteInput {
+                billing_checkout: billing_checkout.take(),
                 request: request_context,
                 price,
                 reservation: &mut buffered_request.reservation,

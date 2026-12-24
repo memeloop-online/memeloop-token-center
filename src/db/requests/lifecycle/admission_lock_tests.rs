@@ -703,7 +703,7 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let diagnostics = fixture.database.pool.diagnostics();
     let returned = diagnostics.return_requested.load(Ordering::Relaxed);
     let transfers = diagnostics.transaction_transfers.load(Ordering::Relaxed);
-    let (price, checkout) = fixture
+    let (price, mut checkout) = fixture
         .database
         .model_price_for_admission("admission-model", "USD", true)
         .await
@@ -735,11 +735,12 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
             input(),
             Some("primary"),
             None,
-            AdmissionOwner::Initialize(checkout),
+            AdmissionOwner::Dispatch(&mut checkout),
         )
         .await
         .unwrap();
-    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 0);
+    assert!(checkout.is_some());
+    assert_eq!(diagnostics.direct_owned.load(Ordering::Relaxed), 1);
     assert_eq!(
         diagnostics.return_requested.load(Ordering::Relaxed),
         returned
@@ -748,6 +749,28 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
         diagnostics.transaction_transfers.load(Ordering::Relaxed),
         transfers + 1
     );
+    // Saturate the rest of the pool. A fresh read must still reject the
+    // nonexistent account without returning to the checkout queue.
+    let db = &fixture.database;
+    let mut held = Vec::new();
+    for _ in 1..db.pool.options().get_max_connections() {
+        held.push(db.pool.acquire().await.unwrap());
+    }
+    let snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        db.reload_dispatch_snapshot_with(assignment.0, 1, 1, b"test", checkout),
+    )
+    .await
+    .expect("dispatch must use the committed checkout")
+    .unwrap();
+    assert!(snapshot.is_none());
+    assert_eq!(
+        diagnostics.return_requested.load(Ordering::Relaxed),
+        returned + 1
+    );
+    for connection in held {
+        connection.finish();
+    }
     let (owner, _, request_created_at) = started.initial_owner.unwrap();
     assert_eq!(owner.request_id, request_id);
     assert_eq!(owner.reservation_id, started.reservation.id);

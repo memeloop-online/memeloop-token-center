@@ -1064,9 +1064,13 @@ impl Fixture {
             let held = state.db.saturate_gateway_persistence_for_test().await;
             let admitted = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
-                state
-                    .db
-                    .start_proxy_request_with_source(input, source, None, Some(10), None),
+                state.db.start_proxy_request_with_source(
+                    input,
+                    source,
+                    None,
+                    Some(10),
+                    crate::db::AdmissionOwner::Initialize(None),
+                ),
             )
             .await
             .expect("source admission must not wait for the old archive queue")

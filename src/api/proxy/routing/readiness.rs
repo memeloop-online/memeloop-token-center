@@ -50,7 +50,7 @@ pub(in crate::api::proxy) async fn refresh_route_snapshot(
     state: &AppState,
     route: &mut ResolvedUpstream,
 ) -> Result<PreparedRouteReadiness, AppError> {
-    Ok(refresh_snapshot(state, route).await?.0)
+    Ok(refresh_snapshot(state, route, None).await?.0)
 }
 
 type RefreshedRoute = (
@@ -63,11 +63,13 @@ impl PlannedProxyRoute {
         &mut self,
         state: &AppState,
         first_choice: bool,
+        billing_checkout: Option<crate::db::AdmissionConnection>,
     ) -> Result<RefreshedRoute, AppError> {
         if self.is_codex() {
             return Ok((PreparedRouteReadiness::Ready, None));
         }
-        let (readiness, checkout) = refresh_snapshot(state, &mut self.route).await?;
+        let (readiness, checkout) =
+            refresh_snapshot(state, &mut self.route, billing_checkout).await?;
         // Plain route materialization is synchronous. Plugin hooks may await
         // configuration queries or external work and must not pin a checkout.
         let reuse = first_choice && !self.is_component() && self.wire_shim_context.is_none();
@@ -78,16 +80,18 @@ impl PlannedProxyRoute {
 async fn refresh_snapshot(
     state: &AppState,
     route: &mut ResolvedUpstream,
+    billing_checkout: Option<crate::db::AdmissionConnection>,
 ) -> Result<RefreshedRoute, AppError> {
     let expected_revision = route.transport_revision;
     let expected_generation = route.credential_generation;
     let Some((snapshot, checkout)) = state
         .db
-        .reload_dispatch_snapshot(
+        .reload_dispatch_snapshot_with(
             route.account_id,
             expected_revision,
             expected_generation,
             state.config.key_pepper.as_bytes(),
+            billing_checkout,
         )
         .await?
     else {

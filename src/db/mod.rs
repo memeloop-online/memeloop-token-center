@@ -353,8 +353,8 @@ pub(crate) enum DatabaseBackend {
     Sqlite,
 }
 
-/// Only completed reads may hand their checkout to an immediately following
-/// write. A skipped dispatch returns the idle socket normally; a cancelled
+/// A completed read or confirmed admission commit may hand its checkout to
+/// the next operation. A skipped dispatch returns the idle socket normally; a cancelled
 /// read still drops the raw RequestConnection and detaches its socket.
 pub(crate) struct AdmissionConnection {
     connection: Option<Box<request_connection::RequestConnection>>,
@@ -369,9 +369,10 @@ impl Drop for AdmissionConnection {
     }
 }
 
-pub(crate) enum AdmissionOwner {
+pub(crate) enum AdmissionOwner<'a> {
     Unowned,
     Initialize(Option<AdmissionConnection>),
+    Dispatch(&'a mut Option<AdmissionConnection>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -914,6 +915,25 @@ impl Database {
         &self,
         checkout: Option<AdmissionConnection>,
     ) -> Result<Transaction<'static, Any>, sqlx::Error> {
+        self.begin_write_for_handoff(checkout, None).await
+    }
+
+    fn take_checkout(
+        &self,
+        mut idle: AdmissionConnection,
+    ) -> Option<Box<request_connection::RequestConnection>> {
+        if std::sync::Arc::ptr_eq(&idle.pool, self.pool.diagnostics()) {
+            idle.connection.take()
+        } else {
+            None
+        }
+    }
+
+    async fn begin_write_for_handoff<'a>(
+        &self,
+        checkout: Option<AdmissionConnection>,
+        handoff: Option<&'a mut Option<sqlx::pool::PoolConnection<Any>>>,
+    ) -> Result<Transaction<'a, Any>, sqlx::Error> {
         let started = tokio::time::Instant::now();
         if let Some(deadline) = self.gateway_archive_retry_deadline() {
             drop(checkout);
@@ -932,13 +952,7 @@ impl Database {
         // Keep SQLx's acquisition state out of every enclosing write future.
         // Gateway completion awaits several layers of these futures on the
         // request task; retaining acquisition inline compounds stack pressure.
-        let connection = match checkout.and_then(|mut idle| {
-            if std::sync::Arc::ptr_eq(&idle.pool, self.pool.diagnostics()) {
-                idle.connection.take()
-            } else {
-                None
-            }
-        }) {
+        let connection = match checkout.and_then(|idle| self.take_checkout(idle)) {
             Some(connection) => *connection,
             None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
         };
@@ -947,11 +961,20 @@ impl Database {
             DatabaseBackend::Sqlite => "BEGIN IMMEDIATE",
         };
         let mut phase = self.pool.diagnostics().begin();
-        let result = Box::pin(Transaction::begin(
-            connection.into_pool(),
-            Some(sqlx::SqlStr::from_static(statement)),
-        ))
-        .await;
+        let statement = Some(sqlx::SqlStr::from_static(statement));
+        let connection = connection.into_pool();
+        // Borrow the pooled socket so SQLx retains its rollback guard on
+        // cancellation, but a known commit can hand it directly to dispatch.
+        let result = match handoff {
+            Some(slot) => {
+                Box::pin(Transaction::begin(
+                    &mut **slot.insert(connection),
+                    statement,
+                ))
+                .await
+            }
+            None => Box::pin(Transaction::begin(connection, statement)).await,
+        };
         phase.finish(result.is_ok());
         result
     }
