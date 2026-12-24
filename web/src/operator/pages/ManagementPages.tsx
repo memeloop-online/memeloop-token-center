@@ -186,13 +186,19 @@ function isPositiveDecimal(value: string) {
 
 class AccountListRefreshError extends Error {}
 
-function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, writeTenant = tenant, providers, values, listFailed, availabilitySnapshot, availabilityWindow, availabilityError, availabilityLoading, onOpenRequest, onOpenPricing, onOpenProxyGroups, onReadFeedbackOwnerChange, onChanged: reloadAccounts }: { tenantBound?: boolean; token: string; tenant: string; writeTenant?: string; providers: ProviderType[]; values: UpstreamAccount[]; listFailed: boolean; renderResetSettings?: (account: UpstreamAccount, snapshot?: UpstreamQuotaSnapshot) => ReactNode; availabilitySnapshot?: OperatorMonitoringSnapshot; availabilityWindow?: UpstreamAvailabilityWindow; availabilityError?: string; availabilityLoading?: boolean; onOpenRequest?: (requestId: string) => void; onOpenPricing?: (tenant: string) => void; onOpenProxyGroups?: (accountId?: string) => void; onReadFeedbackOwnerChange: (caller: boolean) => void; onChanged: (saved?: boolean, caller?: boolean) => Promise<void> }) {
+function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, writeTenant = tenant, providers, values: loadedValues, listFailed, availabilitySnapshot, availabilityWindow, availabilityError, availabilityLoading, onOpenRequest, onOpenPricing, onOpenProxyGroups, onReadFeedbackOwnerChange, onChanged: reloadAccounts }: { tenantBound?: boolean; token: string; tenant: string; writeTenant?: string; providers: ProviderType[]; values: UpstreamAccount[]; listFailed: boolean; renderResetSettings?: (account: UpstreamAccount, snapshot?: UpstreamQuotaSnapshot) => ReactNode; availabilitySnapshot?: OperatorMonitoringSnapshot; availabilityWindow?: UpstreamAvailabilityWindow; availabilityError?: string; availabilityLoading?: boolean; onOpenRequest?: (requestId: string) => void; onOpenPricing?: (tenant: string) => void; onOpenProxyGroups?: (accountId?: string) => void; onReadFeedbackOwnerChange: (caller: boolean) => void; onChanged: (saved?: boolean, caller?: boolean) => Promise<void> }) {
   const { locale, t } = useI18n();
   const onChanged = reloadAccounts;
   const accountStatusNow = useQuotaClock();
   type AccountWorkspace = { kind: 'create' }
     | { kind: 'account' | 'settings' | 'rotation' | 'reauthorization'; account: UpstreamAccount };
   const providerScopeKey = JSON.stringify([token, tenant, writeTenant]);
+  // A confirmed deletion takes precedence over any older directory snapshot.
+  const [deletedProviderIds, setDeletedProviderIds] = useState<{ scope: string; ids: Set<string> }>();
+  const values = useMemo(() => {
+    if (deletedProviderIds?.scope !== providerScopeKey) return loadedValues;
+    return loadedValues.filter(value => !deletedProviderIds.ids.has(value.id));
+  }, [deletedProviderIds, loadedValues, providerScopeKey]);
   const [workspaceState, setWorkspaceState] = useState<AccountWorkspace & { scope: string }>();
   const workspace = workspaceState?.scope === providerScopeKey ? workspaceState : undefined;
   const workspaceGeneration = useRef(0);
@@ -519,6 +525,11 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
       const query = new URLSearchParams({ tenant_external_id: writeTenant, expected_updated_at: String(value.updated_at) });
       await api(`/internal/v1/upstreams/${value.id}?${query}`, token, { method: 'DELETE' });
       if (!sameScope()) return;
+      setDeletedProviderIds(current => {
+        const ids = current?.scope === providerScopeKey ? new Set(current.ids) : new Set<string>();
+        ids.add(value.id);
+        return { scope: providerScopeKey, ids };
+      });
       if (ownsWorkspace()) {
         setProviderEditDraft(undefined);
         returnToAccountList();
