@@ -12,12 +12,18 @@ use rust_decimal::Decimal;
 use serde_json::json;
 use uuid::Uuid;
 
+#[path = "support/postgres_isolation.rs"]
+mod postgres_isolation;
+
 #[tokio::test]
 async fn concurrent_weekly_renewals_fund_one_cycle() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         return;
     };
-    let db = Database::connect_with_max(&url, 4).await.unwrap();
+    // The worker scans every tenant. Advancing its clock in the shared test
+    // database would also renew other tests' keys and count their writes.
+    let isolated = postgres_isolation::IsolatedPostgres::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
     db.migrate().await.unwrap();
     let key = db
         .create_key(
@@ -43,13 +49,34 @@ async fn concurrent_weekly_renewals_fund_one_cycle() {
         db.renew_weekly_budgets(later)
     )
     .unwrap();
+    let replay = db.renew_weekly_budgets(later).await.unwrap();
+    let snapshot = db.key_limit_snapshot(key.key_id).await.unwrap();
+    let inspection = sqlx::PgPool::connect(isolated.url()).await.unwrap();
+    let adjustments: Vec<(bool, i64)> = sqlx::query_as(
+        "SELECT c.id = e.current_cycle_id, l.amount_micros
+         FROM subscription_entitlements e
+         JOIN entitlement_cycles c ON c.entitlement_id = e.id
+         JOIN ledger_entries l ON l.entitlement_cycle_id = c.id AND l.account_id = e.account_id
+         WHERE e.provider = 'weekly-budget' AND e.external_subscription_id = $1
+           AND e.account_id = $2 AND l.kind = 'entitlement_adjustment'
+         ORDER BY c.period_start, l.amount_micros DESC",
+    )
+    .bind(key.key_id.to_string())
+    .bind(key.account_id.to_string())
+    .fetch_all(&inspection)
+    .await
+    .unwrap();
+    inspection.close().await;
+    drop(db);
+    isolated.cleanup().await;
+
     assert_eq!(a + b, 1);
+    assert_eq!(replay, 0);
+    assert_eq!(snapshot.available_balance, "7");
+    // First grant, withdrawal of its unused balance, exactly one new grant.
     assert_eq!(
-        db.key_limit_snapshot(key.key_id)
-            .await
-            .unwrap()
-            .available_balance,
-        "7"
+        adjustments,
+        [(false, 7_000_000), (false, -7_000_000), (true, 7_000_000)]
     );
 }
 
