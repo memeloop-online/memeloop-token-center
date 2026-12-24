@@ -76,15 +76,55 @@ pub(super) async fn assert_unknown_request_state(
     request_id: Uuid,
     active_owners: usize,
 ) {
-    let pool = sqlx::AnyPool::connect(database_url).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
-        // Wait for the owner notification before polling SQLite. The full
-        // receipt check reads several tables also needed by the writer.
-        if active_owners == 0 {
-            state.proxy_lifecycles.wait_for_idle().await;
+    let mut phase = "owner";
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        check_unknown_state(
+            state,
+            database_url,
+            key_id,
+            Some(request_id),
+            active_owners,
+            &mut phase,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "unknown request {request_id}: phase={phase}, owners={}/{}",
+            state.proxy_lifecycles.active(),
+            active_owners
+        )
+    });
+}
+
+async fn check_unknown_state(
+    state: &AppState,
+    database_url: &str,
+    key_id: Uuid,
+    request_id: Option<Uuid>,
+    active_owners: usize,
+    phase: &mut &'static str,
+) -> Uuid {
+    // Even the initial list lookup competes with the SQLite terminal
+    // writer. For single-request fixtures defer it until owner release.
+    if active_owners == 0 {
+        state.proxy_lifecycles.wait_for_idle().await;
+    }
+    let request_id = match request_id {
+        Some(id) => id,
+        None => {
+            *phase = "single request lookup";
+            let rows = state.db.list_requests(key_id, 10).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            rows[0].request_id
         }
-        loop {
-            let row = sqlx::query(
+    };
+    *phase = "connect";
+    let pool = sqlx::AnyPool::connect(database_url).await.unwrap();
+    *phase = "terminal query";
+    loop {
+        let row = sqlx::query(
                 "SELECT q.completed_at, q.status_code, q.usage_basis, q.terminal_cause_code, \
                  r.status AS reservation_status, r.actual_micros, \
                  p.state, p.unknown_reason, p.receipt_id, p.receipt_digest, p.cost_micros, \
@@ -105,72 +145,96 @@ pub(super) async fn assert_unknown_request_state(
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(
-                row.get::<Option<i64>, _>("completed_at"),
-                None,
-                "unknown request was financially completed: status={:?}, usage_basis={:?}, \
+        assert_eq!(
+            row.get::<Option<i64>, _>("completed_at"),
+            None,
+            "unknown request was financially completed: status={:?}, usage_basis={:?}, \
                  cause={:?}, reservation_status={}, actual_micros={:?}, settlement_state={}, \
                  financial_receipt_present={}, ledger_count={}",
-                row.get::<Option<i64>, _>("status_code"),
-                row.get::<Option<String>, _>("usage_basis"),
-                row.get::<Option<String>, _>("terminal_cause_code"),
-                row.get::<String, _>("reservation_status"),
-                row.get::<Option<i64>, _>("actual_micros"),
-                row.get::<String, _>("state"),
-                row.get::<Option<String>, _>("receipt_id").is_some(),
-                row.get::<i64, _>("ledger_count"),
-            );
-            if row.get::<Option<String>, _>("unknown_reason").as_deref()
-                == Some("authoritative_usage_unavailable")
-                && state.proxy_lifecycles.active() == active_owners
-                && row.get::<Option<i64>, _>("operational_completed").is_some()
-            {
-                assert_eq!(row.get::<Option<i64>, _>("status_code"), None);
-                assert_eq!(row.get::<String, _>("reservation_status"), "reserved");
-                assert_eq!(row.get::<Option<i64>, _>("actual_micros"), None);
-                assert_eq!(row.get::<String, _>("state"), "pending");
-                assert_eq!(row.get::<Option<String>, _>("receipt_id"), None);
-                assert_eq!(row.get::<Option<String>, _>("receipt_digest"), None);
-                assert_eq!(row.get::<Option<i64>, _>("cost_micros"), None);
-                for field in ["ledger_count", "fact_count", "observation_count"] {
-                    assert_eq!(row.get::<i64, _>(field), 0, "{field}");
-                }
-                // Operational completion is published once even while billing
-                // remains unknown; it is not a financial settlement receipt.
-                // event_at is the global monotonic cursor, not completed_at.
-                assert_eq!(row.get::<i64, _>("event_count"), 1);
-                assert_eq!(row.get::<i64, _>("operational_event_count"), 1);
-                let records = state.db.list_requests(key_id, 10).await.unwrap();
-                let record = records.iter().find(|record| record.request_id == request_id).unwrap();
-                assert_eq!(record.status_code, row.get::<Option<i64>, _>("operational_status"));
-                assert_eq!(record.error_code, row.get::<Option<String>, _>("operational_error"));
-                assert_eq!(record.completed_at, None);
-                assert_eq!(record.billing.cost, None);
-                assert!(record.usage.tokens.is_none());
-                assert_eq!(
-                    record.lifecycle_state,
-                    if record.status_code == Some(499) {
-                        crate::model::RequestLifecycleState::Cancelled
-                    } else if record.status_code.is_some_and(|status| status >= 400)
-                        || record.error_code.is_some()
-                    {
-                        crate::model::RequestLifecycleState::Failed
-                    } else {
-                        crate::model::RequestLifecycleState::Succeeded
-                    }
-                );
-                let operational = record.operational_terminal.as_ref().unwrap();
-                assert_eq!(Some(operational.completed_at), row.get::<Option<i64>, _>("operational_completed"));
-                assert_eq!(operational.stage, row.get::<Option<String>, _>("operational_stage"));
-                assert_eq!(operational.financial_state, crate::model::RequestFinancialState::Unknown);
-                break;
+            row.get::<Option<i64>, _>("status_code"),
+            row.get::<Option<String>, _>("usage_basis"),
+            row.get::<Option<String>, _>("terminal_cause_code"),
+            row.get::<String, _>("reservation_status"),
+            row.get::<Option<i64>, _>("actual_micros"),
+            row.get::<String, _>("state"),
+            row.get::<Option<String>, _>("receipt_id").is_some(),
+            row.get::<i64, _>("ledger_count"),
+        );
+        let annotated = row.get::<Option<String>, _>("unknown_reason").as_deref()
+            == Some("authoritative_usage_unavailable");
+        let published = row.get::<Option<i64>, _>("operational_completed").is_some();
+        if annotated && published && state.proxy_lifecycles.active() == active_owners {
+            assert_eq!(row.get::<Option<i64>, _>("status_code"), None);
+            assert_eq!(row.get::<String, _>("reservation_status"), "reserved");
+            assert_eq!(row.get::<Option<i64>, _>("actual_micros"), None);
+            assert_eq!(row.get::<String, _>("state"), "pending");
+            assert_eq!(row.get::<Option<String>, _>("receipt_id"), None);
+            assert_eq!(row.get::<Option<String>, _>("receipt_digest"), None);
+            assert_eq!(row.get::<Option<i64>, _>("cost_micros"), None);
+            for field in ["ledger_count", "fact_count", "observation_count"] {
+                assert_eq!(row.get::<i64, _>(field), 0, "{field}");
             }
-            tokio::time::sleep(OBSERVATION_INTERVAL).await;
+            // Operational completion is published once even while billing
+            // remains unknown; it is not a financial settlement receipt.
+            // event_at is the global monotonic cursor, not completed_at.
+            assert_eq!(row.get::<i64, _>("event_count"), 1);
+            assert_eq!(row.get::<i64, _>("operational_event_count"), 1);
+            *phase = "visible request";
+            let records = state.db.list_requests(key_id, 10).await.unwrap();
+            let record = records
+                .iter()
+                .find(|record| record.request_id == request_id)
+                .unwrap();
+            assert_eq!(
+                record.status_code,
+                row.get::<Option<i64>, _>("operational_status")
+            );
+            assert_eq!(
+                record.error_code,
+                row.get::<Option<String>, _>("operational_error")
+            );
+            assert_eq!(record.completed_at, None);
+            assert_eq!(record.billing.cost, None);
+            assert!(record.usage.tokens.is_none());
+            assert_eq!(
+                record.lifecycle_state,
+                if record.status_code == Some(499) {
+                    crate::model::RequestLifecycleState::Cancelled
+                } else if record.status_code.is_some_and(|status| status >= 400)
+                    || record.error_code.is_some()
+                {
+                    crate::model::RequestLifecycleState::Failed
+                } else {
+                    crate::model::RequestLifecycleState::Succeeded
+                }
+            );
+            let operational = record.operational_terminal.as_ref().unwrap();
+            assert_eq!(
+                Some(operational.completed_at),
+                row.get::<Option<i64>, _>("operational_completed")
+            );
+            assert_eq!(
+                operational.stage,
+                row.get::<Option<String>, _>("operational_stage")
+            );
+            assert_eq!(
+                operational.financial_state,
+                crate::model::RequestFinancialState::Unknown
+            );
+            break;
         }
-    })
-    .await
-    .expect("unknown responsibility must retain the hold without financial effects and release the owner");
+        *phase = if !published {
+            "operational terminal"
+        } else if !annotated {
+            "unknown annotation"
+        } else {
+            "owner count"
+        };
+        tokio::time::sleep(OBSERVATION_INTERVAL).await;
+    }
+    *phase = "close";
     pool.close().await;
+    request_id
 }
 
 pub(super) async fn assert_unknown_receipt(
@@ -180,21 +244,14 @@ pub(super) async fn assert_unknown_receipt(
     error_code: &str,
     active_owners: usize,
 ) -> Value {
-    let receipt = read_unknown_receipt(fixture, request_id, active_owners).await;
+    let receipt = read_unknown_receipt(fixture, Some(request_id), active_owners).await;
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], error_code);
     receipt
 }
 
 pub(super) async fn single_unknown_receipt(fixture: &CodexRouteFixture) -> Value {
-    let rows = fixture
-        .state
-        .db
-        .list_requests(fixture.key_id, 10)
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    read_unknown_receipt(fixture, rows[0].request_id, 0).await
+    read_unknown_receipt(fixture, None, 0).await
 }
 
 pub(super) async fn assert_single_unknown_receipt(
@@ -210,28 +267,35 @@ pub(super) async fn assert_single_unknown_receipt(
 
 async fn read_unknown_receipt(
     fixture: &CodexRouteFixture,
-    request_id: Uuid,
+    request_id: Option<Uuid>,
     active_owners: usize,
 ) -> Value {
+    let mut phase = "owner";
     let (receipt, detail) = tokio::time::timeout(Duration::from_secs(3), async {
-        let ((), receipt) = tokio::join!(
-            assert_unknown_request(fixture, request_id, active_owners),
-            async {
-                loop {
-                    if let Some(receipt) = fixture
-                        .state
-                        .pending_terminals
-                        .receipt_jsons_for_test()
-                        .into_iter()
-                        .find(|receipt| receipt["request_id"] == request_id.to_string())
-                    {
-                        return receipt;
-                    }
-                    // This probe reads the journal directory synchronously.
-                    tokio::time::sleep(OBSERVATION_INTERVAL).await;
-                }
+        let request_id = check_unknown_state(
+            &fixture.state,
+            &fixture.database_url,
+            fixture.key_id,
+            request_id,
+            active_owners,
+            &mut phase,
+        )
+        .await;
+        // The probe locks pending entries and scans the journal synchronously.
+        phase = "journal receipt";
+        let receipt = loop {
+            if let Some(receipt) = fixture
+                .state
+                .pending_terminals
+                .receipt_jsons_for_test()
+                .into_iter()
+                .find(|receipt| receipt["request_id"] == request_id.to_string())
+            {
+                break receipt;
             }
-        );
+            tokio::time::sleep(OBSERVATION_INTERVAL).await;
+        };
+        phase = "archive refs";
         let detail = fixture
             .state
             .db
@@ -241,9 +305,13 @@ async fn read_unknown_receipt(
         (receipt, detail)
     })
     .await
-    .expect(
-        "unknown terminal evidence and visible runtime failure must converge within the original budget",
-    );
+    .unwrap_or_else(|_| {
+        panic!(
+            "unknown terminal: phase={phase}, owners={}/{}",
+            fixture.state.proxy_lifecycles.active(),
+            active_owners
+        )
+    });
     assert_eq!(receipt["usage_basis"], "not_observed");
     assert_eq!(receipt["claim"]["request_id"], receipt["request_id"]);
     assert_eq!(receipt["claim"]["tenant_id"], receipt["tenant_id"]);
