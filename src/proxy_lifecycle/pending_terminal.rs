@@ -1220,6 +1220,7 @@ impl Journal {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = pending.get_mut(&receipt_id)
             && entry.snapshot.claim.is_some()
+            && !entry.operational_attempted
             && !entry.operational_reconcile
             && !entry.writes.operational.initialized()
             && let Some(owner) = activity.owner.take()
@@ -1575,6 +1576,8 @@ impl Journal {
             if let Some(entry) = pending.get_mut(&receipt_id) {
                 entry.operational_running = false;
                 entry.operational_attempted = true;
+                // Renewal covers the original writer, not a loop of fast failures.
+                entry.disconnected_owner = None;
                 match result {
                     Ok(()) => {
                         if snapshot.financial_evidence_unavailable() {
@@ -1582,7 +1585,6 @@ impl Journal {
                         }
                     }
                     Err(crate::error::AppError::Conflict(_)) => {
-                        entry.disconnected_owner = None;
                         entry.operational_reconcile = true;
                         tracing::error!(%request_id, %receipt_id, operational_acknowledged = writes.operational.initialized(), financial_state = "unknown", "terminal observation authority conflict; receipt retained for arbitration");
                     }
