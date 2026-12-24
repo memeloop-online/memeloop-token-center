@@ -469,6 +469,7 @@ impl ReceiptWrites {
 struct Pending {
     snapshot: Arc<Snapshot>,
     activity: Option<ProxyLifecycleActivity>,
+    disconnected_owner: Option<(tokio::time::Instant, super::owner::RequestOwnerLease)>,
     retained: Option<Box<dyn Send>>,
     running: bool,
     retry_after: tokio::time::Instant,
@@ -943,6 +944,7 @@ impl Journal {
             Pending {
                 snapshot: Arc::new(snapshot),
                 activity: None,
+                disconnected_owner: None,
                 retained: Some(Box::new(retained)),
                 running: false,
                 retry_after: tokio::time::Instant::now(),
@@ -1195,6 +1197,26 @@ impl Journal {
         }
     }
 
+    // Unknown usage can be acknowledged before the actual disconnect is
+    // recorded. Keep only the renewal handle, not a dispatch or activity slot.
+    pub(crate) fn retain_disconnected_owner(
+        &self,
+        receipt_id: Uuid,
+        activity: &mut ProxyLifecycleActivity,
+    ) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = pending.get_mut(&receipt_id)
+            && entry.snapshot.claim.is_some()
+            && !entry.operational_reconcile
+            && !entry.writes.operational.initialized()
+            && let Some(owner) = activity.owner.take()
+        {
+            let until = tokio::time::Instant::now()
+                + Duration::from_millis(crate::db::REQUEST_OWNER_LEASE_MILLIS as u64);
+            entry.disconnected_owner = Some((until, owner));
+        }
+    }
+
     pub(crate) fn attach_activity(
         &self,
         request_id: Uuid,
@@ -1220,6 +1242,13 @@ impl Journal {
     #[cfg(test)]
     pub(crate) async fn hold_writer_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.writer_gate.clone().acquire_owned().await.unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_disconnect_lease(&self, request_id: Uuid) -> bool {
+        self.pending.lock().unwrap().values().any(|entry| {
+            entry.snapshot.request_id == request_id && entry.disconnected_owner.is_some()
+        })
     }
 
     #[cfg(test)]
@@ -1478,6 +1507,20 @@ impl Journal {
         database: &Database,
         entry: &mut Pending,
     ) {
+        // The journal also visits running writers on every retry tick. Never
+        // renew indefinitely if the writer stalls or cannot confirm a commit.
+        if let Some((until, _)) = &entry.disconnected_owner
+            && (*until <= tokio::time::Instant::now() || entry.writes.operational.initialized())
+        {
+            if !entry.writes.operational.initialized() {
+                tracing::warn!(
+                    request_id = %entry.snapshot.request_id,
+                    receipt_id = %entry.snapshot.receipt_id,
+                    "disconnect renewal window ended before operational acknowledgement"
+                );
+            }
+            entry.disconnected_owner = None;
+        }
         if entry.snapshot.claim.is_none()
             || entry.operational_running
             || entry.operational_reconcile
@@ -1523,6 +1566,11 @@ impl Journal {
             if let Some(entry) = pending.get_mut(&receipt_id) {
                 entry.operational_running = false;
                 entry.operational_attempted = true;
+                if writes.operational.initialized()
+                    || matches!(&result, Err(crate::error::AppError::Conflict(_)))
+                {
+                    entry.disconnected_owner = None;
+                }
                 match result {
                     Ok(()) => {
                         if snapshot.financial_evidence_unavailable() {
@@ -1893,6 +1941,7 @@ impl Journal {
             entry.insert(Pending {
                 snapshot: snapshot.clone(),
                 activity: None,
+                disconnected_owner: None,
                 retained: None,
                 running: true,
                 retry_after: tokio::time::Instant::now(),
