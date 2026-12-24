@@ -8274,66 +8274,40 @@ async fn wait_for_key_conversation_archive(
     let inspection = AnyPool::connect(&state.config.database_url)
         .await
         .expect("connect conversation archive inspection pool");
-    let mut snapshot: Vec<Value> = Vec::new();
+    let expected_rows = i64::try_from(expected).expect("bounded conversation fixture size");
+    let mut last_counts = None;
     // The first session-body retry alone can take five seconds. Allow a
     // worker pass after that retry while still bounding a stalled projection.
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         let mut delay = Duration::from_millis(10);
         loop {
-            let rows = sqlx::query(
-                "SELECT o.request_id, o.projected_at, o.statistics_outcome, o.attempts,
-                    CASE WHEN o.terminal_lease_expires_at IS NOT NULL
-                        THEN o.terminal_lease_expires_at ELSE o.lease_expires_at END AS retry_or_lease_until,
-                    CAST(CASE WHEN COALESCE(o.terminal_lease_owner, NULLIF(o.lease_owner, 'terminal-v118'))
-                        IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS claimed,
-                    CAST(CASE WHEN o.semantic_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS prepared,
-                    request_spool.state AS request_archive_state,
-                    response_spool.state AS response_archive_state,
-                    CAST(CASE WHEN EXISTS (
+            let counts = sqlx::query_as::<_, (i64, i64)>(
+                "SELECT COUNT(*), COUNT(CASE WHEN o.projected_at IS NOT NULL
+                    AND o.statistics_outcome = 'session_body'
+                    AND EXISTS (
                         SELECT 1 FROM conversation_observations observation
                         WHERE observation.request_id = o.request_id AND observation.key_id = o.key_id
-                    ) THEN 1 ELSE 0 END AS BIGINT) AS observed,
-                    CAST(CASE WHEN EXISTS (
+                    ) AND EXISTS (
                         SELECT 1 FROM request_events event
                         WHERE event.request_id = o.request_id AND event.key_id = o.key_id
                             AND event.event_kind = 'projected'
-                    ) THEN 1 ELSE 0 END AS BIGINT) AS emitted
+                    ) THEN 1 END)
                  FROM conversation_projection_outbox o
-                 LEFT JOIN request_archive_spools request_spool ON request_spool.request_id = o.request_id
-                 LEFT JOIN response_archive_spools response_spool ON response_spool.request_id = o.request_id
                  WHERE o.key_id = $1",
             )
             .bind(key_id)
-            .fetch_all(&inspection)
+            .fetch_one(&inspection)
             .await
             .expect("conversation archive readiness");
-            snapshot = rows.iter().map(|row| json!({
-                "request_id": row.get::<String, _>("request_id"),
-                "projected_at": row.get::<Option<i64>, _>("projected_at"),
-                "outcome": row.get::<Option<String>, _>("statistics_outcome"),
-                "attempts": row.get::<i64, _>("attempts"),
-                "claimed": row.get::<i64, _>("claimed"),
-                "prepared": row.get::<i64, _>("prepared"),
-                "retry_or_lease_ms": row.get::<Option<i64>, _>("retry_or_lease_until")
-                    .map(|until| until.saturating_sub(memeloop_token_center::db::unix_millis())),
-                "request_archive_state": row.get::<Option<String>, _>("request_archive_state"),
-                "response_archive_state": row.get::<Option<String>, _>("response_archive_state"),
-                "observed": row.get::<i64, _>("observed"),
-                "emitted": row.get::<i64, _>("emitted"),
-            })).collect();
-            if snapshot.len() == expected && snapshot.iter().all(|row| {
-                row["projected_at"].as_i64().is_some()
-                    && row["outcome"] == "session_body"
-                    && row["observed"] == 1
-                    && row["emitted"] == 1
-            }) {
+            last_counts = Some(counts);
+            if counts == (expected_rows, expected_rows) {
                 return;
             }
             pause_archive_poll(&mut delay).await;
         }
     })
     .await;
-    if result.is_err() && std::env::var_os("MTC_CUCUMBER_PROJECTION_DIAGNOSTICS").is_some() {
+    if result.is_err() {
         let sampled_at = memeloop_token_center::db::unix_millis();
         // One post-timeout statement/snapshot; no locks, body or locator values.
         // This sample may be later than the final readiness poll above.
@@ -8349,7 +8323,8 @@ async fn wait_for_key_conversation_archive(
              t.account_projected_at AS terminal_account_projected_at,
              request_spool.state AS request_archive_state,
              response_spool.state AS response_archive_state,
-             CAST(CASE WHEN EXISTS (SELECT 1 FROM conversation_observations v WHERE v.request_id=o.request_id AND v.key_id=o.key_id) THEN 1 ELSE 0 END AS BIGINT) AS observed
+             CAST(CASE WHEN EXISTS (SELECT 1 FROM conversation_observations v WHERE v.request_id=o.request_id AND v.key_id=o.key_id) THEN 1 ELSE 0 END AS BIGINT) AS observed,
+             CAST(CASE WHEN EXISTS (SELECT 1 FROM request_events e WHERE e.request_id=o.request_id AND e.key_id=o.key_id AND e.event_kind='projected') THEN 1 ELSE 0 END AS BIGINT) AS emitted
              FROM conversation_projection_outbox o
              LEFT JOIN terminal_projection_outbox t ON t.request_id=o.request_id
              LEFT JOIN request_archive_spools request_spool ON request_spool.request_id=o.request_id
@@ -8358,7 +8333,7 @@ async fn wait_for_key_conversation_archive(
         )
         .bind(key_id)
         .bind(sampled_at)
-        .bind(i64::try_from(expected).expect("bounded conversation fixture size"))
+        .bind(expected_rows)
         .fetch_all(&inspection)
         .await;
         match diagnostic {
@@ -8372,7 +8347,6 @@ async fn wait_for_key_conversation_archive(
                         "primary_owner_present": primary.is_some(),
                         "terminal_owner_present": terminal.is_some(),
                         "owners_equal": primary.as_ref().zip(terminal.as_ref()).map(|(a,b)| a == b),
-                        "primary_owner": primary, "terminal_owner": terminal,
                         "primary_expiry_delta_ms": row.get::<Option<i64>, _>("primary_expiry_delta_ms"),
                         "terminal_expiry_delta_ms": row.get::<Option<i64>, _>("terminal_expiry_delta_ms"),
                         "terminal_present": row.get::<i64, _>("terminal_present"),
@@ -8381,6 +8355,7 @@ async fn wait_for_key_conversation_archive(
                         "conversation_projected_at": row.get::<Option<i64>, _>("projected_at"),
                         "outcome": row.get::<Option<String>, _>("statistics_outcome"),
                         "observed": row.get::<i64, _>("observed"),
+                        "emitted": row.get::<i64, _>("emitted"),
                         "request_archive_state": row.get::<Option<String>, _>("request_archive_state"),
                         "response_archive_state": row.get::<Option<String>, _>("response_archive_state"),
                         "snapshot_present": row.get::<i64, _>("snapshot_present"),
@@ -8391,20 +8366,18 @@ async fn wait_for_key_conversation_archive(
                     "archive_timeout_diagnostics {}",
                     json!({
                         "sampled_at": sampled_at, "sample_after_timeout": true,
-                        "last_readiness_snapshot": snapshot, "rows": rows
+                        "last_counts": last_counts, "rows": rows
                     })
                 );
             }
             Err(error) => eprintln!("archive_timeout_diagnostics query_failed: {error}"),
         }
-    }
-    if result.is_err() {
         report_full_context_timeout(world).await;
     }
     inspection.close().await;
     assert!(
         result.is_ok(),
-        "expected {expected} committed conversation archive for key {key_id} before timeout, observed {snapshot:?}"
+        "expected {expected} committed conversation archives for key {key_id}, last (total, ready): {last_counts:?}"
     );
 }
 
