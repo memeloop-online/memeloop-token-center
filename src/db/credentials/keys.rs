@@ -1804,6 +1804,17 @@ mod tests {
             .unwrap();
         let id = issued.key_id;
         assert_eq!(available(id).await, "100");
+        assert!(matches!(
+            database
+                .grant(
+                    issued.account_id,
+                    Decimal::ONE,
+                    "external",
+                    "weekly-external-grant"
+                )
+                .await,
+            Err(AppError::Conflict(_))
+        ));
         database.update_key_policy(id, policy("7")).await.unwrap();
         assert_eq!(available(id).await, "7");
 

@@ -4,6 +4,27 @@ use super::super::*;
 
 const WEEK_MS: i64 = 7 * 86_400_000;
 
+// Called under the same account lock as the independent credit operation.
+pub(super) async fn require_independent_wallet(
+    tx: &mut Transaction<'_, Any>,
+    account_id: Uuid,
+) -> Result<(), AppError> {
+    if sqlx::query(
+        "SELECT 1 FROM subscription_entitlements
+         WHERE account_id=$1 AND provider='weekly-budget' AND status='active'",
+    )
+    .bind(account_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some()
+    {
+        return Err(AppError::Conflict(
+            "Clear the weekly allowance before funding this wallet separately".into(),
+        ));
+    }
+    Ok(())
+}
+
 // The caller owns the key row (insert, policy update, or renewal). The existing
 // entitlement ledger accounts for spent credit and withdraws unused credit.
 pub(crate) async fn sync_weekly_budget(
@@ -753,6 +774,9 @@ async fn reconcile_entitlement_snapshot(
     now: i64,
 ) -> Result<EntitlementReconcileResult, AppError> {
     lock_entitlement_account(tx, input.account_id, tenant_id, Some(&input.currency)).await?;
+    if input.provider != "weekly-budget" {
+        require_independent_wallet(tx, input.account_id).await?;
+    }
     let existing = sqlx::query(
         "SELECT id, account_id, status, version, current_cycle_id FROM subscription_entitlements WHERE tenant_id = $1 AND provider = $2 AND external_subscription_id = $3",
     )
