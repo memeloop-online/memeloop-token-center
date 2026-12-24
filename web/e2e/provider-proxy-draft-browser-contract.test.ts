@@ -423,6 +423,9 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       let deletionMode: 'failed' | 'ready' | 'late-success' | 'late-failure' = 'failed';
       let releaseDelete: (() => void) | undefined;
       let deleteStarted: (() => void) | undefined;
+      const staleRefresh = !chinese && width === 1440;
+      let releaseList!: () => void;
+      const listGate = new Promise<void>(resolve => { releaseList = resolve; });
       const account = (id: string, tenant: string) => ({ id, tenant_external_id: tenant, name: id === firstId ? 'Primary account' : 'Second account', driver: 'http-json', auth_kind: 'api_key', connection_method: 'api_key', credential_generation: 7, credential_expires_at: null, status: 'active', can_rotate: false, can_reauthorize: false, can_refresh: false, route_count: 0, config: {}, created_at: id === firstId ? 2 : 1, updated_at: 2 });
       await page.route('**/*', async route => {
         const request = route.request(); const url = new URL(request.url());
@@ -437,10 +440,15 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
           if (deletionMode === 'late-success' || deletionMode === 'late-failure') await new Promise<void>(resolve => { releaseDelete = resolve; deleteStarted?.(); });
           if (deletionMode === 'failed' || deletionMode === 'late-failure') return route.fulfill({ status: 409, json: { error: { message: 'Fixture deletion rejected' } } });
           deleted = true;
+          if (deletionMode === 'ready') return route.fulfill({ status: 204 });
           return route.fulfill({ json: {} });
         }
         if (url.pathname === '/internal/v1/upstreams') {
           const tenant = listedTenant = url.searchParams.get('tenant_external_id') ?? 'fixture-a';
+          if (staleRefresh && deleted && deletionMode === 'ready') {
+            await listGate;
+            return route.fulfill({ json: [account(firstId, tenant), { ...account(secondId, tenant), name: 'Refreshed account' }] });
+          }
           return route.fulfill({ json: [...(!deleted && tenant === 'fixture-a' ? [account(firstId, tenant)] : []), account(secondId, tenant)] });
         }
         if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [{ id: 'http-json', display_name: 'Fixture provider', source: 'builtin', protocols: ['openai'], modalities: ['text'], config_schema: { type: 'object', properties: {} }, credential_schema: { type: 'object', properties: {} } }] });
@@ -499,7 +507,16 @@ test('account deletion clears only its workspace and ordinary tooltips omit tech
       deletionMode = 'ready';
       await remove.click(); await proceed.click();
       await details.waitFor({ state: 'detached' });
-      await page.locator(`[data-upstream-id="${firstId}"]`).waitFor({ state: 'detached' });
+      if (staleRefresh) {
+        // The old row must already be absent while the server is still reading the list.
+        await page.locator(`[data-manage-account-trigger="${secondId}"]`).waitFor();
+        assert.equal(await page.locator(`[data-upstream-id="${firstId}"]`).count(), 0);
+        releaseList();
+        await page.locator(`[data-upstream-id="${secondId}"]`).getByText('Refreshed account', { exact: true }).first().waitFor();
+        assert.equal(await page.locator(`[data-upstream-id="${firstId}"]`).count(), 0, 'a stale list must not restore a deleted account');
+      } else {
+        await page.locator(`[data-upstream-id="${firstId}"]`).waitFor({ state: 'detached' });
+      }
       assert.equal(await page.locator('.provider-detail-workspace').count(), 0, 'deleted accounts never remain as fallback details');
       await page.locator(`[data-manage-account-trigger="${secondId}"]`).waitFor();
       await page.screenshot({ path: `${artifacts}/accounts-list--deleted--${locale}--${width}x${height}--light.png`, fullPage: true });
