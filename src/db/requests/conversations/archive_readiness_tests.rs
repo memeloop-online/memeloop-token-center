@@ -4320,6 +4320,21 @@ async fn postgres_unnamed_prepared_body_completes_alongside_online_writer() {
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
     let owner = fixture.claim().await;
+    // A row trigger would miss a speculative rewrite matching zero rows.
+    sqlx::query(
+        "CREATE FUNCTION reject_body_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'unexpected body rewrite on first publication'; END; $$",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_body_rewrite BEFORE UPDATE OF leaf_node_hash
+         ON conversation_observations FOR EACH STATEMENT EXECUTE FUNCTION reject_body_rewrite()",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let mut online = db.pool.begin().await.unwrap();
     lock_request_stats_writer_in_transaction(&mut online)
         .await
