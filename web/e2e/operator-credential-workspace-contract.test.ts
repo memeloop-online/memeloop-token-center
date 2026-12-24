@@ -453,7 +453,10 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       await groups.waitFor();
       assert.equal(await routes.isVisible(), true, 'individual models are visible alongside model groups');
       await routes.fill('Spark disabled');
-      assert.equal(await client.getByRole('option').count(), 0, 'unselected disabled routes are absent, not a wall of unusable search results');
+      const modelList = create.getByRole('listbox', { name: english ? 'Individual relay models' : '单独授权的中转模型', exact: true });
+      await modelList.waitFor();
+      const modelOptions = modelList.getByRole('option');
+      assert.equal(await modelOptions.count(), 0, 'disabled routes are absent from the model picker');
       await routes.press('Enter');
       assert.equal(await create.locator('.selection-chip').count(), 0, 'disabled routes cannot become implicit new grants');
       await client.mouse.move(0, 0);
@@ -463,9 +466,10 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       await routes.press('ArrowDown');
       assert.match(await routes.evaluate(input => document.getElementById(input.getAttribute('aria-activedescendant')!)?.textContent ?? ''), /Team Kimi/, 'ArrowDown stays on an available account route');
       await routes.fill('Research model');
-      await client.getByRole('option').filter({ hasText: 'Personal Kimi' }).waitFor();
-      assert.equal(await client.getByRole('option').count(), 2, 'seven inactive copies are hidden while the two active accounts stay distinct');
-      assert.equal(await client.getByRole('option').filter({ hasText: 'Personal Kimi' }).locator('span').textContent(), 'Research model', 'distinct account descriptions and inactive history do not add technical suffixes');
+      const personalModel = modelOptions.filter({ hasText: 'Personal Kimi' });
+      await personalModel.waitFor();
+      assert.equal(await modelOptions.count(), 2, 'seven inactive copies are hidden while the two active accounts stay distinct');
+      assert.equal(await personalModel.locator('span').textContent(), 'Research model', 'distinct account descriptions and inactive history do not add technical suffixes');
       await routes.fill('Personal Kimi');
       await routes.press('ArrowDown');
       await routes.press('Enter');
