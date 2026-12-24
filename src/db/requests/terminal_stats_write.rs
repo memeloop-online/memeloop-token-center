@@ -865,11 +865,23 @@ impl Database {
         let owner = lease_owner.to_string();
         timings.enter(StatsWriteStage::OutboxClaim);
         let now = unix_millis();
+        // The stats gate already fences retention. Read the boundary with
+        // the leased row instead of issuing a second query per fact.
+        macro_rules! leased_task {
+            ($version:literal, $lock:literal) => {
+                concat!("SELECT ", $version, "tenant_id, key_id, account_id, reservation_id, cost_micros,
+                    account_projected_at, created_at, completed_at, statistics_outcome,
+                    (SELECT COUNT(*) FROM observability_prune_boundaries
+                     WHERE scope='global' AND before_day > t.created_at / 86400000) AS pruned
+                    FROM terminal_projection_outbox t WHERE request_id=$1 AND projected_at IS NULL
+                    AND lease_owner=$2 AND lease_expires_at > $3", $lock)
+            };
+        }
         let claimed = sqlx::query(match self.backend {
             // Keep the original tuple version as a short-lived fence if the
             // prepared notification must move to a cursor-only transaction.
-            DatabaseBackend::PostgreSql => "SELECT xmin::text AS receipt_version, tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR UPDATE",
-            DatabaseBackend::Sqlite => "SELECT tenant_id, key_id, account_id, reservation_id, cost_micros, account_projected_at, created_at, completed_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3",
+            DatabaseBackend::PostgreSql => leased_task!("xmin::text AS receipt_version, ", " FOR UPDATE OF t"),
+            DatabaseBackend::Sqlite => leased_task!("", ""),
         })
         .bind(&request_id)
         .bind(&owner)
@@ -885,8 +897,7 @@ impl Database {
             return Err(AppError::Conflict("terminal statistics receipt lacks account acknowledgement".into()));
         }
         timings.enter(StatsWriteStage::FactWrite);
-        let created_at: i64 = task.try_get("created_at")?;
-        let pruned = statistics_pruned_in_transaction(&mut transaction, created_at).await?;
+        let pruned = task.try_get::<i64, _>("pruned")? != 0;
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
@@ -983,20 +994,22 @@ impl Database {
         // The claimed outbox row and its acknowledgement are the financial
         // publication fence; semantic archive also use this event kind.
         let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats) && !pruned;
-        let acknowledged = sqlx::query(
-            "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL",
+        // Build the event from the exact row acknowledged by this owner.
+        let draft_row = sqlx::query(
+            "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL
+             RETURNING CAST($5 AS TEXT) AS event_id, tenant_id, key_id, request_id,
+                completed_at AS event_at, CAST('projected' AS TEXT) AS event_kind,
+                protocol, model, CAST(status_code AS BIGINT) AS status_code, duration_ms,
+                input_tokens, output_tokens, cost_micros, NULLIF(error_code, '') AS error_code",
         )
         .bind((!defer_notification).then_some(now))
         .bind(if pruned { "pruned" } else { "applied" })
         .bind(&request_id)
         .bind(&owner)
-        .execute(&mut *transaction)
-        .await?;
-        if acknowledged.rows_affected() != 1 {
-            return Err(AppError::Conflict(
-                "terminal statistics write owner changed".into(),
-            ));
-        }
+        .bind(Uuid::nil().to_string())
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(|| AppError::Conflict("terminal statistics write owner changed".into()))?;
         if !notification_only {
             timings.enter(StatsWriteStage::NativeCapture);
             super::super::history_immutable_outbox::capture_native_in_transaction(
@@ -1010,26 +1023,9 @@ impl Database {
         } else {
         let pending_started = super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, &request_id, !self.legacy163_mode()?).await?;
         timings.enter(StatsWriteStage::EventPrepare);
-        let draft_cursor = crate::db::RequestEventCursor {
-            event_id: Uuid::nil().to_string(),
-            event_at: task.try_get("completed_at")?,
-        };
-        let draft_row = sqlx::query(
-            r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(request_id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST('projected' AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(NULLIF(error_code, '') AS TEXT) AS error_code FROM terminal_projection_outbox WHERE request_id = $3"#,
-        )
-        .bind(&draft_cursor.event_id)
-        .bind(draft_cursor.event_at)
-        .bind(&request_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let prepared = match draft_row.as_ref() {
-            Some(row) => Some(
-                crate::db::history_immutable_outbox::EventDraft::from_row(row)?
-                    .prepare(&mut transaction)
-                    .await?,
-            ),
-            None => None,
-        };
+        let prepared = Some(crate::db::history_immutable_outbox::EventDraft::from_row(&draft_row)?
+            .prepare(&mut transaction)
+            .await?);
         (pending_started, prepared)
         };
         // Snapshots read the individual fact, not its aggregates. Take shared

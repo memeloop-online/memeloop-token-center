@@ -659,11 +659,24 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     periodic!(
         "terminal_stats_write",
         WRITE_INTERVAL,
-        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            if process_terminal_stats_write_batch(state, Uuid::now_v7()).await {
+        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
+            while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+                let limit = projection_batch_limit(state, false);
+                let projected =
+                    process_terminal_stats_write_batch_with_limit(state, Uuid::now_v7(), limit)
+                        .await;
+                if projected == 0 {
+                    break;
+                }
                 // Coalesce a committed batch into one local refill. Periodic
                 // scans still cover other processes and interrupted workers.
                 stats_ready.notify_one();
+                // A full successful batch can leave ready facts behind. Never
+                // spin on a released lease, a partial batch or a failed write.
+                if projected != limit {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
         }
     );
@@ -1454,20 +1467,11 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     .await;
 }
 
-async fn process_terminal_stats_write_batch(state: &AppState, lease_owner: Uuid) -> bool {
-    process_terminal_stats_write_batch_with_limit(
-        state,
-        lease_owner,
-        projection_batch_limit(state, false),
-    )
-    .await
-}
-
 async fn process_terminal_stats_write_batch_with_limit(
     state: &AppState,
     lease_owner: Uuid,
     limit: i64,
-) -> bool {
+) -> i64 {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
@@ -1483,7 +1487,7 @@ async fn process_terminal_stats_write_batch_with_limit(
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 error_category = error.diagnostic_category(),
                 "worker failed to claim terminal statistics write");
-            return false;
+            return 0;
         }
     };
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
@@ -1518,7 +1522,7 @@ async fn process_terminal_stats_write_batch_with_limit(
             stage_failures = ?batch.stage_failures,
             "terminal statistics batch timing");
     }
-    batch.projected > 0
+    batch.projected as i64
 }
 
 async fn process_metered_usage_write_batch(state: &AppState, lease_owner: Uuid) {
