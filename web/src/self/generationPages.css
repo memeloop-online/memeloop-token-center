@@ -13,3 +13,4 @@
 }
 .self-generations-page .panel-title { margin-bottom: 16px; }
 .self-generate-page .generation-create { max-width: 920px; }
+.self-generate-page .generation-draft { min-width: 0; margin: 0; padding: 0; border: 0; }

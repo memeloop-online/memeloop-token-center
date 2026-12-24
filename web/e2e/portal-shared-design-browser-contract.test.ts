@@ -41,14 +41,70 @@ test('Public entry isolates deployment HTML and keeps the requested workspace be
     assert.equal(await workspace.count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await page.route('**/self/v1/key', route => route.fulfill({ json: { key_id: 'fixture', alias: 'Fixture', credential_generation: 1, currency: 'USD' } }));
+    await page.route('**/v1/models', route => route.fulfill({ json: { data: [] } }));
     await page.locator('.self-sign-in input').fill('fixture-client-token');
     await page.locator('.self-sign-in button[type="submit"]').click();
     await page.locator('.app-main-content[data-route="generate"]').waitFor();
+    await page.getByText(/No image or video generation models|没有可用的图片或视频生成模型/).waitFor();
+    assert.equal(await page.locator('.generation-create select, .generation-create button').count(), 0);
     assert.equal(await page.locator('.public-landing').count(), 0);
     await page.locator('.clear-credential').click();
     await page.locator('.self-sign-in').waitFor();
     assert.equal(await workspace.count(), 0);
     assert.equal(page.url(), `${origin}/portal?view=generate`);
+  } finally { await browser.close(); await server.close(); }
+});
+
+test('a late image submission cannot clear the video draft', { timeout: 60000 }, async () => {
+  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer!.address();
+  assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('**/self/v1/key', route => route.fulfill({ json: { key_id: 'fixture', credential_generation: 1, currency: 'USD' } }));
+    const model = { id: 'fixture-model', modalities: ['image', 'video'],
+      generation_schema: { type: 'object', properties: { prompt: { type: 'string' }, style: { type: 'string' } } } };
+    await page.route('**/v1/models', route => route.fulfill({ json: { data: [model] } }));
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const endpoint = '**/v1/images/generations';
+    await page.route(endpoint, async route => { await pending; await route.fulfill({ json: { id: 'fixture-job' } }); });
+    await page.goto(`http://127.0.0.1:${address.port}/portal?view=generate`);
+    await page.locator('.self-sign-in input').fill('fixture-client-token');
+    await page.locator('.self-sign-in button[type="submit"]').click();
+    const panel = page.locator('.generation-create');
+    const kind = panel.locator('select');
+    const prompt = panel.locator('textarea');
+    await kind.selectOption('video');
+    await panel.locator('input[type="number"]').fill('12');
+    await prompt.fill('first draft');
+    await kind.selectOption('image');
+    assert.equal(await prompt.inputValue(), 'first draft');
+    await panel.locator('.model-picker-trigger').click();
+    await page.getByRole('option', { name: /fixture-model/ }).click();
+    const style = panel.locator('#root_style');
+    await style.fill('first style');
+    await Promise.all([page.waitForRequest(endpoint), panel.locator('button[type="submit"]').click()]);
+    assert.equal(await panel.locator('.model-picker-trigger').isDisabled(), true);
+    assert.equal(await prompt.isDisabled(), true);
+    assert.equal(await style.isDisabled(), true);
+    assert.equal(await kind.isEnabled(), true);
+    await kind.selectOption('video');
+    assert.equal(await panel.locator('input[type="number"]').inputValue(), '5');
+    await panel.locator('.model-picker-trigger').click();
+    await page.getByRole('option', { name: /fixture-model/ }).click();
+    assert.equal(await style.inputValue(), '');
+    await style.fill('new style');
+    await prompt.fill('new video draft');
+    const response = page.waitForResponse(endpoint);
+    release();
+    await (await response).finished();
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    assert.equal(await prompt.inputValue(), 'new video draft');
+    assert.equal(await style.inputValue(), 'new style');
+    assert.equal(await panel.locator('.notice.success').count(), 0);
   } finally { await browser.close(); await server.close(); }
 });
 
