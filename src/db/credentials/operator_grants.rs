@@ -229,5 +229,18 @@ mod tests {
             new_grant, grant,
             "regrant cannot revive an existing session"
         );
+        assert_eq!(database.list_service_tokens().await.unwrap().len(), 1);
+        database
+            .set_service_token_status(machine.service_id, "revoked")
+            .await
+            .unwrap();
+        assert!(database.list_service_tokens().await.unwrap().is_empty());
+        let (current, human, _) = database
+            .read_operator_human_grant(issuer, selector)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current, new_grant);
+        assert!(human.allows("requests:read"));
     }
 }
