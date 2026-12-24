@@ -454,7 +454,9 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
       assert.equal(await routes.isVisible(), true, 'individual models are visible alongside model groups');
       await routes.fill('Spark disabled');
       const modelList = create.getByRole('listbox', { name: english ? 'Individual relay models' : '单独授权的中转模型', exact: true });
-      await modelList.waitFor();
+      // An empty listbox has no height. The visible empty state is its sibling.
+      await modelList.waitFor({ state: 'attached' });
+      await modelList.locator('..').locator('.combobox-empty').waitFor();
       const modelOptions = modelList.getByRole('option');
       assert.equal(await modelOptions.count(), 0, 'disabled routes are absent from the model picker');
       await routes.press('Enter');
