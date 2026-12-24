@@ -873,21 +873,12 @@ impl Database {
                 // Report once per generation, after releasing both the socket
                 // and followers. Queue time includes any preceding generation.
                 if let Some(request_id) = crate::api::current_proxy_request_id() {
-                    for (phase, elapsed_ms) in [
-                        (
-                            "authorized_candidate_detail_queue",
-                            acquired_at.duration_since(queued_at).as_millis() as u64,
-                        ),
-                        ("authorized_candidate_detail_sql", sql_ms),
-                    ] {
-                        tracing::info!(
-                            %request_id,
-                            phase,
-                            outcome = "completed",
-                            elapsed_ms,
-                            "proxy phase observation"
-                        );
-                    }
+                    tracing::info!(
+                        %request_id,
+                        queue_ms = acquired_at.duration_since(queued_at).as_millis() as u64,
+                        sql_ms,
+                        "authorized candidate reader timings"
+                    );
                 }
                 row
             }
