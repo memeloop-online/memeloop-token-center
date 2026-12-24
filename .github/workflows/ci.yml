@@ -426,12 +426,6 @@ jobs:
       - run: npm ci --no-audit
       - run: npm run build
       - run: npm run typecheck:e2e
-      - name: Retain built browser app for read-only UI acceptance
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
-        with:
-          name: browser-app-${{ github.sha }}
-          path: web/dist/
-          retention-days: 3
       - uses: ./.github/actions/local-debian-tools
         if: runner.environment == 'self-hosted'
         with:
@@ -449,7 +443,14 @@ jobs:
       - run: npm run test:e2e
         env:
           MTC_E2E_BINARY: ${{ env.MTC_RELEASE_GATEWAY_BINARY || format('{0}/target/debug/memeloop-token-center', github.workspace) }}
-
+      # This preview is for manual review; release builds use their own artifacts.
+      - name: Retain browser preview for UI review
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        continue-on-error: true
+        with:
+          name: browser-app-${{ github.sha }}
+          path: web/dist/
+          retention-days: 3
 
   web-browser:
     needs: changes
