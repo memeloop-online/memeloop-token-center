@@ -19,6 +19,7 @@ use crate::{
 
 mod owner;
 pub(crate) mod pending_terminal;
+pub(crate) use owner::watch_disconnect_write;
 
 #[derive(Default)]
 pub(crate) struct ProxyLifecycleCounter {

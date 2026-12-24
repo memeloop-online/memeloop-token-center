@@ -276,6 +276,12 @@ async fn assert_network_cancellation(reset_stream: bool, pre_header: bool) {
             .await,
         Err(crate::codex_clients::DispatchError::Capacity)
     ));
+    let journal = &fixture.state.pending_terminals;
+    let blocked_writer = if pre_header {
+        None
+    } else {
+        Some(journal.hold_operational_for_test().await)
+    };
     let cancellation_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     if reset_stream {
         request_stream.send_reset(http2::Reason::CANCEL);
@@ -321,7 +327,12 @@ async fn assert_network_cancellation(reset_stream: bool, pre_header: bool) {
     let settled_request_id = rows[0].request_id;
     if let Some(request_id) = request_id {
         assert_eq!(settled_request_id, request_id);
+        assert!(
+            journal.holds_disconnect_lease(request_id),
+            "the queued disconnect must retain renewal after dispatch and activity release"
+        );
     }
+    drop(blocked_writer);
     let expected_error = if pre_header {
         "request_cancelled"
     } else {
@@ -339,6 +350,13 @@ async fn assert_network_cancellation(reset_stream: bool, pre_header: bool) {
         )
         .await;
         assert_eq!(receipt["terminal_cause"], "client_disconnected");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while journal.holds_disconnect_lease(settled_request_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the acknowledged disconnect must release its renewal");
         assert!(upstream.resets.try_recv().is_err());
         // The request owner and dispatch lane are already released. Only
         // the bounded original-body capture waits for the supplier's EOF.

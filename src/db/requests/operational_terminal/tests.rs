@@ -1423,7 +1423,8 @@ pub(crate) async fn expired_owner_page_contract() {
             Uuid::now_v7(),
             &terminal,
             ProxyRequestUpstreamAttribution::KeepSelected,
-            true
+            true,
+            None
         )
         .await,
         Err(AppError::Conflict(_))
@@ -1442,7 +1443,8 @@ pub(crate) async fn expired_owner_page_contract() {
             Uuid::now_v7(),
             &terminal,
             ProxyRequestUpstreamAttribution::KeepSelected,
-            true
+            true,
+            None
         )
         .await,
         Err(AppError::Conflict(_))
@@ -1455,7 +1457,8 @@ pub(crate) async fn expired_owner_page_contract() {
             Uuid::now_v7(),
             &terminal,
             ProxyRequestUpstreamAttribution::KeepSelected,
-            true
+            true,
+            None
         )
         .await,
         Err(AppError::Conflict(_))

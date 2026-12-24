@@ -211,7 +211,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
             Some(upstream_account_id),
             Some(credential_generation),
         );
-        let _proxy_lifecycle_permit = proxy_lifecycle_permit;
+        let mut proxy_lifecycle_permit = proxy_lifecycle_permit;
         let _dispatch_permit = dispatch_permit;
         let request_memory = memory;
         let _stream_activity = stream_activity;
@@ -272,6 +272,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
         let deadline_tenant_id = tenant_id;
         let mut wait_diagnostics = wait_diagnostics::WaitDiagnostics::default();
         let waits = &mut wait_diagnostics;
+        let activity = &mut proxy_lifecycle_permit;
         let lifecycle = Box::pin(async move {
             let stream_phase = proxy_diagnostics::Phase::account(
                 diagnostic_context,
@@ -1078,6 +1079,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 #[cfg(test)]
                 finalization_test_gate::wait(request_id).await;
                 finalize_streaming_lifecycle(StreamingFinalizationInput {
+                    activity,
                     output_timing,
                     state: &background_state,
                     status_code,

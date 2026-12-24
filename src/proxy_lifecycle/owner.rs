@@ -149,6 +149,29 @@ impl Drop for RequestOwnerLease {
     }
 }
 
+// Observe inactivity, not total queue time. A stalled write can still commit:
+// abandon only renewal, never cancel or restart its SQL.
+pub(crate) async fn watch_disconnect_write<T>(
+    write: impl std::future::Future<Output = T>,
+    progress: impl Fn() -> Option<u64>,
+    on_stall: impl FnOnce(),
+) -> T {
+    tokio::pin!(write);
+    let mut last = progress();
+    loop {
+        if let Ok(result) = tokio::time::timeout(MAX_PROXY_FINALIZATION_LIFETIME, &mut write).await
+        {
+            return result;
+        }
+        let current = progress();
+        if current == last {
+            on_stall();
+            return write.await;
+        }
+        last = current;
+    }
+}
+
 async fn renew_owner_until_lost<F, Renewal>(
     started: tokio::time::Instant,
     lost: watch::Sender<bool>,
@@ -249,6 +272,54 @@ mod tests {
         assert!(renewals.load(Ordering::SeqCst) >= 100);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_renews_across_queue_progress_then_releases_without_cancelling_sql() {
+        let (lost, mut listener) = watch::channel(false);
+        let renewals = Arc::new(AtomicUsize::new(0));
+        let observed = renewals.clone();
+        let owner = RequestOwnerLease {
+            task: tokio::spawn(renew_owner_until_lost(Instant::now(), lost, move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(RenewalStatus::Active))
+            })),
+        };
+        let progress = std::cell::Cell::new(Some(0));
+        let (commit, result) = tokio::sync::oneshot::channel();
+        let mut writer = Box::pin(watch_disconnect_write(
+            result,
+            || progress.get(),
+            || drop(owner),
+        ));
+        assert!(futures_util::poll!(&mut writer).is_pending());
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        for turn in 1..=10 {
+            progress.set(Some(turn));
+            tokio::time::advance(INTERVAL).await;
+            tokio::task::yield_now().await;
+            assert!(futures_util::poll!(&mut writer).is_pending());
+        }
+        assert!(started.elapsed() > LIFETIME);
+        assert!(renewals.load(Ordering::SeqCst) >= 9);
+        assert!(listener.has_changed().is_ok());
+
+        // Checkout is progress once. A stuck transaction then loses renewal,
+        // while the original writer can still receive the commit result.
+        progress.set(None);
+        for _ in 0..2 {
+            tokio::time::advance(MAX_PROXY_FINALIZATION_LIFETIME).await;
+            assert!(futures_util::poll!(&mut writer).is_pending());
+        }
+        assert!(
+            tokio::time::timeout(INTERVAL, listener.changed())
+                .await
+                .expect("stalled writer retained renewal")
+                .is_err()
+        );
+        commit.send(42).unwrap();
+        assert_eq!(writer.await.unwrap(), 42);
     }
 
     #[tokio::test(start_paused = true)]

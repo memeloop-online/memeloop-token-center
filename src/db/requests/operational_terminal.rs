@@ -96,8 +96,43 @@ impl Database {
             terminal,
             upstream_attribution,
             false,
+            None,
         )
         .await
+    }
+
+    // Once checked out, unrelated pool turnover is no longer progress for
+    // this writer. Keep the same acquisition and SQL future even on a stall.
+    pub(crate) async fn observe_disconnect_write(
+        &self,
+        claim: &PendingProxySettlementClaim,
+        receipt_id: Uuid,
+        terminal: &PendingProxyOperationalTerminal,
+        attribution: ProxyRequestUpstreamAttribution,
+        on_stall: impl FnOnce(),
+    ) -> Result<PendingProxyOperationalTerminalAck, AppError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let started = AtomicBool::new(false);
+        let write = async {
+            let connection = self.acquire_request_connection("write_transaction").await?;
+            started.store(true, Ordering::Release);
+            self.record_pending_proxy_operational_terminal_inner(
+                claim,
+                receipt_id,
+                terminal,
+                attribution,
+                false,
+                Some(self.completed_read(connection)),
+            )
+            .await
+        };
+        let progress = || {
+            (!started.load(Ordering::Acquire)).then(|| {
+                let (_, _, _, _, returned, _) = self.pool.diagnostics().snapshot();
+                returned
+            })
+        };
+        crate::proxy_lifecycle::watch_disconnect_write(write, progress, on_stall).await
     }
 
     // Construct this terminal future outside its caller's poll frame. Keep
@@ -110,6 +145,7 @@ impl Database {
         terminal: &'a PendingProxyOperationalTerminal,
         upstream_attribution: ProxyRequestUpstreamAttribution,
         require_expired: bool,
+        checkout: Option<AdmissionConnection>,
     ) -> std::pin::Pin<
         Box<
             impl std::future::Future<Output = Result<PendingProxyOperationalTerminalAck, AppError>>
@@ -137,7 +173,7 @@ impl Database {
                 )
             })?;
             let operational_digest = blake3::hash(&bytes).to_hex().to_string();
-            let mut tx = self.begin_write_transaction().await?;
+            let mut tx = self.begin_write_transaction_with(checkout).await?;
             let locator = sqlx::query(
             "SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3",
         )
@@ -533,6 +569,7 @@ impl Database {
                     &terminal,
                     ProxyRequestUpstreamAttribution::KeepSelected,
                     true,
+                    None,
                 )
                 .await
             {

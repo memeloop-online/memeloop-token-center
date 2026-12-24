@@ -4,6 +4,7 @@ use super::*;
 /// the response body, while this typed boundary owns settlement and the two
 /// route health guards.
 pub(super) struct StreamingFinalizationInput<'a> {
+    pub(super) activity: &'a mut crate::proxy_lifecycle::ProxyLifecycleActivity,
     pub(super) output_timing: super::timing::OutputTiming,
     pub(super) state: &'a AppState,
     pub(super) status_code: i64,
@@ -203,6 +204,7 @@ fn trusted_streaming_terminal_usage(
 
 pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInput<'_>) {
     let StreamingFinalizationInput {
+        activity,
         output_timing,
         state,
         status_code,
@@ -429,6 +431,11 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
             lifecycle_deadline,
         ),
     );
+    if transport_error == Some("downstream_disconnected") {
+        state
+            .pending_terminals
+            .retain_disconnected_owner(receipt_id, activity);
+    }
     state
         .pending_terminals
         .start_operational_observation(receipt_id);
