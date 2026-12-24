@@ -44,8 +44,7 @@ async function nextPaint(page: Page) {
 
 async function openRowEditor(page: Page, alias: string) {
   const row = page.getByRole('group', { name: alias, exact: true });
-  await row.getByRole('button', { name: 'More actions', exact: true }).click();
-  await page.getByRole('menuitem', { name: 'Edit', exact: true }).click();
+  await row.getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.locator('.credential-edit-panel');
   await editor.waitFor();
   return editor;
@@ -223,8 +222,7 @@ test('client credential saves finish after Back while refreshes preserve current
     await refresh.getByText('Refresh target 101', { exact: true }).waitFor();
     const beforeStatusRefresh = await snapshot(refresh);
     const rowToSuspend = refresh.getByRole('group', { name: 'Refresh target 002', exact: true });
-    await rowToSuspend.getByRole('button', { name: 'More actions', exact: true }).click();
-    await refresh.getByRole('menuitem', { name: 'Suspend credential', exact: true }).click();
+    await rowToSuspend.getByRole('button', { name: 'Suspend credential', exact: true }).click();
     await refresh.waitForFunction((count) => (window as unknown as { credentialFixture: FixtureSnapshot }).credentialFixture.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length > count, beforeStatusRefresh.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length);
     editor = await openRowEditor(refresh, 'Refresh target 101');
     const retainedDraft = editor.getByRole('textbox', { name: 'Credential alias', exact: true });
@@ -252,8 +250,7 @@ test('client credential saves finish after Back while refreshes preserve current
     const pendingMore = await snapshot(coalesced);
     const pendingMoreReads = pendingMore.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length;
     const pendingRow = coalesced.getByRole('group', { name: 'Refresh target 002', exact: true });
-    await pendingRow.getByRole('button', { name: 'More actions', exact: true }).click();
-    await coalesced.getByRole('menuitem', { name: 'Suspend credential', exact: true }).click();
+    await pendingRow.getByRole('button', { name: 'Suspend credential', exact: true }).click();
     await coalesced.getByText('Suspended Refresh target 002', { exact: true }).waitFor();
     await nextPaint(coalesced);
     const afterQueuedRefresh = await snapshot(coalesced);
@@ -276,8 +273,7 @@ test('client credential saves finish after Back while refreshes preserve current
     await staleRefresh.getByText('Refresh target 101', { exact: true }).waitFor();
     const beforeStaleRefresh = await snapshot(staleRefresh);
     const staleRow = staleRefresh.getByRole('group', { name: 'Refresh target 002', exact: true });
-    await staleRow.getByRole('button', { name: 'More actions', exact: true }).click();
-    await staleRefresh.getByRole('menuitem', { name: 'Suspend credential', exact: true }).click();
+    await staleRow.getByRole('button', { name: 'Suspend credential', exact: true }).click();
     await staleRefresh.waitForFunction((count) => (window as unknown as { credentialFixture: FixtureSnapshot }).credentialFixture.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length > count, beforeStaleRefresh.requests.filter(request => request.method === 'GET' && request.path.startsWith('/internal/v1/keys?')).length);
     await staleRefresh.getByRole('searchbox').fill('Refresh target 001');
     await staleRefresh.getByText('Showing 1 of 1 loaded credentials.', { exact: true }).waitFor();

@@ -50,8 +50,8 @@ test('route credentials stay off the list critical path and load inside an opene
     assert.equal(openedCalls.filter((call) => new URL(call, 'http://fixture').pathname === '/internal/v1/keys').length, 1,
       'opening create performs one authoritative credential inventory read');
 
-    await page.getByRole('button', { name: '3. Model access', exact: true }).click();
-    await page.getByRole('button', { name: 'Individual credential grants (0)', exact: true }).click();
+    await page.getByRole('group', { name: '3. Model access', exact: true }).waitFor();
+    await page.getByRole('group', { name: 'Individual credential grants (0)', exact: true }).waitFor();
     const credentialField = page.locator('.create-journey .multi-combobox').filter({
       has: page.getByRole('combobox', { name: 'Grant to specific credentials', exact: true }),
     });

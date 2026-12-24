@@ -126,7 +126,7 @@ export function AuthorizationCodeConnection({ token, tenant, provider, existing,
     <p>{copy.network}: {existing ? copy.retainedNetwork : selectedGroup ? `${groupCopy.title} · ${selectedGroup.name}` : groupId ? groupCopy.refreshRequired : useProxy ? `${copy.proxy} · ${copy.private}` : copy.direct}</p>
     {existing && !session && !submitted && <Button appearance="primary" type="button" disabled={!token || !tenant || busy || connectionEditing} onClick={() => void start({})}>{t(busy ? 'common.loading' : 'common.startLogin')}</Button>}
     {!existing && !session && !submitted && <>
-      <ProviderProxyOptions invalid={!groupValid || (useProxy && !isGenericProxyUrlInput(proxy.trim()))}>
+      <ProviderProxyOptions>
         {groupsState.kind === 'ready' && groupAccess?.allowed && <>
           <p className="field-hint">{groupCopy.loginHint}</p>
           <TransportProxyGroupFields groups={groups} groupId={groupId} initialMember={initialMember} disabled={busy || !groupsReady} emptyLabel={groupCopy.noGroup} onGroupChange={value => { setGroupId(value); setInitialMember(''); if (value) { setUseProxy(false); setProxy(''); } }} onMemberChange={setInitialMember} />

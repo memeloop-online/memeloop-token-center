@@ -17,25 +17,17 @@ test('advanced validation remains discoverable without losing field values or mo
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-form-sections.html`);
     const timeout = page.getByRole('spinbutton', { name: 'Timeout seconds' });
-    const advanced = page.getByRole('button', { name: 'Other optional settings', exact: true });
     await page.getByLabel('Connection name').waitFor();
-    assert.equal(await advanced.getAttribute('aria-expanded'), 'false');
+    await timeout.waitFor({ state: 'visible' });
     await page.getByLabel('Required network scope').waitFor({ state: 'visible' });
     await page.getByLabel('Required video interface').waitFor({ state: 'visible' });
     await page.getByRole('button', { name: 'Save fixture' }).click();
     await timeout.waitFor({ state: 'visible' });
-    assert.equal(await timeout.evaluate(element => document.activeElement === element), true, 'validation opens and focuses the invalid advanced field');
+    assert.equal(await timeout.evaluate(element => element.matches(':invalid, [aria-invalid="true"]')), true, 'invalid timeout is marked in place');
     await timeout.fill('30');
-    await advanced.focus();
-    await page.keyboard.press('Enter');
-    await timeout.waitFor({ state: 'hidden' });
-    await page.keyboard.press('Enter');
-    assert.equal(await timeout.inputValue(), '30');
     await page.getByLabel('Plugin extension').waitFor({ state: 'visible' });
     await page.getByLabel('Image model').fill('image-example');
-    await advanced.click();
-    await page.getByLabel('Image model').waitFor({ state: 'hidden' });
-    await advanced.click();
+    assert.equal(await timeout.inputValue(), '30');
     assert.equal(await page.getByLabel('Image model').inputValue(), 'image-example');
     for (const theme of ['light', 'dark']) {
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);

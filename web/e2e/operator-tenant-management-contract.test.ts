@@ -54,52 +54,58 @@ test('tenant management has one sidebar route and single-default scope stays imp
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(fixture(address.port, 'default', 'overview'));
     const tenantLink = page.getByRole('link', { name: 'Identity management', exact: true });
+    const serviceLink = page.locator('[aria-labelledby="app-nav-section-system"]').getByRole('link', { name: 'Service credentials', exact: true });
+    const personalLink = page.locator('[aria-labelledby="app-nav-section-identity"]').getByRole('link', { name: 'Personal settings', exact: true });
+    await personalLink.click();
+    const session = page.getByRole('region', { name: 'Current session', exact: true });
+    await session.getByText('No groups', { exact: true }).waitFor();
+    await session.getByText('Not provided by the identity provider', { exact: true }).waitFor();
+    await session.getByText('Read tenants', { exact: true }).waitFor();
+    assert.equal(await session.getByText('No roles', { exact: true }).count(), 0);
+    assert.equal(await personalLink.getAttribute('aria-current'), 'page');
+    await page.goBack();
+    await page.locator('.app-main-content[data-route="overview"]').waitFor();
     progress('sidebar: enter tenant management');
     await tenantLink.click();
     await page.getByRole('heading', { name: 'Tenant management', exact: true }).waitFor();
     assert.equal(await page.getByRole('link', { name: 'Identity management', exact: true }).count(), 1);
     assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
     assert.equal(await page.locator('.tenant-scope-switcher').count(), 0, 'a sole default tenant must not render scope controls');
-    const session = page.getByRole('region', { name: 'Current session', exact: true });
-    await session.getByText('No groups', { exact: true }).waitFor();
-    await session.getByText('Not provided by the identity provider', { exact: true }).waitFor();
-    await session.getByText('Read tenants', { exact: true }).waitFor();
-    assert.equal(await session.getByText('No roles', { exact: true }).count(), 0);
+    assert.equal(await session.count(), 0);
     assert.ok((await fixtureCalls(page)).some((call) => call === 'GET /internal/v1/tenant-management'));
     assert.equal(new URL(page.url()).pathname, '/tenants');
-    assert.equal(await page.getByRole('link', { name: 'Service credentials', exact: true }).count(), 0);
-    assert.equal(await page.getByRole('tab', { name: 'Tenants', exact: true }).getAttribute('aria-selected'), 'true');
+    assert.equal(await serviceLink.getAttribute('href'), '/service-credentials');
     await page.getByLabel('Tenant ID', { exact: true }).fill('keep-this-draft');
     progress('dirty tab: request and cancel service credentials');
-    await page.getByRole('tab', { name: 'Service credentials', exact: true }).click();
+    await serviceLink.click();
     await page.getByRole('dialog').waitFor();
     assert.equal(new URL(page.url()).pathname, '/tenants');
-    assert.equal(await page.getByRole('tab', { name: 'Tenants', exact: true }).getAttribute('aria-selected'), 'true');
+    assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
     assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'keep-this-draft');
     assert.equal((await fixtureCalls(page)).some(call => call.includes('/internal/v1/service-tokens')), false, 'the pending tab must not mount or fetch before confirmation');
     await page.keyboard.press('Escape');
     await page.getByRole('dialog').waitFor({ state: 'detached' });
     assert.equal(new URL(page.url()).pathname, '/tenants');
-    assert.equal(await page.getByRole('tab', { name: 'Tenants', exact: true }).getAttribute('aria-selected'), 'true');
+    assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
     assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), 'keep-this-draft', 'cancelling retains the mounted form and its draft');
     progress('dirty tab: confirm service credentials and wait for its visible list');
-    await page.getByRole('tab', { name: 'Service credentials', exact: true }).click();
+    await serviceLink.click();
     await page.getByRole('dialog').getByRole('button', { name: 'Confirm and continue', exact: true }).click();
     await page.getByRole('heading', { name: 'Service credential management', exact: true }).waitFor();
     await page.locator('.credential-compact-list').waitFor();
     assert.equal(new URL(page.url()).pathname, '/service-credentials');
-    assert.equal(await page.getByRole('tab', { name: 'Service credentials', exact: true }).getAttribute('aria-selected'), 'true');
-    assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
-    assert.equal(await page.locator('.identity-workspace [role="tabpanel"]').count(), 1, 'only the current identity panel may remain in the DOM');
+    assert.equal(await serviceLink.getAttribute('aria-current'), 'page');
+    assert.equal(await tenantLink.getAttribute('aria-current'), null);
+    assert.equal(await page.locator('.identity-workspace').count(), 0);
     assert.equal(await page.locator('.tenant-manager').count(), 0, 'discard confirmation must unmount tenant business state, not hide it');
     const serviceCallsBeforeTenants = (await fixtureCalls(page)).filter(call => call.includes('/internal/v1/service-tokens')).length;
     progress('clean tab: return to tenants without the discarded draft');
-    await page.getByRole('tab', { name: 'Tenants', exact: true }).click();
+    await tenantLink.click();
     await page.locator('.tenant-list').waitFor();
     assert.equal(new URL(page.url()).pathname, '/tenants');
     assert.equal(await page.getByRole('dialog').count(), 0, 'a discarded draft must not leave a stale navigation guard');
     assert.equal(await page.getByLabel('Tenant ID', { exact: true }).inputValue(), '', 'reopening the discarded panel creates a clean form');
-    assert.equal(await page.locator('.identity-workspace [role="tabpanel"]').count(), 1);
+    assert.equal(await tenantLink.getAttribute('aria-current'), 'page');
     assert.equal(await page.locator('.credential-compact-list').count(), 0, 'inactive service credential nodes must be removed');
     assert.equal((await fixtureCalls(page)).filter(call => call.includes('/internal/v1/service-tokens')).length, serviceCallsBeforeTenants, 'an inactive service panel must not fetch');
 
@@ -121,8 +127,7 @@ test('tenant management has one sidebar route and single-default scope stays imp
     progress('Back: overview');
     await page.goBack();
     await page.waitForURL(url => url.pathname === '/' && url.search === '');
-    await page.locator('.identity-workspace').waitFor({ state: 'detached' });
-    assert.equal(await page.locator('.identity-workspace').count(), 0);
+    await page.locator('.tenant-manager').waitFor({ state: 'detached' });
     assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack + 1, 'leaving identity must not fetch tenant CRUD');
     progress('sidebar and history contract complete');
   } finally {
@@ -147,9 +152,12 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
     await seedNavigationIdentity(page, 'en', true);
     await page.goto(fixture(address.port, 'multiple'));
     await page.getByRole('heading', { name: 'Tenant management', exact: true }).waitFor();
+    await page.getByRole('link', { name: 'Personal settings', exact: true }).click();
     const session = page.getByRole('region', { name: 'Current session', exact: true });
     await session.getByRole('heading', { name: 'Other permissions', level: 4, exact: true }).waitFor();
     await session.getByText('fixture:unlisted', { exact: true }).waitFor();
+    await page.goBack();
+    await page.locator('.tenant-list').waitFor();
     await page.evaluate(() => localStorage.setItem('mtc-locale', 'zh-CN'));
     await page.reload();
     const chineseScope = page.getByRole('combobox', { name: '租户范围', exact: true });
@@ -231,7 +239,7 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
   }
 });
 
-describe('identity tabs retain legacy deep links, separate denial boundaries and bilingual screenshots for normal, empty and loading states', () => {
+describe('independent management routes retain deep links, denial boundaries and bilingual screenshots', () => {
   let server: Awaited<ReturnType<typeof createServer>> | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
   let port = 0;
@@ -258,7 +266,6 @@ describe('identity tabs retain legacy deep links, separate denial boundaries and
     }
   });
   for (const locale of ['zh-CN', 'en']) {
-    const title = locale === 'en' ? 'Identity management' : '身份管理';
     for (const scenario of ['default', 'slow', 'management-denied', 'management-error', 'background-refresh', 'services-denied', 'services-empty'] as const) {
       test(`${locale}: ${scenario}`, { timeout: 30_000 }, async context => {
         if (!browser) return context.skip('a Chromium runtime is required for identity navigation assertions');
@@ -273,9 +280,12 @@ describe('identity tabs retain legacy deep links, separate denial boundaries and
         await seedNavigationIdentity(page, locale);
         const view = scenario.startsWith('services-') ? 'service-credentials' : 'tenants';
         await page.goto(fixture(port, scenario, view));
-        await page.getByRole('heading', { name: title, exact: true }).waitFor();
-        const selectedTab = page.getByRole('tab', { name: view === 'tenants' ? locale === 'en' ? 'Tenants' : '租户' : locale === 'en' ? 'Service credentials' : '服务凭据', exact: true });
-        assert.equal(await selectedTab.getAttribute('aria-selected'), 'true');
+        const group = view === 'tenants' ? 'identity' : 'system';
+        const title = view === 'tenants' ? locale === 'en' ? 'Identity management' : '身份管理' : locale === 'en' ? 'Service credentials' : '服务凭据';
+        const selectedLink = page.locator(`[aria-labelledby="app-nav-section-${group}"]`).getByRole('link', { name: title, exact: true });
+        await page.locator(`#operator-panel-${view}`).waitFor();
+        assert.equal(await selectedLink.getAttribute('aria-current'), 'page');
+        assert.equal(await page.locator('.app-navigation a[href="/identity"]').getAttribute('aria-label'), locale === 'en' ? 'Personal settings' : '个人设置');
         if (scenario === 'slow') await page.waitForFunction(() => Boolean(window.tenantFixture.release));
         else if (scenario === 'management-denied') await page.getByRole('alert').getByText('Tenant management denied', { exact: true }).waitFor();
         else if (scenario === 'management-error') await page.getByRole('alert').getByText('Tenant management temporarily unavailable', { exact: true }).waitFor();
@@ -290,7 +300,7 @@ describe('identity tabs retain legacy deep links, separate denial boundaries and
           assert.equal(await tenantRow(page, locale === 'en' ? 'default' : '默认').isVisible(), true, 'background lifecycle refresh retains the previous real tenant list');
           assert.equal(await tenantRow(page, 'west').count(), 0, 'held refresh cannot publish the new list early');
         }
-        assert.equal(await page.locator('.identity-workspace [role="tabpanel"]').count(), 1, 'loading and denial must not preserve an inactive identity panel');
+        assert.equal(await page.locator('.identity-workspace').count(), 0);
         if (view === 'service-credentials') assert.equal(await page.locator('.tenant-manager').count(), 0);
         else assert.equal(await page.locator('.credential-compact-list').count(), 0);
         const calls = await fixtureCalls(page);
@@ -307,9 +317,10 @@ describe('identity tabs retain legacy deep links, separate denial boundaries and
           if (scenario === 'background-refresh') await tenantRow(page, 'west').waitFor();
         }
         progress(`${locale} ${scenario}: refresh preserves the selected identity entity`);
+        await page.setViewportSize({ width: 1440, height: 1000 });
         await page.reload();
-        await page.getByRole('heading', { name: title, exact: true }).waitFor();
-        assert.equal(await selectedTab.getAttribute('aria-selected'), 'true', 'refresh restores the selected identity entity');
+        await page.locator(`#operator-panel-${view}`).waitFor();
+        assert.equal(await selectedLink.getAttribute('aria-current'), 'page');
         progress(`${locale} ${scenario}: contract complete`);
       });
     }

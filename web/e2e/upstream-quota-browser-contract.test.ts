@@ -35,11 +35,8 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
     await mkdir(artifacts, { recursive: true });
     await page.goto(url);
     assert.equal(await page.getByLabel('Base URL', { exact: true }).getAttribute('readonly'), '');
-    const advanced = page.getByRole('button', { name: 'Other optional settings', exact: true });
-    await advanced.focus();
-    await page.keyboard.press('Enter');
-    await page.getByLabel('Connect attempts', { exact: true }).waitFor();
-    assert.equal(await advanced.getAttribute('aria-expanded'), 'true');
+    const attempts = page.getByLabel('Connect attempts', { exact: true });
+    await attempts.waitFor();
     const policy = page.locator('.network-proxy-policy-workspace');
     const proxy = policy.getByLabel(/^Fixed exit\s*\*?$/);
     await proxy.selectOption('');
@@ -60,17 +57,17 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
         return { border: border.borderTopColor, width: border.borderTopWidth, style: border.borderTopStyle, muted: label.color };
       });
       assert.deepEqual(styles, { border: theme === 'light' ? 'rgb(195, 213, 219)' : 'rgb(61, 105, 113)', width: '1px', style: 'solid', muted: theme === 'light' ? 'rgb(82, 105, 112)' : 'rgb(145, 170, 176)' });
-      await advanced.focus();
+      await attempts.focus();
       // The proxy editor was closed with a pointer click. Re-enter through the
       // keyboard: programmatic focus alone correctly does not imply :focus-visible.
       await page.keyboard.press('Tab');
       await page.keyboard.press('Shift+Tab');
-      const focus = await advanced.evaluate(element => {
+      const focus = await attempts.evaluate(element => {
         const style = getComputedStyle(element);
         return { active: document.activeElement === element, width: Number.parseFloat(style.outlineWidth), style: style.outlineStyle, color: style.outlineColor };
       });
       assert.equal(focus.active, true);
-      assert.ok(focus.width >= 2, 'advanced settings retain a substantial keyboard focus indicator');
+      assert.ok(focus.width >= 2, 'connect attempts retains a visible keyboard focus indicator');
       assert.equal(focus.style, 'solid');
       assert.notEqual(focus.color, 'rgba(0, 0, 0, 0)');
         await page.setViewportSize({ width, height: 900 });

@@ -1,7 +1,7 @@
 import type { ComponentType, ReactNode } from 'react';
 import type { FormProps } from '@rjsf/core/lib/components/Form.js';
 import type { ProviderType } from '../types';
-import { Button } from '../design-system';
+import { Button, FormSection } from '../design-system';
 import { ModelPicker } from '../ModelPicker';
 import { useI18n } from '../i18n';
 import { schemaFormFields } from '../SchemaTemplates';
@@ -9,7 +9,6 @@ import { safeValidator } from '../safeValidator';
 import { fluentFormWidgets } from './FluentFormWidgets';
 import { upstreamFormTemplates } from './UpstreamFormTemplates';
 import { formJourneyCopy } from './formJourneyCopy';
-import { JourneyDisclosure } from './JourneyDisclosure';
 
 export function ProviderPicker({ providers, value, disabled, onChange }: {
   providers: ProviderType[]; value: string; disabled: boolean; onChange: (id: string) => void;
@@ -25,9 +24,9 @@ export function ProviderPicker({ providers, value, disabled, onChange }: {
     searchAriaLabel={t('providers.searchDirectory')} emptyText={t('providers.directoryEmpty')} options={options} />;
 }
 
-export function ProviderProxyOptions({ children, invalid }: { children: ReactNode; invalid: boolean }) {
+export function ProviderProxyOptions({ children }: { children: ReactNode }) {
   const { t } = useI18n();
-  return <JourneyDisclosure title={t('providers.proxyOptions')} invalid={invalid}>{children}</JourneyDisclosure>;
+  return <FormSection title={t('providers.proxyOptions')}>{children}</FormSection>;
 }
 
 type Draft = Record<string, unknown>;

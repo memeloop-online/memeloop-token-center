@@ -31,8 +31,9 @@ test('sessions are a first-class operator route and all page keys are explicit',
     'pricing', 'tenants', 'credentials', 'service-credentials', 'plugins', 'system-settings', 'identity',
   ]);
   assert.match(operator, /case 'sessions': page = <SessionsPage/);
-  assert.match(operator, /case 'tenants': page = <IdentityPage allowedRoutes=\{allowedRoutes\} session=\{sessionDisplay\} tab="tenants"/);
-  assert.match(operator, /case 'service-credentials': page = <IdentityPage allowedRoutes=\{allowedRoutes\} session=\{sessionDisplay\} tab="service-credentials"/);
+  assert.match(operator, /case 'tenants': page = <GuardedManagementPage><TenantManager /);
+  assert.match(operator, /case 'service-credentials': page = <GuardedManagementPage><ServiceCredentialsPage /);
+  assert.match(operator, /<PersonalSettingsPage session=\{sessionDisplay\}>\{signOut\}/);
   assert.match(operator, /case 'proxy-groups': page = <ProxyGroupsPage/);
   // Requests and generations share one RequestWorkspace; its mode switch only
   // navigates between those two routes, so sessions keep an independent page.

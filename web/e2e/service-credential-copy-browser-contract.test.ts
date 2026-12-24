@@ -21,31 +21,35 @@ test('service credential copying uses original values and explains every unavail
       await page.goto(`${origin}/e2e/fixtures/operator-credential-workspace.html?scenario=service-copy&${mode}`);
       if (mode === 'suspended' || mode === 'revoked') await page.getByRole('button', { name: 'Show inactive (1)', exact: true }).click();
       const copy = page.locator('.managed-resource').getByRole('button', { name: 'Copy credential', exact: true });
-      await copy.waitFor();
       const row = page.locator('.managed-resource');
+      if (mode === 'revoked') {
+        await row.getByRole('button', { name: 'Reissue with previous permissions' }).click();
+        assert.equal(await copy.count(), 0);
+        assert.equal(await row.getByRole('button', { name: 'Rotate service credential' }).count(), 0);
+        const form = page.locator('form.service-credential-create');
+        assert.equal(await form.getByRole('textbox', { name: 'Name', exact: true }).inputValue(), '');
+        assert.equal(await form.getByRole('textbox', { name: 'Tenant scope' }).inputValue(), 'tenant-a');
+        assert.equal(await form.getByRole('checkbox', { name: /keys:read/ }).isChecked(), true);
+        await page.close();
+        continue;
+      }
+      await copy.waitFor();
       assert.equal(await row.locator('button.secondary').count(), 0, 'service credential row actions use Fluent buttons');
       const rotate = row.getByRole('button', { name: 'Rotate service credential', exact: true });
       assert.equal(await rotate.count(), 1);
-      const status = mode === 'revoked' ? undefined : row.getByRole('button', { name: mode === 'suspended' ? 'Resume service credential' : 'Suspend service credential', exact: true });
-      if (status) assert.equal(await status.count(), 1);
+      const status = row.getByRole('button', { name: mode === 'suspended' ? 'Resume service credential' : 'Suspend service credential', exact: true });
+      assert.equal(await status.count(), 1);
       assert.equal(await page.getByText('Not billed', { exact: true }).count(), 1);
       assert.equal(await page.getByText('service-existing', { exact: true }).count(), 0, 'technical service identifiers stay in the tooltip');
       const disabledReason = mode === 'missing-original'
         ? 'Submit the current service credential value, then copy it from the list.'
         : mode === 'suspended'
           ? 'This credential is suspended. Enable it to copy.'
-          : mode === 'revoked'
-            ? 'This credential has been revoked.'
-            : undefined;
+          : undefined;
       if (disabledReason) {
         assert.equal(await copy.isDisabled(), true);
         await copy.locator('..').focus();
         await page.getByRole('tooltip').filter({ hasText: disabledReason }).waitFor();
-        if (mode === 'revoked') {
-          assert.equal(await rotate.isDisabled(), true);
-          await rotate.locator('..').focus();
-          await page.getByRole('tooltip').filter({ hasText: 'This credential has been revoked.' }).waitFor();
-        }
       } else {
         await copy.click();
       }

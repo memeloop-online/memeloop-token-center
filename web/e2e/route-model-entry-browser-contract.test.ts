@@ -65,7 +65,7 @@ test('real route forms submit explicit model intent, preserve edit policies and 
 
     const grouped = await open('catalog=failed&groups=1&reject=1', 'zh-CN');
     await grouped.getByRole('button', { name: '创建中转模型', exact: true }).click();
-    await grouped.getByRole('button', { name: '按提供商组选择与排除', exact: true }).click();
+    await grouped.getByRole('group', { name: '按提供商组选择与排除', exact: true }).waitFor();
     const include = grouped.getByRole('combobox', { name: '包含提供商组', exact: true });
     await include.fill('自定义供应商组');
     await grouped.getByRole('option').filter({ hasText: '自定义供应商组' }).click();
@@ -149,7 +149,7 @@ test('real route forms submit explicit model intent, preserve edit policies and 
       await editor.waitFor();
       await editor.locator('.catalog-status').getByRole('button', { name: 'Retry', exact: true }).waitFor();
       await editor.getByLabel(/Client request name/).fill('renamed-route');
-      await editor.getByRole('button', { name: 'Priority settings', exact: true }).click();
+      await editor.getByRole('group', { name: 'Priority settings', exact: true }).waitFor();
       const priority = editor.getByRole('spinbutton', { name: 'Priority', exact: true });
       await priority.fill('7.5');
       assert.equal(await editor.getByRole('button', { name: 'Save', exact: true }).isDisabled(), true);
@@ -173,7 +173,7 @@ test('real route forms submit explicit model intent, preserve edit policies and 
 
     const partial = await open('catalog=partial&groups=1', 'zh-CN', 1440);
     await partial.getByRole('button', { name: '创建中转模型', exact: true }).click();
-    await partial.getByRole('button', { name: '按提供商组选择与排除', exact: true }).click();
+    await partial.getByRole('group', { name: '按提供商组选择与排除', exact: true }).waitFor();
     const groups = partial.getByRole('combobox', { name: '包含提供商组', exact: true });
     await groups.fill('自定义供应商组');
     await partial.getByRole('option').filter({ hasText: '自定义供应商组' }).click();

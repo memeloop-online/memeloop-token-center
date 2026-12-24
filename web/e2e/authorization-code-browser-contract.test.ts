@@ -1,4 +1,4 @@
-import { openProxyOptions } from './support/provider-proxy-options.js';
+import { proxyCheckbox } from './support/provider-proxy-options.js';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -30,7 +30,7 @@ test('plugin first OAuth start sends the chosen tenant group snapshot without in
     });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?groups`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
-    const singleProxy = await openProxyOptions(page);
+    const singleProxy = await proxyCheckbox(page);
     await singleProxy.check();
     await page.getByLabel(/^代理地址/).fill('socks5h://fixture-only@10.0.0.8:1080');
     await page.getByLabel('目标代理组', { exact: true }).selectOption('fixture-group');
@@ -74,7 +74,7 @@ test('selected OAuth group fails closed during refresh and after exit removal, t
     await page.route('**/internal/v1/oauth/**', async route => { starts++; return route.fulfill({ status: 500, json: {} }); });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?groups`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
-    await openProxyOptions(page);
+    await proxyCheckbox(page);
     await page.getByLabel('目标代理组', { exact: true }).selectOption('fixture-group');
     await page.getByLabel('起始出口', { exact: true }).selectOption('original-member');
     assert.equal(await start.isEnabled(), true);
@@ -91,7 +91,7 @@ test('selected OAuth group fails closed during refresh and after exit removal, t
     });
     await page.getByRole('button', { name: 'Switch scope', exact: true }).click();
     assert.equal((await nextGroups).ok(), true);
-    await openProxyOptions(page);
+    await proxyCheckbox(page);
     await page.getByLabel('目标代理组', { exact: true }).waitFor();
     assert.equal(await page.getByLabel('目标代理组', { exact: true }).inputValue(), '');
     assert.equal(await start.isEnabled(), true, 'new tenant has a separate direct draft');
@@ -144,7 +144,7 @@ test('plugin OAuth uses default client, full callback once, safe errors and isol
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
     assert.equal(await start.isEnabled(), true, 'plugin OAuth starts directly when the current network can reach the provider');
-    await (await openProxyOptions(page)).check();
+    await (await proxyCheckbox(page)).check();
     const proxy = page.getByLabel(/^代理地址/);
     assert.equal(await start.isDisabled(), true);
     await proxy.fill('socks5h://10.0.0.8:1080');
@@ -168,7 +168,7 @@ test('plugin OAuth uses default client, full callback once, safe errors and isol
     await page.screenshot({ path: `${artifacts}/mobile-safe-error.png`, fullPage: true });
     await page.getByRole('button', { name: 'Switch scope' }).click();
     await start.waitFor();
-    assert.equal(await (await openProxyOptions(page)).isChecked(), false, 'scope change resets the individual proxy');
+    assert.equal(await (await proxyCheckbox(page)).isChecked(), false, 'scope change resets the individual proxy');
     assert.equal(await page.getByLabel('完整回调地址', { exact: true }).count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false);
     assert.equal(reads, 0, 'uncertain exchange does not automatically read or retry');

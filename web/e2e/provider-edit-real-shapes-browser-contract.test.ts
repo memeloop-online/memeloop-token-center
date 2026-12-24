@@ -32,8 +32,7 @@ test('real Codex config shapes localize transport controls and preserve advanced
           'opening and saving without config edits leaves stored config and defaults untouched');
         await editProviderAccount(page);
       }
-      const advanced = workspace.getByRole('button', { name: '高级网络与用量设置', exact: true });
-      assert.equal(await advanced.getAttribute('aria-expanded'), 'false');
+      await workspace.getByRole('group', { name: '高级网络与用量设置', exact: true }).waitFor();
       const proxy = workspace.getByLabel(/^固定出口\s*\*?$/);
       await proxy.waitFor();
       assert.equal(await proxy.inputValue(), 'exit-15');
@@ -47,9 +46,7 @@ test('real Codex config shapes localize transport controls and preserve advanced
       assert.doesNotMatch(await workspace.innerText(), /reservation_token_bounds|Conservative token|network_scope|代理标识|synthetic-diagnostic-fingerprint/);
       assert.equal(await workspace.locator('.network-proxy-policy-workspace').count(), 1, 'one policy editor owns the selected network exit');
       assert.equal(await workspace.locator('.provider-proxy-value input').count(), 0, 'the account editor uses managed proxy identities rather than a second raw-address editor');
-      const retry = workspace.getByRole('button', { name: '配置超时与重试', exact: true });
-      assert.equal(await retry.getAttribute('aria-expanded'), 'false');
-      await retry.focus(); await page.keyboard.press('Enter');
+      await workspace.getByRole('group', { name: '配置超时与重试', exact: true }).waitFor();
       await workspace.getByLabel('连接尝试次数').waitFor();
       assert.doesNotMatch(await workspace.innerText(), /Pre-delivery|Maximum inactivity|One absolute budget/);
       for (const help of [
@@ -73,8 +70,6 @@ test('real Codex config shapes localize transport controls and preserve advanced
         await workspace.getByText(description, { exact: true }).waitFor();
       }
       assert.doesNotMatch(await workspace.innerText(), /Maximum SSE|Maximum framed|Maximum terminal|Memory queue timeout|dispatch_max_in_flight|dispatch_max_queued|dispatch_queue_timeout_millis|Chat controls|Responses output limits|Provider default validates/);
-      await retry.click();
-      await advanced.focus(); await page.keyboard.press('Enter');
       await workspace.getByLabel('网络访问范围', { exact: false }).waitFor();
       const model = shape === 'lindongwu' ? 'gpt-5.5' : 'gpt-5.3-codex-spark';
       const bound = workspace.getByRole('textbox', { name: model, exact: true });
@@ -93,8 +88,7 @@ test('real Codex config shapes localize transport controls and preserve advanced
         await page.waitForFunction(() => matchMedia('(min-width: 901px)').matches || document.querySelector('.app-sidebar')!.getBoundingClientRect().right <= 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       }
-      await advanced.click(); await advanced.click();
-      assert.equal(await bound.inputValue(), '72000', 'collapsing retains advanced drafts');
+      assert.equal(await bound.inputValue(), '72000', 'advanced edits retain the draft');
       // Local in-memory save only. Reopening proves all other model entries and
       // a field unknown to the plugin schema survived the actual page submission.
       await workspace.locator('.rjsf > button[type="submit"]').click();
@@ -104,7 +98,6 @@ test('real Codex config shapes localize transport controls and preserve advanced
           reservation_token_bounds: { ...original.reservation_token_bounds, [model]: 72000 } },
       }, 'only the edited reservation changes; absent fields, zero queue capacity and policy enum values are retained');
       await editProviderAccount(page);
-      await advanced.click();
       assert.equal(await bound.inputValue(), '72000');
       assert.equal(await workspace.getByRole('textbox', { name: 'gpt-6-astra', exact: true }).inputValue(), '64000');
       assert.equal(await workspace.getByRole('textbox', { name: 'future_setting', exact: true }).inputValue(), 'preserve-unknown-field');

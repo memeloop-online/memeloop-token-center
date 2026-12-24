@@ -13,7 +13,7 @@ const routes = [
   { name: 'operator-overview', ready: '.overview-trend-card canvas', surface: '.overview-trend-card', action: '.overview-trend-card [role="tab"][id$="-data-tab"]' },
   { name: 'request-diagnostics', ready: '.request-diagnostics', surface: '.request-diagnostics', action: '.request-diagnostic-session' },
   { name: 'upstream-availability', ready: '.provider-availability', surface: '.provider-availability', action: '.provider-attempt-link' },
-  { name: 'operator-form-sections', ready: '.mtc-form-section', surface: '.mtc-form-section, .form-journey-disclosure', action: '.form-journey-disclosure button[aria-expanded]' },
+  { name: 'operator-form-sections', ready: '.mtc-form-section', surface: '.mtc-form-section', action: '.rjsf > button[type="submit"]' },
 ] as const;
 
 type SurfaceLayout = { client: number; scroll: number; left: number; right: number };
@@ -158,10 +158,7 @@ test('shared surfaces contain long content and retain keyboard actions across lo
           assert.ok(await action.evaluate(element => element.getBoundingClientRect().height >= 44), `${label}: touch action size`);
         }
         if (route.name === 'operator-form-sections') {
-          await page.keyboard.press('Enter');
-          assert.equal(await action.getAttribute('aria-expanded'), 'true', `${label}: keyboard disclosure`);
-          await page.keyboard.press('Enter');
-          assert.equal(await action.getAttribute('aria-expanded'), 'false', `${label}: keyboard collapse`);
+          await page.locator('#root_config_timeout_seconds').waitFor({ state: 'visible' });
           if (width <= 390) assert.ok(await page.locator('.rjsf > button[type="submit"]').evaluateAll(elements => elements.length > 0 && elements.every(element => element.getBoundingClientRect().height >= 44)), `${label}: every save target`);
         }
         if (route.name === 'request-diagnostics') {

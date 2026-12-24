@@ -70,7 +70,6 @@ import { serviceCredentialCreatePayload, serviceCredentialScopeGroups, serviceCr
 import { CredentialRouteAuthorization } from '../CredentialRouteAuthorization';
 import { credentialRouteOptions } from '../credentialRouteOptions';
 import { Notice, Button, Checkbox, Combobox, Field, Input, Option, Select, DetailTooltip, Disclosure, FormSection, LoadingProgress, LoadingState } from '../../design-system';
-import { JourneyDisclosure as AdvancedFormSection } from '../JourneyDisclosure';
 import { formJourneyCopy } from '../formJourneyCopy';
 import { CreateJourney } from '../CreateJourney';
 import { UpstreamCredentialRotation } from '../UpstreamCredentialRotation';
@@ -78,7 +77,7 @@ import { upstreamRotationCopy } from '../upstreamRotationCopy';
 import { authorizationJourneyCopy } from '../authorizationJourneyCopy';
 import { DeviceAuthorizationCode } from '../DeviceAuthorizationCode';
 import { clearDeviceLoginRecovery, readDeviceLoginRecovery, saveDeviceLoginRecovery } from '../deviceLoginRecovery';
-import { CredentialActionMenu } from '../CredentialActionMenu';
+import { RowActions } from '../RowActions';
 import { credentialBudgetPresentation } from '../credentialListPresentation';
 import { fluentFormWidgets } from '../FluentFormWidgets';
 import '../formJourney.css';
@@ -116,14 +115,22 @@ const secretResponseRequestPolicy = {
  * Keeps the credential row action independent from pagination and row layout.
  * A future virtual list only needs to provide its current row and this callback.
  */
-function CredentialCopyAction({ value, canCopy, busy, secretVisible, t, onCopy }: {
+function CredentialCopyAction({ value, canCopy, busy, secretVisible, t, onCopy, manual, dismiss }: {
   value: KeyView;
   canCopy: boolean;
   busy: boolean;
   secretVisible: boolean;
   t: (key: string) => string;
-  onCopy: (value: KeyView) => void;
+  onCopy: (value: KeyView) => Promise<boolean | undefined>;
+  manual?: string;
+  dismiss: () => void;
 }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
   const reason = !canCopy
     ? t('credentials.copyPermission')
     : value.status === 'revoked'
@@ -134,13 +141,19 @@ function CredentialCopyAction({ value, canCopy, busy, secretVisible, t, onCopy }
           ? t('credentials.copyNeedsOriginal')
           : undefined;
   const enabled = !reason;
-  return <DetailTooltip content={reason ?? t('credentials.copy')}>
+  async function copy() {
+    if (await onCopy(value)) setCopied(true);
+  }
+  return <><DetailTooltip content={reason ?? t('credentials.copy')}>
     <span tabIndex={enabled ? undefined : 0}>
-      <Button appearance="secondary" type="button" disabled={!enabled || busy || secretVisible} onClick={() => onCopy(value)}>
-        {busy ? t('common.loading') : t('credentials.copy')}
+      <Button appearance="secondary" type="button" disabled={!enabled || busy || secretVisible || Boolean(manual)} onClick={() => void copy()}>
+        <span aria-live="polite">{busy ? t('common.loading') : copied ? t('common.copied') : t('credentials.copy')}</span>
       </Button>
     </span>
-  </DetailTooltip>;
+  </DetailTooltip>
+    {manual && enabled && <RevealedCredential value={manual} message={t('credentials.revealedValue')} copyFailedInitially
+      onDismiss={dismiss} onCopied={() => { dismiss(); setCopied(true); }} />}
+  </>;
 }
 
 function RevealedCredential({ value, message, copyFailedInitially = false, onCopied, onDismiss }: {
@@ -972,7 +985,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       onChange={next => { setProviderChoice(next); setName(oauthProviders.find(value => value.id === next)?.display_name ?? ''); reset(); }} />}
     {selectedProvider?.oauth_adapter?.flow_kind === 'authorization_code_pkce' ? <AuthorizationCodeConnection key={`${token}\0${tenant}\0${selectedProvider.id}`} token={token} tenant={tenant} provider={selectedProvider} existing={existing} connectionEditing={connectionEditing} onChanged={onChanged} onLock={setNativeLocked} onEditName={onEditName} /> : <>
     {existing ? <FormSection title={providerConnectionCopy(locale).displayName}><p>{existing.name}</p>{onEditName && <Button appearance="secondary" type="button" disabled={connectionEditing || authorizing || polling || listLoading || Boolean(session) || nativeLocked || listRetry || Boolean(savedAccount.current)} onClick={() => { if (!active || connectionEditing || authorizing || polling || pollLock.current || listLoading || session || nativeLocked || listRetry || savedAccount.current) return; onEditName(); }}>{providerConnectionCopy(locale).editDisplayName}</Button>}</FormSection> : <FormSection title={t('connection.identitySection')}><label>{t('providers.connectionName')} · {t('connection.required')}<Input required maxLength={200} disabled={authorizing || polling || listLoading || Boolean(session)} value={name} onChange={(event) => setName(event.target.value)} /></label></FormSection>}
-    {proxyMode !== 'none' && !existing && !session && <ProviderProxyOptions invalid={!proxyValid}>
+    {proxyMode !== 'none' && !existing && !session && <ProviderProxyOptions>
       <Checkbox checked={useProxy} disabled={authorizing} label={t('connection.useAccountProxy')} onChange={(_, data) => setUseProxy(data.checked === true)} />
       {needsProxy && <ProxyInput required value={proxyUrl} onChange={setProxyUrl} disabled={authorizing} hint={t('connection.oauthProxyHint')} />}
       {!useProxy && <p className="field-hint">{t('connection.directEgress')}</p>}
@@ -1513,7 +1526,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
   const secretPriority = useRef<HTMLDivElement>(null);
   const credentialSuccess = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (visibleSecret) { secretPriority.current?.focus(); secretPriority.current?.scrollIntoView({ block: 'start' }); }
+    if (visibleSecret?.kind === 'issued') { secretPriority.current?.focus(); secretPriority.current?.scrollIntoView({ block: 'start' }); }
     else if (message && !workspace) credentialSuccess.current?.focus();
   }, [visibleSecret?.displayId, message, workspace]);
   const secretRef = useRef(visibleSecret);
@@ -1538,7 +1551,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     .map(value => value.principal_external_id)
     .filter((principal): principal is string => Boolean(principal)))], [values, writeTenant]);
   const principalQuery = createPrincipalOverride.trim().toLocaleLowerCase();
-  const principalField = <AdvancedFormSection title={t('credentials.principalBinding')} description={t('credentials.principalBindingHint')}>
+  const principalField = <FormSection title={t('credentials.principalBinding')} description={t('credentials.principalBindingHint')}>
     <label htmlFor={principalBindingId}>{t('schema.Principal')}
       <Combobox id={principalBindingId} freeform value={createPrincipalOverride} aria-label={t('schema.Principal')} placeholder={t('credentials.principalBindingPlaceholder')}
         input={{ maxLength: 200, autoComplete: 'off' }}
@@ -1547,7 +1560,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         {existingPrincipals.filter(principal => !principalQuery || principal.toLocaleLowerCase().includes(principalQuery)).map(principal => <Option key={principal} value={principal} text={principal}>{principal}</Option>)}
       </Combobox>
     </label>
-  </AdvancedFormSection>;
+  </FormSection>;
   const sameListQuery = (left: CredentialListQuery, right: CredentialListQuery) => left.token === right.token
     && left.tenant === right.tenant && left.search === right.search && left.status === right.status && left.source === right.source;
   const keyRequestInScope = (request: CredentialListRequest) => scopeGeneration.current === request.identity.scopeGeneration
@@ -1794,7 +1807,8 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
     secretRequest.current?.abort();
     secretRequest.current = controller;
     try {
-      if (!await confirm(`${t('credentials.rotate')} · ${value.alias}\n${value.key_id}`)) return;
+      if (!await confirm(`${t('credentials.rotate')} · ${value.alias}\n${t('credentials.rotateEffect')}`)) return;
+      if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
       const result = await api<{ key: string }>(`/internal/v1/keys/${value.key_id}/rotate`, operationToken, { ...secretResponseRequestPolicy, method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, signal: controller.signal });
       if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
       showSecret({ value: result.key, kind: 'issued', alias: value.alias, displayId: crypto.randomUUID() });
@@ -1806,6 +1820,9 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       if (ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) finishSecretOperation(operation);
     }
   };
+  useEffect(() => {
+    if (visibleSecret?.kind === 'revealed' && !filteredValues.some(row => row.key_id === visibleSecret.displayId && row.status === 'active' && row.credential_copy_available)) dismissSecret();
+  }, [visibleSecret, filteredValues]);
   const copyCredential = async (value: KeyView) => {
     if (!canManage(value) || value.status !== 'active' || !value.credential_copy_available) return;
     const operation = beginSecretOperation();
@@ -1821,8 +1838,14 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
       });
       if (!ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) return;
       if (result.key_id !== value.key_id || result.credential_generation !== value.credential_generation) throw new Error(t('common.requestFailed'));
-      showSecret({ value: result.key, kind: 'revealed', alias: value.alias, displayId: crypto.randomUUID() });
-      setMessage(t('credentials.copyReady', { alias: value.alias }));
+      try {
+        await navigator.clipboard.writeText(result.key);
+        return true;
+      } catch {
+        if (ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) {
+          showSecret({ value: result.key, kind: 'revealed', displayId: value.key_id });
+        }
+      }
     } catch (reason) {
       if (!controller.signal.aborted && ownsSecretScope(operationToken, operationTenant, operationWriteTenant, operationScopeGeneration)) {
         if (reason instanceof ApiError && reason.status === 403) setWriteDenied(t('credentials.copyPermission'));
@@ -1965,7 +1988,7 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
           {workspace?.kind === 'limits' && (limitSnapshots[value.key_id] ? <LimitSnapshot value={limitSnapshots[value.key_id]} enforcementMode={value.policy.enforcement_mode} /> : <><LoadingProgress active label={t('common.loading')} level="page" /><LoadingState label={t('common.loading')} variant="detail" /></>)}
           {granting === value.key_id && value.account_id && <div className="inline-editor form-panel"><h3>{t('credentials.grantFor', { alias: value.alias })}</h3><Field label={<>{t('credentials.grantAmount')} ({value.currency})</>}><Input inputMode="decimal" value={grant.amount} onChange={(event) => setGrant({ ...grant, amount: event.target.value })} /></Field><Field label={t('credentials.grantSource')}><Input value={grant.source} onChange={(event) => setGrant({ ...grant, source: event.target.value })} /></Field><Button appearance="primary" type="button" disabled={!canWrite || Boolean(busy) || !isPositiveDecimal(grant.amount) || !grant.source.trim()} onClick={async () => { const amount = grant.amount.trim(); const source = grant.source.trim(); if (!await confirm(`${t('credentials.grantFor', { alias: value.alias })}\n${t('credentials.grantAmount')}: ${amount} ${value.currency}\n${t('credentials.grantSource')}: ${source}`)) return; setBusy(`grant-${value.key_id}`); try { await api(`/internal/v1/accounts/${value.account_id}/grants`, token, { method: 'POST', headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({ amount, source }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setGranting(undefined); setGrant({ amount: '', source: '' }); setMessage(t('credentials.granted')); await load(true); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(messageOf(reason, t('common.requestFailed'))); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setBusy(''); } }}>{t('credentials.confirmGrant')}</Button></div>}
   </div>;
-  return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} />{visibleSecret && <div ref={secretPriority} tabIndex={-1} className="credential-secret-priority">{visibleSecret.kind === 'issued' ? <IssuedCredential key={visibleSecret.displayId} value={visibleSecret.value} filename="client-credential.txt" onDismiss={dismissSecret} message={t('credentials.issued')} /> : <RevealedCredential key={visibleSecret.displayId} value={visibleSecret.value} message={t('credentials.copyReady', { alias: visibleSecret.alias ?? '' })} onDismiss={dismissSecret} onCopied={() => setMessage(t('credentials.copySuccess', { alias: visibleSecret.alias ?? '' }))} />}</div>}<section className="management-layout">
+  return <>{confirmationDialog}<WriteScopeNotice tenant={writeTenant} />{visibleSecret?.kind === 'issued' && <div ref={secretPriority} tabIndex={-1} className="credential-secret-priority"><IssuedCredential key={visibleSecret.displayId} value={visibleSecret.value} filename="client-credential.txt" onDismiss={dismissSecret} message={t('credentials.issued')} /></div>}<section className="management-layout">
     <article className="panel"><div className="panel-title"><div><h2>{t('credentials.title')}</h2><p className="muted">{t('credentials.description')}</p></div><label>{t('request.status')}<Select aria-label={t('request.status')} value={serverStatus} onChange={event => setServerStatus(event.target.value)}><option value="active">{enumLabel(t, 'status', 'active')}</option><option value="all">{t('common.all')}</option><option value="suspended">{enumLabel(t, 'status', 'suspended')}</option><option value="revoked">{enumLabel(t, 'status', 'revoked')}</option></Select></label></div>
       <div className="credential-list-controls"><Field label={t('credentials.search')}><Input type="search" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('credentials.searchPlaceholder')} /></Field>{writeTenant && <Field label={t('credentials.groupFilter')}><Select value={groupFilter} onChange={(event) => setGroupFilter(event.target.value)}><option value="all">{t('common.all')}</option><option value="unassigned">{t('credentials.ungrouped')}</option>{credentialGroups.groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</Select></Field>}<Field label={t('credentials.source')}><Select value={creationSource} onChange={event => setCreationSource(event.target.value)}><option value="manual">{t('credentials.sourceManual')}</option><option value="api">{t('credentials.sourceApi')}</option><option value="unknown">{t('credentials.sourceUnknown')}</option><option value="all">{t('common.all')}</option></Select></Field></div>
       {canWrite && <div className="row-actions"><Button appearance="subtle" disabled={Boolean(busy) || Boolean(visibleSecret) || !filteredValues.some(value => canManage(value) && !editActions[value.key_id])} onClick={() => setSelectedKeys(filteredValues.filter(value => canManage(value) && !editActions[value.key_id]).slice(-100).map(value => value.key_id))}>{t('credentials.selectPage')}</Button><Button appearance="subtle" disabled={Boolean(busy) || !selectedKeys.length} onClick={() => setSelectedKeys([])}>{t('credentials.clearSelection')}</Button><Button appearance="secondary" disabled={Boolean(busy) || Boolean(visibleSecret) || !selectedDeletableKeys.length} onClick={() => void deleteKeys(selectedDeletableKeys)}>{t(busy === 'delete-credentials' ? 'credentials.deleting' : 'credentials.deleteSelected', { count: formatNumber(selectedDeletableKeys.length, locale) })}</Button><span className="muted">{t('credentials.selectionHint')}</span></div>}
@@ -1982,22 +2005,23 @@ function CredentialWorkspace({ token, tenant, writeTenant = tenant, createSchema
         ].filter(Boolean).join('\n');
         return <div className="managed-resource credential-compact-row" role="group" aria-label={value.alias} key={value.key_id}><div className="managed-resource-header">{canManage(value) && <Checkbox aria-label={t('credentials.selectCredential', { alias: value.alias })} checked={selectedKeys.includes(value.key_id)} disabled={Boolean(busy) || Boolean(visibleSecret) || Boolean(editActions[value.key_id]) || (!selectedKeys.includes(value.key_id) && selectedKeys.length >= 100)} onChange={(_, data) => setSelectedKeys(current => data.checked ? [...new Set([...current, value.key_id])] : current.filter(id => id !== value.key_id))} />}<div className="credential-row-identity"><b title={`${value.alias}\n${technicalDetails}`}>{value.alias}</b><div className="credential-row-summary"><span className="credential-budget" title={budget.title}>{budget.text}</span>{!tenant && <span className="credential-group-summary">{t('credentials.tenant')}: {value.tenant_external_id ?? '—'}</span>}{memberships.length > 0 && <span className="credential-group-summary" title={memberships.map((group) => group.name).join('\n')}>{t('credentials.groupCount', { count: memberships.length })}</span>}</div></div><div className="account-meta"><span className={`status ${value.status === 'active' ? 'ok' : value.status === 'revoked' ? 'bad' : 'pending'}`}>{enumLabel(t, 'status', value.status ?? 'active')}</span><span className="credential-generation">{t('providers.generation')} {formatNumber(value.credential_generation, locale)}</span></div></div>
           <div className="credential-row-actions">
-            <CredentialCopyAction value={value} canCopy={canManage(value) && !editActions[value.key_id]} busy={busy === `copy-${value.key_id}`} secretVisible={Boolean(visibleSecret)} t={t} onCopy={(next) => void copyCredential(next)} />
-          <CredentialActionMenu label={locale.startsWith('zh') ? '更多操作' : 'More actions'} disabled={Boolean(busy) || Boolean(visibleSecret)} actions={[
+            <CredentialCopyAction key={`${renderScope.current.generation}:${value.credential_generation}:${value.status}`} value={value} canCopy={canManage(value) && !editActions[value.key_id]} busy={busy === `copy-${value.key_id}`} secretVisible={Boolean(visibleSecret || busy)} t={t} onCopy={copyCredential}
+              manual={visibleSecret?.kind === 'revealed' && visibleSecret.displayId === value.key_id ? visibleSecret.value : undefined} dismiss={dismissSecret} />
+            {canManage(value) && <Button appearance="secondary" type="button" disabled={Boolean(busy || visibleSecret || editActions[value.key_id]) || value.status !== 'active'} onClick={() => void rotateCredential(value)}>{t('credentials.rotate')}</Button>}
+          <RowActions disabled={Boolean(busy) || Boolean(visibleSecret)} actions={[
             { id: 'edit', label: t('credentials.edit'), disabled: !canWrite || value.status === 'revoked' || Boolean(editActions[value.key_id]), description: value.status === 'revoked' ? t('credentials.copyRevoked') : undefined, onSelect: () => void openCredentialEditor(value) },
-            { id: 'delete', label: t('credentials.delete'), disabled: !canManage(value) || Boolean(editActions[value.key_id]), onSelect: () => deleteKeys([value.key_id]) },
             { id: 'limits', label: t('credentials.viewLimits'), disabled: !canReadLimits, onSelect: async () => {
               activateEditor('limits', value.key_id); const generation = editorGeneration.current;
               try { const snapshot = await api<KeyLimitSnapshot>(`/internal/v1/keys/${value.key_id}/limits`, token); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || editorGeneration.current !== generation) return; setLimitSnapshots(current => ({ ...current, [value.key_id]: snapshot })); }
               catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && editorGeneration.current === generation) setEditError(messageOf(reason, t('common.requestFailed'))); }
             } },
-            { id: 'rotate', label: t('credentials.rotate'), disabled: !canWrite || Boolean(editActions[value.key_id]) || (value.status ?? 'active') !== 'active', description: value.status === 'revoked' ? t('credentials.copyRevoked') : value.status === 'suspended' ? t('credentials.rotateSuspended') : undefined, onSelect: () => rotateCredential(value) },
             { id: 'grant', label: t('credentials.grant'), disabled: !canWrite || Boolean(editActions[value.key_id]) || !value.account_id || value.status === 'revoked', description: !value.account_id ? t('credentials.accountMissing') : undefined, onSelect: () => setGranting(value.key_id) },
             ...(value.status === 'revoked' ? [] : [{ id: 'status', label: value.status === 'active' ? t('credentials.suspend') : t('credentials.resume'), disabled: !canWrite || Boolean(editActions[value.key_id]), onSelect: async () => {
               const nextStatus = value.status === 'active' ? 'suspended' : 'active';
               try { await api(`/internal/v1/keys/${value.key_id}/status`, token, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant) return; setMessage(t(nextStatus === 'active' ? 'credentials.resumed' : 'credentials.suspended', { alias: value.alias })); await load(true); }
               catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant) setError(writeMutationFailure(reason)); }
             } }]),
+            { id: 'delete', label: t('credentials.delete'), disabled: !canManage(value) || Boolean(editActions[value.key_id]), onSelect: () => deleteKeys([value.key_id]) },
           ]} /></div>
         </div>})}</div>{keyListState === 'failed' ? <div className="load-more"><button type="button" className="secondary" onClick={() => void load()}>{t('credentials.retryLoad')}</button></div> : nextCursor && (keyListState === 'more' || keyListState === 'loading-more') && <div className="load-more"><button type="button" className="secondary" disabled={!canLoadMore} onClick={() => void loadMore()}>{loadingKeys ? t('common.loading') : t('credentials.loadMore')}</button></div>}</article>
     <CreateJourney title={activeCredential ? `${t('credentials.title')} · ${activeCredential.alias}` : t('credentials.createTitle')} description={formJourneyCopy(locale).credentialFlowHint} open={Boolean(workspace)} busy={Boolean(visibleSecret) || (Boolean(busy) && workspace?.kind !== 'edit')} closeLabel={workspace?.kind === 'edit' ? t('common.back') : undefined} closePlacement={workspace?.kind === 'edit' ? 'start' : 'end'} onOpenChange={(open) => { if (open) { editorGeneration.current += 1; setWorkspace({ kind: 'create' }); } else { closeWorkspace(); setEditNotice(''); } }}>
@@ -2074,6 +2098,16 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
   const [createScopes, setCreateScopes] = useState<string[]>([]);
   const [createAttempted, setCreateAttempted] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const createNameInput = useRef<HTMLInputElement>(null);
+  const prepareReplacement = async (value: ServiceTokenView) => {
+    if ((editing || createName || createScopes.length) && !await confirm(zh ? '用原凭据的权限替换当前草稿？' : 'Replace the current draft with the previous permissions?')) return;
+    closeServiceEditor();
+    setCreateName('');
+    setCreateScopes([...value.scopes]);
+    setCreateAttempted(false);
+    setCreateOpen(true);
+    requestAnimationFrame(() => createNameInput.current?.focus());
+  };
   const [editing, setEditing] = useState<ServiceTokenView | undefined>(undefined);
   const [editName, setEditName] = useState('');
   const [editScopes, setEditScopes] = useState<string[]>([]);
@@ -2304,7 +2338,22 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
       const rowBusy = Boolean(busy) || editAction;
       const nextStatus = value.status === 'active' ? 'suspended' : 'active';
       const statusLabel = value.status === 'active' ? t('services.suspend') : t('services.resume');
-      return <div className="managed-resource credential-compact-row" key={value.service_id}><div className="managed-resource-header"><div><b title={technicalDetails}>{value.name}</b><div className="credential-row-summary"><span className="credential-budget" title={t('services.notBilledHint')}>{t('services.notBilled')}</span><span className="credential-group-summary">{tenantDisplayName(value.tenant_external_id ?? t('services.globalScope'), locale)} · {value.scopes.length ? serviceCredentialScopeSummary(value.scopes, zh) : t('common.none')}</span></div></div><div className="account-meta"><span className={`status ${value.status === 'active' ? 'ok' : value.status === 'revoked' ? 'bad' : 'pending'}`}>{enumLabel(t, 'status', value.status ?? 'active')}</span><span className="pill">{t('providers.generation')} {formatNumber(value.credential_generation, locale)}</span></div></div><div className="row-actions credential-row-actions"><DetailTooltip content={copyReason ?? t('credentials.copy')}><span tabIndex={copyReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(copyReason) || rowBusy || Boolean(visibleSecret)} onClick={() => void copyServiceCredential(value)}>{busy === `copy-${value.service_id}` ? t('common.loading') : t('credentials.copy')}</Button></span></DetailTooltip><DetailTooltip content={rotateReason ?? t('services.rotate')}><span tabIndex={rotateReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(rotateReason) || rowBusy || Boolean(visibleSecret)} onClick={() => void rotateServiceCredential(value)}>{busy === `rotate-${value.service_id}` ? t('common.loading') : t('services.rotate')}</Button></span></DetailTooltip>{value.status !== 'revoked' && <DetailTooltip content={manageReason ?? t('services.edit')}><span tabIndex={manageReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(manageReason) || rowBusy} onClick={() => openServiceEditor(value)}>{editAction ? t('common.loading') : t('services.edit')}</Button></span></DetailTooltip>}{value.status !== 'revoked' && <DetailTooltip content={manageReason ?? statusLabel}><span tabIndex={manageReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(manageReason) || rowBusy} onClick={async () => { setBusy(`status-${value.service_id}`); try { await api(`/internal/v1/service-tokens/${value.service_id}/status`, token, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || scopeRef.current.writeTenant !== writeTenant) return; setMessage(t(nextStatus === 'active' ? 'services.resumed' : 'services.suspended', { name: value.name })); await load(); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && scopeRef.current.writeTenant === writeTenant) setError(mutationFailure(reason)); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && scopeRef.current.writeTenant === writeTenant) setBusy(''); } } }>{busy === `status-${value.service_id}` ? t('common.loading') : statusLabel}</Button></span></DetailTooltip>}</div></div>;
+      return <div className="managed-resource credential-compact-row" key={value.service_id}><div className="managed-resource-header"><div><b title={technicalDetails}>{value.name}</b><div className="credential-row-summary"><span className="credential-budget" title={t('services.notBilledHint')}>{t('services.notBilled')}</span><span className="credential-group-summary">{tenantDisplayName(value.tenant_external_id ?? t('services.globalScope'), locale)} · {value.scopes.length ? serviceCredentialScopeSummary(value.scopes, zh) : t('common.none')}</span></div></div><div className="account-meta"><span className={`status ${value.status === 'active' ? 'ok' : value.status === 'revoked' ? 'bad' : 'pending'}`}>{enumLabel(t, 'status', value.status ?? 'active')}</span><span className="pill">{t('providers.generation')} {formatNumber(value.credential_generation, locale)}</span></div></div>
+        <div className="row-actions credential-row-actions">
+          {value.status === 'revoked' ? <>
+            <span className="muted">{zh ? '使用新名称签发凭据，原密钥保持失效。' : 'Use a new name to issue a replacement. The old key stays revoked.'}</span>
+            {value.tenant_external_id && value.tenant_external_id === writeTenant && canManage(value)
+              ? <Button type="button" appearance="secondary" disabled={rowBusy || Boolean(visibleSecret)} onClick={() => prepareReplacement(value)}>
+                  {zh ? '按原权限重新签发' : 'Reissue with previous permissions'}
+                </Button>
+              : <span className="muted">{writePermissionReason}</span>}
+          </> : <>
+          <DetailTooltip content={copyReason ?? t('credentials.copy')}><span tabIndex={copyReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(copyReason) || rowBusy || Boolean(visibleSecret)} onClick={() => void copyServiceCredential(value)}>{busy === `copy-${value.service_id}` ? t('common.loading') : t('credentials.copy')}</Button></span></DetailTooltip>
+          <DetailTooltip content={rotateReason ?? t('services.rotate')}><span tabIndex={rotateReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(rotateReason) || rowBusy || Boolean(visibleSecret)} onClick={() => void rotateServiceCredential(value)}>{busy === `rotate-${value.service_id}` ? t('common.loading') : t('services.rotate')}</Button></span></DetailTooltip>
+          <DetailTooltip content={manageReason ?? t('services.edit')}><span tabIndex={manageReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(manageReason) || rowBusy} onClick={() => openServiceEditor(value)}>{editAction ? t('common.loading') : t('services.edit')}</Button></span></DetailTooltip>
+          <DetailTooltip content={manageReason ?? statusLabel}><span tabIndex={manageReason ? 0 : undefined}><Button appearance="secondary" type="button" disabled={Boolean(manageReason) || rowBusy} onClick={async () => { setBusy(`status-${value.service_id}`); try { await api(`/internal/v1/service-tokens/${value.service_id}/status`, token, { method: 'PATCH', body: JSON.stringify({ status: nextStatus }) }); if (scopeRef.current.token !== token || scopeRef.current.tenant !== tenant || scopeRef.current.writeTenant !== writeTenant) return; setMessage(t(nextStatus === 'active' ? 'services.resumed' : 'services.suspended', { name: value.name })); await load(); } catch (reason) { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && scopeRef.current.writeTenant === writeTenant) setError(mutationFailure(reason)); } finally { if (scopeRef.current.token === token && scopeRef.current.tenant === tenant && scopeRef.current.writeTenant === writeTenant) setBusy(''); } } }>{busy === `status-${value.service_id}` ? t('common.loading') : statusLabel}</Button></span></DetailTooltip>
+          </>}
+        </div></div>;
     })}</div></article>
     {editing ? <CreateJourney className="service-credential-edit-workspace" title={`${t('services.editTitle')} · ${editing.name}`} description={t('services.description')} open showTrigger={false} closeLabel={t('common.back')} closePlacement="start" onOpenChange={(open) => { if (!open) closeServiceEditor(); }}>
       <form className="service-credential-create" noValidate onSubmit={(event) => void saveServiceEdit(event)}>
@@ -2321,17 +2370,19 @@ function ServiceCredentialWorkspace({ token, tenant, writeTenant = tenant, tenan
       <ServiceCredentialScopeSelector scopes={editScopes} onChange={setEditScopes} showError={editAttempted && editScopes.length === 0} />
       {editNotice && <p className="muted" role="status">{editNotice}</p>}
       <div className="journey-actions"><DetailTooltip content={writeDenied || t('services.save')}><span tabIndex={writeDenied ? 0 : undefined}><Button appearance="primary" type="submit" aria-label={t('services.save')} disabled={Boolean(editActions[editing.service_id]) || Boolean(visibleSecret) || Boolean(writeDenied)}>{editActions[editing.service_id] ? t('common.loading') : t('services.save')}</Button></span></DetailTooltip></div>
-    </form></CreateJourney> : <section className="panel create-resource"><Disclosure title={zh ? '创建服务凭据表单' : 'Create service credential form'} open={createOpen} onOpenChange={setCreateOpen}><form className="create-resource-body form-panel service-credential-create" noValidate onSubmit={(event) => void createServiceCredential(event)}>
+    </form></CreateJourney> : <section className="panel create-resource">
+      <Button type="button" appearance="secondary" aria-expanded={createOpen} onClick={() => setCreateOpen(open => !open)}>{zh ? '创建服务凭据表单' : 'Create service credential form'}</Button>
+      {createOpen && <form className="create-resource-body form-panel service-credential-create" noValidate onSubmit={(event) => void createServiceCredential(event)}>
       <p className="muted">{t('services.description')}</p>
       <Field label={zh ? '名称' : 'Name'} required validationState={createAttempted && (!createName.trim() || new TextEncoder().encode(createName.trim()).length > 120) ? 'error' : 'none'} validationMessage={createAttempted && !createName.trim() ? (zh ? '请输入服务凭据名称。' : 'Enter a service credential name.') : createAttempted && new TextEncoder().encode(createName.trim()).length > 120 ? (zh ? '名称不能超过 120 个 UTF-8 字节。' : 'Name must be 120 UTF-8 bytes or fewer.') : undefined}>
-        <Input value={createName} onChange={(event) => setCreateName(event.target.value)} placeholder={zh ? '例如：只读统计集成' : 'e.g. Read-only analytics integration'} />
+        <Input ref={createNameInput} value={createName} onChange={(event) => setCreateName(event.target.value)} placeholder={zh ? '例如：只读统计集成' : 'e.g. Read-only analytics integration'} />
       </Field>
       <Field label={zh ? '租户范围' : 'Tenant scope'} required validationState={!writeTenant && createAttempted ? 'error' : 'none'} validationMessage={!writeTenant && createAttempted ? (zh ? '请先选择有写入权限的租户。' : 'Select a tenant with write access first.') : undefined}>
         <Input readOnly value={writeTenant} placeholder={zh ? '尚未选择租户' : 'No tenant selected'} />
       </Field>
       <ServiceCredentialScopeSelector scopes={createScopes} onChange={setCreateScopes} showError={createAttempted && createScopes.length === 0} />
       <DetailTooltip content={writeTenant ? (writeDenied || t('services.create')) : writePermissionReason}><span tabIndex={!writeTenant || Boolean(writeDenied) ? 0 : undefined}><Button appearance="primary" type="submit" aria-label={t('services.create')} disabled={!writeTenant || Boolean(writeDenied) || Boolean(busy) || Boolean(visibleSecret)}>{busy === 'create-service-credential' ? t('common.loading') : t('services.create')}</Button></span></DetailTooltip>
-    </form></Disclosure></section>}
+    </form>}</section>}
   </section></>;
 }
 

@@ -30,8 +30,8 @@
 .provider-edit-workspace .form-panel button { margin-top: 0; }
 .provider-edit-workspace .form-panel label:not([class*="fui-"]) { margin-block: 0 8px; }
 .provider-edit-workspace .create-resource-body { display: grid; gap: 24px; padding-inline: 0; }
-.provider-edit-workspace .form-panel > .operator-form-section { border: 0; border-top: 1px solid var(--picker-border); border-radius: 0; background: transparent; padding: 24px 0 0; }
-.provider-edit-workspace .form-panel > .operator-form-section > legend { padding: 0; font-size: 16px; font-weight: 600; }
+.provider-edit-workspace .form-panel > .mtc-form-section { border: 0; border-top: 1px solid var(--picker-border); border-radius: 0; background: transparent; padding: 24px 0 0; }
+.provider-edit-workspace .form-panel > .mtc-form-section > legend { padding: 0; font-size: 16px; font-weight: 600; }
 .provider-edit-workspace .form-panel :is(.row-actions, .button-row) { align-items: center; }
 .provider-edit-workspace .form-panel :is(.row-actions, .button-row) > .fui-Button { margin: 0; }
 .provider-edit-workspace .provider-model-catalog { border-top: 1px solid var(--picker-border); padding-top: 24px; min-width: 0; }

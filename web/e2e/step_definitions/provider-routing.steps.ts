@@ -7,7 +7,7 @@ import { baseURL, eventually, model, requestJson, runtime, tenant } from '../sup
 import type { DogfoodWorld } from '../support/world.js';
 import { assertWindowedRequestCount } from '../support/windowed-table.js';
 import { setAppPreference, openAppRoute } from './app-route.support.js';
-import { openIndividualAuthorization } from './form-disclosure.support.js';
+import { waitForIndividualAuthorization } from './form-authorization.support.js';
 import { withCredentialListRead } from './dogfood.support.js';
 import { directoryPath, waitForOverview } from './operator-directory.support.js';
 
@@ -478,7 +478,7 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await setAppPreference(page, 'zh-CN');
   await onboarding.getByLabel('连接名称').fill('codex-primary');
   assert.equal(await onboarding.getByRole('button', { name: '开始登录', exact: true }).isEnabled(), true, 'Codex supports the server default egress');
-  await onboarding.getByRole('button', { name: '代理设置（可选）', exact: true }).click();
+  await onboarding.getByRole('group', { name: '代理设置（可选）', exact: true }).waitFor();
   await onboarding.getByRole('checkbox', { name: '使用账号网络代理', exact: true }).check();
   assert.equal(await onboarding.getByRole('button', { name: '开始登录', exact: true }).isDisabled(), true, 'the selected proxy waits for a valid address');
   await onboarding.locator('.upstream-proxy-editor input').fill('socks5h://10.0.0.10:1080');
@@ -608,7 +608,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
   const existingRoute = page.locator('tbody tr').filter({ hasText: model });
   await existingRoute.getByRole('button', { name: '编辑', exact: true }).click();
   const staleEditor = page.locator('.create-journey');
-  await openIndividualAuthorization(staleEditor, 'credential');
+  await waitForIndividualAuthorization(staleEditor, 'credential');
   const staleCredentialField = staleEditor.locator('.multi-combobox').filter({
     has: page.getByRole('combobox', { name: '授权给具体凭据', exact: true }),
   });
@@ -625,7 +625,7 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
   const routeEditor = page.locator('.create-journey');
   await routeEditor.locator('[data-workspace-toggle]').click();
   await routeEditor.getByLabel('客户端请求名').fill(groupedModel);
-  await routeEditor.getByRole('button', { name: '按提供商组选择与排除', exact: true }).click();
+  await routeEditor.getByRole('group', { name: '按提供商组选择与排除', exact: true }).waitFor();
   const includeProviders = routeEditor.getByRole('combobox', { name: '包含提供商组', exact: true });
   await includeProviders.fill('主力');
   const groupCatalog = page.waitForResponse((response) => {
@@ -652,15 +652,14 @@ When('管理员用键盘创建提供商组和路由组', { timeout: 120_000 }, a
   assert.ok(groupedCatalogBody.data.some((catalogModel) => catalogModel.id === 'mock-provider-model'));
   const createRouteButton = routeEditor.getByRole('button', { name: '创建中转模型', exact: true });
   await eventually(async () => assert.equal(await createRouteButton.isEnabled(), true), 10_000, 'group-only route did not become valid after catalog search');
-  const routeAccess = routeEditor.getByRole('button', { name: '3. 模型访问授权', exact: true });
-  if (await routeAccess.getAttribute('aria-expanded') === 'false') await routeAccess.click();
+  await routeEditor.getByRole('group', { name: '3. 模型访问授权', exact: true }).waitFor();
   const routeGroupInput = routeEditor.getByRole('combobox', { name: '所属模型组', exact: true });
   await routeGroupInput.fill('默认路由');
   const routeGroupListId = await routeGroupInput.getAttribute('aria-controls');
   assert.ok(routeGroupListId);
   await assertContains(routeEditor.locator(`#${routeGroupListId}`).getByRole('option'), '创建模型组“默认路由”');
   await routeGroupInput.press('Enter');
-  await openIndividualAuthorization(routeEditor, 'credential');
+  await waitForIndividualAuthorization(routeEditor, 'credential');
   const exactCredentialField = routeEditor.locator('.multi-combobox').filter({
     has: page.getByRole('combobox', { name: '授权给具体凭据', exact: true }),
   });
@@ -717,8 +716,7 @@ Then('提供商组参与路由候选而路由组参与凭据授权', async funct
   await openAppRoute(page, 'operator', 'credentials');
   const credential = page.locator('.managed-resource').filter({ has: page.locator(`b[title*="${seed.clientKeyId}"]`) });
   const openedRouting = page.waitForResponse((response) => response.url().includes(`/internal/v1/keys/${seed.clientKeyId}/routing`) && response.request().method() === 'GET');
-  await credential.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+  await credential.getByRole('button', { name: '编辑', exact: true }).click();
   const openedRoutingResponse = await openedRouting;
   assert.equal(openedRoutingResponse.status(), 200, `${openedRoutingResponse.request().method()} ${openedRoutingResponse.url()} ${await openedRoutingResponse.text()}`);
   const routing = page.locator('.credential-active-editor .routing-editor');
@@ -741,8 +739,7 @@ Then('提供商组参与路由候选而路由组参与凭据授权', async funct
   assert.equal(typeof routingPayload.expected_grant_revision, 'number');
   assert.ok(Array.isArray(routingPayload.route_group_ids));
   assert.equal(routingPayload.route_group_ids.length, 1, 'saving the selected group must persist exactly one group grant');
-  await credential.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+  await credential.getByRole('button', { name: '编辑', exact: true }).click();
   await assertContains(selectedRouteGroups, '默认路由');
   await assertContains(routing, '已保存授权关联');
   await assertContains(routing, '能否用上，看账号和中转模型当时的状态');
@@ -762,8 +759,7 @@ Then('提供商组参与路由候选而路由组参与凭据授权', async funct
   await assertContains(page.locator('.create-journey').getByRole('alert'), '你的草稿已保留');
   await assertNoCount(selectedRouteGroups);
   await page.locator('.create-journey [data-workspace-toggle]').click();
-  await credential.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+  await credential.getByRole('button', { name: '编辑', exact: true }).click();
   await assertVisible(routeGroupInput);
   await assertNoCount(selectedRouteGroups);
   await routeGroupInput.fill('默认路由');
@@ -826,8 +822,7 @@ Then('凭据组只用于分类且不改变凭据授权或可用模型', async fu
   assert.deepEqual(modelsAfter, before.models, '凭据组成员变更不应改变可用模型');
   await page.getByLabel('按凭据组筛选').selectOption('all');
   const credential = page.locator('.managed-resource').filter({ has: page.locator(`b[title*="${seed.clientKeyId}"]`) });
-  await credential.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
+  await credential.getByRole('button', { name: '编辑', exact: true }).click();
   const routing = page.locator('.credential-active-editor .routing-editor');
   await assertVisible(routing);
   await assertContains(routing, '已保存授权关联');

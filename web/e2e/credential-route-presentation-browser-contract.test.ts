@@ -20,7 +20,7 @@ test('route models lead compact chips, scope remains visible, details do not cha
     const page = await browser.newPage({ hasTouch: true, locale: 'zh-CN' });
     const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html`);
-    await page.getByRole('button', { name: /单独授权模型|Individual model grants/ }).click();
+    await page.getByRole('group', { name: /单独授权模型|Individual model grants/ }).waitFor();
     const chips = page.locator('.selection-chip-hierarchy');
     await chips.filter({ hasText: 'primary-account-with-long-name@example.test' }).waitFor();
     const initial = await page.getByTestId('grant-ids').textContent();
@@ -65,7 +65,7 @@ test('catalog loading and failure stay honest, retry restores readable names, de
     const loading = await browser.newPage({ locale: 'zh-CN' });
     await loading.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html?catalog=loading`);
     await loading.getByRole('status').filter({ hasText: '正在读取中转模型目录…' }).first().waitFor();
-    await loading.getByRole('button', { name: /单独授权模型/ }).click();
+    await loading.getByRole('group', { name: /单独授权模型/ }).waitFor();
     const loadingInput = loading.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
     await loadingInput.fill('gpt-6-astra');
     assert.equal(await loading.getByText('没有匹配项', { exact: true }).count(), 0, 'a pending directory never claims the search found nothing');
@@ -78,7 +78,7 @@ test('catalog loading and failure stay honest, retry restores readable names, de
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/credential-route-presentation.html?catalog=error`);
     await page.getByRole('alert').filter({ hasText: '中转模型目录读取失败' }).first().waitFor();
     const initial = await page.getByTestId('grant-ids').textContent();
-    await page.getByRole('button', { name: /单独授权模型/ }).click();
+    await page.getByRole('group', { name: /单独授权模型/ }).waitFor();
     const routes = page.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
     await routes.fill('gpt-6-astra');
     assert.equal(await page.getByText('没有匹配项', { exact: true }).count(), 0, 'a failed directory never claims the search found nothing');
@@ -141,8 +141,7 @@ test('compact preview preserves exact scope and same-name source identities', { 
       assert.match(await row('Shared').innerText(), locale === 'en' ? /Shared candidates/ : /共享候选/);
       assert.match(await row('Unknown scope').innerText(), locale === 'en' ? /unconfirmed/ : /未确认/);
       assert.match(await row('Disabled model').innerText(), locale === 'en' ? /Currently unavailable/ : /当前不可用/);
-      const toggle = page.getByRole('button', { name: /单独授权模型|Individual model grants/ });
-      assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+      await page.getByRole('group', { name: /单独授权模型|Individual model grants/ }).waitFor();
       await page.locator('.credential-route-selection-summary').waitFor();
       const original = await page.getByTestId('grant-ids').textContent();
       for (const width of [390, 1440]) {
@@ -150,14 +149,13 @@ test('compact preview preserves exact scope and same-name source identities', { 
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
         await page.screenshot({ path: `${shots}/${locale}-${width}.png`, fullPage: true });
       }
-      await toggle.focus(); await page.keyboard.press('Enter');
       const groupInput = page.getByRole('combobox', { name: locale === 'en' ? 'Model groups' : '模型组', exact: true });
       await groupInput.click();
       await page.getByText(locale === 'en' ? 'All model groups are already selected' : '所有模型组均已选择', { exact: true }).waitFor();
       await groupInput.fill('missing-search');
       await page.getByText(locale === 'en' ? 'No matches' : '没有匹配项', { exact: true }).waitFor();
       await groupInput.press('Escape');
-      assert.equal(await page.getByTestId('grant-ids').textContent(), original, 'disclosure and search never change grant IDs');
+      assert.equal(await page.getByTestId('grant-ids').textContent(), original, 'viewing and searching grants never change grant IDs');
       await page.close();
     }
   } finally { await browser.close(); await server.close(); }

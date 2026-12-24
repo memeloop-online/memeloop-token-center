@@ -33,8 +33,6 @@ test('create and rotate keep authorized values visible and editable across keybo
         await page.getByRole('button', { name: 'Reopen forms', exact: true }).click();
         for (const name of ['Create credential', 'Rotate credential']) {
           const form = page.getByRole('region', { name, exact: true });
-          const proxySettings = form.locator('.form-journey-disclosure').filter({ has: page.locator('input[id$="_proxy_url"]') });
-          if (await proxySettings.count()) await proxySettings.getByRole('button', { expanded: false }).click();
           const inputs = form.locator('.schema-secret-field input');
           assert.ok(await inputs.count() >= 2, `${variant}: secret strings and opaque/ref fields rendered`);
           if (variant === 'oauth' || variant === 'plugin') {
@@ -76,10 +74,7 @@ test('create and rotate keep authorized values visible and editable across keybo
         assert.equal(await editSecret.inputValue() === '', true, 'existing.config and reference defaults never prefill an editor');
         await edit.locator('button[type=submit]').click();
         assert.equal(await edit.getByRole('status', { name: 'Edit outcome' }).textContent(), 'unchanged');
-        if (await editSecret.isHidden()) {
-          await edit.locator('.form-journey-disclosure').filter({ has: page.locator('.secret-input input') })
-            .getByRole('button', { expanded: false }).click();
-        }
+        await editSecret.waitFor({ state: 'visible' });
         await editSecret.fill('synthetic-replacement');
         assert.equal(await editSecret.getAttribute('type'), 'text');
         assert.equal(await editSecret.locator('..').getByRole('button').count(), 0);
