@@ -97,10 +97,12 @@ pub(super) async fn record_receipts<'a>(
 // materialized input is also how both deletes share one delivery parameter.
 // A NULL legacy row needs proof from the actual immutable DELETE, not merely
 // a matching row visible at the beginning of the statement.
+const BINDS_PER_DELIVERY: usize = 7;
+
 fn postgres_ack(count: usize) -> String {
     let values = (0..count)
         .map(|i| {
-            let n = i * 7;
+            let n = i * BINDS_PER_DELIVERY;
             format!(
                 "({i},${}::bigint,${}::text,${}::text,${}::text,${}::text,${}::bigint,${}::text)",
                 n + 1,
@@ -162,7 +164,8 @@ pub(super) async fn remove_deliveries<'a>(
         let mut revisions = std::collections::HashSet::new();
         let count = snapshots
             .iter()
-            .take(32)
+            // Respect the worker batch size up to PostgreSQL's Bind field limit.
+            .take(usize::from(u16::MAX) / BINDS_PER_DELIVERY)
             .take_while(|s| revisions.insert(s.revision))
             .count();
         let (batch, rest) = snapshots.split_at(count);
