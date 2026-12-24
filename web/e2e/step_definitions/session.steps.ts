@@ -17,7 +17,7 @@ import {
 import { requestEventFixture } from '../support/request-event-fixture.js';
 import type { DogfoodWorld } from '../support/world.js';
 import { setAppPreference, openAppRoute } from './app-route.support.js';
-import { clientCredentialInput } from './dogfood.support.js';
+import { clientCredentialInput, enterPortalOverview } from './dogfood.support.js';
 import { defaultRequestRefreshInterval } from '../../src/operator/traffic/requestRefresh.js';
 
 interface SessionObservation {
@@ -288,7 +288,8 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
   await cadence.press('Home');
   assert.equal(await cadence.inputValue(), '0');
   assert.equal(await cadence.getAttribute('aria-valuetext'), '实时');
-  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  // The cadence control can render before the browser's SSE subscription opens.
+  await visible(page.locator('.session-live-state.live'));
   const observation = observations.get(this)!;
   observation.baselineSessionListRequests = observation.sessionListRequests.length;
   observation.baselineSessionSummaryRequests = observation.sessionSummaryRequests.length;
@@ -345,7 +346,11 @@ When('连续新请求进入活跃状态并分别完成为成功和错误', async
     const activeCard = page.locator('.session-table tbody tr').filter({ hasText: '活跃' }).first();
     const remaining = Math.ceil(deadline - performance.now());
     assert.ok(remaining > 0, 'session fixture exhausted the batch budget before checking the active card');
-    await activeCard.waitFor({ state: 'visible', timeout: Math.min(activeCardTimeout, remaining) });
+    try {
+      await activeCard.waitFor({ state: 'visible', timeout: Math.min(activeCardTimeout, remaining) });
+    } catch (cause) {
+      throw new Error(`active session not visible after four arrivals; trace=${JSON.stringify(observation.refreshTrace)}`, { cause });
+    }
     activeSessionConfirmed = true;
   } finally {
     recordSessionRefresh(observation, 'release');
@@ -555,7 +560,7 @@ Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身�
 
   seed.clientCredential = rotated.key;
   await clientCredentialInput(page).fill(rotated.key);
-  await page.getByRole('button', { name: '进入', exact: true }).click();
+  await enterPortalOverview(page);
   await openAppRoute(page, 'portal', 'sessions');
   await visible(page.locator('.self-sessions tbody').getByRole('button', { name: /^打开 / }).first());
   assert.equal((await page.locator('.self-sessions').textContent() ?? '').includes(seed.clientKeyId), false);
@@ -564,12 +569,20 @@ Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身�
 Then('会话界面支持中英文亮暗主题、键盘和 320 与 375 像素视口', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   await page.setViewportSize({ width: 320, height: 740 });
+  // The first row opens automatically. Let its semantic read finish before
+  // closing it, then exercise a genuine keyboard reopen.
+  const detail = page.locator('.self-sessions .session-detail');
+  const viewer = detail.locator('[data-semantic-theme]');
+  const close = detail.getByRole('button', { name: '关闭', exact: true });
+  await visible(viewer);
   await noHorizontalOverflow(page);
+  await close.click();
+  await detail.waitFor({ state: 'detached' });
   const timeline = page.locator('.self-sessions tbody').getByRole('button', { name: /^打开 / }).first();
   await timeline.focus();
   await page.keyboard.press('Enter');
-  await visible(page.locator('.self-sessions .session-detail'));
-  await page.locator('.self-sessions .session-detail').getByRole('button', { name: '关闭', exact: true }).click();
+  await visible(viewer);
+  await close.click();
   await setAppPreference(page, 'en');
   await visible(page.getByRole('heading', { name: 'My sessions and requests', exact: true }));
   await setAppPreference(page, 'dark');

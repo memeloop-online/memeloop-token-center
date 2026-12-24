@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { waitForIndividualAuthorization } from './form-authorization.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
-import type { Locator, Page, Request } from 'playwright';
+import type { Locator, Page } from 'playwright';
 import type { RequestListResponse, RequestView, SelfStats } from '../../src/types.js';
 import { emptyRequestFilters, requestsPath, statsPath, type RequestFilters } from '../../src/self/requestPaths.js';
 import { baseURL, eventually, generationMockCounts, model, requestJson, runtime, tenant } from '../support/runtime.js';
 import type { DogfoodWorld } from '../support/world.js';
 import { assertWindowedRequestCount, revealWindowedTableRow } from '../support/windowed-table.js';
 import { setAppPreference, openAppRoute, openPersonalIdentity } from './app-route.support.js';
-import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
+import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertGenerationDownload, assertNoCount, assertNoHorizontalOverflow, assertValue, assertVisible, catalogModelSearch, clientCredentialInput, connectOperator, enterPortalOverview, generationTableFor, metric, multimodalObservations, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, requestEventFixture, realtimeReconnectObservations, requireMultimodalObservation, sseRequestEvent, submitPortalGeneration, uuidPattern, waitForGenerationStatus } from './dogfood.support.js';
 
 const operatorGenerationCancellations = new WeakMap<DogfoodWorld, { status: number; body: { status: string } }>();
 
@@ -78,7 +78,7 @@ When('下游用户以中文亮色主题在手机视口打开自助门户', async
   const seed = runtime.requireSeed();
   await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 375, height: 812 } });
   await clientCredentialInput(page).fill(seed.clientCredential);
-  await page.getByRole('button', { name: '进入', exact: true }).click();
+  await enterPortalOverview(page);
 });
 
 Then('自助门户显示自己的 51 条请求和分页统计', async function (this: DogfoodWorld) {
@@ -672,21 +672,8 @@ When('普通凭据用户通过中文亮色门户创建图片和两种视频任�
   });
   await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 390, height: 844 } });
   await clientCredentialInput(page).fill(observation.clientCredential);
-  // Navigating straight to creation cancels only the outgoing overview reads.
-  const leavingOverview = (request: Request) => {
-    const url = new URL(request.url());
-    if (request.method() === 'GET' && url.origin === new URL(page.url()).origin
-      && ['/self/v1/key/limits', '/self/v1/stats', '/self/v1/requests'].includes(url.pathname)) {
-      this.expectedCredentialSupersessionAborts.add(request);
-    }
-  };
-  page.on('request', leavingOverview);
-  try {
-    await page.getByRole('button', { name: '进入', exact: true }).click();
-    await openAppRoute(page, 'portal', 'generate');
-  } finally {
-    page.off('request', leavingOverview);
-  }
+  await enterPortalOverview(page);
+  await openAppRoute(page, 'portal', 'generate');
   await assertVisible(page.getByRole('heading', { name: '创建多模态任务', exact: true }));
   const imageRequest = await submitPortalGeneration(page, 'image', observation.imageModel, '画一个明亮的橙色圆形', '5', { 宽度: '512', 高度: '512' });
   assert.deepEqual(imageRequest, {
@@ -805,6 +792,9 @@ When('用户通过门户创建并取消排队中的图片任务', async function
   assert.equal(response.status(), 200, '任务应在 worker 获取 lease 之前由真实门户控件取消');
   await assertContains(row, '已取消');
   await assertContains(row, '$0');
+  // DELETE updates the row independently of any in-flight list poll.
+  await assertVisible(page.getByRole('button', { name: '刷新生成任务', exact: true }));
+  await assertContains(row, '已取消');
 });
 
 Then('取消任务不扣费且请求统计反映多模态用量', async function (this: DogfoodWorld) {
