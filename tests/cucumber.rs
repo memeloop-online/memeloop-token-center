@@ -8334,10 +8334,9 @@ async fn wait_for_key_conversation_archive(
         .bind(key_id)
         .bind(sampled_at)
         .bind(expected_rows)
-        .fetch_all(&inspection)
-        .await;
-        match diagnostic {
-            Ok(rows) => {
+        .fetch_all(&inspection);
+        match tokio::time::timeout(Duration::from_secs(3), diagnostic).await {
+            Ok(Ok(rows)) => {
                 let rows: Vec<Value> = rows.iter().map(|row| {
                     let primary = row.get::<Option<String>, _>("lease_owner");
                     let terminal = row.get::<Option<String>, _>("terminal_lease_owner");
@@ -8370,7 +8369,8 @@ async fn wait_for_key_conversation_archive(
                     })
                 );
             }
-            Err(error) => eprintln!("archive_timeout_diagnostics query_failed: {error}"),
+            Ok(Err(error)) => eprintln!("archive_timeout_diagnostics query_failed: {error}"),
+            Err(_) => eprintln!("archive_timeout_diagnostics query timed out"),
         }
         report_full_context_timeout(world).await;
     }
