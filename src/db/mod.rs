@@ -911,22 +911,23 @@ impl Database {
         }
     }
 
-    async fn begin_write_transaction_with(
+    fn take_admission_connection(
         &self,
         checkout: Option<AdmissionConnection>,
-    ) -> Result<Transaction<'static, Any>, sqlx::Error> {
-        self.begin_write_for_handoff(checkout, None).await
-    }
-
-    fn take_checkout(
-        &self,
-        mut idle: AdmissionConnection,
     ) -> Option<Box<request_connection::RequestConnection>> {
+        let mut idle = checkout?;
         if std::sync::Arc::ptr_eq(&idle.pool, self.pool.diagnostics()) {
             idle.connection.take()
         } else {
             None
         }
+    }
+
+    async fn begin_write_transaction_with(
+        &self,
+        checkout: Option<AdmissionConnection>,
+    ) -> Result<Transaction<'static, Any>, sqlx::Error> {
+        self.begin_write_for_handoff(checkout, None).await
     }
 
     async fn begin_write_for_handoff<'a>(
@@ -952,7 +953,7 @@ impl Database {
         // Keep SQLx's acquisition state out of every enclosing write future.
         // Gateway completion awaits several layers of these futures on the
         // request task; retaining acquisition inline compounds stack pressure.
-        let connection = match checkout.and_then(|idle| self.take_checkout(idle)) {
+        let connection = match self.take_admission_connection(checkout) {
             Some(connection) => *connection,
             None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
         };

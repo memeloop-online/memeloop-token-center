@@ -261,7 +261,7 @@ impl Database {
         if let Some(mut previous) = previous {
             while previous.changed().await.is_ok() {}
         }
-        let connection = match checkout.and_then(|idle| self.take_checkout(idle)) {
+        let connection = match self.take_admission_connection(checkout) {
             Some(connection) => *connection,
             None => Box::pin(self.acquire_request_connection("executor_acquire")).await?,
         };
