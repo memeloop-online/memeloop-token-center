@@ -25,8 +25,22 @@ export function isGenericProxyUrlInput(value: string) {
   } catch { return false; }
 }
 
-export function connectionSchema(schema: RJSFSchema, endpointHint: string): RJSFSchema {
+export function connectionSchema(schema: RJSFSchema, endpointHint: string, tenantBound = false): RJSFSchema {
   const result = structuredClone(schema);
+  const networkScope = result.properties?.network_scope;
+  if (
+    tenantBound &&
+    networkScope &&
+    typeof networkScope === 'object' &&
+    Array.isArray(networkScope.enum) &&
+    networkScope.enum.includes('public') &&
+    networkScope.enum.includes('private')
+  ) {
+    networkScope.enum = networkScope.enum.filter((value) => value !== 'private');
+    if (networkScope.default === 'private') {
+      networkScope.default = 'public';
+    }
+  }
   const base = result.properties?.base_url;
   if (base && typeof base === 'object') {
     base.title = 'Base URL';
