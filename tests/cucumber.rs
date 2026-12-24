@@ -8491,6 +8491,10 @@ async fn failed_responses_id_is_not_a_parent(world: &mut TokenCenterWorld) {
 async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
     assert_eq!(world.status, Some(StatusCode::OK));
     // The gateway owns the terminal deadline. The worker can retry after EOF.
+    let started = tokio::time::Instant::now();
+    let mut phase = "connect";
+    let mut polls = 0;
+    let mut snapshot = None;
     tokio::time::timeout(Duration::from_secs(2), async {
         let state = world.state.as_ref().expect("invalid stream state");
         let key_id = world.stable_key_id.expect("invalid stream key").to_string();
@@ -8499,24 +8503,38 @@ async fn invalid_stream_is_unobserved_failure(world: &mut TokenCenterWorld) {
             .expect("connect invalid stream observer");
         let mut delay = Duration::from_millis(10);
         loop {
-            let ready = sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM request_records r
-                 JOIN proxy_operational_terminals op ON op.request_id=r.id AND op.key_id=r.key_id
-                 JOIN pending_proxy_settlements f ON f.request_id=r.id AND f.key_id=r.key_id
-                 WHERE r.key_id=$1 AND f.unknown_reason IS NOT NULL",
-            )
-            .bind(&key_id)
-            .fetch_one(&mut inspection)
-            .await
-            .expect("invalid stream readiness");
+            phase = "read";
+            // Keep readiness correlated: separate counts could match different requests.
+            let (requests, terminals, settlements, unknowns, ready) =
+                sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
+                    "SELECT COUNT(*), COUNT(op.request_id), COUNT(f.request_id),
+                            COUNT(f.unknown_reason),
+                            COUNT(CASE WHEN f.unknown_reason IS NOT NULL THEN op.request_id END)
+                     FROM request_records r
+                     LEFT JOIN proxy_operational_terminals op ON op.request_id=r.id AND op.key_id=r.key_id
+                     LEFT JOIN pending_proxy_settlements f ON f.request_id=r.id AND f.key_id=r.key_id
+                     WHERE r.key_id=$1",
+                )
+                .bind(&key_id)
+                .fetch_one(&mut inspection)
+                .await
+                .expect("invalid stream readiness");
             if ready > 0 {
                 break;
             }
+            polls += 1;
+            snapshot = Some((started.elapsed(), requests, terminals, settlements, unknowns));
+            phase = "backoff";
             pause_archive_poll(&mut delay).await;
         }
     })
     .await
-    .expect("invalid stream terminal exceeded 2s");
+    .unwrap_or_else(|_| {
+        panic!(
+            "invalid stream terminal exceeded 2s: phase={phase} polls={polls} \
+             last(elapsed,requests,terminals,settlements,unknowns)={snapshot:?}"
+        )
+    });
     wait_for_projected_conversation_requests(world, 1).await;
     let (requests, clusters) = tokio::time::timeout(Duration::from_secs(2), async {
         tokio::join!(
