@@ -94,7 +94,13 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
   });
   const operator = createServer(tls, (request, response) => {
     const proxy = httpRequest({ hostname: '127.0.0.1', port: controlPort, path: request.url, method: request.method, headers: request.headers }, upstream => {
-      response.writeHead(upstream.statusCode, upstream.headers); upstream.pipe(response);
+      response.writeHead(upstream.statusCode, upstream.headers);
+      // A quiet event stream must open before the browser triggers its first event.
+      if (upstream.headers['content-type']?.startsWith('text/event-stream')) {
+        response.flushHeaders();
+        response.once('close', () => upstream.destroy());
+      }
+      upstream.pipe(response);
     });
     proxy.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });
     request.pipe(proxy);
