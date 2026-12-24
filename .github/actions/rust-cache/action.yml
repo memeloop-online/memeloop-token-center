@@ -21,7 +21,14 @@ runs:
         const compiler = process.getBuiltinModule('node:crypto').createHash('sha256').update(version).digest('hex');
         process.getBuiltinModule('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, [
           "writer=${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}",
-          `target=arc-target-v1-${{ runner.os }}-${{ runner.arch }}-${compiler}-${{ hashFiles('Cargo.lock') }}`,
+          `target=arc-target-v2-${{ runner.os }}-${{ runner.arch }}-${compiler}-${{ hashFiles('Cargo.lock') }}`,
+          // ARC runs Linux. Keep dependency libraries, dep-info, fingerprints and
+          // build script outputs, not extensionless test executables or binaries.
+          'paths<<END_PATHS',
+          'target/debug/.fingerprint',
+          'target/debug/build',
+          'target/debug/deps/*.*',
+          'END_PATHS',
           `host=${version.match(/^host: (\S+)/m)[1]}\n`
         ].join('\n'));
     - id: registry
@@ -49,10 +56,10 @@ runs:
     - if: steps.arc.outputs.writer == 'true'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
-        path: target
+        path: ${{ steps.arc.outputs.paths }}
         key: ${{ steps.arc.outputs.target }}
     - if: steps.arc.outputs.writer == 'false'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
-        path: target
+        path: ${{ steps.arc.outputs.paths }}
         key: ${{ steps.arc.outputs.target }}
