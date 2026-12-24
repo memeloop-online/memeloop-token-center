@@ -198,6 +198,33 @@ enum ConversationState {
     Enqueued,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConversationSource {
+    Covered,
+    Original,
+}
+
+async fn conversation_source(
+    recovered: bool,
+    coverage: impl std::future::Future<Output = Result<bool, crate::error::AppError>>,
+    original: impl std::future::Future<Output = bool>,
+) -> Result<ConversationSource, crate::error::AppError> {
+    let covered = if recovered {
+        let proof = coverage.await;
+        if !matches!(proof, Ok(true)) && original.await {
+            return Ok(ConversationSource::Original);
+        }
+        proof?
+    } else if original.await {
+        return Ok(ConversationSource::Original);
+    } else {
+        coverage.await?
+    };
+    covered
+        .then_some(ConversationSource::Covered)
+        .ok_or_else(|| crate::error::AppError::storage("terminal_conversation_source_pending"))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
@@ -2250,6 +2277,7 @@ impl Journal {
             }
         }
         let mut source_durable = false;
+        let mut replay_covered = false;
         let pending_write = {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending
@@ -2260,9 +2288,9 @@ impl Journal {
                             || (entry.snapshot.separate_conversation
                                 && entry.snapshot.conversation.is_some()))
                 })
-                .map(|entry| entry.snapshot.clone())
+                .map(|entry| (entry.snapshot.clone(), entry.recovered))
         };
-        if let Some(pending_write) = pending_write {
+        if let Some((pending_write, recovered)) = pending_write {
             let result = if !pending_write.separate_conversation || pending_write.claim.is_none() {
                 if applied {
                     Ok(())
@@ -2286,37 +2314,37 @@ impl Journal {
                         let identity_enqueued = database
                             .enqueue_operational_conversation_archive(claim, receipt_id, &input)
                             .await;
-                        let source = crate::gateway_body::request_spool::request_body_object_key(
-                            &request_id.to_string(),
-                        );
-                        let source_ready =
-                            if let (Some(archive), Some(source)) = (&self.archive, source) {
-                                archive.source_object_exists(&source).await.unwrap_or(false)
-                            } else {
-                                // Legacy local-only fixtures/receipts keep their original
-                                // full conversation path; a new source seed needs a store.
-                                false
-                            };
+                        // A recovered receipt can predate raw retirement. Check
+                        // the exact coverage ACK only after validating identity.
+                        // Live requests still take the source-first path.
+                        let raw_exists = async {
+                            let source =
+                                crate::gateway_body::request_spool::request_body_object_key(
+                                    &request_id.to_string(),
+                                );
+                            match (&self.archive, source) {
+                                (Some(archive), Some(source)) => {
+                                    archive.source_object_exists(&source).await.unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                        };
                         // A durable original releases RAM even if another owner
                         // won settlement. Keep the receipt for reconciliation.
-                        source_durable = source_ready;
                         if let Err(error) = identity_enqueued {
+                            source_durable = !recovered && raw_exists.await;
                             Err(error)
-                        } else if source_ready {
-                            Ok(())
                         } else {
-                            // A replay can outlive the raw object. Accept the same
-                            // durable coverage receipt that allowed its retirement.
-                            match database.conversation_source_archived(request_id).await {
-                                Ok(true) => {
-                                    source_durable = true;
-                                    Ok(())
-                                }
-                                Ok(false) => Err(crate::error::AppError::storage(
-                                    "terminal_conversation_source_pending",
-                                )),
-                                Err(error) => Err(error),
-                            }
+                            let source = conversation_source(
+                                recovered,
+                                database.conversation_source_archived(request_id),
+                                raw_exists,
+                            )
+                            .await;
+                            replay_covered =
+                                recovered && matches!(source, Ok(ConversationSource::Covered));
+                            source_durable = source.is_ok();
+                            source.map(|_| ())
                         }
                     }
                     (_, None) if pending_write.conversation_state != ConversationState::Pending => {
@@ -2328,23 +2356,20 @@ impl Journal {
                     )),
                 }
             };
-            if result.is_ok() {
-                if let Some(entry) = self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&receipt_id)
-                {
-                    entry.conversation_enqueued = true;
-                    entry.conversation_pending = false;
-                    entry.preparation = None;
-                    Arc::make_mut(&mut entry.snapshot).conversation_state =
-                        ConversationState::Enqueued;
-                    entry.snapshot_revision += 1;
-                    entry.decode_permit_retained = None;
-                }
-            } else {
-                tracing::error!(%request_id, %receipt_id, "conversation archive remains pending independently of financial settlement");
+            if let Err(error) = result {
+                tracing::error!(%request_id, %receipt_id, error_category = error.diagnostic_category(), "conversation archive remains pending independently of financial settlement");
+            } else if let Some(entry) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&receipt_id)
+            {
+                entry.conversation_enqueued = true;
+                entry.conversation_pending = false;
+                entry.preparation = None;
+                Arc::make_mut(&mut entry.snapshot).conversation_state = ConversationState::Enqueued;
+                entry.snapshot_revision += 1;
+                entry.decode_permit_retained = None;
             }
         }
         // The durable snapshot retains the complete supplier explanation until
@@ -2435,24 +2460,31 @@ impl Journal {
                 || preparation_failed
                 || (reconcile && source_durable && !snapshot.financial_evidence_unavailable()));
         let evict_unknown = compact_published && ready_to_release;
+        // Recovery never republishes in-memory revisions. Cache the original
+        // durable digest only after all independent ACKs. An old Pending seed
+        // needs confirmed coverage, not just the presence of the raw object.
+        if ready_to_release
+            && !removed
+            && conversation_complete
+            && (compact_published
+                || replay_covered
+                || snapshot.conversation_state == ConversationState::Enqueued)
+            && pending.get(&receipt_id).is_some_and(|entry| {
+                entry.recovered
+                    && entry.durable
+                    && entry.writes.unknown.initialized()
+                    && entry.snapshot.claim.is_some()
+                    && entry.snapshot.financial_ack.is_none()
+                    && entry.snapshot.financial_evidence_unavailable()
+            })
+            && let Ok(bytes) = serde_json::to_vec(snapshot.as_ref())
+        {
+            self.awaiting_evidence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remember(receipt_id, *blake3::hash(&bytes).as_bytes());
+        }
         if removed || evict_unknown {
-            if evict_unknown
-                && !removed
-                && conversation_complete
-                && pending.get(&receipt_id).is_some_and(|entry| {
-                    entry.recovered
-                        && entry.writes.unknown.initialized()
-                        && entry.snapshot.claim.is_some()
-                        && entry.snapshot.financial_ack.is_none()
-                        && entry.snapshot.financial_evidence_unavailable()
-                })
-                && let Ok(bytes) = serde_json::to_vec(snapshot.as_ref())
-            {
-                self.awaiting_evidence
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remember(receipt_id, *blake3::hash(&bytes).as_bytes());
-            }
             pending.remove(&receipt_id);
             if removed {
                 tracing::info!(%request_id, %receipt_id, financial_state = "settled", "terminal settlement acknowledged and receipt retired");
@@ -2517,6 +2549,50 @@ impl Drop for Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replay_checks_coverage_before_probing_a_retired_original() {
+        assert_eq!(
+            conversation_source(true, async { Ok(true) }, async {
+                panic!("retired source probed")
+            })
+            .await
+            .unwrap(),
+            ConversationSource::Covered
+        );
+        assert_eq!(
+            conversation_source(
+                false,
+                async { panic!("unnecessary coverage lookup") },
+                async { true }
+            )
+            .await
+            .unwrap(),
+            ConversationSource::Original
+        );
+        for coverage in [Ok(false), Err(crate::error::AppError::NotFound)] {
+            assert_eq!(
+                conversation_source(true, async { coverage }, async { true })
+                    .await
+                    .unwrap(),
+                ConversationSource::Original
+            );
+        }
+        assert!(
+            conversation_source(true, async { Ok(false) }, async { false })
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            conversation_source(
+                true,
+                async { Err(crate::error::AppError::NotFound) },
+                async { false }
+            )
+            .await,
+            Err(crate::error::AppError::NotFound)
+        ));
+    }
 
     #[test]
     fn awaiting_evidence_keeps_a_bounded_stable_working_set_and_accepts_updates() {
