@@ -139,6 +139,21 @@ test('partial transport schemas keep absent fields absent and unknown extensions
   assert.deepEqual(registry, original);
 });
 
+test('upstream setup describes only offered network scopes and localizes proxy credentials', () => {
+  for (const locale of ['zh-CN', 'en'] as const) {
+    for (const scope of [{ const: 'public' }, { enum: ['public'] }, { enum: ['private'] }, { enum: ['public', 'private'] }]) {
+      const config = providerConfigSchema({ properties: { network_scope: scope } }, locale);
+      const field = config.properties!.network_scope as RJSFSchema;
+      const offered = scope.enum ?? [scope.const];
+      assert.equal(/公网|public/.test(field.description ?? ''), offered.includes('public'));
+      assert.equal(/私网|private/.test(field.description ?? ''), offered.includes('private'));
+    }
+    const title = 'API key through an account proxy';
+    assert.equal(localizeSchema({ oneOf: [{ title }] }, locale).oneOf[0].title,
+      locale === 'zh-CN' ? 'API 密钥（通过账号代理）' : title);
+  }
+});
+
 test('provider presentation changes only copy, preserving unknown schemas and constraints', () => {
   const schema = { type: 'object' as const, properties: { config: { type: 'object' as const,
     required: ['network_scope', 'reservation_token_bounds'], additionalProperties: true,
