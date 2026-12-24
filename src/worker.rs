@@ -1474,7 +1474,7 @@ async fn process_terminal_stats_write_batch_with_limit(
     tracing::debug!(%lease_owner, stage = "claim_start", "terminal statistics write stage");
     let tasks = match state
         .db
-        .claim_terminal_stats_write_tasks(lease_owner, limit)
+        .claim_terminal_stats_batch(lease_owner, limit)
         .await
     {
         Ok(tasks) => tasks,
@@ -1489,12 +1489,13 @@ async fn process_terminal_stats_write_batch_with_limit(
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
         elapsed_ms = started.elapsed().as_millis() as u64, "terminal statistics write stage");
     let claim_ms = started.elapsed().as_millis() as u64;
-    for request_id in tasks {
+    for claim in tasks {
+        let request_id = claim.request_id;
         let started = std::time::Instant::now();
         tracing::debug!(%lease_owner, %request_id, stage = "apply_start", "terminal statistics write stage");
         let (result, timings) = state
             .db
-            .write_claimed_terminal_stats_with_timings(lease_owner, request_id)
+            .write_claimed_terminal_stats_with_timings(lease_owner, claim)
             .await;
         batch.observe(result.as_ref().ok().copied(), &timings);
         match result {

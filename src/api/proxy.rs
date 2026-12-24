@@ -161,7 +161,6 @@ async fn load_model_price_for_admission(
     database: &crate::db::Database,
     model: &str,
     currency: &str,
-    retain_checkout: bool,
     diagnostic_context: proxy_diagnostics::Context,
 ) -> Result<
     (
@@ -172,7 +171,7 @@ async fn load_model_price_for_admission(
 > {
     let phase = proxy_diagnostics::Phase::new(diagnostic_context, "model_price_lookup");
     let result = database
-        .model_price_for_admission(model, currency, retain_checkout)
+        .model_price_for_admission(model, currency, true)
         .await;
     if result.is_ok() {
         phase.finish("completed", None, None);
@@ -1368,7 +1367,6 @@ async fn route_parsed_request(
                 &price_database,
                 &model,
                 &price_currency,
-                source_backed,
                 diagnostic_context,
             )
             .await
@@ -1545,8 +1543,6 @@ async fn route_parsed_request(
                 | Protocol::OpenAiAlphaSearch
                 | Protocol::AnthropicMessages
         );
-    // Capturing a missing source may wait for memory or storage. Only hand off
-    // the price checkout when the next database operation is admission.
     let prefetched_price = prefetched_price.filter(|_| {
         prefetch_key
             .as_ref()
@@ -1559,7 +1555,6 @@ async fn route_parsed_request(
                 &state.db,
                 &primary.upstream_model,
                 &key.currency,
-                source_backed,
                 diagnostic_context,
             )
             .await?
@@ -1577,6 +1572,9 @@ async fn route_parsed_request(
         Some(primary.credential_generation),
     );
     let backup = state.body_backup_enabled();
+    // No capture is needed when backup is disabled, even without a spool.
+    // Otherwise release before capture can wait on memory or storage.
+    let checkout = checkout.filter(|_| !backup || source_backed);
     let source = match conversation_spool {
         Some(source) => Some(source),
         None if !backup => None,

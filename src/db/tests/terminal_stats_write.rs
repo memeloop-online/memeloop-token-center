@@ -1021,6 +1021,14 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
         .claim_terminal_stats_write_tasks(owner, 32)
         .await
         .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER reject_terminal_lock_write BEFORE UPDATE OF lease_owner ON terminal_projection_outbox
+         WHEN NEW.lease_owner IS OLD.lease_owner
+         BEGIN SELECT RAISE(ABORT, 'lease lock must not rewrite the row'); END;",
+    )
+    .execute(&database.pool)
+    .await
+    .unwrap();
     sqlx::raw_sql("CREATE TRIGGER reject_terminal_ack BEFORE UPDATE OF projected_at ON terminal_projection_outbox BEGIN SELECT RAISE(ABORT, 'injected ack failure'); END;").execute(&database.pool).await.unwrap();
     assert!(
         database
@@ -1063,25 +1071,36 @@ async fn sqlite_terminal_ack_failure_recovers_across_pools_without_recharging() 
         .await
         .unwrap();
     let recovery_owner = Uuid::now_v7();
-    assert!(
-        database
-            .claim_terminal_stats_write_tasks(recovery_owner, 32)
-            .await
-            .unwrap()
-            .contains(&request_id)
-    );
+    let claims = database
+        .claim_terminal_stats_batch(recovery_owner, 32)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    let claim = claims[0];
+    assert_eq!(claim.request_id, request_id);
     assert!(
         !database
-            .write_claimed_terminal_stats_task(owner, request_id)
+            .write_claimed_terminal_stats_with_timings(owner, claim)
             .await
+            .0
             .unwrap()
     );
+    let transfers = || {
+        database
+            .pool
+            .diagnostics()
+            .transaction_transfers
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = transfers();
     assert!(
         database
-            .write_claimed_terminal_stats_task(recovery_owner, request_id)
+            .write_claimed_terminal_stats_with_timings(recovery_owner, claim)
             .await
+            .0
             .unwrap()
     );
+    assert_eq!(transfers() - before, 1, "only the statistics transaction");
     database.pool.close().await;
     let database = Database::connect(&format!(
         "sqlite://{}?mode=rwc",
@@ -1195,14 +1214,19 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
             assert_eq!(pending, 1);
             gate.commit().await.unwrap();
             let owner = Uuid::now_v7();
-            database
-                .claim_terminal_stats_write_tasks(owner, 32)
+            let claims = database
+                .claim_terminal_stats_batch(owner, 32)
                 .await
+                .unwrap();
+            let claim = claims
+                .into_iter()
+                .find(|c| c.request_id == request_id)
                 .unwrap();
             assert!(
                 database
-                    .write_claimed_terminal_stats_task(owner, request_id)
+                    .write_claimed_terminal_stats_with_timings(owner, claim)
                     .await
+                    .0
                     .unwrap()
             );
             assert_counts(&database, request_id, reservation.id, 1).await;
