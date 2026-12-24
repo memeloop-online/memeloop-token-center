@@ -380,13 +380,12 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
   }
   async function reloadCreatedProviderList() {
     const generation = workspaceGeneration.current;
+    // Directory feedback must never clear or replace a newer action's error.
     setProviderListRetry(false);
-    setError('');
     try { await onChanged(true); }
     catch (reason) {
       if (!sameScope() || workspaceGeneration.current !== generation || reason instanceof AccountListRefreshError) return;
       setProviderListRetry(true);
-      setError(t('providers.savedListUnavailable'));
     }
   }
   const rotateProvider = rotating ? providers.find((value) => value.id === rotating.driver) : undefined;
@@ -684,7 +683,9 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     <article className="panel provider-list" hidden={Boolean(workspace)}><div className="panel-title"><div><h2>{t('providers.title')}</h2><p className="muted">{t('providers.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>
       <LoadingProgress active={Boolean(availabilityLoading)} label={t('common.loading')} level="page" />
       {quotaAccounts.length > 0 && <div className="row-actions quota-read-toolbar"><Button appearance="secondary" type="button" disabled={!token || !quotaAccounts.some(account => account.status === 'active' && Boolean(account.tenant_external_id ?? tenant)) || Boolean(quotaReads.progress?.busy)} onClick={() => void quotaReads.readAll()}>{t('quota.refreshAll')}</Button>{quotaReads.progress && <span role="status">{t(quotaReads.progress.busy ? 'quota.batchProgress' : 'quota.batchComplete', { done: formatNumber(quotaReads.progress.done, locale), total: formatNumber(quotaReads.progress.total, locale) })}</span>}</div>}
-      {error && !workspace && <Notice>{error}</Notice>}{providerListRetry && <Button appearance="secondary" type="button" disabled={Boolean(busy)} onClick={() => void reloadCreatedProviderList()}>{t('providers.reloadAccountList')}</Button>}{providerGroups.error && <Notice>{providerGroups.error}</Notice>}{availabilityError && <Notice>{availabilityError}</Notice>}{message && !workspace && <div ref={providerSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
+      {error && !workspace && <Notice>{error}</Notice>}
+      {providerListRetry && <Notice action={<Button appearance="secondary" type="button" disabled={Boolean(busy)} onClick={() => void reloadCreatedProviderList()}>{t('providers.reloadAccountList')}</Button>}>{t('providers.savedListUnavailable')}</Notice>}
+      {providerGroups.error && <Notice>{providerGroups.error}</Notice>}{availabilityError && <Notice>{availabilityError}</Notice>}{message && !workspace && <div ref={providerSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
       <div className="account-list provider-directory">{statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('status.active')} empty={t('providers.empty')} />}{statusFilter.values.map((value) => {
         const providerAvailable = providers.some((provider) => provider.id === value.driver);
         const manageable = canManage(value);
@@ -2456,8 +2457,10 @@ export function ProvidersPage({ tenantBound, renderResetSettings, token, tenant,
       savedRefresh.current = saved;
       setCallerReadFeedback(caller);
       void statistics.reload();
-      await resource.reload();
-      if (accountRead.current.scope === `${token}\0${tenant}` && accountRead.current.failed) throw new AccountListRefreshError();
+      const pending = resource.reload();
+      const read = accountRead.current;
+      await pending;
+      if (accountRead.current === read && read.scope === `${token}\0${tenant}` && read.failed) throw new AccountListRefreshError();
     }} />
   }</ResourceBoundary>;
 }
