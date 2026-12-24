@@ -21,11 +21,13 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
-  assert.match(arc?.run ?? '', /target=.*rustc -V.*hashFiles\('Cargo.lock'\)/);
+  assert.equal(arc?.shell, 'node {0}');
+  assert.match(arc?.run ?? '', /target=.*\$\{compiler\}.*hashFiles\('Cargo.lock'\)/);
   assert.equal(registry?.with?.key, "arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
   assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
-  assert.match(fetch?.run ?? '', /^cargo fetch --locked/);
+  assert.equal(fetch?.shell, 'node {0}');
+  assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
   assert.equal(save?.if, "steps.fetch.outcome == 'success'");
   assert.equal(save?.with?.path, registry?.with?.path);
   assert.equal(save?.with?.key, '${{ steps.registry.outputs.cache-primary-key }}');
