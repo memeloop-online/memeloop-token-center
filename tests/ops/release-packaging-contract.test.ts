@@ -15,6 +15,29 @@ type Workflow = {
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 
+test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
+  const { runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  const [hosted, arc, registry, fetch, save, writer, reader] = steps;
+  assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
+  assert.equal(arc?.if, "runner.environment == 'self-hosted'");
+  assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
+  assert.equal(arc?.shell, 'node {0}');
+  assert.match(arc?.run ?? '', /target=.*\$\{compiler\}.*hashFiles\('Cargo.lock'\)/);
+  assert.equal(registry?.with?.key, "arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}");
+  assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
+  assert.equal(fetch?.shell, 'node {0}');
+  assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
+  assert.equal(save?.if, "steps.fetch.outcome == 'success'");
+  assert.equal(save?.with?.path, registry?.with?.path);
+  assert.equal(save?.with?.key, '${{ steps.registry.outputs.cache-primary-key }}');
+  assert.equal(writer?.if, "steps.arc.outputs.writer == 'true'");
+  assert.equal(reader?.if, "steps.arc.outputs.writer == 'false'");
+  assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
+  assert.deepEqual(writer?.with, { path: 'target', key: '${{ steps.arc.outputs.target }}' });
+  assert.deepEqual(reader?.with, writer?.with);
+});
+
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
