@@ -226,10 +226,6 @@ async fn prepare_authorized_proxy_routes(
     let output_choice_count = openai_chat_choice_count.unwrap_or(1);
     let strict_choice_count_is_incompatible =
         openai_chat_choice_count.is_some_and(|count| count != 1);
-    let authorized_pairs = candidates
-        .iter()
-        .map(|candidate| (candidate.route_id, candidate.account_id))
-        .collect::<Vec<_>>();
     let mut remaining_candidates = candidates.into_iter();
     let mut summary = CandidatePreparationSummary::default();
     let mut refreshed_candidates = None;
@@ -262,13 +258,10 @@ async fn prepare_authorized_proxy_routes(
         refreshed.retain(|candidate| {
             summary
                 .stale_pairs
-                .contains(&(candidate.route_id, candidate.account_id))
+                .contains_key(&(candidate.route_id, candidate.account_id))
         });
         refreshed.sort_by_key(|candidate| {
-            authorized_pairs
-                .iter()
-                .position(|pair| *pair == (candidate.route_id, candidate.account_id))
-                .unwrap_or(usize::MAX)
+            summary.stale_pairs[&(candidate.route_id, candidate.account_id)]
         });
         refreshed_candidates = Some(refreshed.clone());
         remaining_candidates = refreshed.into_iter();

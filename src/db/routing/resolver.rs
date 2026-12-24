@@ -847,12 +847,14 @@ impl Database {
                FROM snapshot");
         // Only share the encrypted row with peers queued before SQL starts.
         // Each request still decrypts and validates its own transport.
+        let queued_at = tokio::time::Instant::now();
         let row = match self
             .queue_generation(&self.pool.group_reads.details, key, true)
             .await?
         {
             Read::Shared(row) => row,
             Read::Query(mut connection, sender) => {
+                let acquired_at = tokio::time::Instant::now();
                 connection.query_phase(false);
                 let row = sqlx::query(SNAPSHOT)
                     .bind(candidate.route_id.to_string())
@@ -864,8 +866,29 @@ impl Database {
                     .fetch_optional(&mut *connection)
                     .await?
                     .map(std::sync::Arc::new);
+                let sql_ms = acquired_at.elapsed().as_millis() as u64;
                 connection.finish();
                 let _ = sender.send(row.clone());
+                drop(sender);
+                // Report once per generation, after releasing both the socket
+                // and followers. Queue time includes any preceding generation.
+                if let Some(request_id) = crate::api::current_proxy_request_id() {
+                    for (phase, elapsed_ms) in [
+                        (
+                            "authorized_candidate_detail_queue",
+                            acquired_at.duration_since(queued_at).as_millis() as u64,
+                        ),
+                        ("authorized_candidate_detail_sql", sql_ms),
+                    ] {
+                        tracing::info!(
+                            %request_id,
+                            phase,
+                            outcome = "completed",
+                            elapsed_ms,
+                            "proxy phase observation"
+                        );
+                    }
+                }
                 row
             }
         };

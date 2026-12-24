@@ -112,7 +112,8 @@ pub(in crate::api::proxy) struct CandidatePreparationSummary {
     examined: usize,
     retired_provider: usize,
     unavailable_snapshot: usize,
-    pub(in crate::api::proxy) stale_pairs: std::collections::BTreeSet<(Uuid, Uuid)>,
+    // Preserve selection order only for pairs eligible for a fresh pass.
+    pub(in crate::api::proxy) stale_pairs: std::collections::BTreeMap<(Uuid, Uuid), usize>,
     protocol_mismatch: usize,
     incompatible_usage: usize,
     reservation_metadata_unavailable: usize,
@@ -175,7 +176,8 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
                 ) {
                     summary
                         .stale_pairs
-                        .insert((candidate.route_id, candidate.account_id));
+                        .entry((candidate.route_id, candidate.account_id))
+                        .or_insert(summary.examined);
                 }
                 tracing::info!(
                     stage = "candidate_snapshot_unavailable",
