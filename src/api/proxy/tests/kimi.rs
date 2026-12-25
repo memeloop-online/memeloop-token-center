@@ -1227,6 +1227,88 @@ async fn assert_no_compaction_candidate_health_failure(fixture: &CodexRouteFixtu
 }
 
 #[tokio::test]
+async fn active_host_tool_requires_native_candidate_before_single_dispatch() {
+    let label = "active-search";
+    let preferred = MockServer::start().await;
+    let standby = MockServer::start().await;
+    let fixture = compaction_candidate_fixture(label, &preferred, &standby, false, false).await;
+    let request = json!({"model":fixture.model,"input":"Search","stream":false,
+        "tools":[{"type":"tool_search"}],"tool_choice":{"type":"tool_search"}});
+    let rejected =
+        send_official_codex_responses_request(&fixture, &request, "application/json").await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(
+        &to_bytes(rejected.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(
+        error["error"]["message_en"],
+        "invalid request: Responses-via-Chat cannot preserve an active Responses host tool: tool_search"
+    );
+
+    let native = MockServer::start().await;
+    add_native_chat_standby_route(
+        &fixture,
+        &format!("compatibility-route-{label}"),
+        &native.uri(),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(completed_response_with_usage(2, 1)))
+        .expect(1)
+        .mount(&native)
+        .await;
+    let malformed = json!({"model":fixture.model,"input":[{"type":"function_call_output","call_id":"c","output":"x"}]});
+    let rejected =
+        send_official_codex_responses_request(&fixture, &malformed, "application/json").await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert!(native.received_requests().await.unwrap().is_empty());
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM usage_reservations")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let response =
+        send_official_codex_responses_request(&fixture, &request, "application/json").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert!(preferred.received_requests().await.unwrap().is_empty());
+    assert!(standby.received_requests().await.unwrap().is_empty());
+    let sent = native.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    let wire: Value = sent[0].body_json().unwrap();
+    assert_eq!(wire["tools"], request["tools"]);
+    assert_eq!(wire["tool_choice"], request["tool_choice"]);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.state.proxy_lifecycles.wait_for_idle(),
+    )
+    .await
+    .unwrap();
+    fixture.state.db.drain_gateway_persistence_for_test().await;
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM usage_reservations),
+                (SELECT COUNT(*) FROM ledger_entries WHERE kind='usage')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
+    pool.close().await;
+    assert_no_compaction_candidate_health_failure(&fixture).await;
+    native.verify().await;
+}
+
+#[tokio::test]
 async fn compaction_candidates_skip_disabled_producer_before_single_dispatch() {
     let preferred = MockServer::start().await;
     let standby = MockServer::start().await;

@@ -444,20 +444,26 @@ pub(super) fn prepare_with_rules(
     if let Some((field, _)) = response_limit
         && transport_policy.responses_output_limits == CodexResponsesOutputLimitPolicy::Strict
     {
-        return Err(AppError::BadRequest(format!(
-            "Codex Responses cannot guarantee the requested {field} hard limit on this OAuth route"
-        )));
+        return Err(AppError::candidate_incompatible(
+            "output_limit",
+            format!(
+                "Codex Responses cannot guarantee the requested {field} hard limit on this OAuth route"
+            ),
+        ));
     }
     if let Some(controls) = chat_controls.as_ref()
         && controls.enforce_output_limit
         && controls.output_limit.is_some()
     {
-        return Err(AppError::BadRequest(format!(
-            "Codex text Chat cannot guarantee the requested {} hard limit on this OAuth route",
-            controls
-                .output_limit_field
-                .unwrap_or("the requested Chat output limit")
-        )));
+        return Err(AppError::candidate_incompatible(
+            "output_limit",
+            format!(
+                "Codex text Chat cannot guarantee the requested {} hard limit on this OAuth route",
+                controls
+                    .output_limit_field
+                    .unwrap_or("the requested Chat output limit")
+            ),
+        ));
     }
 
     object.insert("model".to_owned(), Value::String(upstream_model.to_owned()));
@@ -577,6 +583,12 @@ fn translate_chat_request(
     match object.get("n") {
         None | Some(Value::Null) => {}
         Some(Value::Number(number)) if number.as_i64() == Some(1) => {}
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v > 1) => {
+            return Err(AppError::candidate_incompatible(
+                "chat_choice_count",
+                "Codex text Chat Completions requires n=1",
+            ));
+        }
         Some(_) => {
             return Err(AppError::BadRequest(
                 "Codex text Chat Completions requires n=1".into(),
@@ -758,10 +770,6 @@ fn translate_chat_request(
     })
 }
 
-pub(super) fn is_chat_candidate_incompatibility(message: &str) -> bool {
-    message.starts_with("Codex text Chat ")
-}
-
 fn validate_chat_number(
     object: &Map<String, Value>,
     field: &str,
@@ -787,9 +795,10 @@ fn validate_chat_number(
         )));
     }
     if required_neutral.is_some_and(|neutral| value != neutral) {
-        return Err(AppError::BadRequest(format!(
-            "Codex text Chat does not support non-default {field} semantics"
-        )));
+        return Err(AppError::candidate_incompatible(
+            "chat_sampling",
+            format!("Codex text Chat does not support non-default {field} semantics"),
+        ));
     }
     Ok(())
 }
@@ -818,8 +827,9 @@ fn validate_chat_seed(value: Option<&Value>, strict: bool) -> Result<(), AppErro
         ));
     }
     if strict {
-        return Err(AppError::BadRequest(
-            "Codex text Chat does not support seed semantics".into(),
+        return Err(AppError::candidate_incompatible(
+            "chat_seed",
+            "Codex text Chat does not support seed semantics",
         ));
     }
     Ok(())
@@ -849,8 +859,9 @@ fn validate_chat_stop(value: Option<&Value>, strict: bool) -> Result<(), AppErro
         ));
     }
     if strict {
-        return Err(AppError::BadRequest(
-            "Codex text Chat does not support stop semantics".into(),
+        return Err(AppError::candidate_incompatible(
+            "chat_stop",
+            "Codex text Chat does not support stop semantics",
         ));
     }
     Ok(())
@@ -1039,9 +1050,10 @@ fn validate_service_tier(value: Option<&Value>, protocol: Protocol) -> Result<()
             if matches!(protocol, Protocol::OpenAiChat)
                 && matches!(tier.as_str(), "flex" | "scale" | "batch") =>
         {
-            Err(AppError::BadRequest(format!(
-                "Codex text Chat does not support service_tier={tier}"
-            )))
+            Err(AppError::candidate_incompatible(
+                "chat_service_tier",
+                format!("Codex text Chat does not support service_tier={tier}"),
+            ))
         }
         Some(_) => Err(AppError::BadRequest(
             "Codex OAuth service_tier must be default, auto, standard_only, or priority".into(),
@@ -2743,8 +2755,10 @@ mod tests {
                 Uuid::nil(),
                 Protocol::OpenAiChat,
             ),
-            Err(AppError::BadRequest(message))
-                if message.contains("non-default temperature semantics")
+            Err(AppError::CandidateIncompatible {
+                reason: "chat_sampling",
+                ..
+            })
         ));
 
         let mut output_limit = json!({
@@ -2760,7 +2774,10 @@ mod tests {
                 Uuid::nil(),
                 Protocol::OpenAiChat,
             ),
-            Err(AppError::BadRequest(message)) if message.contains("cannot guarantee the requested max_tokens hard limit")
+            Err(AppError::CandidateIncompatible {
+                reason: "output_limit",
+                ..
+            })
         ));
     }
 
@@ -3016,9 +3033,19 @@ mod tests {
                         json!({"model":"public","input":"synthetic"})
                     };
                     body[*field] = json!(limit);
-                    assert!(matches!(prepare_request_with_id(
-                        &mut body, "gpt-codex", &route, Uuid::nil(), protocol,
-                    ), Err(AppError::BadRequest(message)) if message.contains("cannot guarantee")));
+                    assert!(matches!(
+                        prepare_request_with_id(
+                            &mut body,
+                            "gpt-codex",
+                            &route,
+                            Uuid::nil(),
+                            protocol,
+                        ),
+                        Err(AppError::CandidateIncompatible {
+                            reason: "output_limit",
+                            ..
+                        })
+                    ));
                 }
             }
         }

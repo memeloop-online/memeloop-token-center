@@ -4,6 +4,10 @@ fn invalid(detail: &str) -> AppError {
     AppError::BadRequest(format!("Codex text Chat {detail}"))
 }
 
+fn incompatible(reason: &'static str, detail: impl std::fmt::Display) -> AppError {
+    AppError::candidate_incompatible(reason, format!("Codex text Chat {detail}"))
+}
+
 fn non_null<'a>(object: &'a Map<String, Value>, field: &str) -> Option<&'a Value> {
     object.get(field).filter(|value| !value.is_null())
 }
@@ -34,9 +38,10 @@ pub(super) fn translate_controls(object: &mut Map<String, Value>) -> Result<(), 
         "generate",
     ] {
         if non_null(object, field).is_some() {
-            return Err(invalid(&format!(
-                "cannot preserve {field} semantics on this route"
-            )));
+            return Err(incompatible(
+                "chat_controls",
+                format_args!("cannot preserve {field} semantics on this route"),
+            ));
         }
         object.remove(field);
     }
@@ -47,9 +52,10 @@ pub(super) fn translate_controls(object: &mut Map<String, Value>) -> Result<(), 
         ("modalities", json!(["text"])),
     ] {
         if non_null(object, field).is_some_and(|value| value != &neutral) {
-            return Err(invalid(&format!(
-                "cannot preserve {field} semantics on this route"
-            )));
+            return Err(incompatible(
+                "chat_controls",
+                format_args!("cannot preserve {field} semantics on this route"),
+            ));
         }
         object.remove(field);
     }
@@ -153,6 +159,9 @@ fn translate_tool(value: &Value) -> Result<Value, AppError> {
         .as_object()
         .ok_or_else(|| invalid("tools entries must be objects"))?;
     if tool.get("type").and_then(Value::as_str) != Some("function") {
+        if value["type"] == "custom" && value["custom"].is_object() {
+            return Err(incompatible("custom_tool", "supports function tools only"));
+        }
         return Err(invalid("supports function tools only"));
     }
     let mut function = tool
@@ -181,12 +190,14 @@ pub(super) fn validate_message(message: &Map<String, Value>, role: &str) -> Resu
         return Err(invalid("unsupported message role"));
     }
     if non_null(message, "function_call").is_some() {
-        return Err(invalid(
+        return Err(incompatible(
+            "legacy_function_call",
             "cannot preserve message.function_call semantics on this route",
         ));
     }
     if non_null(message, "name").is_some() && role != "tool" {
-        return Err(invalid(
+        return Err(incompatible(
+            "named_participant",
             "cannot preserve named message participants on this route",
         ));
     }
@@ -219,6 +230,14 @@ pub(super) fn assistant_calls(message: &Map<String, Value>) -> Result<Vec<Value>
                 .as_object()
                 .ok_or_else(|| invalid("tool_calls entries must be objects"))?;
             if call.get("type").and_then(Value::as_str) != Some("function") {
+                if call.get("type").and_then(Value::as_str) == Some("custom")
+                    && call.get("custom").is_some_and(Value::is_object)
+                {
+                    return Err(incompatible(
+                        "custom_tool",
+                        "supports function tool_calls only",
+                    ));
+                }
                 return Err(invalid("supports function tool_calls only"));
             }
             let call_id = required_string(call, "id")?;
