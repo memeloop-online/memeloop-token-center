@@ -576,6 +576,59 @@ async fn postgres_reaper_rechecks_renewal_under_lock_and_races_late_finish_once(
 }
 
 #[tokio::test]
+async fn postgres_metered_admission_writes_started_duty_and_reservation_in_one_statement() {
+    let Some(fixture) = Fixture::postgres_with_policy(KeyPolicy {
+        enforcement_mode: EnforcementMode::MeteredUnlimited,
+        ..KeyPolicy::default()
+    })
+    .await
+    else {
+        return;
+    };
+    sqlx::raw_sql(
+        "ALTER TABLE request_started_event_duties ADD COLUMN observed_at timestamptz DEFAULT statement_timestamp();
+         ALTER TABLE usage_reservations ADD COLUMN observed_at timestamptz DEFAULT statement_timestamp();",
+    )
+    .execute(&fixture.database.pool)
+    .await
+    .unwrap();
+    let request_id = Uuid::now_v7();
+    let started = fixture
+        .database
+        .start_proxy_forwarding_admission(
+            StartProxyRequest {
+                request_id,
+                key: &fixture.key,
+                price: &fixture.price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 20,
+                protocol: "openai",
+                model: "owner-model",
+                request_object: "inline-json:{}",
+                upstream_account_id: None,
+                model_route_id: None,
+            },
+            None,
+            None,
+            crate::db::AdmissionOwner::Initialize(None),
+        )
+        .await
+        .unwrap();
+    let matched: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_started_event_duties d JOIN usage_reservations u
+           ON u.id=d.reservation_id AND u.key_id=d.key_id AND u.created_at=d.created_at
+         WHERE d.request_id=$1 AND u.id=$2 AND u.status='reserved' AND d.observed_at=u.observed_at",
+    )
+    .bind(request_id.to_string())
+    .bind(started.reservation.id.to_string())
+    .fetch_one(&fixture.replica.pool)
+    .await
+    .unwrap();
+    assert_eq!(matched, 1);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_terminal_owner_read_lock_rechecks_pending_without_update_side_effects() {
     let fixture = Fixture::postgres_with_policy(KeyPolicy {
         enforcement_mode: EnforcementMode::MeteredUnlimited,

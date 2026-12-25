@@ -2,6 +2,10 @@
 //! rolling compatibility alone uses the old publisher's exact source mutex.
 use super::super::history_immutable_outbox::{EventDraft, PreparedEventCapture};
 use super::super::*;
+use futures_util::TryStreamExt;
+
+const PROXY_START_MODE_SQL: &str = "LOCK TABLE request_history_state IN ROW SHARE MODE NOWAIT;
+    SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT";
 
 fn frozen_draft(request: &NewRequest, created_at: i64) -> EventDraft {
     EventDraft {
@@ -34,14 +38,20 @@ pub(super) async fn enqueue(
     insert_frozen(tx, request, created_at, legacy).await
 }
 
-pub(super) async fn enqueue_proxy(
+pub(super) struct ProxyDuty<'a> {
+    pub request: &'a NewRequest,
+    pub legacy: bool,
+    pub envelope: String,
+}
+
+pub(super) async fn enqueue_proxy<'a>(
     tx: &mut Transaction<'_, Any>,
-    request: &NewRequest,
+    request: &'a NewRequest,
     created_at: i64,
     upstream_model: Option<&str>,
     key: &AuthenticatedKey,
     legacy: bool,
-) -> Result<(), AppError> {
+) -> Result<Option<ProxyDuty<'a>>, AppError> {
     mark_legacy(tx, request, created_at, legacy).await?;
     let draft = frozen_draft(request, created_at);
     let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
@@ -49,23 +59,40 @@ pub(super) async fn enqueue_proxy(
     let preparation = async {
         // Freeze the authenticated alias and principal, not a later owner
         // of the same key. If even this read fails, keep identity unknown.
-        sqlx::query("LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT")
-            .execute(&mut *savepoint).await?;
-        let (tenant_external_id, principal_external_id): (String, String) = sqlx::query_as(
-            "SELECT t.external_id,p.external_id FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id=$2 WHERE t.id=$1"
-        ).bind(key.tenant_id.to_string()).bind(key.principal_id.to_string()).fetch_one(&mut *savepoint).await?;
+        // One exchange inside the savepoint. Only typed UUIDs enter the script.
+        let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT;
+             SELECT t.external_id AS tenant_external_id, p.external_id AS principal_external_id
+             FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id='{}'
+             WHERE t.id='{}';
+             {PROXY_START_MODE_SQL}",
+            key.principal_id, key.tenant_id,
+        )))
+        .fetch(&mut *savepoint);
+        // Retain the first result even if the following mode fence fails.
+        let identity = rows.try_next().await?.ok_or(sqlx::Error::RowNotFound)?;
         credential = Some(crate::model::RequestCredentialIdentityView {
-            tenant_external_id, principal_external_id, key_id: key.key_id, key_alias: key.alias.clone(),
+            tenant_external_id: identity.try_get("tenant_external_id")?,
+            principal_external_id: identity.try_get("principal_external_id")?,
+            key_id: key.key_id,
+            key_alias: key.alias.clone(),
         });
+        let mode: String = rows
+            .try_next()
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?
+            .try_get("mode")?;
+        // Drain through completion before releasing the savepoint.
+        while rows.try_next().await?.is_some() {}
         draft.clone().prepare_proxy_start(
-            &mut savepoint,
+            &mode,
             request.upstream_account_id,
             request.model_route_id,
             upstream_model,
             credential.clone(),
         )
-        .await
-    }.await;
+    }
+    .await;
     let envelope = match preparation {
         Ok(prepared) => {
             savepoint.commit().await?;
@@ -82,7 +109,17 @@ pub(super) async fn enqueue_proxy(
             },"capture":"pending"}).to_string()
         }
     };
-    insert_envelope(tx, request, created_at, legacy, envelope).await
+    // Owned PostgreSQL admissions can carry this frozen duty into the
+    // private reservation INSERT. Never extend the prepaid lock interval.
+    if !key.policy.enforcement_mode.enforces_prepaid_limits() {
+        return Ok(Some(ProxyDuty {
+            request,
+            legacy,
+            envelope,
+        }));
+    }
+    insert_envelope(tx, request, created_at, legacy, envelope).await?;
+    Ok(None)
 }
 
 // Retirement is one-way. Only writers that can still create a legacy marker
@@ -129,7 +166,7 @@ async fn insert_frozen(
     insert_envelope(tx, request, created_at, legacy, envelope).await
 }
 
-async fn insert_envelope(
+pub(super) async fn insert_envelope(
     tx: &mut Transaction<'_, Any>,
     request: &NewRequest,
     created_at: i64,
@@ -249,15 +286,19 @@ pub(super) async fn take(
                 .map_err(|_| AppError::storage("started_duty_envelope"))?;
             let draft: EventDraft = serde_json::from_value(draft.clone())
                 .map_err(|_| AppError::storage("started_duty_envelope"))?;
-            draft
-                .prepare_proxy_start(
-                    tx,
-                    pending.account,
-                    pending.route,
-                    pending.model.as_deref(),
-                    pending.credential,
-                )
+            let mode: String = sqlx::raw_sql(PROXY_START_MODE_SQL)
+                .fetch_all(&mut **tx)
                 .await?
+                .pop()
+                .ok_or(sqlx::Error::RowNotFound)?
+                .try_get("mode")?;
+            draft.prepare_proxy_start(
+                &mode,
+                pending.account,
+                pending.route,
+                pending.model.as_deref(),
+                pending.credential,
+            )?
         } else {
             serde_json::from_value(frozen)
                 .map_err(|_| AppError::storage("started_duty_envelope"))?

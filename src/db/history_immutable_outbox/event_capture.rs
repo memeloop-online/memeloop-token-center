@@ -40,9 +40,9 @@ impl EventDraft {
     /// A newly admitted proxy has no terminal/usage/session facts yet. Freeze
     /// its wire view from admission inputs, without consulting partitioned
     /// history, generation jobs, archive spools or the egress read model.
-    pub(crate) async fn prepare_proxy_start(
+    pub(crate) fn prepare_proxy_start(
         self,
-        tx: &mut Transaction<'_, Any>,
+        mode: &str,
         upstream_account_id: Option<Uuid>,
         route_id: Option<Uuid>,
         upstream_model: Option<&str>,
@@ -52,17 +52,6 @@ impl EventDraft {
             RequestArchiveState, RequestBillingView, RequestEventView, RequestLifecycleState,
             RequestSessionContext, RequestUsageView,
         };
-        // Keep both NOWAIT fences inside the caller's transaction, but send
-        // them in one PostgreSQL exchange. Drain through the final result.
-        let mode: String = sqlx::raw_sql(
-            "LOCK TABLE request_history_state IN ROW SHARE MODE NOWAIT;
-             SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT",
-        )
-        .fetch_all(&mut **tx)
-        .await?
-        .pop()
-        .ok_or(sqlx::Error::RowNotFound)?
-        .try_get("mode")?;
         if mode == "off" {
             return Ok(PreparedEventCapture {
                 draft: self,

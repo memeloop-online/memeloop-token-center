@@ -37,6 +37,7 @@ struct Bucket {
     dimensions: &'static [&'static str],
     measures: &'static [&'static str],
     append: String,
+    append_shared: String,
     insert_snapshot: String,
     adjust: String,
 }
@@ -45,6 +46,7 @@ impl Bucket {
     // Construct once from static schema identifiers. No row data enters SQL.
     fn new(
         table: &'static str,
+        shared_source: &'static str,
         dimensions: &'static [&'static str],
         measures: &'static [&'static str],
     ) -> Self {
@@ -71,6 +73,14 @@ impl Bucket {
             .map(|(i, name)| format!("{name} = ${}", measures.len() + i + 1))
             .collect::<Vec<_>>()
             .join(" AND ");
+        let append = |source: &str| {
+            format!(
+                "INSERT INTO {table} ({columns})
+                 SELECT {columns} FROM {source} WHERE TRUE
+                 ON CONFLICT ({key}) DO UPDATE SET {}",
+                additions.join(", ")
+            )
+        };
         Self {
             dimensions,
             measures,
@@ -79,13 +89,8 @@ impl Bucket {
                  ON CONFLICT ({key}) DO UPDATE SET {}",
                 additions.join(", ")
             ),
-            append: format!(
-                "INSERT INTO {table} ({columns})
-                 SELECT {columns} FROM ({}) AS contribution WHERE TRUE
-                 ON CONFLICT ({key}) DO UPDATE SET {}",
-                CONTRIBUTION.as_str(),
-                additions.join(", ")
-            ),
+            append: append(&format!("({}) AS contribution", CONTRIBUTION.as_str())),
+            append_shared: append(shared_source),
             adjust: format!(
                 "UPDATE {table} SET {} WHERE {predicate}",
                 adjustments.join(", ")
@@ -189,6 +194,7 @@ static BUCKETS: LazyLock<[Bucket; 2]> = LazyLock::new(|| {
     [
         Bucket::new(
             "usage_daily_aggregates",
+            "contribution",
             &[
                 "key_id",
                 "day_bucket",
@@ -200,6 +206,7 @@ static BUCKETS: LazyLock<[Bucket; 2]> = LazyLock::new(|| {
         ),
         Bucket::new(
             "request_daily_aggregates",
+            "contribution CROSS JOIN usage_written",
             &[
                 "tenant_id",
                 "key_id",
@@ -237,6 +244,26 @@ pub(in crate::db::requests) async fn apply(
     tx: &mut Transaction<'_, Any>,
     id: &str,
 ) -> Result<(), AppError> {
+    if tx.as_mut().backend_name() == "PostgreSQL" {
+        // Consume usage_written before locking the request bucket. A missing
+        // fact or suppressed usage write also leaves the final row count zero.
+        static APPEND: LazyLock<String> = LazyLock::new(|| {
+            let [usage, request] = &*BUCKETS;
+            format!(
+                "WITH contribution AS MATERIALIZED ({}),
+                      usage_written AS ({} RETURNING 1 AS written)
+                 {}",
+                CONTRIBUTION.as_str(),
+                usage.append_shared,
+                request.append_shared
+            )
+        });
+        let result = sqlx::query(sqlx::AssertSqlSafe(APPEND.as_str()))
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        return require_one(result.rows_affected());
+    }
     for bucket in BUCKETS.iter() {
         bucket.append(tx, id).await?;
     }
