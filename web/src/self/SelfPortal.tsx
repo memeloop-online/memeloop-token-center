@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { CopyButton } from '../CopyButton.js';
 import { Shell } from '../components';
@@ -54,6 +54,15 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
   const authController = useRef<AbortController | undefined>(undefined);
   const detailSequence = useRef(0);
   const detailController = useRef<AbortController | undefined>(undefined);
+
+  // The enclosing shell can change routes without calling navigate().
+  useLayoutEffect(() => {
+    setRequestDetail(undefined);
+    return () => {
+      detailSequence.current += 1;
+      detailController.current?.abort();
+    };
+  }, [activeRoute]);
 
   function navigate(next: SelfPortalRoute) {
     if (route === undefined) setInternalRoute(next);
@@ -143,8 +152,6 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
     return () => {
       authSequence.current += 1;
       authController.current?.abort();
-      detailSequence.current += 1;
-      detailController.current?.abort();
     };
   }, []);
 
