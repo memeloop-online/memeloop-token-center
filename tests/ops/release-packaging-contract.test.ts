@@ -23,7 +23,10 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
   assert.match(arc?.run ?? '', /target=.*\$\{compiler\}.*hashFiles\('Cargo.lock'\)/);
-  assert.equal(registry?.with?.key, "arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}");
+  assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
+  assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
+  assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
+  assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
   assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
@@ -31,8 +34,11 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(save?.if, "steps.fetch.outcome == 'success'");
   assert.equal(save?.with?.path, registry?.with?.path);
   assert.equal(save?.with?.key, '${{ steps.registry.outputs.cache-primary-key }}');
-  assert.equal(writer?.if, "steps.arc.outputs.writer == 'true'");
-  assert.equal(reader?.if, "steps.arc.outputs.writer == 'false'");
+  assert.equal(writer?.if, "inputs.registry-only != 'true' && steps.arc.outputs.writer == 'true'");
+  assert.equal(reader?.if, "inputs.registry-only != 'true' && steps.arc.outputs.writer == 'false'");
+  const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const metadata = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
+  assert.deepEqual(metadata?.with, { 'registry-only': 'true' });
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
   assert.deepEqual(writer?.with, { path: 'target', key: '${{ steps.arc.outputs.target }}' });
   assert.deepEqual(reader?.with, writer?.with);
