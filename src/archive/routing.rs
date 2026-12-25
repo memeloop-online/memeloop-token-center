@@ -72,6 +72,11 @@ impl ArchiveStore {
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if location.starts_with("staging/")
+            && let Some(old) = &self.legacy_staging
+        {
+            return Ok((old, path::archive_path(location)?));
+        }
         if let Some((identity, key)) = split_staging(location)?
             && self
                 .write_rules
@@ -93,6 +98,9 @@ impl ArchiveStore {
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if location.starts_with("staging/") && self.legacy_staging.is_some() {
+            return Err(invalid());
+        }
         if let Some((identity, key)) = split_staging(location)? {
             return Ok((
                 &self.staging_backend(identity)?.store,
@@ -111,6 +119,9 @@ impl ArchiveStore {
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
+        if location.starts_with("staging/") && self.legacy_staging.is_some() {
+            return self.resolve_staging_cleanup(location);
+        }
         // Historical SQL pointers can still own typed staging after rotation.
         // This read route never authorizes writes or retirement.
         if let Some((identity, key)) = split(location)?.or(split_staging(location)?) {

@@ -247,9 +247,11 @@ impl ObjectStore for AmazonS3 {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        let create = matches!(opts.extensions.get::<PutMode>(), Some(PutMode::Create));
         let upload_id = self.client.create_multipart(location, opts).await?;
 
         Ok(Box::new(S3MultiPartUpload {
+            create,
             part_idx: 0,
             state: Arc::new(UploadState {
                 client: Arc::clone(&self.client),
@@ -258,6 +260,12 @@ impl ObjectStore for AmazonS3 {
                 parts: Default::default(),
             }),
         }))
+    }
+
+    async fn put_multipart_create(&self, path: &Path) -> Result<Box<dyn MultipartUpload>> {
+        let mut opts = PutMultipartOptions::default();
+        opts.extensions.insert(PutMode::Create);
+        self.put_multipart_opts(path, opts).await
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -422,6 +430,7 @@ impl ObjectStore for AmazonS3 {
 
 #[derive(Debug)]
 struct S3MultiPartUpload {
+    create: bool,
     part_idx: usize,
     state: Arc<UploadState>,
 }
@@ -464,9 +473,20 @@ impl MultipartUpload for S3MultiPartUpload {
                 &self.state.location,
                 &self.state.upload_id,
                 parts,
-                CompleteMultipartMode::Overwrite,
+                if self.create {
+                    CompleteMultipartMode::Create
+                } else {
+                    CompleteMultipartMode::Overwrite
+                },
             )
             .await
+            .map_err(|e| match e {
+                Error::Precondition { .. } if self.create => Error::AlreadyExists {
+                    path: self.state.location.to_string(),
+                    source: Box::new(e),
+                },
+                other => other,
+            })
     }
 
     async fn abort(&mut self) -> Result<()> {

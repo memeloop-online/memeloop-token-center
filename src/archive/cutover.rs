@@ -10,28 +10,14 @@ use object_store::{
     Result, path::Path, prefix::PrefixStore,
 };
 
-/// This random bridge is never a published locator. The original remains
-/// owned by its existing SQL lease until the destination is verified.
-pub(super) struct Transfer(pub Arc<dyn ObjectStore>, pub Path);
-
-impl Drop for Transfer {
-    fn drop(&mut self) {
-        let store = self.0.clone();
-        let path = self.1.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if store.delete(&path).await.is_err() {
-                    tracing::warn!("archive transfer cleanup deferred");
-                }
-            });
-        }
-    }
-}
-
 #[derive(Debug)]
 struct Cutover {
     active: Arc<dyn ObjectStore>,
     frozen: Arc<dyn ObjectStore>,
+}
+
+pub(super) fn primary(active: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    Arc::new(PrefixStore::new(active, "archive-primary/v1"))
 }
 
 pub(super) fn overlay(
@@ -41,7 +27,7 @@ pub(super) fn overlay(
     // Keep NULL bindings physically distinct from qualified keys in the
     // same bucket (including carrier release lists and staging cleanup).
     Arc::new(Cutover {
-        active: Arc::new(PrefixStore::new(active, "archive-primary/v1")),
+        active: primary(active),
         frozen,
     })
 }
@@ -183,6 +169,7 @@ pub(super) fn split_for_test(
         .unwrap(),
     );
     store.inner = overlay(durable.store.clone(), previous.inner.clone());
+    store.legacy_staging = Some(previous.inner.clone());
     store.staging_objects = Some(cache);
     store
 }
@@ -304,6 +291,33 @@ pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
         .promote_staged_text_to_cas(tenant, &staged)
         .await
         .unwrap();
+    let (target, path) = archive.resolve(&cas.object_locator).unwrap();
+    let winner = target.head(&path).await.unwrap();
+    assert_eq!(
+        archive
+            .promote_staged_text_to_cas(tenant, &staged)
+            .await
+            .unwrap(),
+        cas
+    );
+    assert_eq!(target.head(&path).await.unwrap(), winner);
+    let other_tenant = Uuid::now_v7();
+    let conflict = archive.staged_cas_reference(other_tenant, &staged).unwrap();
+    let (_, collision) = archive.resolve(&conflict.object_locator).unwrap();
+    target
+        .put(&collision, Bytes::from_static(b"winner"))
+        .await
+        .unwrap();
+    assert!(
+        archive
+            .promote_staged_text_to_cas(other_tenant, &staged)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        target.get(&collision).await.unwrap().bytes().await.unwrap(),
+        "winner"
+    );
     assert_eq!(
         super::routing::split(&cas.object_locator)
             .unwrap()

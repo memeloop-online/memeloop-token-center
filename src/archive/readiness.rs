@@ -822,6 +822,7 @@ mod tests {
             inner: Arc::new(InMemory::new()),
             bound_objects: None,
             staging_objects: None,
+            legacy_staging: None,
             historical_objects: None,
             readiness: Arc::new(tokio::sync::Mutex::new(
                 super::super::ReadinessCache::default(),

@@ -184,15 +184,22 @@ impl ArchiveStore {
         let locator = &object.object_locator;
         let (source_store, source) = self.resolve_read(&staged.object_locator)?;
         let (store, destination) = self.resolve(locator)?;
-        let temporary;
-        let source = if std::sync::Arc::ptr_eq(source_store, store) {
+        if std::sync::Arc::ptr_eq(source_store, store) {
             self.verify_exact_object(
                 &staged.object_locator,
                 staged.size_bytes,
                 &staged.blake3_digest,
             )
             .await?;
-            source
+            let mut observation = self
+                .write_context(locator)
+                .start(super::write_observation::Operation::Copy, None);
+            let result = store.copy_if_not_exists(&source, &destination).await;
+            observation.result(&result);
+            match result {
+                Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
         } else if (1..=compressed::BLOCK as u64).contains(&staged.size_bytes) {
             let data = self
                 .get_bounded(&staged.object_locator, compressed::BLOCK)
@@ -207,28 +214,11 @@ impl ArchiveStore {
             }
             return self.publish_small_atom(tenant_id, data).await;
         } else {
-            // S3 COPY cannot span endpoints. Stream a verified, bounded
-            // temporary on the target, never multipart-overwrite shared CAS.
-            let key = format!("archive-transfer/v1/{}", Uuid::now_v7());
-            let suffix = if staged.object_locator.ends_with(compressed::SUFFIX) {
-                compressed::SUFFIX
-            } else {
-                ""
-            };
-            let path = path::archive_path(&format!("{key}{suffix}"))?;
-            temporary = super::cutover::Transfer(store.clone(), path);
-            self.restage_into(staged, &key, store.clone()).await?;
-            temporary.1.clone()
-        };
-        // Decoded size is not the encoded copy size, so leave bytes unknown.
-        let mut observation = self
-            .write_context(locator)
-            .start(super::write_observation::Operation::Copy, None);
-        let result = store.copy_if_not_exists(&source, &destination).await;
-        observation.result(&result);
-        match result {
-            Ok(()) | Err(object_store::Error::AlreadyExists { .. }) => {}
-            Err(error) => return Err(error.into()),
+            // No completed intermediate key. Validate before conditional completion.
+            self.stream_verified(staged, locator, true)
+                .await?
+                .finish_multipart(true)
+                .await?;
         }
 
         self.verify_exact_object(locator, staged.size_bytes, &staged.blake3_digest)
@@ -237,6 +227,9 @@ impl ArchiveStore {
     }
 
     pub(super) fn archive_source_needs_restaging(&self, source: &str) -> Result<bool, AppError> {
+        if self.staging_objects.is_some() {
+            return Ok(false);
+        }
         let Some(identity) = self.cas_backend_identity()? else {
             return Ok(false);
         };
@@ -254,15 +247,18 @@ impl ArchiveStore {
         source: &StagedArchiveObject,
         target: &str,
     ) -> Result<StagedArchiveObject, AppError> {
-        self.restage_into(source, target, self.inner.clone()).await
+        self.stream_verified(source, target, false)
+            .await?
+            .finish_staged()
+            .await
     }
 
-    async fn restage_into(
+    async fn stream_verified(
         &self,
         source: &StagedArchiveObject,
         target: &str,
-        inner: std::sync::Arc<dyn object_store::ObjectStore>,
-    ) -> Result<StagedArchiveObject, AppError> {
+        cas: bool,
+    ) -> Result<super::ArchiveWriter, AppError> {
         let integrity = || AppError::storage("archive_cas_object_integrity_failure");
         let (store, path) = self.resolve_read(&source.object_locator)?;
         let before = store.head(&path).await?;
@@ -273,14 +269,18 @@ impl ArchiveStore {
         if download.object_size != source.size_bytes {
             return Err(integrity());
         }
-        let writer_store = Self {
-            inner,
-            ..self.clone()
-        };
-        let mut writer = if source.object_locator.ends_with(super::compressed::SUFFIX) {
-            writer_store.start_compressed_writer(target).await?
+        let compressed = source.object_locator.ends_with(super::compressed::SUFFIX);
+        let mut writer = if cas {
+            let writer = self.begin_writer(target, true).await?;
+            if compressed {
+                writer.with_compression().await?
+            } else {
+                writer
+            }
+        } else if compressed {
+            self.start_compressed_writer(target).await?
         } else {
-            writer_store.start_writer(target).await?
+            self.start_writer(target).await?
         };
         let mut stream = download.stream;
         while let Some(chunk) = stream.next().await {
@@ -303,7 +303,7 @@ impl ArchiveStore {
         {
             return Err(integrity());
         }
-        writer.finish_staged().await
+        Ok(writer)
     }
 
     /// Expected destination only: callers must verify contents before handoff.

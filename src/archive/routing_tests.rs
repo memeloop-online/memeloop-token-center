@@ -5,6 +5,106 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn cutover_rejects_same_bucket_even_with_different_signing_regions() {
+    use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
+    let mut config = Config::for_test("sqlite::memory:".to_owned());
+    config.archive_backend = ArchiveBackend::S3;
+    config.s3_endpoint = Some("https://legacy.invalid".into());
+    config.s3_bucket = Some("legacy".into());
+    let mut settings = ArchiveObjectS3Config {
+        endpoint: "https://archive.invalid".into(),
+        bucket: "shared".into(),
+        region: "us-east-1".into(),
+        access_key: "fixture".into(),
+        secret_key: "fixture".into(),
+        allow_http: false,
+    };
+    config.archive_object_s3 = Some(settings.clone());
+    settings.region = "us-west-2".into();
+    config.archive_staging_s3 = Some(settings.clone());
+    assert!(matches!(
+        super::ArchiveStore::from_config(&config).await,
+        Err(crate::error::AppError::Storage {
+            code: "archive_split_backend_invalid",
+            ..
+        })
+    ));
+    config.archive_staging_s3 = None;
+    config.archive_historical_object_s3 = Some(settings);
+    assert!(matches!(
+        super::ArchiveStore::from_config(&config).await,
+        Err(crate::error::AppError::Storage {
+            code: "archive_historical_backend_identity_duplicate",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn cutover_old_staging_retires_only_the_original_physical_segment() {
+    use super::staging::ArchiveStagingObjectStore;
+    use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
+    let old = memory_store();
+    let archive = super::cutover::split_memory(&old);
+    let key = ArchiveStagingKey::new(
+        ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
+        ArchiveStagingPurpose::Request,
+        Uuid::now_v7(),
+    )
+    .unwrap();
+    let locator = format!("{}/body", key.canonical_prefix());
+    let path = Path::from(locator.as_str());
+    let cache = &archive.staging_objects.as_ref().unwrap().store;
+    old.inner
+        .put(&path, Bytes::from_static(b"old"))
+        .await
+        .unwrap();
+    archive
+        .inner
+        .put(&path, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    cache
+        .put(&path, Bytes::from_static(b"cache"))
+        .await
+        .unwrap();
+    assert_eq!(archive.get(&locator).await.unwrap(), "old");
+    assert!(
+        archive
+            .delete_and_verify_archive_staging_object(key, &locator)
+            .await
+            .unwrap()
+    );
+    assert!(archive.get(&locator).await.is_err());
+    old.inner
+        .put(&path, Bytes::from_static(b"old"))
+        .await
+        .unwrap();
+    assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
+    archive.delete_archive_staging_segment(key).await.unwrap();
+    assert!(archive.archive_staging_segment_is_empty(key).await.unwrap());
+    assert!(matches!(
+        old.inner.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert_eq!(
+        archive
+            .inner
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        "new"
+    );
+    assert_eq!(
+        cache.get(&path).await.unwrap().bytes().await.unwrap(),
+        "cache"
+    );
+}
+
+#[tokio::test]
 async fn existing_raw_capture_can_replay_after_qualified_backend_rotation() {
     let mut archive = super::ArchiveStore::bound_object_memory_for_test();
     let tenant = Uuid::now_v7();

@@ -201,8 +201,15 @@ impl ArchiveStore {
             .as_ref()
             .map(build_backend)
             .transpose()?;
-        if let (Some(active), Some(historical)) = (&bound_objects, &historical_objects)
-            && active.identity == historical.identity
+        let same_bucket = |a: &crate::config::ArchiveObjectS3Config,
+                           b: &crate::config::ArchiveObjectS3Config| {
+            a.bucket == b.bucket
+                && a.endpoint.trim_end_matches('/') == b.endpoint.trim_end_matches('/')
+        };
+        if let (Some(active), Some(historical)) = (
+            &config.archive_object_s3,
+            &config.archive_historical_object_s3,
+        ) && same_bucket(active, historical)
         {
             return Err(AppError::storage(
                 "archive_historical_backend_identity_duplicate",
@@ -216,6 +223,7 @@ impl ArchiveStore {
             .transpose()?;
         let rules = config.archive_response_write_rules.as_deref();
         let active = bound_objects.as_ref().map(|s| s.identity.as_str());
+        let legacy_staging = staging_objects.as_ref().map(|_| inner.clone());
         let (inner, write_rules) = if let Some(cache) = &staging_objects {
             let durable = bound_objects
                 .as_ref()
@@ -231,10 +239,17 @@ impl ArchiveStore {
             if !matches!(config.archive_backend, ArchiveBackend::S3)
                 || config.archive_object_s3.as_ref().is_some_and(overlaps)
                 || config.archive_staging_s3.as_ref().is_some_and(overlaps)
-                || cache.identity == durable.identity
-                || historical_objects
+                || config
+                    .archive_historical_object_s3
                     .as_ref()
-                    .is_some_and(|b| b.identity == cache.identity)
+                    .is_some_and(overlaps)
+                || config.archive_staging_s3.as_ref().is_some_and(|s| {
+                    config
+                        .archive_object_s3
+                        .iter()
+                        .chain(&config.archive_historical_object_s3)
+                        .any(|b| same_bucket(s, b))
+                })
             {
                 return Err(AppError::storage("archive_split_backend_invalid"));
             }
@@ -256,6 +271,7 @@ impl ArchiveStore {
             inner,
             bound_objects,
             staging_objects,
+            legacy_staging,
             historical_objects,
             write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),

@@ -51,13 +51,25 @@ impl ArchiveStore {
                 "archive CAS objects are immutable".into(),
             ));
         }
+        self.begin_writer(location, false).await
+    }
+
+    pub(super) async fn begin_writer(
+        &self,
+        location: &str,
+        create: bool,
+    ) -> Result<ArchiveWriter, AppError> {
         let (store, staging) = self.resolve(location)?;
         #[cfg(test)]
         super::multipart_test_gate::wait(location).await;
         let observation_context = self.write_context(location);
         let mut observation =
             observation_context.start(super::write_observation::Operation::MultipartBegin, None);
-        let result = store.put_multipart(&staging).await;
+        let result = if create {
+            store.put_multipart_create(&staging).await
+        } else {
+            store.put_multipart(&staging).await
+        };
         observation.result(&result);
         let upload = result?;
         Ok(ArchiveWriter {
@@ -87,18 +99,20 @@ impl ArchiveStore {
                 "compressed archive staging name already has a format suffix".into(),
             ));
         }
-        let mut writer = self
+        let writer = self
             .start_writer(&format!("{location}{}", super::compressed::SUFFIX))
             .await?;
-        writer
-            .write_wire(Bytes::from_static(super::compressed::MAGIC))
-            .await?;
-        writer.compressed = true;
-        Ok(writer)
+        writer.with_compression().await
     }
 }
 
 impl ArchiveWriter {
+    pub(super) async fn with_compression(mut self) -> Result<Self, AppError> {
+        self.write_wire(Bytes::from_static(super::compressed::MAGIC))
+            .await?;
+        self.compressed = true;
+        Ok(self)
+    }
     pub(crate) fn retain_workspace(&mut self, workspace: Arc<dyn Send + Sync>) {
         self.workspace = Some(workspace);
     }
@@ -198,7 +212,7 @@ impl ArchiveWriter {
         {
             return Err(AppError::storage("archive_writer_requires_staged_finish"));
         }
-        self.finish_multipart().await?;
+        self.finish_multipart(false).await?;
         let location = content_location(
             std::mem::replace(&mut self.hasher, blake3::Hasher::new())
                 .finalize()
@@ -216,7 +230,7 @@ impl ArchiveWriter {
     /// this unique locator in relational metadata, or safely delete its exact
     /// staging prefix if the surrounding operation fails.
     pub async fn finish_staged(mut self) -> Result<StagedArchiveObject, AppError> {
-        self.finish_multipart().await?;
+        self.finish_multipart(false).await?;
         Ok(StagedArchiveObject {
             object_locator: self.staging_locator.clone(),
             blake3_digest: std::mem::replace(&mut self.hasher, blake3::Hasher::new())
@@ -241,7 +255,7 @@ impl ArchiveWriter {
         Ok(())
     }
 
-    async fn finish_multipart(&mut self) -> Result<(), AppError> {
+    pub(super) async fn finish_multipart(&mut self, allow_existing: bool) -> Result<(), AppError> {
         if self.inner.is_none() {
             return Err(AppError::storage("archive_writer_is_already_closed"));
         }
@@ -280,6 +294,10 @@ impl ArchiveWriter {
         );
         let result = inner.finish().await;
         observation.result(&result);
+        if allow_existing && matches!(result, Err(object_store::Error::AlreadyExists { .. })) {
+            // The CAS caller always verifies the winning object's decoded digest.
+            return Ok(());
+        }
         result?;
         #[cfg(test)]
         if super::multipart_test_gate::archive_complete_ack_lost(&self.staging_locator) {

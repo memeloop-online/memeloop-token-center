@@ -175,7 +175,11 @@ impl ArchiveStore {
         owner: &CarrierObjectOwner,
     ) -> Result<(), AppError> {
         let key = owner.key()?;
-        let (store, _) = self.resolve(&key.canonical_prefix())?;
+        let store = if owner.backend_identity.is_none() {
+            &self.inner
+        } else {
+            self.resolve(&key.canonical_prefix())?.0
+        };
         immutable_metadata(
             store,
             &owner.path(RELEASES)?,
@@ -187,14 +191,14 @@ impl ArchiveStore {
 
     async fn finish_carrier_release(
         &self,
-        store: &Arc<dyn ObjectStore>,
+        release_store: &Arc<dyn ObjectStore>,
         owner: &CarrierObjectOwner,
     ) -> Result<(), AppError> {
         let key = owner.key()?;
         let deletion = self
             .delete_archive_staging_object(key, &owner.object_locator)
             .await;
-        let (_, object_path) = self.resolve(&owner.object_locator)?;
+        let (store, object_path) = self.resolve_staging_cleanup(&owner.object_locator)?;
         match store.head(&object_path).await {
             Err(object_store::Error::NotFound { .. }) => {}
             Ok(_) => {
@@ -220,7 +224,7 @@ impl ArchiveStore {
             },
             Err(error) => return Err(error),
         }
-        store.delete(&owner.path(RELEASES)?).await?;
+        release_store.delete(&owner.path(RELEASES)?).await?;
         Ok(())
     }
 
@@ -231,7 +235,16 @@ impl ArchiveStore {
         database: Option<&crate::db::Database>,
     ) -> Result<u64, AppError> {
         let prefix = archive_path(RELEASES)?;
-        let mut stores = vec![(self.inner.clone(), None)];
+        let mut stores = vec![(
+            self.legacy_staging
+                .clone()
+                .unwrap_or_else(|| self.inner.clone()),
+            None,
+        )];
+        if self.legacy_staging.is_some() {
+            let durable = self.bound_objects.as_ref().ok_or_else(invalid)?;
+            stores.push((super::cutover::primary(durable.store.clone()), None));
+        }
         for backend in self.bound_objects.iter().chain(&self.staging_objects) {
             stores.push((backend.store.clone(), Some(backend.identity.clone())));
         }
