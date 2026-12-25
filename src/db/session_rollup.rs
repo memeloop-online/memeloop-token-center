@@ -27,6 +27,7 @@ pub(super) struct RequestSessionDelta {
     cost_micros: i64,
 }
 
+#[cfg(test)]
 pub(crate) async fn add_request_fact_to_session_rollup_in_transaction(
     tx: &mut Transaction<'_, Any>,
     request_id: &str,
@@ -270,8 +271,11 @@ pub(crate) async fn merge_request_session_rollup_in_transaction(
     if moved.rows_affected() == 0 {
         return Ok(());
     }
-    rebuild_request_session_rollup_in_transaction(tx, tenant_id, key_id, source_session_id).await?;
-    rebuild_request_session_rollup_in_transaction(tx, tenant_id, key_id, target_session_id).await?;
+    // The merge acquired the gate before moving facts and keeps it through both rebuilds.
+    rebuild_request_session_rollup_with_stats_gate_held(tx, tenant_id, key_id, source_session_id)
+        .await?;
+    rebuild_request_session_rollup_with_stats_gate_held(tx, tenant_id, key_id, target_session_id)
+        .await?;
     Ok(())
 }
 
@@ -488,6 +492,15 @@ pub(crate) async fn rebuild_request_session_rollup_in_transaction(
     session_id: &str,
 ) -> Result<(), sqlx::Error> {
     lock_request_stats_writer_in_transaction(tx).await?;
+    rebuild_request_session_rollup_with_stats_gate_held(tx, tenant_id, key_id, session_id).await
+}
+
+async fn rebuild_request_session_rollup_with_stats_gate_held(
+    tx: &mut Transaction<'_, Any>,
+    tenant_id: &str,
+    key_id: &str,
+    session_id: &str,
+) -> Result<(), sqlx::Error> {
     // Finish each aggregate table before acquiring locks in the next one.
     // Deleting all tables first inverts this order when totals are reinserted.
     sqlx::query(

@@ -151,9 +151,11 @@ pub(crate) use requests::owner::{
 use rotation::*;
 use rows::generation_asset_download;
 pub use session_analytics::{LogicalSessionListFilter, MAX_SESSION_SUMMARY_IDENTITIES};
+#[cfg(test)]
+pub(crate) use session_rollup::add_request_fact_to_session_rollup_in_transaction;
 pub(crate) use session_rollup::{
-    add_request_fact_to_session_rollup_in_transaction, merge_request_session_rollup_in_transaction,
-    rebuild_request_session_rollup_in_transaction, reclassify_request_session_in_transaction,
+    merge_request_session_rollup_in_transaction, rebuild_request_session_rollup_in_transaction,
+    reclassify_request_session_in_transaction,
 };
 pub(crate) use stats_lock::{
     lock_generation_jobs_stats_source_in_transaction,
