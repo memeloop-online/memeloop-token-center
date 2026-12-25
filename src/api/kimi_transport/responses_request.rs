@@ -344,8 +344,9 @@ fn map_tool_choice(choice: &Value, registry: &ToolRegistry) -> Result<Value, App
         Value::Object(object)
             if object.get("type").and_then(Value::as_str) == Some("allowed_tools") =>
         {
-            Err(AppError::BadRequest(
-                "openai_chat_v1 cannot preserve an allowed-tools choice".into(),
+            Err(AppError::candidate_incompatible(
+                "allowed_tools",
+                "openai_chat_v1 cannot preserve an allowed-tools choice",
             ))
         }
         _ => Err(AppError::BadRequest(
@@ -438,50 +439,8 @@ fn tool_bridge_disposition(kind: &str) -> ToolBridgeDisposition {
     }
 }
 
-fn tool_choice_references_kind(choice: &Value, kind: &str) -> bool {
-    match choice {
-        Value::String(value) => value == kind || value == "required",
-        Value::Array(values) => values.iter().any(|value| {
-            value.get("type").and_then(Value::as_str) == Some(kind)
-                || value
-                    .get("tools")
-                    .is_some_and(|nested| tool_choice_references_kind(nested, kind))
-        }),
-        Value::Object(object) => {
-            object.get("type").and_then(Value::as_str) == Some(kind)
-                || object
-                    .get("tools")
-                    .is_some_and(|tools| tool_choice_references_kind(tools, kind))
-        }
-        _ => false,
-    }
-}
-
-fn input_references_host_tool(request: &Value, kind: &str) -> bool {
-    let call = format!("{kind}_call");
-    let call_output = format!("{kind}_call_output");
-    request["input"].as_array().is_some_and(|input| {
-        input.iter().any(|item| {
-            item.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|item_kind| {
-                    item_kind == kind
-                        || item_kind == call.as_str()
-                        || item_kind == call_output.as_str()
-                        || (kind == "tool_search" && item_kind == "tool_search_output")
-                })
-        })
-    })
-}
-
-fn request_references_host_tool(request: &Value, kind: &str) -> bool {
-    request
-        .get("tool_choice")
-        .is_some_and(|choice| tool_choice_references_kind(choice, kind))
-        || input_references_host_tool(request, kind)
-}
-
 fn validate_tools(request: &Value, value: &Value) -> Result<(), AppError> {
+    use crate::api::request_normalization::request_references_host_tool;
     let Some(tools) = value.as_array() else {
         return Err(AppError::BadRequest(
             "Responses-via-Chat tools must be an array".into(),
@@ -497,15 +456,30 @@ fn validate_tools(request: &Value, value: &Value) -> Result<(), AppError> {
             }
             ToolBridgeDisposition::OmitHostManaged => {
                 if request_references_host_tool(request, kind) {
-                    return Err(AppError::BadRequest(format!(
-                        "Responses-via-Chat cannot preserve an active Responses host tool: {kind}"
-                    )));
+                    return Err(AppError::candidate_incompatible(
+                        if kind == "tool_search" {
+                            "active_tool_search"
+                        } else {
+                            "active_web_search"
+                        },
+                        format!(
+                            "Responses-via-Chat cannot preserve an active Responses host tool: {kind}"
+                        ),
+                    ));
                 }
             }
             ToolBridgeDisposition::Reject => {
-                return Err(AppError::BadRequest(format!(
-                    "unsupported Responses tool type for Responses-via-Chat: {kind}"
-                )));
+                let detail =
+                    format!("unsupported Responses tool type for Responses-via-Chat: {kind}");
+                return Err(match kind {
+                    "file_search"
+                    | "image_generation"
+                    | "code_interpreter"
+                    | "computer_use_preview"
+                    | "web_search_preview"
+                    | "mcp" => AppError::candidate_incompatible("native_host_tool", detail),
+                    _ => AppError::BadRequest(detail),
+                });
             }
         }
     }
@@ -518,8 +492,9 @@ fn validate_image_details(value: &Value) -> Result<(), AppError> {
             if object.get("type").and_then(Value::as_str) == Some("input_image")
                 && object.get("detail").and_then(Value::as_str) == Some("original")
             {
-                return Err(AppError::BadRequest(
-                    "Responses-via-Chat does not support original image detail".into(),
+                return Err(AppError::candidate_incompatible(
+                    "original_image_detail",
+                    "Responses-via-Chat does not support original image detail",
                 ));
             }
             for child in object.values() {
@@ -534,6 +509,12 @@ fn validate_image_details(value: &Value) -> Result<(), AppError> {
         _ => {}
     }
     Ok(())
+}
+
+fn incremental(request: &Value) -> bool {
+    request["previous_response_id"]
+        .as_str()
+        .is_some_and(|id| !id.trim().is_empty())
 }
 
 fn validate_call_pairs(request: &Value) -> Result<(), AppError> {
@@ -577,9 +558,12 @@ fn validate_call_pairs(request: &Value) -> Result<(), AppError> {
                         )
                     })?;
                 if !calls.contains(call_id) {
-                    return Err(AppError::BadRequest(
-                        "Responses-via-Chat tool output requires its preceding tool call".into(),
-                    ));
+                    let detail = "Responses-via-Chat tool output requires its preceding tool call";
+                    return Err(if incremental(request) {
+                        AppError::candidate_incompatible("incremental_history", detail)
+                    } else {
+                        AppError::BadRequest(detail.into())
+                    });
                 }
                 if !outputs.insert(call_id) {
                     return Err(AppError::BadRequest(
@@ -740,9 +724,12 @@ pub(in crate::api) fn convert_owned_with_dialect(
         .get("previous_response_id")
         .is_some_and(|id| !id.is_null())
     {
-        return Err(AppError::BadRequest(
-            "Responses-via-Chat continuation requires the complete input history".into(),
-        ));
+        let detail = "Responses-via-Chat continuation requires the complete input history";
+        return Err(if incremental(&request) {
+            AppError::candidate_incompatible("incremental_history", detail)
+        } else {
+            AppError::BadRequest(detail.into())
+        });
     }
     let registry = ToolRegistry::from_request(&request);
     // The registry owns translated declarations; discard their consumed
@@ -821,8 +808,9 @@ pub(in crate::api) fn convert_owned_with_dialect(
                     && item.get("summary").is_none() =>
             {
                 if dialect == ResponsesViaChatDialect::OpenAiChatV1 {
-                    return Err(AppError::BadRequest(
-                        "openai_chat_v1 requires native Responses transport for compaction".into(),
+                    return Err(AppError::candidate_incompatible(
+                        "native_compaction",
+                        "openai_chat_v1 requires native Responses transport for compaction",
                     ));
                 }
                 if let Some(summary) = super::responses::compaction_text(&item)? {
@@ -938,9 +926,24 @@ pub(in crate::api) fn convert_owned_with_dialect(
             }
             _ => {
                 report_input_rejection(input_index, &item, dialect, translate_compaction);
-                return Err(AppError::BadRequest(
-                    "unsupported Responses input item for Responses-via-Chat".into(),
-                ));
+                let detail = "unsupported Responses input item for Responses-via-Chat";
+                return Err(match item["type"].as_str() {
+                    Some("item_reference")
+                        if item["id"].as_str().is_some_and(|id| !id.trim().is_empty()) =>
+                    {
+                        AppError::candidate_incompatible("item_reference", detail)
+                    }
+                    Some(
+                        "web_search_call"
+                        | "file_search_call"
+                        | "image_generation_call"
+                        | "tool_search_call"
+                        | "tool_search_output"
+                        | "computer_call"
+                        | "computer_call_output",
+                    ) => AppError::candidate_incompatible("native_tool_history", detail),
+                    _ => AppError::BadRequest(detail.into()),
+                });
             }
         }
     }

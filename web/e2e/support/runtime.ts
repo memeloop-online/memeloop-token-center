@@ -15,7 +15,6 @@ import type { RequestEvent } from '../../src/types.js';
 
 const bootstrapToken = process.env.MTC_E2E_SERVICE_TOKEN
   ?? `browser-e2e-bootstrap-not-a-real-token-${randomUUID()}`;
-const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
 export const baseURL = new URL(process.env.MTC_E2E_BASE_URL ?? 'http://127.0.0.1:41739');
 export const tenant = 'browser-e2e-tenant';
 export const model = 'browser-e2e-model';
@@ -27,7 +26,7 @@ export interface GenerationMockCounts {
 }
 
 export async function generationMockCounts(): Promise<GenerationMockCounts> {
-  const response = await fetch(`http://127.0.0.1:${mockPort}/__e2e/generation-counts`, {
+  const response = await fetch(`${runtime.mockOrigin}/__e2e/generation-counts`, {
     signal: AbortSignal.timeout(2_000),
   });
   assert.equal(response.status, 200, 'generation mock count endpoint must be available');
@@ -35,7 +34,7 @@ export async function generationMockCounts(): Promise<GenerationMockCounts> {
 }
 
 export async function releaseSessionFixture(): Promise<number> {
-  const response = await fetch(`http://127.0.0.1:${mockPort}/__e2e/session-fixture/release`, {
+  const response = await fetch(`${runtime.mockOrigin}/__e2e/session-fixture/release`, {
     method: 'POST',
     signal: AbortSignal.timeout(2_000),
   });
@@ -47,7 +46,7 @@ export async function releaseSessionFixture(): Promise<number> {
 
 export async function waitForPendingSessionRequests(expected: number, signal: AbortSignal): Promise<void> {
   const response = await fetch(
-    `http://127.0.0.1:${mockPort}/__e2e/session-fixture/pending?expected=${expected}`,
+    `${runtime.mockOrigin}/__e2e/session-fixture/pending?expected=${expected}`,
     { signal },
   );
   assert.equal(response.status, 200, 'session fixture pending endpoint must be available');
@@ -294,6 +293,12 @@ class E2ERuntime {
   oidc?: { origin: string; issuer: string; chromiumHome: string; ca: string };
   private originalNodeCertificates?: string[];
   private server?: ChildProcess;
+  private upstreamOrigin?: string;
+
+  get mockOrigin(): string {
+    assert.ok(this.upstreamOrigin, 'mock upstream is not listening');
+    return this.upstreamOrigin;
+  }
   private serverExit?: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 
   async start(): Promise<void> {
@@ -328,12 +333,13 @@ class E2ERuntime {
     });
     const { signal } = startup;
     try {
-      let mockOwned = false;
       for await (const [raw] of on(server, 'message', { signal })) {
         if (!raw || typeof raw !== 'object') continue;
         const message = raw as Record<string, unknown>;
         if (message.type === 'mock-listening') {
-          mockOwned = true;
+          const port = message.mockPort;
+          assert.ok(typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535, 'invalid mock listener port');
+          this.upstreamOrigin = `http://127.0.0.1:${port}`;
           if (typeof message.databasePath === 'string') this.databasePath = message.databasePath;
         } else if (needsOidc && message.type === 'oidc-fixture') {
           const { origin, issuer, chromiumHome, ca } = message;
@@ -343,8 +349,8 @@ class E2ERuntime {
           }
           this.oidc = { origin, issuer, chromiumHome, ca };
         }
-        if (mockOwned && (!needsOidc || this.oidc)) break;
-        if (mockOwned) phase = 'OIDC HTTPS fixture';
+        if (this.upstreamOrigin && (!needsOidc || this.oidc)) break;
+        if (this.upstreamOrigin) phase = 'OIDC HTTPS fixture';
       }
       if (this.oidc) {
         phase = 'OIDC certificate loading';
@@ -370,7 +376,7 @@ class E2ERuntime {
         method: 'POST', credential: bootstrapToken,
         body: {
           tenant_external_id: 'default', name: 'Synthetic OIDC other tenant account', driver: 'http-json',
-          config: { base_url: `http://127.0.0.1:${mockPort}` },
+          config: { base_url: this.mockOrigin },
           credential: { type: 'api_key', value: 'synthetic-other-tenant-not-a-secret' },
         },
       });
@@ -381,7 +387,7 @@ class E2ERuntime {
         assert.ok(scopedAccounts.some(account => account.id === id && account.tenant_external_id === tenant));
         assert.notEqual(this.oidcOtherAccount.id, id);
       }
-      const mockOrigin = `http://127.0.0.1:${mockPort}`;
+      const mockOrigin = this.mockOrigin;
       const login = await requestJson<{ session_token: string }>('/internal/v1/oauth/cursor/start', {
         method: 'POST', credential: bootstrapToken,
         body: {
@@ -461,12 +467,13 @@ class E2ERuntime {
   }
 
   private async waitUntilPortsReleased(): Promise<void> {
-    const mockURL = new URL(`http://127.0.0.1:${mockPort}/`);
+    const mockURL = this.upstreamOrigin && new URL(this.upstreamOrigin);
+    this.upstreamOrigin = undefined;
     const deadline = Date.now() + 5_000;
     while (Date.now() < deadline) {
       const [applicationReachable, mockReachable] = await Promise.all([
         endpointIsReachable(new URL('/healthz', baseURL)),
-        endpointIsReachable(mockURL),
+        mockURL ? endpointIsReachable(mockURL) : false,
       ]);
       if (!applicationReachable && !mockReachable) return;
       await delay(100);
@@ -506,7 +513,7 @@ async function seedThroughHttp(): Promise<SeedState> {
       tenant_external_id: tenant,
       name: 'Browser mock upstream',
       driver: 'http-json',
-      config: { base_url: `http://127.0.0.1:${mockPort}` },
+      config: { base_url: runtime.mockOrigin },
       credential: { type: 'api_key', value: 'browser-mock-upstream-not-a-secret' },
     },
   });
@@ -524,7 +531,7 @@ async function seedThroughHttp(): Promise<SeedState> {
       tenant_external_id: tenant,
       name: 'Browser secondary upstream',
       driver: 'http-json',
-      config: { base_url: `http://127.0.0.1:${mockPort}` },
+      config: { base_url: runtime.mockOrigin },
       credential: { type: 'api_key', value: 'browser-secondary-upstream-not-a-secret' },
     },
   });
@@ -792,7 +799,7 @@ async function endpointIsReachable(url: URL): Promise<boolean> {
 }
 
 export async function oidcOAuthExchangeCount(): Promise<number> {
-  const response = await fetch(`http://127.0.0.1:${mockPort}/__e2e/oidc-oauth/count`);
+  const response = await fetch(`${runtime.mockOrigin}/__e2e/oidc-oauth/count`);
   assert.equal(response.status, 200);
   return ((await response.json()) as { exchanges: number }).exchanges;
 }

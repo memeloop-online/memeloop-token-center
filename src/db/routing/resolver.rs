@@ -461,12 +461,14 @@ impl Database {
             signals,
             currency.clone(),
         );
+        let queued_at = tokio::time::Instant::now();
         let (rows, price) = match self
             .queue_generation(&self.pool.group_reads.candidates, key, true)
             .await?
         {
             Read::Shared(rows) => rows,
             Read::Query(mut connection, sender) => {
+                let acquired_at = tokio::time::Instant::now();
                 connection.query_phase(true);
                 let rows = sqlx::query(statement.as_str())
                     .bind(tenant_id.to_string())
@@ -478,9 +480,11 @@ impl Database {
                     .bind(request_endpoint)
                     .fetch_all(&mut *connection)
                     .await?;
+                let fetched_at = tokio::time::Instant::now();
+                let followers = sender.receiver_count();
                 // Only readers admitted before candidate SQL can receive this
                 // price. Avoid a second FIFO checkout for the entire cohort.
-                let price = if sender.receiver_count() > 0
+                let price = if followers > 0
                     && rows.len() <= PROXY_ROUTING_POLICY.max_resolved_candidates()
                     && let Some(currency) = currency
                     && let Some(first) = rows.first()
@@ -517,8 +521,21 @@ impl Database {
                         None
                     }
                 };
+                let ready_at = tokio::time::Instant::now();
                 let batch = (std::sync::Arc::new(rows), price);
                 let _ = sender.send(batch.clone());
+                drop(sender);
+                if let Some(request_id) = crate::api::current_proxy_request_id() {
+                    tracing::info!(
+                        %request_id,
+                        followers,
+                        rows = batch.0.len(),
+                        queue_ms = acquired_at.duration_since(queued_at).as_millis() as u64,
+                        sql_ms = fetched_at.duration_since(acquired_at).as_millis() as u64,
+                        post_query_ms = ready_at.duration_since(fetched_at).as_millis() as u64,
+                        "authorized candidate snapshot timings"
+                    );
+                }
                 batch
             }
         };
@@ -551,7 +568,6 @@ impl Database {
                 request_endpoint,
             )
             .await?
-            .into()
         } else {
             rows
         };
@@ -650,7 +666,27 @@ impl Database {
         public_model: &str,
         protocol: &str,
         request_endpoint: Option<&'static str>,
-    ) -> Result<Vec<AnyRow>, AppError> {
+    ) -> Result<std::sync::Arc<Vec<AnyRow>>, AppError> {
+        use crate::db::queued_reads::Read;
+        // Both fallback statements still enforce grants. Neither a late
+        // reader nor a strict refresh can consume a previous fallback result.
+        let signals = self.key_pair_signals_enabled();
+        let key = (
+            tenant_id,
+            key_id,
+            public_model.to_owned(),
+            protocol.to_owned(),
+            request_endpoint,
+            signals,
+        );
+        let (mut connection, sender) = match self
+            .queue_generation(&self.pool.group_reads.fallback, key, true)
+            .await?
+        {
+            Read::Shared(rows) => return Ok(rows),
+            Read::Query(connection, sender) => (connection, sender),
+        };
+        connection.query_phase(true);
         let limit = PROXY_ROUTING_POLICY.candidate_query_limit();
         let configured = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT r.id AS route_id, r.priority, link.scheduling_weight,
@@ -715,7 +751,7 @@ impl Database {
              ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "COALESCE(link.upstream_model, r.upstream_model)"),
+            key_pair_rank = key_pair_rank_sql(signals, 5, "COALESCE(link.upstream_model, r.upstream_model)"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -724,17 +760,17 @@ impl Database {
         .bind(key_id.to_string())
         .bind(unix_millis())
         .bind(request_endpoint)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await?;
-        if !configured.is_empty() {
-            return Ok(configured);
-        }
-        tracing::info!(
-            event = "dispatch_candidate_fallback",
-            %tenant_id,
-            "no configured upstream was visible; selecting any active account on the route"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let rows = if !configured.is_empty() {
+            configured
+        } else {
+            tracing::info!(
+                event = "dispatch_candidate_fallback",
+                %tenant_id,
+                "no configured upstream was visible; selecting any active account on the route"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT r.id AS route_id, r.priority, 100 AS scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
@@ -776,7 +812,7 @@ impl Database {
              ORDER BY probe_rank ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "r.upstream_model"),
+            key_pair_rank = key_pair_rank_sql(signals, 5, "r.upstream_model"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -785,9 +821,13 @@ impl Database {
         .bind(key_id.to_string())
         .bind(unix_millis())
         .bind(request_endpoint)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(AppError::from)
+        .fetch_all(&mut *connection)
+        .await?
+        };
+        connection.finish();
+        let rows = std::sync::Arc::new(rows);
+        let _ = sender.send(rows.clone());
+        Ok(rows)
     }
 
     /// Reads and validates one candidate immediately before request planning.
@@ -1066,10 +1106,11 @@ impl Database {
             public_model.to_owned(),
             protocol.to_owned(),
         );
-        let (mut connection, sender) = match self.queued_read(&self.grant_reads, key).await? {
-            crate::db::queued_reads::Read::Query(connection, sender) => (connection, sender),
-            crate::db::queued_reads::Read::Shared(authorized) => return Ok(authorized),
-        };
+        let (mut connection, sender) =
+            match self.queue_generation(&self.grant_reads, key, true).await? {
+                crate::db::queued_reads::Read::Query(connection, sender) => (connection, sender),
+                crate::db::queued_reads::Read::Shared(authorized) => return Ok(authorized),
+            };
         connection.query_phase(false);
         let found = sqlx::query(
             "SELECT r.id
@@ -1693,10 +1734,13 @@ mod tests {
     #[tokio::test]
     async fn empty_authorized_set_still_dispatches_without_rewriting_probe() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("fallback.db").display()
-        ))
+        let database = Database::connect_with_max(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("fallback.db").display()
+            ),
+            1,
+        )
         .await
         .unwrap();
         database.migrate().await.unwrap();
@@ -1778,6 +1822,25 @@ mod tests {
             selection_seed: Uuid::now_v7(),
         };
         let tenant_uuid = Uuid::parse_str(&tenant_id).unwrap();
+        let held = database.pool.acquire().await.unwrap();
+        let fallback = || {
+            Box::pin(database.fallback_dispatch_candidates(
+                tenant_uuid,
+                issued.key_id,
+                "gpt-fallback",
+                "openai",
+                None,
+            ))
+        };
+        let mut leader = fallback();
+        let mut follower = fallback();
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        held.finish();
+        let first = leader.await.unwrap();
+        let shared = follower.await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first, &shared));
         let ungranted = database
             .list_authorized_upstream_candidates_with_hint(
                 Uuid::now_v7(),

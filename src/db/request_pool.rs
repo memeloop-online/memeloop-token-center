@@ -187,6 +187,7 @@ impl Drop for AcquisitionGuard<'_> {
 #[derive(Clone)]
 pub(crate) struct RequestPool {
     inner: SqlxPool,
+    billing_checkouts: Arc<tokio::sync::Semaphore>,
     backend: DatabaseBackend,
     diagnostics: Arc<PoolDiagnostics>,
     pub(super) group_reads: Arc<super::queued_reads::GroupReads>,
@@ -207,6 +208,9 @@ impl From<SqlxPool> for RequestPool {
             DatabaseBackend::PostgreSql
         };
         Self {
+            billing_checkouts: Arc::new(tokio::sync::Semaphore::new(
+                inner.options().get_max_connections() as usize,
+            )),
             inner,
             backend,
             diagnostics: PoolDiagnostics::new("unclassified"),
@@ -257,13 +261,40 @@ impl RequestPool {
         &self,
         operation: &'static str,
     ) -> Result<RequestConnection, sqlx::Error> {
+        self.wait_for_connection(operation, false).await
+    }
+
+    pub(super) async fn acquire_forwarding_billing(
+        &self,
+    ) -> Result<RequestConnection, sqlx::Error> {
+        self.wait_for_connection("write_transaction", true).await
+    }
+
+    async fn wait_for_connection(
+        &self,
+        operation: &'static str,
+        billing: bool,
+    ) -> Result<RequestConnection, sqlx::Error> {
         self.diagnostics.waiters.fetch_add(1, Ordering::Relaxed);
         let _waiting = AcquisitionGuard(&self.diagnostics.waiters);
         let started = tokio::time::Instant::now();
         let budget = self.options().get_acquire_timeout();
         let mut observations = 0_u64;
         loop {
-            let mut acquire = std::pin::pin!(self.inner.acquire_waiting_for_slot());
+            // A coalesced candidate/detail read can unblock a whole cohort.
+            // Keep at most one pool-width of forwarding checkouts ahead of it.
+            // The permit covers only the pre-SQL wait, never BEGIN or dispatch.
+            let mut acquire = std::pin::pin!(async {
+                let _slot = if billing {
+                    Some(tokio::select! {
+                        permit = self.billing_checkouts.acquire() => permit.map_err(|_| sqlx::Error::PoolClosed)?,
+                        _ = self.inner.close_event() => return Err(sqlx::Error::PoolClosed),
+                    })
+                } else {
+                    None
+                };
+                self.inner.acquire_waiting_for_slot().await
+            });
             loop {
                 // The observation timer borrows the same future. Only an actual
                 // setup timeout may restart acquisition, never a queue tick.
@@ -637,6 +668,35 @@ mod tests {
         assert_eq!(pool.diagnostics.snapshot().0, 0);
         held.return_to_pool().await;
         closing.await;
+    }
+
+    #[tokio::test]
+    async fn forwarding_burst_leaves_a_turn_for_shared_reads_and_cancels_cleanly() {
+        let (pool, mut held) = held_test_pool().await;
+        let clone = pool.clone();
+        let mut first = Box::pin(pool.acquire_forwarding_billing());
+        let mut cancelled = Box::pin(clone.acquire_forwarding_billing());
+        let mut second = Box::pin(clone.acquire_forwarding_billing());
+        let mut reader = Box::pin(pool.acquire_for_executor());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(futures_util::poll!(&mut reader).is_pending());
+        drop(cancelled);
+        assert_eq!(pool.diagnostics.snapshot().0, 3);
+        held.return_to_pool().await;
+        let mut acquired = first.await.unwrap();
+        assert!(futures_util::poll!(&mut second).is_pending());
+        acquired.return_to_pool().await;
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("shared read queued behind the whole billing burst")
+            .unwrap()
+            .return_to_pool()
+            .await;
+        second.await.unwrap().return_to_pool().await;
+        assert_eq!(pool.billing_checkouts.available_permits(), 1);
+        assert_eq!(pool.diagnostics.snapshot().0, 0);
     }
 
     #[tokio::test]

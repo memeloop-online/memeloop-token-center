@@ -957,6 +957,9 @@ impl Database {
         // request task; retaining acquisition inline compounds stack pressure.
         let connection = match self.take_admission_connection(checkout) {
             Some(connection) => *connection,
+            None if handoff.is_some() && matches!(self.backend, DatabaseBackend::PostgreSql) => {
+                Box::pin(self.pool.acquire_forwarding_billing()).await?
+            }
             None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
         };
         let statement = match self.backend {

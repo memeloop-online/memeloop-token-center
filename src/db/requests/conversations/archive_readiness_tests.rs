@@ -570,6 +570,22 @@ async fn declared_identity_before_body_contract(database_url: String) {
         row.get::<Option<String>, _>("leaf_node_hash").is_none(),
         "identity publication must not invent body content"
     );
+    let scope = fixture
+        .state
+        .db
+        .session_context_scope(
+            None,
+            Some(fixture.key.tenant_id),
+            fixture.key.key_id,
+            Uuid::parse_str(&row.get::<String, _>("cluster_id")).unwrap(),
+            fixture.request_id,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.state.db.session_dialogue_leaf(&scope).await,
+        Err(AppError::Conflict(_))
+    ));
     let filtered = fixture
         .state
         .db
@@ -610,6 +626,15 @@ async fn declared_identity_before_body_contract(database_url: String) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<String, _>("id"), observation);
     assert!(rows[0].get::<Option<String>, _>("leaf_node_hash").is_some());
+    assert_eq!(
+        fixture
+            .state
+            .db
+            .session_dialogue_leaf(&scope)
+            .await
+            .unwrap(),
+        rows[0].get::<Option<String>, _>("leaf_node_hash")
+    );
     let count: i64 = sqlx::query_scalar(
         "SELECT request_count FROM conversation_key_clusters WHERE cluster_id = $1",
     )
@@ -1778,6 +1803,32 @@ async fn postgres_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
         archive_pool_exhaustion_contract,
     )
     .await;
+}
+
+#[tokio::test]
+async fn postgres_retry_handoff_survives_one_slow_write_tick() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url, false, None, None, ArchiveBeforeTerminal::Bound, true,
+        ).await;
+        let owner = fixture.claim_ready().await;
+        let db = &fixture.state.db;
+        let id = fixture.request_id;
+        let mut blocker = db.begin_write_transaction().await.unwrap();
+        sqlx::query("SELECT request_id FROM conversation_projection_outbox WHERE request_id=$1 FOR UPDATE")
+            .bind(id.to_string()).fetch_one(&mut *blocker).await.unwrap();
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        let start = unix_millis();
+        let handoff = fixture.state.persistence_db.defer_transient_archive_failure(db, owner, id, &error);
+        tokio::pin!(handoff);
+        tokio::select! {
+            result = &mut handoff => panic!("handoff ended while locked: {result:?}"),
+            _ = tokio::time::sleep(crate::worker::WRITE_INTERVAL + std::time::Duration::from_millis(100)) => {}
+        }
+        blocker.rollback().await.unwrap();
+        handoff.await.unwrap();
+        assert_short_archive_retry(&fixture, owner, &error, start).await;
+    }).await;
 }
 
 #[tokio::test]
@@ -7891,6 +7942,45 @@ async fn completed_request_copy_contract(database_url: String) {
     let atom =
         serde_json::from_str::<crate::archive::ConversationBodyReference>(&encoded_atom).unwrap();
     let atom_locator = atom.conversation_body_v1.object_locator;
+
+    // A shared atom can still reference the historical turn including origin.
+    // A valid CAS reference alone must not authorize a different turn.
+    let text = db
+        .read_body_reference(exact.tenant_id, &encoded_atom)
+        .await
+        .unwrap();
+    let mut turn: Value = serde_json::from_str(&text).unwrap();
+    turn["origin"] = serde_json::json!("request");
+    let update_atom =
+        "UPDATE semantic_atoms SET content_json=$3 WHERE tenant_id=$1 AND content_hash=$2";
+    for matches in [true, false] {
+        if !matches {
+            turn["role"] = serde_json::json!("different");
+        }
+        let reference = db
+            .store_body_reference(exact.tenant_id, turn.to_string())
+            .await
+            .unwrap();
+        let result = sqlx::query(update_atom)
+            .bind(exact.tenant_id.to_string())
+            .bind(&atom.conversation_body_v1.blake3_digest)
+            .bind(reference)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+        assert_eq!(
+            db.request_copy_projection_matches(&exact).await.unwrap(),
+            matches
+        );
+    }
+    sqlx::query(update_atom)
+        .bind(exact.tenant_id.to_string())
+        .bind(&atom.conversation_body_v1.blake3_digest)
+        .bind(&encoded_atom)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     let mut digest_receipt = receipt_value.clone();
     let original_digest = digest_receipt["completed_snapshot_digest_v1"]

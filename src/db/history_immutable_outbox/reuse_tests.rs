@@ -169,5 +169,24 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
         before.1, after.1,
         "all original/read-model fields and None values remain equal"
     );
+    let other_key = sqlx::query(
+        "SELECT 1::bigint revision, $1::text tenant_id, $2::text key_id, 1000::bigint created_at",
+    )
+    .bind(&tenant)
+    .bind(Uuid::now_v7().to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        optional_native_envelope(&mut tx, &request, &other_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        source_native_envelope_in_transaction(&mut tx, &request, &other_key)
+            .await
+            .is_err()
+    );
     tx.rollback().await.unwrap();
 }

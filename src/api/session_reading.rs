@@ -375,14 +375,14 @@ async fn load_canonical_dialogue(
     state: &AppState,
     scope: &SessionContextScope,
 ) -> Result<Vec<crate::conversation::TrainingUtterance>, AppError> {
-    match scope.leaf.as_deref() {
-        Some(leaf) if !leaf.is_empty() => {
+    match state.db.session_dialogue_leaf(scope).await? {
+        Some(leaf) => {
             state
                 .db
-                .export_training_dialogue(scope.tenant_id, leaf)
+                .export_training_dialogue(scope.tenant_id, &leaf)
                 .await
         }
-        _ => Ok(Vec::new()),
+        None => Ok(Vec::new()),
     }
 }
 

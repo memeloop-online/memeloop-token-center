@@ -290,7 +290,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
   useLayoutEffect(() => {
     if (busy || workspace?.kind === 'rotation' || workspace?.kind === 'reauthorization') return;
     const pending = returnFocus.current;
-    // Keep a visible focus target while the scoped policy read disables actions.
+    // Keep a visible focus target while a proxy draft or write owns the workspace.
     if (proxyEditing.current) {
       const active = document.activeElement;
       if (pending && workspace?.kind === 'account' && (!active || active === document.body || active.matches(':disabled'))) detailHeading.current?.focus();
@@ -371,8 +371,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
       if (isPendingApiKey(result)) openAccount(result);
       else returnToAccountList();
       setMessage(t('providers.created', { name: result.name || String(formData.name ?? '') }));
-      try { await onChanged(true); if (current()) setProviderListRetry(false); }
-      catch (reason) { if (current()) { setProviderListRetry(!(reason instanceof AccountListRefreshError)); setError(reason instanceof AccountListRefreshError ? '' : t('providers.savedListUnavailable')); } }
+      void reloadCreatedProviderList();
     } catch (reason) { if (current()) setError(messageOf(reason, t('common.requestFailed'))); }
     finally {
       if (providerCreateLock.current === attempt) providerCreateLock.current = undefined;
@@ -380,15 +379,13 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     }
   }
   async function reloadCreatedProviderList() {
-    if (providerCreateLock.current) return;
-    const attempt = providerScope.current;
-    providerCreateLock.current = attempt;
-    setBusy('reload-created-provider');
-    try { await onChanged(true); if (providerScope.current === attempt) { setProviderListRetry(false); setError(''); } }
-    catch (reason) { if (providerScope.current === attempt) { setProviderListRetry(!(reason instanceof AccountListRefreshError)); setError(reason instanceof AccountListRefreshError ? '' : t('providers.savedListUnavailable')); } }
-    finally {
-      if (providerCreateLock.current === attempt) providerCreateLock.current = undefined;
-      if (providerScope.current === attempt) setBusy('');
+    const generation = workspaceGeneration.current;
+    // Directory feedback must never clear or replace a newer action's error.
+    setProviderListRetry(false);
+    try { await onChanged(true); }
+    catch (reason) {
+      if (!sameScope() || workspaceGeneration.current !== generation || reason instanceof AccountListRefreshError) return;
+      setProviderListRetry(true);
     }
   }
   const rotateProvider = rotating ? providers.find((value) => value.id === rotating.driver) : undefined;
@@ -658,7 +655,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
             <ProviderAccountStatus account={value} />
             {needsReauthorization && reauthorizationAction(value, true)}
             <ProviderAccountIdentity account={value} />
-            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
+            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
             {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
           </div>
@@ -686,7 +683,9 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     <article className="panel provider-list" hidden={Boolean(workspace)}><div className="panel-title"><div><h2>{t('providers.title')}</h2><p className="muted">{t('providers.description')}</p></div><ResourceListStatusFilterControl filter={statusFilter} inactiveLabel={t('resourceList.inactive')} /></div>
       <LoadingProgress active={Boolean(availabilityLoading)} label={t('common.loading')} level="page" />
       {quotaAccounts.length > 0 && <div className="row-actions quota-read-toolbar"><Button appearance="secondary" type="button" disabled={!token || !quotaAccounts.some(account => account.status === 'active' && Boolean(account.tenant_external_id ?? tenant)) || Boolean(quotaReads.progress?.busy)} onClick={() => void quotaReads.readAll()}>{t('quota.refreshAll')}</Button>{quotaReads.progress && <span role="status">{t(quotaReads.progress.busy ? 'quota.batchProgress' : 'quota.batchComplete', { done: formatNumber(quotaReads.progress.done, locale), total: formatNumber(quotaReads.progress.total, locale) })}</span>}</div>}
-      {error && !workspace && <Notice>{error}</Notice>}{providerListRetry && <Button appearance="secondary" type="button" disabled={Boolean(busy)} onClick={() => void reloadCreatedProviderList()}>{t('providers.reloadAccountList')}</Button>}{providerGroups.error && <Notice>{providerGroups.error}</Notice>}{availabilityError && <Notice>{availabilityError}</Notice>}{message && !workspace && <div ref={providerSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
+      {error && !workspace && <Notice>{error}</Notice>}
+      {providerListRetry && <Notice action={<Button appearance="secondary" type="button" disabled={Boolean(busy)} onClick={() => void reloadCreatedProviderList()}>{t('providers.reloadAccountList')}</Button>}>{t('providers.savedListUnavailable')}</Notice>}
+      {providerGroups.error && <Notice>{providerGroups.error}</Notice>}{availabilityError && <Notice>{availabilityError}</Notice>}{message && !workspace && <div ref={providerSuccess} tabIndex={-1} className="notice success" role="status">{message}</div>}
       <div className="account-list provider-directory">{statusFilter.values.length === 0 && <ResourceListStatusEmpty totalCount={statusFilter.totalCount} normalLabel={t('status.active')} empty={t('providers.empty')} />}{statusFilter.values.map((value) => {
         const providerAvailable = providers.some((provider) => provider.id === value.driver);
         const manageable = canManage(value);
@@ -1325,6 +1324,16 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const scopedUpstreams = useMemo(() => upstreams.filter(value => !value.tenant_external_id || value.tenant_external_id === writeTenant), [upstreams, writeTenant]);
   const manageableRoutes = useMemo(() => routes.filter(route => Boolean(writeTenant) && route.tenant_external_id === writeTenant), [routes, writeTenant]);
   const groupRouteOptions = useMemo(() => credentialRouteOptions(manageableRoutes, scopedUpstreams, providers, locale), [manageableRoutes, scopedUpstreams, providers, locale]);
+  const activeDraft = editing ? editForm : form;
+  const draftName = activeDraft.public_model.trim();
+  const priorityPeers = useMemo(() => {
+    if (!workspaceOpen || !routesComplete || !draftName) return [];
+    const peers = manageableRoutes.filter(route => route.id !== editing?.id
+      && route.public_model === draftName && route.protocol === activeDraft.protocol);
+    if (!peers.length) return [];
+    const labels = new Map(groupRouteOptions.map(option => [option.value, `${option.label} · ${option.description}`]));
+    return peers.map(({ id, priority }) => ({ id, priority, description: labels.get(id)! }));
+  }, [workspaceOpen, routesComplete, draftName, activeDraft.protocol, manageableRoutes, editing?.id, groupRouteOptions]);
   const canManage = (route: ModelRouteView) => Boolean(writeTenant) && route.tenant_external_id === writeTenant;
   const canSubmit = (draft: RouteDraft, catalogValid: boolean) => {
     const included = providerGroups.groups.filter((group) => draft.included_provider_group_ids.includes(group.id)).flatMap((group) => group.member_ids);
@@ -1439,7 +1448,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     <CreateJourney title={editing ? t('routes.editTitle', { model: editing.public_model }) : t('routes.createTitle')} description={t('routes.description')} open={workspaceOpen} busy={Boolean(busy)} onOpenChange={(open) => { setWorkspaceOpen(open); if (!open) setEditing(undefined); }} onOpen={() => { setCredentialsRequested(true); setMessage(''); }}>
       {message && workspaceOpen && <div className="notice success" role="status">{message}</div>}
       {(error || providerGroups.error || routeGroups.error || credentialError) && <Notice>{error || providerGroups.error || routeGroups.error || credentialError}</Notice>}
-      <RouteFields key={editing?.id ?? 'create'} token={token} tenant={writeTenant} draft={editing ? editForm : form} existingSelection={Boolean(editing)} upstreams={scopedUpstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups} credentials={credentials} onChange={editing ? setEditForm : setForm} onCatalogValidity={(valid, allowCustom) => editing ? setEditCatalog({ valid, allowCustom }) : setFormCatalog({ valid, allowCustom })} />
+      <RouteFields key={editing?.id ?? 'create'} token={token} tenant={writeTenant} draft={activeDraft} priorityPeers={priorityPeers} existingSelection={Boolean(editing)} upstreams={scopedUpstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups} credentials={credentials} onChange={editing ? setEditForm : setForm} onCatalogValidity={(valid, allowCustom) => editing ? setEditCatalog({ valid, allowCustom }) : setFormCatalog({ valid, allowCustom })} />
       <div className="journey-actions"><p>{t('routes.description')}</p><Button appearance="primary" type="button" disabled={Boolean(busy) || !canSubmit(editing ? editForm : form, editing ? editCatalog.valid : formCatalog.valid)} onClick={() => void (editing ? saveEdit() : createRoute())}>{t(editing ? 'common.save' : 'routes.create')}</Button></div>
     </CreateJourney>
   </section></>;
@@ -2458,8 +2467,10 @@ export function ProvidersPage({ tenantBound, renderResetSettings, token, tenant,
       savedRefresh.current = saved;
       setCallerReadFeedback(caller);
       void statistics.reload();
-      await resource.reload();
-      if (accountRead.current.scope === `${token}\0${tenant}` && accountRead.current.failed) throw new AccountListRefreshError();
+      const pending = resource.reload();
+      const read = accountRead.current;
+      await pending;
+      if (accountRead.current === read && read.scope === `${token}\0${tenant}` && read.failed) throw new AccountListRefreshError();
     }} />
   }</ResourceBoundary>;
 }

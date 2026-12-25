@@ -13,7 +13,7 @@ const repositoryRoot = resolve(webRoot, '..');
 const baseURL = new URL(process.env.MTC_E2E_BASE_URL ?? 'http://127.0.0.1:41739');
 const listenHost = baseURL.hostname;
 const listenPort = baseURL.port || '80';
-const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
+let mockPort;
 // Keep SQLite, its WAL and the spool on the job volume, as in the Rust suite.
 const testDirectory = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'memeloop-token-center-e2e-'));
 const requestSpoolPath = join(testDirectory, 'request-spool');
@@ -390,8 +390,9 @@ upstream.on('error', (error) => {
   stop(1);
 });
 
-upstream.listen(mockPort, '127.0.0.1', async () => {
-  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
+upstream.listen(Number(process.env.MTC_E2E_MOCK_PORT ?? 0), '127.0.0.1', async () => {
+  mockPort = upstream.address().port;
+  process.send?.({ type: 'mock-listening', mockPort, databasePath: join(testDirectory, 'browser.db') });
   if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
     try {
       oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });

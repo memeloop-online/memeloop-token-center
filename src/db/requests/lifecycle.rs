@@ -1133,8 +1133,9 @@ impl Database {
                     })
             );
         }
+        let mut duty = None;
         let initial_owner = if let Some((owner, lease_started, legacy)) = inserted_owner {
-            precommit!(
+            duty = precommit!(
                 super::started_duty::enqueue_proxy(
                     &mut transaction,
                     &started_request,
@@ -1187,6 +1188,7 @@ impl Database {
                 now,
                 reservation_id,
                 price_snapshot_json,
+                duty,
             )
             .instrument(reservation_span)
             .await

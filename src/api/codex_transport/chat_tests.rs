@@ -18,6 +18,44 @@ fn request() -> Value {
     json!({"model": "gpt-6-sol", "messages": [{"role": "user", "content": "synthetic task"}]})
 }
 
+#[test]
+fn chat_allowed_tools_only_skips_for_well_formed_declared_choices() {
+    let named = json!({"type":"function","function":{"name":"lookup"}});
+    let mut body = request();
+    body["tools"] = json!([named]);
+    for mode in ["auto", "required"] {
+        body["tool_choice"] =
+            json!({"type":"allowed_tools","allowed_tools":{"mode":mode,"tools":[named]}});
+        assert!(matches!(
+            prepare(&mut body.clone(), "strict"),
+            Err(AppError::CandidateIncompatible {
+                reason: "allowed_tools",
+                ..
+            })
+        ));
+    }
+    let mut undeclared = body.clone();
+    undeclared.as_object_mut().unwrap().remove("tools");
+    assert!(matches!(
+        prepare(&mut undeclared, "strict"),
+        Err(AppError::BadRequest(_))
+    ));
+    for malformed in [
+        json!(null),
+        json!({"tools":[named]}),
+        json!({"mode":"none","tools":[named]}),
+        json!({"mode":"auto","tools":[]}),
+        json!({"mode":"auto","tools":[{"type":"function","name":"lookup"}]}),
+        json!({"mode":"auto","tools":[named,{"type":"function","function":{"name":"other"}}]}),
+    ] {
+        body["tool_choice"] = json!({"type":"allowed_tools","allowed_tools":malformed});
+        assert!(matches!(
+            prepare(&mut body.clone(), "strict"),
+            Err(AppError::BadRequest(_))
+        ));
+    }
+}
+
 fn call(index: usize, arguments: &str) -> Value {
     json!({"type": "function_call", "id": format!("fc_{index}"),
         "call_id": format!("call_{index}"), "name": "lookup", "arguments": arguments})

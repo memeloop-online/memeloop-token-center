@@ -117,10 +117,10 @@ pub(in crate::api::proxy) struct CandidatePreparationSummary {
     protocol_mismatch: usize,
     incompatible_usage: usize,
     reservation_metadata_unavailable: usize,
-    codex_chat_incompatible: usize,
+    conversion_incompatible: usize,
     multi_agent_incompatible: usize,
     compaction_producer_incompatible: usize,
-    codex_chat_rejection: Option<String>,
+    conversion_rejection: Option<String>,
     skipped_incompatible_strict_route: bool,
     skipped_local_protocol_mismatch: bool,
     skipped_kimi_protocol_mismatch: bool,
@@ -280,19 +280,16 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
                 );
                 continue;
             }
-            Err(AppError::BadRequest(message))
-                if codex_transport::is_driver(&candidate.driver)
-                    && matches!(request.protocol, Protocol::OpenAiChat)
-                    && codex_transport::is_chat_candidate_incompatibility(&message) =>
-            {
-                summary.codex_chat_incompatible += 1;
-                summary.codex_chat_rejection.get_or_insert(message);
-                tracing::warn!(
-                    %request.request_id,
+            Err(AppError::CandidateIncompatible { reason, detail }) => {
+                summary.conversion_incompatible += 1;
+                summary.conversion_rejection.get_or_insert(detail);
+                tracing::info!(
+                    request_id = %request.request_id,
                     %route_id,
                     upstream_account_id = %account_id,
-                    stage = "candidate_codex_chat_incompatible",
-                    "proxy skipped a Codex candidate that cannot preserve Chat semantics"
+                    reason,
+                    stage = "candidate_conversion_incompatible",
+                    "skipped incompatible conversion before dispatch"
                 );
                 continue;
             }
@@ -318,7 +315,7 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
         protocol_mismatch = summary.protocol_mismatch,
         incompatible_usage = summary.incompatible_usage,
         reservation_metadata_unavailable = summary.reservation_metadata_unavailable,
-        codex_chat_incompatible = summary.codex_chat_incompatible,
+        conversion_incompatible = summary.conversion_incompatible,
         multi_agent_incompatible = summary.multi_agent_incompatible,
         compaction_producer_incompatible = summary.compaction_producer_incompatible,
         "authorized candidate preparation exhausted without dispatch"
@@ -334,6 +331,9 @@ pub(in crate::api::proxy) fn exhausted_candidate_error(
     if summary.examined == 0 {
         return Ok(AppError::NoAuthorizedUpstreamCandidate);
     }
+    if let Some(message) = summary.conversion_rejection.as_ref() {
+        return Ok(AppError::BadRequest(message.clone()));
+    }
     if summary.skipped_local_protocol_mismatch {
         codex_transport::validate_protocol(protocol)?;
     }
@@ -344,9 +344,6 @@ pub(in crate::api::proxy) fn exhausted_candidate_error(
     }
     if summary.skipped_incompatible_strict_route {
         validate_openai_chat_choice_count(request_json)?;
-    }
-    if let Some(message) = summary.codex_chat_rejection.as_ref() {
-        return Ok(AppError::BadRequest(message.clone()));
     }
     if summary.compaction_producer_incompatible > 0 {
         return Ok(AppError::CompactionProducerUnavailable);
