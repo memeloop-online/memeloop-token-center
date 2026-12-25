@@ -66,6 +66,8 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
     sqlx::raw_sql(
         "CREATE TABLE terminal_projection_outbox (
             request_id TEXT PRIMARY KEY, completed_at BIGINT NOT NULL, projected_at BIGINT,
+            tenant_id TEXT NOT NULL DEFAULT 'tenant', key_id TEXT NOT NULL DEFAULT 'key',
+            session_id TEXT NOT NULL DEFAULT 'unlinked:key',
             lease_owner TEXT, lease_expires_at BIGINT);
          CREATE INDEX terminal_projection_pending_idx ON terminal_projection_outbox
             (projected_at, lease_expires_at, completed_at, request_id);
@@ -132,9 +134,39 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
             "{keys}"
         );
     }
+    verify_terminal_session_merge_index(&mut connection).await;
     verify_unknown_recovery_index(&mut connection).await;
     drop(connection);
     fixture.cleanup().await;
+}
+
+async fn verify_terminal_session_merge_index(connection: &mut sqlx::AnyConnection) {
+    sqlx::raw_sql(
+        "UPDATE terminal_projection_outbox SET projected_at=completed_at, session_id='source'
+         WHERE request_id IN ('1','2');
+         ANALYZE terminal_projection_outbox",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    post_commit_indexes::TERMINAL_SESSION
+        .ensure(connection)
+        .await
+        .unwrap();
+    let plan = sqlx::query_scalar::<_, String>(
+        "EXPLAIN UPDATE terminal_projection_outbox SET session_id = $1
+         WHERE tenant_id = $2 AND key_id = $3 AND session_id = $4",
+    )
+    .bind("target")
+    .bind("tenant")
+    .bind("key")
+    .bind("source")
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("terminal_projection_session_idx"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
 }
 
 async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {

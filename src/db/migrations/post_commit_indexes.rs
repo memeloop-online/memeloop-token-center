@@ -16,6 +16,15 @@ pub(super) const TERMINAL_ORDER: Index = Index {
     predicate: Some("(projected_at IS NULL)"),
 };
 
+// Cluster merges move even completed snapshots under the exclusive stats
+// gate. Probe by source cluster UUID; the UPDATE still checks tenant and key.
+pub(super) const TERMINAL_SESSION: Index = Index {
+    name: "terminal_projection_session_idx",
+    table: "terminal_projection_outbox",
+    keys: "session_id",
+    predicate: None,
+};
+
 pub(super) const SESSION_DUE: Index = Index {
     name: "conversation_pending_due_idx",
     table: "conversation_projection_outbox",
