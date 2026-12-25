@@ -1,6 +1,9 @@
 name: Rust cache
 description: Restore the shared Cargo cache and only write it when explicitly enabled.
 inputs:
+  registry-only:
+    description: Skip compiled outputs for metadata-only consumers.
+    default: 'false'
   save-if:
     description: Whether this job may populate master caches.
     required: false
@@ -9,7 +12,7 @@ runs:
   using: composite
   steps:
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      if: runner.environment != 'self-hosted'
+      if: runner.environment != 'self-hosted' && inputs.registry-only != 'true'
       with:
         shared-key: rust
         save-if: ${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}
@@ -17,11 +20,23 @@ runs:
       if: runner.environment == 'self-hosted'
       shell: node {0}
       run: |
+        const fs = process.getBuiltinModule('node:fs');
+        const home = process.env.CARGO_HOME || `${process.env.HOME}/.cargo`;
+        const config = [`${home}/config`, `${home}/config.toml`].find(file => fs.existsSync(file));
+        const source = config ? process.getBuiltinModule('node:crypto').createHash('sha256').update(fs.readFileSync(config)).digest('hex') : 'default';
         const version = process.getBuiltinModule('node:child_process').execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
         const compiler = process.getBuiltinModule('node:crypto').createHash('sha256').update(version).digest('hex');
         process.getBuiltinModule('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, [
           "writer=${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}",
-          `target=arc-target-v1-${{ runner.os }}-${{ runner.arch }}-${compiler}-${{ hashFiles('Cargo.lock') }}`,
+          `registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`,
+          `target=arc-target-v2-${{ runner.os }}-${{ runner.arch }}-${compiler}-${source}-${{ hashFiles('Cargo.lock') }}`,
+          // ARC runs Linux. Keep dependency libraries, dep-info, fingerprints and
+          // build script outputs, not extensionless test executables or binaries.
+          'paths<<END_PATHS',
+          'target/debug/.fingerprint',
+          'target/debug/build',
+          'target/debug/deps/*.*',
+          'END_PATHS',
           `host=${version.match(/^host: (\S+)/m)[1]}\n`
         ].join('\n'));
     - id: registry
@@ -31,11 +46,22 @@ runs:
         path: |
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
-        key: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+        key: ${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
+        restore-keys: ${{ steps.arc.outputs.registry }}
+    # A timed-out blob is reported as a miss. Try once more before Cargo
+    # downloads hundreds of crates. A usable prefix match needs no retry.
+    - id: registry-retry
+      if: runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: ${{ steps.registry.outputs.cache-primary-key }}
+        restore-keys: ${{ steps.arc.outputs.registry }}
     # Publish a complete registry before unrelated suite failures or cancellation.
     - id: fetch
-      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'
+      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'
       shell: node {0}
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });
@@ -46,13 +72,13 @@ runs:
           ~/.cargo/registry/index
           ~/.cargo/registry/cache
         key: ${{ steps.registry.outputs.cache-primary-key }}
-    - if: steps.arc.outputs.writer == 'true'
+    - if: inputs.registry-only != 'true' && steps.arc.outputs.writer == 'true'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
-        path: target
+        path: ${{ steps.arc.outputs.paths }}
         key: ${{ steps.arc.outputs.target }}
-    - if: steps.arc.outputs.writer == 'false'
+    - if: inputs.registry-only != 'true' && steps.arc.outputs.writer == 'false'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
-        path: target
+        path: ${{ steps.arc.outputs.paths }}
         key: ${{ steps.arc.outputs.target }}

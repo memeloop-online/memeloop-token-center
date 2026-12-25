@@ -19,6 +19,19 @@ env:
   SIGNED_HOST_CRANE_URL: https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz
   SIGNED_HOST_CRANE_SHA256: 5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e
   # Product builds do not run the vendored OCI client's own tests or render the docs site.
+  INSTALL_WEB: |
+    # A successful npm install can still omit optional native bindings.
+    load_bindings() {
+      node --input-type=module <<'NODE'
+    import 'rolldown';
+    import 'lightningcss';
+    NODE
+    }
+    npm ci --include=optional --prefer-offline --no-audit
+    if ! load_bindings; then
+      npm ci --include=optional --prefer-offline --no-audit --fetch-retries=0
+      load_bindings
+    fi
   CI_SOURCE_PATHS: |
     /*
     !/vendor/oci-client/tests/fixtures/blob.tar.gz
@@ -236,6 +249,8 @@ jobs:
         with:
           version: v0.70.0
           skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
+          # Avoid a blocking post-job DB upload on ARC PRs. Trivy still updates its DB.
+          cache: ${{ github.event_name != 'pull_request' || runner.environment != 'self-hosted' }}
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
@@ -308,13 +323,9 @@ jobs:
       # cargo-deny runs cargo metadata, but never needs the compiled target cache.
       - name: Restore ARC registry for cargo-deny
         if: runner.environment == 'self-hosted'
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: ./.github/actions/rust-cache
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+          registry-only: 'true'
       - name: Download this run's upstream advisory database
         id: rustsec-download
         if: runner.environment == 'self-hosted'
@@ -428,7 +439,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
-          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         if: needs.memory-binary.outputs.memory != 'true' && runner.environment != 'self-hosted'
@@ -436,7 +447,7 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-      - run: npm ci --no-audit
+      - run: ${{ env.INSTALL_WEB }}
       - run: npm run build
       - run: npm run typecheck:e2e
       - uses: ./.github/actions/local-debian-tools
@@ -499,9 +510,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
-          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
+          cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci --no-audit
+      - run: ${{ env.INSTALL_WEB }}
       - uses: ./.github/actions/local-debian-tools
         if: runner.environment == 'self-hosted'
         with:
@@ -733,18 +744,19 @@ jobs:
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
         run: |
-          # Build both feature sets serially so the foreground tests reuse these
-          # required targets without starting parallel Cargo builds. The
-          # foreground may wait for Cargo's build lock when downloads finish
-          # first; if it acquires the lock first, these commands reuse the
-          # completed target.
+          # Only prebuild the shared all-features targets. The loader test
+          # owns the sole no-default-features build after this one exits.
+          build=$(mktemp -d "$RUNNER_TEMP/host-build.XXXXXX")
           (
-            set -e
+            status=0
             cargo test --locked --all-features --no-run --lib --test plugin_product \
               --test first_party_model_guard --test first_party_preferred_account \
-              --test first_party_soonest_reset
-            cargo test --locked --no-default-features --no-run --test plugin_product
-          ) </dev/null >"$RUNNER_TEMP/host-build.log" 2>&1 &
+              --test first_party_soonest_reset || status=$?
+            echo "$status" > "$build/status.tmp"
+            mv "$build/status.tmp" "$build/status"
+          ) </dev/null >"$build/log" 2>&1 &
+          echo "HOST_BUILD_PID=$!" >> "$GITHUB_ENV"
+          echo "HOST_BUILD_DIR=$build" >> "$GITHUB_ENV"
       - uses: ./.github/actions/prepare-signed-host
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
@@ -782,6 +794,18 @@ jobs:
           "$RUNNER_TEMP/component-tools/wasm-tools" component wit "$planner" > "$RUNNER_TEMP/planner.wit"
           if grep -Eq '^[[:space:]]*import ' "$RUNNER_TEMP/planner.wit"; then exit 1; fi
           grep -E '^[[:space:]]*export memeloop:background-actions/planner@0[.]1[.]0;' "$RUNNER_TEMP/planner.wit"
+      - uses: ./.github/actions/restore-gateway
+        if: needs.memory-binary.outputs.memory == 'true'
+        with:
+          sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
+      - name: Check signed host prebuild before starting another Cargo process
+        run: |
+          while [[ ! -f "$HOST_BUILD_DIR/status" ]] && kill -0 "$HOST_BUILD_PID" 2>/dev/null; do
+            sleep 1
+          done
+          cat "$HOST_BUILD_DIR/log"
+          [[ -f "$HOST_BUILD_DIR/status" ]] || exit 1
+          exit "$(<"$HOST_BUILD_DIR/status")"
       - name: Verify default plugin loader compatibility without revision feature
         run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Run the signed model-guard through the real host
@@ -810,10 +834,6 @@ jobs:
           set -euo pipefail
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
-      - uses: ./.github/actions/restore-gateway
-        if: needs.memory-binary.outputs.memory == 'true'
-        with:
-          sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
       - name: Verify all eleven remaining-quota requests through release HTTP
         if: needs.memory-binary.outputs.memory == 'true'
         env:
@@ -1275,6 +1295,8 @@ jobs:
           node tests/load/postgres_explain.ts \
             --output /tmp/postgres-explain-${GITHUB_SHA}.json
       - name: Retain PostgreSQL scale-plan evidence
+        # PRs enforce the same plans and latency; release evidence uses the merged SHA.
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: postgres-explain-${{ github.sha }}
@@ -1320,10 +1342,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
-      - name: Install pinned TypeScript operator dependencies
-        env:
-          npm_config_cache: ${{ steps.scratch.outputs.path }}/npm
-        run: npm ci --ignore-scripts --no-audit
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: Install OpenAPI dependencies without optional native binaries
+        run: npm ci --omit=optional --prefer-offline --ignore-scripts --no-audit
       - name: Generate JSON from the OpenAPI source
         env:
           OUTPUT_DIR: ${{ steps.scratch.outputs.path }}

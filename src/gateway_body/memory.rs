@@ -1290,8 +1290,24 @@ impl ProxyMemoryReservation {
         self.permits.available_permits() >= (bytes + room) / self.unit_bytes
     }
 
-    pub(super) fn source_json_waiting(&self) -> bool {
-        self.permits.source_json_waiters.load(Ordering::Acquire) != 0
+    pub(super) fn should_yield_json(&self, bytes: usize, nodes: usize) -> bool {
+        if self.permits.source_json_waiters.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        // A notified waiter stays counted until it runs. Don't discard a paid
+        // tree if a peer of the same shape can already start from scratch.
+        let Some(total) = Self::source_json_charge(bytes, nodes)
+            .and_then(|(tree, scratch)| tree.checked_add(scratch))
+        else {
+            return true;
+        };
+        if self.permits.available_permits() < total.div_ceil(self.unit_bytes)
+            || !self.source_json_ready(total)
+        {
+            return true;
+        }
+        self.permits.source_json_released.notify_one();
+        false
     }
 
     /// Wait without joining the semaphore FIFO: a large JSON waiter must not

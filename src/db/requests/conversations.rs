@@ -2288,6 +2288,9 @@ impl Database {
         };
         let select = format!("SELECT tenant_id, key_id, principal_id, {inline}
             hints_json, client_name, upstream_response_id, observed_at, key_snapshot_json,
+            CAST(CASE WHEN EXISTS (SELECT 1 FROM conversation_observations o
+                WHERE o.request_id = $1 AND o.leaf_node_hash IS NOT NULL)
+                THEN 1 ELSE 0 END AS BIGINT) AS has_body,
             COALESCE(semantic_payload_snapshot_json, semantic_snapshot_json) AS semantic_snapshot_json,
             CAST(CASE WHEN semantic_payload_snapshot_json IS NOT NULL THEN 1 ELSE 0 END AS BIGINT) AS payload_required
             FROM conversation_projection_outbox WHERE request_id = $1 AND projected_at IS NULL
@@ -2381,16 +2384,11 @@ impl Database {
             ).await?;
         }
         let snapshot = rebuilt_snapshot.clone().or(snapshot);
-        // A declared identity may already have been published without waiting
-        // for archive content. Enrich that same observation rather than
-        // counting the request again or replacing its client provenance.
-        let identity_pending = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM conversation_observations WHERE request_id = $1 AND leaf_node_hash IS NULL",
-        )
-        .bind(request_id.to_string())
-        .fetch_one(&mut *transaction)
-        .await? != 0;
-        let rewrote_existing = if !identity_pending && let Some(snapshot) = snapshot.as_ref() {
+        // Both first publication and identity enrichment validate the prefix
+        // in staging. Only an existing body needs the separate rewrite path.
+        let rewrote_existing = if task.try_get::<i64, _>("has_body")? != 0
+            && let Some(snapshot) = snapshot.as_ref()
+        {
             let tenant = tenant_id.to_string();
             let request = request_id.to_string();
             rewrite_session_body_observation_in_transaction(
@@ -2816,6 +2814,9 @@ impl Database {
         };
         if matches!(self.backend, DatabaseBackend::PostgreSql)
             && let Some(session_id) = hints.session_id.as_deref()
+            // Independent writers already acquired this transaction lock in
+            // try_lock_membership, which treats blank IDs as unnamed.
+            && (!independent || session_id.trim().is_empty())
         {
             // Explicit session identity is authoritative within one stable key.
             // Serialize candidate selection for that identity so two PostgreSQL
