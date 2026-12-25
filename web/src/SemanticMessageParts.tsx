@@ -120,8 +120,8 @@ function Part({ part, ...props }: { part: SemanticPartDescriptor; loader: Semant
   const [error, setError] = useState(''); const [saving, setSaving] = useState(false);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
-  if (part.kind === 'compaction_trigger') return <p>{zh ? '触发上下文压缩' : 'Context compaction triggered'}</p>;
-  if (part.kind === 'compaction') return <p>{zh ? '压缩检查点' : 'Compaction checkpoint'}</p>;
+  if (part.kind === 'compaction_trigger') return <p>{zh ? '历史记录：已触发上下文压缩' : 'Recorded: context compaction was triggered'}</p>;
+  if (part.kind === 'compaction') return <p>{zh ? '历史记录：压缩检查点' : 'Recorded: compaction checkpoint'}</p>;
   const fields = part.fields.map(field => <ContentField key={JSON.stringify([part.part_index, field.name, field.content_cursor])} {...props} part={part} field={field} />);
   const download = async () => {
     if (!part.media) return;
