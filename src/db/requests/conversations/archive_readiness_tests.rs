@@ -4346,13 +4346,25 @@ async fn postgres_unnamed_prepared_body_completes_alongside_online_writer() {
         .await
         .unwrap();
 
-    let projected = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
-    )
-    .await
-    .expect("an unnamed body archive must not wait for an exclusive statistics gap")
-    .unwrap();
+    let projected = crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+        .scope(std::cell::Cell::new(0), async {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
+            )
+            .await
+            .expect("an unnamed body archive must not wait for an exclusive statistics gap")
+            .unwrap();
+            crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(
+                    count.get(),
+                    0,
+                    "reuse the successful nonblocking stats gate"
+                );
+            });
+            result
+        })
+        .await;
     assert!(projected);
     online.rollback().await.unwrap();
 

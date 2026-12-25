@@ -127,6 +127,7 @@ pub(crate) enum SessionProjection {
     RequiresRebuild,
 }
 
+// The transaction owner holds the stats gate before changing membership.
 // Preserve SQLSTATE through the entire delta (including savepoint recovery).
 // Only the transaction owner can confirm rollback and authorize a retry.
 pub(crate) async fn reclassify_request_session_in_transaction(
@@ -134,7 +135,7 @@ pub(crate) async fn reclassify_request_session_in_transaction(
     request_id: Uuid,
     allow_rebuild: bool,
 ) -> Result<SessionProjection, sqlx::Error> {
-    let Some(delta) = move_request_membership_in_transaction(tx, request_id).await? else {
+    let Some(delta) = move_request_membership_with_stats_gate_held(tx, request_id).await? else {
         return Ok(SessionProjection::Complete);
     };
     apply_session_delta_in_transaction(tx, delta, allow_rebuild).await
@@ -142,11 +143,10 @@ pub(crate) async fn reclassify_request_session_in_transaction(
 
 /// The caller must apply the returned delta in this same transaction.
 /// History needs the new fact membership, but not the aggregate rows.
-pub(super) async fn move_request_membership_in_transaction(
+pub(super) async fn move_request_membership_with_stats_gate_held(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
 ) -> Result<Option<RequestSessionDelta>, sqlx::Error> {
-    lock_request_stats_writer_in_transaction(tx).await?;
     let request_id = request_id.to_string();
     let row = sqlx::query(
         r#"SELECT fact.tenant_id, fact.key_id, fact.session_id, fact.created_at,
@@ -227,7 +227,7 @@ pub(super) async fn apply_session_delta_in_transaction(
     // each session every writer takes totals, hourly and then daily. A failed
     // shared subtraction requires rollback of the entire move, including a
     // destination increment performed before the subtraction savepoint.
-    // The membership CAS already acquired the writer gate in this transaction.
+    // The caller acquired the writer gate before the membership CAS.
     let destination_first = delta.authoritative_session_id < delta.previous_session_id;
     if destination_first {
         add_request_fact_to_session_rollup_with_stats_gate_held(tx, &delta.request_id, 1).await?;

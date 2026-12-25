@@ -2438,7 +2438,7 @@ impl Database {
                 set_observation_response(&mut transaction, request_id, response.trim()).await?;
             }
         } else if let Some(upstream_response_id) = upstream_response_id.as_deref() {
-            attach_conversation_upstream_response_in_transaction(
+            attach_response_under_stats_gate(
                 &mut transaction,
                 self.backend,
                 request_id,
@@ -2664,6 +2664,7 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         input: ConversationObservationInput<'_>,
     ) -> Result<Uuid, AppError> {
+        lock_request_stats_writer_in_transaction(transaction).await?;
         self.record_conversation_observation_with_prepared_paths_in_transaction(
             transaction,
             input,
@@ -2682,6 +2683,7 @@ impl Database {
         input: ConversationObservationInput<'_>,
         snapshot: Option<&ConversationSemanticSnapshot>,
     ) -> Result<Uuid, ConversationContentError> {
+        lock_request_stats_writer_in_transaction(transaction).await?;
         self.record_conversation_observation_with_prepared_paths_in_transaction(
             transaction,
             input,
@@ -2740,9 +2742,8 @@ impl Database {
             attach_request_record,
             content_stored,
         } = input;
-        // The owner already holds the gate. Independent archives can apply
-        // deltas but must restart under exclusive mode for any replacement.
-        lock_request_stats_writer_in_transaction(transaction).await?;
+        // Archive and identity workers already acquired the shared or exclusive
+        // gate before their row locks. Direct callers acquire it at entry.
         let atoms = extract_atoms(request_json);
         let nodes = build_prefix(&atoms);
         let atom_hashes = snapshot
@@ -3271,7 +3272,7 @@ impl Database {
                 // clusters. Freeze the updated fact in history before taking
                 // any hot session aggregate locks.
                 pending_delta =
-                    super::super::session_rollup::move_request_membership_in_transaction(
+                    super::super::session_rollup::move_request_membership_with_stats_gate_held(
                         transaction,
                         parse_uuid(request_id.clone())?,
                     )
@@ -4146,6 +4147,15 @@ pub(crate) async fn attach_conversation_upstream_response_in_transaction(
     // The owning transaction already holds the exclusive statistics gate before source locks.
     // This helper can reconcile and replace session archives; it must never upgrade shared mode.
     lock_request_stats_writer_in_transaction(transaction).await?;
+    attach_response_under_stats_gate(transaction, backend, request_id, upstream_response_id).await
+}
+
+async fn attach_response_under_stats_gate(
+    transaction: &mut Transaction<'_, Any>,
+    backend: DatabaseBackend,
+    request_id: Uuid,
+    upstream_response_id: &str,
+) -> Result<(), AppError> {
     let upstream_response_id = validated_response_id(upstream_response_id)?;
     let parent = sqlx::query(
         "SELECT o.id, o.key_id, c.tenant_id, c.principal_id FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1",
