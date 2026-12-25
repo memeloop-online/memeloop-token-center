@@ -392,7 +392,7 @@ Then('生成任务取消请求包含明确租户且页面显示已取消', async
 When('管理员通过真实控件创建多模态上游、价格、路由和凭据', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
-  const mockBaseUrl = `http://127.0.0.1:${Number(process.env.MTC_E2E_MOCK_PORT ?? 41740)}`;
+  const mockBaseUrl = runtime.mockOrigin;
   const imageModel = 'browser-ui-comfy-image';
   const videoModel = 'browser-ui-seedance-video';
 
@@ -734,9 +734,8 @@ Then('上游短期签名只保存在受保护引用中且不出现在公开响�
   });
   assert.ok(!JSON.stringify(detail).includes(canary), 'provider canary leaked through self-service generation detail');
 
-  const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
   // The fixture scans the database and archive tree within the Cucumber step deadline.
-  const persistenceResponse = await fetch(`http://127.0.0.1:${mockPort}/__e2e/never-persist-state`);
+  const persistenceResponse = await fetch(`${runtime.mockOrigin}/__e2e/never-persist-state`);
   assert.equal(persistenceResponse.status, 200);
   const persistence = await persistenceResponse.json() as {
     database: boolean; archive: boolean;
@@ -773,8 +772,7 @@ When('用户通过门户创建并取消排队中的图片任务', async function
   });
   await eventually(async () => {
     assert.ok(blocker.job_id);
-    const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
-    const response = await fetch(`http://127.0.0.1:${mockPort}/__e2e/blocker-active`, { signal: AbortSignal.timeout(1_000) });
+    const response = await fetch(`${runtime.mockOrigin}/__e2e/blocker-active`, { signal: AbortSignal.timeout(1_000) });
     assert.equal(response.status, 200);
     assert.equal((await response.json() as { active: boolean }).active, true);
   }, 10_000, 'the deterministic fixture did not occupy the single generation worker');
