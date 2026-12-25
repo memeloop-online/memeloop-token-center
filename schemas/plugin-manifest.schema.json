@@ -132,6 +132,11 @@
               "items": { "type": "string", "pattern": "\\S" },
               "description": "Exact upstream model IDs requiring system instead of developer on compatible Responses routes selecting this plugin."
             },
+            "omit_unreferenced_tool_search_models": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "\\S" },
+              "description": "Exact upstream model IDs that omit unused tool_search declarations on native Responses routes selecting this plugin."
+            },
             "summary_instruction": { "type": "string", "pattern": "\\S" }
           }
         },

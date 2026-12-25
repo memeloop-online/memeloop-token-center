@@ -1351,7 +1351,8 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
         "id":"client-fixture","version":"1.0.0","wit_version":"0.2.0","wasm":null,
         "contributions":{"client_compaction":{
             "protocol":"responses_v2","summary_instruction":"Summarize the conversation.",
-            "developer_as_system_models":["compat"]
+            "developer_as_system_models":["compat"],
+            "omit_unreferenced_tool_search_models":["search-only"]
         }}
     });
     std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
@@ -1393,16 +1394,18 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
         snapshot.providers.client_summary_instruction(),
         Some("Summarize the conversation.")
     );
-    for (selected, model, expected) in [
-        (Some("client-fixture"), "compat", true),
-        (Some("client-fixture"), "gpt-native", false),
-        (Some("other"), "compat", false),
-        (None, "compat", false),
+    for (selected, model, roles, search) in [
+        (Some("client-fixture"), "compat", true, false),
+        (Some("client-fixture"), "search-only", false, true),
+        (Some("client-fixture"), "search-only-extra", false, false),
+        (Some("other"), "compat", false, false),
+        (None, "compat", false, false),
+        (Some("other"), "search-only", false, false),
+        (None, "search-only", false, false),
     ] {
-        assert_eq!(
-            snapshot.providers.developer_as_system(selected, model),
-            expected
-        );
+        let policy = snapshot.providers.responses_adaptations(selected, model);
+        assert_eq!(policy.developer_as_system, roles);
+        assert_eq!(policy.omit_unreferenced_tool_search, search);
     }
 }
 

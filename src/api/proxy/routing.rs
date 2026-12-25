@@ -219,19 +219,20 @@ pub(super) fn plan_proxy_route(
         state.providers.client_summary_instruction(),
         &mut forwarded_json,
     )?;
-    if http_json
-        && responses_protocol
-        && responses_chat.is_none()
-        && !responses_via_anthropic
-        && state.providers.developer_as_system(
+    if http_json && responses_protocol && responses_chat.is_none() && !responses_via_anthropic {
+        let adaptations = state.providers.responses_adaptations(
             route
                 .config
                 .get("responses_summary_plugin")
                 .and_then(Value::as_str),
             &route.upstream_model,
-        )
-    {
-        adapt_developer_messages(&mut forwarded_json);
+        );
+        if adaptations.developer_as_system {
+            adapt_developer_messages(&mut forwarded_json);
+        }
+        if adaptations.omit_unreferenced_tool_search {
+            omit_unreferenced_tool_search(&mut forwarded_json);
+        }
     }
     let compact_v2_bridge = compact != CompactBridge::Off;
     let wrap_compact_as_sse =
@@ -428,6 +429,43 @@ enum CompactBridge {
     Off,
     Dedicated,
     Summary,
+}
+
+fn omit_unreferenced_tool_search(request: &mut Arc<Value>) {
+    use crate::api::request_normalization::request_references_host_tool;
+    let search = |tool: &Value| tool["type"] == "tool_search";
+    let declares = |item: &Value| {
+        item["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(search))
+    };
+    let additional = |item: &Value| item["type"] == "additional_tools" && declares(item);
+    if !(declares(request)
+        || request["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(additional)))
+        || request_references_host_tool(request, "tool_search")
+    {
+        return;
+    }
+    let strip = |item: &mut Value| {
+        if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| !search(tool));
+        }
+    };
+    let body = Arc::make_mut(request);
+    strip(body);
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain_mut(|item| {
+            if additional(item) {
+                strip(item);
+                return item["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty());
+            }
+            true
+        });
+    }
 }
 
 fn adapt_developer_messages(request: &mut Arc<Value>) {
@@ -1012,6 +1050,48 @@ mod compact_bridge_tests {
                 original["model"] = json!("upstream-model");
                 assert_eq!(*forwarded, original, "{driver}: unchanged request body");
             }
+        }
+    }
+
+    #[test]
+    fn native_search_preserves_choices_history_and_ordinary_tools() {
+        let mut body = Arc::new(
+            json!({"tools":[{"type":"tool_search"},{"type":"function","name":"tool_search"}],"input":[
+                {"type":"additional_tools","tools":[{"type":"tool_search"}]},
+                {"type":"additional_tools","tools":[{"type":"namespace","name":"functions"},{"type":"tool_search"}]},
+                {"type":"function_call","call_id":"c"},
+                {"type":"function_call_output","call_id":"c","output":"ok"}
+            ]}),
+        );
+        let original = body.clone();
+        omit_unreferenced_tool_search(&mut body);
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type":"additional_tools","tools":[{"type":"namespace","name":"functions"}]},
+                original["input"][2], original["input"][3]
+            ])
+        );
+        assert_eq!(
+            body["tools"],
+            json!([{"type":"function","name":"tool_search"}])
+        );
+        let unchanged = body.clone();
+        omit_unreferenced_tool_search(&mut body);
+        assert!(Arc::ptr_eq(&unchanged, &body));
+        for mut guarded in [
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"tool_search"}}),
+            json!({"tool_choice":{"type":"allowed_tools","tools":[{"type":"tool_search"}]}}),
+            json!({"input":[{"type":"tool_search_call_output"}]}),
+            json!({"input":[{"type":"tool_search_output"}]}),
+            json!({"input":[{"type":"tool_search_call"}]}),
+        ] {
+            guarded["tools"] = original["tools"].clone();
+            let mut forwarded = Arc::new(guarded);
+            let shared = forwarded.clone();
+            omit_unreferenced_tool_search(&mut forwarded);
+            assert!(Arc::ptr_eq(&shared, &forwarded));
         }
     }
 
