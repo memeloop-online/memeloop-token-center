@@ -1,6 +1,9 @@
 name: Rust cache
 description: Restore the shared Cargo cache and only write it when explicitly enabled.
 inputs:
+  registry-only:
+    description: Restore only the ARC registry for metadata consumers.
+    default: 'false'
   save-if:
     description: Whether this job may populate master caches.
     required: false
@@ -9,12 +12,12 @@ runs:
   using: composite
   steps:
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      if: runner.environment != 'self-hosted'
+      if: runner.environment != 'self-hosted' && inputs.registry-only != 'true'
       with:
         shared-key: rust
         save-if: ${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}
     - id: arc
-      if: runner.environment == 'self-hosted'
+      if: runner.environment == 'self-hosted' && inputs.registry-only != 'true'
       shell: node {0}
       run: |
         const version = process.getBuiltinModule('node:child_process').execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
@@ -40,9 +43,20 @@ runs:
           ~/.cargo/registry/cache
         key: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-
+    # A timed-out blob is reported as a miss. Try once more before Cargo
+    # downloads hundreds of crates. A usable prefix match needs no retry.
+    - id: registry-retry
+      if: runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: ${{ steps.registry.outputs.cache-primary-key }}
+        restore-keys: arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-
     # Publish a complete registry before unrelated suite failures or cancellation.
     - id: fetch
-      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'
+      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'
       shell: node {0}
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });

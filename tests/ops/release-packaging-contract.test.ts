@@ -17,15 +17,21 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 
 test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
   const { runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [hosted, arc, registry, fetch, save, writer, reader] = steps;
-  assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
-  assert.equal(arc?.if, "runner.environment == 'self-hosted'");
+  const [hosted, arc, registry, retry, fetch, save, writer, reader] = steps;
+  assert.equal(hosted?.if, "runner.environment != 'self-hosted' && inputs.registry-only != 'true'");
+  assert.equal(arc?.if, "runner.environment == 'self-hosted' && inputs.registry-only != 'true'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
   assert.match(arc?.run ?? '', /target=.*\$\{compiler\}.*hashFiles\('Cargo.lock'\)/);
   assert.equal(registry?.with?.key, "arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
+  assert.equal(retry?.uses, registry?.uses);
+  assert.equal(retry?.if, "runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''");
+  assert.deepEqual(retry?.with, { ...registry?.with, key: '${{ steps.registry.outputs.cache-primary-key }}' });
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'");
+  const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const denyCache = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
+  assert.equal(denyCache?.with?.['registry-only'], 'true');
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
   assert.equal(save?.if, "steps.fetch.outcome == 'success'");
