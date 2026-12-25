@@ -433,7 +433,7 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-      - run: npm ci --prefer-offline --no-audit
+      - run: bash ../.github/actions/install-web.sh
       - run: npm run build
       - run: npm run typecheck:e2e
       - uses: ./.github/actions/local-debian-tools
@@ -498,7 +498,7 @@ jobs:
           node-version: 24.18.0
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci --prefer-offline --no-audit
+      - run: bash ../.github/actions/install-web.sh
       - uses: ./.github/actions/local-debian-tools
         if: runner.environment == 'self-hosted'
         with:
