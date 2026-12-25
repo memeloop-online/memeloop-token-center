@@ -433,6 +433,16 @@ enum CompactBridge {
 
 fn omit_unreferenced_tool_search(request: &mut Arc<Value>) {
     use crate::api::request_normalization::request_references_host_tool;
+    // Incremental requests can hide search calls in unresolved history.
+    if request["previous_response_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
+        || request["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "item_reference"))
+    {
+        return;
+    }
     let search = |tool: &Value| tool["type"] == "tool_search";
     let declares = |item: &Value| {
         item["tools"]
@@ -1054,9 +1064,26 @@ mod compact_bridge_tests {
     }
 
     #[test]
+    fn native_search_keeps_declarations_until_history_is_expanded() {
+        for mut body in [
+            json!({"previous_response_id":"resp_1","input":[]}),
+            json!({"input":[{"type":"item_reference","id":"item_1"}]}),
+        ] {
+            body["tools"] = json!([{"type":"tool_search"}]);
+            body["input"].as_array_mut().unwrap().push(json!({
+                "type":"additional_tools","tools":[{"type":"tool_search"}]
+            }));
+            let original = Arc::new(body);
+            let mut forwarded = original.clone();
+            omit_unreferenced_tool_search(&mut forwarded);
+            assert!(Arc::ptr_eq(&original, &forwarded));
+        }
+    }
+
+    #[test]
     fn native_search_preserves_choices_history_and_ordinary_tools() {
         let mut body = Arc::new(
-            json!({"tools":[{"type":"tool_search"},{"type":"function","name":"tool_search"}],"input":[
+            json!({"previous_response_id":"","tools":[{"type":"tool_search"},{"type":"function","name":"tool_search"}],"input":[
                 {"type":"additional_tools","tools":[{"type":"tool_search"}]},
                 {"type":"additional_tools","tools":[{"type":"namespace","name":"functions"},{"type":"tool_search"}]},
                 {"type":"function_call","call_id":"c"},
