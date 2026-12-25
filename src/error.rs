@@ -1764,12 +1764,24 @@ pub(crate) fn object_store_error_kind(error: &object_store::Error) -> &'static s
 }
 
 impl From<object_store::Error> for AppError {
+    #[track_caller]
     fn from(error: object_store::Error) -> Self {
         let kind = object_store_error_kind(&error);
+        let caller = std::panic::Location::caller();
+        let request = error.request_diagnostics();
         // S3 errors may include the endpoint, access-key identifier, object
         // locator, or a signed URL. None of those belong in logs or in an
         // AppError that a higher layer could later log with Display.
-        tracing::error!(error_kind = kind, "object storage operation failed");
+        tracing::error!(
+            error_kind = kind,
+            operation = request.map_or("unknown", |r| r.operation),
+            status_class = request.map_or(kind, |r| r.class),
+            http_status = request.and_then(|r| r.status),
+            retries = request.map(|r| r.retries),
+            caller_file = caller.file(),
+            caller_line = caller.line(),
+            "object storage operation failed"
+        );
         Self::storage_with("object_storage_failed", ErrorFacts::new().kind(kind))
     }
 }
@@ -1836,6 +1848,9 @@ pub(crate) fn sqlx_error_kind(error: &sqlx::Error) -> &'static str {
         _ => "unknown",
     }
 }
+
+#[cfg(test)]
+mod storage_diagnostics_tests;
 
 #[cfg(test)]
 mod tests {

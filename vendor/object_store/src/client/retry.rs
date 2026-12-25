@@ -31,6 +31,72 @@ use tracing::info;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_time::{Duration, Instant};
 
+fn operation(method: &Method) -> &'static str {
+    match *method {
+        Method::GET => "GET",
+        Method::HEAD => "HEAD",
+        Method::PUT => "PUT",
+        Method::POST => "POST",
+        Method::DELETE => "DELETE",
+        _ => "other",
+    }
+}
+
+/// Bounded failure metadata. Never expose the URI, headers, body or driver text.
+#[derive(Debug, Clone, Copy)]
+pub struct RequestDiagnostics {
+    /// Allowlisted HTTP operation.
+    pub operation: &'static str,
+    /// HTTP response code when a response was received.
+    pub status: Option<u16>,
+    /// Transport or response failure class.
+    pub class: &'static str,
+    /// Retries already performed.
+    pub retries: usize,
+}
+
+impl crate::Error {
+    /// Inspect typed causes only, including errors wrapped by a provider.
+    pub fn request_diagnostics(&self) -> Option<RequestDiagnostics> {
+        let mut cause = std::error::Error::source(self)?;
+        loop {
+            if let Some(error) = cause.downcast_ref::<RetryError>() {
+                let class = match error.inner() {
+                    RequestError::BareRedirect => "redirect",
+                    RequestError::Response { .. } => "service_error",
+                    RequestError::Status { status, .. }
+                        if *status == StatusCode::TOO_MANY_REQUESTS =>
+                    {
+                        "throttled"
+                    }
+                    RequestError::Status { status, .. } if status.is_server_error() => {
+                        "server_error"
+                    }
+                    RequestError::Status { status, .. } if status.is_client_error() => {
+                        "client_error"
+                    }
+                    RequestError::Status { .. } => "http_status",
+                    RequestError::Http(err) => match err.kind() {
+                        HttpErrorKind::Connect => "connect",
+                        HttpErrorKind::Request => "request",
+                        HttpErrorKind::Timeout => "timeout",
+                        HttpErrorKind::Interrupted => "interrupted",
+                        HttpErrorKind::Decode => "decode",
+                        HttpErrorKind::Unknown => "unknown_transport",
+                    },
+                };
+                return Some(RequestDiagnostics {
+                    operation: operation(&error.0.method),
+                    status: error.status().map(|s| s.as_u16()),
+                    class,
+                    retries: error.0.retries,
+                });
+            }
+            cause = cause.source()?;
+        }
+    }
+}
+
 /// Retry request error
 #[derive(Debug)]
 pub struct RetryError(Box<RetryErrorImpl>);
@@ -380,6 +446,7 @@ impl RetryableRequest {
 
                             let sleep = ctx.backoff();
                             info!(
+                                operation = operation(self.http.method()),
                                 "Encountered a response status of {} but body contains Error, backing off for {} seconds, retry {} of {}",
                                 status,
                                 sleep.as_secs_f32(),
@@ -422,6 +489,7 @@ impl RetryableRequest {
 
                         let sleep = ctx.backoff();
                         info!(
+                            operation = operation(self.http.method()),
                             "Encountered server error with status {}, backing off for {} seconds, retry {} of {}",
                             status,
                             sleep.as_secs_f32(),
@@ -447,12 +515,12 @@ impl RetryableRequest {
                     }
                     let sleep = ctx.backoff();
                     info!(
-                        "Encountered transport error of kind {:?}, backing off for {} seconds, retry {} of {}: {}",
+                        operation = operation(self.http.method()),
+                        "Encountered transport error of kind {:?}, backing off for {} seconds, retry {} of {}",
                         e.kind(),
                         sleep.as_secs_f32(),
                         ctx.retries,
                         ctx.max_retries,
-                        e,
                     );
                     tokio::time::sleep(sleep).await;
                 }
