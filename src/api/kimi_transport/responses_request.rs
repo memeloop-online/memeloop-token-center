@@ -438,50 +438,8 @@ fn tool_bridge_disposition(kind: &str) -> ToolBridgeDisposition {
     }
 }
 
-fn tool_choice_references_kind(choice: &Value, kind: &str) -> bool {
-    match choice {
-        Value::String(value) => value == kind || value == "required",
-        Value::Array(values) => values.iter().any(|value| {
-            value.get("type").and_then(Value::as_str) == Some(kind)
-                || value
-                    .get("tools")
-                    .is_some_and(|nested| tool_choice_references_kind(nested, kind))
-        }),
-        Value::Object(object) => {
-            object.get("type").and_then(Value::as_str) == Some(kind)
-                || object
-                    .get("tools")
-                    .is_some_and(|tools| tool_choice_references_kind(tools, kind))
-        }
-        _ => false,
-    }
-}
-
-fn input_references_host_tool(request: &Value, kind: &str) -> bool {
-    let call = format!("{kind}_call");
-    let call_output = format!("{kind}_call_output");
-    request["input"].as_array().is_some_and(|input| {
-        input.iter().any(|item| {
-            item.get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|item_kind| {
-                    item_kind == kind
-                        || item_kind == call.as_str()
-                        || item_kind == call_output.as_str()
-                        || (kind == "tool_search" && item_kind == "tool_search_output")
-                })
-        })
-    })
-}
-
-fn request_references_host_tool(request: &Value, kind: &str) -> bool {
-    request
-        .get("tool_choice")
-        .is_some_and(|choice| tool_choice_references_kind(choice, kind))
-        || input_references_host_tool(request, kind)
-}
-
 fn validate_tools(request: &Value, value: &Value) -> Result<(), AppError> {
+    use crate::api::request_normalization::request_references_host_tool;
     let Some(tools) = value.as_array() else {
         return Err(AppError::BadRequest(
             "Responses-via-Chat tools must be an array".into(),

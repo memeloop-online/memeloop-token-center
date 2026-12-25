@@ -5,6 +5,34 @@ use crate::error::AppError;
 
 const COLLABORATION_TOOL_NAMES: &[&str] = &["spawn_agent", "send_message", "followup_task"];
 
+/// A declaration alone does not constitute use. Preserve required choices,
+/// explicit selections (including allowed tools), and prior calls or results.
+pub(super) fn request_references_host_tool(request: &Value, kind: &str) -> bool {
+    fn references(choice: &Value, kind: &str) -> bool {
+        match choice {
+            Value::String(value) => value == kind || value == "required",
+            Value::Array(values) => values.iter().any(|item| references(item, kind)),
+            Value::Object(object) => {
+                object.get("type").and_then(Value::as_str) == Some(kind)
+                    || object
+                        .get("tools")
+                        .is_some_and(|tools| references(tools, kind))
+            }
+            _ => false,
+        }
+    }
+    references(&request["tool_choice"], kind)
+        || request["input"].as_array().is_some_and(|input| {
+            input
+                .iter()
+                .filter_map(|item| item["type"].as_str())
+                .any(|ty| {
+                    matches!(ty.strip_prefix(kind), Some("" | "_call" | "_call_output"))
+                        || (kind == "tool_search" && ty == "tool_search_output")
+                })
+        })
+}
+
 /// MultiAgent compatibility applies only to the official Codex client
 /// envelope. Keep that boundary strict so a normal Responses caller cannot
 /// accidentally trigger the agent-message downgrade on a third-party route.

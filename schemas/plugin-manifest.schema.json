@@ -130,7 +130,12 @@
             "developer_as_system_models": {
               "type": "array",
               "items": { "type": "string", "pattern": "\\S" },
-              "description": "Exact upstream model IDs requiring system instead of developer on compatible Responses routes selecting this plugin."
+              "description": "While the client plugin is active, native Responses requests for these exact upstream model IDs use system instead of developer."
+            },
+            "omit_unreferenced_tool_search_models": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "\\S" },
+              "description": "While the client plugin is active, native Responses requests for these exact upstream model IDs omit unused tool_search declarations."
             },
             "summary_instruction": { "type": "string", "pattern": "\\S" }
           }
