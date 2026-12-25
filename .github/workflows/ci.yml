@@ -247,6 +247,8 @@ jobs:
         with:
           version: v0.70.0
           skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
+          # Avoid a blocking post-job DB upload on ARC PRs. Trivy still updates its DB.
+          cache: ${{ github.event_name != 'pull_request' || runner.environment != 'self-hosted' }}
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
