@@ -1342,7 +1342,7 @@ async fn runtime_management_rejects_scoped_credentials_and_forged_candidate_fiel
 }
 
 #[tokio::test]
-async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
+async fn client_summary_adaptations_follow_active_models_without_account_binding() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("inventory");
     let package = root.join("client-fixture");
@@ -1373,16 +1373,12 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
     .unwrap();
     db.migrate().await.unwrap();
     let runtime = PluginRuntime::load(root.to_str(), db.clone()).unwrap();
-    let trusted = inventory(&db, &[("signed", root)]);
+    let empty = directory.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let trusted = inventory(&db, &[("signed", root), ("empty", empty)]);
     let authority = Arc::new(ApplicationPlugins::new(db, trusted, &runtime).unwrap());
     authority
-        .publish(
-            PublishApplicationPlugin {
-                inventory_id: "signed".into(),
-                expected_revision: 0,
-            },
-            "client-fixture-publish",
-        )
+        .publish(publish("signed", 0), "client-fixture-publish")
         .await
         .unwrap();
     let snapshot = authority.request_snapshot().await.unwrap().unwrap();
@@ -1394,18 +1390,27 @@ async fn client_summary_plugin_loads_without_a_provider_or_subscription() {
         snapshot.providers.client_summary_instruction(),
         Some("Summarize the conversation.")
     );
-    for (selected, model, roles, search) in [
-        (Some("client-fixture"), "compat", true, false),
-        (Some("client-fixture"), "search-only", false, true),
-        (Some("client-fixture"), "search-only-extra", false, false),
-        (Some("other"), "compat", false, false),
-        (None, "compat", false, false),
-        (Some("other"), "search-only", false, false),
-        (None, "search-only", false, false),
+    for (model, roles, search) in [
+        ("compat", true, false),
+        ("search-only", false, true),
+        ("search-only-extra", false, false),
+        ("Compat", false, false),
     ] {
-        let policy = snapshot.providers.responses_adaptations(selected, model);
+        let policy = snapshot.providers.responses_adaptations(model);
         assert_eq!(policy.developer_as_system, roles);
         assert_eq!(policy.omit_unreferenced_tool_search, search);
+    }
+    authority
+        .publish(publish("empty", 1), "client-fixture-disable")
+        .await
+        .unwrap();
+    authority.refresh_current().await.unwrap();
+    let disabled = authority.request_snapshot().await.unwrap().unwrap();
+    assert_eq!(disabled.providers.client_summary_instruction(), None);
+    for model in ["compat", "search-only"] {
+        let policy = disabled.providers.responses_adaptations(model);
+        assert!(!policy.developer_as_system);
+        assert!(!policy.omit_unreferenced_tool_search);
     }
 }
 

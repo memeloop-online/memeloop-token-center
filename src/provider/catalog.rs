@@ -440,7 +440,6 @@ pub struct ProviderCatalog {
 }
 
 struct ResponsesPolicy {
-    plugin_id: String,
     developer_as_system_models: Vec<String>,
     omit_unreferenced_tool_search_models: Vec<String>,
 }
@@ -1318,7 +1317,6 @@ impl ProviderCatalog {
                 }
                 self.responses_v2_summary = Some(summary_instruction.into());
                 self.responses_policy = Some(Arc::new(ResponsesPolicy {
-                    plugin_id: manifest.id.clone(),
                     developer_as_system_models,
                     omit_unreferenced_tool_search_models,
                 }));
@@ -1440,19 +1438,11 @@ impl ProviderCatalog {
         self.responses_v2_summary.as_deref()
     }
 
-    pub(crate) fn responses_adaptations(
-        &self,
-        selected: Option<&str>,
-        model: &str,
-    ) -> ResponsesAdaptations {
-        let Some(policy) = self
-            .responses_policy
-            .as_deref()
-            .filter(|policy| selected == Some(policy.plugin_id.as_str()))
-        else {
+    pub(crate) fn responses_adaptations(&self, upstream_model: &str) -> ResponsesAdaptations {
+        let Some(policy) = self.responses_policy.as_deref() else {
             return ResponsesAdaptations::default();
         };
-        let matches = |models: &[String]| models.iter().any(|name| name == model);
+        let matches = |models: &[String]| models.iter().any(|name| name == upstream_model);
         ResponsesAdaptations {
             developer_as_system: matches(&policy.developer_as_system_models),
             omit_unreferenced_tool_search: matches(&policy.omit_unreferenced_tool_search_models),

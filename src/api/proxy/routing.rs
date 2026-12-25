@@ -220,13 +220,7 @@ pub(super) fn plan_proxy_route(
         &mut forwarded_json,
     )?;
     if http_json && responses_protocol && responses_chat.is_none() && !responses_via_anthropic {
-        let adaptations = state.providers.responses_adaptations(
-            route
-                .config
-                .get("responses_summary_plugin")
-                .and_then(Value::as_str),
-            &route.upstream_model,
-        );
+        let adaptations = state.providers.responses_adaptations(&route.upstream_model);
         if adaptations.developer_as_system {
             adapt_developer_messages(&mut forwarded_json);
         }
