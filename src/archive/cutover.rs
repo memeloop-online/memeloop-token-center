@@ -305,7 +305,7 @@ pub(super) async fn exercise_split_promotion(durable: super::ArchiveStore) {
     let conflict = archive.staged_cas_reference(other_tenant, &staged).unwrap();
     let (_, collision) = archive.resolve(&conflict.object_locator).unwrap();
     target
-        .put(&collision, Bytes::from_static(b"winner"))
+        .put(&collision, Bytes::from_static(b"winner").into())
         .await
         .unwrap();
     assert!(

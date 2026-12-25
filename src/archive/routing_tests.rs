@@ -56,16 +56,16 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
     let path = Path::from(locator.as_str());
     let cache = &archive.staging_objects.as_ref().unwrap().store;
     old.inner
-        .put(&path, Bytes::from_static(b"old"))
+        .put(&path, Bytes::from_static(b"old").into())
         .await
         .unwrap();
     archive
         .inner
-        .put(&path, Bytes::from_static(b"new"))
+        .put(&path, Bytes::from_static(b"new").into())
         .await
         .unwrap();
     cache
-        .put(&path, Bytes::from_static(b"cache"))
+        .put(&path, Bytes::from_static(b"cache").into())
         .await
         .unwrap();
     assert_eq!(archive.get(&locator).await.unwrap(), "old");
@@ -100,7 +100,7 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
     );
     assert!(archive.get(&locator).await.is_err());
     old.inner
-        .put(&path, Bytes::from_static(b"old"))
+        .put(&path, Bytes::from_static(b"old").into())
         .await
         .unwrap();
     assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
