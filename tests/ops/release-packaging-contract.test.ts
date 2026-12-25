@@ -38,14 +38,14 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(save?.with?.path, registry?.with?.path);
   assert.equal(save?.with?.key, '${{ steps.registry.outputs.cache-primary-key }}');
   assert.equal(writer?.if, "inputs.registry-only != 'true' && steps.arc.outputs.writer == 'true'");
-  assert.equal(reader?.if, "inputs.registry-only != 'true' && steps.arc.outputs.writer == 'false'");
+  assert.equal(reader?.if, "inputs.registry-only != 'true' && (steps.arc.outputs.writer == 'false' || steps.target-index.outputs.cache-hit == 'true')");
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const metadata = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
   assert.deepEqual(metadata?.with, { 'registry-only': 'true' });
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
-  assert.deepEqual(writer?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
+  assert.deepEqual(reader?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
   assert.ok(arc.run?.includes('target/debug/deps/*.*'));
-  assert.deepEqual(reader?.with, writer?.with);
+  assert.deepEqual(writer?.with, { ...reader?.with, 'lookup-only': true });
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
