@@ -9,8 +9,13 @@ export function providerEditSchema(schema: RJSFSchema, locale: string): RJSFSche
   // JSON Schema allows extras when this keyword is omitted. RJSF only exposes
   // their controls when it is explicit; honor that same permission in the UI.
   if (properties.additionalProperties === undefined) properties.additionalProperties = true;
+  const scope = properties.properties?.network_scope;
+  const fixedScope = scope && typeof scope === 'object'
+    ? scope.const ?? (scope.enum?.length === 1 ? scope.enum[0] : undefined) : undefined;
   const copy: Record<string, [string, string, string, string]> = {
-    network_scope: ['网络访问范围', 'Network access scope', '公网服务选择 public，私网服务选择 private；连接私网服务需要全局操作员凭据。', 'Choose public for an internet service or private for a private network service. Private destinations require a global operator credential.'],
+    network_scope: ['网络访问范围', 'Network access scope',
+      fixedScope === 'public' ? '仅支持公网服务。' : fixedScope === 'private' ? '仅支持私网服务，需要全局操作员凭据。' : '公网服务选择 public，私网服务选择 private；连接私网服务需要全局操作员凭据。',
+      fixedScope === 'public' ? 'Only public destinations are supported.' : fixedScope === 'private' ? 'Only private destinations are supported. A global operator credential is required.' : 'Choose public for an internet service or private for a private network service. Private destinations require a global operator credential.'],
     reservation_token_bounds: ['模型词元预留上限', 'Model token reservation bounds', '按准确模型名称设置请求预算用的词元预留。模型实际输出上限以模型目录为准。', 'Token reservation per exact model name, used for the request budget. The model output limit comes from the model catalog.'],
     transport_policy: ['运行时传输策略', 'Runtime transport policy', '单位见各字段；这些设置影响该账号的所有请求。', 'Units are shown per field. These settings affect every request using this account.'],
     timeout_seconds: ['旧版超时值（秒）', 'Legacy timeout value (seconds)', '保留此值以兼容现有配置。推理会等待上游完成或客户端取消，此值不再限制推理请求或响应时长。', 'Kept for existing configurations. Inference waits for completion or client cancellation; this value no longer limits request or response duration.'],

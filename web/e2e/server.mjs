@@ -14,7 +14,8 @@ const baseURL = new URL(process.env.MTC_E2E_BASE_URL ?? 'http://127.0.0.1:41739'
 const listenHost = baseURL.hostname;
 const listenPort = baseURL.port || '80';
 const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
-const testDirectory = mkdtempSync(join(tmpdir(), 'memeloop-token-center-e2e-'));
+// Keep SQLite, its WAL and the spool on the job volume, as in the Rust suite.
+const testDirectory = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'memeloop-token-center-e2e-'));
 const requestSpoolPath = join(testDirectory, 'request-spool');
 mkdirSync(requestSpoolPath, { mode: 0o700 });
 const pluginRoot = join(testDirectory, 'plugins');
@@ -390,13 +391,13 @@ upstream.on('error', (error) => {
 });
 
 upstream.listen(mockPort, '127.0.0.1', async () => {
+  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
   if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
     try {
       oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });
       process.send?.({ type: 'oidc-fixture', origin: oidcFixture.origin, issuer: oidcFixture.issuer, chromiumHome: oidcFixture.chromiumHome, ca: oidcFixture.ca });
     } catch { process.stderr.write('synthetic OIDC HTTPS fixture initialization failed (requires openssl and certutil)\n'); await stop(1); return; }
   }
-  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
   const prebuiltBinary = process.env.MTC_E2E_BINARY;
   application = spawn(
     prebuiltBinary || 'cargo',

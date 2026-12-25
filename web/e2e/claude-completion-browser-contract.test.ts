@@ -98,6 +98,10 @@ async function fixture(context: TestContext, { locale = 'en', reauthorize = fals
   const complete = workspace.getByRole('button', { name: chinese ? '完成授权' : 'Complete authorization', exact: true });
   const start = workspace.getByRole('button', { name: chinese ? '开始登录' : 'Start login', exact: true });
   const backLabel = chinese ? '返回账号列表' : 'Back to account list';
+  if (!reauthorize) {
+    assert.equal(await workspace.locator('.create-journey-description').innerText(),
+      chinese ? '登录提供商账号以接入上游。' : 'Sign in with a provider account to connect an upstream.');
+  }
   const close = workspace.getByRole('button', { name: reauthorize ? (chinese ? '关闭' : 'Close') : backLabel, exact: true });
   const copy = authorizationJourneyCopy(locale);
   await start.click();
