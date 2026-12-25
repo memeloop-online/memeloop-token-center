@@ -360,6 +360,72 @@ async fn assert_synchronous_terminal_has_one_stats_gate(mode: EnforcementMode) {
 }
 
 #[tokio::test]
+async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
+    let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let journal = crate::proxy_lifecycle::pending_terminal::Journal::new(
+        directory.path().to_owned(),
+        f.database.clone(),
+    );
+    let fence = Uuid::now_v7();
+    // Model losing the registration result after COMMIT but before any send.
+    f.database
+        .claim_dispatch_with_fence(&f.owner, 10, 20, None, None, None, None, fence)
+        .await
+        .unwrap();
+    let created: i64 = sqlx::query_scalar("SELECT created_at FROM request_records WHERE id=$1")
+        .bind(f.owner.request_id.to_string())
+        .fetch_one(&f.database.pool)
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.database
+            .finish_cancelled_proxy_request(
+                f.owner.request_id,
+                f.key.tenant_id,
+                &f.reservation,
+                10,
+                created
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    assert!(
+        !journal
+            .recover_cancelled_first_claim(
+                &f.database,
+                &f.owner,
+                Uuid::now_v7(),
+                &f.reservation,
+                10
+            )
+            .await
+            .unwrap()
+    );
+    f.assert_pending().await;
+    assert!(
+        journal
+            .recover_cancelled_first_claim(&f.database, &f.owner, fence, &f.reservation, 10)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), journal.drain())
+        .await
+        .expect("pre-send cancellation must settle");
+    assert!(
+        !journal
+            .recover_cancelled_first_claim(&f.database, &f.owner, fence, &f.reservation, 10)
+            .await
+            .unwrap()
+    );
+    f.assert_applied_once(0).await;
+    journal.stop_for_test().await;
+    f.close().await;
+}
+
+#[tokio::test]
 async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_writers() {
     let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
         return;
@@ -388,6 +454,13 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
         .mark_pending_proxy_settlement_unknown(&claim)
         .await
         .unwrap();
+    assert!(
+        f.database
+            .cancelled_first_claim(&f.owner, claim.fence)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         f.database.release_orphaned_reservations(10).await.unwrap(),
         0
