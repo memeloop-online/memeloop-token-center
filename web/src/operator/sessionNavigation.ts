@@ -20,7 +20,7 @@ export function restoreRequestSessionOrigin(origin: SessionRequestOrigin) {
     return;
   }
   const selector = origin.openDetail
-    ? '.request-diagnostic-session'
+    ? '.request-detail-session .request-diagnostic-session'
     : `tr[data-request-id="${CSS.escape(origin.requestId)}"] .request-session-cell .table-link`;
   let remainingFrames = 300;
   const restore = () => {
