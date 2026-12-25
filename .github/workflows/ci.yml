@@ -1035,6 +1035,9 @@ jobs:
               done
             fi
             printf 'nextest filterset: %s\n' "$filter"
+            # Share only a pristine SQLite schema within this nextest invocation.
+            MTC_PROXY_TEST_SCHEMA_DIR="$(mktemp -d "$RUNNER_TEMP/proxy-schema.XXXXXXXX")"
+            export MTC_PROXY_TEST_SCHEMA_DIR
             cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
           fi
 
