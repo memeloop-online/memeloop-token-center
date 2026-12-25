@@ -570,6 +570,22 @@ async fn declared_identity_before_body_contract(database_url: String) {
         row.get::<Option<String>, _>("leaf_node_hash").is_none(),
         "identity publication must not invent body content"
     );
+    let scope = fixture
+        .state
+        .db
+        .session_context_scope(
+            None,
+            Some(fixture.key.tenant_id),
+            fixture.key.key_id,
+            Uuid::parse_str(&row.get::<String, _>("cluster_id")).unwrap(),
+            fixture.request_id,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.state.db.session_dialogue_leaf(&scope).await,
+        Err(AppError::Conflict(_))
+    ));
     let filtered = fixture
         .state
         .db
@@ -610,6 +626,15 @@ async fn declared_identity_before_body_contract(database_url: String) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<String, _>("id"), observation);
     assert!(rows[0].get::<Option<String>, _>("leaf_node_hash").is_some());
+    assert_eq!(
+        fixture
+            .state
+            .db
+            .session_dialogue_leaf(&scope)
+            .await
+            .unwrap(),
+        rows[0].get::<Option<String>, _>("leaf_node_hash")
+    );
     let count: i64 = sqlx::query_scalar(
         "SELECT request_count FROM conversation_key_clusters WHERE cluster_id = $1",
     )
