@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildGenerationInput, generationNeedsDuration, usesGenerationParameters } from '../src/self/generationRequest.js';
+import { availableGenerationKinds, buildGenerationInput, generationNeedsDuration, usesGenerationParameters } from '../src/self/generationRequest.js';
 import type { ModelCatalogItem } from '../src/types.js';
 
 function model(overrides: Partial<ModelCatalogItem>): ModelCatalogItem {
   return { id: 'test-model', object: 'model', owned_by: 'memeloop', modalities: ['video'], ...overrides };
 }
+
+test('generation choices reflect only the modalities in the granted catalog', () => {
+  const text = model({ modalities: ['text'] });
+  const image = model({ modalities: ['image'] });
+  const video = model({ modalities: ['video'] });
+  assert.deepEqual(availableGenerationKinds([text]), []);
+  assert.deepEqual(availableGenerationKinds([text, video]), ['video']);
+  assert.deepEqual(availableGenerationKinds([image]), ['image']);
+  assert.deepEqual(availableGenerationKinds([video, image, video]), ['image', 'video']);
+});
 
 test('Seedance video keeps its content and duration request contract', () => {
   const seedance = model({
