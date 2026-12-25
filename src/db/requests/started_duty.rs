@@ -2,6 +2,10 @@
 //! rolling compatibility alone uses the old publisher's exact source mutex.
 use super::super::history_immutable_outbox::{EventDraft, PreparedEventCapture};
 use super::super::*;
+use futures_util::TryStreamExt;
+
+const PROXY_START_MODE_SQL: &str = "LOCK TABLE request_history_state IN ROW SHARE MODE NOWAIT;
+    SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT";
 
 fn frozen_draft(request: &NewRequest, created_at: i64) -> EventDraft {
     EventDraft {
@@ -56,33 +60,37 @@ pub(super) async fn enqueue_proxy<'a>(
         // Freeze the authenticated alias and principal, not a later owner
         // of the same key. If even this read fails, keep identity unknown.
         // One exchange inside the savepoint. Only typed UUIDs enter the script.
-        let identity = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT;
              SELECT t.external_id AS tenant_external_id, p.external_id AS principal_external_id
              FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id='{}'
-             WHERE t.id='{}'",
+             WHERE t.id='{}';
+             {PROXY_START_MODE_SQL}",
             key.principal_id, key.tenant_id,
         )))
-        .fetch_all(&mut *savepoint)
-        .await?
-        .pop()
-        .ok_or(sqlx::Error::RowNotFound)?;
+        .fetch(&mut *savepoint);
+        // Retain the first result even if the following mode fence fails.
+        let identity = rows.try_next().await?.ok_or(sqlx::Error::RowNotFound)?;
         credential = Some(crate::model::RequestCredentialIdentityView {
             tenant_external_id: identity.try_get("tenant_external_id")?,
             principal_external_id: identity.try_get("principal_external_id")?,
             key_id: key.key_id,
             key_alias: key.alias.clone(),
         });
-        draft
-            .clone()
-            .prepare_proxy_start(
-                &mut savepoint,
-                request.upstream_account_id,
-                request.model_route_id,
-                upstream_model,
-                credential.clone(),
-            )
-            .await
+        let mode: String = rows
+            .try_next()
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?
+            .try_get("mode")?;
+        // Drain through completion before releasing the savepoint.
+        while rows.try_next().await?.is_some() {}
+        draft.clone().prepare_proxy_start(
+            &mode,
+            request.upstream_account_id,
+            request.model_route_id,
+            upstream_model,
+            credential.clone(),
+        )
     }
     .await;
     let envelope = match preparation {
@@ -278,15 +286,19 @@ pub(super) async fn take(
                 .map_err(|_| AppError::storage("started_duty_envelope"))?;
             let draft: EventDraft = serde_json::from_value(draft.clone())
                 .map_err(|_| AppError::storage("started_duty_envelope"))?;
-            draft
-                .prepare_proxy_start(
-                    tx,
-                    pending.account,
-                    pending.route,
-                    pending.model.as_deref(),
-                    pending.credential,
-                )
+            let mode: String = sqlx::raw_sql(PROXY_START_MODE_SQL)
+                .fetch_all(&mut **tx)
                 .await?
+                .pop()
+                .ok_or(sqlx::Error::RowNotFound)?
+                .try_get("mode")?;
+            draft.prepare_proxy_start(
+                &mode,
+                pending.account,
+                pending.route,
+                pending.model.as_deref(),
+                pending.credential,
+            )?
         } else {
             serde_json::from_value(frozen)
                 .map_err(|_| AppError::storage("started_duty_envelope"))?
