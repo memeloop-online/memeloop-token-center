@@ -69,6 +69,29 @@ async fn cutover_old_staging_retires_only_the_original_physical_segment() {
         .await
         .unwrap();
     assert_eq!(archive.get(&locator).await.unwrap(), "old");
+    assert!(archive.delete(&locator).await.is_err());
+    for prefix in [
+        locator.as_str(),
+        &key.canonical_prefix(),
+        "staging/proxy",
+        "staging",
+        "stores/staging",
+        "stores",
+    ] {
+        assert!(archive.delete_prefix(prefix).await.is_err(), "{prefix}");
+    }
+    assert_eq!(archive.get(&locator).await.unwrap(), "old");
+    assert_eq!(
+        archive
+            .inner
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        "new"
+    );
     assert!(
         archive
             .delete_and_verify_archive_staging_object(key, &locator)
