@@ -44,7 +44,7 @@ async fn raw_and_normalized_writers_share_workspace_without_consuming_response_s
         let upload = state.persistence.clone();
         let location = raw_location.clone();
         tokio::spawn(async move {
-            DurableRequestBodies::Archive(archive)
+            DurableRequestBodies::Archive(Arc::new(archive))
                 .put_carrier(&location, &raw, &upload)
                 .await
         })
@@ -102,7 +102,7 @@ async fn raw_and_normalized_writers_share_workspace_without_consuming_response_s
     .unwrap();
     let waiting_location = format!("{}/body.json", waiting_key.canonical_prefix());
     let waiting_memory = Arc::new(ProxyMemoryBudget::new(1024 * 1024));
-    let waiting_store = DurableRequestBodies::Archive(state.archive.clone());
+    let waiting_store = DurableRequestBodies::Archive(Arc::new(state.archive.clone()));
     let waiting_source = BodyCarrier::capture(
         stream::iter([Ok::<_, std::io::Error>(waiting_bytes.clone())]),
         CarrierCapture::new(waiting_memory.clone(), None, waiting_key),
