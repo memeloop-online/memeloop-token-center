@@ -1286,20 +1286,21 @@ fn cosign_diagnostics(bytes: &[u8]) -> Vec<(&'static str, &'static str, Option<i
             .get("stderr_class")
             .and_then(serde_json::Value::as_str)
         {
-            Some("storage_full") => "storage_full",
-            Some("permission_denied") => "permission_denied",
-            Some("tls_authority") => "tls_authority",
-            Some("dns") => "dns",
-            Some("deadline") => "deadline",
-            Some("connection_refused") => "connection_refused",
-            Some("network_unreachable") => "network_unreachable",
-            Some("no_matching_signatures") => "no_matching_signatures",
             Some("unclassified") => "unclassified",
             Some("timeout") => "timeout",
             Some("process_io") => "process_io",
             Some("version_rejected") => "version_rejected",
             Some("workspace_io") => "workspace_io",
-            _ => continue,
+            Some(label) => {
+                let Some(class) = crate::cosign_diagnostics::PATTERNS
+                    .iter()
+                    .find_map(|&(_, class)| (class == label).then_some(class))
+                else {
+                    continue;
+                };
+                class
+            }
+            None => continue,
         };
         let exit_code = value
             .get("exit_code")
@@ -1910,12 +1911,14 @@ mod tests {
 {"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"verify","stderr_class":"tls_authority","exit_code":1,"message":"secret/path"}
 {"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"secret","stderr_class":"tls_authority"}
 {"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"verify","stderr_class":"secret/path"}
+{"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"verify","stderr_class":"manifest_unknown","exit_code":1}
 {"mtc_plugin_install":1,"stage":"install","category":"signature","cosign_operation":"version","stderr_class":"process_io","exit_code":999999}
 "#;
         assert_eq!(
             super::cosign_diagnostics(bytes),
             vec![
                 ("verify", "tls_authority", Some(1)),
+                ("verify", "manifest_unknown", Some(1)),
                 ("version", "process_io", None)
             ]
         );

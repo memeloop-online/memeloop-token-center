@@ -5,6 +5,11 @@ pub mod archive_staging;
 mod codex_clients;
 pub mod config;
 pub mod conversation;
+#[cfg(any(
+    feature = "plugin-distribution",
+    feature = "experimental-plugin-revisions"
+))]
+mod cosign_diagnostics;
 pub mod crypto;
 mod cursor_native;
 pub mod db;

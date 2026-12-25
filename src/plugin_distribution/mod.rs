@@ -539,23 +539,10 @@ async fn run_cosign_process(
 }
 
 fn cosign_stderr_class(bytes: &[u8]) -> &'static str {
-    for (pattern, reason) in [
-        ("no space left on device", "storage_full"),
-        ("permission denied", "permission_denied"),
-        (
-            "x509: certificate signed by unknown authority",
-            "tls_authority",
-        ),
-        ("no such host", "dns"),
-        ("context deadline exceeded", "deadline"),
-        ("i/o timeout", "deadline"),
-        ("connection refused", "connection_refused"),
-        ("network is unreachable", "network_unreachable"),
-        ("no matching signatures", "no_matching_signatures"),
-    ] {
+    for &(pattern, reason) in crate::cosign_diagnostics::PATTERNS {
         if bytes
             .windows(pattern.len())
-            .any(|window| window == pattern.as_bytes())
+            .any(|window| window.eq_ignore_ascii_case(pattern.as_bytes()))
         {
             return reason;
         }

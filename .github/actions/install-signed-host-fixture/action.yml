@@ -30,9 +30,29 @@ runs:
         fi
         proxy=()
         if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
-          proxy=(--egress-proxy "http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}")
+          dependencies="http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}"
+          proxy=(--egress-proxy "$dependencies")
           # The pinned installer gives cosign a private HOME and XDG_CACHE_HOME.
           installer=("${MTC_FIXTURE_BIN:?}")
+          # A pull-through cache can serve the subject but return an empty
+          # referrers index. Fetch the OCI fallback tag and linked manifests
+          # before retrying. These reads never authorize an installation.
+          manifest() {
+            HTTPS_PROXY="$dependencies" NO_PROXY='' no_proxy='' timeout 15 \
+              "${MTC_FIXTURE_BIN%/*}/crane" manifest "$install_source$1"
+          }
+          warm_referrers() {
+            local bundles digest
+            manifest "@$FIXTURE_DIGEST" >/dev/null || return 1
+            bundles=$(manifest ":${FIXTURE_DIGEST/:/-}" | jq -er '
+              limit(4; .manifests[] |
+                select(.artifactType == "application/vnd.dev.sigstore.bundle.v0.3+json") |
+                .digest | strings | select(test("^sha256:[0-9a-f]{64}$")))') || return 2
+            while IFS= read -r digest; do
+              manifest "@$digest" | jq -e --arg subject "$FIXTURE_DIGEST" \
+                '.subject.digest == $subject' >/dev/null || return 3
+            done <<< "$bundles"
+          }
         else
           installer=(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges
             --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
@@ -55,12 +75,25 @@ runs:
           if [[ "$status" -eq 0 ]]; then
             exit 0
           fi
-          if [[ "$attempt" -eq 2 ]] ||
-             ! jq -e -Rs 'split("\n") | any(.[]; fromjson? |
-               .mtc_plugin_install == 1 and .stage == "install" and
-               (.category == "registry" or (.category == "signature" and
-                .cosign_operation == "verify" and (.exit_code == 1 or .exit_code == 10) and
-                .stderr_class == "unclassified")))' "$log" >/dev/null; then
+          if [[ "$attempt" -eq 2 ]]; then
+            exit "$status"
+          fi
+          retry=$(jq -erRs 'split("\n") | first(.[] | fromjson? |
+            select(.mtc_plugin_install == 1 and .stage == "install") |
+            if .category == "registry" then "registry"
+            elif .category == "signature" and .cosign_operation == "verify" and
+              (.exit_code == 1 or .exit_code == 10) and .stderr_class == "unclassified"
+            then "verify" else empty end)' "$log") || exit "$status"
+          if [[ "$retry" == verify && "$install_source" != "$FIXTURE_SOURCE" ]]; then
+            warm_status=0
+            warm_referrers 2>/dev/null || warm_status=$?
+            case "$warm_status" in
+              0) echo 'Mirror signature manifests loaded; verification pending' ;;
+              1) echo '::warning::Mirror subject unavailable' ;;
+              2) echo '::warning::Mirror OCI signature index unavailable or empty' ;;
+              *) echo '::warning::Mirror signature manifest unavailable or subject mismatch' ;;
+            esac
+          elif [[ "$retry" != registry && "$retry" != verify ]]; then
             exit "$status"
           fi
           echo "::warning::Retrying signed fixture installation once in ${attempt}s with the same digest and signature verification"
