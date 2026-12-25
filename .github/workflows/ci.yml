@@ -80,7 +80,9 @@ jobs:
            (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User' &&
             github.triggering_actor == github.actor)) &&
-          'k3s-staging-runner' || 'ubuntu-latest' }}
+          ((vars.MTC_ARC_LIGHT == 'enabled' ||
+            (vars.MTC_ARC_LIGHT == 'probe' && github.event_name == 'workflow_dispatch')) &&
+            'mtc-staging-light' || 'k3s-staging-runner') || 'ubuntu-latest' }}
     outputs:
       isolated: ${{ job.status == 'success' && runner.environment == 'self-hosted' && 'true' || 'false' }}
       rust: ${{ steps.scope.outputs.rust }}
@@ -193,7 +195,7 @@ jobs:
   repository-security:
     needs: changes
     if: ${{ !cancelled() }}
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && (vars.MTC_ARC_LIGHT == 'enabled' && 'mtc-staging-light' || 'k3s-staging-runner') || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - id: source-download
@@ -391,7 +393,8 @@ jobs:
   web-e2e:
     needs: [changes, memory-binary]
     if: needs.changes.outputs.web == 'true'
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    # Without a release gateway this job builds Rust locally.
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && (vars.MTC_ARC_LIGHT == 'enabled' && needs.memory-binary.outputs.memory == 'true' && 'mtc-staging-light' || 'k3s-staging-runner') || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: "2"
@@ -465,7 +468,7 @@ jobs:
   web-browser:
     needs: changes
     if: needs.changes.outputs.browser_contracts == 'true'
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && (vars.MTC_ARC_LIGHT == 'enabled' && 'mtc-staging-light' || 'k3s-staging-runner') || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       BROWSER_EVIDENCE_ARTIFACT: browser-contracts-${{ github.sha }}
@@ -1283,7 +1286,7 @@ jobs:
     needs: changes
     # Run even on scope detection failure, falling back to the hosted pool.
     if: ${{ !cancelled() }}
-    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-latest' }}
+    runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && (vars.MTC_ARC_LIGHT == 'enabled' && 'mtc-staging-light' || 'k3s-staging-runner') || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Verify runner isolation and allocate a job-local directory

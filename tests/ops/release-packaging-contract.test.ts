@@ -44,8 +44,20 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   const downstreamChecks = ['api-contract', 'archive-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) {
-    const selector = jobs['api-contract']!['runs-on']!;
-    assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
+    const hosted = key === 'archive-contract' ? 'ubuntu-24.04' : 'ubuntu-latest';
+    const route = (mode: string, memory = 'true', isolated = 'true', trigger = 'author') =>
+      runInNewContext(jobs[key]!['runs-on']!.slice(3, -2).replace('needs.memory-binary', 'needs.binary'), {
+        vars: { MTC_ARC_LIGHT: mode },
+        needs: { changes: { outputs: { isolated } }, binary: { outputs: { memory } } },
+        github: { actor: 'author', triggering_actor: trigger },
+      });
+    const light = ['api-contract', 'repository-security', 'web-browser', 'web-e2e'].includes(key);
+    assert.equal(route(''), 'k3s-staging-runner');
+    assert.equal(route('probe'), 'k3s-staging-runner');
+    assert.equal(route('enabled'), light ? 'mtc-staging-light' : 'k3s-staging-runner');
+    assert.equal(route('enabled', 'false'), light && key !== 'web-e2e' ? 'mtc-staging-light' : 'k3s-staging-runner');
+    assert.equal(route('enabled', 'true', 'false'), hosted);
+    assert.equal(route('enabled', 'true', 'true', 'other'), hosted);
   }
   const isolated = (environment: string, status: string) => runInNewContext(
     jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
@@ -54,6 +66,7 @@ test('only trusted checks use the isolated runner and cancellation skips browser
   assert.equal(isolated('github-hosted', 'success'), 'false');
   assert.equal(isolated('self-hosted', 'failure'), 'false');
   const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs['api-contract']!['runs-on']!.slice(3, -2), {
+    vars: {},
     needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
   });
   assert.equal(downstream('true'), 'k3s-staging-runner');
@@ -71,13 +84,19 @@ test('only trusted checks use the isolated runner and cancellation skips browser
     }
   }
   const repo = 'memeloop-online/memeloop-token-center';
-  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
-    runInNewContext(selector.slice(3, -2), { github: {
+  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author', mode = '') =>
+    runInNewContext(selector.slice(3, -2), { vars: { MTC_ARC_LIGHT: mode }, github: {
       event_name: event, ref, repository, actor: 'author', triggering_actor: trigger,
       event: { sender: { type: sender }, pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
     } });
   const master = 'refs/heads/master';
   const pr = 'refs/pull/1/merge';
+  const lane = (event: string, ref: string, mode: string, head = repo) =>
+    runner(event, ref, head, 'User', repo, 'User', 'author', mode);
+  assert.equal(lane('workflow_dispatch', master, 'probe'), 'mtc-staging-light');
+  assert.equal(lane('push', master, 'probe'), 'k3s-staging-runner');
+  assert.equal(lane('pull_request', pr, 'enabled'), 'mtc-staging-light');
+  assert.equal(lane('pull_request', pr, 'enabled', 'external/fork'), 'ubuntu-latest');
   assert.equal(runner('push', master), 'k3s-staging-runner');
   assert.equal(runner('workflow_dispatch', master), 'k3s-staging-runner');
   assert.equal(runner('pull_request', pr), 'k3s-staging-runner');
