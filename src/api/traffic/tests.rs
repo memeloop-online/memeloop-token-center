@@ -226,17 +226,19 @@ async fn occupied_budget_still_prepares_and_normalizes_the_component_protocol() 
     };
     let memory = state.proxy_memory_budget.reservation();
     let owner = Arc::downgrade(&memory);
+    let request = Arc::new(json!({"model":"example-rewritten", "messages":[]}));
     let prepared = prepare_component_provider(
         &state,
         "example-oauth-http",
         context.clone(),
         json!({"base_url":"https://example.com"}),
-        json!({"model":"example-rewritten", "messages":[]}),
+        Arc::clone(&request),
         memory,
     )
     .await
     .unwrap();
     assert!(owner.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&request), 1);
     assert_eq!(prepared.method, reqwest::Method::POST);
     assert_eq!(prepared.path, "/vendor/infer");
     assert_eq!(prepared.headers["x-plugin-shape"], "buffered-v1");

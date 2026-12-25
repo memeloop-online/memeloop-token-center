@@ -562,16 +562,14 @@ pub(super) async fn load_proxy_route(
             &planned.route.driver,
             context.clone(),
             planned.route.config.clone(),
-            Arc::unwrap_or_clone(planned.forwarded_json),
+            planned.forwarded_json,
             _temporary_memory
                 .as_ref()
                 .expect("component workspace reserved independently")
                 .clone(),
         )
         .await?;
-        // The component owns the forwarded tree until its blocking call ends.
-        // Only its prepared body is dispatched by execute_component_primary;
-        // serializing the input again would retain an unused full body copy.
+        // Only the prepared body is dispatched by execute_component_primary.
         (Some((prepared, context)), Vec::new())
     } else {
         let mut forwarded_body = Vec::with_capacity(encoded_length);
