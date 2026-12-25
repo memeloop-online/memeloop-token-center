@@ -102,17 +102,22 @@ fn gateway_checkpoint(item: &Value) -> bool {
 
 /// The previous turn is fully represented only when the first input is
 /// the gateway checkpoint for that exact response.
-pub(in crate::api) fn detach_checkpoint_parent(request: &mut Value) {
+fn matches_checkpoint_parent(request: &Value) -> bool {
     let Some(previous) = request["previous_response_id"]
         .as_str()
         .filter(|s| !s.is_empty())
     else {
-        return;
+        return false;
     };
     let first = &request["input"][0];
-    if first["type"] == "compaction"
+    first["type"] == "compaction"
         && first["id"].as_str().and_then(|s| s.strip_prefix("cmp_")) == Some(previous)
         && gateway_checkpoint(first)
+}
+
+pub(in crate::api) fn detach_checkpoint_parent(request: &mut Value) {
+    if matches_checkpoint_parent(request)
+        && matches!(checkpoint_message(&request["input"][0]), Ok(Some(_)))
         && let Some(object) = request.as_object_mut()
     {
         object.remove("previous_response_id");
@@ -184,15 +189,20 @@ pub(in crate::api) fn restore_checkpoints(
     request: &mut std::sync::Arc<Value>,
 ) -> Result<(), AppError> {
     let request = std::sync::Arc::make_mut(request);
-    detach_checkpoint_parent(request);
+    let matches_parent = matches_checkpoint_parent(request);
+    let mut detach = false;
     if let Some(items) = request["input"].as_array_mut() {
-        for item in items {
+        for (i, item) in items.iter_mut().enumerate() {
             if item["type"] == "compaction"
                 && let Some(message) = checkpoint_message(item)?
             {
                 *item = message;
+                detach |= i == 0 && matches_parent;
             }
         }
+    }
+    if detach && let Some(object) = request.as_object_mut() {
+        object.remove("previous_response_id");
     }
     Ok(())
 }

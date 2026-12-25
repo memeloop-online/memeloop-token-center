@@ -1232,6 +1232,21 @@ mod compact_bridge_tests {
     }
 
     #[test]
+    fn unreadable_checkpoint_keeps_its_parent_for_http_and_websocket() {
+        let mut checkpoint = crate::api::kimi_transport::responses::compaction_item(
+            "cmp_resp_test",
+            "continue the task",
+        );
+        checkpoint["summary"] = json!([{"type":"future_part"}]);
+        let original = json!({"previous_response_id":"resp_test","input":[checkpoint]});
+        let mut request = Arc::new(original.clone());
+        crate::api::new_api_transport::detach_checkpoint_parent(Arc::make_mut(&mut request));
+        assert_eq!(*request, original);
+        crate::api::new_api_transport::restore_checkpoints(&mut request).unwrap();
+        assert_eq!(*request, original);
+    }
+
+    #[test]
     fn summary_bridge_restores_tool_history_and_can_compact_again() {
         let route = route("http-json", json!({}));
         let checkpoint = crate::api::kimi_transport::responses::compaction_item(
