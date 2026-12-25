@@ -623,13 +623,18 @@ impl Database {
         Ok(())
     }
 
+    // Page on the partial index alone. Already projected keys must advance
+    // the cursor, but need no settlement payload or owner lookup.
     pub(in crate::db) const UNKNOWN_RECOVERY_PAGE: &str =
-            "SELECT p.request_id, p.tenant_id, p.key_id, p.reservation_id,
-                    CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
-                         THEN 1 ELSE 0 END AS BIGINT) AS missing
-             FROM pending_proxy_settlements p
-             WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL
-               AND p.request_id > $1 AND p.request_id <= $2 ORDER BY p.request_id LIMIT 32";
+        "SELECT page.request_id, p.tenant_id, p.key_id, p.reservation_id,
+                CAST(CASE WHEN p.request_id IS NULL THEN 0 ELSE 1 END AS BIGINT) AS missing
+         FROM (SELECT request_id FROM pending_proxy_settlements
+               WHERE state = 'pending' AND unknown_reason IS NOT NULL
+                 AND request_id > $1 AND request_id <= $2 ORDER BY request_id LIMIT 32) page
+         LEFT JOIN terminal_projection_outbox t ON t.request_id = page.request_id
+         LEFT JOIN pending_proxy_settlements p
+           ON p.request_id = CASE WHEN t.request_id IS NULL THEN page.request_id END
+         ORDER BY page.request_id";
 
     pub(crate) async fn recover_unknown_terminal_stats_writes(
         &self,

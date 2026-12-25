@@ -90,6 +90,18 @@ async fn recovery_pages_contract(database: &Database) {
             .unwrap(),
         None
     );
+    // Already queued rows still advance the cursor without loading owner fields.
+    let projected: (String, Option<String>, Option<String>, Option<String>, i64) =
+        sqlx::query_as(Database::UNKNOWN_RECOVERY_PAGE)
+            .bind("00000000-0000-0000-0000-000000000063")
+            .bind(first.request_id.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        projected,
+        (first.request_id.to_string(), None, None, None, 0)
+    );
     let owner = Uuid::now_v7();
     assert_eq!(
         database
