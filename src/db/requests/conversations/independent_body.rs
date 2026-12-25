@@ -98,7 +98,20 @@ pub(super) async fn try_lock_membership(
     {
         return Ok(false);
     }
-    let Some(session) = session else {
+    if let Some(session) = session {
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))",
+        )
+        .bind(format!("{key}:{session}"))
+        .bind(EXPLICIT_SESSION_LOCK_SEED)
+        .fetch_one(&mut **tx)
+        .await?
+        {
+            return Err(ConversationContentError::WriterBusy(
+                "explicit_session_busy",
+            ));
+        }
+    } else {
         // Only a new isolated observation can enter the shared cohort. Any
         // named/referenced shape, or an existing body, needs the exclusive
         // replacement path. The key lock makes the subsequent candidate scan
@@ -111,20 +124,15 @@ pub(super) async fn try_lock_membership(
         {
             return Ok(false);
         }
-        return Ok(true);
-    };
-    if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
-        .bind(format!("{key}:{session}"))
-        .bind(EXPLICIT_SESSION_LOCK_SEED)
-        .fetch_one(&mut **tx)
-        .await?
-    {
-        return Err(ConversationContentError::WriterBusy(
-            "explicit_session_busy",
-        ));
     }
+    // Identity publication inserts the turn but never attaches the response.
+    // Only a body writer (including an unnamed one) can resolve its waiters.
     let response = row.try_get::<Option<String>, _>("upstream_response_id")?;
-    let response = response.as_deref().map(validated_response_id).transpose()?;
+    let response = response
+        .as_deref()
+        .map(validated_response_id)
+        .transpose()?
+        .filter(|_| body_owner.is_some());
     // Use the same scoped, ordered reference locks as reconciliation, also
     // for body rewrites that skip candidate selection. Never queue behind a
     // different session while holding the shared statistics gate.
@@ -146,8 +154,8 @@ pub(super) async fn try_lock_membership(
             ));
         }
     }
-    // No new unresolved reference is admitted under the shared gate. A
-    // waiting child requires a fresh exclusive transaction for cluster merge.
+    // Under the reference lock a waiting child forces an exclusive restart
+    // before the referenced turn or response becomes visible.
     if (hints.turn_id.is_some() || response.is_some())
         && sqlx::query("SELECT 1 FROM conversation_unresolved_explicit_parents WHERE tenant_id=$1 AND principal_id=$2 AND key_id=$3 AND parent_reference IN ($4,$5) LIMIT 1")
             .bind(&tenant).bind(&principal).bind(&key).bind(hints.turn_id.as_deref()).bind(response)

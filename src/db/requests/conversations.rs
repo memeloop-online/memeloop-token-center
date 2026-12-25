@@ -2432,8 +2432,7 @@ impl Database {
             delta
         };
         if independent {
-            // No unresolved child can appear while we hold the shared stats
-            // gate: inserting parent references requires the exclusive gate.
+            // The scoped reference lock fences new children until commit.
             if let Some(response) = upstream_response_id.as_deref() {
                 set_observation_response(&mut transaction, request_id, response.trim()).await?;
             }
@@ -3095,10 +3094,25 @@ impl Database {
                 .as_ref()
                 .is_some_and(|selection| selection.direct_parent)
         });
-        if independent && unresolved_parent_reference.is_some() {
-            // Only an exclusive transaction may create a reconciliation duty.
-            // This also fences shared writers from racing a late parent.
-            return Err(ConversationContentError::RequiresRebuild);
+        if independent && let Some(parent) = unresolved_parent_reference {
+            // A new declared identity without a turn or body cannot resolve a
+            // child or merge clusters. try_lock_membership locked this parent
+            // before candidate selection and fenced the single unlinked fact.
+            // A late publisher rechecks the duty under the same reference lock.
+            let isolated_identity = leaf.is_none()
+                && snapshot.is_none()
+                && !enriching_identity
+                && selected.is_none()
+                && hints.turn_id.is_none()
+                && hints
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && !parent.trim().is_empty()
+                && upstream_response_id.map(str::trim) != Some(parent);
+            if !isolated_identity {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
         }
         let cluster_id = if let Some(existing) = &existing_identity {
             parse_uuid(existing.try_get("cluster_id")?)?

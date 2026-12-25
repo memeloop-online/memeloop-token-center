@@ -4311,6 +4311,133 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
 }
 
 #[tokio::test]
+async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_response() {
+    let isolated = postgres_database(Some("identity reference locks require PostgreSQL"))
+        .await
+        .unwrap();
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let request = fixture.request_id.to_string();
+    let hints = ConversationHints {
+        session_id: Some("middle".into()),
+        parent_turn_id: Some("earlier-response".into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='middle-response' WHERE request_id=$2")
+        .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
+        .execute(&db.pool).await.unwrap();
+    // A newer child is already waiting for this response. Publishing only
+    // the middle identity must neither merge it nor require exclusive access.
+    let child = Uuid::now_v7();
+    let mut seed = db.pool.begin().await.unwrap();
+    lock_request_stats_rebuild_in_transaction(&mut seed)
+        .await
+        .unwrap();
+    db.record_conversation_observation_in_transaction(
+        &mut seed,
+        ConversationObservationInput {
+            key: &fixture.key,
+            request_id: child,
+            request_json: &serde_json::json!({}),
+            hints: &ConversationHints {
+                session_id: Some("newer".into()),
+                parent_turn_id: Some("middle-response".into()),
+                ..Default::default()
+            },
+            client_name: None,
+            upstream_response_id: None,
+            observed_at: 1,
+            attach_request_record: false,
+            content_stored: true,
+        },
+    )
+    .await
+    .unwrap();
+    seed.commit().await.unwrap();
+    let owner = fixture.claim().await;
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    let mut body = db.pool.begin().await.unwrap();
+    assert!(
+        !independent_body::try_lock(&mut body, fixture.request_id, owner)
+            .await
+            .unwrap(),
+        "a body that resolves the waiting child still requires an exclusive restart"
+    );
+    body.rollback().await.unwrap();
+    let mut identity = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut identity)
+        .await
+        .unwrap();
+    assert!(
+        independent_body::try_lock_membership(&mut identity, fixture.request_id, None)
+            .await
+            .unwrap()
+    );
+    let reference = format!(
+        "{}:{}:{}:earlier-response",
+        fixture.key.tenant_id, fixture.key.principal_id, fixture.key.key_id
+    );
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
+            .bind(reference)
+            .bind(CONVERSATION_REFERENCE_LOCK_SEED)
+            .fetch_one(&mut *online)
+            .await
+            .unwrap();
+    assert!(
+        !acquired,
+        "the parent cannot race the missing-parent lookup"
+    );
+    identity.rollback().await.unwrap();
+    db.update_declared_conversation_identity_pages(None, None, 32)
+        .await
+        .unwrap();
+    let mapped: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_observations o
+         JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+         JOIN request_stats_facts f ON f.request_id=o.request_id AND f.session_id=o.cluster_id
+         JOIN terminal_projection_outbox t ON t.request_id=f.request_id AND t.session_id=f.session_id
+         JOIN conversation_projection_outbox p ON p.request_id=f.request_id
+         WHERE o.request_id=$1 AND u.parent_reference='earlier-response'
+           AND o.upstream_response_id IS NULL AND o.leaf_node_hash IS NULL AND p.projected_at IS NULL"
+    ).bind(&request).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(mapped, 1);
+    db.update_claimed_conversation_identity(owner, fixture.request_id)
+        .await
+        .unwrap();
+    for table in [
+        "session_usage_totals",
+        "session_usage_hourly",
+        "session_usage_daily",
+    ] {
+        let totals: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT s.requests,s.cost_micros=f.cost_micros FROM {table} s JOIN request_stats_facts f
+             ON f.key_id=s.key_id AND f.session_id=s.session_id WHERE f.request_id=$1"
+        )))
+        .bind(&request)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(totals, [(1, true)], "{table}");
+    }
+    online.rollback().await.unwrap();
+    db.attach_conversation_upstream_response(fixture.request_id, "middle-response")
+        .await
+        .unwrap();
+    let resolved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_observations c JOIN conversation_observations p
+         ON p.cluster_id=c.cluster_id WHERE c.request_id=$1 AND p.request_id=$2
+           AND NOT EXISTS (SELECT 1 FROM conversation_unresolved_explicit_parents u WHERE u.child_observation_id=c.id)"
+    ).bind(child.to_string()).bind(&request).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(resolved, 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn postgres_independent_body_completes_alongside_online_writers() {
     independent_body_with_references(false).await;
     independent_body_with_references(true).await;
