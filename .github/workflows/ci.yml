@@ -19,6 +19,19 @@ env:
   SIGNED_HOST_CRANE_URL: https://github.com/google/go-containerregistry/releases/download/v0.21.9/go-containerregistry_Linux_x86_64.tar.gz
   SIGNED_HOST_CRANE_SHA256: 5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e
   # Product builds do not run the vendored OCI client's own tests or render the docs site.
+  INSTALL_WEB: |
+    # A successful npm install can still omit optional native bindings.
+    load_bindings() {
+      node --input-type=module <<'NODE'
+    import 'rolldown';
+    import 'lightningcss';
+    NODE
+    }
+    npm ci --include=optional --prefer-offline --no-audit
+    if ! load_bindings; then
+      npm ci --include=optional --prefer-offline --no-audit --fetch-retries=0
+      load_bindings
+    fi
   CI_SOURCE_PATHS: |
     /*
     !/vendor/oci-client/tests/fixtures/blob.tar.gz
@@ -433,7 +446,7 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: ./.github/actions/rust-cache
         if: needs.memory-binary.outputs.memory != 'true'
-      - run: bash ../.github/actions/install-web.sh
+      - run: ${{ env.INSTALL_WEB }}
       - run: npm run build
       - run: npm run typecheck:e2e
       - uses: ./.github/actions/local-debian-tools
@@ -498,7 +511,7 @@ jobs:
           node-version: 24.18.0
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: bash ../.github/actions/install-web.sh
+      - run: ${{ env.INSTALL_WEB }}
       - uses: ./.github/actions/local-debian-tools
         if: runner.environment == 'self-hosted'
         with:
