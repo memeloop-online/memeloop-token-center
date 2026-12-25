@@ -222,7 +222,7 @@ pub(super) async fn write_metered_request_fact_in_transaction(
         direction,
     )
     .await?;
-    update_metered_request_analysis_in_transaction(
+    let audio = update_metered_request_analysis_in_transaction(
         transaction,
         request_id,
         "usage_analysis_daily",
@@ -231,6 +231,11 @@ pub(super) async fn write_metered_request_fact_in_transaction(
         direction,
     )
     .await?;
+    // The daily upsert preserves audio-transcription in its conflict key.
+    // Use the actual fact (including during reversal), not the incoming receipt.
+    if !audio {
+        return Ok(());
+    }
     for (table, bucket_column, divisor) in [
         (
             "generation_usage_dimensions_hourly",
@@ -274,7 +279,7 @@ async fn update_metered_request_analysis_in_transaction(
     bucket_column: &str,
     divisor: i64,
     direction: i64,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let statement = format!(
         r#"INSERT INTO {table} (
                tenant_id, key_id, {bucket_column}, source_kind, model, protocol, status_class,
@@ -335,12 +340,13 @@ async fn update_metered_request_analysis_in_transaction(
                duration_bucket_9 = {table}.duration_bucket_9 + excluded.duration_bucket_9,
                duration_bucket_10 = {table}.duration_bucket_10 + excluded.duration_bucket_10,
                duration_bucket_11 = {table}.duration_bucket_11 + excluded.duration_bucket_11,
-               cost_micros = {table}.cost_micros + excluded.cost_micros"#,
+               cost_micros = {table}.cost_micros + excluded.cost_micros
+           RETURNING protocol"#,
     );
-    sqlx::query(sqlx::AssertSqlSafe(statement))
+    let protocol: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
         .bind(request_id)
         .bind(direction)
-        .execute(&mut **transaction)
+        .fetch_optional(&mut **transaction)
         .await?;
-    Ok(())
+    Ok(protocol.as_deref() == Some("audio-transcription"))
 }
