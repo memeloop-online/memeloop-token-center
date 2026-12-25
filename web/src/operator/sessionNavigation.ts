@@ -25,7 +25,7 @@ export function restoreRequestSessionOrigin(origin: SessionRequestOrigin) {
       ? document.querySelector<HTMLElement>('.request-diagnostic-session')
       : [...document.querySelectorAll<HTMLElement>('tr[data-request-id]')]
         .find(row => row.dataset.requestId === origin.requestId)
-        ?.querySelector<HTMLElement>('.request-session-cell button') ?? null;
+        ?.querySelector<HTMLElement>('.request-session-cell .table-link') ?? null;
     if (target) {
       window.scrollTo(0, origin.scrollY);
       target.focus({ preventScroll: true });

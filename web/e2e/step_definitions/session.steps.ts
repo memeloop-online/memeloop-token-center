@@ -539,7 +539,7 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
   await openAppRoute(page, 'portal', 'requests');
   const [response] = await Promise.all([
     page.waitForResponse(r => new URL(r.url()).pathname.startsWith(`${path}/requests/`) && r.url().endsWith('/semantic-view')),
-    page.locator(`tr[data-request-id="${target}"] .request-session-cell button`).click(),
+    page.locator(`tr[data-request-id="${target}"] .request-session-cell .table-link`).click(),
   ]);
   assert.equal(new URL(response.url()).pathname, `${path}/requests/${target}/semantic-view`);
   assert.equal(response.status(), 200);
