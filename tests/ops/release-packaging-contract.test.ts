@@ -197,6 +197,19 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.equal(occurrences(install, '--cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com'), 1);
   assert.equal(job.env!.MTC_GHCR_MIRROR, '${{ vars.MTC_GHCR_MIRROR }}');
   assert.ok(install.includes('install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"'));
+  assert.ok(install.includes('HTTPS_PROXY="$dependencies"'));
+  assert.ok(install.includes('proxy=(--egress-proxy "$dependencies")'));
+  assert.ok(install.includes('"${MTC_FIXTURE_BIN%/*}/crane" manifest "$install_source$1"'));
+  const warm = install.indexOf('warm_referrers 2>/dev/null');
+  const invoke = install.indexOf('"${install[@]}"');
+  assert.ok(invoke > 0 && warm > invoke);
+  assert.match(install.slice(invoke, warm), /attempt" -eq 2[\s\S]*exit "\$status"[\s\S]*\.stderr_class == "unclassified"[\s\S]*"\$retry" == verify && "\$install_source" != "\$FIXTURE_SOURCE"/);
+  for (const step of ['manifest "@$FIXTURE_DIGEST"', 'manifest ":${FIXTURE_DIGEST/:/-}"',
+    'application/vnd.dev.sigstore.bundle.v0.3+json', 'manifest "@$digest"', '.subject.digest == $subject']) {
+    assert.ok(install.slice(0, invoke).includes(step), step);
+  }
+  assert.equal(occurrences(install, 'exit 0'), 1);
+  assert.ok(install.includes('if [[ "$status" -eq 0 ]]; then\n            exit 0'));
   assert.ok(install.includes('"$install_source@$FIXTURE_DIGEST"'));
   assert.equal(occurrences(install, '--allowed-source "$install_source"'), 1);
 });
