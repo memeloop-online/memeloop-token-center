@@ -51,11 +51,20 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
           by_model: empty ? [] : [bucket('Historical model', filtered ? 7 : 123456)], errors: [],
         } });
       }
-      if (url.pathname.endsWith('/requests')) return route.fulfill({ json: empty ? [] : [{
-        request_id: 'historical-request', created_at: Date.parse('2026-10-09T01:00:00Z'), completed_at: Date.parse('2026-10-09T01:00:01Z'),
-        model: 'Historical model', protocol: 'openai', upstream_account_id: upstreamId, route_id: routeId,
-        status_code: 200, duration_ms: 1000, input_tokens: 10, output_tokens: 2, cost: '0', currency: 'USD', error_code: null, archive_state: 'complete', usage_basis: 'provider_reported',
-      }] });
+      if (url.pathname.endsWith('/requests')) {
+        const row = {
+          request_id: 'historical-request', created_at: Date.parse('2026-10-09T01:00:00Z'), completed_at: Date.parse('2026-10-09T01:00:01Z'),
+          model: 'Historical model', protocol: 'openai', upstream_account_id: upstreamId, route_id: routeId,
+          status_code: 200, duration_ms: 1000, input_tokens: 10, output_tokens: 2, cost: '0', currency: 'USD', error_code: null, archive_state: 'complete', usage_basis: 'provider_reported',
+        };
+        const rows = [row];
+        if (filtered && !url.searchParams.has('upstream_account_id')) {
+          rows.push({ ...row, request_id: 'other', created_at: row.created_at - 60000,
+            upstream_account_id: '019f0000-0000-7000-8000-000000000053', route_id: '019f0000-0000-7000-8000-000000000032' });
+          rows.push({ ...row, request_id: 'older', created_at: row.created_at - 120000 });
+        }
+        return route.fulfill({ json: empty ? [] : rows });
+      }
       return route.fulfill({ json: [] });
     });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/self-request-refresh.html`);
@@ -123,18 +132,27 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
     assert.equal(reads.at(-1)?.searchParams.get('model'), 'Historical model');
     assert.match(await page.locator('.self-request-summary').innerText(), /0%/);
     await page.screenshot({ path: `${artifacts}/filtered-single-day.png`, fullPage: true });
+    for (const [label, width] of [['Upstream account', 390], ['Relay model', 1440]] as const) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.getByRole('button', { name: new RegExp(`^${label} `) }).click();
+      const popup = page.getByRole('dialog', { name: label, exact: true });
+      await popup.getByRole('combobox').fill('Historical model');
+      const candidates = popup.getByRole('option');
+      const names = await candidates.allTextContents();
+      assert.equal(names.length, 2, 'each distinct assignment appears once');
+      assert.equal(new Set(names).size, 2);
+      assert.doesNotMatch(names.join(' '), /019f0000/);
+      await candidates.filter({ hasText: /9:00:00/ }).click();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
+    }
     await page.getByRole('button', { name: 'Advanced filters', exact: true }).click();
     const advanced = page.locator('.self-request-advanced');
-    const ids = async (label: string) => {
-      const input = advanced.getByLabel(label, { exact: true });
-      await input.waitFor({ state: 'visible' });
-      assert.ok(await input.isEditable());
-      return input.evaluate((element: HTMLInputElement) => Array.from(element.list!.options, option => option.value));
-    };
-    assert.deepEqual(await ids('Upstream ID'), [upstreamId]);
-    assert.deepEqual(await ids('Relay model ID'), [routeId]);
-    await advanced.getByLabel('Upstream ID', { exact: true }).fill(upstreamId);
-    await advanced.getByLabel('Relay model ID', { exact: true }).fill(routeId);
+    const upstream = advanced.getByLabel('Upstream ID', { exact: true });
+    assert.equal(await upstream.inputValue(), upstreamId);
+    assert.equal(await advanced.getByLabel('Relay model ID', { exact: true }).inputValue(), routeId);
+    await upstream.fill('019f0000-0000-7000-8000-000000000099');
+    await page.getByRole('button', { name: 'Upstream account Other ID specified' }).waitFor();
+    await upstream.fill(upstreamId);
     const scoped = (path: string) => page.waitForResponse(response => {
       const url = new URL(response.url());
       return url.pathname.endsWith(path) && url.searchParams.get('upstream_account_id') === upstreamId
@@ -154,8 +172,9 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
     assert.equal(await page.locator('.self-request-summary [role="slider"]').count(), 0);
     assert.equal(await page.locator('.self-request-breakdown .empty').count(), 2);
     assert.equal(reads.at(-1)?.searchParams.has('model'), false);
-    assert.deepEqual(await ids('Upstream ID'), []);
-    assert.deepEqual(await ids('Relay model ID'), []);
+    assert.equal(await upstream.inputValue(), '');
+    assert.equal(await advanced.getByLabel('Relay model ID', { exact: true }).inputValue(), '');
+    await page.getByText(/No upstreams or relay models are available/).waitFor();
     assert.match(await page.locator('.self-request-summary').innerText(), /Unknown/);
     await page.screenshot({ path: `${artifacts}/empty.png`, fullPage: true });
   } finally { await browser.close(); await server.close(); }

@@ -4,6 +4,7 @@ import { Buckets, RequestTable } from '../components';
 import { Button, Disclosure, Field, Input, LoadingState, Notice, Select } from '../design-system';
 import { formatNumber } from '../format';
 import { useI18n } from '../i18n';
+import { ModelPicker, type ModelPickerOption } from '../ModelPicker';
 import { RequestRefreshControl } from '../operator/traffic/RequestRefreshControl';
 import type { KeyView, ModelCatalogResponse, RequestView, SelfStats } from '../types';
 import { selfErrorMessage } from './errors';
@@ -16,6 +17,41 @@ type FetchMode = 'replace' | 'append' | 'refresh';
 
 function activeRequestFilterCount(value: RequestFilters) {
   return Object.values(value).filter((entry) => entry.trim()).length;
+}
+
+function ObservedRequestPicker({ requests, field, value, onChange }: {
+  requests: RequestView[];
+  field: 'upstream_account_id' | 'route_id';
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  const { locale, t } = useI18n();
+  const label = t(field === 'route_id' ? 'self.observedRoute' : 'self.observedUpstream');
+  const options = useMemo(() => {
+    const latest = new Map<string, RequestView>();
+    for (const request of requests) {
+      const id = request[field];
+      if (!id) continue;
+      const prior = latest.get(id);
+      if (!prior || request.created_at > prior.created_at) latest.set(id, request);
+    }
+    const dates = new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'medium' });
+    const seen = new Map<string, number>();
+    const choices: ModelPickerOption[] = [{ key: '', value: '', label: t('common.all'), provider: '', upstream: '' }];
+    for (const [id, request] of [...latest].sort(([a], [b]) => a.localeCompare(b))) {
+      const name = `${request.model} · ${dates.format(request.created_at)} · ${request.protocol}`;
+      const occurrence = (seen.get(name) ?? 0) + 1;
+      seen.set(name, occurrence);
+      choices.push({ key: id, value: id, label: occurrence === 1 ? name : `${name} #${occurrence}`, provider: '', upstream: '' });
+    }
+    // A manual filter or a selection outside the refreshed list is still active.
+    if (value && !latest.has(value)) {
+      choices.push({ key: value, value, label: t('self.otherObservedId'), provider: '', upstream: '', disabled: true });
+    }
+    return choices;
+  }, [requests, field, locale, t, value]);
+  return <ModelPicker label={label} popupLabel={label} groupBy="none" options={options} value={value} onChange={onChange}
+    searchPlaceholder={t('self.searchObserved')} searchAriaLabel={t('self.searchObserved')} emptyText={t('groups.noMatches')} />;
 }
 
 export function RequestsPage({ credential, credentialView, onError, onOpenRequest, onOpenSession }: {
@@ -45,17 +81,6 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const modelCatalogController = useRef<AbortController | undefined>(undefined);
   const modelCatalogLoaded = useRef(false);
   const modelListId = useId();
-  const upstreamListId = useId();
-  const routeListId = useId();
-  const observed = useMemo(() => {
-    const upstreams = new Set<string>();
-    const routes = new Set<string>();
-    for (const request of requests) {
-      if (request.upstream_account_id) upstreams.add(request.upstream_account_id);
-      if (request.route_id) routes.add(request.route_id);
-    }
-    return { upstreams: [...upstreams], routes: [...routes] };
-  }, [requests]);
 
   async function loadModelNames() {
     if (modelCatalogLoaded.current || modelCatalogController.current) return;
@@ -255,15 +280,17 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
                 </Select>
               </Field>
             </div>
+            <div className="self-request-filter-grid self-request-assignments">
+              <ObservedRequestPicker requests={requests} field="upstream_account_id" value={filters.upstreamAccountId} onChange={upstreamAccountId => patchFilters({ upstreamAccountId })} />
+              <ObservedRequestPicker requests={requests} field="route_id" value={filters.routeId} onChange={routeId => patchFilters({ routeId })} />
+            </div>
+            <p className="muted">{t(requests.some(row => row.upstream_account_id || row.route_id) ? 'self.observedIdHint' : 'self.noObservedIds')}</p>
             <div className="self-request-advanced">
               <Disclosure title={t('self.advancedFilters')}>
-                <p className="muted">{t(observed.upstreams.length || observed.routes.length ? 'self.observedIdHint' : 'self.noObservedIds')}</p>
                 <div className="self-request-filter-grid">
                   <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-                  <Field label={t('traffic.upstreamId')}><Input list={upstreamListId} value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
-                  <datalist id={upstreamListId}>{observed.upstreams.map(id => <option key={id} value={id} />)}</datalist>
-                  <Field label={t('traffic.routeId')}><Input list={routeListId} value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
-                  <datalist id={routeListId}>{observed.routes.map(id => <option key={id} value={id} />)}</datalist>
+                  <Field label={t('traffic.upstreamId')}><Input value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
+                  <Field label={t('traffic.routeId')}><Input value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
                   <Field label={t('traffic.minDuration')}><Input type="number" min={0} value={filters.minDurationMs} onChange={(event) => patchFilters({ minDurationMs: event.target.value })} /></Field>
                   <Field label={t('traffic.maxDuration')}><Input type="number" min={0} value={filters.maxDurationMs} onChange={(event) => patchFilters({ maxDurationMs: event.target.value })} /></Field>
                   <Field label={t('traffic.minCost')}><Input inputMode="decimal" value={filters.minCost} onChange={(event) => patchFilters({ minCost: event.target.value })} /></Field>
