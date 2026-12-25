@@ -20,7 +20,54 @@ fn required_string<'a>(object: &'a Map<String, Value>, field: &str) -> Result<&'
         .ok_or_else(|| invalid("tool identity fields must be non-empty strings"))
 }
 
+// Chat nests the selection under allowed_tools and identities under their
+// tool kind. Validate against the original declarations before flattening.
+fn valid_allowed_tools(choice: &Value, declared: Option<&Value>) -> bool {
+    let Some(allowed) = choice["allowed_tools"].as_object() else {
+        return false;
+    };
+    let (Some(selected), Some(tools)) = (
+        allowed.get("tools").and_then(Value::as_array),
+        declared.and_then(Value::as_array),
+    ) else {
+        return false;
+    };
+    choice.as_object().is_some_and(|fields| fields.len() == 2)
+        && allowed.len() == 2
+        && matches!(
+            allowed.get("mode").and_then(Value::as_str),
+            Some("auto" | "required")
+        )
+        && !selected.is_empty()
+        && selected.iter().all(|entry| {
+            let Some(kind @ ("function" | "custom")) = entry["type"].as_str() else {
+                return false;
+            };
+            let Some(name) = entry[kind]["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+            else {
+                return false;
+            };
+            entry.as_object().is_some_and(|fields| fields.len() == 2)
+                && entry[kind]
+                    .as_object()
+                    .is_some_and(|fields| fields.len() == 1)
+                && tools
+                    .iter()
+                    .any(|tool| tool["type"] == kind && tool[kind]["name"] == name)
+        })
+}
+
 pub(super) fn translate_controls(object: &mut Map<String, Value>) -> Result<(), AppError> {
+    if let Some(choice) = non_null(object, "tool_choice")
+        && choice["type"] == "allowed_tools"
+        && !valid_allowed_tools(choice, object.get("tools"))
+    {
+        return Err(invalid(
+            "tool_choice.allowed_tools requires auto or required mode and a non-empty list of declared tools",
+        ));
+    }
     for field in [
         "functions",
         "function_call",
@@ -80,6 +127,12 @@ pub(super) fn translate_controls(object: &mut Map<String, Value>) -> Result<(), 
     }
     if let Some(value) = non_null(object, "tool_choice") {
         let choice = match value {
+            Value::Object(_) if value["type"] == "allowed_tools" => {
+                return Err(incompatible(
+                    "allowed_tools",
+                    "cannot preserve an allowed-tools choice",
+                ));
+            }
             Value::String(choice) if matches!(choice.as_str(), "auto" | "none" | "required") => {
                 value.clone()
             }
