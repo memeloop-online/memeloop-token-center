@@ -109,22 +109,34 @@ pub(super) async fn source_native_envelope_in_transaction(
     request_id: &str,
     identity: &AnyRow,
 ) -> Result<(crate::request_history::HistoryIdentity, Value), AppError> {
+    optional_native_envelope(transaction, request_id, identity)
+        .await?
+        .ok_or_else(|| sqlx::Error::RowNotFound.into())
+}
+
+async fn optional_native_envelope(
+    transaction: &mut Transaction<'_, Any>,
+    request_id: &str,
+    identity: &AnyRow,
+) -> Result<Option<(crate::request_history::HistoryIdentity, Value)>, AppError> {
     let revision: i64 = identity.try_get("revision")?;
-    let terminal = sqlx::query("SELECT * FROM terminal_projection_outbox WHERE request_id=$1")
-        .bind(request_id)
-        .fetch_optional(&mut **transaction)
-        .await?;
     // The revision owns this typed timestamp. Prune before generic plans take
     // locks on unrelated leaves, without caching a statement per timestamp.
     let created_at: i64 = identity.try_get("created_at")?;
-    let request =
+    let Some(request) =
         sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at={created_at}")))
             .persistent(false)
             .bind(request_id)
             .bind(identity.try_get::<String, _>("tenant_id")?)
             .bind(identity.try_get::<String, _>("key_id")?)
-            .fetch_one(&mut **transaction)
-            .await?;
+            .fetch_optional(&mut **transaction)
+            .await? else {
+        return Ok(None);
+    };
+    let terminal = sqlx::query("SELECT * FROM terminal_projection_outbox WHERE request_id=$1")
+        .bind(request_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
     let mut originals = serde_json::Map::new();
     originals.insert("request".into(), original_row(&request)?);
     let mut terminal_original = terminal
@@ -242,7 +254,7 @@ pub(super) async fn source_native_envelope_in_transaction(
         "archive_identity": {"tenant_id": tenant, "request_id": request_id},
         "payload": payload, "filter_cost_micros": filter_cost_micros, "statistics": statistics, "read_model": read_model, "originals": originals,
     });
-    Ok((history_identity, envelope))
+    Ok(Some((history_identity, envelope)))
 }
 
 pub(super) async fn source_generation_envelope_in_transaction(
@@ -1331,63 +1343,55 @@ impl Database {
                 transaction.commit().await?;
                 continue;
             }
-            let source_sql = match identity.source.as_str() {
-                "native" => {
-                    "SELECT 1 FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4"
-                }
-                "generation" => {
-                    "SELECT 1 FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4"
-                }
-                "archive" => {
-                    "SELECT 1 FROM session_archive_unlinked_requests WHERE archive_request_id=$1 AND tenant_id=$2 AND key_id=$3 AND source_started_at=$4"
-                }
-                _ => return Err(AppError::storage("immutable_history_unknown_source")),
-            };
-            let exists = sqlx::query(sqlx::AssertSqlSafe(source_sql))
-                .bind(&request_id)
-                .bind(identity.tenant_id.to_string())
-                .bind(identity.key_id.to_string())
-                .bind(identity.created_at)
-                .fetch_optional(&mut *transaction)
-                .await?
-                .is_some();
-            if !exists {
-                let envelope = serde_json::json!({"version":1,"source":identity.source,"revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":null,"read_model":null,"statistics":null,"filter_cost_micros":null});
-                insert_envelope_in_transaction(&mut transaction, &identity, revision, &envelope)
-                    .await?;
-                transaction.commit().await?;
-                continue;
-            }
-            // Capture only the fenced identity. Sibling events own independent
-            // journal rows and are captured by their own page candidates.
+            // The partition-pruned native read also establishes existence.
+            // Only a missing request (not a missing dependency) is a tombstone.
             let locked_identity = locked.as_ref().expect("journal identity is locked");
-            let (captured_identity, envelope) = match identity.source.as_str() {
-                "native" => {
-                    source_native_envelope_in_transaction(
-                        &mut transaction,
-                        &request_id,
-                        locked_identity,
-                    )
+            let captured = if identity.source == "native" {
+                optional_native_envelope(&mut transaction, &request_id, locked_identity).await?
+            } else {
+                let source_sql = match identity.source.as_str() {
+                    "generation" => {
+                        "SELECT 1 FROM generation_jobs WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4"
+                    }
+                    "archive" => {
+                        "SELECT 1 FROM session_archive_unlinked_requests WHERE archive_request_id=$1 AND tenant_id=$2 AND key_id=$3 AND source_started_at=$4"
+                    }
+                    _ => return Err(AppError::storage("immutable_history_unknown_source")),
+                };
+                let exists = sqlx::query(sqlx::AssertSqlSafe(source_sql))
+                    .bind(&request_id)
+                    .bind(identity.tenant_id.to_string())
+                    .bind(identity.key_id.to_string())
+                    .bind(identity.created_at)
+                    .fetch_optional(&mut *transaction)
                     .await?
-                }
-                "generation" => {
-                    source_generation_envelope_in_transaction(
-                        &mut transaction,
-                        &request_id,
-                        locked_identity,
+                    .is_some();
+                if !exists {
+                    None
+                } else if identity.source == "generation" {
+                    Some(
+                        source_generation_envelope_in_transaction(
+                            &mut transaction,
+                            &request_id,
+                            locked_identity,
+                        )
+                        .await?,
                     )
-                    .await?
-                }
-                "archive" => {
-                    source_archive_envelope_in_transaction(
-                        &mut transaction,
-                        &request_id,
-                        locked_identity,
+                } else {
+                    Some(
+                        source_archive_envelope_in_transaction(
+                            &mut transaction,
+                            &request_id,
+                            locked_identity,
+                        )
+                        .await?,
                     )
-                    .await?
                 }
-                _ => return Err(AppError::storage("immutable_history_unknown_source")),
             };
+            let (captured_identity, envelope) = captured.unwrap_or_else(|| {
+                let envelope = serde_json::json!({"version":1,"source":identity.source,"revision":revision,"request_id":identity.request_id,"tenant_id":identity.tenant_id,"key_id":identity.key_id,"created_at":identity.created_at,"payload":null,"read_model":null,"statistics":null,"filter_cost_micros":null});
+                (identity, envelope)
+            });
             insert_envelope_in_transaction(
                 &mut transaction,
                 &captured_identity,
