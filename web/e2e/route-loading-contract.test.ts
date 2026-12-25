@@ -160,7 +160,7 @@ test('route first page and route groups render independently while edits preserv
     assert.equal(await publicModel.inputValue(), 'Edited while catalogs load', 'routes from later pages do not replace the open edit draft');
 
     await publicModel.fill('Last page route model');
-    const preview = editor.getByRole('region', { name: 'Configured priorities (not actual routing order)' });
+    const preview = editor.getByRole('region', { name: 'Configured priorities' });
     await editor.getByText(/authorization, account health, session preferences, and group strategies/).waitFor();
     const priority = editor.getByRole('spinbutton', { name: 'Priority', exact: true });
     const groups = preview.getByRole('listitem');
