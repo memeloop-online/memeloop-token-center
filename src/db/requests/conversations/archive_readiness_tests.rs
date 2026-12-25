@@ -4456,6 +4456,14 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
            AND o.upstream_response_id IS NULL AND o.leaf_node_hash IS NULL AND p.projected_at IS NULL"
     ).bind(&request).fetch_one(&db.pool).await.unwrap();
     assert_eq!(mapped, 1);
+    let mut body = db.pool.begin().await.unwrap();
+    assert!(
+        !independent_body::try_lock(&mut body, fixture.request_id, owner)
+            .await
+            .unwrap(),
+        "enrichment must still reconcile children waiting for this response"
+    );
+    body.rollback().await.unwrap();
     db.update_claimed_conversation_identity(owner, fixture.request_id)
         .await
         .unwrap();
@@ -4484,6 +4492,57 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
            AND NOT EXISTS (SELECT 1 FROM conversation_unresolved_explicit_parents u WHERE u.child_observation_id=c.id)"
     ).bind(child.to_string()).bind(&request).fetch_one(&db.pool).await.unwrap();
     assert_eq!(resolved, 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_body_preserves_queued_parent_alongside_online_writer() {
+    let isolated = postgres_database(Some("identity reference locks require PostgreSQL"))
+        .await
+        .unwrap();
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let request = fixture.request_id.to_string();
+    let hints = ConversationHints {
+        session_id: Some("middle".into()),
+        parent_turn_id: Some("earlier-response".into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='middle-response' WHERE request_id=$2")
+        .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
+        .execute(&db.pool).await.unwrap();
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let owner = fixture.claim().await;
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    db.update_claimed_conversation_identity(owner, fixture.request_id)
+        .await
+        .unwrap();
+    let membership = || async {
+        sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT o.id,o.cluster_id,k.request_count,s.requests FROM conversation_observations o
+             JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+             JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id AND k.key_id=o.key_id
+             JOIN request_stats_facts f ON f.request_id=o.request_id AND f.session_id=o.cluster_id
+             JOIN session_usage_totals s ON s.key_id=f.key_id AND s.session_id=f.session_id
+               AND s.currency=f.currency AND s.cost_micros=f.cost_micros
+             WHERE o.request_id=$1 AND u.parent_reference='earlier-response'",
+        )
+        .bind(&request)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = membership().await;
+    assert_eq!((before.2, before.3), (1, 1));
+    fixture.assert_completed_by(owner, true).await;
+    assert_eq!(membership().await, before);
+    online.rollback().await.unwrap();
     db.pool.close().await;
     isolated.cleanup().await;
 }

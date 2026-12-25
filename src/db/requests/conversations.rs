@@ -2754,7 +2754,9 @@ impl Database {
         let now = observed_at;
         let request_id = request_id.to_string();
         let existing_identity = sqlx::query(
-            "SELECT id, cluster_id FROM conversation_observations WHERE request_id = $1 AND key_id = $2 AND leaf_node_hash IS NULL",
+            "SELECT o.id, o.cluster_id, u.parent_reference FROM conversation_observations o
+             LEFT JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+             WHERE o.request_id = $1 AND o.key_id = $2 AND o.leaf_node_hash IS NULL",
         )
         .bind(&request_id)
         .bind(key.key_id.to_string())
@@ -3089,11 +3091,28 @@ impl Database {
             }
         }
 
-        let unresolved_parent_reference = hints.parent_turn_id.as_deref().filter(|_| {
+        let mut unresolved_parent_reference = hints.parent_turn_id.as_deref().filter(|_| {
             !selected
                 .as_ref()
                 .is_some_and(|selection| selection.direct_parent)
         });
+        if independent
+            && let Some(existing) = &existing_identity
+            && let Some(queued) = existing.try_get::<Option<String>, _>("parent_reference")?
+        {
+            // The membership guard verified the exact scoped duty, session and
+            // fact, and locked both references before candidate selection.
+            // Only enrich in place: never resolve, replace or reinsert the duty.
+            if unresolved_parent_reference != Some(queued.as_str())
+                || queued.trim().is_empty()
+                || upstream_response_id.map(str::trim) == Some(queued.as_str())
+                || leaf.is_none()
+                || !request_fact_exists
+            {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
+            unresolved_parent_reference = None;
+        }
         if independent && let Some(parent) = unresolved_parent_reference {
             // A new declared identity without a turn or body cannot resolve a
             // child or merge clusters. try_lock_membership locked this parent

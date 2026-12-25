@@ -26,10 +26,11 @@ pub(super) async fn try_lock_membership(
     let row = sqlx::query(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
                   p.upstream_response_id,o.id AS observation_id,
-                  o.explicit_session_id,o.turn_id,o.parent_turn_id,
+                  o.explicit_session_id,o.turn_id,o.parent_turn_id,u.parent_reference,
                   t.session_id,t.created_at
            FROM conversation_projection_outbox p
            LEFT JOIN conversation_observations o ON o.request_id=p.request_id
+           LEFT JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
            LEFT JOIN conversation_clusters c ON c.id=o.cluster_id AND c.tenant_id=p.tenant_id
                 AND c.principal_id=p.principal_id AND c.explicit_session_id=o.explicit_session_id
            LEFT JOIN conversation_key_clusters k ON k.cluster_id=c.id AND k.key_id=p.key_id
@@ -40,8 +41,11 @@ pub(super) async fn try_lock_membership(
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
            WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
              AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
-             AND NOT EXISTS (SELECT 1 FROM conversation_unresolved_explicit_parents u
-                             WHERE u.child_observation_id=o.id)
+             AND (u.child_observation_id IS NULL OR
+                  ($2 IS NOT NULL AND o.leaf_node_hash IS NULL AND o.upstream_response_id IS NULL
+                   AND o.turn_id IS NULL AND o.explicit_session_id IS NOT NULL
+                   AND u.tenant_id=p.tenant_id AND u.principal_id=p.principal_id
+                   AND u.key_id=p.key_id AND u.parent_reference=o.parent_turn_id))
              AND ((o.id IS NULL AND r.conversation_cluster_id IS NULL
                    AND t.session_id='unlinked:' || p.key_id)
                OR (o.key_id=p.key_id AND k.cluster_id=t.session_id AND r.conversation_cluster_id=c.id))
@@ -93,8 +97,10 @@ pub(super) async fn try_lock_membership(
     .bind(row.try_get::<i64, _>("created_at")?)
     .fetch_optional(&mut **tx)
     .await?;
+    let pending_parent = row.try_get::<Option<String>, _>("parent_reference")?;
     if fact_matches == Some(false)
         || (fact_matches.is_none() && session.is_some() && attached.is_none())
+        || (pending_parent.is_some() && (session.is_none() || fact_matches != Some(true)))
     {
         return Ok(false);
     }
