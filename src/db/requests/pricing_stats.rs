@@ -1,11 +1,10 @@
 use super::super::*;
 use super::stats::{
-    FILTERED_ACTIVITY_SOURCE_FACTS, FILTERED_ACTIVITY_SOURCE_PENDING,
-    FILTERED_ACTIVITY_SOURCE_ROLLUPS, StatsFilter, validate_stats_filter,
+    FILTERED_ACTIVITY_SOURCE_FACTS, FILTERED_ACTIVITY_SOURCE_PENDING, StatsFilter,
+    split_rollup_edges, validate_stats_filter,
 };
 
 const DAY_MILLIS: i64 = 86_400_000;
-const EDGE_PREDICATE: &str = "  AND (f.created_at < $17 OR f.created_at >= $18)";
 
 // The pricing page normally asks for the global, unfiltered 30-day model
 // total. The facts and rollups already carry the immutable model and usage
@@ -92,27 +91,7 @@ fn pricing_activity_source(filter: &StatsFilter) -> String {
     {
         return FILTERED_ACTIVITY_SOURCE_FACTS.to_owned();
     }
-    // Reuse the authoritative filters rather than creating a second tenant/
-    // protocol/alias policy. Split only the fact edge predicate into disjoint
-    // index ranges. When there are no complete days, $17 >= $18 and the
-    // additional right bound prevents overlap with the left interval.
-    FILTERED_ACTIVITY_SOURCE_ROLLUPS
-        .split("\nUNION ALL\n")
-        .flat_map(|arm| {
-            if arm.contains(EDGE_PREDICATE) {
-                vec![
-                    arm.replace(EDGE_PREDICATE, "  AND f.created_at < $17"),
-                    arm.replace(
-                        EDGE_PREDICATE,
-                        "  AND f.created_at >= $18 AND f.created_at >= $17",
-                    ),
-                ]
-            } else {
-                vec![arm.to_owned()]
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\nUNION ALL\n")
+    split_rollup_edges(filter.key_id.is_some())
 }
 
 fn pricing_stats_sql(tenant_external_id: Option<&str>, filter: &StatsFilter) -> String {

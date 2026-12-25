@@ -38,7 +38,7 @@ pub(in crate::api) async fn self_usage_analysis(
 ) -> Result<impl IntoResponse, AppError> {
     let key = authenticate_downstream(&headers, &state).await?;
     let analysis = state
-        .db
+        .observation_db
         .self_usage_analysis(key.tenant_id, key.key_id, query.into_filter())
         .await?;
     Ok((

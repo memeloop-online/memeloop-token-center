@@ -318,6 +318,38 @@ WHERE ($1 = '' OR t.external_id = $1)
   AND $17 >= 0 AND $18 >= 0
 "#;
 
+// Keep the original filters on each disjoint fact range. Pricing also uses
+// this when $17 >= $18, so the right arm must exclude the left interval.
+pub(super) fn split_rollup_edges(key_scoped: bool) -> String {
+    const EDGE_PREDICATE: &str = "  AND (f.created_at < $17 OR f.created_at >= $18)";
+    // Keep the key/time index usable even with a generic prepared plan.
+    let source = if key_scoped {
+        FILTERED_ACTIVITY_SOURCE_ROLLUPS
+            .replace("($2 = '' OR a.key_id = $2)", "a.key_id = $2")
+            .replace("($2 = '' OR f.key_id = $2)", "f.key_id = $2")
+    } else {
+        FILTERED_ACTIVITY_SOURCE_ROLLUPS.to_owned()
+    };
+    source
+        .split("\nUNION ALL\n")
+        .flat_map(|arm| {
+            if arm.contains(EDGE_PREDICATE) {
+                vec![
+                    arm.replace(EDGE_PREDICATE, "  AND f.created_at < $17"),
+                    arm.replace(
+                        EDGE_PREDICATE,
+                        "  AND f.created_at >= $18 AND f.created_at >= $17",
+                    ),
+                ]
+            } else {
+                vec![arm.to_owned()]
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\nUNION ALL\n")
+}
+
+// Allow an anti-join rather than forcing one correlated lookup per request.
 // Keep the window scan covered by request_records_key_time_idx. Only missing
 // fact IDs need the wider request fields (including reservation and status).
 const KEY_MISSING_FACTS: &str = r#"
@@ -326,7 +358,7 @@ missing_facts AS MATERIALIZED (
     FROM request_records r
     WHERE r.key_id = $2 AND r.created_at >= $3 AND r.created_at <= $4
       AND NOT EXISTS (SELECT 1 FROM request_stats_facts fact
-                      WHERE fact.request_id = r.id LIMIT 1 OFFSET 0)
+                      WHERE fact.request_id = r.id)
 ),
 "#;
 
@@ -697,10 +729,14 @@ impl Database {
             .saturating_mul(DAY_MILLIS);
         // A rolling 24-hour window usually spans two partial UTC days.
         // Skip both daily sources when there is no complete day to aggregate.
+        let split_edges;
         let base_activity_source = if filter.status.as_deref() == Some("pending") {
             FILTERED_ACTIVITY_SOURCE_PENDING
         } else if use_facts || full_day_from >= full_day_to_exclusive {
             FILTERED_ACTIVITY_SOURCE_FACTS
+        } else if matches!(self.backend, DatabaseBackend::PostgreSql) {
+            split_edges = split_rollup_edges(filter.key_id.is_some());
+            split_edges.as_str()
         } else {
             FILTERED_ACTIVITY_SOURCE_ROLLUPS
         };
@@ -1056,6 +1092,23 @@ pub(crate) fn validate_numeric_range(
 mod operational_plan_tests {
     use super::*;
     use crate::db::test_support::PostgresTestDatabase;
+
+    #[test]
+    fn key_rollup_bounds_both_fact_edges_and_preserves_global_scope() {
+        let scoped = split_rollup_edges(true);
+        assert_eq!(scoped.matches("AND a.key_id = $2").count(), 2);
+        assert_eq!(scoped.matches("AND f.key_id = $2").count(), 4);
+        assert_eq!(scoped.matches("AND f.created_at < $17").count(), 2);
+        assert_eq!(
+            scoped
+                .matches("AND f.created_at >= $18 AND f.created_at >= $17")
+                .count(),
+            2
+        );
+        assert_eq!(split_rollup_edges(false).matches("$2 = '' OR").count(), 6);
+        assert!(KEY_MISSING_FACTS.contains("NOT EXISTS"));
+        assert!(!KEY_MISSING_FACTS.contains("OFFSET"));
+    }
 
     async fn seed_overlay_history(database: &Database) -> (String, String, i64) {
         let pepper = b"operational statistics plan fixture";
