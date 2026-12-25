@@ -32,7 +32,7 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
       const { pathname } = new URL(request.url());
       const reply = (json: unknown) => route.fulfill({ headers: operatorFixtureSessionHeaders, json });
       if (request.method() === 'GET') {
-        if (pathname === '/internal/v1/tenants') return reply([{ external_id: tenant, status: 'active' }]);
+        if (pathname === '/internal/v1/tenant-management') return reply([{ external_id: tenant, status: 'active' }]);
         if (pathname === path) return reply(rows.map(row => ({
           ...row, credential_copy_available: row.status === 'active', fingerprint: 'fixture', created_at: 1_700_000_000_000,
         })));
@@ -75,7 +75,7 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
       await page.locator('aside.one-time').waitFor({ state: 'detached' });
     };
     await page.getByRole('button', { name: 'Create service credential form', exact: true }).click();
-    await form.locator('input[readonly][value="sole-tenant"]').waitFor();
+    assert.equal(await form.getByRole('textbox', { name: 'Tenant scope' }).isEditable(), false);
     await form.getByRole('checkbox', { name: /requests:read/ }).check();
     await issue('First fixture');
     await dismiss();
