@@ -1324,6 +1324,16 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
   const scopedUpstreams = useMemo(() => upstreams.filter(value => !value.tenant_external_id || value.tenant_external_id === writeTenant), [upstreams, writeTenant]);
   const manageableRoutes = useMemo(() => routes.filter(route => Boolean(writeTenant) && route.tenant_external_id === writeTenant), [routes, writeTenant]);
   const groupRouteOptions = useMemo(() => credentialRouteOptions(manageableRoutes, scopedUpstreams, providers, locale), [manageableRoutes, scopedUpstreams, providers, locale]);
+  const activeDraft = editing ? editForm : form;
+  const draftName = activeDraft.public_model.trim();
+  const priorityPeers = useMemo(() => {
+    if (!workspaceOpen || !routesComplete || !draftName) return [];
+    const peers = manageableRoutes.filter(route => route.id !== editing?.id
+      && route.public_model === draftName && route.protocol === activeDraft.protocol);
+    if (!peers.length) return [];
+    const labels = new Map(groupRouteOptions.map(option => [option.value, `${option.label} · ${option.description}`]));
+    return peers.map(({ id, priority }) => ({ id, priority, description: labels.get(id)! }));
+  }, [workspaceOpen, routesComplete, draftName, activeDraft.protocol, manageableRoutes, editing?.id, groupRouteOptions]);
   const canManage = (route: ModelRouteView) => Boolean(writeTenant) && route.tenant_external_id === writeTenant;
   const canSubmit = (draft: RouteDraft, catalogValid: boolean) => {
     const included = providerGroups.groups.filter((group) => draft.included_provider_group_ids.includes(group.id)).flatMap((group) => group.member_ids);
@@ -1438,7 +1448,7 @@ function RouteWorkspace({ token, tenant, writeTenant = tenant, upstreams, provid
     <CreateJourney title={editing ? t('routes.editTitle', { model: editing.public_model }) : t('routes.createTitle')} description={t('routes.description')} open={workspaceOpen} busy={Boolean(busy)} onOpenChange={(open) => { setWorkspaceOpen(open); if (!open) setEditing(undefined); }} onOpen={() => { setCredentialsRequested(true); setMessage(''); }}>
       {message && workspaceOpen && <div className="notice success" role="status">{message}</div>}
       {(error || providerGroups.error || routeGroups.error || credentialError) && <Notice>{error || providerGroups.error || routeGroups.error || credentialError}</Notice>}
-      <RouteFields key={editing?.id ?? 'create'} token={token} tenant={writeTenant} draft={editing ? editForm : form} existingSelection={Boolean(editing)} upstreams={scopedUpstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups} credentials={credentials} onChange={editing ? setEditForm : setForm} onCatalogValidity={(valid, allowCustom) => editing ? setEditCatalog({ valid, allowCustom }) : setFormCatalog({ valid, allowCustom })} />
+      <RouteFields key={editing?.id ?? 'create'} token={token} tenant={writeTenant} draft={activeDraft} priorityPeers={priorityPeers} existingSelection={Boolean(editing)} upstreams={scopedUpstreams} providers={providers} providerGroups={providerGroups.groups} routeGroups={routeGroups.groups} credentials={credentials} onChange={editing ? setEditForm : setForm} onCatalogValidity={(valid, allowCustom) => editing ? setEditCatalog({ valid, allowCustom }) : setFormCatalog({ valid, allowCustom })} />
       <div className="journey-actions"><p>{t('routes.description')}</p><Button appearance="primary" type="button" disabled={Boolean(busy) || !canSubmit(editing ? editForm : form, editing ? editCatalog.valid : formCatalog.valid)} onClick={() => void (editing ? saveEdit() : createRoute())}>{t(editing ? 'common.save' : 'routes.create')}</Button></div>
     </CreateJourney>
   </section></>;
