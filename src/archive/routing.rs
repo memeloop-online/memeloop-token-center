@@ -93,7 +93,13 @@ impl ArchiveStore {
         &self,
         location: &str,
     ) -> Result<(&Arc<dyn ObjectStore>, Path), AppError> {
-        match split(location)?.or(split_staging(location)?) {
+        if let Some((identity, key)) = split_staging(location)? {
+            return Ok((
+                &self.staging_backend(identity)?.store,
+                path::archive_path(key)?,
+            ));
+        }
+        match split(location)? {
             Some((identity, key)) => Ok((
                 &self.bound_backend(identity)?.store,
                 path::archive_path(key)?,
@@ -108,6 +114,14 @@ impl ArchiveStore {
         // Historical SQL pointers can still own typed staging after rotation.
         // This read route never authorizes writes or retirement.
         if let Some((identity, key)) = split(location)?.or(split_staging(location)?) {
+            if location.starts_with(LEGACY_STAGING_PREFIX)
+                && let Some(cache) = self
+                    .staging_objects
+                    .as_ref()
+                    .filter(|b| b.identity == identity)
+            {
+                return Ok((&cache.store, path::archive_path(key)?));
+            }
             return Ok((
                 &self.bound_backend_for_read(identity)?.store,
                 path::archive_path(key)?,
@@ -139,12 +153,19 @@ impl ArchiveStore {
         Ok(backend)
     }
 
+    fn staging_backend(&self, identity: &str) -> Result<&BoundObjectBackend, AppError> {
+        match &self.staging_objects {
+            Some(cache) if cache.identity == identity => Ok(cache),
+            _ => self.bound_backend(identity),
+        }
+    }
+
     pub(crate) fn validate_staging_key(
         &self,
         key: crate::archive_staging::ArchiveStagingKey,
     ) -> Result<crate::archive_staging::ArchiveStagingKey, AppError> {
         if let Some(identity) = key.backend_identity_text() {
-            self.bound_backend(&identity)?;
+            self.staging_backend(&identity)?;
         }
         Ok(key)
     }
@@ -260,6 +281,14 @@ impl ArchiveWriteRules {
     }
 
     pub(super) fn parse(input: Option<&str>, identity: Option<&str>) -> Result<Self, AppError> {
+        Self::parse_backends(input, identity, identity)
+    }
+
+    pub(super) fn parse_backends(
+        input: Option<&str>,
+        identity: Option<&str>,
+        staging: Option<&str>,
+    ) -> Result<Self, AppError> {
         let rules: Self = match input {
             Some(input) => serde_json::from_str(input)
                 .map_err(|_| AppError::storage("archive_write_rules_invalid"))?,
@@ -268,21 +297,18 @@ impl ArchiveWriteRules {
         if rules.version != 1 {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
         }
-        for selected in [
-            rules.defaults.cas_backend_identity.as_deref(),
-            rules.defaults.staging_backend_identity.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if Some(selected) != identity {
+        for (selected, expected) in [
+            (rules.defaults.cas_backend_identity.as_deref(), identity),
+            (rules.defaults.staging_backend_identity.as_deref(), staging),
+        ] {
+            if selected != expected && (selected.is_some() || staging != identity) {
                 return Err(AppError::storage("archive_write_rules_invalid"));
             }
         }
         let mut seen = std::collections::HashSet::new();
         for rule in &rules.rules {
             if rule.purpose != "response"
-                || Some(rule.backend_identity.as_str()) != identity
+                || Some(rule.backend_identity.as_str()) != staging
                 || !seen.insert((rule.tenant, rule.key))
             {
                 return Err(AppError::storage("archive_write_rules_invalid"));

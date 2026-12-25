@@ -232,7 +232,7 @@ impl ArchiveStore {
     ) -> Result<u64, AppError> {
         let prefix = archive_path(RELEASES)?;
         let mut stores = vec![(self.inner.clone(), None)];
-        if let Some(backend) = &self.bound_objects {
+        for backend in self.bound_objects.iter().chain(&self.staging_objects) {
             stores.push((backend.store.clone(), Some(backend.identity.clone())));
         }
         let mut cleaned = 0;

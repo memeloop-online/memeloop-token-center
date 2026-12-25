@@ -354,6 +354,21 @@ async fn qualified_compressed_reads_and_cache_keys_keep_training_identity() {
 }
 
 #[tokio::test]
+async fn cutover_retires_frozen_roots_without_rewriting_the_originals() {
+    super::raw_capture::retirement_contracts::retire_complete_sources_contract(
+        memory_store(),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cutover_keeps_old_roots_and_promotes_only_to_durable_cas() {
+    super::cutover::exercise_split_promotion(super::ArchiveStore::bound_object_memory_for_test())
+        .await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated RustFS fixture"]
 async fn training_cas_real_s3_configuration_and_reader() {
     let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
@@ -428,6 +443,7 @@ async fn training_cas_real_s3_configuration_and_reader() {
     changed.archive_response_write_rules = None;
     let wrong = super::ArchiveStore::from_config(&changed).await.unwrap();
     assert!(wrong.head_size(&reference.object_locator).await.is_err());
+    super::cutover::exercise_split_promotion(archive).await;
 }
 
 #[tokio::test]

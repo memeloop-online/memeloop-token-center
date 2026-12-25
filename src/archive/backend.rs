@@ -209,15 +209,53 @@ impl ArchiveStore {
             ));
         }
 
-        let write_rules = super::routing::ArchiveWriteRules::parse(
-            config.archive_response_write_rules.as_deref(),
-            bound_objects.as_ref().map(|s| s.identity.as_str()),
-        )?;
+        let staging_objects = config
+            .archive_staging_s3
+            .as_ref()
+            .map(build_backend)
+            .transpose()?;
+        let rules = config.archive_response_write_rules.as_deref();
+        let active = bound_objects.as_ref().map(|s| s.identity.as_str());
+        let (inner, write_rules) = if let Some(cache) = &staging_objects {
+            let durable = bound_objects
+                .as_ref()
+                .ok_or_else(|| AppError::storage("archive_object_backend_missing"))?;
+            let overlaps = |s: &crate::config::ArchiveObjectS3Config| {
+                config.s3_bucket.as_deref() == Some(s.bucket.as_str())
+                    && config
+                        .s3_endpoint
+                        .as_deref()
+                        .map(|url| url.trim_end_matches('/'))
+                        == Some(s.endpoint.trim_end_matches('/'))
+            };
+            if !matches!(config.archive_backend, ArchiveBackend::S3)
+                || config.archive_object_s3.as_ref().is_some_and(overlaps)
+                || config.archive_staging_s3.as_ref().is_some_and(overlaps)
+                || cache.identity == durable.identity
+                || historical_objects
+                    .as_ref()
+                    .is_some_and(|b| b.identity == cache.identity)
+            {
+                return Err(AppError::storage("archive_split_backend_invalid"));
+            }
+            let rules = super::routing::ArchiveWriteRules::parse_backends(
+                rules,
+                active,
+                Some(&cache.identity),
+            )?;
+            (super::cutover::overlay(durable.store.clone(), inner), rules)
+        } else {
+            (
+                inner,
+                super::routing::ArchiveWriteRules::parse(rules, active)?,
+            )
+        };
         write_rules.validate_cleanup_backend(historical_objects.as_ref())?;
         let readiness_path = archive_path(&format!("readiness/{}.bin", uuid::Uuid::now_v7()))?;
         Ok(Self {
             inner,
             bound_objects,
+            staging_objects,
             historical_objects,
             write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
