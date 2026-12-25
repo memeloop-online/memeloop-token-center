@@ -120,6 +120,8 @@ function Part({ part, ...props }: { part: SemanticPartDescriptor; loader: Semant
   const [error, setError] = useState(''); const [saving, setSaving] = useState(false);
   const active = useRef<AbortController | null>(null);
   useEffect(() => () => active.current?.abort(), []);
+  if (part.kind === 'compaction_trigger') return <p>{zh ? '触发上下文压缩' : 'Context compaction triggered'}</p>;
+  if (part.kind === 'compaction') return <p>{zh ? '上下文已压缩' : 'Context compacted'}</p>;
   const fields = part.fields.map(field => <ContentField key={JSON.stringify([part.part_index, field.name, field.content_cursor])} {...props} part={part} field={field} />);
   const download = async () => {
     if (!part.media) return;

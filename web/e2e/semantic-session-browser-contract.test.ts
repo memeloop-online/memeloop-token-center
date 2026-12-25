@@ -16,7 +16,7 @@ test('semantic viewer reads verified atoms lazily, preserves parts and pages wit
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
-    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', new URLSearchParams(location.search).get('locale') ?? 'en'));
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/semantic-session.html`);
     await page.getByText('Verified latest answer', { exact: true }).waitFor();
     assert.equal(await page.locator('[data-semantic-role=assistant]').count(), 1);
@@ -57,6 +57,18 @@ test('semantic viewer reads verified atoms lazily, preserves parts and pages wit
     assert.equal(await page.locator('.semantic-atom-content').count(), 1);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await page.getByRole('textbox').count(), 0, 'read-only viewer has no composer');
+    for (const [locale, trigger, compacted] of [
+      ['en', 'Context compaction triggered', 'Context compacted'],
+      ['zh-CN', '触发上下文压缩', '上下文已压缩'],
+    ]) {
+      await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/semantic-session.html?scenario=compaction&locale=${locale}`);
+      await page.getByText(trigger, { exact: true }).waitFor();
+      await page.getByText(compacted, { exact: true }).waitFor();
+      assert.equal(await page.evaluate(() => window.semanticContentReads), 0);
+    }
+    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/semantic-session.html?scenario=empty`);
+    await page.getByText('No content was returned for this message.', { exact: true }).waitFor();
+    assert.doesNotMatch(await page.locator('.semantic-atom-content').innerText(), /compaction|compacted/i);
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/semantic-session.html?scenario=unknown`);
     await page.getByText('Verified latest answer', { exact: true }).waitFor();
     assert.equal(await page.locator('[data-semantic-role=agent]').count(), 0);
