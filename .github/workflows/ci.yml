@@ -470,6 +470,7 @@ jobs:
           MTC_E2E_BINARY: ${{ env.MTC_RELEASE_GATEWAY_BINARY || format('{0}/target/debug/memeloop-token-center', github.workspace) }}
       # This preview is for manual review; release builds use their own artifacts.
       - name: Retain browser preview for UI review
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         continue-on-error: true
         with:
