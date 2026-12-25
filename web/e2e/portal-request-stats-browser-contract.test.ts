@@ -123,12 +123,29 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
     assert.equal(reads.at(-1)?.searchParams.get('model'), 'Historical model');
     assert.match(await page.locator('.self-request-summary').innerText(), /0%/);
     await page.screenshot({ path: `${artifacts}/filtered-single-day.png`, fullPage: true });
+    await page.getByRole('button', { name: 'Advanced filters', exact: true }).click();
+    const advanced = page.locator('.self-request-advanced');
+    const ids = (label: string) => advanced.getByLabel(label, { exact: true })
+      .evaluate((input: HTMLInputElement) => Array.from(input.list!.options, option => option.value));
+    assert.deepEqual(await ids('Upstream ID'), [upstreamId]);
+    assert.deepEqual(await ids('Relay model ID'), [routeId]);
+    await advanced.getByLabel('Upstream ID', { exact: true }).fill(upstreamId);
+    await advanced.getByLabel('Relay model ID', { exact: true }).fill(routeId);
+    const scoped = (path: string) => page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith(path) && url.searchParams.get('upstream_account_id') === upstreamId
+        && url.searchParams.get('route_id') === routeId;
+    });
+    await Promise.all([scoped('/requests'), scoped('/stats'),
+      page.getByRole('button', { name: 'Apply filters', exact: true }).click()]);
     empty = true;
     await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.self-request-summary .metric-exact')?.getAttribute('title') === '0');
     assert.equal(await page.locator('.self-request-summary [role="slider"]').count(), 0);
     assert.equal(await page.locator('.self-request-breakdown .empty').count(), 2);
     assert.equal(reads.at(-1)?.searchParams.has('model'), false);
+    assert.deepEqual(await ids('Upstream ID'), []);
+    assert.deepEqual(await ids('Relay model ID'), []);
     assert.match(await page.locator('.self-request-summary').innerText(), /Unknown/);
     await page.screenshot({ path: `${artifacts}/empty.png`, fullPage: true });
   } finally { await browser.close(); await server.close(); }

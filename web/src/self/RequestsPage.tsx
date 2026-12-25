@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { Buckets, RequestTable } from '../components';
 import { Button, Disclosure, Field, Input, LoadingState, Notice, Select } from '../design-system';
@@ -45,6 +45,17 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
   const modelCatalogController = useRef<AbortController | undefined>(undefined);
   const modelCatalogLoaded = useRef(false);
   const modelListId = useId();
+  const upstreamListId = useId();
+  const routeListId = useId();
+  const observed = useMemo(() => {
+    const upstreams = new Set<string>();
+    const routes = new Set<string>();
+    for (const request of requests) {
+      if (request.upstream_account_id) upstreams.add(request.upstream_account_id);
+      if (request.route_id) routes.add(request.route_id);
+    }
+    return { upstreams: [...upstreams], routes: [...routes] };
+  }, [requests]);
 
   async function loadModelNames() {
     if (modelCatalogLoaded.current || modelCatalogController.current) return;
@@ -246,10 +257,13 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
             </div>
             <div className="self-request-advanced">
               <Disclosure title={t('self.advancedFilters')}>
+                <p className="muted">{t('self.observedIdHint')}</p>
                 <div className="self-request-filter-grid">
                   <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
-                  <Field label={t('traffic.upstreamId')}><Input value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
-                  <Field label={t('traffic.routeId')}><Input value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
+                  <Field label={t('traffic.upstreamId')}><Input list={upstreamListId} value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>
+                  <datalist id={upstreamListId}>{observed.upstreams.map(id => <option key={id} value={id} />)}</datalist>
+                  <Field label={t('traffic.routeId')}><Input list={routeListId} value={filters.routeId} onChange={(event) => patchFilters({ routeId: event.target.value })} placeholder="019f…" /></Field>
+                  <datalist id={routeListId}>{observed.routes.map(id => <option key={id} value={id} />)}</datalist>
                   <Field label={t('traffic.minDuration')}><Input type="number" min={0} value={filters.minDurationMs} onChange={(event) => patchFilters({ minDurationMs: event.target.value })} /></Field>
                   <Field label={t('traffic.maxDuration')}><Input type="number" min={0} value={filters.maxDurationMs} onChange={(event) => patchFilters({ maxDurationMs: event.target.value })} /></Field>
                   <Field label={t('traffic.minCost')}><Input inputMode="decimal" value={filters.minCost} onChange={(event) => patchFilters({ minCost: event.target.value })} /></Field>
