@@ -1112,10 +1112,18 @@ async fn postgres_thin_started_admission_commits_while_cursor_held_and_publishes
         .unwrap()
     };
     assert_eq!(pending().await, 1);
-    let deferred: bool = sqlx::query_scalar(
-        "SELECT event_envelope_json::jsonb->>'capture'='pending' FROM request_started_event_duties WHERE request_id=$1",
-    ).bind(request_id.to_string()).fetch_one(&fixture.contender.pool).await.unwrap();
-    assert!(deferred);
+    let envelope: String = sqlx::query_scalar(
+        "SELECT event_envelope_json::text FROM request_started_event_duties WHERE request_id=$1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&fixture.contender.pool)
+    .await
+    .unwrap();
+    let deferred: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+    assert_eq!(deferred["capture"], "pending");
+    let identity = &deferred["pending_proxy_start"]["credential"];
+    assert_eq!(identity["key_id"], fixture.key.key_id.to_string());
+    assert_eq!(identity["key_alias"], fixture.key.alias);
     history.rollback().await.unwrap();
     let mut probe = fixture.contender.pool.begin().await.unwrap();
     sqlx::query("UPDATE request_history_state SET mode='shadow' WHERE id=1")
