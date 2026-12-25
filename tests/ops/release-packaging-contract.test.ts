@@ -17,8 +17,8 @@ const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t
 
 test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
   const { runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [hosted, arc, registry, fetch, save, writer, reader] = steps;
-  assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
+  const [hosted, arc, registry, retry, fetch, save, writer, reader] = steps;
+  assert.equal(hosted?.if, "runner.environment != 'self-hosted' && inputs.registry-only != 'true'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
@@ -28,7 +28,10 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
+  assert.equal(retry?.uses, registry?.uses);
+  assert.equal(retry?.if, "runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''");
+  assert.deepEqual(retry?.with, { ...registry?.with, key: '${{ steps.registry.outputs.cache-primary-key }}' });
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
   assert.equal(save?.if, "steps.fetch.outcome == 'success'");
@@ -40,7 +43,8 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   const metadata = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
   assert.deepEqual(metadata?.with, { 'registry-only': 'true' });
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
-  assert.deepEqual(writer?.with, { path: 'target', key: '${{ steps.arc.outputs.target }}' });
+  assert.deepEqual(writer?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
+  assert.ok(arc.run?.includes('target/debug/deps/*.*'));
   assert.deepEqual(reader?.with, writer?.with);
 });
 
@@ -177,6 +181,12 @@ test('the signed host and release HTTP checks share the verified installer and g
   const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
   const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
   const gatewayVerify = job.steps!.findIndex(step => step.uses === './.github/actions/restore-gateway');
+  const prebuild = job.steps!.findIndex(step => step.run?.includes('--all-features --no-run'));
+  const join = job.steps!.findIndex(step => step.run?.includes('$HOST_BUILD_DIR/status'));
+  const loader = job.steps!.findIndex(step => step.run?.includes('loader_feature_boundary'));
+  assert.ok(prebuild >= 0 && prebuild < setup && setup < gatewayVerify);
+  assert.ok(gatewayVerify < join && join < loader);
+  assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-default-features'), 1);
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
   assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
   assert.ok(gatewayVerify >= 0 && http > gatewayVerify);
