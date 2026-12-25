@@ -257,7 +257,7 @@ export function RequestsPage({ credential, credentialView, onError, onOpenReques
             </div>
             <div className="self-request-advanced">
               <Disclosure title={t('self.advancedFilters')}>
-                <p className="muted">{t('self.observedIdHint')}</p>
+                <p className="muted">{t(observed.upstreams.length || observed.routes.length ? 'self.observedIdHint' : 'self.noObservedIds')}</p>
                 <div className="self-request-filter-grid">
                   <Field label={t('traffic.errorCode')}><Input value={filters.errorCode} onChange={(event) => patchFilters({ errorCode: event.target.value })} placeholder={t('self.exactMatch')} /></Field>
                   <Field label={t('traffic.upstreamId')}><Input list={upstreamListId} value={filters.upstreamAccountId} onChange={(event) => patchFilters({ upstreamAccountId: event.target.value })} placeholder="019f…" /></Field>

@@ -125,8 +125,12 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
     await page.screenshot({ path: `${artifacts}/filtered-single-day.png`, fullPage: true });
     await page.getByRole('button', { name: 'Advanced filters', exact: true }).click();
     const advanced = page.locator('.self-request-advanced');
-    const ids = (label: string) => advanced.getByLabel(label, { exact: true })
-      .evaluate((input: HTMLInputElement) => Array.from(input.list!.options, option => option.value));
+    const ids = async (label: string) => {
+      const input = advanced.getByLabel(label, { exact: true });
+      await input.waitFor({ state: 'visible' });
+      assert.ok(await input.isEditable());
+      return input.evaluate((element: HTMLInputElement) => Array.from(element.list!.options, option => option.value));
+    };
     assert.deepEqual(await ids('Upstream ID'), [upstreamId]);
     assert.deepEqual(await ids('Relay model ID'), [routeId]);
     await advanced.getByLabel('Upstream ID', { exact: true }).fill(upstreamId);
@@ -136,8 +140,14 @@ test('Portal request statistics use filtered API buckets, localized trends, and 
       return url.pathname.endsWith(path) && url.searchParams.get('upstream_account_id') === upstreamId
         && url.searchParams.get('route_id') === routeId;
     });
-    await Promise.all([scoped('/requests'), scoped('/stats'),
+    const [listResponse, statsResponse] = await Promise.all([scoped('/requests'), scoped('/stats'),
       page.getByRole('button', { name: 'Apply filters', exact: true }).click()]);
+    for (const response of [listResponse, statsResponse]) {
+      assert.equal(response.status(), 200);
+      assert.equal(await response.finished(), null);
+    }
+    await page.getByRole('button', { name: 'Filter (3)', exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector('.self-request-summary .metric-exact')?.getAttribute('title') === '7');
     empty = true;
     await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
     await page.waitForFunction(() => document.querySelector('.self-request-summary .metric-exact')?.getAttribute('title') === '0');
