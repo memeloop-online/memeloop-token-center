@@ -1117,6 +1117,34 @@ impl Journal {
         }
     }
 
+    pub(crate) async fn recover_cancelled_first_claim(
+        self: &Arc<Self>,
+        database: &Database,
+        owner: &crate::db::ProxyRequestOwner,
+        fence: Uuid,
+        reservation: &UsageReservation,
+        duration_ms: i64,
+    ) -> Result<bool, crate::error::AppError> {
+        let Some(claim) = database.cancelled_first_claim(owner, fence).await? else {
+            return Ok(false);
+        };
+        if claim.account_id != reservation.account_id
+            || claim.key_id != reservation.key_id
+            || claim.reservation_id != reservation.id
+        {
+            return Ok(false);
+        }
+        self.register_claim(claim);
+        self.record_transport_non_delivery(owner.request_id, true);
+        self.submit_cancelled(
+            owner.request_id,
+            reservation,
+            duration_ms,
+            "upstream_response_headers",
+        );
+        Ok(true)
+    }
+
     pub(crate) fn submit_cancelled(
         self: &Arc<Self>,
         request_id: Uuid,

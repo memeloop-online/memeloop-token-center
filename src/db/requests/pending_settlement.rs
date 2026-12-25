@@ -6,7 +6,7 @@ use super::super::*;
 const RESERVATION_CONTRACT_SQL: &str = "SELECT r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,q.upstream_account_id,q.model_route_id,q.upstream_model FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id WHERE r.id = $1 AND r.key_id = $2 AND q.id = $3 AND r.status = 'reserved'";
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -292,8 +292,59 @@ impl Database {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn claim_dispatch(
+        &self,
+        owner: &ProxyRequestOwner,
+        input: i64,
+        output: i64,
+        tier: Option<&str>,
+        created: Option<i64>,
+        checkout: Option<crate::db::AdmissionConnection>,
+        first: Option<FirstDispatch<'_>>,
+    ) -> Result<PendingProxySettlementClaim, AppError> {
+        self.claim_dispatch_with_fence(
+            owner,
+            input,
+            output,
+            tier,
+            created,
+            checkout,
+            first,
+            Uuid::now_v7(),
+        )
+        .await
+    }
+
+    // The caller retains this fresh fence only while awaiting the first
+    // registration. Neither a lease expiry nor an operational 502 proves
+    // that dispatch did not start.
+    pub(crate) async fn cancelled_first_claim(
+        &self,
+        owner: &ProxyRequestOwner,
+        fence: Uuid,
+    ) -> Result<Option<PendingProxySettlementClaim>, AppError> {
+        let row = sqlx::query(
+            "SELECT request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json
+             FROM pending_proxy_settlements p WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3
+               AND reservation_id=$4 AND owner_token=$5 AND fence=$6 AND state='pending'
+               AND receipt_id IS NULL AND unknown_reason IS NULL
+               AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=p.request_id)",
+        )
+        .bind(owner.request_id.to_string())
+        .bind(owner.tenant_id.to_string())
+        .bind(owner.key_id.to_string())
+        .bind(owner.reservation_id.to_string())
+        .bind(owner.token.to_string())
+        .bind(fence.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(recovery_claim).transpose()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn claim_dispatch_with_fence(
         &self,
         owner: &ProxyRequestOwner,
         input_token_ceiling: i64,
@@ -302,6 +353,7 @@ impl Database {
         request_created_at: Option<i64>,
         mut checkout: Option<crate::db::AdmissionConnection>,
         first: Option<FirstDispatch<'_>>,
+        fence: Uuid,
     ) -> Result<PendingProxySettlementClaim, AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
             return Err(conflict());
@@ -336,7 +388,6 @@ impl Database {
                 output_token_ceiling,
                 tier,
             ))?;
-            let fence = Uuid::now_v7();
             // A single implicit transaction is safe only for an exact new
             // claim. Lock before sampling the lease clock, then compare every
             // predicted contract term with the database (including price bytes).
@@ -528,13 +579,20 @@ impl Database {
         )))
             .bind(owner.request_id.to_string()).bind(owner.tenant_id.to_string())
             .bind(owner.key_id.to_string()).bind(account_id.to_string()).bind(owner.reservation_id.to_string())
-            .bind(owner.token.to_string()).bind(Uuid::now_v7().to_string()).bind(&contract_digest)
+            .bind(owner.token.to_string()).bind(fence.to_string()).bind(&contract_digest)
             .bind(contract_json).bind(now).fetch_optional(&mut *tx).await?
             .ok_or_else(conflict)?;
         let fence = parse_uuid(fence)?;
         // Do not write delivery_prepared/started: registration is neither
         // downstream delivery evidence nor a prohibition on route failover.
         tx.commit().await?;
+        #[cfg(test)]
+        if crate::db::test_support::DISPATCH_COMMITTED
+            .try_with(|ready| ready.notify_one())
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
         Ok(claim(account_id, fence, contract_digest))
     }
 

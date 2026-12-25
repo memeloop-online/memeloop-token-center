@@ -1,4 +1,9 @@
 use super::Database;
+pub(crate) use super::requests::pending_settlement::tests::Fixture as DispatchFixture;
+
+tokio::task_local! {
+    pub(crate) static DISPATCH_COMMITTED: std::sync::Arc<tokio::sync::Notify>;
+}
 
 /// A second runtime over an already migrated fixture must verify its own track.
 /// Do not share the migrating runtime's in-memory capability receipt.
