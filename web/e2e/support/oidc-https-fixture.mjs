@@ -22,11 +22,7 @@ const close = server => new Promise(resolve => {
   server.close(resolve); server.closeAllConnections();
 });
 
-export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 41741, issuerPort = 41742 }) {
-  // Host cookies ignore ports: localhost and 127.0.0.1 intentionally differ.
-  const origin = `https://localhost:${operatorPort}`;
-  const issuer = `https://127.0.0.1:${issuerPort}/`;
-  const callback = `${origin}/operator/auth/callback`;
+export async function startOidcHttpsFixture({ directory, controlPort, operatorPort = 0, issuerPort = 0 }) {
   const tlsDirectory = join(directory, 'oidc-tls');
   const chromiumHome = join(tlsDirectory, 'chromium-home');
   const nss = join(chromiumHome, '.pki', 'nssdb');
@@ -105,8 +101,12 @@ export async function startOidcHttpsFixture({ directory, controlPort, operatorPo
     proxy.on('error', () => { if (!response.headersSent) response.writeHead(502); response.end(); });
     request.pipe(proxy);
   });
-  await listen(idp, issuerPort);
-  try { await listen(operator, operatorPort); } catch (error) { await close(idp); throw error; }
+  await listen(operator, operatorPort);
+  // Host cookies ignore ports: localhost and 127.0.0.1 intentionally differ.
+  const origin = `https://localhost:${operator.address().port}`;
+  const callback = `${origin}/operator/auth/callback`;
+  try { await listen(idp, issuerPort); } catch (error) { await close(operator); throw error; }
+  const issuer = `https://127.0.0.1:${idp.address().port}/`;
   return {
     origin, issuer, chromiumHome, ca, receipts,
     environment: { MTC_OPERATOR_ORIGIN: `${origin}/`, MTC_OPERATOR_OIDC_ISSUER: issuer, MTC_OPERATOR_OIDC_CLIENT_ID: clientId, MTC_OPERATOR_OIDC_CLIENT_SECRET: clientSecret, MTC_OPERATOR_OIDC_GROUP_IDS_CLAIM: 'mtc_group_ids', MTC_OPERATOR_OIDC_ROLE_IDS_CLAIM: 'mtc_role_ids', SSL_CERT_FILE: ca, NODE_EXTRA_CA_CERTS: ca },
