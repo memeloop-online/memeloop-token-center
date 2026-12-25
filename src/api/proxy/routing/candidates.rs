@@ -112,7 +112,8 @@ pub(in crate::api::proxy) struct CandidatePreparationSummary {
     examined: usize,
     retired_provider: usize,
     unavailable_snapshot: usize,
-    pub(in crate::api::proxy) stale_pairs: std::collections::BTreeSet<(Uuid, Uuid)>,
+    // Preserve selection order only for pairs eligible for a fresh pass.
+    pub(in crate::api::proxy) stale_pairs: std::collections::BTreeMap<(Uuid, Uuid), usize>,
     protocol_mismatch: usize,
     incompatible_usage: usize,
     reservation_metadata_unavailable: usize,
@@ -144,15 +145,18 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
             );
             continue;
         }
-        let route = match request
+        // Includes shared-reader wait and credential hydration, not just SQL.
+        let load = std::time::Instant::now();
+        let loaded = request
             .state
             .db
             .load_authorized_upstream_candidate_diagnostic(
                 &candidate,
                 request.state.config.key_pepper.as_bytes(),
             )
-            .await
-        {
+            .await;
+        let detail_ms = load.elapsed().as_millis() as u64;
+        let route = match loaded {
             Ok((Some(route), _)) => route,
             Ok((None, reason)) => {
                 let reason = reason.unwrap_or("snapshot_unavailable");
@@ -162,7 +166,8 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
                 ) {
                     summary
                         .stale_pairs
-                        .insert((candidate.route_id, candidate.account_id));
+                        .entry((candidate.route_id, candidate.account_id))
+                        .or_insert(summary.examined);
                 }
                 tracing::info!(
                     stage = "candidate_snapshot_unavailable",
@@ -249,11 +254,19 @@ pub(in crate::api::proxy) async fn next_planned_proxy_candidate(
             );
             continue;
         }
+        let planning = std::time::Instant::now();
         let planned = plan_proxy_route(ProxyRoutePlanInput {
             request,
             route,
             preparation_now: unix_millis(),
         });
+        tracing::info!(
+            request_id = %request.request_id,
+            upstream_account_id = %account_id,
+            detail_ms,
+            plan_us = planning.elapsed().as_micros() as u64,
+            "authorized candidate timings"
+        );
         match planned {
             Ok(planned) => return Ok(Some(planned)),
             Err(AppError::CompactionProducerUnavailable) => {
