@@ -408,7 +408,9 @@ impl IntoResponse for AppError {
         let (mut message, mut message_en) = render_bilingual(code, facts);
         match &self {
             Self::BadRequest(detail) => {
-                if let Some(field) = request_field_fact(detail) {
+                if detail == PRIVATE_SCOPE_REQUIRED {
+                    message = "该地址指向私网。请填写公网地址，或由全局管理员选择私网访问。".into();
+                } else if let Some(field) = request_field_fact(detail) {
                     message.push_str("字段 ");
                     message.push_str(field);
                     message.push('。');
@@ -490,6 +492,8 @@ pub(crate) fn is_public_error_code(code: &str) -> bool {
         .strip_prefix("http_")
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
+
+pub(crate) const PRIVATE_SCOPE_REQUIRED: &str = "this host resolves to private addresses. Use a public endpoint or have a global operator select private network access.";
 
 /// 服务端自己写的短句可以原样放进 `message_en`。用户输入、地址和超长内容不放。
 fn specific_public_sentence(prefix: &str, detail: &str) -> Option<String> {

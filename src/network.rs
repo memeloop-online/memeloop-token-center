@@ -157,8 +157,13 @@ fn validate_addresses(
     let all_safe_private = addresses
         .iter()
         .all(|address| is_safe_private_upstream_ip(address.ip()));
-    if scope == OutboundScope::Private && all_safe_private {
-        return Ok(());
+    if all_safe_private {
+        return match scope {
+            OutboundScope::Private => Ok(()),
+            OutboundScope::Public => Err(AppError::BadRequest(
+                crate::error::PRIVATE_SCOPE_REQUIRED.into(),
+            )),
+        };
     }
     if addresses
         .iter()
@@ -1703,7 +1708,10 @@ mod tests {
             "192.168.1.10:443".parse().unwrap(),
         ];
         assert!(validate_addresses(&private, OutboundScope::Private, false).is_ok());
-        assert!(validate_addresses(&private, OutboundScope::Public, false).is_err());
+        assert!(matches!(
+            validate_addresses(&private, OutboundScope::Public, false),
+            Err(AppError::BadRequest(detail)) if detail == crate::error::PRIVATE_SCOPE_REQUIRED
+        ));
 
         let tailnet = ["100.64.0.16:443".parse().unwrap()];
         assert!(validate_addresses(&tailnet, OutboundScope::Private, false).is_ok());
