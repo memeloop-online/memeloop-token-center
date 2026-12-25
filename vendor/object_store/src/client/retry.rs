@@ -59,7 +59,7 @@ impl crate::Error {
     /// Inspect typed causes only, including errors wrapped by a provider.
     pub fn request_diagnostics(&self) -> Option<RequestDiagnostics> {
         let mut cause = std::error::Error::source(self)?;
-        for _ in 0..12 {
+        loop {
             if let Some(error) = cause.downcast_ref::<RetryError>() {
                 let class = match error.inner() {
                     RequestError::BareRedirect => "redirect",
@@ -94,7 +94,6 @@ impl crate::Error {
             }
             cause = cause.source()?;
         }
-        None
     }
 }
 
