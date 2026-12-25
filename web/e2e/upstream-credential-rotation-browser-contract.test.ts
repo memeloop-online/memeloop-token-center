@@ -33,7 +33,10 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
         { ...builtinApiKeyCredential, title: 'API key through an account proxy', required: ['type', 'value', 'proxy_url'], properties: { ...builtinApiKeyCredential.properties, type: { const: 'api_key_proxy' }, proxy_url: { type: 'string', writeOnly: true } } },
       ] } };
       const writes: { method: string; path: string; body: Record<string, unknown> }[] = [];
-      await page.route('**/*', route => {
+      let releaseList!: () => void;
+      const listGate = new Promise<void>(resolve => { releaseList = resolve; });
+      let firstRefresh = true;
+      await page.route('**/*', async route => {
         const request = route.request(); const url = new URL(request.url());
         assert.equal(url.origin, origin);
         if (!url.pathname.startsWith('/internal/')) return route.continue();
@@ -47,7 +50,14 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
           return route.fulfill({ status: 400, json: {} });
         }
         if (url.pathname === '/internal/v1/provider-types') return route.fulfill({ json: [provider] });
-        if (url.pathname === '/internal/v1/upstreams') return route.fulfill({ json: writes.length ? [account] : [] });
+        if (url.pathname === '/internal/v1/upstreams') {
+          if (writes.length && firstRefresh) {
+            firstRefresh = false;
+            await listGate;
+            if (zh) return route.fulfill({ status: 503, json: { error: { message: 'Fixture refresh failed' } } });
+          }
+          return route.fulfill({ json: writes.length ? [account] : [] });
+        }
         if (url.pathname.endsWith('/models')) return route.fulfill({ json: { account_id: account.id, credential_generation: account.credential_generation, status: 'unknown', last_attempt_at: null, last_success_at: null, expires_at: null, error_code: null, models: [], disabled_models: [] } });
         return route.fulfill({ json: [] });
       });
@@ -60,10 +70,41 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
       const key = create.locator('#root_credential_value');
       assert.equal(await key.getAttribute('required'), null);
       await key.fill('fixture-cleared-key'); await key.fill('');
-      await create.locator('button[type="submit"]').click();
       const detail = page.locator('.provider-detail-workspace');
       const pending = zh ? '已停用 · API 密钥待填写' : 'Disabled · API key needed';
-      await detail.getByText(pending, { exact: true }).waitFor();
+      const form = page.locator('.upstream-credential-rotation');
+      const invalid = form.getByRole('alert').filter({ hasText: copy.invalid });
+      try {
+        await Promise.all([
+          page.waitForRequest(request => request.method() === 'GET' && new URL(request.url()).pathname === '/internal/v1/upstreams'),
+          create.locator('button[type="submit"]').click(),
+        ]);
+        await detail.getByText(pending, { exact: true }).waitFor();
+        await detail.getByRole('button', { name: zh ? '危险操作' : 'Danger zone', exact: true }).click();
+        assert.equal(await detail.getByRole('button', { name: zh ? '删除' : 'Remove', exact: true }).isEnabled(), true,
+          'a confirmed creation must release account actions before the directory refresh completes');
+        if (zh) {
+          await detail.getByRole('button', { name: '填写 API 密钥', exact: true }).click();
+          await form.getByRole('button', { name: copy.submit, exact: true }).click();
+          await invalid.waitFor();
+        }
+      } finally { releaseList(); }
+      if (zh) {
+        const failure = page.getByRole('alert').filter({ hasText: '账号已保存。重新读取列表即可查看。' });
+        await failure.waitFor();
+        assert.equal(await invalid.isVisible(), true, 'a late list failure preserves the new action error');
+        const [retry] = await Promise.all([
+          page.waitForResponse(response => response.request().method() === 'GET' && new URL(response.url()).pathname === '/internal/v1/upstreams'),
+          failure.getByRole('button', { name: '重试', exact: true }).click(),
+        ]);
+        assert.equal(retry.status(), 200);
+        await failure.waitFor({ state: 'detached' });
+      }
+      await page.locator('.mtc-resource-boundary[aria-busy="false"]').filter({ has: detail.or(form) }).waitFor();
+      if (zh) {
+        assert.equal(await invalid.isVisible(), true, 'a successful retry only clears directory feedback');
+        await form.getByRole('button', { name: copy.back, exact: true }).click();
+      }
       assert.deepEqual(writes, [{ method: 'POST', path: '/internal/v1/upstreams', body: {
         name: account.name, driver: account.driver, tenant_external_id: account.tenant_external_id, config: account.config, credential: { type: 'api_key', pending: true },
       } }]);
@@ -77,7 +118,6 @@ test('a blank direct HTTP API key creates a disabled account and first entry nev
       assert.equal(await enable.isDisabled(), true);
       assert.equal(await detail.locator('[data-inline-edit-trigger]').count(), 0);
       await detail.getByRole('button', { name: zh ? '填写 API 密钥' : 'Add API key', exact: true }).click();
-      const form = page.locator('.upstream-credential-rotation');
       await form.getByRole('heading', { name: zh ? `填写 ${account.name} 的 API 密钥` : `Add API key for ${account.name}`, exact: true }).waitFor();
       assert.equal(await form.getByRole('combobox').count(), 0);
       assert.equal(await form.locator('.secret-input input').count(), 1);
