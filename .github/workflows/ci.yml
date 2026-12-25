@@ -1292,6 +1292,8 @@ jobs:
           node tests/load/postgres_explain.ts \
             --output /tmp/postgres-explain-${GITHUB_SHA}.json
       - name: Retain PostgreSQL scale-plan evidence
+        # PRs enforce the same plans and latency; release evidence uses the merged SHA.
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: postgres-explain-${{ github.sha }}
