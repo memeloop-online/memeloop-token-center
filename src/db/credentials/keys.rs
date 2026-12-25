@@ -604,6 +604,8 @@ impl Database {
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        } else if input.policy.weekly_budget.is_some() {
+            crate::db::billing::sync_weekly_budget(&mut tx, key_id, now).await?;
         }
 
         tx.commit().await?;
@@ -617,17 +619,21 @@ impl Database {
         validate_key_policy(&policy)?;
         let policy_json = serde_json::to_string(&policy)
             .map_err(|_| AppError::internal("keys_update_key_policy_1"))?;
+        let mut tx = self.begin_write_transaction().await?;
+        let now = unix_millis();
         let result = sqlx::query(
             "UPDATE key_records SET policy_json = $1, updated_at = $2 WHERE id = $3 AND status = 'active'",
         )
         .bind(policy_json)
-        .bind(unix_millis())
+        .bind(now)
         .bind(key_id.to_string())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound);
         }
+        crate::db::billing::sync_weekly_budget(&mut tx, key_id, now).await?;
+        tx.commit().await?;
         Ok(policy)
     }
 
@@ -864,7 +870,15 @@ impl Database {
         .try_get("amount")?;
         let weekly_cutoff = captured_at.saturating_sub(7 * 86_400_000);
         let weekly = sqlx::query(
-            "SELECT CAST(COALESCE(SUM(amount_micros), 0) AS BIGINT) AS amount, MIN(settled_at) AS oldest FROM key_budget_usage_events WHERE key_id = $1 AND settled_at >= $2",
+            "WITH current_week AS (
+                SELECT c.consumed_micros,c.period_end FROM subscription_entitlements e
+                JOIN entitlement_cycles c ON c.id=e.current_cycle_id
+                WHERE e.account_id=(SELECT account_id FROM key_records WHERE id=$1)
+                AND e.provider='weekly-budget' AND e.status='active' AND e.external_subscription_id=$1
+             ) SELECT CAST(COALESCE((SELECT consumed_micros FROM current_week), SUM(amount_micros), 0) AS BIGINT) AS amount,
+                      MIN(settled_at) AS oldest, (SELECT period_end FROM current_week) AS period_end
+               FROM key_budget_usage_events WHERE key_id=$1 AND settled_at >= $2
+               AND NOT EXISTS (SELECT 1 FROM current_week)",
         )
         .bind(&key_id_string)
         .bind(weekly_cutoff)
@@ -936,7 +950,9 @@ impl Database {
                 policy.weekly_budget.as_deref(),
                 weekly_settled,
                 key_reserved_micros,
-                weekly_oldest.map(|oldest| oldest.saturating_add(7 * 86_400_000)),
+                weekly
+                    .try_get::<Option<i64>, _>("period_end")?
+                    .or_else(|| weekly_oldest.map(|oldest| oldest.saturating_add(7 * 86_400_000))),
             )?,
             lifetime_budget: key_budget_snapshot(
                 policy.lifetime_budget.as_deref(),
@@ -1750,6 +1766,115 @@ mod tests {
             .unwrap();
         assert_ne!(other_tenant.key_id, first.key_id);
     }
+
+    #[tokio::test]
+    async fn prepaid_weekly_budget_funds_only_zero_balance_and_refills_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("weekly-budget.db").display()
+        );
+        let database = Database::connect(&database_url).await.unwrap();
+        database.migrate().await.unwrap();
+        let pepper = b"a downstream key pepper longer than thirty-two bytes";
+        let policy = |limit: &str| KeyPolicy {
+            enforcement_mode: EnforcementMode::Prepaid,
+            weekly_budget: Some(limit.to_owned()),
+            ..KeyPolicy::default()
+        };
+        let request = |alias: &str, initial_balance| CreateKeyInput {
+            tenant_external_id: "tenant".to_owned(),
+            principal_external_id: "member".to_owned(),
+            alias: alias.to_owned(),
+            currency: "USD".to_owned(),
+            policy: policy("100"),
+            initial_balance,
+            idempotency_key: None,
+        };
+        let available = async |id| {
+            database
+                .key_limit_snapshot(id)
+                .await
+                .unwrap()
+                .available_balance
+        };
+        let issued = database
+            .create_key(request("weekly", Decimal::ZERO), pepper)
+            .await
+            .unwrap();
+        let id = issued.key_id;
+        assert_eq!(available(id).await, "100");
+        assert!(matches!(
+            database
+                .grant(
+                    issued.account_id,
+                    Decimal::ONE,
+                    "external",
+                    "weekly-external-grant"
+                )
+                .await,
+            Err(AppError::Conflict(_))
+        ));
+        database.update_key_policy(id, policy("7")).await.unwrap();
+        assert_eq!(available(id).await, "7");
+
+        // Leave a partial balance so a no-op and an additive refill both fail.
+        let key = database
+            .authenticate_key(&issued.key, pepper)
+            .await
+            .unwrap();
+        let price = database
+            .upsert_model_price("weekly", "USD", Decimal::ZERO, Decimal::ONE)
+            .await
+            .unwrap();
+        let reservation = database
+            .reserve_usage(&key, &price, 0, 5_000_000)
+            .await
+            .unwrap();
+        let later = unix_millis() + 8 * 86_400_000;
+        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
+        database
+            .settle_usage(&reservation, 0, 5_000_000)
+            .await
+            .unwrap();
+        assert_eq!(available(id).await, "2");
+        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 1);
+        assert_eq!(available(id).await, "7");
+        assert_eq!(
+            database
+                .key_limit_snapshot(id)
+                .await
+                .unwrap()
+                .weekly_budget
+                .settled,
+            "0"
+        );
+        assert_eq!(database.renew_weekly_budgets(later).await.unwrap(), 0);
+        assert_eq!(available(id).await, "7");
+
+        let funded = database
+            .create_key(request("funded", Decimal::TWO), pepper)
+            .await
+            .unwrap();
+        assert_eq!(available(funded.key_id).await, "2");
+        database
+            .update_key_policy(funded.key_id, policy("7"))
+            .await
+            .unwrap();
+        assert_eq!(available(funded.key_id).await, "2");
+
+        let mut existing = request("existing", Decimal::ZERO);
+        existing.policy.weekly_budget = None;
+        let existing = database.create_key(existing, pepper).await.unwrap();
+        for _ in 0..2 {
+            database
+                .update_key_policy(existing.key_id, policy("7"))
+                .await
+                .unwrap();
+            assert_eq!(available(existing.key_id).await, "7");
+        }
+    }
+
     #[tokio::test]
     async fn alias_and_limit_snapshot_keep_stable_identity_and_authoritative_concurrency() {
         let directory = tempfile::tempdir().unwrap();

@@ -208,6 +208,7 @@ impl Database {
             .await?
             .ok_or(AppError::NotFound)?;
         let currency: String = row.try_get("currency")?;
+        super::entitlements::require_independent_wallet(&mut tx, account_id).await?;
         let usage_snapshot = account_usage_snapshot(&mut tx, account_id, now).await?;
         let inserted = sqlx::query(
             "INSERT INTO ledger_entries (id, account_id, kind, amount_micros, currency, source, idempotency_key, created_at, account_usage_micros_snapshot) VALUES ($1, $2, 'grant', $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",

@@ -452,6 +452,19 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     periodic!(
+        "weekly_budgets",
+        Duration::from_secs(60),
+        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
+            if let Err(error) = state
+                .db
+                .renew_weekly_budgets(crate::db::unix_millis())
+                .await
+            {
+                tracing::error!(%error, "weekly allowance renewal failed");
+            }
+        }
+    );
+    periodic!(
         "maintenance",
         MAINTENANCE_INTERVAL,
         async |state: &AppState, _shutdown: &watch::Receiver<bool>| {

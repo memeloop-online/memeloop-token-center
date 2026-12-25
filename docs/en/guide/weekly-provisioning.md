@@ -1,6 +1,6 @@
 # Backend provisioning and weekly allowances
 
-For a fresh allowance every Monday with no carryover, have the backend reconcile an entitlement at each cycle boundary. For a cap on spending over any seven days, use a rolling weekly budget. If both apply, spending last week can still limit this week's usage.
+For a prepaid credential, set `body.policy = { weekly_budget: "10.00" }` and omit `initial_balance` or set it to `"0"`. The account receives 10 currency units immediately. Every seven days from the first grant, the worker restores the allowance to 10 without carrying unused funds forward. Editing the amount preserves spending already recorded in that cycle. Clearing the weekly budget withdraws unused allowance and ends renewal.
 
 ## Prepare a service credential
 
@@ -16,7 +16,9 @@ Both operation pages provide Node.js examples generated from OpenAPI. Set `MTC_C
 2. Persist an idempotency key such as `app:member-42:create:v1`. On 201, store `result.key` in a secret manager and associate `key_id` and `account_id` with the user. Reuse this account in subsequent weeks.
 3. After a timeout, retry the same request with the same tenant and idempotency key. The provisioning response can be replayed for 24 hours. If it has expired, locate the original account and arrange authorized rotation. Do not provision again with another key.
 
-## Fund the first and subsequent weeks
+## Use an external subscription schedule
+
+For Monday resets or contract-specific billing dates, leave `weekly_budget` unset and reconcile entitlements from the application backend.
 
 Use [Reconcile an entitlement](../api/reconcileEntitlement.md) with the returned `account_id`. Keep the provider, subscription ID and currency stable. Compute weekly boundaries in the business time zone; the example uses Unix milliseconds. `desired` is the target total for the cycle, not an increment. Use decimal strings with up to six fractional digits.
 
@@ -26,4 +28,4 @@ Retry the same event with the original body and idempotency key. On 409, check t
 
 ## Limit rolling spend only
 
-In the provisioning example set `body.policy = { weekly_budget: "10.00" };` and fund the account separately. This per-credential cap uses the account currency. Each settled charge leaves the window after 168 hours; pending reservations also reduce available headroom. The cap does not add funds or reset on Monday.
+For independently funded accounts and credentials created with a positive initial balance, `weekly_budget` caps spending over the last 168 hours. Pending reservations also reduce available headroom.

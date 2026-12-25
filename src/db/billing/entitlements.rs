@@ -2,6 +2,163 @@ use std::collections::BTreeSet;
 
 use super::super::*;
 
+const WEEK_MS: i64 = 7 * 86_400_000;
+
+// Called under the same account lock as the independent credit operation.
+pub(super) async fn require_independent_wallet(
+    tx: &mut Transaction<'_, Any>,
+    account_id: Uuid,
+) -> Result<(), AppError> {
+    if sqlx::query(
+        "SELECT 1 FROM subscription_entitlements
+         WHERE account_id=$1 AND provider='weekly-budget' AND status='active'",
+    )
+    .bind(account_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some()
+    {
+        return Err(AppError::Conflict(
+            "Clear the weekly allowance before funding this wallet separately".into(),
+        ));
+    }
+    Ok(())
+}
+
+// The caller owns the key row (insert, policy update, or renewal). The existing
+// entitlement ledger accounts for spent credit and withdraws unused credit.
+pub(crate) async fn sync_weekly_budget(
+    tx: &mut Transaction<'_, Any>,
+    key_id: Uuid,
+    now: i64,
+) -> Result<bool, AppError> {
+    let row = sqlx::query(
+        "SELECT k.tenant_id, t.external_id, k.account_id, k.currency, k.policy_json,
+                e.version, e.status, c.period_start, c.period_end, c.desired_micros
+         FROM key_records k JOIN tenants t ON t.id=k.tenant_id
+         LEFT JOIN subscription_entitlements e ON e.account_id=k.account_id
+            AND e.provider='weekly-budget' AND e.external_subscription_id=k.id
+         LEFT JOIN entitlement_cycles c ON c.id=e.current_cycle_id
+         WHERE k.id=$1 AND k.status='active' AND k.archived_at IS NULL",
+    )
+    .bind(key_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else { return Ok(false) };
+    let policy: KeyPolicy = serde_json::from_str(&row.try_get::<String, _>("policy_json")?)
+        .map_err(|_| AppError::internal("weekly_budget_policy"))?;
+    let active = row.try_get::<Option<String>, _>("status")?.as_deref() == Some("active");
+    let tenant_id: String = row.try_get("tenant_id")?;
+    let tenant_external_id: String = row.try_get("external_id")?;
+    let version = row.try_get::<Option<i64>, _>("version")?.unwrap_or(0) + 1;
+    let provider = "weekly-budget".to_owned();
+    let external_subscription_id = key_id.to_string();
+    let source = "weekly-budget".to_owned();
+    let amount = policy
+        .weekly_budget
+        .filter(|_| policy.enforcement_mode.enforces_prepaid_limits());
+    if amount.is_none() && !active {
+        return Ok(false);
+    }
+    let account: String = row.try_get("account_id")?;
+    let account_id = parse_uuid(account.clone())?;
+    lock_entitlement_account(tx, account_id, &tenant_id, None).await?;
+    // An independent wallet keeps the spending cap even after it is exhausted.
+    let wallet = sqlx::query(
+        "SELECT 1 FROM ledger_entries WHERE account_id=$1 AND kind='grant'
+         UNION ALL SELECT 1 FROM subscription_entitlements
+         WHERE account_id=$2 AND provider <> 'weekly-budget' LIMIT 1",
+    )
+    .bind(&account)
+    .bind(&account)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some();
+    let Some(amount) = amount.filter(|_| !wallet) else {
+        if !active {
+            return Ok(false);
+        }
+        let cancel = CancelEntitlementInput {
+            tenant_external_id,
+            provider,
+            external_subscription_id,
+            external_cycle_id: None,
+            version,
+            source,
+        };
+        cancel_entitlement_snapshot(tx, &tenant_id, &cancel, Uuid::now_v7(), now).await?;
+        return Ok(true);
+    };
+    let desired_micros = decimal_to_micros(
+        Decimal::from_str_exact(&amount).map_err(|_| AppError::internal("weekly_budget_amount"))?,
+    )?;
+    let start = row
+        .try_get::<Option<i64>, _>("period_start")?
+        .unwrap_or(now);
+    let period_start = start + (now - start).max(0) / WEEK_MS * WEEK_MS;
+    if active
+        && row.try_get::<i64, _>("period_end")? > now
+        && row.try_get::<i64, _>("desired_micros")? == desired_micros
+    {
+        return Ok(false);
+    }
+    let input = ReconcileEntitlementInput {
+        tenant_external_id,
+        account_id,
+        provider,
+        external_subscription_id,
+        external_cycle_id: period_start.to_string(),
+        period_start,
+        period_end: period_start + WEEK_MS,
+        currency: row.try_get("currency")?,
+        desired_micros,
+        version,
+        source,
+        proration_json: None,
+    };
+    reconcile_entitlement_snapshot(tx, &tenant_id, &input, Uuid::now_v7(), now).await?;
+    Ok(true)
+}
+
+impl Database {
+    pub async fn renew_weekly_budgets(&self, now: i64) -> Result<u64, AppError> {
+        let due = sqlx::query(
+            "SELECT k.id FROM subscription_entitlements e
+             JOIN entitlement_cycles c ON c.id=e.current_cycle_id
+             JOIN key_records k ON k.id=e.external_subscription_id AND k.account_id=e.account_id
+             WHERE e.provider='weekly-budget' AND e.status='active' AND c.period_end <= $1
+             AND k.status='active' AND k.archived_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM credit_accounts a WHERE a.id=k.account_id AND a.reserved_micros>0)",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut renewed = 0;
+        for row in due {
+            let key_id = parse_uuid(row.try_get("id")?)?;
+            let mut tx = self.begin_write_transaction().await?;
+            if matches!(self.backend, DatabaseBackend::PostgreSql)
+                && sqlx::query("SELECT id FROM key_records WHERE id=$1 FOR UPDATE SKIP LOCKED")
+                    .bind(key_id.to_string())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_none()
+            {
+                continue;
+            }
+            match sync_weekly_budget(&mut tx, key_id, now).await {
+                Ok(changed) => {
+                    tx.commit().await?;
+                    renewed += u64::from(changed);
+                }
+                Err(AppError::Conflict(_)) => tx.rollback().await?,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(renewed)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ReconcileEntitlementInput {
     pub tenant_external_id: String,
@@ -617,6 +774,9 @@ async fn reconcile_entitlement_snapshot(
     now: i64,
 ) -> Result<EntitlementReconcileResult, AppError> {
     lock_entitlement_account(tx, input.account_id, tenant_id, Some(&input.currency)).await?;
+    if input.provider != "weekly-budget" {
+        require_independent_wallet(tx, input.account_id).await?;
+    }
     let existing = sqlx::query(
         "SELECT id, account_id, status, version, current_cycle_id FROM subscription_entitlements WHERE tenant_id = $1 AND provider = $2 AND external_subscription_id = $3",
     )
@@ -1014,6 +1174,11 @@ fn entitlement_view(row: AnyRow) -> Result<EntitlementView, AppError> {
 
 fn validate_entitlement_identity(value: &str, field: &str) -> Result<(), AppError> {
     let value = value.trim();
+    if field == "provider" && value == "weekly-budget" {
+        return Err(AppError::BadRequest(
+            "weekly-budget is managed by the key policy".into(),
+        ));
+    }
     if value.is_empty()
         || value.len() > 200
         || !value
