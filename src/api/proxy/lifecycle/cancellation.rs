@@ -46,6 +46,43 @@ impl DispatchPreparation {
     }
 }
 
+impl CancelledRequest {
+    async fn register(
+        &mut self,
+        reservation: &UsageReservation,
+        input: i64,
+        output: i64,
+        tier: Option<&str>,
+        checkout: Option<crate::db::AdmissionConnection>,
+        first: Option<crate::db::FirstDispatch<'_>>,
+    ) -> Result<crate::db::PendingProxySettlementClaim, AppError> {
+        let fence = self.preparation.begin();
+        // Component preparation can resize the hold before the first claim.
+        // Drop must see that contract even if COMMIT wins but its reply is lost.
+        let initial = matches!(self.preparation, DispatchPreparation::RegisteringFirst(_));
+        if initial {
+            self.reservation.clone_from(reservation);
+        }
+        let claim = self
+            .database
+            .claim_dispatch_with_fence(
+                &self.identity,
+                input,
+                output,
+                tier,
+                Some(self.request_created_at),
+                checkout,
+                first,
+                fence,
+            )
+            .await?;
+        if !initial {
+            self.reservation.clone_from(reservation);
+        }
+        Ok(claim)
+    }
+}
+
 impl CancellationGuard {
     pub(in crate::api::proxy) fn arm(
         &mut self,
@@ -92,25 +129,20 @@ impl CancellationGuard {
             .owner
             .as_mut()
             .ok_or(AppError::internal("cancellation_prepare_dispatch_1"))?;
-        let fence = owner.preparation.begin();
         let claim = owner
-            .database
-            .claim_dispatch_with_fence(
-                &owner.identity,
+            .register(
+                &request.reservation,
                 request.input_token_ceiling,
                 request.output_token_ceiling,
                 request.requested_service_tier.as_deref(),
-                Some(owner.request_created_at),
                 checkout,
                 first,
-                fence,
             )
             .await?;
         // No await between consuming the first registration and invalidating
         // its non-send proof. Never restore it for failover or cancellation
         // inside a send, even if the provider never returns headers.
         owner.preparation = DispatchPreparation::MayHaveSent;
-        owner.reservation = request.reservation.clone();
         owner.stage = "upstream_response_headers";
         // Each candidate's in-flight claim starts without delivery evidence.
         // Cancellation during its send must retain financial uncertainty.
@@ -275,6 +307,59 @@ impl Drop for CancellationGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn postgres_component_resize_cancel_after_claim_commit_releases_current_hold_once() {
+        use crate::db::test_support::{DISPATCH_COMMITTED, DispatchFixture};
+        use crate::proxy_lifecycle::{ProxyLifecycleCounter, pending_terminal::Journal};
+        use std::sync::Arc;
+
+        let Some(f) = DispatchFixture::postgres(crate::model::EnforcementMode::Prepaid).await
+        else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let journal = Journal::new(directory.path().to_owned(), f.database.clone());
+        let counter = Arc::new(ProxyLifecycleCounter::default());
+        let mut guard = CancellationGuard::default();
+        let (created, assignment) = f.assign_component().await;
+        guard.arm(
+            f.database.clone(),
+            journal.clone(),
+            proxy_diagnostics::Context::for_request(f.owner.request_id),
+            f.reservation.clone(),
+            counter.start(),
+            (f.owner.clone(), tokio::time::Instant::now(), created),
+        );
+        let resized = f.resize_component(assignment).await;
+        assert_eq!(
+            (f.reservation.reserved_tokens, resized.reserved_tokens),
+            (30, 60)
+        );
+        let ready = Arc::new(tokio::sync::Notify::new());
+        {
+            let registration = guard
+                .owner
+                .as_mut()
+                .unwrap()
+                .register(&resized, 40, 20, None, None, None);
+            tokio::select! {
+                result = DISPATCH_COMMITTED.scope(ready.clone(), registration) => panic!("registration returned before cancellation: {result:?}"),
+                () = ready.notified() => {}
+            }
+        }
+        f.assert_pending().await;
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            counter.wait_for_idle().await;
+            journal.drain().await;
+        })
+        .await
+        .expect("cancelled resized claim must settle");
+        f.assert_applied_once(0).await;
+        journal.stop_for_test().await;
+        f.close().await;
+    }
 
     #[test]
     fn cancellation_cannot_claim_non_delivery_on_a_later_attempt() {

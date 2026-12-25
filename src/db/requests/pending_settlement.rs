@@ -6,7 +6,7 @@ use super::super::*;
 const RESERVATION_CONTRACT_SQL: &str = "SELECT r.account_id,r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.reserved_units,r.price_snapshot_json,q.upstream_account_id,q.model_route_id,q.upstream_model FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id WHERE r.id = $1 AND r.key_id = $2 AND q.id = $3 AND r.status = 'reserved'";
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -586,6 +586,13 @@ impl Database {
         // Do not write delivery_prepared/started: registration is neither
         // downstream delivery evidence nor a prohibition on route failover.
         tx.commit().await?;
+        #[cfg(test)]
+        if crate::db::test_support::DISPATCH_COMMITTED
+            .try_with(|ready| ready.notify_one())
+            .is_ok()
+        {
+            std::future::pending::<()>().await;
+        }
         Ok(claim(account_id, fence, contract_digest))
     }
 
