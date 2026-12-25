@@ -730,18 +730,19 @@ jobs:
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
         run: |
-          # Build both feature sets serially so the foreground tests reuse these
-          # required targets without starting parallel Cargo builds. The
-          # foreground may wait for Cargo's build lock when downloads finish
-          # first; if it acquires the lock first, these commands reuse the
-          # completed target.
+          # Only prebuild the shared all-features targets. The loader test
+          # owns the sole no-default-features build after this one exits.
+          build=$(mktemp -d "$RUNNER_TEMP/host-build.XXXXXX")
           (
-            set -e
+            status=0
             cargo test --locked --all-features --no-run --lib --test plugin_product \
               --test first_party_model_guard --test first_party_preferred_account \
-              --test first_party_soonest_reset
-            cargo test --locked --no-default-features --no-run --test plugin_product
-          ) </dev/null >"$RUNNER_TEMP/host-build.log" 2>&1 &
+              --test first_party_soonest_reset || status=$?
+            echo "$status" > "$build/status.tmp"
+            mv "$build/status.tmp" "$build/status"
+          ) </dev/null >"$build/log" 2>&1 &
+          echo "HOST_BUILD_PID=$!" >> "$GITHUB_ENV"
+          echo "HOST_BUILD_DIR=$build" >> "$GITHUB_ENV"
       - uses: ./.github/actions/prepare-signed-host
       - name: Install signed Preferred Account
         uses: ./.github/actions/install-signed-host-fixture
@@ -779,6 +780,18 @@ jobs:
           "$RUNNER_TEMP/component-tools/wasm-tools" component wit "$planner" > "$RUNNER_TEMP/planner.wit"
           if grep -Eq '^[[:space:]]*import ' "$RUNNER_TEMP/planner.wit"; then exit 1; fi
           grep -E '^[[:space:]]*export memeloop:background-actions/planner@0[.]1[.]0;' "$RUNNER_TEMP/planner.wit"
+      - uses: ./.github/actions/restore-gateway
+        if: needs.memory-binary.outputs.memory == 'true'
+        with:
+          sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
+      - name: Check signed host prebuild before starting another Cargo process
+        run: |
+          while [[ ! -f "$HOST_BUILD_DIR/status" ]] && kill -0 "$HOST_BUILD_PID" 2>/dev/null; do
+            sleep 1
+          done
+          cat "$HOST_BUILD_DIR/log"
+          [[ -f "$HOST_BUILD_DIR/status" ]] || exit 1
+          exit "$(<"$HOST_BUILD_DIR/status")"
       - name: Verify default plugin loader compatibility without revision feature
         run: cargo test --locked --no-default-features --test plugin_product loader_feature_boundary
       - name: Run the signed model-guard through the real host
@@ -807,10 +820,6 @@ jobs:
           set -euo pipefail
           cargo test --locked --all-features --test first_party_soonest_reset -- --ignored
           cargo test --locked --all-features --lib soonest_reset_real_gateway -- --ignored
-      - uses: ./.github/actions/restore-gateway
-        if: needs.memory-binary.outputs.memory == 'true'
-        with:
-          sha256: ${{ needs.memory-binary.outputs.gateway_sha256 }}
       - name: Verify all eleven remaining-quota requests through release HTTP
         if: needs.memory-binary.outputs.memory == 'true'
         env:

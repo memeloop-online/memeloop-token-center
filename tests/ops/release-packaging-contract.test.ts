@@ -172,6 +172,12 @@ test('the signed host and release HTTP checks share the verified installer and g
   const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
   const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
   const gatewayVerify = job.steps!.findIndex(step => step.uses === './.github/actions/restore-gateway');
+  const prebuild = job.steps!.findIndex(step => step.run?.includes('--all-features --no-run'));
+  const join = job.steps!.findIndex(step => step.run?.includes('$HOST_BUILD_DIR/status'));
+  const loader = job.steps!.findIndex(step => step.run?.includes('loader_feature_boundary'));
+  assert.ok(prebuild >= 0 && prebuild < setup && setup < gatewayVerify);
+  assert.ok(gatewayVerify < join && join < loader);
+  assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-default-features'), 1);
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
   assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
   assert.ok(gatewayVerify >= 0 && http > gatewayVerify);
