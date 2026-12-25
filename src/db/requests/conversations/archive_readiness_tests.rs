@@ -7804,6 +7804,45 @@ async fn completed_request_copy_contract(database_url: String) {
         serde_json::from_str::<crate::archive::ConversationBodyReference>(&encoded_atom).unwrap();
     let atom_locator = atom.conversation_body_v1.object_locator;
 
+    // A shared atom can still reference the historical turn including origin.
+    // A valid CAS reference alone must not authorize a different turn.
+    let text = db
+        .read_body_reference(exact.tenant_id, &encoded_atom)
+        .await
+        .unwrap();
+    let mut turn: Value = serde_json::from_str(&text).unwrap();
+    turn["origin"] = serde_json::json!("request");
+    let update_atom =
+        "UPDATE semantic_atoms SET content_json=$3 WHERE tenant_id=$1 AND content_hash=$2";
+    for matches in [true, false] {
+        if !matches {
+            turn["role"] = serde_json::json!("different");
+        }
+        let reference = db
+            .store_body_reference(exact.tenant_id, turn.to_string())
+            .await
+            .unwrap();
+        let result = sqlx::query(update_atom)
+            .bind(exact.tenant_id.to_string())
+            .bind(&atom.conversation_body_v1.blake3_digest)
+            .bind(reference)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+        assert_eq!(
+            db.request_copy_projection_matches(&exact).await.unwrap(),
+            matches
+        );
+    }
+    sqlx::query(update_atom)
+        .bind(exact.tenant_id.to_string())
+        .bind(&atom.conversation_body_v1.blake3_digest)
+        .bind(&encoded_atom)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
     let mut digest_receipt = receipt_value.clone();
     let original_digest = digest_receipt["completed_snapshot_digest_v1"]
         .as_str()

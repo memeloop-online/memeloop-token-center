@@ -3822,6 +3822,18 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
     let upstream = MockServer::start().await;
     let (native_account_id, native_route_id) =
         add_native_chat_standby_route(&fixture, "codex-route-chat-fallback", &upstream.uri()).await;
+    let allowed = json!({
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+        "tool_choice":{"type":"allowed_tools","allowed_tools":{"mode":"required",
+            "tools":[{"type":"function","function":{"name":"lookup"}}]}}
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(allowed.clone()))
+        .respond_with(successful_chat_response())
+        .expect(1)
+        .mount(&upstream)
+        .await;
     Mock::given(method("POST"))
         .and(path(codex_transport::RESPONSES_PATH))
         .respond_with(ResponseTemplate::new(500))
@@ -3855,11 +3867,13 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
         .mount(&upstream)
         .await;
 
-    for extra in [
+    let cases = [
         json!({"temperature": 0.7}),
         json!({"max_tokens": 63}),
         json!({"service_tier": "flex"}),
-    ] {
+        allowed,
+    ];
+    for extra in &cases {
         let mut request = json!({
             "model": fixture.model,
             "messages": [{"role": "user", "content": "translate"}],
@@ -3876,14 +3890,14 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
             .unwrap();
     }
 
-    wait_for_request_settlement(&fixture, 3).await;
+    wait_for_request_settlement(&fixture, cases.len()).await;
     let rows = fixture
         .state
         .db
         .list_requests(fixture.key_id, 10)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), cases.len());
     for row in rows {
         assert_eq!(row.upstream_account_id, Some(native_account_id));
         assert_eq!(row.route_id, Some(native_route_id));
