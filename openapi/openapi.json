@@ -13269,6 +13269,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/SessionDialoguePending"
           }
         }
       }
@@ -15452,7 +15455,7 @@
         ],
         "operationId": "getOwnSessionDialogue",
         "summary": "Read the cleaned session dialogue stored for this owned request",
-        "description": "Returns the cleaned dialogue already stored in Postgres. It does not read the raw request JSON, the raw return JSON, or object storage, and it does not return object locators.",
+        "description": "Returns cleaned dialogue from immutable archive bodies through tenant-scoped context metadata. It does not return raw request or response JSON or object locators.",
         "security": [
           {
             "clientBearer": []
@@ -15485,6 +15488,9 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/SessionDialoguePending"
           }
         }
       }
@@ -18304,6 +18310,36 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/ErrorResponse"
+            }
+          }
+        }
+      },
+      "SessionDialoguePending": {
+        "description": "The request is linked to this session but its dialogue is still being prepared. Retry the same GET later. This transient conflict is not an empty dialogue, even if the original request and response archives are complete.",
+        "headers": {
+          "X-MTC-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "X-MTC-API-Version": {
+            "$ref": "#/components/headers/ApiVersion"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "required": ["error"],
+              "properties": {
+                "error": {
+                  "type": "object",
+                  "required": ["code", "message", "message_en"],
+                  "properties": {
+                    "code": { "type": "string", "enum": ["conflict"] },
+                    "message": { "type": "string" },
+                    "message_en": { "type": "string" }
+                  }
+                }
+              }
             }
           }
         }
