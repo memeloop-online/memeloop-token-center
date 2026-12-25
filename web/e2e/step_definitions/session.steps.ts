@@ -567,6 +567,13 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
   await earlier.click();
   await earlier.waitFor({ state: 'detached' });
   assert.equal(await context.inputValue(), latest);
+
+  // Re-enter through a different off-page turn so stale list focus cannot pass.
+  await openAppRoute(page, 'portal', 'requests');
+  await page.locator(`tr[data-request-id="${manual}"] .table-action`).click();
+  const drawer = page.locator('.drawer[role="dialog"]');
+  await checkContext(manual, () => drawer.locator('.request-detail-session .request-diagnostic-session').click());
+  await drawer.waitFor({ state: 'detached' });
 });
 
 Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身份被拒', async function (this: DogfoodWorld) {
