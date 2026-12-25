@@ -159,10 +159,21 @@ test('route first page and route groups render independently while edits preserv
     await page.waitForFunction(() => document.querySelector('.model-route-list')?.getAttribute('aria-rowcount') === '102');
     assert.equal(await publicModel.inputValue(), 'Edited while catalogs load', 'routes from later pages do not replace the open edit draft');
 
+    await publicModel.fill('Last page route model');
+    const preview = editor.getByRole('region', { name: 'Priority preview for matching mappings' });
+    const priority = editor.getByRole('spinbutton', { name: 'Priority', exact: true });
+    await priority.fill('10');
+    await preview.locator('li:last-child[aria-current="true"]').waitFor();
+    assert.equal(await preview.getByRole('listitem').count(), 2);
+    await priority.fill('-10');
+    await preview.locator('li:first-child[aria-current="true"]').waitFor();
+    await publicModel.fill('Edited while catalogs load');
+    await preview.waitFor({ state: 'detached' });
     await editor.getByRole('button', { name: 'Save', exact: true }).click();
     await page.waitForFunction(() => window.routeLoadingFixture.routeWrites.length === 1);
     const saved = await page.evaluate(() => window.routeLoadingFixture.routeWrites[0]);
     assert.equal(saved?.public_model, 'Edited while catalogs load');
+    assert.equal(saved?.priority, -10);
     assert.deepEqual(saved?.route_group_ids, ['existing-route-group']);
     assert.deepEqual(saved?.granted_credential_ids, ['00000000-0000-4000-8000-000000000042']);
 
