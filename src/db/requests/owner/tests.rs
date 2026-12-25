@@ -524,6 +524,27 @@ async fn postgres_live_owner_survives_thirty_minutes_and_dead_owner_is_reaped_on
 }
 
 #[tokio::test]
+async fn postgres_expired_admission_without_dispatch_does_not_wait_for_orphan_grace() {
+    let Some(fixture) = Fixture::postgres().await else {
+        return;
+    };
+    let (owner, reservation) = fixture.request().await;
+    sqlx::query("UPDATE usage_reservations SET created_at=$1 WHERE id=$2")
+        .bind(unix_millis())
+        .bind(reservation.id.to_string())
+        .execute(&fixture.database.pool)
+        .await
+        .unwrap();
+    let db = &fixture.replica;
+    assert_eq!(db.release_orphaned_reservations(1).await.unwrap(), 0);
+    fixture.expire(&owner).await;
+    assert_eq!(db.release_orphaned_reservations(1).await.unwrap(), 1);
+    assert_eq!(db.release_orphaned_reservations(1).await.unwrap(), 0);
+    fixture.assert_once(&owner, 504, 0).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn postgres_reaper_rechecks_renewal_under_lock_and_races_late_finish_once() {
     let Some(fixture) = Fixture::postgres().await else {
         return;
