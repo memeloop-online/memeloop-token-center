@@ -243,7 +243,11 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   let itemIndex = 0;
   return <div className={`product-app ${collapsed ? 'is-sidebar-collapsed' : ''} ${mobileOpen ? 'is-mobile-nav-open' : ''}`}>
     <a className="app-skip-link" href="#app-main-content">{label(locale, 'skip')}</a>
-    {mobileOpen && <div className="app-nav-backdrop" aria-hidden="true" onMouseDown={() => setMobileOpen(false)} />}
+    {mobileOpen && <div className="app-nav-backdrop" aria-hidden="true" onMouseDown={event => {
+      // The browser's default mousedown focus change would undo opener.focus().
+      event.preventDefault();
+      setMobileOpen(false);
+    }} />}
     <aside className="app-sidebar" id="app-sidebar" aria-label={label(locale, surface)} aria-modal={mobileOpen ? true : undefined} role={mobileOpen ? 'dialog' : undefined} ref={sidebarRef} tabIndex={mobileOpen ? -1 : undefined}>
       <div className="app-brand">
         <img src={siteIconUrl} alt="" />
