@@ -1487,7 +1487,9 @@ impl Context {
         let backend_identity = self.archive.cas_backend_identity()?.map(str::to_owned);
         let mut manifest = super::SemanticManifestV2 {
             format_version: 2,
-            archive_format_version: 2,
+            // Projection v3 preserves compaction events and their replay roles.
+            // The manifest wire format and previously published v2 atoms stay intact.
+            archive_format_version: 3,
             tenant_id: self.tenant,
             session_id: hints
                 .session_id
@@ -1637,6 +1639,63 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn compaction_projection_round_trips_through_the_published_prefix() {
+        let store = ArchiveStore::memory_for_test();
+        let tenant = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let input = store
+            .put_tenant_content(tenant, Bytes::from_static(
+                br#"{"input":[{"type":"compaction","encrypted_content":"private"},{"type":"compaction_trigger"}]}"#,
+            ))
+            .await
+            .unwrap();
+        let output = store
+            .put_tenant_content(tenant, Bytes::from_static(
+                br#"{"output":[{"type":"compaction","encrypted_content":"private","id":"opaque"}]}"#,
+            ))
+            .await
+            .unwrap();
+        let prepared = store
+            .prepare_session_body_streamed(
+                tenant,
+                request,
+                ConversationHints::default(),
+                input.object_locator,
+                Some(output.object_locator),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared.publication.format_version, 2);
+        assert_eq!(prepared.publication.archive_format_version, 3);
+        let page = store
+            .read_semantic_view_page(tenant, request, prepared.publication.revision, None)
+            .await
+            .unwrap();
+        assert_eq!(page.instances.len(), 3);
+        for (index, (role, origin, kind)) in [
+            ("assistant", "request", "compaction"),
+            ("user", "request", "compaction_trigger"),
+            ("assistant", "return", "compaction"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let instance = &page.instances[index];
+            let atom = store.get_semantic_atom(tenant, instance).await.unwrap();
+            assert_eq!(instance.role.as_deref(), Some(role));
+            assert_eq!(instance.origin, origin);
+            assert_eq!(instance.node_hash, prepared.nodes[index].node_hash);
+            assert_eq!(atom.role, role);
+            assert_eq!(
+                atom.parts,
+                vec![serde_json::json!({"kind":kind,"part_index":0})]
+            );
+        }
     }
 
     #[tokio::test]

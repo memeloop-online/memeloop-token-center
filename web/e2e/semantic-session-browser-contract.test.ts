@@ -58,8 +58,8 @@ test('semantic viewer reads verified atoms lazily, preserves parts and pages wit
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     assert.equal(await page.getByRole('textbox').count(), 0, 'read-only viewer has no composer');
     for (const [locale, trigger, compacted] of [
-      ['en', 'Context compaction triggered', 'Context compacted'],
-      ['zh-CN', '触发上下文压缩', '上下文已压缩'],
+      ['en', 'Context compaction triggered', 'Compaction checkpoint'],
+      ['zh-CN', '触发上下文压缩', '压缩检查点'],
     ]) {
       await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/semantic-session.html?scenario=compaction&locale=${locale}`);
       await page.getByText(trigger, { exact: true }).waitFor();

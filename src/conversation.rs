@@ -1414,7 +1414,7 @@ fn turn_from_entry(entry: &Value, origin: &str) -> SessionBodyTurn {
     let role = entry.get("role").and_then(Value::as_str).unwrap_or(
         if matches!(kind, "function_call" | "function_call_output") {
             "tool"
-        } else if origin == "return" {
+        } else if kind == "compaction" || origin == "return" {
             "assistant"
         } else {
             "user"
@@ -2536,6 +2536,30 @@ mod tests {
         assert!(streamed_atoms(b"{").is_err());
         assert!(streamed_atoms(b"{\"messages\":[1,]}").is_err());
         assert!(streamed_atoms(b"{\"messages\":[1}").is_err());
+    }
+
+    #[test]
+    fn replayed_checkpoint_extends_the_return_prefix_without_changing_its_role() {
+        let trigger = json!({"type":"compaction_trigger"});
+        let checkpoint = json!({"type":"compaction","encrypted_content":"private"});
+        let first = session_body_from_documents(
+            &json!({"input":[trigger]}),
+            &json!({"output":[checkpoint]}),
+        );
+        let replay = SessionBody::from_request_document(json!({"input":[
+            trigger, checkpoint, {"role":"user","content":"next"}
+        ]}));
+        let (original, prefix) = first.into_prefix();
+        let (echo, nodes, _) = replay.into_archive_parts();
+        assert_eq!(original[0].role, "user");
+        assert_eq!(original[1].role, "assistant");
+        assert_eq!(echo[1].role, "assistant");
+        assert_eq!(original[1].content["origin"], "return");
+        assert_eq!(echo[1].content["origin"], "request");
+        let legacy = digest_value(&json!({"role":"assistant","parts":[]}));
+        assert_ne!(original[1].content_hash, legacy);
+        assert_eq!(prefix, nodes[..2]);
+        assert_eq!(infer_relation(&original, &echo).0, RelationKind::Continues);
     }
 
     #[test]
