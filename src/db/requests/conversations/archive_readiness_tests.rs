@@ -1800,6 +1800,32 @@ async fn postgres_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
 }
 
 #[tokio::test]
+async fn postgres_retry_handoff_survives_one_slow_write_tick() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url, false, None, None, ArchiveBeforeTerminal::Bound, true,
+        ).await;
+        let owner = fixture.claim_ready().await;
+        let db = &fixture.state.db;
+        let id = fixture.request_id;
+        let mut blocker = db.begin_write_transaction().await.unwrap();
+        sqlx::query("SELECT request_id FROM conversation_projection_outbox WHERE request_id=$1 FOR UPDATE")
+            .bind(id.to_string()).fetch_one(&mut *blocker).await.unwrap();
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        let start = unix_millis();
+        let handoff = fixture.state.persistence_db.defer_transient_archive_failure(db, owner, id, &error);
+        tokio::pin!(handoff);
+        tokio::select! {
+            result = &mut handoff => panic!("handoff ended while locked: {result:?}"),
+            _ = tokio::time::sleep(crate::worker::WRITE_INTERVAL + std::time::Duration::from_millis(100)) => {}
+        }
+        blocker.rollback().await.unwrap();
+        handoff.await.unwrap();
+        assert_short_archive_retry(&fixture, owner, &error, start).await;
+    }).await;
+}
+
+#[tokio::test]
 async fn sqlite_session_body_waits_for_capture_and_both_uploads() {
     run_sqlite(readiness_contract).await;
 }

@@ -160,28 +160,38 @@ impl Database {
         if Arc::ptr_eq(self.pool.diagnostics(), foreground.pool.diagnostics()) {
             return Err(AppError::storage("archive_retry_pool_shared"));
         }
-        tokio::time::timeout(crate::worker::WRITE_INTERVAL, async {
-            let mut connection = match self.pool.try_acquire() {
-                Some(connection) => connection,
-                // Lazy pools may not have opened their first connection yet.
-                None if self.pool.size() < self.pool.options().get_max_connections() => {
-                    self.pool.acquire().await?
-                }
-                None => return Err(AppError::storage("archive_retry_pool_busy")),
-            };
-            connection.query_phase(false);
+        let timeout = || AppError::storage("archive_retry_handoff_timeout");
+        let mut connection = match self.pool.try_acquire() {
+            Some(connection) => connection,
+            // Bound lazy connection setup independently of the actual write.
+            None if self.pool.size() < self.pool.options().get_max_connections() => {
+                tokio::time::timeout(crate::worker::WRITE_INTERVAL, self.pool.acquire())
+                    .await
+                    .map_err(|_| timeout())??
+            }
+            None => return Err(AppError::storage("archive_retry_pool_busy")),
+        };
+        connection.query_phase(false);
+        // One tick is not a SQL deadline: cancelling a slow CAS can leave the
+        // full body lease in place. Allow one bounded pool budget, never replay.
+        let write_budget = foreground
+            .pool
+            .options()
+            .get_acquire_timeout()
+            .max(crate::worker::WRITE_INTERVAL);
+        tokio::time::timeout(
+            write_budget,
             Self::defer_session_body_retry(
                 &mut *connection,
                 owner,
                 request,
                 Some(Self::busy_retry_ms(request)),
-            )
-            .await?;
-            connection.finish();
-            Ok(())
-        })
+            ),
+        )
         .await
-        .map_err(|_| AppError::storage("archive_retry_handoff_timeout"))?
+        .map_err(|_| timeout())??;
+        connection.finish();
+        Ok(())
     }
 
     pub(super) async fn release_conversation_archive_lease(
