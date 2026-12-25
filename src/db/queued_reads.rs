@@ -106,10 +106,12 @@ type CandidateBatch = (
     Option<Arc<(String, super::ModelPrice)>>,
 );
 type DetailKey = (Uuid, Uuid, i64, i64, String);
+type FallbackKey = (Uuid, Uuid, String, String, Option<&'static str>, bool);
 
 #[derive(Default)]
 pub(super) struct GroupReads {
     pub candidates: Reads<CandidateKey, CandidateBatch>,
+    pub fallback: Reads<FallbackKey, Arc<Vec<sqlx::any::AnyRow>>>,
     pub details: Reads<DetailKey, Option<Arc<sqlx::any::AnyRow>>>,
     pub bindings: Reads<BindingKey, Vec<Binding>>,
     pub signals: Reads<SignalKey, Vec<super::group_routing::ScopedTransientHealthSignal>>,
