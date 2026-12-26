@@ -326,52 +326,86 @@ impl Database {
             return Ok(());
         }
         let deferred = self.can_drain_deferred_terminal_events();
-        let started = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT request_id AS id,created_at,tenant_id,key_id,CAST(-1 AS BIGINT) AS generation FROM request_started_event_duties ORDER BY created_at,request_id LIMIT 32"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
-            }
+        // Bound each scan on its pending index before ranking. Rank zero keeps
+        // the full FIFO batch; equal ranks share the live batch across sources
+        // even when their timestamps differ. A quiet source lends its slots.
+        const PAGE: usize = 32;
+        let mut fifo = Vec::new();
+        let mut recent = Vec::new();
+        let mut source = |from: &str, time: &str, id: &str, generation: i64| {
+            let scan = |direction: &str| {
+                format!(
+                    "SELECT {id} AS id,{time} AS created_at,tenant_id,key_id,
+                            CAST({generation} AS BIGINT) AS generation FROM {from}
+                     ORDER BY {time} {direction},{id} {direction} LIMIT {PAGE}"
+                )
+            };
+            fifo.push(format!("SELECT * FROM ({}) pending", scan("ASC")));
+            recent.push(format!(
+                "SELECT pending.*, ROW_NUMBER() OVER (ORDER BY created_at DESC,id DESC) AS priority
+                 FROM ({}) pending",
+                scan("DESC")
+            ));
         };
-        let candidates = if deferred {
-            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts
-             UNION
-             SELECT request_id,request_created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
-                SELECT request_id,request_created_at,tenant_id,key_id FROM proxy_operational_terminals
-                WHERE finished_event_pending=1 ORDER BY request_created_at,request_id LIMIT 32
-             ) finishes
-             UNION
-             SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id,created_at,tenant_id,key_id FROM request_record_locators
-                WHERE finished_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) settled
-             UNION
-             SELECT id,created_at,tenant_id,key_id,CAST(1 AS BIGINT) AS generation FROM (
-                SELECT id,created_at,tenant_id,key_id FROM generation_jobs
-                WHERE request_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) jobs")
-        } else {
-            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts")
-        };
-        let candidates = if archives {
-            format!(
-                "SELECT * FROM ({candidates} UNION
-             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
-                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) archive ORDER BY created_at,id LIMIT 32) backlog
-             UNION
-             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
-                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 32
-             ) recent ORDER BY created_at,id,generation"
-            )
-        } else if deferred {
-            format!("{candidates} ORDER BY created_at,id LIMIT 32")
-        } else {
-            candidates.to_owned()
-        };
+        match self.backend {
+            DatabaseBackend::PostgreSql => source(
+                "request_started_event_duties",
+                "created_at",
+                "request_id",
+                -1,
+            ),
+            DatabaseBackend::Sqlite => source(
+                "request_records WHERE started_event_pending=1",
+                "created_at",
+                "id",
+                0,
+            ),
+        }
+        if deferred {
+            source(
+                "proxy_operational_terminals WHERE finished_event_pending=1",
+                "request_created_at",
+                "request_id",
+                0,
+            );
+            source(
+                "request_record_locators WHERE finished_event_envelope_json IS NOT NULL",
+                "created_at",
+                "id",
+                0,
+            );
+            source(
+                "generation_jobs WHERE request_event_envelope_json IS NOT NULL",
+                "created_at",
+                "id",
+                1,
+            );
+        }
+        if archives {
+            source(
+                "request_record_locators WHERE archive_event_envelope_json IS NOT NULL",
+                "created_at",
+                "id",
+                0,
+            );
+        }
+        // Merge overlapping scans and terminal authorities before the cap.
+        // Keep distinct generations, then restore publication order.
+        let fifo = fifo.join(" UNION ");
+        let recent = recent.join(" UNION ALL ");
+        let limit = PAGE * 2;
+        let candidates = format!(
+            "WITH backlog AS ({fifo} ORDER BY created_at,id,generation LIMIT {PAGE}),
+             candidates AS (
+                SELECT backlog.*, CAST(0 AS BIGINT) AS priority FROM backlog
+                UNION ALL {recent}
+             ), selected AS (
+                SELECT id,created_at,tenant_id,key_id,generation FROM candidates
+                GROUP BY id,created_at,tenant_id,key_id,generation
+                ORDER BY MIN(priority),created_at DESC,id DESC,generation LIMIT {limit}
+             )
+             SELECT * FROM selected ORDER BY created_at,id,generation"
+        );
         let rows = sqlx::query(sqlx::AssertSqlSafe(candidates))
             .fetch_all(&self.pool)
             .await?;

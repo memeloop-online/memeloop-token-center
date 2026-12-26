@@ -59,6 +59,77 @@ async fn assert_allocation_once(db: &Database, key: &AuthenticatedKey, now: i64)
 }
 
 #[tokio::test]
+async fn postgres_event_delivery_shares_live_slots_and_keeps_fifo() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
+        return;
+    };
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    let db = db
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
+        .unwrap();
+    // Neither a FIFO-only scan nor a single global newest page can
+    // reach the two different terminal sources between these cohorts.
+    async fn starts(db: &Database) {
+        for _ in 0..33 {
+            admit_request(db, true, None, "gap://terminal-stats_write/request", true).await;
+        }
+    }
+    starts(&db).await;
+    let (_, _, operational) = deferred_success(&db).await;
+    let sync = db.clone().with_terminal_stats_write_enabled(false);
+    let (key, reservation, settled) = admitted(&sync, false).await;
+    sync.finish_proxy_request(finish(&key, &reservation, settled))
+        .await
+        .unwrap();
+    starts(&db).await;
+
+    async fn pending_starts(db: &Database) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT request_id FROM request_started_event_duties ORDER BY created_at,request_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    }
+    let before = pending_starts(&db).await;
+    assert_eq!(before.len(), 66);
+    let pending_terminals = async || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT
+                (SELECT COUNT(*) FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1),
+                (SELECT COUNT(*) FROM request_record_locators WHERE id=$2 AND finished_event_envelope_json IS NOT NULL)",
+        )
+        .bind(operational.to_string())
+        .bind(settled.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(pending_terminals().await, (1, 1));
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert_eq!(pending_terminals().await, (0, 0));
+    // 32 oldest starts + 30 newest starts + two terminal identities.
+    assert_eq!(pending_starts(&db).await, before[32..36]);
+    db.publish_pending_proxy_started_events().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert!(pending_starts(&db).await.is_empty());
+    let finished: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM request_events WHERE request_id=$1 AND event_kind='finished'",
+    )
+    .bind(settled.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(finished, 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn postgres_worker_commits_new_and_old_facts_while_events_are_blocked() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
