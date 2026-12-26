@@ -34,6 +34,7 @@ import {
   PluginUpstreamAccountResetSettings,
   PluginOverviewCards,
   PluginPageExtensions,
+  navigationWithGenerations,
   registerOperatorPluginContributions,
   type PluginNavigationSection,
 } from './pluginContributions';
@@ -159,6 +160,11 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   if (scope.tenant && allowedRoutes.has('plugins')) {
     for (const key of pluginRegistry.pages.keys()) allowedRoutes.add(key);
   }
+  const canGroupGenerations = Boolean((renderWorkspace || onPluginNavigation) && scope.tenant
+    && allowedRoutes.has('plugins') && allowedRoutes.has('generations'));
+  const pluginNavigation = useMemo(() => canGroupGenerations
+    ? navigationWithGenerations(pluginRegistry) : pluginRegistry.navigation, [canGroupGenerations, pluginRegistry]);
+  const generationsInSidebar = pluginNavigation.some(section => section.includesGenerations);
   const visibleNavigation = navigation.filter(item => allowedRoutes.has(item.route));
   const pluginRoute = isPluginRouteKey(requestedRoute) && Boolean(scope.tenant) && allowedRoutes.has('plugins');
   const fallback = scope.validated && !allowedRoutes.has(requestedRoute) && !pluginRoute ? mountableRoutes[0] ?? routes[0] : undefined;
@@ -192,8 +198,8 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   });
 
   useEffect(() => {
-    onPluginNavigation?.(pluginRegistry.navigation);
-  }, [onPluginNavigation, pluginRegistry]);
+    onPluginNavigation?.(pluginNavigation);
+  }, [onPluginNavigation, pluginNavigation]);
 
   useEffect(() => {
     if (route) setProxyContext(navigationContext ?? {});
@@ -343,8 +349,8 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
       switch (activeRoute) {
         case 'overview': page = <><OverviewPage {...pageProps} onNavigate={navigate} onRequestDrilldown={queueRequestDrilldown} onOpenUsageSession={openSession} onOpenRequest={openRequestById} onOpenSession={openSessionById} /><PluginOverviewCards cards={pluginRegistry.overviewCards} token={scope.activeSessionKey} tenant={scope.tenant} locale={locale} onNavigate={navigateFromPlugin} /></>; break;
         case 'requests':
-        case 'generations': page = <RequestWorkspace mode={activeRoute === 'generations' ? 'generations' : 'requests'} onModeChange={(mode) => navigate(mode)} {...pageProps} requestRefresh={requestRefresh} streamOverflowRevision={stream.overflowRevision} onProtectRequests={stream.protectRequests} liveEvents={stream.events.current} streamRevision={stream.revision} streamState={stream.state} streamError={stream.error} onOpenSessions={() => navigate('sessions')} onOpenSession={openSessionById} requestFocus={requestFocus} onRequestFocusHandled={(revision) => setRequestFocus((current) => current?.revision === revision ? undefined : current)} appliedFilters={activeRequestFilters} onApplyFilters={applyRequestFilters} requestDrilldown={activeRequestDrilldown} onRequestDrilldownHandled={(revision) => setRequestDrilldown((current) => current?.revision === revision ? undefined : current)} />; break;
-        case 'sessions': page = <SessionsPage {...pageProps} focus={sessionFocus} sessionEvents={stream.sessionEvents} streamState={stream.state} streamError={stream.error} requestRefresh={requestRefresh} onOpenRequests={() => navigate('requests')} onOpenGenerations={() => navigate('generations')} onOpenUnlinkedRequests={openUnlinkedRequests} onReturnOrigin={returnFromSession} />; break;
+        case 'generations': page = <RequestWorkspace mode={activeRoute === 'generations' ? 'generations' : 'requests'} generationsInSidebar={generationsInSidebar} onModeChange={(mode) => navigate(mode)} {...pageProps} requestRefresh={requestRefresh} streamOverflowRevision={stream.overflowRevision} onProtectRequests={stream.protectRequests} liveEvents={stream.events.current} streamRevision={stream.revision} streamState={stream.state} streamError={stream.error} onOpenSessions={() => navigate('sessions')} onOpenSession={openSessionById} requestFocus={requestFocus} onRequestFocusHandled={(revision) => setRequestFocus((current) => current?.revision === revision ? undefined : current)} appliedFilters={activeRequestFilters} onApplyFilters={applyRequestFilters} requestDrilldown={activeRequestDrilldown} onRequestDrilldownHandled={(revision) => setRequestDrilldown((current) => current?.revision === revision ? undefined : current)} />; break;
+        case 'sessions': page = <SessionsPage {...pageProps} focus={sessionFocus} sessionEvents={stream.sessionEvents} streamState={stream.state} streamError={stream.error} requestRefresh={requestRefresh} onOpenRequests={() => navigate('requests')} onOpenGenerations={generationsInSidebar ? undefined : () => navigate('generations')} onOpenUnlinkedRequests={openUnlinkedRequests} onReturnOrigin={returnFromSession} />; break;
         case 'usage': page = <UsagePage {...pageProps} onOpenSession={openSession} />; break;
         case 'providers': page = <ProvidersPage {...pageProps} tenantBound={scope.sessionAccess?.authorizationScope === 'tenant'} renderResetSettings={(account, snapshot) => <PluginUpstreamAccountResetSettings contributions={pluginRegistry.upstreamAccountResetSettings} quotaSnapshot={snapshot} token={scope.activeSessionKey} accountId={account.id} accountName={account.name} provider={account.driver} tenant={account.tenant_external_id ?? scope.tenant} locale={locale} onNavigate={navigateFromPlugin} />} onOpenProxyGroups={openProxyGroups} onOpenRequest={openRequestById} onOpenPricing={(tenant) => {
           if (!allowedRoutes.has('pricing')) return;
@@ -423,6 +429,6 @@ export function Operator({ route, onRouteChange, onReplaceRoute, onPluginNavigat
   </>;
 
   const workspace = <PageLoadingRegion scopeKey={pageScopeKey} label={t('common.loading')} busy={scope.authenticating}>{content}</PageLoadingRegion>;
-  if (renderWorkspace) return renderWorkspace(workspace, pluginRegistry.navigation, allowedRoutes, account);
+  if (renderWorkspace) return renderWorkspace(workspace, pluginNavigation, allowedRoutes, account);
   return embedded ? workspace : <Shell operator>{workspace}</Shell>;
 }
