@@ -242,13 +242,21 @@ jobs:
           fi
       - name: Use the official database unless the runner provides a mirror
         run: echo "TRIVY_DB_REPOSITORY=${TRIVY_DB_REPOSITORY:-ghcr.io/aquasecurity/trivy-db:2}" >> "$GITHUB_ENV"
+      # Match trivy-action's daily caches on master without registering a PR upload.
+      - name: Restore the latest Trivy cache for pull requests
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ github.workspace }}/.cache/trivy
+          key: cache-trivy-read-only
+          restore-keys: cache-trivy-
       - name: Reject secrets, high-risk dependency vulnerabilities and infrastructure misconfiguration
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           version: v0.70.0
           skip-setup-trivy: ${{ steps.trivy-cache.outputs.hit == 'true' }}
-          # Avoid a blocking post-job DB upload on ARC PRs. Trivy still updates its DB.
-          cache: ${{ github.event_name != 'pull_request' || runner.environment != 'self-hosted' }}
+          # Only disable the action's restore/save pair; Trivy still checks for DB updates.
+          cache: ${{ github.event_name != 'pull_request' }}
           scan-type: fs
           scan-ref: .
           scanners: vuln,secret,misconfig
