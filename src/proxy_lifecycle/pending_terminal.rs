@@ -29,6 +29,24 @@ const DISCOVERY_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_BATCH_SIZE: usize = 32;
 const RECEIPT_PUBLICATION_CONCURRENCY: usize = 4;
 
+// Only slow repeated arbitration of durable live receipts. Publication,
+// transient failures and unacknowledged in-memory evidence keep their clocks.
+fn authority_retry_delay(previous: Duration, durable_conflict: bool) -> Duration {
+    if durable_conflict {
+        (previous.saturating_mul(2)).clamp(RECOVERY_MIN_INTERVAL, RECOVERY_MAX_INTERVAL)
+    } else {
+        RETRY_INTERVAL
+    }
+}
+
+async fn original_for_reconciliation(
+    writes: &ReceiptWrites,
+    live_reconciliation: bool,
+    original: impl std::future::Future<Output = bool>,
+) -> bool {
+    live_reconciliation && writes.operational.initialized() && original.await
+}
+
 /// Admission rejection or explicit transport non-delivery permits a zero-cost
 /// settlement. A request-stage error alone leaves provider execution unknown.
 fn confirmed_not_executed(input: &FinishProxyRequest<'_>, transport_not_delivered: bool) -> bool {
@@ -507,6 +525,7 @@ struct Pending {
     retained: Option<Box<dyn Send>>,
     running: bool,
     retry_after: tokio::time::Instant,
+    authority_delay: Duration,
     durable: bool,
     applied: bool,
     reconcile: bool,
@@ -1168,6 +1187,7 @@ impl Journal {
                 retained: Some(Box::new(retained)),
                 running: false,
                 retry_after: tokio::time::Instant::now(),
+                authority_delay: RETRY_INTERVAL,
                 durable: false,
                 applied: false,
                 reconcile: false,
@@ -2551,6 +2571,7 @@ impl Journal {
                 retained: None,
                 running: true,
                 retry_after: tokio::time::Instant::now(),
+                authority_delay: RETRY_INTERVAL,
                 durable: true,
                 applied,
                 reconcile: false,
@@ -2769,6 +2790,7 @@ impl Journal {
         }
         let mut financial_ack = snapshot.financial_ack.clone();
         let mut reconcile = false;
+        let mut authority_conflict = false;
         if !applied {
             let attribution = snapshot.attribution();
             let result = match snapshot.terminal() {
@@ -2845,6 +2867,7 @@ impl Journal {
                 Err(error) if Database::terminal_replay_busy(&error) => return false,
                 Err(crate::error::AppError::Conflict(_)) => {
                     reconcile = true;
+                    authority_conflict = true;
                     tracing::error!(%request_id, %receipt_id, financial_state = "unknown", "pending terminal authority conflict; receipt retained without acknowledgement");
                 }
                 Err(error) => {
@@ -2892,6 +2915,7 @@ impl Journal {
                 .map(|entry| (entry.snapshot.clone(), entry.recovered))
         };
         if let Some((pending_write, recovered)) = pending_write {
+            let mut pending_stage = "settlement";
             let result = if !pending_write.separate_conversation || pending_write.claim.is_none() {
                 if applied {
                     Ok(())
@@ -2899,6 +2923,7 @@ impl Journal {
                     Err(crate::error::AppError::NotFound)
                 }
             } else {
+                pending_stage = "preparation";
                 match (&pending_write.claim, &pending_write.conversation) {
                     (Some(claim), Some(conversation)) => {
                         let input = crate::db::ProxyConversationInput {
@@ -2933,9 +2958,20 @@ impl Journal {
                         // A durable original releases RAM even if another owner
                         // won settlement. Keep the receipt for reconciliation.
                         if let Err(error) = identity_enqueued {
-                            source_durable = !recovered && raw_exists.await;
+                            pending_stage = "identity";
+                            // An original cannot replace the operational ACK.
+                            // Only probe if its presence could release memory.
+                            source_durable = original_for_reconciliation(
+                                &writes,
+                                !recovered
+                                    && reconcile
+                                    && !snapshot.financial_evidence_unavailable(),
+                                raw_exists,
+                            )
+                            .await;
                             Err(error)
                         } else {
+                            pending_stage = "source";
                             let source = conversation_source(
                                 recovered,
                                 database.conversation_source_archived(request_id),
@@ -2958,7 +2994,7 @@ impl Journal {
                 }
             };
             if let Err(error) = result {
-                tracing::error!(%request_id, %receipt_id, error_category = error.diagnostic_category(), "conversation archive remains pending independently of financial settlement");
+                tracing::error!(%request_id, %receipt_id, pending_stage, recovered, error_category = error.diagnostic_category(), "conversation archive remains pending independently of financial settlement");
             } else if let Some(entry) = self
                 .pending
                 .lock()
@@ -3097,7 +3133,15 @@ impl Journal {
             if ready_to_release && reconcile && !applied && !entry.recovered {
                 entry.release_on_publication = Some(entry.snapshot_revision);
             }
-            entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
+            entry.authority_delay = authority_retry_delay(
+                entry.authority_delay,
+                authority_conflict
+                    && entry.operational_reconcile
+                    && !operational_acknowledged
+                    && compact_published
+                    && !entry.recovered,
+            );
+            entry.retry_after = tokio::time::Instant::now() + entry.authority_delay;
             if (entry.durable || applied) && conversation_complete {
                 entry.retained = None;
             }
@@ -3208,6 +3252,34 @@ mod tests {
         cache.remember(first, [3; 32]);
         assert_eq!(cache.entries.get(&first).unwrap().0, [3; 32]);
         assert!(!cache.entries.contains_key(&Uuid::from_u128(u128::MAX)));
+    }
+
+    #[tokio::test]
+    async fn identity_failure_only_probes_an_original_that_can_release_memory() {
+        let writes = ReceiptWrites::default();
+        assert!(
+            !original_for_reconciliation(&writes, true, async {
+                panic!("an unacknowledged conflict must not issue HEAD")
+            })
+            .await
+        );
+        writes.operational.set(()).unwrap();
+        assert!(
+            !original_for_reconciliation(&writes, false, async { panic!("not reconciling") }).await
+        );
+        assert!(original_for_reconciliation(&writes, true, async { true }).await);
+        assert!(!original_for_reconciliation(&writes, true, async { false }).await);
+    }
+
+    #[test]
+    fn durable_authority_conflicts_back_off_but_transient_retries_reset() {
+        let mut delay = authority_retry_delay(RETRY_INTERVAL, true);
+        assert_eq!(delay, RECOVERY_MIN_INTERVAL);
+        for _ in 0..10 {
+            delay = authority_retry_delay(delay, true);
+        }
+        assert_eq!(delay, RECOVERY_MAX_INTERVAL);
+        assert_eq!(authority_retry_delay(delay, false), RETRY_INTERVAL);
     }
 
     fn retry_snapshot() -> Snapshot {
