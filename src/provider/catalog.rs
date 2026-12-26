@@ -1111,6 +1111,11 @@ impl ProviderCatalog {
                     .iter()
                     .filter_map(|&(alias, target)| self.is_public(target).then_some(alias)),
             )
+            // Existing polling credentials retain rejection recovery across
+            // provider upgrades. This does not register a public provider.
+            .chain(
+                std::iter::once(crate::oauth::LEGACY_READ_DRIVER).filter(|id| !self.is_public(id)),
+            )
             // Quota rejection recovery also serves existing Antigravity accounts
             // independently of the plugin that exposes interactive onboarding.
             .chain(std::iter::once(crate::provider::antigravity::DRIVER))
