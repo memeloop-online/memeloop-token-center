@@ -55,8 +55,13 @@ impl Database {
         tx: &mut Transaction<'_, Any>,
     ) -> Result<(), HistoryError> {
         let versions = self.prior_capture_versions()?;
-        let current =
-            self.history_capture_catalog(true, true, true, true, DependencyCapture::ChangedEgress)?;
+        let current = self.history_capture_catalog(
+            true,
+            true,
+            true,
+            true,
+            DependencyCapture::ChangedEgressAndProjectedKeys,
+        )?;
         for (previous, next) in versions.iter().zip(&current) {
             if previous.body == next.body || next.matches(tx).await? {
                 continue;

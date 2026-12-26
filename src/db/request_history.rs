@@ -3,6 +3,8 @@ mod activation;
 mod bootstrap;
 #[path = "../request_history/delivery_pool.rs"]
 mod delivery_pool;
+#[cfg(test)]
+mod key_change_tests;
 use super::*;
 use crate::request_history::migration::PageOrder;
 
@@ -28,7 +30,7 @@ enum DependencyCapture {
     Unlocated,
     Located,
     DistinctRequests,
-    ChangedEgress,
+    ChangedEgressAndProjectedKeys,
 }
 
 struct CaptureDefinition {
@@ -260,7 +262,7 @@ impl Database {
             generation_receipt_guard,
             distinct_terminal_ids,
             if terminal_lease_guard {
-                DependencyCapture::ChangedEgress
+                DependencyCapture::ChangedEgressAndProjectedKeys
             } else {
                 DependencyCapture::Located
             },
@@ -318,6 +320,13 @@ impl Database {
                         | "request_records"
                 );
             for event in ["INSERT", "UPDATE", "DELETE"] {
+                // Older catalogs must retain their exact function body and manifest.
+                let key_update = table == "key_records"
+                    && event == "UPDATE"
+                    && matches!(
+                        dependencies,
+                        DependencyCapture::ChangedEgressAndProjectedKeys
+                    );
                 let record = if event == "DELETE" { "OLD" } else { "NEW" };
                 let select = if let Some((source, id, created_at)) = identity {
                     format!(
@@ -359,7 +368,9 @@ impl Database {
                 let mut enqueue = format!(
                     "INSERT INTO request_history_export ({COLUMNS}) {select} ON CONFLICT (source, request_id) DO UPDATE SET revision = {revision}, snapshot = NULL;"
                 );
-                if table != "request_events"
+                // The source view already includes events with this same key_id.
+                if !key_update
+                    && table != "request_events"
                     && table != "session_archive_unlinked_requests"
                     && table != "session_archive_correlations"
                 {
@@ -398,7 +409,7 @@ impl Database {
                             && matches!(
                                 dependencies,
                                 DependencyCapture::DistinctRequests
-                                    | DependencyCapture::ChangedEgress
+                                    | DependencyCapture::ChangedEgressAndProjectedKeys
                             )
                     };
                     if distinct_requests {
@@ -406,8 +417,9 @@ impl Database {
                         enqueue.push_str(&format!(
                             "IF OLD.request_id IS DISTINCT FROM NEW.request_id THEN {old} END IF;"
                         ));
-                    } else if projected_updates_only && table == "upstream_accounts" {
-                        // A rename affects one account. Only an identity move
+                    } else if key_update || (projected_updates_only && table == "upstream_accounts")
+                    {
+                        // A rename affects one ID. Only an identity move
                         // needs both the old and new dependency sets.
                         match self.backend {
                             DatabaseBackend::PostgreSql => enqueue.push_str(&format!(
@@ -455,7 +467,11 @@ impl Database {
                         dependencies,
                         DependencyCapture::Unlocated | DependencyCapture::Located
                     );
-                let change_guard = if current_pg && table == "tenants" && event == "UPDATE" {
+                // History joins keys by ID and tenant, then reads alias and principal.
+                // Check values, not SET targets: policy edits may repeat the same alias.
+                let change_guard = if key_update {
+                    "IF OLD.id IS NOT DISTINCT FROM NEW.id AND OLD.tenant_id IS NOT DISTINCT FROM NEW.tenant_id AND OLD.principal_id IS NOT DISTINCT FROM NEW.principal_id AND OLD.alias IS NOT DISTINCT FROM NEW.alias THEN RETURN NULL; END IF; "
+                } else if current_pg && table == "tenants" && event == "UPDATE" {
                     "IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF; "
                 } else if current_pg && table == "upstream_accounts" && event == "INSERT" {
                     "IF NOT EXISTS (SELECT 1 FROM request_records WHERE upstream_account_id = NEW.id) AND NOT EXISTS (SELECT 1 FROM generation_jobs WHERE upstream_account_id = NEW.id) THEN RETURN NULL; END IF; "
@@ -476,7 +492,10 @@ impl Database {
                         // A retry can match the transport identity but advance
                         // none of the monotonic progress fields.
                         "request_egress_attempts"
-                            if matches!(dependencies, DependencyCapture::ChangedEgress) =>
+                            if matches!(
+                                dependencies,
+                                DependencyCapture::ChangedEgressAndProjectedKeys
+                            ) =>
                         {
                             "IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF; "
                         }
@@ -510,7 +529,9 @@ impl Database {
                          COMMENT ON FUNCTION {name}() IS '{manifest}';"
                     ),
                     DatabaseBackend::Sqlite => {
-                        let when = if upstream_update {
+                        let when = if key_update {
+                            " WHEN OLD.id IS NOT NEW.id OR OLD.tenant_id IS NOT NEW.tenant_id OR OLD.principal_id IS NOT NEW.principal_id OR OLD.alias IS NOT NEW.alias"
+                        } else if upstream_update {
                             " WHEN OLD.id IS NOT NEW.id OR OLD.name IS NOT NEW.name"
                         } else {
                             ""
@@ -558,7 +579,7 @@ impl Database {
             .ok_or(HistoryError::Mismatch)
     }
 
-    async fn generation_receipt_capture_matches(
+    async fn update_capture_matches(
         &self,
         tx: &mut Transaction<'_, Any>,
         definition: &CaptureDefinition,
@@ -567,9 +588,10 @@ impl Database {
             return definition.matches(tx).await;
         }
         let actual: Option<String> = sqlx::query_scalar(
-            "SELECT sql FROM sqlite_master WHERE type='trigger' AND tbl_name='generation_jobs' AND name=$1",
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=$1 AND tbl_name=$2",
         )
         .bind(&definition.name)
+        .bind(definition.table)
         .fetch_optional(&mut **tx)
         .await?;
         let expected = definition
@@ -602,14 +624,33 @@ impl Database {
         }
         if pg {
             self.upgrade_history_dependencies(tx).await?;
+        } else {
+            let key_update = |version| {
+                self.history_capture_catalog(true, true, true, true, version)?
+                    .into_iter()
+                    .find(|d| d.name == "history_key_records_update")
+                    .ok_or(HistoryError::Mismatch)
+            };
+            let next = key_update(DependencyCapture::ChangedEgressAndProjectedKeys)?;
+            if !self.update_capture_matches(tx, &next).await? {
+                let previous = key_update(DependencyCapture::Unlocated)?;
+                if !self.update_capture_matches(tx, &previous).await? {
+                    return Err(HistoryError::Verification(
+                        "unknown key update capture trigger",
+                    ));
+                }
+                sqlx::raw_sql(sqlx::AssertSqlSafe(next.sql.clone()))
+                    .execute(&mut **tx)
+                    .await?;
+                if !self.update_capture_matches(tx, &next).await? {
+                    return Err(HistoryError::Verification("key update capture upgrade"));
+                }
+            }
         }
         let next = self.generation_receipt_capture_definition(true)?;
-        if !self.generation_receipt_capture_matches(tx, &next).await? {
+        if !self.update_capture_matches(tx, &next).await? {
             let previous = self.generation_receipt_capture_definition(false)?;
-            if !self
-                .generation_receipt_capture_matches(tx, &previous)
-                .await?
-            {
+            if !self.update_capture_matches(tx, &previous).await? {
                 return Err(HistoryError::Verification(
                     "unknown generation update capture trigger",
                 ));
@@ -624,7 +665,7 @@ impl Database {
                     .execute(&mut **tx)
                     .await?;
             }
-            if !self.generation_receipt_capture_matches(tx, &next).await? {
+            if !self.update_capture_matches(tx, &next).await? {
                 return Err(HistoryError::Verification(
                     "generation update capture upgrade",
                 ));
@@ -653,7 +694,7 @@ impl Database {
                 .generation_receipt_capture_definition(true)
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
             if !self
-                .generation_receipt_capture_matches(&mut tx, &definition)
+                .update_capture_matches(&mut tx, &definition)
                 .await
                 .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
             {
