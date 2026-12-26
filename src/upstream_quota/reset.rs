@@ -173,8 +173,21 @@ pub(crate) async fn background_credit_inventory(
     credential: &UpstreamCredential,
     tenant: &str,
 ) -> Result<CreditInventory, AppError> {
-    let snapshot = fresh(state, account, credential, tenant).await?;
+    // The periodic recovery sweep can occupy every read slot at tick start.
+    // Queue only the initial inventory read, before selecting any reset credit.
+    let permit = inventory_permit(&state.upstream_quota.permits).await?;
+    let snapshot = fresh_snapshot(state, account, credential, tenant, Some(permit)).await?;
     Ok(inventory(&snapshot, unix_millis()))
+}
+
+async fn inventory_permit(
+    permits: &Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'_>, AppError> {
+    tokio::time::timeout(QUOTA_PERMIT_WAIT, permits.acquire())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| temporarily_unavailable("quota_reset_permit"))
 }
 
 fn validate_background_evidence(
@@ -293,6 +306,7 @@ async fn fresh_snapshot(
     account: &UpstreamAccountView,
     credential: &UpstreamCredential,
     tenant: &str,
+    inventory_slot: Option<tokio::sync::SemaphorePermit<'_>>,
 ) -> Result<QuotaSnapshot, AppError> {
     if account.driver != "openai-codex" {
         return Err(blocked());
@@ -304,11 +318,14 @@ async fn fresh_snapshot(
         &account.config,
     )?;
     let credential = &selection.credential;
-    let _permit = state
-        .upstream_quota
-        .permits
-        .try_acquire()
-        .map_err(|_| temporarily_unavailable("quota_reset_permit"))?;
+    let _permit = match inventory_slot {
+        Some(permit) => permit,
+        None => state
+            .upstream_quota
+            .permits
+            .try_acquire()
+            .map_err(|_| temporarily_unavailable("quota_reset_permit"))?,
+    };
     let mut budget = codex_quota_budget(&account.config)
         .map_err(|_| temporarily_unavailable("quota_reset_budget"))?;
     // The reset workflow's credit precheck uses one attempt. Consumption below
@@ -384,16 +401,6 @@ async fn fresh_snapshot(
         "none",
         refresh_started,
     );
-    Ok(snapshot)
-}
-
-async fn fresh(
-    state: &AppState,
-    account: &UpstreamAccountView,
-    credential: &UpstreamCredential,
-    tenant: &str,
-) -> Result<QuotaSnapshot, AppError> {
-    let snapshot = fresh_snapshot(state, account, credential, tenant).await?;
     let available = snapshot.reset_capability.available_credits;
     let applicable = snapshot.reset_capability.applicable_credits;
     if snapshot.reset_capability.credit_error_code.is_some()
@@ -403,6 +410,15 @@ async fn fresh(
         return Err(temporarily_unavailable("quota_reset_credits_unavailable"));
     }
     Ok(snapshot)
+}
+
+async fn fresh(
+    state: &AppState,
+    account: &UpstreamAccountView,
+    credential: &UpstreamCredential,
+    tenant: &str,
+) -> Result<QuotaSnapshot, AppError> {
+    fresh_snapshot(state, account, credential, tenant, None).await
 }
 
 pub(crate) async fn prepare(
@@ -965,6 +981,26 @@ mod tests {
         Mock, MockServer, ResponseTemplate,
         matchers::{body_json, method, path},
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn background_inventory_waits_for_recovery_without_expanding_capacity() {
+        let cache = QuotaCache::default();
+        let capacity = cache.permits.available_permits();
+        let sweep = cache.pause_reads_for_test().await;
+        let waiting = inventory_permit(&cache.permits);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(sweep);
+        let permit = waiting.await.unwrap();
+        assert_eq!(cache.permits.available_permits(), capacity - 1);
+        drop(permit);
+
+        let _sweep = cache.pause_reads_for_test().await;
+        let started = tokio::time::Instant::now();
+        let error = inventory_permit(&cache.permits).await.unwrap_err();
+        assert_eq!(error.diagnostic_category(), "quota_reset_permit");
+        assert!(started.elapsed() >= QUOTA_PERMIT_WAIT);
+    }
 
     #[tokio::test]
     async fn accepted_receipt_survives_database_outage_without_supplier_replay() {
