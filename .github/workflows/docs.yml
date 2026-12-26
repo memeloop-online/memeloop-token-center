@@ -66,12 +66,14 @@ jobs:
             openapi
             web/scripts
             .github/actions/prepare-chromium
+            .github/actions/restore-npm
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
-          cache: ${{ runner.environment == 'github-hosted' && 'npm' || '' }}
-          cache-dependency-path: docs/package-lock.json
+      - uses: ./.github/actions/restore-npm
+        timeout-minutes: 2
+        continue-on-error: true
 
       - name: Derive GitHub Pages base path
         id: pages
