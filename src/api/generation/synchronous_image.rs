@@ -237,10 +237,7 @@ async fn quarantine_image_request(
         return Ok(uncertain_image_response(context.request_id, Some(false)));
     }
     Ok(match upstream {
-        Some(response) => image_response(
-            context.request_id,
-            relay_http_error(response, Response::new(Body::empty()), false),
-        ),
+        Some(response) => relay_http_error(response, context.request_id, false),
         None => uncertain_image_response(context.request_id, Some(true)),
     })
 }
@@ -343,7 +340,7 @@ pub(super) async fn execute_synchronous_image_request(
             return quarantine_image_request(context, Some(response)).await;
         }
         let error_code = format!("upstream_http_{}", upstream_status.as_u16());
-        let response = relay_http_error(response, Response::new(Body::empty()), true);
+        let response = relay_http_error(response, request_id, true);
         return settle_rejected_image(context, &error_code, response).await;
     }
     let response_bytes = match read_synchronous_image_response_bounded(upstream).await {
@@ -552,7 +549,12 @@ async fn settle_image_error(
     context: &SyncImageRequest<'_>,
     error: AppError,
 ) -> Result<Response, AppError> {
-    settle_rejected_image(context, error.diagnostic_category(), error.into_response()).await
+    settle_rejected_image(
+        context,
+        error.diagnostic_category(),
+        image_response(context.request_id, error),
+    )
+    .await
 }
 
 async fn settle_rejected_image(
@@ -570,7 +572,7 @@ async fn settle_rejected_image(
     )
     .await?
     {
-        None => Ok(image_response(request_id, response)),
+        None => Ok(response),
         Some(winner) => image_idempotency_replay_response(context.state, winner).await,
     }
 }

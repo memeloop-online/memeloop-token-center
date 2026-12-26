@@ -119,20 +119,16 @@ impl Drop for RetainedResponse<'_> {
     }
 }
 
-/// The local terminal owns the request identity. The selected supplier owns
+/// The gateway owns the request identity. The selected supplier owns
 /// the HTTP status, representation and, for replayable operations, retry hints.
 pub(in crate::api) fn relay_http_error(
     upstream: UpstreamResponse,
-    mut terminal: Response,
+    request_id: uuid::Uuid,
     retry: bool,
 ) -> Response {
-    *terminal.status_mut() = upstream.status();
-    let headers = terminal.headers_mut();
-    let request_id = headers.remove(super::REQUEST_ID_HEADER);
-    headers.clear();
-    if let Some(id) = request_id {
-        headers.insert(super::REQUEST_ID_HEADER, id);
-    }
+    let mut response = Response::builder()
+        .status(upstream.status())
+        .header(super::REQUEST_ID_HEADER, request_id.to_string());
     for (name, value) in upstream.headers() {
         let name_text = name.as_str();
         let forward = match name_text {
@@ -156,11 +152,12 @@ pub(in crate::api) fn relay_http_error(
                     })
                 });
         if !connection_scoped {
-            headers.append(name.clone(), value.clone());
+            response = response.header(name, value);
         }
     }
-    *terminal.body_mut() = Body::from_stream(upstream.bytes_stream());
-    terminal
+    response
+        .body(Body::from_stream(upstream.bytes_stream()))
+        .expect("request UUID and upstream headers are valid")
 }
 
 pub(super) fn rejection_content_class(headers: &HeaderMap) -> &'static str {

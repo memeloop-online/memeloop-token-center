@@ -585,8 +585,7 @@ async fn finish_non_sse_proxy_response(
                     "application/json",
                     (usage, crate::model::RequestUsageBasis::ProviderReported),
                     Some(terminal_error.to_owned()),
-                )
-                .await;
+                );
                 upstream_attempt.complete(if valid_output {
                     UpstreamAttemptTerminal::Inconclusive
                 } else {
@@ -607,8 +606,7 @@ async fn finish_non_sse_proxy_response(
         &response_content_type,
         usage,
         None,
-    )
-    .await;
+    );
     if let Ok(response) = result.as_mut()
         && !response_headers.is_empty()
     {
@@ -1581,7 +1579,7 @@ async fn route_parsed_request(
         state
             .metrics
             .record_proxy_memory_rejection(crate::metrics::ProxyMemoryRejectionStage::Retained);
-        let mut response = Box::pin(finish_buffered_request(
+        let mut response = finish_buffered_request(
             &buffered_request,
             StatusCode::SERVICE_UNAVAILABLE,
             Bytes::from_static(
@@ -1593,8 +1591,7 @@ async fn route_parsed_request(
                 crate::model::RequestUsageBasis::NotObserved,
             ),
             Some("proxy_memory_capacity".to_owned()),
-        ))
-        .await?;
+        )?;
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -2264,19 +2261,13 @@ fn dispatch_admitted_proxy_request<'a>(
                 }
                 Err(ProxySendError::ContinuationContextLost) => {
                     let code = "previous_response_not_found";
-                    return finish_local_buffered_error_with_upstream_attribution(
+                    return finish_dispatch_error(
                         &buffered_request,
                         StatusCode::BAD_REQUEST,
                         Bytes::from(crate::api::responses_ws::error_event(400, code)),
-                        "application/json",
-                        (
-                            TokenUsage::default(),
-                            crate::model::RequestUsageBasis::NotObserved,
-                        ),
-                        Some(code.to_owned()),
-                        ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
-                    )
-                    .await;
+                        code,
+                        last_dispatch,
+                    );
                 }
                 Err(ProxySendError::AmbiguousResponse(error_code)) => {
                     return finish_proxy_failure_with_cause(
@@ -2429,7 +2420,7 @@ fn dispatch_admitted_proxy_request<'a>(
                     tracing::warn!(%request_id, stage = error_code, "Codex upstream response failed");
                     if let Some(body) = error_details {
                         let result =
-                            finish_buffered_request_with_upstream_attribution_and_response_object(
+                            finish_buffered_request(
                                 &buffered_request,
                                 StatusCode::BAD_GATEWAY,
                                 body,
@@ -2439,12 +2430,7 @@ fn dispatch_admitted_proxy_request<'a>(
                                     crate::model::RequestUsageBasis::NotObserved,
                                 ),
                                 Some(error_code.to_owned()),
-                                BufferedFinishPolicy {
-                                    upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
-                                    terminal_cause: None,
-                                },
-                            )
-                            .await;
+                            );
                         codex_retry.complete(CodexRetryTerminal::Failed);
                         return result;
                     }
@@ -2499,8 +2485,7 @@ fn dispatch_admitted_proxy_request<'a>(
                         crate::model::RequestUsageBasis::ProviderReported,
                     ),
                     Some(terminal_error.to_owned()),
-                )
-                .await;
+                );
                 upstream_attempt
                     .complete(if valid_output {
                         UpstreamAttemptTerminal::Inconclusive
@@ -2530,8 +2515,7 @@ fn dispatch_admitted_proxy_request<'a>(
                             "application/json",
                             (reported_usage, crate::model::RequestUsageBasis::ProviderReported),
                             Some(error_code.to_owned()),
-                        )
-                        .await;
+                        );
                         upstream_attempt
                             .complete(upstream_error_health_terminal(error_code));
                         codex_retry.complete(CodexRetryTerminal::Failed);
@@ -2552,8 +2536,7 @@ fn dispatch_admitted_proxy_request<'a>(
                     crate::model::RequestUsageBasis::ProviderReported,
                 ),
                 None,
-            )
-            .await;
+            );
             let succeeded = result
                 .as_ref()
                 .is_ok_and(|response| response.status().is_success());
@@ -3453,8 +3436,7 @@ async fn execute_component_provider(
                 crate::model::RequestUsageBasis::NotObserved,
             ),
             Some(format!("http_{}", status.as_u16())),
-        )
-        .await;
+        );
     }
     let input_tokens = i64::try_from(normalized.input_tokens).ok();
     let output_tokens = i64::try_from(normalized.output_tokens).ok();
@@ -3508,8 +3490,7 @@ async fn execute_component_provider(
         content_type,
         usage,
         None,
-    )
-    .await;
+    );
     // A component's 2xx headers or normalized output do not prove recovery.
     // Only a successful durable terminal settlement may heal the probe.
     if let Some(attempt) = upstream_attempt.as_mut()
@@ -3573,7 +3554,7 @@ async fn finish_component_provider_failure(
             .metrics
             .record_proxy_memory_rejection(crate::metrics::ProxyMemoryRejectionStage::Response);
     }
-    finish_local_buffered_error(
+    finish_buffered_request(
         request,
         StatusCode::BAD_GATEWAY,
         Bytes::from(crate::error::explained_failure_body(
@@ -3592,7 +3573,6 @@ async fn finish_component_provider_failure(
         ),
         Some(error_code.to_owned()),
     )
-    .await
 }
 
 async fn finish_proxy_failure(
@@ -3627,7 +3607,7 @@ async fn finish_proxy_failure_with_cause(
         error_code,
         facts,
     ));
-    finish_buffered_request_with_upstream_attribution_and_response_object(
+    finish_buffered_reply(
         request,
         StatusCode::BAD_GATEWAY,
         body,
@@ -3642,7 +3622,6 @@ async fn finish_proxy_failure_with_cause(
             terminal_cause,
         },
     )
-    .await
 }
 
 async fn finish_registration_error(
@@ -3659,19 +3638,15 @@ async fn finish_registration_error(
         };
     }
     // The reply is known; only the reservation needs a fresh database lookup.
-    let mut response = if let Some(mut previous) = held {
+    let response = if let Some(mut previous) = held {
         let result = previous.prepare_delivery(request).await;
         super::auth::hold_response_body_permit(
-            upstream_error::relay_http_error(result.response, Response::new(Body::empty()), true),
+            upstream_error::relay_http_error(result.response, request.request_id, true),
             result.upstream_activity,
         )
     } else {
-        error.into_response()
+        ([(REQUEST_ID_HEADER, request.request_id.to_string())], error).into_response()
     };
-    response.headers_mut().insert(
-        REQUEST_ID_HEADER,
-        request.request_id.to_string().parse().unwrap(),
-    );
     cancellation.defer_reply(
         &response,
         ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
@@ -3693,7 +3668,7 @@ async fn finish_admission_error(
     let body = axum::body::to_bytes(body, usize::MAX)
         .await
         .map_err(|_| AppError::internal("local_admission_error_body"))?;
-    let mut response = finish_local_buffered_error(
+    let mut response = finish_buffered_request(
         request,
         parts.status,
         body,
@@ -3703,55 +3678,34 @@ async fn finish_admission_error(
             crate::model::RequestUsageBasis::NotObserved,
         ),
         code,
-    )
-    .await?;
+    )?;
     response.headers_mut().extend(parts.headers);
     response.extensions_mut().extend(parts.extensions);
     Ok(response)
 }
 
-async fn finish_local_buffered_error(
+fn finish_dispatch_error(
     request: &BufferedRequest<'_>,
     status: StatusCode,
     body: Bytes,
-    content_type: &str,
-    usage: (TokenUsage, crate::model::RequestUsageBasis),
-    error_code: Option<String>,
+    code: &str,
+    last_dispatch: Option<(Uuid, Uuid, String)>,
 ) -> Result<Response, AppError> {
-    finish_local_buffered_error_with_upstream_attribution(
+    finish_buffered_reply(
         request,
         status,
         body,
-        content_type,
-        usage,
-        error_code,
-        ProxyRequestUpstreamAttribution::KeepSelected,
-    )
-    .await
-}
-
-async fn finish_local_buffered_error_with_upstream_attribution(
-    request: &BufferedRequest<'_>,
-    status: StatusCode,
-    body: Bytes,
-    content_type: &str,
-    usage: (TokenUsage, crate::model::RequestUsageBasis),
-    error_code: Option<String>,
-    upstream_attribution: ProxyRequestUpstreamAttribution,
-) -> Result<Response, AppError> {
-    finish_buffered_request_with_upstream_attribution_and_response_object(
-        request,
-        status,
-        body,
-        content_type,
-        usage,
-        error_code,
+        "application/json",
+        (
+            TokenUsage::default(),
+            crate::model::RequestUsageBasis::NotObserved,
+        ),
+        Some(code.to_owned()),
         BufferedFinishPolicy {
-            upstream_attribution,
+            upstream_attribution: ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
             terminal_cause: None,
         },
     )
-    .await
 }
 
 struct BufferedFinishPolicy {
@@ -3759,7 +3713,7 @@ struct BufferedFinishPolicy {
     terminal_cause: Option<crate::model::RequestTerminalCause>,
 }
 
-async fn finish_buffered_request(
+fn finish_buffered_request(
     request: &BufferedRequest<'_>,
     status: StatusCode,
     body: Bytes,
@@ -3767,28 +3721,7 @@ async fn finish_buffered_request(
     usage: (TokenUsage, crate::model::RequestUsageBasis),
     error_code: Option<String>,
 ) -> Result<Response, AppError> {
-    finish_buffered_request_with_upstream_attribution(
-        request,
-        status,
-        body,
-        content_type,
-        usage,
-        error_code,
-        ProxyRequestUpstreamAttribution::KeepSelected,
-    )
-    .await
-}
-
-async fn finish_buffered_request_with_upstream_attribution(
-    request: &BufferedRequest<'_>,
-    status: StatusCode,
-    body: Bytes,
-    content_type: &str,
-    usage: (TokenUsage, crate::model::RequestUsageBasis),
-    error_code: Option<String>,
-    upstream_attribution: ProxyRequestUpstreamAttribution,
-) -> Result<Response, AppError> {
-    finish_buffered_request_with_upstream_attribution_and_response_object(
+    finish_buffered_reply(
         request,
         status,
         body,
@@ -3796,11 +3729,10 @@ async fn finish_buffered_request_with_upstream_attribution(
         usage,
         error_code,
         BufferedFinishPolicy {
-            upstream_attribution,
+            upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
             terminal_cause: None,
         },
     )
-    .await
 }
 
 /// Complete the local terminal record independently of the supplier's wire
@@ -3830,11 +3762,10 @@ async fn finish_http_rejection(
         Some(preview) => (preview, upstream),
         None => upstream_error::read_response_diagnostic_preserving(upstream, None).await,
     };
-    let terminal = finish_buffered_request_with_upstream_attribution_and_response_object(
+    record_buffered_terminal(
         request,
         status,
         diagnostic.body,
-        "application/json",
         (
             TokenUsage::default(),
             crate::model::RequestUsageBasis::NotObserved,
@@ -3844,12 +3775,15 @@ async fn finish_http_rejection(
             upstream_attribution,
             terminal_cause: diagnostic.terminal_cause,
         },
-    )
-    .await?;
-    Ok(upstream_error::relay_http_error(upstream, terminal, true))
+    )?;
+    Ok(upstream_error::relay_http_error(
+        upstream,
+        request.request_id,
+        true,
+    ))
 }
 
-async fn finish_buffered_request_with_upstream_attribution_and_response_object(
+fn finish_buffered_reply(
     request: &BufferedRequest<'_>,
     status: StatusCode,
     body: Bytes,
@@ -3858,31 +3792,25 @@ async fn finish_buffered_request_with_upstream_attribution_and_response_object(
     error_code: Option<String>,
     policy: BufferedFinishPolicy,
 ) -> Result<Response, AppError> {
-    let deadline = tokio::time::Instant::now() + MAX_PROXY_FINALIZATION_LIFETIME;
-    finish_buffered_request_before_deadline(
-        request,
-        status,
-        body,
-        content_type,
-        usage,
-        error_code,
-        policy,
-        deadline,
-    )
-    .await
+    let (status, body) =
+        record_buffered_terminal(request, status, body, usage, error_code, policy)?;
+    Response::builder()
+        .status(status)
+        .header(REQUEST_ID_HEADER, request.request_id.to_string())
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(body))
+        .map_err(|_| AppError::internal("proxy_site_2"))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn finish_buffered_request_before_deadline(
+fn record_buffered_terminal(
     request: &BufferedRequest<'_>,
     mut status: StatusCode,
     mut body: Bytes,
-    content_type: &str,
     usage: (TokenUsage, crate::model::RequestUsageBasis),
     mut error_code: Option<String>,
     policy: BufferedFinishPolicy,
-    archive_deadline: tokio::time::Instant,
-) -> Result<Response, AppError> {
+) -> Result<(StatusCode, Bytes), AppError> {
+    let archive_deadline = tokio::time::Instant::now() + MAX_PROXY_FINALIZATION_LIFETIME;
     let BufferedFinishPolicy {
         upstream_attribution,
         terminal_cause,
@@ -4022,12 +3950,7 @@ async fn finish_buffered_request_before_deadline(
             .session_preferences
             .invalidate(request.state, identity);
     }
-    Response::builder()
-        .status(status)
-        .header(REQUEST_ID_HEADER, request_id.to_string())
-        .header(header::CONTENT_TYPE, content_type)
-        .body(Body::from(body))
-        .map_err(|_| AppError::internal("proxy_site_2"))
+    Ok((status, body))
 }
 
 fn routing_selection_seed(

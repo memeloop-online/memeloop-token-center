@@ -275,12 +275,8 @@ pub(super) async fn create_audio_transcription(
                         "audio rejection settlement not confirmed"
                     );
                 }
-                let terminal = Response::builder()
-                    .header(REQUEST_ID_HEADER, request_id.to_string())
-                    .body(Body::empty())
-                    .expect("request UUID is a valid header");
                 let response =
-                    super::proxy::upstream_error::relay_http_error(upstream, terminal, true);
+                    super::proxy::upstream_error::relay_http_error(upstream, request_id, true);
                 return Ok(super::auth::hold_response_body_permit(
                     response,
                     sent.activity,
