@@ -170,7 +170,7 @@ jobs:
   archive-contract:
     needs: changes
     if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false' }}
-    # Match pre-admission-started: local-postgres uses the bundled PostgreSQL 16.
+    # local-postgres uses the bundled PostgreSQL 16.
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
@@ -863,6 +863,10 @@ jobs:
               done
             fi
             printf 'nextest filterset: %s\n' "$filter"
+            # Reuse the suite's PostgreSQL and target directory. The normal
+            # lifecycle cases run in nextest; export-lock runs in rust.
+            cargo test --locked --all-features --lib -- --ignored --test-threads=1 \
+              postgres_fair_terminal_claims postgres_event_partition_locks_
             cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
           fi
 
