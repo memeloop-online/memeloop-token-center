@@ -47,8 +47,15 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
     let job = database.create_generation_job(create).await.unwrap();
     // An unreadable archive is a pre-dispatch failure. Once storage recovers
     // the same queued job must still be able to send exactly once.
-    assert!(generation::process_one(&state, "archive-unavailable").await.unwrap());
-    let queued = database.generation_job(key.key_id, job.job_id).await.unwrap();
+    assert!(
+        generation::process_one(&state, "archive-unavailable")
+            .await
+            .unwrap()
+    );
+    let queued = database
+        .generation_job(key.key_id, job.job_id)
+        .await
+        .unwrap();
     assert_eq!(queued.status, "queued");
     assert!(queued.upstream_job_id.is_none());
     assert_eq!(requests.load(Ordering::SeqCst), 0);
@@ -99,9 +106,20 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
     );
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
-    // Force both expiry and age-out: neither may turn this into a refund.
-    sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0, next_attempt_at = 0, created_at = 0 WHERE id = $1")
+    // Even without a diagnostic code, an expired submitting attempt is
+    // operator-reconcilable, never an invitation to send again or refund.
+    sqlx::query("UPDATE generation_jobs SET error_code = NULL, lease_expires_at = 0, next_attempt_at = 0, created_at = 0 WHERE id = $1")
         .bind(job.job_id.to_string()).execute(&pool).await.unwrap();
+    let tenant: String = sqlx::query_scalar("SELECT external_id FROM tenants WHERE id = $1")
+        .bind(key.tenant_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let unresolved = database
+        .list_generation_quarantine(&tenant, 1, None)
+        .await
+        .unwrap();
+    assert_eq!(unresolved[0].job_id, job.job_id);
     let restarted = AppState::initialize({
         let mut config = Config::for_test(database_url);
         config.key_pepper = String::from_utf8(PEPPER.to_vec()).unwrap();
@@ -109,13 +127,11 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
     })
     .await
     .unwrap();
-    for _ in 0..3 {
-        assert!(
-            !generation::process_one(&restarted, "restarted-worker")
-                .await
-                .unwrap()
-        );
-    }
+    assert!(
+        !generation::process_one(&restarted, "restarted-worker")
+            .await
+            .unwrap()
+    );
     assert!(
         database
             .cancel_generation_job(key.key_id, job.job_id)

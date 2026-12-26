@@ -169,6 +169,18 @@ pub(in crate::api::proxy) enum ProxySendError {
     Credential,
 }
 
+impl ProxySendError {
+    pub(in crate::api::proxy) fn is_undispatched(&self) -> bool {
+        matches!(
+            self,
+            Self::CandidateUnavailable
+                | Self::ContinuationContextLost
+                | Self::CredentialUnavailable
+                | Self::Credential
+        )
+    }
+}
+
 pub(in crate::api::proxy) struct ProxyRouteResponse {
     pub(in crate::api::proxy) deferred_replay: Option<Box<super::codex::DeferredReplay>>,
     pub(in crate::api::proxy) admission_authority:

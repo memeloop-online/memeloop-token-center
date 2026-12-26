@@ -395,7 +395,11 @@ async fn delivered_post_errors_never_retry_refund_or_lose_reconciliation() {
 #[tokio::test]
 async fn submitted_resolution_is_atomic_audited_and_exactly_replayable() {
     let f = ReconcileFixture::new().await;
-    f.expire().await;
+    sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0, error_code = NULL WHERE id = $1")
+        .bind(f.job.to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let body = f.body("confirmed_submitted").await;
     let path = f.resolution_path();
     let (status, receipt) = f

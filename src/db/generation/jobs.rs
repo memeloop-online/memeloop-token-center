@@ -1360,13 +1360,31 @@ impl Database {
         job_id: Uuid,
         worker_id: &str,
     ) -> Result<bool, AppError> {
-        let updated = sqlx::query("UPDATE generation_jobs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 WHERE id = $2 AND lease_owner = $3 AND status = 'submitting' AND upstream_job_id IS NULL AND error_code = 'shutdown_delivery_unknown'")
+        let updated = sqlx::query("UPDATE generation_jobs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 WHERE id = $2 AND lease_owner = $3 AND status = 'submitting' AND upstream_job_id IS NULL")
             .bind(unix_millis())
             .bind(job_id.to_string())
             .bind(worker_id)
             .execute(&self.pool)
             .await?;
         Ok(updated.rows_affected() == 1)
+    }
+
+    /// Submission ACK cleared the nonce. Within `cancelling`, a new nonce
+    /// means the one cancellation attempt is spent; only polling remains.
+    pub(crate) async fn mark_generation_cancel_dispatched(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+    ) -> Result<(), AppError> {
+        generation_update_claimed(
+            sqlx::query("UPDATE generation_jobs SET submission_nonce = $1, updated_at = $2 WHERE id = $3 AND lease_owner = $4 AND lease_expires_at >= $2 AND status = 'cancelling' AND upstream_job_id IS NOT NULL AND submission_nonce IS NULL")
+                .bind(Uuid::now_v7().to_string())
+                .bind(unix_millis())
+                .bind(job_id.to_string())
+                .bind(worker_id)
+                .execute(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn save_generation_staged_assets(
@@ -1476,9 +1494,9 @@ impl Database {
     ) -> Result<(), AppError> {
         let now = unix_millis();
         generation_update_claimed(
-            // A cancellation is one request. If the provider did not confirm
-            // it, subsequent attempts must poll the original task.
-            sqlx::query("UPDATE generation_jobs SET status = CASE WHEN status = 'cancelling' THEN 'running' ELSE status END, next_attempt_at = $1, error_code = $2, failure_count = CASE WHEN $2 IS NULL THEN 0 ELSE failure_count + 1 END, lease_owner = NULL, lease_expires_at = NULL, updated_at = $3 WHERE id = $4 AND lease_owner = $5 AND status IN ('queued', 'running', 'cancelling')")
+            // Only a poll-only provider can return a pending result without
+            // dispatching cancellation. Preserve all in-flight cancel intent.
+            sqlx::query("UPDATE generation_jobs SET next_attempt_at = $1, error_code = $2, status = CASE WHEN status = 'cancelling' AND submission_nonce IS NULL AND $2 IS NULL THEN 'running' ELSE status END, failure_count = CASE WHEN $2 IS NULL THEN 0 ELSE failure_count + 1 END, lease_owner = NULL, lease_expires_at = NULL, updated_at = $3 WHERE id = $4 AND lease_owner = $5 AND status IN ('queued', 'running', 'cancelling')")
                 .bind(now.saturating_add(delay_ms.max(500)))
                 .bind(error_code)
                 .bind(now)

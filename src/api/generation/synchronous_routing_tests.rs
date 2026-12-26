@@ -503,15 +503,35 @@ async fn image_group_hard_quota_never_sends() {
 }
 
 #[tokio::test]
-async fn image_invalid_body_observes_once_and_same_key_remains_uncertain_after_expiry() {
+async fn image_parse_or_settlement_failure_never_resubmits_after_expiry() {
+    verify_fenced_submission(
+        ResponseTemplate::new(200).set_body_raw("invalid JSON", "application/json"),
+        false,
+    )
+    .await;
+    verify_fenced_submission(
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"b64_json": "bW9jay1wbmc="}]
+        })),
+        true,
+    )
+    .await;
+}
+
+async fn verify_fenced_submission(response: ResponseTemplate, fail_settlement: bool) {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/images/generations"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw("invalid JSON", "application/json"))
+        .respond_with(response)
         .expect(1)
         .mount(&upstream)
         .await;
     let fixture = fixture(&upstream).await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    if fail_settlement {
+        sqlx::query("CREATE TRIGGER reject_image_settlement BEFORE UPDATE OF status ON synchronous_image_idempotency WHEN NEW.status = 'completed' BEGIN SELECT RAISE(FAIL, 'settlement unavailable'); END")
+            .execute(&pool).await.unwrap();
+    }
     let response = post(fixture.state.clone(), &fixture.credential, "invalid-image").await;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
@@ -529,7 +549,6 @@ async fn image_invalid_body_observes_once_and_same_key_remains_uncertain_after_e
         .unwrap();
     assert_eq!(health.consecutive_failures, 0);
     assert!(health.last_failure_kind.is_empty());
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query("UPDATE synchronous_image_idempotency SET lease_expires_at = 0 WHERE key_id = $1")
         .bind(fixture.key_id.to_string())
         .execute(&pool)
@@ -1208,7 +1227,9 @@ async fn truncated_successful_image_body_keeps_reservation_and_never_replays() {
 }
 
 #[tokio::test]
-async fn filesystem_image_request_keeps_metadata_only_and_never_resubmits_replay() {
+async fn lost_image_commit_ack_delivers_live_bytes_once_and_keeps_only_metadata() {
+    use super::super::synchronous_image::LOSE_IMAGE_COMMIT_ACK;
+
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/images/generations"))
@@ -1224,15 +1245,35 @@ async fn filesystem_image_request_keeps_metadata_only_and_never_resubmits_replay
         .mount(&upstream)
         .await;
     let fixture = fixture_with_archive(&upstream, crate::config::ArchiveBackend::Filesystem).await;
-    let response = post(
-        fixture.state.clone(),
-        &fixture.credential,
-        "filesystem-image",
-    )
-    .await;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.credential).parse().unwrap(),
+    );
+    headers.insert(
+        "idempotency-key",
+        HeaderValue::from_static("filesystem-image"),
+    );
+    // Exercise the live owner in this task so the ACK fault is isolated from
+    // other requests. The first transaction really commits before the fault.
+    let response = LOSE_IMAGE_COMMIT_ACK
+        .scope(std::cell::Cell::new(false), async {
+            let response =
+                proxy_openai_image_generation(fixture.state.clone(), headers, request_json())
+                    .await
+                    .unwrap();
+            assert!(LOSE_IMAGE_COMMIT_ACK.with(std::cell::Cell::get));
+            response
+        })
+        .await;
+    let request_id = response.headers()[REQUEST_ID_HEADER].clone();
     let status = response.status();
     let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"created":1,"data":[{"b64_json":"bW9jay1wbmc="}]})
+    );
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let row = sqlx::query("SELECT q.request_object, q.response_object, q.submission_started_at, r.status, r.actual_micros FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id WHERE q.key_id = $1")
         .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
@@ -1252,6 +1293,7 @@ async fn filesystem_image_request_keeps_metadata_only_and_never_resubmits_replay
     )
     .await;
     assert_eq!(replay.status(), StatusCode::CONFLICT);
+    assert_eq!(replay.headers()[REQUEST_ID_HEADER], request_id);
     let replay_body = to_bytes(replay.into_body(), 64 * 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&replay_body).unwrap()["error"]["code"],

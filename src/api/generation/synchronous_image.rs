@@ -248,7 +248,7 @@ pub(super) async fn recover_image_arm(
         )
         .await
     {
-        Ok(false) => return settle_rejected_image(context, "image_submission_failed", None).await,
+        Ok(false) => return settle_rejected_image(context, "image_submission_failed", Ok).await,
         Ok(true) => {}
         Err(error @ (AppError::NotFound | AppError::Conflict(_))) => return Err(error),
         Err(error) => {
@@ -331,8 +331,7 @@ pub(super) async fn execute_synchronous_image_request(
         Ok(attempt) => attempt,
         Err(error) => {
             // No request has been sent: ordinary terminal cleanup is safe.
-            let _ = settle_rejected_image(context, "upstream_unavailable", None).await?;
-            return Err(error);
+            return settle_rejected_image(context, "upstream_unavailable", |_| Err(error)).await;
         }
     };
     // Archival/admission may have waited since preparation. Recheck expiry
@@ -340,7 +339,7 @@ pub(super) async fn execute_synchronous_image_request(
     // Preparation already attached the credential. Revalidate its lifetime,
     // without appending a second Authorization (or custom API-key) header.
     if route.credential.validate(unix_millis()).is_err() {
-        return settle_rejected_image(context, "upstream_credential_invalid", None).await;
+        return settle_rejected_image(context, "upstream_credential_invalid", Ok).await;
     }
     // Pending is not proof of dispatch. After an error/cancelled wait, resolve
     // this state through the serialized authoritative DB query before deciding
@@ -418,7 +417,12 @@ pub(super) async fn execute_synchronous_image_request(
             return quarantine_image_request(context, Some(response)).await;
         }
         let error_code = format!("upstream_http_{}", upstream_status.as_u16());
-        return settle_rejected_image(context, &error_code, Some(response)).await;
+        return settle_rejected_image(context, &error_code, |terminal| {
+            Ok(crate::api::proxy::upstream_error::relay_http_error(
+                response, terminal, true,
+            ))
+        })
+        .await;
     }
     let response_bytes = match read_synchronous_image_response_bounded(upstream).await {
         Ok(bytes) => bytes,
@@ -464,15 +468,13 @@ pub(super) async fn execute_synchronous_image_request(
     match commit_synchronous_image_terminal(context, image.status, None, &image.response_object)
         .await
     {
-        Ok(FinishSynchronousImageResult::Finished { .. }) => {
+        Ok(None) => {
             attempt
                 .complete_committed(crate::api::MediaAttemptTerminal::Succeeded)
                 .await;
             image.deliver(request_id)
         }
-        Ok(FinishSynchronousImageResult::Replay(replay)) => {
-            image_idempotency_replay_response(state, replay).await
-        }
+        Ok(Some(winner)) => image_idempotency_replay_response(state, winner).await,
         Err(error) => {
             tracing::warn!(%request_id, error_category=error.diagnostic_category(),
                 "synchronous image settlement not confirmed");
@@ -504,30 +506,6 @@ async fn renew_image_request_claim(context: &SyncImageRequest<'_>) -> Result<boo
     }
 }
 
-#[cfg(test)]
-pub(in crate::api) async fn acquire_image_permit_with_heartbeat<'a, F, Fut>(
-    semaphore: &'a tokio::sync::Semaphore,
-    heartbeat_interval: Duration,
-    mut heartbeat: F,
-) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, AppError>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<bool, AppError>>,
-{
-    loop {
-        match tokio::time::timeout(heartbeat_interval, semaphore.acquire()).await {
-            Ok(Ok(permit)) => return Ok(Some(permit)),
-            Ok(Err(_)) => {
-                return Err(AppError::internal(
-                    "synchronous_image_acquire_image_permit_with_heartbeat_1",
-                ));
-            }
-            Err(_) if !heartbeat().await? => return Ok(None),
-            Err(_) => {}
-        }
-    }
-}
-
 pub(in crate::api) async fn read_synchronous_image_response_bounded(
     response: reqwest::Response,
 ) -> Result<Bytes, ImageResponseReadError> {
@@ -542,14 +520,17 @@ pub(in crate::api) async fn read_synchronous_image_response_bounded(
     collect_bounded_with_length(stream, MAX_IMAGE_RESPONSE, declared_length).await
 }
 
+// Only a different terminal supersedes this live delivery. A later, independent
+// request has no in-memory image and always follows the normal replay contract.
 async fn commit_synchronous_image_terminal(
     context: &SyncImageRequest<'_>,
     status: StatusCode,
     error_code: Option<&str>,
     response_object: &str,
-) -> Result<FinishSynchronousImageResult, AppError> {
+) -> Result<Option<SynchronousImageIdempotencyClaim>, AppError> {
     let duration_ms = context.started.elapsed().as_millis() as i64;
-    settle_image_once_or_recover(|| {
+    let status_code = i64::from(status.as_u16());
+    let result = settle_image_once_or_recover(|| {
         context
             .state
             .db
@@ -558,7 +539,7 @@ async fn commit_synchronous_image_terminal(
                 idempotency_key: context.idempotency_key(),
                 request_id: context.request_id,
                 reservation: context.reservation,
-                status_code: i64::from(status.as_u16()),
+                status_code,
                 duration_ms,
                 input_tokens: 0,
                 output_tokens: if error_code.is_none() {
@@ -571,11 +552,37 @@ async fn commit_synchronous_image_terminal(
                 assets: &[],
             })
     })
-    .await
+    .await?;
+    let FinishSynchronousImageResult::Replay(replay) = result else {
+        return Ok(None);
+    };
+    // The commit may have succeeded before we lost its acknowledgement.
+    let own_terminal = match &replay {
+        SynchronousImageIdempotencyClaim::Completed {
+            request_id,
+            response_status,
+            response_object: stored,
+        } => {
+            error_code.is_none()
+                && *request_id == context.request_id
+                && *response_status == status_code
+                && stored == response_object
+        }
+        SynchronousImageIdempotencyClaim::Failed {
+            request_id,
+            error_code: stored,
+        } => *request_id == context.request_id && Some(stored.as_str()) == error_code,
+        _ => false,
+    };
+    Ok((!own_terminal).then_some(replay))
 }
 
-// Repeat only the fenced terminal transaction. A lost acknowledgement can
-// produce Replay; it is authoritative, just like a first-attempt winner.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static LOSE_IMAGE_COMMIT_ACK: std::cell::Cell<bool>;
+}
+
+// Repeat only the fenced terminal transaction, never the image POST.
 async fn settle_image_once_or_recover<Fut>(
     mut settle: impl FnMut() -> Fut,
 ) -> Result<FinishSynchronousImageResult, AppError>
@@ -583,6 +590,18 @@ where
     Fut: Future<Output = Result<FinishSynchronousImageResult, AppError>>,
 {
     let result = settle().await;
+    #[cfg(test)]
+    let result = if matches!(result, Ok(FinishSynchronousImageResult::Finished { .. }))
+        && LOSE_IMAGE_COMMIT_ACK
+            .try_with(|lost| !lost.replace(true))
+            .unwrap_or(false)
+    {
+        Err(AppError::DatabaseUnavailable(
+            crate::error::DatabaseFailure::Unavailable,
+        ))
+    } else {
+        result
+    };
     let transient = match &result {
         Err(
             AppError::DatabaseUnavailable(crate::error::DatabaseFailure::Unavailable)
@@ -616,7 +635,7 @@ where
 async fn settle_rejected_image(
     context: &SyncImageRequest<'_>,
     error_code: &str,
-    upstream: Option<UpstreamResponse>,
+    deliver: impl FnOnce(Response) -> Result<Response, AppError>,
 ) -> Result<Response, AppError> {
     let request_id = context.request_id;
     let response_object = format!("gap://{request_id}/response");
@@ -628,18 +647,8 @@ async fn settle_rejected_image(
     )
     .await?
     {
-        FinishSynchronousImageResult::Finished { .. } => {
-            let terminal = replayed_image_failure(request_id, error_code);
-            Ok(match upstream {
-                Some(response) => {
-                    crate::api::proxy::upstream_error::relay_http_error(response, terminal, true)
-                }
-                None => terminal,
-            })
-        }
-        FinishSynchronousImageResult::Replay(replay) => {
-            image_idempotency_replay_response(context.state, replay).await
-        }
+        None => deliver(replayed_image_failure(request_id, error_code)),
+        Some(winner) => image_idempotency_replay_response(context.state, winner).await,
     }
 }
 

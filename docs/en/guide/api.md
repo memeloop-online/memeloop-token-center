@@ -17,12 +17,26 @@ The public model interfaces follow common OpenAI and Anthropic protocols. Exact 
 ## Versioning and errors
 
 - Responses carry `X-MTC-API-Version: v1` to identify the API version.
-- Gateway-generated errors use JSON and do not include provider credentials. If a public text proxy relays a final provider HTTP rejection, it preserves the provider status and response body. The body can be empty or non-JSON, and provider JSON need not use the gateway error format. This rule does not apply to gateway errors or errors after an SSE stream has begun.
+- Gateway-generated errors use JSON and do not include provider credentials. Text proxies preserve the final upstream HTTP rejection status and body. If no later candidate sends a request, the last rejection still reaches the client. The body can be empty, non-JSON, or outside the gateway error format. This rule excludes gateway errors and errors after an SSE stream has begun.
 - New fields and endpoints can be added incrementally within v1; removing existing fields or behavior requires a public deprecation window.
 
 ## Retries and pagination
 
 Write requests should follow the idempotency requirements in their endpoint documentation and reuse the same `Idempotency-Key` when retrying. List interfaces use the cursor returned by the service; clients should not infer the next page with an offset.
+
+## Images and asynchronous jobs
+
+Without `input`, `POST /v1/images/generations` returns synchronous JSON. Omit `stream` or set it to boolean `false`; other values return 400 before dispatch. Both synchronous and asynchronous generation accept an optional `Idempotency-Key` scoped to the stable `key_id`. Replays still require authentication and traffic policy evaluation. Reusing a key for a different effective request returns 400.
+
+A synchronous image request relays the upstream HTTP rejection status and original body, which may be non-JSON. For the same key and request:
+
+- Definitive rejection (4xx except 408, 425 and 429): the original response may pass through `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. Replaying a recorded rejection returns a local 502 with the original `X-MTC-Request-Id` and recorded error code, without the original body, another upstream call or another charge.
+- Uncertain execution (including upstream 408, 425, 429 and 5xx): the original response omits those retry headers. Replay while unresolved returns 409 `image_submission_uncertain`. Check the original request ID instead of resubmitting automatically.
+- An active request returns 409. A completed request with no retained image body returns 409 `image_result_not_retained` without regenerating the image.
+
+Image requests with `input`, `POST /v1/generations` and `POST /v1/videos/generations` are asynchronous. New jobs return 202 on acceptance. A match on the effective `model` and `input` normalized for the original job returns that job with 200, without a new route or price lookup or a second quota reservation. Taking over an expired preparation still requires normal authorization and pricing.
+
+Use `GET /self/v1/generations/{job_id}` to check status and `DELETE` to request cancellation. Unclaimed queued jobs can be cancelled immediately. If cancellation after submission is unsupported, `DELETE` returns 400 and the gateway keeps polling with the reservation held. `cancelling` is not confirmation. Keep checking status; settlement follows the actual upstream outcome.
 
 ## Responses transport
 

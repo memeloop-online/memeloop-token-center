@@ -52,7 +52,9 @@ impl Database {
                 "limit must be between 1 and 100".into(),
             ));
         }
-        let rows = sqlx::query("SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.status = 'submitting' AND j.error_code = 'shutdown_delivery_unknown' AND j.upstream_job_id IS NULL AND j.id > $2 ORDER BY j.id LIMIT $3")
+        // A submitting attempt without an ACK is unresolved, regardless of
+        // diagnostic text. Only the resolution CAS may advance it after expiry.
+        let rows = sqlx::query("SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.status = 'submitting' AND j.upstream_job_id IS NULL AND j.id > $2 ORDER BY j.id LIMIT $3")
             .bind(tenant).bind(after_id.map(|id| id.to_string()).unwrap_or_default()).bind(limit)
             .fetch_all(&self.pool).await?;
         rows.iter().map(quarantine_view).collect()
@@ -63,7 +65,7 @@ impl Database {
         tenant: &str,
         job_id: Uuid,
     ) -> Result<GenerationQuarantineView, AppError> {
-        let row = sqlx::query("SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.id = $2 AND j.status = 'submitting' AND j.error_code = 'shutdown_delivery_unknown' AND j.upstream_job_id IS NULL")
+        let row = sqlx::query("SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.id = $2 AND j.status = 'submitting' AND j.upstream_job_id IS NULL")
             .bind(tenant).bind(job_id.to_string()).fetch_optional(&self.pool).await?
             .ok_or(AppError::NotFound)?;
         quarantine_view(&row)
@@ -121,10 +123,10 @@ impl Database {
         }
         let select = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce, j.status, j.error_code, j.upstream_job_id FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.id = $2 FOR UPDATE OF j"
+                "SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce, j.status, j.upstream_job_id FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.id = $2 FOR UPDATE OF j"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce, j.status, j.error_code, j.upstream_job_id FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.id = $2"
+                "SELECT j.id, j.tenant_id, t.external_id AS tenant_external_id, j.public_model, j.driver, j.attempt_count, j.updated_at, j.lease_expires_at, j.submission_nonce, j.status, j.upstream_job_id FROM generation_jobs j JOIN tenants t ON t.id = j.tenant_id WHERE t.external_id = $1 AND j.id = $2"
             }
         };
         let row = sqlx::query(select)
@@ -149,8 +151,6 @@ impl Database {
             return Ok(result);
         }
         if row.try_get::<String, _>("status")? != "submitting"
-            || row.try_get::<Option<String>, _>("error_code")?.as_deref()
-                != Some("shutdown_delivery_unknown")
             || row
                 .try_get::<Option<String>, _>("upstream_job_id")?
                 .is_some()
@@ -202,7 +202,7 @@ impl Database {
                 "submission or Idempotency-Key already resolved".into(),
             ));
         }
-        let updated = sqlx::query("UPDATE generation_jobs SET status = $1, upstream_job_id = $2, submission_nonce = NULL, error_code = NULL, failure_count = 0, next_attempt_at = $3, lease_owner = NULL, lease_expires_at = NULL, updated_at = $3, delivery_confirmed_at = $9, reconciliation_deadline_at = $10 WHERE id = $4 AND tenant_id = $5 AND status = 'submitting' AND error_code = 'shutdown_delivery_unknown' AND upstream_job_id IS NULL AND submission_nonce = $6 AND updated_at = $7 AND attempt_count = $8 AND (lease_expires_at IS NULL OR lease_expires_at < $3)")
+        let updated = sqlx::query("UPDATE generation_jobs SET status = $1, upstream_job_id = $2, submission_nonce = NULL, error_code = NULL, failure_count = 0, next_attempt_at = $3, lease_owner = NULL, lease_expires_at = NULL, updated_at = $3, delivery_confirmed_at = $9, reconciliation_deadline_at = $10 WHERE id = $4 AND tenant_id = $5 AND status = 'submitting' AND upstream_job_id IS NULL AND submission_nonce = $6 AND updated_at = $7 AND attempt_count = $8 AND (lease_expires_at IS NULL OR lease_expires_at < $3)")
             .bind(status).bind(input.upstream_job_id).bind(now).bind(input.job_id.to_string()).bind(&tenant_id)
             .bind(nonce).bind(current.updated_at).bind(current.attempt_count)
             .bind(delivery_confirmed_at).bind(reconciliation_deadline_at).execute(&mut *transaction).await?;

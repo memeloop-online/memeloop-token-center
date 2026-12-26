@@ -133,21 +133,24 @@ pub(in crate::api::proxy) fn classify_response_failure(
         status if status.is_success() => {
             rate_limit.map(|kind| (kind, UpstreamHealthReason::RateLimited))
         }
-        StatusCode::FORBIDDEN
-            if matches!(
-                rate_limit,
-                Some(
-                    UpstreamFailureKind::RateLimited | UpstreamFailureKind::RateLimitedUntil { .. }
-                )
-            ) =>
-        {
-            Some((rate_limit.unwrap(), UpstreamHealthReason::RateLimited))
-        }
+        // A bounded 403 preview may end before the supplier's quota code
+        // arrives. Only an explicit classification can affect account health.
+        StatusCode::FORBIDDEN => match rate_limit {
+            Some(
+                kind @ (UpstreamFailureKind::RateLimited
+                | UpstreamFailureKind::RateLimitedUntil { .. }),
+            ) => Some((kind, UpstreamHealthReason::RateLimited)),
+            Some(UpstreamFailureKind::Authentication) => Some((
+                UpstreamFailureKind::Authentication,
+                UpstreamHealthReason::Unavailable,
+            )),
+            _ => None,
+        },
         StatusCode::TOO_MANY_REQUESTS => Some((
             rate_limit.unwrap_or(UpstreamFailureKind::RateLimited),
             UpstreamHealthReason::RateLimited,
         )),
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Some((
+        StatusCode::UNAUTHORIZED => Some((
             UpstreamFailureKind::Authentication,
             UpstreamHealthReason::Unavailable,
         )),
@@ -183,33 +186,39 @@ mod tests {
         .quota
     }
 
-    #[test]
-    fn stream_quota_requires_preexecution_proof_and_is_not_an_http_rejection() {
-        for (body, kind, expected) in [
+    #[tokio::test]
+    async fn stream_quota_requires_preexecution_proof_and_is_not_an_http_rejection() {
+        for (body, expected) in [
             (
-                None,
-                UpstreamFailureKind::RateLimited,
+                r#"{"error":{"code":"rate_limit_exceeded"}}"#,
                 FailoverDisposition::RateLimitRejected,
             ),
             (
-                Some(br#"{"error":{"code":"insufficient_quota"}}"#.as_slice()),
-                UpstreamFailureKind::RateLimitedUntil {
-                    exhausted: true,
-                    until: 0,
-                },
+                r#"{"error":{"code":"insufficient_quota"}}"#,
                 FailoverDisposition::QuotaRejected,
             ),
+            (
+                r#"{"error":{"code":"insufficient_quota"},"accepted":true}"#,
+                FailoverDisposition::Stop,
+            ),
         ] {
-            let mut quota = codex::quota::StreamQuota {
-                kind,
-                evidence: codex::quota::quota_evidence(&HeaderMap::new(), body, 0),
-                rejected_before_execution: false,
-            };
-            assert_eq!(
-                quota_disposition(quota.failover_proof()),
-                FailoverDisposition::Stop
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
             );
-            quota.rejected_before_execution = true;
+            let response = UpstreamResponse::for_test(
+                headers,
+                ::http::Version::HTTP_2,
+                vec![Ok(Bytes::from(format!("data: {body}\n\n")))],
+            );
+            let (_, quota) = codex::quota::classify_stream_quota(
+                response,
+                crate::provider::SseFramingLimits::default(),
+                &crate::gateway_body::memory::ProxyMemoryBudget::new(4 * 1024 * 1024),
+            )
+            .await;
+            let quota = quota.expect("retain stream quota health");
             assert_eq!(
                 failover_disposition(Some(StatusCode::OK), None, quota.failover_proof()),
                 FailoverDisposition::Stop
@@ -220,9 +229,16 @@ mod tests {
 
     #[test]
     fn authentication_is_hard_health_evidence_but_never_replay_permission() {
-        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        assert!(classify_response_failure(StatusCode::FORBIDDEN, None).is_none());
+        for (status, kind) in [
+            (StatusCode::UNAUTHORIZED, None),
+            (
+                StatusCode::FORBIDDEN,
+                Some(UpstreamFailureKind::Authentication),
+            ),
+        ] {
             assert!(matches!(
-                classify_response_failure(status, None),
+                classify_response_failure(status, kind),
                 Some((UpstreamFailureKind::Authentication, _))
             ));
             assert_eq!(
@@ -265,7 +281,7 @@ mod tests {
             .await;
             for quota in [&rejected, &executed] {
                 assert_eq!(
-                    classify_response_failure(status, Some(quota.kind)),
+                    classify_response_failure(status, quota.kind),
                     Some((kind, UpstreamHealthReason::RateLimited))
                 );
                 assert!(!quota.can_retry_same_account());

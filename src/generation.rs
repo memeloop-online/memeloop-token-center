@@ -408,18 +408,17 @@ async fn process_claimed(
         .as_deref()
         .ok_or(AppError::internal("generation_missing_upstream_job_id"))?;
     if job.status == "cancelling"
+        && job.submission_nonce.is_none()
         && let Some(protocol) = CancellationProtocol::for_driver(&job.driver)
+        && cancel_upstream_generation(state, worker_id, job, &route, upstream_job_id, protocol)
+            .await?
     {
-        match cancel_upstream_generation(state, &route, upstream_job_id, protocol).await {
-            Ok(()) => return terminal_cancelled(state, worker_id, job).await,
-            Err(error) => {
-                tracing::warn!(job_id = %job.job_id, %error, "generation cancellation unconfirmed; polling provider")
-            }
-        }
+        return terminal_cancelled(state, worker_id, job, protocol).await;
     }
     poll(state, worker_id, job, &route, upstream_job_id).await
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum CancellationProtocol {
     Seedance,
     ComfyUi,
@@ -437,12 +436,14 @@ impl CancellationProtocol {
 
 async fn cancel_upstream_generation(
     state: &AppState,
+    worker_id: &str,
+    job: &GenerationJobWork,
     route: &ResolvedUpstream,
     upstream_job_id: &str,
     protocol: CancellationProtocol,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let upstream_job_id = validated_upstream_job_id(upstream_job_id)?;
-    let outbound_http = route_http(state, route, &route.base_url).await?;
+    let outbound_http = mutation_http(state, route, &route.base_url).await?;
     let (request, requires_delete_proof) = match protocol {
         CancellationProtocol::Seedance => {
             let url = generation_url(
@@ -477,17 +478,41 @@ async fn cancel_upstream_generation(
             }
         }
     };
+    let request = route
+        .credential
+        .apply(request, unix_millis())?
+        .build()
+        .map_err(|error| sanitized_http_error(&error, "generation cancellation preparation"))?;
+    // From here on, a takeover can only query the original task.
+    state
+        .db
+        .mark_generation_cancel_dispatched(job.job_id, worker_id)
+        .await?;
     let _upstream_activity = state
         .metrics
         .active_upstream(&route.driver, "generation_cancel");
     let upstream_started = std::time::Instant::now();
-    let response_result = route.credential.apply(request, unix_millis())?.send().await;
+    let response_result = outbound_http.execute(request).await;
     state.metrics.observe_upstream(
         &route.driver,
         "generation_cancel",
         response_result.as_ref().ok().map(reqwest::Response::status),
         upstream_started.elapsed(),
     );
+    match confirm_cancellation(response_result, requires_delete_proof, upstream_job_id).await {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            tracing::warn!(job_id = %job.job_id, %error, "generation cancellation unconfirmed; polling provider");
+            Ok(false)
+        }
+    }
+}
+
+async fn confirm_cancellation(
+    response_result: Result<Response, reqwest::Error>,
+    requires_delete_proof: bool,
+    upstream_job_id: &str,
+) -> Result<(), AppError> {
     let response = response_result
         .map_err(|error| sanitized_http_error(&error, "generation cancellation request"))?;
     let status = response.status();
@@ -650,21 +675,7 @@ async fn submit_attempt(
     } else {
         format!("{}{}", route.base_url, path)
     };
-    let outbound_http = if matches!(
-        adapter,
-        GenerationProtocolAdapter::WasuWanV1 | GenerationProtocolAdapter::TkmarketSeedanceV1
-    ) {
-        wasu_wan::submit_http(
-            &state.http,
-            &submit_url,
-            &route.config,
-            route.credential.proxy(),
-            state.config.allow_oauth_loopback,
-        )
-        .await?
-    } else {
-        route_http(state, route, &submit_url).await?
-    };
+    let outbound_http = mutation_http(state, route, &submit_url).await?;
     let mut request = outbound_http
         .post(submit_url)
         .header("idempotency-key", job.job_id.to_string())
@@ -972,11 +983,11 @@ async fn poll_seedance(
                 .reschedule_generation_job(job.job_id, worker_id, 2_000, None)
                 .await
         }
-        Some("cancelled") if job.status == "cancelling" => {
+        Some("cancelled") => {
             attempt.valid = true;
-            terminal_cancelled(state, worker_id, job).await
+            terminal_cancelled(state, worker_id, job, CancellationProtocol::Seedance).await
         }
-        Some("failed" | "cancelled") => {
+        Some("failed") => {
             attempt.valid = true;
             terminal_failure(state, worker_id, job, "seedance_generation_failed").await
         }
@@ -1054,11 +1065,12 @@ async fn poll_comfy(
                     .reschedule_generation_job(job.job_id, worker_id, 2_000, None)
                     .await;
             }
-            Some("cancelled") if job.status == "cancelling" => {
+            Some("cancelled") => {
                 attempt.valid = true;
-                return terminal_cancelled(state, worker_id, job).await;
+                return terminal_cancelled(state, worker_id, job, CancellationProtocol::ComfyUi)
+                    .await;
             }
-            Some("failed" | "cancelled") => {
+            Some("failed") => {
                 attempt.valid = true;
                 return terminal_failure(state, worker_id, job, "comfyui_failed").await;
             }
@@ -1190,6 +1202,23 @@ async fn bounded_json(response: Response) -> Result<Value, AppError> {
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| AppError::upstream("generation_control_response_is_not_json"))
+}
+
+// Both submission and cancellation can have a provider-side effect. The
+// transport must never replay them, including on HTTP/2 REFUSED_STREAM.
+async fn mutation_http(
+    state: &AppState,
+    route: &ResolvedUpstream,
+    url: &str,
+) -> Result<reqwest::Client, AppError> {
+    wasu_wan::submit_http(
+        &state.http,
+        url,
+        &route.config,
+        route.credential.proxy(),
+        state.config.allow_oauth_loopback,
+    )
+    .await
 }
 
 pub(crate) async fn route_http(
@@ -1541,7 +1570,15 @@ async fn terminal_cancelled(
     state: &AppState,
     worker_id: &str,
     job: &GenerationJobWork,
+    protocol: CancellationProtocol,
 ) -> Result<(), AppError> {
+    // A later poll proves cancellation but cannot establish who requested
+    // it. Keep the provider's failure code unless we own a cancellation.
+    let error_code = match protocol {
+        _ if job.status == "cancelling" => "cancelled_by_user",
+        CancellationProtocol::ComfyUi => "comfyui_failed",
+        CancellationProtocol::Seedance => "seedance_generation_failed",
+    };
     state
         .db
         .finish_generation_job(FinishGenerationJobInput {
@@ -1549,7 +1586,7 @@ async fn terminal_cancelled(
             worker_id,
             status: "cancelled",
             billed_units: 0,
-            error_code: Some("cancelled_by_user"),
+            error_code: Some(error_code),
             assets: &[],
             staged_assets: None,
         })

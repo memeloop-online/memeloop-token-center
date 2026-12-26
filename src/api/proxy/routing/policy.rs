@@ -24,7 +24,7 @@ pub(in crate::api::proxy) fn test_preexecution_wait(
 // 400 and supplier pre-execution recovery paths. This is request-local state.
 pub(in crate::api::proxy) struct PreExecutionRecovery {
     used: bool,
-    additional_attempts: usize,
+    dispatched: bool,
     deadline: tokio::time::Instant,
 }
 
@@ -32,13 +32,13 @@ impl PreExecutionRecovery {
     pub(in crate::api::proxy) fn new(deadline: tokio::time::Instant) -> Self {
         Self {
             used: false,
-            additional_attempts: 0,
+            dispatched: false,
             deadline,
         }
     }
 
     pub(in crate::api::proxy) fn additional_attempts(&self) -> usize {
-        self.additional_attempts
+        usize::from(self.dispatched)
     }
 
     pub(super) fn can_claim(&self, within_attempt_budget: bool) -> bool {
@@ -50,8 +50,12 @@ impl PreExecutionRecovery {
             return false;
         }
         self.used = true;
-        self.additional_attempts += 1;
+        self.record_dispatch();
         true
+    }
+
+    pub(super) fn record_dispatch(&mut self) {
+        self.dispatched = true;
     }
 
     pub(super) async fn wait_and_claim(
@@ -77,7 +81,10 @@ impl PreExecutionRecovery {
         if tokio::time::Instant::now() >= self.deadline {
             return false;
         }
-        self.claim(within_attempt_budget)
+        // Reserve the only retry before re-entering transport. A stale signed
+        // revision or a local preparation failure is not another outbound POST.
+        self.used = true;
+        true
     }
 }
 
@@ -365,6 +372,8 @@ mod preexecution_tests {
         assert!(recovery.wait_and_claim(true, None).await);
         assert!(!recovery.claim(true));
         assert!(!recovery.wait_and_claim(true, None).await);
+        assert_eq!(recovery.additional_attempts(), 0);
+        recovery.record_dispatch();
         assert_eq!(recovery.additional_attempts(), 1);
     }
 }

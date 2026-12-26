@@ -13601,8 +13601,8 @@
           "Operator traffic"
         ],
         "operationId": "cancelOperatorGeneration",
-        "summary": "Cancel one queued or running generation job",
-        "description": "A global service credential must explicitly select a tenant. Tenant-scoped credentials remain fixed to their tenant.",
+        "summary": "Request cancellation of a queued or running generation job",
+        "description": "A global service credential must explicitly select a tenant. Tenant-scoped credentials remain fixed to their tenant.\nAs with self-service cancellation, unsupported cancellation after submission returns 400\nwithout stopping polling or releasing the reservation. `cancelling` is not confirmation;\nsettlement follows the actual upstream outcome.\n",
         "security": [
           {
             "serviceBearer": []
@@ -14993,8 +14993,8 @@
           "Self service"
         ],
         "operationId": "cancelOwnGenerationJob",
-        "summary": "Cancel one owned generation job",
-        "description": "A queued job without an active worker lease is cancelled and refunded atomically.\nA running Seedance or ComfyUI job is fenced from its polling worker and returned as\n`cancelling`; its reservation remains held until a worker confirms the provider-specific\nupstream cancellation, then it becomes `cancelled` and is refunded. Repeating either\nrequest is idempotent. Submitting, already-finalizing, succeeded, or failed jobs return 400.\n",
+        "summary": "Request cancellation of an owned generation job",
+        "description": "A queued job without an active worker lease is cancelled and refunded atomically.\nRunning jobs support cancellation only on `volcengine-seedance` and `comfyui`.\nUnsupported cancellation after submission returns 400 without stopping polling\nor releasing the reservation. `cancelling` is a request, not confirmation.\nConfirmed cancellation releases the reservation; otherwise polling continues\nand settlement follows the actual upstream outcome. Repeated requests for\nsupported jobs in `cancelling` or `cancelled` are idempotent. Preparing,\nsubmitting, finalizing, succeeded and failed jobs cannot be cancelled (400).\n",
         "security": [
           {
             "clientBearer": []
@@ -16137,7 +16137,7 @@
         ],
         "operationId": "createMultimodalGeneration",
         "summary": "Queue a provider-native Seedance, SiliconFlow, or ComfyUI generation job",
-        "description": "`Idempotency-Key` is optional. Its namespace is scoped to the authenticated stable\nclient identity. The first request is accepted with 202; replaying the same key\nwith the same canonical `model` and `input` returns the same job with 200 and does\nnot reserve quota twice. Reusing it with different content returns 400.\nSiliconFlow T2V routes use `input.parameters` with required `prompt` and\n`image_size`, plus optional `negative_prompt` and integer `seed`.\n",
+        "description": "New jobs return 202. With `Idempotency-Key`, a matching `AsyncGenerationRequest`\nreturns the existing job with 200; a different effective request returns 400.\nSiliconFlow T2V routes use `input.parameters` with required `prompt` and\n`image_size`, plus optional `negative_prompt` and integer `seed`.\n",
         "security": [
           {
             "clientBearer": []
@@ -16193,7 +16193,7 @@
         ],
         "operationId": "createVideoGeneration",
         "summary": "Queue a provider-native video generation job",
-        "description": "`Idempotency-Key` is optional. Its namespace is scoped to the authenticated stable\nclient identity. The first request is accepted with 202; replaying the same key\nwith the same canonical `model` and `input` returns the same job with 200 and does\nnot reserve quota twice. Reusing it with different content returns 400.\n",
+        "description": "New jobs return 202. With `Idempotency-Key`, a matching `AsyncGenerationRequest`\nreturns the existing job with 200; a different effective request returns 400.\n",
         "security": [
           {
             "clientBearer": []
@@ -16249,7 +16249,7 @@
         ],
         "operationId": "createImageGeneration",
         "summary": "Generate an image synchronously or queue a provider-native job",
-        "description": "When the body contains `input`, it uses the asynchronous generation contract and\naccepts optional `Idempotency-Key`: the first submission returns 202, an identical\nreplay returns the same job with 200 without a second reservation, and reuse with\ndifferent `model` or `input` returns 400. Without `input`, this endpoint proxies\nthe synchronous OpenAI Images API or a configured Codex Responses image tool.\n\nSynchronous idempotency is isolated by the authenticated stable `key_id` and uses\nthe canonical post-policy model/request payload. Authentication and traffic-policy\nevaluation precede the replay lookup, while route/price resolution and outbound\nclient validation run only for a newly claimed execution. A completed same-payload\nreplay never resubmits upstream: because media bodies are not retained, it returns\n409 `image_result_not_retained` with the original request ID. It creates no new\nrequest record, makes no upstream call, and consumes no additional quota/billing\nreservation, per-key rate-limit window, or image execution permit. Reusing the key\nwith a different payload returns 400. An identical active request returns 409; an\nexpired pending lease is atomically reclaimed for a fresh execution. For URL-mode\nresults, Token Center retains only a protected provider reference and returns a relative\n`/self/v1/requests/{request_id}/assets/{asset_id}` URL. Authorized downloads stream\nfrom the validated provider origin with server-side credentials; media bytes, provider\nURLs, and internal references are not returned in request history or retained as assets.\n\nOn a new synchronous submission that receives an upstream HTTP rejection,\nthe client receives that status and the original response body, which may be\nnon-JSON. Token Center does not retain the rejection body. Repeating the same\npayload and key after a recorded definitive rejection returns a local 502\nwith the original request ID and recorded error code, without another upstream\ncall or charge. That response does not reproduce the original upstream body.\n",
+        "description": "With `input`, the `AsyncGenerationRequest` rules apply: 202 on acceptance,\n200 on a matching image job replay and 400 for different effective content.\nWithout `input`, the OpenAI Images API or configured Responses image tool\nreturns synchronous JSON. Omit `stream` or set it to boolean `false`;\nother values return 400 before reservation or dispatch.\n\nSynchronous replay requires authentication and traffic policy evaluation.\nThe optional `Idempotency-Key` is scoped to the stable `key_id` and matched\nagainst the canonical post-policy model and request. Different content returns\n400; an active request returns 409. Only a new execution needs route and price\nlookup and outbound client validation. A completed result without a retained\nbody returns 409 `image_result_not_retained` with the original request ID\nand no resubmission. URL-mode results use a protected provider reference\nand a relative `/self/v1/requests/{request_id}/assets/{asset_id}` URL.\nAuthorized downloads stream from the validated origin with server-side credentials.\n\nA relayed upstream HTTP rejection preserves the status and original, possibly\nnon-JSON body. The body is not retained. For the same key and effective request:\n\n- Definitive rejection (4xx except 408, 425 and 429): the initial response may\n  forward `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. A recorded\n  rejection replays as a local 502 with the original `X-MTC-Request-Id` and\n  recorded error code, without the original body, another upstream call or charge.\n- Other upstream non-success statuses, including 408, 425, 429 and 5xx, leave\n  execution uncertain. The initial response omits those retry headers. Replay\n  while unresolved returns 409 `image_submission_uncertain` without resubmission.\n  Check the original request ID instead of retrying automatically.\n",
         "security": [
           {
             "clientBearer": []
@@ -18804,7 +18804,7 @@
         }
       },
       "GenerationAccepted": {
-        "description": "Job was priced, reserved, archived, and queued.",
+        "description": "Job accepted and quota reserved. The job may still be preparing; acceptance does not confirm upstream submission.",
         "content": {
           "application/json": {
             "schema": {
@@ -18824,7 +18824,7 @@
         }
       },
         "TextProxyErrorOrUpstreamRejection": {
-          "description": "A gateway-generated JSON error (see ErrorResponse and UsageLimitErrorResponse) or the final upstream HTTP rejection. For a relayed rejection, the provider status and response body are preserved; the body need not be JSON or follow the gateway error schema. This does not describe errors after a successful stream has begun.",
+          "description": "A gateway-generated JSON error (see ErrorResponse and UsageLimitErrorResponse) or the final upstream HTTP rejection. If no later candidate sends a request, the last upstream rejection retains its status and body. The body may be empty, non-JSON or outside the gateway error schema. This excludes errors after streaming begins.",
           "content": {
             "application/json": {
               "schema": {}
@@ -18842,7 +18842,7 @@
         }
       },
       "ImageSuccessOrGenerationReplay": {
-        "description": "Sanitized synchronous image response, exact completed synchronous replay, or an\nexisting asynchronous job returned by an idempotent replay. Synchronous URL-mode\nresults contain only Token Center request-asset references, never provider URLs or\ninternal archive locators.\n",
+        "description": "Synchronous image JSON or an existing asynchronous job on replay. Synchronous\nURL-mode results contain only Token Center request-asset references, never\nprovider URLs or internal archive locators.\n",
         "headers": {
           "X-MTC-Request-Id": {
             "$ref": "#/components/headers/RequestId"
@@ -33014,6 +33014,7 @@
       },
       "AsyncGenerationRequest": {
         "type": "object",
+        "description": "Optional `Idempotency-Key` values are scoped to the stable `key_id`. Replay requires\nauthentication, traffic policy evaluation and a match on the effective `model` and\n`input` normalized for the stored driver. An existing match needs no current route\nor price lookup and no second reservation. New jobs and takeovers of expired\npreparations require normal route authorization and pricing.\n",
         "additionalProperties": false,
         "required": [
           "model",
@@ -33051,6 +33052,11 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 32000
+          },
+          "stream": {
+            "type": "boolean",
+            "const": false,
+            "description": "Omit or set to false for synchronous JSON."
           }
         }
       },

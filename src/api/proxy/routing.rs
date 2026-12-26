@@ -806,10 +806,11 @@ pub(super) async fn send_proxy_route(
     if route.route.driver == crate::cursor_native::DRIVER {
         return Err(ProxySendError::CandidateUnavailable);
     }
-    let mut attempt = outbound_attempt;
+    let mut retained: Option<Box<PreExecutionWaitResponse<'_>>> = None;
     let replayable_codex = route.codex.as_ref().is_some_and(|plan| plan.store_disabled);
     loop {
-        let mut result = if let Some(plan) = &route.codex {
+        let attempt = outbound_attempt.saturating_add(usize::from(retained.is_some()));
+        let sent = if let Some(plan) = &route.codex {
             codex::send_proxy_route(
                 state,
                 headers,
@@ -821,11 +822,19 @@ pub(super) async fn send_proxy_route(
                 recovery,
                 within_attempt_budget,
             )
-            .await?
+            .await
         } else {
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
-                .await?
+                .await
         };
+        if let Some(mut previous) = retained.take() {
+            if sent.as_ref().is_err_and(ProxySendError::is_undispatched) {
+                return Ok(previous.take());
+            }
+            recovery.record_dispatch();
+            previous.discard(&route.route, outbound_attempt);
+        }
+        let mut result = sent?;
         let status = result.response.status();
         let check_standby =
             status == StatusCode::TOO_MANY_REQUESTS && route.inspect_stream_rejection;
@@ -889,10 +898,11 @@ pub(super) async fn send_proxy_route(
             }
             retry_at.max(reset_at)
         };
-        let mut retained = PreExecutionWaitResponse {
+        let mut previous = Box::new(PreExecutionWaitResponse {
             result: Some(result),
             state,
-        };
+            identity: codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|id| *id).ok(),
+        });
         #[cfg(test)]
         test_preexecution_wait(route.route.account_id).notify_one();
         let retry = recovery
@@ -903,44 +913,53 @@ pub(super) async fn send_proxy_route(
         // or rotation while waiting invalidates that admission evidence.
         let current =
             !signed_retry || signed_forward_revision_is_current(state, &route.route).await;
-        let mut result = retained
-            .result
-            .take()
-            .expect("rejection retained during wait");
-        if !current && let Some(quota) = &mut result.rejection_quota {
-            quota.invalidate_signed_rejection();
-        }
         if !retry || !current {
+            let mut result = previous.take();
+            if !current && let Some(quota) = &mut result.rejection_quota {
+                quota.invalidate_signed_rejection();
+            }
             return Ok(result);
         }
-        if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
-            drop(result.response.with_discarded_attempt_capture(
-                state,
-                identity,
-                crate::archive::RawResponseAttempt {
-                    outbound_attempt: attempt,
-                    subattempt: 1,
-                    upstream_account_id: route.route.account_id,
-                    model_route_id: route.route.route_id,
-                    status_code: status.as_u16(),
-                },
-            ));
-        }
-        attempt = attempt.saturating_add(1);
+        retained = Some(previous);
     }
 }
 
-// Waiting keeps the same rejection and archive identity. Cancellation must
-// preserve the source through the existing capture path, not silently drop it.
+// Keep the original source through the wait, signed recheck and retry. Only
+// a dispatched retry makes the original response a discarded attempt.
 struct PreExecutionWaitResponse<'a> {
     result: Option<ProxyRouteResponse>,
     state: &'a AppState,
+    identity: Option<crate::db::ArchiveSpoolIdentity>,
+}
+
+impl PreExecutionWaitResponse<'_> {
+    fn take(&mut self) -> ProxyRouteResponse {
+        self.result.take().expect("retained pre-execution response")
+    }
+
+    fn discard(&mut self, route: &ResolvedUpstream, outbound_attempt: usize) {
+        let result = self.take();
+        if let Some(identity) = self.identity {
+            let attempt = crate::archive::RawResponseAttempt {
+                outbound_attempt,
+                subattempt: 1,
+                upstream_account_id: route.account_id,
+                model_route_id: route.route_id,
+                status_code: result.response.status().as_u16(),
+            };
+            drop(
+                result
+                    .response
+                    .with_discarded_attempt_capture(self.state, identity, attempt),
+            );
+        }
+    }
 }
 
 impl Drop for PreExecutionWaitResponse<'_> {
     fn drop(&mut self) {
         if let Some(result) = self.result.take()
-            && let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity)
+            && let Some(identity) = self.identity
         {
             drop(
                 result
