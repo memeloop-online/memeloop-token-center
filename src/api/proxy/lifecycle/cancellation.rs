@@ -433,6 +433,10 @@ mod tests {
                 let receipts = journal.receipt_jsons_for_test();
                 assert_eq!(receipts.len(), 1);
                 assert_eq!(receipts[0]["status_code"], 429);
+                assert_eq!(
+                    receipts[0]["attribution"]["ids"],
+                    serde_json::json!([assignment.0, assignment.1, "receipt-model"])
+                );
                 assert_eq!(receipts[0]["response_object"], crate::BODY_BACKUP_DISABLED);
                 assert_eq!(
                     receipts[0]["terminal_cause"],

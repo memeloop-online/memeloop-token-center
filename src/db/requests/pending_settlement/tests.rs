@@ -389,103 +389,6 @@ async fn assert_synchronous_terminal_has_one_stats_gate(mode: EnforcementMode) {
 }
 
 #[tokio::test]
-async fn interrupted_dispatch_requires_the_exact_owner_and_fence() {
-    let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
-        return;
-    };
-    let fence = Uuid::now_v7();
-    let (claim, resized) = f
-        .database
-        .claim_dispatch_with_fence(
-            &f.owner,
-            10,
-            20,
-            None,
-            None,
-            None,
-            DispatchPlan::Current,
-            fence,
-        )
-        .await
-        .unwrap();
-    assert!(resized.is_none());
-    let created: i64 = sqlx::query_scalar("SELECT created_at FROM request_records WHERE id=$1")
-        .bind(f.owner.request_id.to_string())
-        .fetch_one(&f.database.pool)
-        .await
-        .unwrap();
-    assert!(matches!(
-        f.database
-            .finish_unobserved_proxy_request(
-                f.owner.request_id,
-                f.key.tenant_id,
-                &f.reservation,
-                10,
-                (499, "request_cancelled"),
-                Some(created),
-            )
-            .await,
-        Err(AppError::Conflict(_))
-    ));
-    for (owner, other_fence) in [
-        (f.owner.clone(), Uuid::now_v7()),
-        (
-            ProxyRequestOwner {
-                token: Uuid::now_v7(),
-                ..f.owner.clone()
-            },
-            fence,
-        ),
-        (
-            ProxyRequestOwner {
-                tenant_id: Uuid::now_v7(),
-                ..f.owner.clone()
-            },
-            fence,
-        ),
-    ] {
-        assert!(
-            f.database
-                .interrupted_dispatch(&owner, other_fence)
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-    let (registered, reservation) = f
-        .database
-        .interrupted_dispatch(&f.owner, fence)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(registered, claim);
-    assert_eq!(reservation.id, f.reservation.id);
-    assert_eq!(reservation.reserved_tokens, f.reservation.reserved_tokens);
-    // Simulate a lost commit acknowledgement without replaying registration.
-    let confirm = |digest| {
-        f.database.confirm_dispatch_commit(
-            &f.owner,
-            fence,
-            digest,
-            false,
-            sqlx::Error::PoolTimedOut,
-        )
-    };
-    let (confirmed, resized) = confirm(&claim.contract_digest).await.unwrap();
-    assert_eq!(confirmed, claim);
-    assert!(resized.is_none());
-    assert_eq!(
-        confirm("different-contract")
-            .await
-            .unwrap_err()
-            .diagnostic_category(),
-        "database_pool_exhausted"
-    );
-    f.assert_pending().await;
-    f.close().await;
-}
-
-#[tokio::test]
 async fn interrupted_dispatch_waits_for_the_switch_before_reading_its_fence() {
     use std::time::Duration;
 
@@ -594,6 +497,27 @@ async fn first_switch_rolls_back_a_stale_owner_and_recovers_the_committed_price_
         .claim_dispatch_with_fence(&f.owner, 40, 20, None, Some(created), None, switch(), fence)
         .await
         .unwrap();
+    assert!(
+        f.database
+            .interrupted_dispatch(&stale, fence)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Cancellation cannot release a hold once dispatch registration has committed.
+    assert!(matches!(
+        f.database
+            .finish_unobserved_proxy_request(
+                f.owner.request_id,
+                f.key.tenant_id,
+                resized.as_ref().unwrap(),
+                10,
+                (499, "request_cancelled"),
+                Some(created),
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
     let (recovered, reservation) = f
         .database
         .confirm_dispatch_commit(

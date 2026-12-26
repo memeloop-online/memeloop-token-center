@@ -554,58 +554,6 @@ fn upstream_path_for(
     }
 }
 
-fn wire_shim_body(
-    planned: &Value,
-    original: String,
-    returned: &str,
-    memory: &crate::gateway_body::memory::ProxyMemoryReservation,
-    spool: &crate::gateway_body::request_spool::RequestSpoolAdmission,
-) -> Result<Vec<u8>, AppError> {
-    if original == returned {
-        return Ok(original.into_bytes());
-    }
-    if !spool.reclaim_for(|| memory.try_reserve_json(returned.as_bytes())) {
-        return Err(AppError::capacity_error("proxy_memory_json"));
-    }
-    let invalid = || {
-        AppError::upstream_with(
-            "upstream_unavailable",
-            crate::error::ErrorFacts::new().stage("routing_wire_shim_contract"),
-        )
-    };
-    let candidate = crate::gateway_body::unique_json::parse_unique_json(returned.as_bytes())
-        .map_err(|_| invalid())?;
-    if &candidate == planned {
-        return Ok(original.into_bytes());
-    }
-
-    // After admission the only permitted change is removing an existing
-    // metadata.user_id. All other fields, including unknown ones, are sealed.
-    let same_except = |before: &Value, after: &Value, key: &str| {
-        let (Some(a), Some(b)) = (before.as_object(), after.as_object()) else {
-            return false;
-        };
-        a.len() - usize::from(a.contains_key(key)) == b.len() - usize::from(b.contains_key(key))
-            && a.iter().all(|(k, v)| k == key || b.get(k) == Some(v))
-    };
-    if planned.pointer("/metadata/user_id").is_none()
-        || candidate.pointer("/metadata/user_id").is_some()
-        || !same_except(planned, &candidate, "metadata")
-        || !same_except(&planned["metadata"], &candidate["metadata"], "user_id")
-    {
-        return Err(invalid());
-    }
-
-    // Equivalent JSON may have longer escapes or whitespace. Encode into
-    // the original slice so the dispatched body cannot exceed its reservation.
-    let mut body = original.into_bytes();
-    let mut writer = std::io::Cursor::new(body.as_mut_slice());
-    serde_json::to_writer(&mut writer, &candidate).map_err(|_| invalid())?;
-    let written = writer.position() as usize;
-    body.truncate(written);
-    Ok(body)
-}
-
 pub(super) async fn load_proxy_route(
     state: &AppState,
     planned: PlannedProxyRoute,
@@ -672,41 +620,23 @@ pub(super) async fn load_proxy_route(
                 .map_err(|_| AppError::internal("routing_load_proxy_route_3"))?;
             let driver = planned.route.driver.clone();
             let protocol = context.protocol.clone();
-            let memory = _temporary_memory
-                .as_ref()
-                .expect("wire shim workspace reserved independently")
-                .clone();
-            let spool = state.responses_request_spool.clone();
-            forwarded_body = crate::api::plugin_execution::run(
+            let outcome = crate::api::plugin_execution::run(
                 state.metrics.clone(),
                 crate::api::plugin_execution::Phase::WireShimFinalize,
                 move || {
-                    let outcome = plugins
-                        .finalize_wire_shim(
-                            &driver,
-                            &protocol,
-                            context,
-                            &body,
-                            "{}",
-                            &configurations,
-                        )?
-                        .ok_or(AppError::internal("routing_load_proxy_route_1"))?;
-                    wire_shim_body(
-                        &planned.forwarded_json,
-                        body,
-                        &outcome.request_json,
-                        &memory,
-                        &spool,
+                    plugins.finalize_wire_shim(
+                        &driver,
+                        &protocol,
+                        context,
+                        &body,
+                        "{}",
+                        &configurations,
                     )
                 },
             )
-            .await
-            .map_err(|error| {
-                state.metrics.observe_proxy_memory_error(
-                    crate::metrics::ProxyMemoryRejectionStage::Route,
-                    error,
-                )
-            })?;
+            .await?
+            .ok_or(AppError::internal("routing_load_proxy_route_1"))?;
+            forwarded_body = outcome.request_json.into_bytes();
         }
         (None, forwarded_body)
     };

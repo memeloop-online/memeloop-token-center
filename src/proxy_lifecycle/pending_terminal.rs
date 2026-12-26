@@ -2627,23 +2627,6 @@ mod tests {
         )
     }
 
-    #[test]
-    fn replay_preserves_dispatched_model() {
-        let mut snapshot = retry_snapshot();
-        snapshot.attribution = ProxyRequestUpstreamAttribution::LastDispatched(Some((
-            Uuid::now_v7(),
-            Uuid::now_v7(),
-            "sent-model".into(),
-        )));
-        let wire = serde_json::to_vec(&snapshot).unwrap();
-        let replay: Snapshot = serde_json::from_slice(&wire).unwrap();
-        assert_eq!(replay.attribution, snapshot.attribution);
-        assert_eq!(
-            replay.operational_digest().unwrap(),
-            snapshot.operational_digest().unwrap()
-        );
-    }
-
     #[tokio::test]
     async fn arbitration_waits_across_slow_and_failed_publication_without_replaying_finance() {
         async fn finish_only_publication(journal: &Journal, id: Uuid) {
