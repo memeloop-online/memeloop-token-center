@@ -302,6 +302,44 @@ async fn updates_do_not_resume_suspended_or_revoked_service_credentials() {
 }
 
 #[tokio::test]
+async fn quota_history_requires_both_read_scopes_and_matching_tenant() {
+    let (state, _directory) = test_state().await;
+    let path = "/internal/v1/upstreams/quota/history";
+    let body = |tenant: &str| {
+        Some(json!({
+            "tenant_external_id": tenant, "account_ids": [uuid::Uuid::now_v7()],
+            "from": 1, "to": 2
+        }))
+    };
+    for scope in ["providers:read", "requests:read"] {
+        let caller = issue(&state, scope, &[scope], Some("default")).await;
+        assert_eq!(
+            request(&state, "POST", path, &caller.token, body("default"))
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "{scope} alone"
+        );
+    }
+    let caller = issue(
+        &state,
+        "upstream statistics",
+        &["providers:read", "requests:read"],
+        Some("default"),
+    )
+    .await;
+    assert_eq!(
+        request(&state, "POST", path, &caller.token, body("other"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, result) = request(&state, "POST", path, &caller.token, body("default")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result, json!({"cost_basis":"mtc_recorded","results":[]}));
+}
+
+#[tokio::test]
 async fn requests_read_alone_allows_analysis_and_search_but_not_other_tenants_or_catalogs() {
     let (state, _directory) = test_state().await;
     let issued = issue(&state, "analysis only", &["requests:read"], Some("default")).await;

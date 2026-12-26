@@ -17140,14 +17140,17 @@
           "Upstream providers"
         ],
         "operationId": "getUpstreamQuotaHistory",
-        "summary": "Read completed Codex quota windows",
+        "summary": "Read completed upstream quota windows",
         "description": "Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from that same sample. MTC recorded costs use daily usage aggregates and partial-day facts by creation time in [reset-period,reset), not supplier invoices. Empty costs indicate no matching facts. Overlapping windows are not additive.",
         "security": [
           {
             "serviceBearer": []
           }
         ],
-        "x-required-scope": "providers:read",
+        "x-required-scopes": [
+          "providers:read",
+          "requests:read"
+        ],
         "requestBody": {
           "required": true,
           "content": {

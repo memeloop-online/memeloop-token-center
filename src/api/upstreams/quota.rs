@@ -45,7 +45,7 @@ pub(in crate::api) async fn upstream_quota_history(
     headers: HeaderMap,
     Json(body): Json<QuotaHistoryRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let service = require_service(&headers, &state, "providers:read").await?;
+    let service = super::require_upstream_statistics(&headers, &state).await?;
     let tenant = body.tenant_external_id.trim();
     require_service_tenant(&service, tenant)?;
     if tenant.is_empty()
