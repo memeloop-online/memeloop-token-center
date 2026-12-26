@@ -1372,6 +1372,7 @@ jobs:
       - name: Install OpenAPI dependencies without optional native binaries
         run: npm ci --omit=optional --prefer-offline --ignore-scripts --no-audit
       - name: Generate JSON from the OpenAPI source
+        if: github.event_name != 'pull_request'
         env:
           OUTPUT_DIR: ${{ steps.scratch.outputs.path }}
         run: |
