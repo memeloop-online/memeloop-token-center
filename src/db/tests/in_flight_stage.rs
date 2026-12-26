@@ -137,6 +137,20 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
         .unwrap();
         assert_eq!(locked, 1);
 
+        let delivery = (
+            request_id,
+            key.tenant_id,
+            key.key_id,
+            reservation.id,
+            created_at,
+        );
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            database.record_delivery_stages(&[delivery, delivery]),
+        )
+        .await
+        .expect("batched delivery waited for a locked request")
+        .unwrap();
         tokio::time::timeout(
             Duration::from_secs(1),
             database.record_proxy_in_flight_stage(
@@ -161,6 +175,28 @@ async fn assert_in_flight_stage_contract(database_url: &str) -> Database {
         .unwrap();
         assert_eq!(skipped, None);
         row_lock.rollback().await.unwrap();
+
+        // All the correct fields exist in the batch, but not in the same row.
+        let mut wrong_time = delivery;
+        wrong_time.4 += 1;
+        let mut wrong_reservation = delivery;
+        wrong_reservation.3 = Uuid::now_v7();
+        database
+            .record_delivery_stages(&[wrong_time, wrong_reservation])
+            .await
+            .unwrap();
+        assert_eq!(
+            stage_of(&database.list_requests(key.key_id, 20).await.unwrap()),
+            Some((None, None, None))
+        );
+        database
+            .record_delivery_stages(&[wrong_reservation, delivery, delivery])
+            .await
+            .unwrap();
+        assert_eq!(
+            stage_of(&database.list_requests(key.key_id, 20).await.unwrap()),
+            Some((None, None, Some("response_delivery".to_owned())))
+        );
     }
 
     for stage in [

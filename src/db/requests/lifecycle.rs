@@ -31,15 +31,19 @@ const SQLITE_IN_FLIGHT_STAGE_UPDATE: &str = "UPDATE request_records SET in_fligh
 // either relation scan, including under a generic plan, while the CTE skips
 // rows already held by settlement or another writer.
 fn postgres_in_flight_stage_update_sql(partition: &str) -> String {
+    stage_update_sql(
+        partition,
+        "r.id = $2 AND r.tenant_id = $3 AND r.key_id = $4 AND r.reservation_id = $5",
+    )
+}
+
+fn stage_update_sql(partition: &str, identity: &str) -> String {
     format!(
         r#"
 WITH stage_target AS MATERIALIZED (
-    SELECT r.id, r.created_at
+    SELECT r.id, r.created_at, r.tenant_id, r.key_id, r.reservation_id
     FROM request_records AS r
-    WHERE r.id = $2
-      AND r.tenant_id = $3
-      AND r.key_id = $4
-      AND r.reservation_id = $5
+    WHERE {identity}
       AND r.completed_at IS NULL
       AND (r.in_flight_stage IS NULL OR r.in_flight_stage <> $1)
       AND ($1 <> 'upstream_response_body' OR COALESCE(r.in_flight_stage, '') <> 'response_delivery'){partition}
@@ -50,9 +54,9 @@ SET in_flight_stage = $1
 FROM stage_target
 WHERE r.id = stage_target.id
   AND r.created_at = stage_target.created_at
-  AND r.tenant_id = $3
-  AND r.key_id = $4
-  AND r.reservation_id = $5{partition}
+  AND r.tenant_id = stage_target.tenant_id
+  AND r.key_id = stage_target.key_id
+  AND r.reservation_id = stage_target.reservation_id{partition}
 "#
     )
 }
@@ -1624,6 +1628,49 @@ impl Database {
                 .is_none()
         );
         gate
+    }
+
+    pub(crate) fn batches_delivery_stages(&self) -> bool {
+        matches!(self.backend, DatabaseBackend::PostgreSql)
+    }
+
+    pub(crate) async fn record_delivery_stages(
+        &self,
+        rows: &[(Uuid, Uuid, Uuid, Uuid, i64)],
+    ) -> Result<(), AppError> {
+        // Only integer timestamps enter the pruning predicate. Match each
+        // timestamp to its own request and reservation, not just the batch.
+        let mut timestamps = Vec::with_capacity(rows.len());
+        let mut identities = Vec::with_capacity(rows.len());
+        for (index, (_, _, _, _, at)) in rows.iter().enumerate() {
+            timestamps.push(at.to_string());
+            let n = 2 + index * 4;
+            identities.push(format!(
+                "(${n},${},${},${},{at}::bigint)",
+                n + 1,
+                n + 2,
+                n + 3
+            ));
+        }
+        let sql = stage_update_sql(
+            &format!(" AND r.created_at IN ({})", timestamps.join(",")),
+            &format!(
+                "(r.id,r.tenant_id,r.key_id,r.reservation_id,r.created_at) IN ({})",
+                identities.join(",")
+            ),
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .persistent(false)
+            .bind("response_delivery");
+        for (request, tenant, key, reservation, _) in rows {
+            query = query
+                .bind(request.to_string())
+                .bind(tenant.to_string())
+                .bind(key.to_string())
+                .bind(reservation.to_string());
+        }
+        query.execute(&self.pool).await?;
+        Ok(())
     }
 
     /// Stores the stage a still-open proxy request has actually reached.
