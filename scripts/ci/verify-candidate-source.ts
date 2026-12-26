@@ -5,7 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 type ObjectValue = Record<string, unknown>;
 export const REQUIRED_CANDIDATE_JOBS = [
-  'changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser',
+  'changes', 'web-e2e', 'web-browser',
   'rust', 'signed-host-contracts',
   'rust-suite (suite)',
   'rust-suite (cucumber)',

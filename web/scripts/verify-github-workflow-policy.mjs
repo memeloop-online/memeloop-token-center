@@ -148,7 +148,6 @@ function verifyWorkflow(workflow) {
     fail('jobs must be a mapping');
   }
 
-  verifyDependencySecurity(workflow.jobs['dependency-security']);
   verifyPublisher(workflow.jobs['publish-ghcr']);
 
   const verifier = workflow.jobs['verify-ghcr-release'];
@@ -183,20 +182,28 @@ function verifyWorkflow(workflow) {
   }
 }
 
-function main() {
-  const workflowPath = process.argv[2];
-  const repositoryPath = process.argv[3];
-  if (!workflowPath || !repositoryPath) {
-    fail('usage: verify-github-workflow-policy.mjs <workflow> <repository>');
-  }
+function readWorkflow(workflowPath) {
   const document = parseDocument(fs.readFileSync(workflowPath, 'utf8'), {
     uniqueKeys: true,
   });
   if (document.errors.length > 0) {
     fail(`workflow YAML is invalid: ${document.errors.join('; ')}`);
   }
-  const workflow = document.toJS({ maxAliasCount: 0 });
-  verifyWorkflow(workflow);
+  return document.toJS({ maxAliasCount: 0 });
+}
+
+function main() {
+  const [, , workflowPath, repositoryPath] = process.argv;
+  if (!workflowPath || !repositoryPath) {
+    fail('usage: verify-github-workflow-policy.mjs <workflow> <repository>');
+  }
+  verifyWorkflow(readWorkflow(workflowPath));
+  const security = readWorkflow(path.join(repositoryPath, '.github/workflows/security.yml'));
+  assertExactPermissions(security.permissions, { contents: 'read' }, 'security');
+  for (const [name, job] of Object.entries(security.jobs)) {
+    if (job.permissions !== undefined) assertExactPermissions(job.permissions, { contents: 'read' }, name);
+  }
+  verifyDependencySecurity(security.jobs['dependency-security']);
   assertNoLegacyOwner(path.resolve(repositoryPath));
   process.stdout.write('Structured GitHub workflow policy OK\n');
 }
