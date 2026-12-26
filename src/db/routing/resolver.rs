@@ -1250,34 +1250,54 @@ fn order_authorized_candidates(
         }
         Some(_) => HintDisposition::OutsideAuthorizedSet,
     };
-    candidates.sort_by(|left, right| {
-        hint_rank(hint, left)
-            .cmp(&hint_rank(hint, right))
-            .then_with(|| avoid_rank(avoid, left).cmp(&avoid_rank(avoid, right)))
-            .then_with(|| left.probe_rank.cmp(&right.probe_rank))
-            .then_with(|| left.priority.cmp(&right.priority))
-            .then_with(|| {
-                weighted_rendezvous_score(key_id, selection_seed, left)
-                    .total_cmp(&weighted_rendezvous_score(key_id, selection_seed, right))
-            })
-            .then_with(|| left.route_id.cmp(&right.route_id))
-            .then_with(|| left.account_id.cmp(&right.account_id))
-    });
-    // Keep route, health, priority and explicit-hint slots intact. Only swap
-    // same-route equally eligible siblings within their existing slots.
-    for index in 0..candidates.len() {
-        if candidates[index].key_pair_rank == 0 || candidates[index].probe_rank != 0 {
+    let rank = |c: &RoutingCandidate| {
+        (
+            hint_rank(hint, c),
+            avoid_rank(avoid, c),
+            c.probe_rank,
+            c.priority,
+        )
+    };
+    candidates.sort_by_key(rank);
+    for group in candidates.chunk_by_mut(|a, b| rank(a) == rank(b)) {
+        if group.len() < 2 {
             continue;
         }
-        if let Some(replacement) = (index + 1..candidates.len()).find(|other| {
-            candidates[*other].key_pair_rank == 0
-                && candidates[*other].route_id == candidates[index].route_id
-                && candidates[*other].priority == candidates[index].priority
-                && candidates[*other].probe_rank == candidates[index].probe_rank
-                && hint_rank(hint, &candidates[*other]) == hint_rank(hint, &candidates[index])
-                && avoid_rank(avoid, &candidates[*other]) == avoid_rank(avoid, &candidates[index])
-        }) {
-            candidates.swap(index, replacement);
+        let key = |c: &RoutingCandidate| {
+            // Scores are nonnegative. Normalize -0 before ordering their bits.
+            let score = weighted_rendezvous_score(key_id, selection_seed, c);
+            (score.abs().to_bits(), c.route_id, c.account_id)
+        };
+        if group.len() == 2 {
+            if key(&group[1]) < key(&group[0]) {
+                group.swap(0, 1);
+            }
+            if group[0].probe_rank == 0
+                && group[0].route_id == group[1].route_id
+                && group[0].key_pair_rank != 0
+                && group[1].key_pair_rank == 0
+            {
+                group.swap(0, 1);
+            }
+            continue;
+        }
+        group.sort_by_cached_key(key);
+        if group[0].probe_rank != 0 {
+            continue;
+        }
+        // Move healthy siblings into the earliest overloaded slot of their
+        // own route, preserving the exact swap order without rescanning tails.
+        let mut deferred = BTreeMap::<_, std::collections::VecDeque<usize>>::new();
+        for i in 0..group.len() {
+            let route = group[i].route_id;
+            if group[i].key_pair_rank != 0 {
+                deferred.entry(route).or_default().push_back(i);
+            } else if let Some(slots) = deferred.get_mut(&route)
+                && let Some(slot) = slots.pop_front()
+            {
+                group.swap(slot, i);
+                slots.push_back(i);
+            }
         }
     }
     crate::upstream_quota::observations::defer_exhausted(candidates, |candidate| {
@@ -1428,6 +1448,29 @@ mod tests {
         rows[0].account_exhausted = false;
         order(&mut rows);
         assert_eq!(rows[0].account_id, hint);
+    }
+
+    #[test]
+    fn overload_swaps_preserve_interleaved_route_slots_and_fallback_order() {
+        let mut rows = (1..=6)
+            .map(|id| candidate(Uuid::from_u128(id)))
+            .collect::<Vec<_>>();
+        let order = |rows: &mut [RoutingCandidate]| {
+            order_authorized_candidates(rows, Uuid::nil(), Uuid::nil(), None, None);
+        };
+        order(&mut rows);
+        let ids = rows.iter().map(|r| r.account_id).collect::<Vec<_>>();
+        rows[1].route_id = Uuid::from_u128(2);
+        rows[4].route_id = Uuid::from_u128(2);
+        for i in [0, 1, 2] {
+            rows[i].key_pair_rank = 1;
+        }
+        rows.reverse();
+        order(&mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.account_id).collect::<Vec<_>>(),
+            [3, 4, 5, 0, 1, 2].map(|i| ids[i])
+        );
     }
 
     #[test]

@@ -5,6 +5,224 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
+    use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
+    let mut config = Config::for_test("sqlite::memory:".to_owned());
+    config.archive_backend = ArchiveBackend::S3;
+    config.s3_endpoint = Some("https://legacy.invalid".into());
+    config.s3_bucket = Some("legacy".into());
+    config.archive_staging_s3 = Some(ArchiveObjectS3Config {
+        endpoint: "https://cache.invalid".into(),
+        bucket: "temporary".into(),
+        region: "us-east-1".into(),
+        access_key: "fixture".into(),
+        secret_key: "fixture".into(),
+        allow_http: false,
+    });
+    assert!(super::ArchiveStore::from_config(&config).await.is_err());
+    config.archive_response_write_rules =
+        Some(r#"{"version":1,"rules":[],"staging_rollout":"reader"}"#.into());
+    let reader = super::ArchiveStore::from_config(&config).await.unwrap();
+    assert!(reader.legacy_staging.is_none());
+    assert!(reader.staging_writer().is_none());
+    let id = &reader.staging_objects.as_ref().unwrap().identity;
+    config.archive_response_write_rules = Some(
+        serde_json::json!({
+            "version":1, "rules":[], "staging_rollout":"writer",
+            "defaults":{"staging_backend_identity":id}
+        })
+        .to_string(),
+    );
+    let writer = super::ArchiveStore::from_config(&config).await.unwrap();
+    assert!(writer.legacy_staging.is_none());
+    assert_eq!(&writer.staging_writer().unwrap().identity, id);
+    assert!(writer.cas_backend_identity().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn staging_rollout_reads_both_generations_without_moving_the_root() {
+    use super::routing::ArchiveWriteRules;
+    let old = memory_store();
+    let mut reader = old.clone();
+    let id = "c".repeat(64);
+    reader.staging_objects = Some(BoundObjectBackend {
+        store: Arc::new(InMemory::new()),
+        identity: id.clone(),
+    });
+    let read = r#"{"version":1,"rules":[],"staging_rollout":"reader"}"#;
+    let write = serde_json::json!({
+        "version":1, "rules":[], "staging_rollout":"writer",
+        "defaults":{"staging_backend_identity":id}
+    })
+    .to_string();
+    let parse = |input: &str| ArchiveWriteRules::parse_backends(Some(input), None, Some(&id));
+    assert!(ArchiveWriteRules::parse(Some(read), None).is_err());
+    assert!(parse(&write.replace("writer", "reader")).is_err());
+    assert!(parse(&read.replace("reader", "writer")).is_err());
+    reader.write_rules = Arc::new(parse(read).unwrap());
+    let mut writer = reader.clone();
+    writer.write_rules = Arc::new(parse(&write).unwrap());
+    let owner = Uuid::now_v7();
+    let bare = reader.new_response_staging_key(owner, None).unwrap();
+    let fresh = writer.new_response_staging_key(owner, None).unwrap();
+    assert!(bare.backend_identity_text().is_none());
+    assert_eq!(fresh.backend_identity_text().as_deref(), Some(id.as_str()));
+    assert!(reader.validate_staging_key(fresh).is_ok());
+    assert!(reader.select_staging_key(fresh).is_err());
+    let old_path = format!("{}/body", bare.canonical_prefix());
+    let new_path = format!("{}/body", fresh.canonical_prefix());
+    let (store, path) = reader.resolve(&old_path).unwrap();
+    assert!(Arc::ptr_eq(store, &old.inner));
+    store
+        .put(&path, Bytes::from_static(b"old").into())
+        .await
+        .unwrap();
+    let (store, path) = writer.resolve(&new_path).unwrap();
+    store
+        .put(&path, Bytes::from_static(b"new").into())
+        .await
+        .unwrap();
+    assert_eq!(writer.get(&old_path).await.unwrap(), "old");
+    assert_eq!(reader.get(&new_path).await.unwrap(), "new");
+    assert!(reader.resolve(&new_path).is_err());
+    assert!(reader.resolve_staging_cleanup(&new_path).is_err());
+    let tenant = Uuid::now_v7();
+    let staged = super::StagedArchiveObject {
+        object_locator: new_path,
+        blake3_digest: blake3::hash(b"new").to_hex().to_string(),
+        size_bytes: 3,
+    };
+    let cas = reader
+        .promote_staged_text_to_cas(tenant, &staged)
+        .await
+        .unwrap();
+    assert_eq!(old.get(&cas.object_locator).await.unwrap(), "new");
+}
+
+#[tokio::test]
+async fn cutover_rejects_same_bucket_even_with_different_signing_regions() {
+    use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
+    let mut config = Config::for_test("sqlite::memory:".to_owned());
+    config.archive_backend = ArchiveBackend::S3;
+    config.s3_endpoint = Some("https://legacy.invalid".into());
+    config.s3_bucket = Some("legacy".into());
+    let mut settings = ArchiveObjectS3Config {
+        endpoint: "https://archive.invalid".into(),
+        bucket: "shared".into(),
+        region: "us-east-1".into(),
+        access_key: "fixture".into(),
+        secret_key: "fixture".into(),
+        allow_http: false,
+    };
+    config.archive_object_s3 = Some(settings.clone());
+    settings.region = "us-west-2".into();
+    config.archive_staging_s3 = Some(settings.clone());
+    assert!(matches!(
+        super::ArchiveStore::from_config(&config).await,
+        Err(crate::error::AppError::Storage {
+            code: "archive_split_backend_invalid",
+            ..
+        })
+    ));
+    config.archive_staging_s3 = None;
+    config.archive_historical_object_s3 = Some(settings);
+    assert!(matches!(
+        super::ArchiveStore::from_config(&config).await,
+        Err(crate::error::AppError::Storage {
+            code: "archive_historical_backend_identity_duplicate",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn cutover_old_staging_retires_only_the_original_physical_segment() {
+    use super::staging::ArchiveStagingObjectStore;
+    use crate::archive_staging::{ArchiveStagingKey, ArchiveStagingOwner, ArchiveStagingPurpose};
+    let old = memory_store();
+    let archive = super::cutover::split_memory(&old);
+    let key = ArchiveStagingKey::new(
+        ArchiveStagingOwner::ProxyRequest(Uuid::now_v7()),
+        ArchiveStagingPurpose::Request,
+        Uuid::now_v7(),
+    )
+    .unwrap();
+    let locator = format!("{}/body", key.canonical_prefix());
+    let path = Path::from(locator.as_str());
+    let cache = &archive.staging_objects.as_ref().unwrap().store;
+    old.inner
+        .put(&path, Bytes::from_static(b"old").into())
+        .await
+        .unwrap();
+    archive
+        .inner
+        .put(&path, Bytes::from_static(b"new").into())
+        .await
+        .unwrap();
+    cache
+        .put(&path, Bytes::from_static(b"cache").into())
+        .await
+        .unwrap();
+    assert_eq!(archive.get(&locator).await.unwrap(), "old");
+    assert!(archive.delete(&locator).await.is_err());
+    for prefix in [
+        locator.as_str(),
+        &key.canonical_prefix(),
+        "staging/proxy",
+        "staging",
+        "stores/staging",
+        "stores",
+    ] {
+        assert!(archive.delete_prefix(prefix).await.is_err(), "{prefix}");
+    }
+    assert_eq!(archive.get(&locator).await.unwrap(), "old");
+    assert_eq!(
+        archive
+            .inner
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        "new"
+    );
+    assert!(
+        archive
+            .delete_and_verify_archive_staging_object(key, &locator)
+            .await
+            .unwrap()
+    );
+    assert!(archive.get(&locator).await.is_err());
+    old.inner
+        .put(&path, Bytes::from_static(b"old").into())
+        .await
+        .unwrap();
+    assert!(!archive.archive_staging_segment_is_empty(key).await.unwrap());
+    archive.delete_archive_staging_segment(key).await.unwrap();
+    assert!(archive.archive_staging_segment_is_empty(key).await.unwrap());
+    assert!(matches!(
+        old.inner.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    assert_eq!(
+        archive
+            .inner
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        "new"
+    );
+    assert_eq!(
+        cache.get(&path).await.unwrap().bytes().await.unwrap(),
+        "cache"
+    );
+}
+
+#[tokio::test]
 async fn existing_raw_capture_can_replay_after_qualified_backend_rotation() {
     let mut archive = super::ArchiveStore::bound_object_memory_for_test();
     let tenant = Uuid::now_v7();
@@ -354,6 +572,21 @@ async fn qualified_compressed_reads_and_cache_keys_keep_training_identity() {
 }
 
 #[tokio::test]
+async fn cutover_retires_frozen_roots_without_rewriting_the_originals() {
+    super::raw_capture::retirement_contracts::retire_complete_sources_contract(
+        memory_store(),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cutover_keeps_old_roots_and_promotes_only_to_durable_cas() {
+    super::cutover::exercise_split_promotion(super::ArchiveStore::bound_object_memory_for_test())
+        .await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated RustFS fixture"]
 async fn training_cas_real_s3_configuration_and_reader() {
     let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
@@ -428,6 +661,7 @@ async fn training_cas_real_s3_configuration_and_reader() {
     changed.archive_response_write_rules = None;
     let wrong = super::ArchiveStore::from_config(&changed).await.unwrap();
     assert!(wrong.head_size(&reference.object_locator).await.is_err());
+    super::cutover::exercise_split_promotion(archive).await;
 }
 
 #[tokio::test]

@@ -375,6 +375,38 @@ mod tests {
                 );
             }
         }
+        // Exercise INSERT and conflict-update RETURNING for both directions.
+        for (protocol, direction, expected) in [
+            ("openai", 1_i64, None),
+            ("openai", -1, None),
+            ("audio-transcription", 1, Some(7_i64)),
+            ("audio-transcription", -1, Some(0)),
+        ] {
+            sqlx::query(
+                "UPDATE request_stats_facts SET protocol = $1, generation_units = 7 WHERE request_id = $2",
+            )
+            .bind(protocol)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            super::super::write_metered_request_fact_in_transaction(&mut tx, &id, false, direction)
+                .await
+                .unwrap();
+            for table in [
+                "generation_usage_dimensions_hourly",
+                "generation_usage_dimensions_daily",
+            ] {
+                let units: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT units FROM {table} WHERE key_id = $1"
+                )))
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap();
+                assert_eq!(units, expected);
+            }
+        }
         tx.rollback().await.unwrap();
     }
 

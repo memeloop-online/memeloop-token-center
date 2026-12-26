@@ -458,6 +458,21 @@ impl ArchiveStore {
     }
 
     async fn run_readiness_canary(&self, progress: CanaryProgress) -> Result<(), CanaryFailure> {
+        if let Some(staging) = self.staging_writer() {
+            tokio::try_join!(
+                self.check_store(&self.inner, progress.clone()),
+                self.check_store(&staging.store, progress)
+            )?;
+            return Ok(());
+        }
+        self.check_store(&self.inner, progress).await
+    }
+
+    async fn check_store(
+        &self,
+        store: &Arc<dyn ObjectStore>,
+        progress: CanaryProgress,
+    ) -> Result<(), CanaryFailure> {
         // Archives are addressed by key. Bucket enumeration can consume the
         // entire deadline before the first write, even with a narrow prefix.
         let path = self
@@ -473,12 +488,12 @@ impl ArchiveStore {
             &progress,
             &self.readiness_metrics,
             CanaryStage::MultipartStart,
-            self.inner.put_multipart(&path),
+            store.put_multipart(&path),
         )
         .await?;
         let mut cleanup = CanaryCleanup {
             upload: Some(upload),
-            store: self.inner.clone(),
+            store: store.clone(),
             path,
             metrics: self.readiness_metrics.clone(),
             delete_needed: false,
@@ -488,7 +503,7 @@ impl ArchiveStore {
             &progress,
             &self.readiness_metrics,
             CanaryStage::Get,
-            self.inner.get(&cleanup.path),
+            store.get(&cleanup.path),
         )
         .await?;
         let read = canary_operation(
@@ -514,7 +529,7 @@ impl ArchiveStore {
             &progress,
             &self.readiness_metrics,
             CanaryStage::Delete,
-            self.inner.delete(&cleanup.path),
+            store.delete(&cleanup.path),
         )
         .await?;
         cleanup.delete_needed = false;
@@ -806,6 +821,8 @@ mod tests {
         ArchiveStore {
             inner: Arc::new(InMemory::new()),
             bound_objects: None,
+            staging_objects: None,
+            legacy_staging: None,
             historical_objects: None,
             readiness: Arc::new(tokio::sync::Mutex::new(
                 super::super::ReadinessCache::default(),

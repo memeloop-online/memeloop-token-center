@@ -47,7 +47,10 @@ pub(super) async fn read(
         if part.locator.is_some() {
             value["media"] = serde_json::json!({"media_type":part.media_type,"byte_length":part.byte_length,"read_cursor":reader::token(state,position,Position::Media{ordinal:part.ordinal,part_index:part.part_index})?});
         }
-        if part.fields.is_empty() && part.locator.is_none() {
+        if part.fields.is_empty()
+            && part.locator.is_none()
+            && !crate::conversation::is_compaction_event(&part.kind)
+        {
             value["completeness"] = Value::String("unsupported".into());
         }
         parts.push(value);

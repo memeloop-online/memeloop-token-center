@@ -13,12 +13,17 @@ function knownRole(value: unknown): value is ConversationMessageListProjection['
   return value === 'user' || value === 'assistant' || value === 'tool' || value === 'agent' || value === 'error';
 }
 
-export function SemanticSessionPanel({ detail, loader }: { detail: LogicalSessionDetail; loader: SemanticViewLoader }) {
-  const { locale } = useI18n(); const zh = locale.startsWith('zh');
+export function SemanticSessionPanel({ detail, loader, initialRequestId }: { detail: LogicalSessionDetail; loader: SemanticViewLoader; initialRequestId?: string }) {
+  const { locale, t } = useI18n(); const zh = locale.startsWith('zh');
   const requests = detail.requests;
-  const [selection, setSelection] = useState({ session: detail.session_id, request: requests.at(-1)?.request_id ?? '' });
-  const requestId = selection.session === detail.session_id && requests.some(request => request.request_id === selection.request)
-    ? selection.request : requests.at(-1)?.request_id ?? '';
+  // The linked request can predate the loaded detail page. Its semantic endpoint
+  // is scoped to the session and does not require paging through newer requests.
+  const [selection, setRequestId] = useState(initialRequestId ?? requests.at(-1)?.request_id ?? '');
+  const selected = requests.find(request => request.request_id === selection)
+    ?? (selection === initialRequestId ? undefined : requests.at(-1));
+  const requestId = selected?.request_id ?? initialRequestId ?? '';
+  // Forget an evicted manual selection so loading history cannot resurrect it.
+  if (selection !== requestId) setRequestId(requestId);
   const { page: visiblePage, error, loading, refresh, earlier, newer, hasNewer, host } = useSemanticPages(loader, requestId);
   const [exportError, setExportError] = useState<Error | null>(null);
   const exportActive = useRef<AbortController | null>(null);
@@ -39,13 +44,14 @@ export function SemanticSessionPanel({ detail, loader }: { detail: LogicalSessio
     return [{
     messageId: semanticMessageId(revision, instance), turnId: instance.turn_id ?? instance.instance_id,
     conversationId: detail.session_id, originNodeId: instance.origin, originSequence: instance.ordinal,
-    lamportClock: instance.ordinal, timestamp: requests.find(request => request.request_id === requestId)?.created_at ?? 0,
+    lamportClock: instance.ordinal, timestamp: selected?.created_at ?? 0,
     role, content: '', metadata: { instance_id: instance.instance_id, branch_id: instance.branch_id },
-  }]; }), [visibleInstances, revision, detail.session_id, requestId, requests]);
+  }]; }), [visibleInstances, revision, detail.session_id, selected]);
   return <div ref={host}><DataSurface aria-label={zh ? '会话记录' : 'Conversation record'}>
     <FormSection title={zh ? '会话记录' : 'Conversation record'}>
-    <Field label={zh ? '请求上下文' : 'Request context'}><Select value={requestId} onChange={event => setSelection({ session: detail.session_id, request: event.target.value })}>
-      {requests.map(request => <option key={request.request_id} value={request.request_id}>{new Date(request.created_at).toLocaleString(locale)} · {request.model}</option>)}
+    <Field label={zh ? '请求上下文' : 'Request context'}><Select value={requestId} onChange={event => setRequestId(event.target.value)}>
+      {initialRequestId && !requests.some(request => request.request_id === initialRequestId) && <option value={initialRequestId}>{zh ? '从列表打开的请求' : 'Linked request'}</option>}
+      {requests.map((request, index) => <option key={request.request_id} value={request.request_id}>{t('sessions.timelinePoint', { index: index + 1, time: new Date(request.created_at).toLocaleString(locale) })} · {request.model}</option>)}
     </Select></Field>
     <Button appearance="secondary" disabled={loading} onClick={() => void refresh()}>{zh ? '刷新会话记录' : 'Refresh conversation'}</Button>
     {visiblePage?.next_cursor && <Button appearance="secondary" disabled={loading} onClick={() => void earlier()}>{zh ? '较早消息' : 'Earlier messages'}</Button>}

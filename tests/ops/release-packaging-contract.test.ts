@@ -15,27 +15,82 @@ type Workflow = {
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 
+test('npm readers have no setup-node upload and only trusted packaging saves downloads', () => {
+  const { runs } = parse(read('.github/actions/restore-npm/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  assert.equal(runs.steps.length, 1);
+  const restore = runs.steps[0]!;
+  assert.match(restore.uses ?? '', /^actions\/cache\/restore@/);
+  assert.equal(restore.with?.path, '~/.npm/_cacache');
+  assert.ok(String(restore.with?.key).includes("hashFiles('package-lock.json', 'web/package-lock.json')"));
+  const writers: string[] = [];
+  for (const file of ['ci', 'docs', 'plugin-ui-projection']) {
+    const { jobs } = parse(read(`.github/workflows/${file}.yml`)) as Workflow;
+    for (const [job, { steps = [] }] of Object.entries(jobs ?? {})) {
+      for (const step of steps) {
+        if (step.uses?.startsWith('actions/setup-node@')) assert.equal(step.with?.cache, undefined, job);
+        if (!step.uses?.startsWith('actions/cache/save@') || step.with?.path !== restore.with?.path) continue;
+        writers.push(`${file}/${job}`);
+        assert.equal(step.with?.key, '${{ steps.npm-downloads.outputs.key }}');
+        assert.match(step.if ?? '', /github\.event_name == 'push' && github\.ref == 'refs\/heads\/master'/);
+        assert.ok(step.if?.includes("steps.npm-downloads.outputs.hit != 'true'"));
+        assert.equal(step['continue-on-error'], true);
+        assert.equal(step['timeout-minutes'], 2);
+      }
+    }
+  }
+  assert.deepEqual(writers, ['ci/packaging']);
+});
+
 test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
-  const { runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [hosted, arc, registry, fetch, save, writer, reader] = steps;
-  assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
+  const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
+    outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
+  };
+  const [hosted, arc, registry, retry, fetch, reader] = steps;
+  assert.equal(hosted?.if, "runner.environment != 'self-hosted' && inputs.registry-only != 'true'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
   assert.match(arc?.run ?? '', /target=.*\$\{compiler\}.*hashFiles\('Cargo.lock'\)/);
-  assert.equal(registry?.with?.key, "arc-registry-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}");
+  assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
+  assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
+  assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
+  assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
+  assert.equal(retry?.uses, registry?.uses);
+  assert.equal(retry?.if, "runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''");
+  assert.deepEqual(retry?.with, { ...registry?.with, key: '${{ steps.registry.outputs.cache-primary-key }}' });
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
-  assert.equal(save?.if, "steps.fetch.outcome == 'success'");
-  assert.equal(save?.with?.path, registry?.with?.path);
-  assert.equal(save?.with?.key, '${{ steps.registry.outputs.cache-primary-key }}');
-  assert.equal(writer?.if, "steps.arc.outputs.writer == 'true'");
-  assert.equal(reader?.if, "steps.arc.outputs.writer == 'false'");
+  assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
+  assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
+  assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
+  assert.equal(reader?.id, 'target');
+  assert.equal(reader?.if, "runner.environment == 'self-hosted' && inputs.registry-only != 'true'");
+  const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const metadata = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
+  assert.deepEqual(metadata?.with, { 'registry-only': 'true' });
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
-  assert.deepEqual(writer?.with, { path: 'target', key: '${{ steps.arc.outputs.target }}' });
-  assert.deepEqual(reader?.with, writer?.with);
+  assert.deepEqual(reader?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
+  assert.ok(arc.run?.includes('target/debug/deps/*.*'));
+  assert.ok(!steps.some(step => /^actions\/cache(?:@|\/save@)/.test(step.uses ?? '')));
+  const suite = jobs?.['rust-suite']?.steps ?? [];
+  const writer = suite.find(step => step.id === 'rust-cache');
+  assert.equal(writer?.with?.['save-if'], "${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}");
+  const saves = suite.filter(step => step.uses?.startsWith('actions/cache/save@'));
+  assert.equal(saves.length, 2);
+  for (const save of saves) {
+    assert.equal(save['timeout-minutes'], 2);
+    assert.equal(save['continue-on-error'], true);
+  }
+  const [early, late] = saves;
+  assert.ok(early && late);
+  const tests = suite.findIndex(step => step.run?.includes('cargo nextest run'));
+  assert.ok(suite.indexOf(early) < tests && tests < suite.indexOf(late));
+  assert.equal(early.if, "steps.rust-cache.outputs.registry-key != ''");
+  assert.deepEqual(early.with, { path: registry?.with?.path, key: '${{ steps.rust-cache.outputs.registry-key }}' });
+  assert.equal(late.if, "success() && steps.rust-cache.outputs.target-key != ''");
+  assert.deepEqual(late.with, { path: '${{ steps.rust-cache.outputs.target-paths }}', key: '${{ steps.rust-cache.outputs.target-key }}' });
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
@@ -171,6 +226,12 @@ test('the signed host and release HTTP checks share the verified installer and g
   const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
   const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
   const gatewayVerify = job.steps!.findIndex(step => step.uses === './.github/actions/restore-gateway');
+  const prebuild = job.steps!.findIndex(step => step.run?.includes('--all-features --no-run'));
+  const join = job.steps!.findIndex(step => step.run?.includes('$HOST_BUILD_DIR/status'));
+  const loader = job.steps!.findIndex(step => step.run?.includes('loader_feature_boundary'));
+  assert.ok(prebuild >= 0 && prebuild < setup && setup < gatewayVerify);
+  assert.ok(gatewayVerify < join && join < loader);
+  assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-default-features'), 1);
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
   assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
   assert.ok(gatewayVerify >= 0 && http > gatewayVerify);
@@ -181,6 +242,19 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.equal(occurrences(install, '--cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com'), 1);
   assert.equal(job.env!.MTC_GHCR_MIRROR, '${{ vars.MTC_GHCR_MIRROR }}');
   assert.ok(install.includes('install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"'));
+  assert.ok(install.includes('HTTPS_PROXY="$dependencies"'));
+  assert.ok(install.includes('proxy=(--egress-proxy "$dependencies")'));
+  assert.ok(install.includes('"${MTC_FIXTURE_BIN%/*}/crane" manifest "$install_source$1"'));
+  const warm = install.indexOf('warm_referrers 2>/dev/null');
+  const invoke = install.indexOf('"${install[@]}"');
+  assert.ok(invoke > 0 && warm > invoke);
+  assert.match(install.slice(invoke, warm), /attempt" -eq 2[\s\S]*exit "\$status"[\s\S]*\.stderr_class == "unclassified"[\s\S]*"\$retry" == verify && "\$install_source" != "\$FIXTURE_SOURCE"/);
+  for (const step of ['manifest "@$FIXTURE_DIGEST"', 'manifest ":${FIXTURE_DIGEST/:/-}"',
+    'application/vnd.dev.sigstore.bundle.v0.3+json', 'manifest "@$digest"', '.subject.digest == $subject']) {
+    assert.ok(install.slice(0, invoke).includes(step), step);
+  }
+  assert.equal(occurrences(install, 'exit 0'), 1);
+  assert.ok(install.includes('if [[ "$status" -eq 0 ]]; then\n            exit 0'));
   assert.ok(install.includes('"$install_source@$FIXTURE_DIGEST"'));
   assert.equal(occurrences(install, '--allowed-source "$install_source"'), 1);
 });
@@ -225,7 +299,8 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   const api = checkout('api-contract');
   assert.equal(api['sparse-checkout-cone-mode'], false);
   assert.deepEqual(String(api['sparse-checkout']).trim().split('\n'), [
-    '/package.json', '/package-lock.json', '/openapi/', '/src/', '/tests/ops/',
+    '/package.json', '/package-lock.json', '/web/package-lock.json', '/.github/actions/restore-npm/',
+    '/openapi/', '/src/', '/tests/ops/',
   ]);
   for (const name of ['repository-security', 'dependency-security', 'packaging']) {
     assert.equal(checkout(name)['sparse-checkout'], undefined, name);

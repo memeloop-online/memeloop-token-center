@@ -66,6 +66,15 @@
   max-width: 220px;
 }
 
+.self-request-filter-grid.self-request-assignments {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+}
+
+.self-request-assignments .model-picker-trigger > span:first-child {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .self-request-advanced {
   border-top: 1px solid var(--colorNeutralStroke2, #22363c);
   padding-top: 2px;

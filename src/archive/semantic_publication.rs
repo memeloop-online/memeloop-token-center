@@ -536,10 +536,18 @@ mod exact_read_tests {
 
     #[tokio::test]
     async fn prepared_manifest_is_verified_but_not_discoverable_until_normal_publish() {
+        verify_v2_publication(serde_json::json!({"role":"user","parts":[{"kind":"text","text":"synthetic immutable import"}]})).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_projection_keeps_empty_turns_without_inferring_a_checkpoint() {
+        verify_v2_publication(serde_json::json!({"role":"user","parts":[]})).await;
+    }
+
+    async fn verify_v2_publication(atom: serde_json::Value) {
         let archive = super::super::tests::memory_store();
         let tenant = Uuid::now_v7();
         let request = Uuid::now_v7();
-        let atom = serde_json::json!({"role":"user","parts":[{"kind":"text","text":"synthetic immutable import"}]});
         let encoded = serde_json::to_vec(&atom).unwrap();
         let atom_hash = blake3::hash(&encoded).to_hex().to_string();
         let leaf = crate::conversation::digest_parts(None, &atom_hash);
@@ -674,6 +682,15 @@ mod exact_read_tests {
         );
         let published = archive.publish_semantic_manifest(&manifest).await.unwrap();
         assert_eq!(published, prepared);
+        let view = archive
+            .read_semantic_view_page(tenant, request, published.revision, None)
+            .await
+            .unwrap();
+        let decoded = archive
+            .get_semantic_atom(tenant, &view.instances[0])
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), atom);
         assert_eq!(
             archive
                 .published_semantic_revision(tenant, request, &leaf)

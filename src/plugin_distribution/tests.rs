@@ -70,6 +70,14 @@ fn cosign_stderr_filter_returns_only_fixed_classes() {
         "unclassified"
     );
     assert_eq!(cosign_stderr_class(b""), "unclassified");
+    assert_eq!(
+        cosign_stderr_class(b"MANIFEST_UNKNOWN: private/path"),
+        "manifest_unknown"
+    );
+    assert_eq!(
+        cosign_stderr_class(b"No signatures found for private/path"),
+        "no_signatures_found"
+    );
 }
 
 #[cfg(target_os = "linux")]

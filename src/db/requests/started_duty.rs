@@ -54,21 +54,23 @@ pub(super) async fn enqueue_proxy<'a>(
 ) -> Result<Option<ProxyDuty<'a>>, AppError> {
     mark_legacy(tx, request, created_at, legacy).await?;
     let draft = frozen_draft(request, created_at);
-    let mut savepoint = sqlx::Acquire::begin(&mut *tx).await?;
     let mut credential = None;
     let preparation = async {
         // Freeze the authenticated alias and principal, not a later owner
         // of the same key. If even this read fails, keep identity unknown.
-        // One exchange inside the savepoint. Only typed UUIDs enter the script.
+        // PostgreSQL only. Send the savepoint and reads in one exchange.
+        // Keep it open until decoding and preparation also succeed. Only
+        // typed UUIDs enter the script; cancellation drops the outer tx.
         let mut rows = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT;
+            "SAVEPOINT proxy_start_capture;
+             LOCK TABLE tenants, principals IN ACCESS SHARE MODE NOWAIT;
              SELECT t.external_id AS tenant_external_id, p.external_id AS principal_external_id
              FROM tenants t JOIN principals p ON p.tenant_id=t.id AND p.id='{}'
              WHERE t.id='{}';
              {PROXY_START_MODE_SQL}",
             key.principal_id, key.tenant_id,
         )))
-        .fetch(&mut *savepoint);
+        .fetch(&mut **tx);
         // Retain the first result even if the following mode fence fails.
         let identity = rows.try_next().await?.ok_or(sqlx::Error::RowNotFound)?;
         credential = Some(crate::model::RequestCredentialIdentityView {
@@ -95,12 +97,21 @@ pub(super) async fn enqueue_proxy<'a>(
     .await;
     let envelope = match preparation {
         Ok(prepared) => {
-            savepoint.commit().await?;
+            sqlx::query("RELEASE SAVEPOINT proxy_start_capture")
+                .execute(&mut **tx)
+                .await?;
             serde_json::to_string(&prepared)
                 .map_err(|_| AppError::storage("started_duty_envelope"))?
         }
         Err(error) => {
-            savepoint.rollback().await?;
+            // A failed rollback (including a missing savepoint) must abort
+            // admission, never turn an unknown transaction into a duty.
+            let mut rollback = sqlx::raw_sql(
+                "ROLLBACK TO SAVEPOINT proxy_start_capture;
+                 RELEASE SAVEPOINT proxy_start_capture",
+            )
+            .fetch(&mut **tx);
+            while rollback.try_next().await?.is_some() {}
             tracing::warn!(phase="request_admission", stage="started_history", request_id=%request.request_id, error_category=error.diagnostic_category(), outcome="deferred", "started history preparation deferred to duty publisher");
             // A distinct envelope keeps older publishers from mistaking this
             // for a frozen off-mode event. Never rebuild from a mutable request.
