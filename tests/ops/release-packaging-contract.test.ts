@@ -45,7 +45,7 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
-  const [hosted, arc, registry, retry, fetch, reader] = steps;
+  const [hosted, arc, registry, index, fetch, reader] = steps;
   assert.equal(hosted?.if, "runner.environment != 'self-hosted' && inputs.registry-only != 'true'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
@@ -56,12 +56,21 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
-  assert.equal(retry?.uses, registry?.uses);
-  assert.equal(retry?.if, "runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''");
-  assert.deepEqual(retry?.with, { ...registry?.with, key: '${{ steps.registry.outputs.cache-primary-key }}' });
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'");
+  assert.equal(steps.filter(step => step.with?.path === registry?.with?.path).length, 1);
+  assert.equal(index?.id, 'index');
+  assert.equal(index?.uses, registry?.uses);
+  assert.equal(index?.if, "runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')");
+  assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
+  assert.deepEqual(index?.with, {
+    path: '~/.cargo/registry/index',
+    key: `sparse-${registry?.with?.key}`,
+    'restore-keys': `sparse-${registry?.with?.['restore-keys']}`,
+    'lookup-only': "${{ steps.registry.outputs.cache-matched-key != '' }}",
+  });
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
+  assert.equal(outputs['index-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.index.outputs.cache-hit != 'true' && (steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') && steps.index.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
@@ -78,13 +87,16 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   const writer = suite.find(step => step.id === 'rust-cache');
   assert.equal(writer?.with?.['save-if'], "${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}");
   const saves = suite.filter(step => step.uses?.startsWith('actions/cache/save@'));
-  assert.equal(saves.length, 2);
+  assert.equal(saves.length, 3);
+  const [sparse, early, late] = saves;
+  assert.ok(sparse && early && late);
   for (const save of saves) {
-    assert.equal(save['timeout-minutes'], 2);
+    assert.equal(save['timeout-minutes'], save === sparse ? 1 : 2);
     assert.equal(save['continue-on-error'], true);
   }
-  const [early, late] = saves;
-  assert.ok(early && late);
+  assert.ok(suite.indexOf(sparse) < suite.indexOf(early));
+  assert.equal(sparse.if, "steps.rust-cache.outputs.index-key != ''");
+  assert.deepEqual(sparse.with, { path: index?.with?.path, key: '${{ steps.rust-cache.outputs.index-key }}' });
   const tests = suite.findIndex(step => step.run?.includes('cargo nextest run'));
   assert.ok(suite.indexOf(early) < tests && tests < suite.indexOf(late));
   assert.equal(early.if, "steps.rust-cache.outputs.registry-key != ''");
