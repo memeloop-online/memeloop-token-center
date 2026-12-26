@@ -11,7 +11,64 @@ pub(crate) use workspace_observation::{WorkspaceGuard, WorkspaceRole};
 const JOBS: usize = 1024;
 const BYTES: usize = 4 * 1024 * 1024 * 1024;
 
+type DeliveryStage = (Uuid, Uuid, Uuid, Uuid, i64);
+type PendingStage = (DeliveryStage, tokio::sync::oneshot::Sender<bool>);
+
+#[derive(Default)]
+pub(super) struct DeliveryStages {
+    pending: std::sync::Mutex<std::collections::VecDeque<PendingStage>>,
+    writer: tokio::sync::Mutex<()>,
+}
+
+impl DeliveryStages {
+    // Each observation keeps its original job/byte permits through completion.
+    // Take only already queued work; no timer or independent background worker.
+    pub(super) async fn store(&self, db: &crate::db::Database, row: DeliveryStage) -> bool {
+        self.flush(row, |rows| async move {
+            db.record_delivery_stages(&rows)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(
+                        count = rows.len(),
+                        error_category = error.diagnostic_category(),
+                        "delivery stage batch failed; retrying individual observations"
+                    );
+                })
+                .is_ok()
+        })
+        .await
+    }
+
+    async fn flush<F: std::future::Future<Output = bool>>(
+        &self,
+        row: DeliveryStage,
+        write: impl Fn(Vec<DeliveryStage>) -> F,
+    ) -> bool {
+        let (done, mut result) = tokio::sync::oneshot::channel();
+        self.pending.lock().unwrap().push_back((row, done));
+        loop {
+            let writer = self.writer.lock().await;
+            match result.try_recv() {
+                Ok(saved) => return saved,
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return false,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
+            let (rows, replies): (Vec<_>, Vec<_>) = {
+                let mut pending = self.pending.lock().unwrap();
+                let count = pending.len().min(32);
+                pending.drain(..count).unzip()
+            };
+            let saved = write(rows).await;
+            for reply in replies {
+                let _ = reply.send(saved);
+            }
+            drop(writer);
+        }
+    }
+}
+
 pub(crate) struct Persistence {
+    pub(super) delivery_stages: DeliveryStages,
     pub(crate) stream_memory: crate::gateway_body::memory::ProxyMemoryBudget,
     pub(crate) upload_workspace: crate::gateway_body::memory::ProxyMemoryBudget,
     // Only after both resource queues have handed a permit to a different
@@ -49,6 +106,7 @@ impl Drop for ArchiveActivity {
 impl Default for Persistence {
     fn default() -> Self {
         Self {
+            delivery_stages: DeliveryStages::default(),
             stream_memory: crate::gateway_body::memory::ProxyMemoryBudget::new_archive_source(
                 crate::response_archive_spool::RAW_SOURCE_MEMORY_BYTES as u64,
             ),
@@ -444,6 +502,29 @@ async fn delete_buffered_staging(state: &AppState, key: ArchiveStagingKey) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queued_delivery_observations_share_one_result_and_can_retry_individually() {
+        let stages = DeliveryStages::default();
+        let id = Uuid::now_v7();
+        let first = (id, id, id, id, 1);
+        let second = (Uuid::now_v7(), id, id, id, 2);
+        for saved in [false, true] {
+            let guard = stages.writer.lock().await;
+            let write = |rows: Vec<DeliveryStage>| {
+                assert_eq!(rows, [first, second]);
+                std::future::ready(saved)
+            };
+            let (a, b, ()) = tokio::join!(
+                biased;
+                stages.flush(first, &write),
+                stages.flush(second, &write),
+                async { drop(guard) },
+            );
+            assert_eq!((a, b), (saved, saved));
+            assert!(stages.pending.lock().unwrap().is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn buffered_archive_waits_off_frontend_and_retries_without_losing_original_bytes() {

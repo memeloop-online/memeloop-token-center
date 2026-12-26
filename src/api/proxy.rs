@@ -815,6 +815,7 @@ fn requested_service_tier(
 
 fn note_in_flight_stage(request: &BufferedRequest<'_>, stage: &'static str) {
     let db = request.state.routing_persistence_db.clone();
+    let persistence = request.state.routing_persistence.clone();
     let created_at = request.request_created_at;
     let (request_id, tenant_id, key_id, reservation_id) = (
         request.request_id,
@@ -826,6 +827,18 @@ fn note_in_flight_stage(request: &BufferedRequest<'_>, stage: &'static str) {
         .state
         .routing_persistence
         .submit_observation(1024, async move {
+            if stage == "response_delivery"
+                && db.batches_delivery_stages()
+                && let Some(at) = created_at
+                && persistence
+                    .delivery_stages
+                    .store(&db, (request_id, tenant_id, key_id, reservation_id, at))
+                    .await
+            {
+                return Ok(());
+            }
+            // A failed batch must not lose unrelated observations. The
+            // original guarded update is idempotent even on unknown commit.
             db.record_proxy_in_flight_stage(
                 request_id,
                 tenant_id,
