@@ -361,7 +361,11 @@ mod tests {
                 return;
             };
             let directory = tempfile::tempdir().unwrap();
-            let journal = Journal::new(directory.path().to_owned(), f.database.clone());
+            let journal = Journal::with_archive(
+                directory.path().join("a".repeat(64)),
+                f.database.clone(),
+                crate::archive::ArchiveStore::memory_for_test(),
+            );
             let counter = Arc::new(ProxyLifecycleCounter::default());
             let mut guard = CancellationGuard::default();
             let (created, assignment) = f.assign_component().await;

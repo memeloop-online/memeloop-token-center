@@ -902,8 +902,6 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     .execute(&fixture.contender.pool)
     .await
     .unwrap();
-    let dispatch_pool = fixture.contender.pool.diagnostics();
-    let transfers = dispatch_pool.transaction_transfers.load(Ordering::Relaxed);
     assert!(
         fixture
             .contender
@@ -942,6 +940,10 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     let checkout = fixture
         .contender
         .completed_read(fixture.contender.pool.acquire().await.unwrap());
+    // The rejected commit above can open a transaction to verify its fence.
+    // Measure only the successful first dispatch on the supplied checkout.
+    let dispatch_pool = fixture.contender.pool.diagnostics();
+    let before_dispatch = dispatch_pool.transaction_transfers.load(Ordering::Relaxed);
     let returned = dispatch_pool.return_requested.load(Ordering::Relaxed);
     let initial = tokio::time::timeout(
         Duration::from_secs(3),
@@ -964,10 +966,17 @@ async fn postgres_forwarding_admission_commits_the_initial_owner_with_one_reserv
     );
     assert_eq!(
         dispatch_pool.transaction_transfers.load(Ordering::Relaxed),
-        transfers,
+        before_dispatch,
         "an exact first dispatch must not send a separate BEGIN/COMMIT",
     );
     independent.rollback().await.unwrap();
+    let (stored, _) = fixture
+        .database
+        .interrupted_dispatch(&owner, initial.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, initial);
     sqlx::query("DROP TRIGGER require_inline_claim ON pending_proxy_settlements")
         .execute(&fixture.contender.pool)
         .await
