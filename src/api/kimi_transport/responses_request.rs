@@ -1166,7 +1166,10 @@ mod tests {
         );
         assert!(!converted.to_string().contains("mtc-compact-v1."));
         assert!(!converted.to_string().contains("encrypted_content"));
-        assert_eq!(convert(&request).unwrap()["messages"], converted["messages"]);
+        assert_eq!(
+            convert(&request).unwrap()["messages"],
+            converted["messages"]
+        );
     }
 
     #[test]
