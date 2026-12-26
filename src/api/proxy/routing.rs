@@ -29,7 +29,6 @@ pub(super) use policy::PreExecutionRecovery;
 pub(super) use policy::test_preexecution_wait;
 mod probe;
 mod readiness;
-pub(super) mod recovery_wait;
 mod route_types;
 
 pub(super) use crate::provider::PROXY_ROUTING_POLICY;
@@ -49,14 +48,11 @@ pub(super) use codex::quota::{classify_stream_quota, classify_supplier_quota, qu
 pub(super) use codex::with_test_pre_delivery_connect_failures;
 #[cfg(test)]
 pub(super) use codex::with_test_send_failures;
-pub(super) use codex::{CodexRetryTerminal, CodexRetryTerminalGuard, runtime_transport_policy};
+pub(super) use codex::{CodexRetryTerminal, CodexRetryTerminalGuard};
 pub(in crate::api) use compact_file::ValidatedCompact;
 pub(super) use outcome::{attempt_failure_stage, classify_attempt_failure, failover_disposition};
 pub(crate) use policy::RequestAttemptBudget;
-pub(super) use probe::{SharedProbePermit, join_shared_probe};
-pub(crate) use probe::{
-    UpstreamAttemptGuard, UpstreamAttemptTerminal, current_gateway_failure_domain,
-};
+pub(crate) use probe::{UpstreamAttemptGuard, UpstreamAttemptTerminal};
 pub(super) use readiness::{
     CandidateCompatibility, PreparedRouteReadiness, candidate_compatibility,
     credential_application_error, refresh_route_snapshot,
@@ -339,8 +335,6 @@ pub(super) fn plan_proxy_route(
             config_json: "{}".to_owned(),
         },
     );
-    let wait_for_compaction = codex_plan.is_some()
-        && (matches!(protocol, Protocol::OpenAiResponsesCompact) || compact_input.trigger);
     // The forwarded tree is final. Size it before dispatch revalidation so
     // neither reservation nor materialization counts JSON on a DB checkout.
     let forwarded_length = if Arc::ptr_eq(&forwarded_json, request_json) {
@@ -351,7 +345,6 @@ pub(super) fn plan_proxy_route(
     Ok(PlannedProxyRoute {
         forwarded_length,
         request_workspace,
-        wait_for_compaction,
         route,
         forwarded_json,
         output_token_ceiling,
@@ -565,6 +558,58 @@ fn upstream_path_for(
     }
 }
 
+fn wire_shim_body(
+    planned: &Value,
+    original: String,
+    returned: &str,
+    memory: &crate::gateway_body::memory::ProxyMemoryReservation,
+    spool: &crate::gateway_body::request_spool::RequestSpoolAdmission,
+) -> Result<Vec<u8>, AppError> {
+    if original == returned {
+        return Ok(original.into_bytes());
+    }
+    if !spool.reclaim_for(|| memory.try_reserve_json(returned.as_bytes())) {
+        return Err(AppError::capacity_error("proxy_memory_json"));
+    }
+    let invalid = || {
+        AppError::upstream_with(
+            "upstream_unavailable",
+            crate::error::ErrorFacts::new().stage("routing_wire_shim_contract"),
+        )
+    };
+    let candidate = crate::gateway_body::unique_json::parse_unique_json(returned.as_bytes())
+        .map_err(|_| invalid())?;
+    if &candidate == planned {
+        return Ok(original.into_bytes());
+    }
+
+    // After admission the only permitted change is removing an existing
+    // metadata.user_id. All other fields, including unknown ones, are sealed.
+    let same_except = |before: &Value, after: &Value, key: &str| {
+        let (Some(a), Some(b)) = (before.as_object(), after.as_object()) else {
+            return false;
+        };
+        a.len() - usize::from(a.contains_key(key)) == b.len() - usize::from(b.contains_key(key))
+            && a.iter().all(|(k, v)| k == key || b.get(k) == Some(v))
+    };
+    if planned.pointer("/metadata/user_id").is_none()
+        || candidate.pointer("/metadata/user_id").is_some()
+        || !same_except(planned, &candidate, "metadata")
+        || !same_except(&planned["metadata"], &candidate["metadata"], "user_id")
+    {
+        return Err(invalid());
+    }
+
+    // Equivalent JSON may have longer escapes or whitespace. Encode into
+    // the original slice so the dispatched body cannot exceed its reservation.
+    let mut body = original.into_bytes();
+    let mut writer = std::io::Cursor::new(body.as_mut_slice());
+    serde_json::to_writer(&mut writer, &candidate).map_err(|_| invalid())?;
+    let written = writer.position() as usize;
+    body.truncate(written);
+    Ok(body)
+}
+
 pub(super) async fn load_proxy_route(
     state: &AppState,
     planned: PlannedProxyRoute,
@@ -631,30 +676,47 @@ pub(super) async fn load_proxy_route(
                 .map_err(|_| AppError::internal("routing_load_proxy_route_3"))?;
             let driver = planned.route.driver.clone();
             let protocol = context.protocol.clone();
-            let outcome = crate::api::plugin_execution::run(
+            let memory = _temporary_memory
+                .as_ref()
+                .expect("wire shim workspace reserved independently")
+                .clone();
+            let spool = state.responses_request_spool.clone();
+            forwarded_body = crate::api::plugin_execution::run(
                 state.metrics.clone(),
                 crate::api::plugin_execution::Phase::WireShimFinalize,
                 move || {
-                    plugins.finalize_wire_shim(
-                        &driver,
-                        &protocol,
-                        context,
-                        &body,
-                        "{}",
-                        &configurations,
+                    let outcome = plugins
+                        .finalize_wire_shim(
+                            &driver,
+                            &protocol,
+                            context,
+                            &body,
+                            "{}",
+                            &configurations,
+                        )?
+                        .ok_or(AppError::internal("routing_load_proxy_route_1"))?;
+                    wire_shim_body(
+                        &planned.forwarded_json,
+                        body,
+                        &outcome.request_json,
+                        &memory,
+                        &spool,
                     )
                 },
             )
-            .await?
-            .ok_or(AppError::internal("routing_load_proxy_route_1"))?;
-            forwarded_body = outcome.request_json.into_bytes();
+            .await
+            .map_err(|error| {
+                state.metrics.observe_proxy_memory_error(
+                    crate::metrics::ProxyMemoryRejectionStage::Route,
+                    error,
+                )
+            })?;
         }
         (None, forwarded_body)
     };
     Ok(PreparedProxyRoute {
         request_workspace: planned.request_workspace,
         inspect_stream_rejection: false,
-        wait_for_compaction: planned.wait_for_compaction,
         route: planned.route,
         forwarded_body: Bytes::from(forwarded_body),
         component_input_bytes,
@@ -700,31 +762,28 @@ pub(super) async fn classify_account_supplier_quota(
     state: &AppState,
     route: &ResolvedUpstream,
     response: UpstreamResponse,
-) -> (
-    UpstreamResponse,
-    UpstreamFailureKind,
-    crate::db::SupplierQuotaEvidence,
-) {
+    identity: crate::db::ArchiveSpoolIdentity,
+) -> codex::quota::SupplierInspection {
     let policy = if response.status() == StatusCode::FORBIDDEN {
         concurrency_policy_for_account(state, route)
     } else {
         codex::quota::ConcurrencyPolicy::Legacy
     };
-    let (response, mut kind, evidence, rejected_before_execution) =
-        codex::quota::inspect_supplier_quota(response, policy).await;
-    if rejected_before_execution
+    let mut inspection =
+        codex::quota::inspect_supplier_quota(response, policy, Some((state, identity))).await;
+    if inspection.quota.can_retry_same_account()
         && matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_))
         && !signed_forward_revision_is_current(state, route).await
     {
         // A stale pin cannot authorize a different candidate either.
-        kind = UpstreamFailureKind::Authentication;
+        inspection.quota.invalidate_signed_rejection();
     }
-    (response, kind, evidence)
+    inspection
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn send_proxy_route(
-    state: &AppState,
+pub(super) async fn send_proxy_route<'a>(
+    state: &'a AppState,
     headers: &HeaderMap,
     protocol: Protocol,
     request_id: Uuid,
@@ -733,6 +792,7 @@ pub(super) async fn send_proxy_route(
     outbound_attempt: usize,
     recovery: &mut policy::PreExecutionRecovery,
     within_attempt_budget: bool,
+    held: &mut Option<Box<upstream_error::RetainedResponse<'a>>>,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     // Catalog/quota support does not implement Cursor's AgentService Run
     // conversation protocol. Never send its OAuth token and an OpenAI payload
@@ -741,10 +801,30 @@ pub(super) async fn send_proxy_route(
     if route.route.driver == crate::cursor_native::DRIVER {
         return Err(ProxySendError::CandidateUnavailable);
     }
-    let mut attempt = outbound_attempt;
+    let mut retained: Option<Box<upstream_error::RetainedResponse<'a>>> = None;
+    let mut bad_request_retry = None;
+    let archive = codex::RESPONSE_ARCHIVE_IDENTITY
+        .try_with(|id| (state, *id))
+        .ok();
+    let retain = |result| {
+        upstream_error::RetainedResponse::hold(
+            archive,
+            &route.route,
+            outbound_attempt,
+            1,
+            result,
+            None,
+        )
+    };
     let replayable_codex = route.codex.as_ref().is_some_and(|plan| plan.store_disabled);
     loop {
-        let mut result = if let Some(plan) = &route.codex {
+        // Codex supersedes the previous response before its first body await.
+        // Snapshot the attempt number before that handoff consumes the guard.
+        let is_retry = retained.is_some();
+        let previous = if is_retry { &mut retained } else { &mut *held };
+        let attempt = outbound_attempt.saturating_add(usize::from(is_retry));
+        let mut can_retry = recovery.can_claim(within_attempt_budget);
+        let sent = if let Some(plan) = &route.codex {
             codex::send_proxy_route(
                 state,
                 headers,
@@ -753,20 +833,43 @@ pub(super) async fn send_proxy_route(
                 plan,
                 candidate_rank,
                 attempt,
-                recovery,
-                within_attempt_budget,
+                can_retry,
+                previous,
             )
-            .await?
+            .await
         } else {
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
-                .await?
+                .await
         };
+        if sent.as_ref().is_err_and(ProxySendError::is_undispatched) {
+            if let Some(mut original) = retained.take() {
+                return Ok(original.take());
+            }
+        } else {
+            if is_retry {
+                recovery.record_dispatch();
+            }
+            upstream_error::supersede(previous);
+        }
+        let mut result = sent?;
+        if let Some(guard) = bad_request_retry.take() {
+            result.codex_retry = guard;
+        }
         let status = result.response.status();
         let check_standby =
             status == StatusCode::TOO_MANY_REQUESTS && route.inspect_stream_rejection;
-        let mut can_retry = recovery.can_claim(within_attempt_budget);
         if !can_retry && !check_standby {
             return Ok(result);
+        }
+        // The complete native 400 inspection already fenced the signed plan.
+        // It needs no pacing wait, but shares the same single replay allowance.
+        if replayable_codex && result.codex_transient_bad_request {
+            if !recovery.claim(within_attempt_budget) {
+                return Ok(result);
+            }
+            retained = Some(retain(result));
+            bad_request_retry = Some(CodexRetryTerminalGuard::start(&state.metrics));
+            continue;
         }
         let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
             && status == StatusCode::FORBIDDEN;
@@ -807,39 +910,29 @@ pub(super) async fn send_proxy_route(
                     .and_then(|quota| quota.evidence.reset_at),
             )
         } else {
-            let (response, kind, evidence, rejected_before_execution, can_switch) =
-                if direct_admission.is_some() || check_standby {
-                    codex::quota::inspect_direct_admission(
-                        result.response,
-                        direct_admission,
-                        policy,
-                    )
-                    .await
-                } else {
-                    let policy = concurrency_policy_for_account(state, &route.route);
-                    signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
-                    let (response, kind, evidence, local) =
-                        codex::quota::inspect_supplier_quota(result.response, policy).await;
-                    (response, kind, evidence, local, false)
-                };
-            result.response = response;
-            let reset_at = evidence.reset_at;
-            if kimi || status == StatusCode::TOO_MANY_REQUESTS {
-                result.rejection_quota = Some(codex::quota::StreamQuota {
-                    kind,
-                    evidence,
-                    rejected_before_execution: can_switch,
-                });
-            }
+            let inspection = if direct_admission.is_some() || check_standby {
+                codex::quota::inspect_direct_admission(
+                    result.response,
+                    direct_admission,
+                    policy,
+                    archive,
+                )
+                .await
+            } else {
+                let policy = concurrency_policy_for_account(state, &route.route);
+                signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
+                codex::quota::inspect_supplier_quota(result.response, policy, archive).await
+            };
+            result.response = inspection.response;
+            let reset_at = inspection.quota.evidence.reset_at;
+            let rejected_before_execution = inspection.quota.can_retry_same_account();
+            result.rejection_quota = Some(inspection.quota);
             if !can_retry || !rejected_before_execution {
                 return Ok(result);
             }
             retry_at.max(reset_at)
         };
-        let mut retained = PreExecutionWaitResponse {
-            result: Some(result),
-            state,
-        };
+        let mut previous = retain(result);
         #[cfg(test)]
         test_preexecution_wait(route.route.account_id).notify_one();
         let retry = recovery
@@ -850,52 +943,14 @@ pub(super) async fn send_proxy_route(
         // or rotation while waiting invalidates that admission evidence.
         let current =
             !signed_retry || signed_forward_revision_is_current(state, &route.route).await;
-        let mut result = retained
-            .result
-            .take()
-            .expect("rejection retained during wait");
-        if !current && let Some(quota) = &mut result.rejection_quota {
-            quota.kind = UpstreamFailureKind::Authentication;
-            quota.rejected_before_execution = false;
-        }
         if !retry || !current {
+            let mut result = previous.take();
+            if !current && let Some(quota) = &mut result.rejection_quota {
+                quota.invalidate_signed_rejection();
+            }
             return Ok(result);
         }
-        if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
-            drop(result.response.with_discarded_attempt_capture(
-                state,
-                identity,
-                crate::archive::RawResponseAttempt {
-                    outbound_attempt: attempt,
-                    subattempt: 1,
-                    upstream_account_id: route.route.account_id,
-                    model_route_id: route.route.route_id,
-                    status_code: status.as_u16(),
-                },
-            ));
-        }
-        attempt = attempt.saturating_add(1);
-    }
-}
-
-// Waiting keeps the same rejection and archive identity. Cancellation must
-// preserve the source through the existing capture path, not silently drop it.
-struct PreExecutionWaitResponse<'a> {
-    result: Option<ProxyRouteResponse>,
-    state: &'a AppState,
-}
-
-impl Drop for PreExecutionWaitResponse<'_> {
-    fn drop(&mut self) {
-        if let Some(result) = self.result.take()
-            && let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity)
-        {
-            drop(
-                result
-                    .response
-                    .with_original_archive_capture(self.state, identity),
-            );
-        }
+        retained = Some(previous);
     }
 }
 

@@ -162,10 +162,8 @@ async fn invalid_dispatch_policy_is_bad_request_without_retry_after_or_admission
 
 #[tokio::test]
 async fn failover_dispatch_overload_preserves_response_archive_and_releases_old_lane() {
-    for (queued, code) in [
-        (0, "codex_dispatch_queue_capacity"),
-        (1, "codex_dispatch_queue_timeout"),
-    ] {
+    let original = br#"{ "error": { "type": "rate_limit_exceeded" } }"#;
+    for (queued, outcome) in [(0, "capacity"), (1, "timeout")] {
         let fixture =
             std::sync::Arc::new(codex_route_fixture(&format!("dispatch-failover-{queued}")).await);
         let standby = add_codex_standby_route(
@@ -184,12 +182,13 @@ async fn failover_dispatch_overload_preserves_response_archive_and_releases_old_
             .unwrap();
         let upstream = std::sync::Arc::new(MockServer::start().await);
         Mock::given(method("POST"))
+            .and(path(codex_transport::RESPONSES_PATH))
             .and(header_matcher("chatgpt-account-id", "account-123"))
-            // Only a definite rejection permits replay; a dispatched 503
-            // deliberately cannot reach candidate failover in this gateway.
-            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
-                "error": {"type": "rate_limit_exceeded"}
-            })))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .set_body_raw(original.as_slice(), "application/json")
+                    .insert_header("retry-after", "37"),
+            )
             .expect(1)
             .mount(&upstream)
             .await;
@@ -205,18 +204,20 @@ async fn failover_dispatch_overload_preserves_response_archive_and_releases_old_
                 .await
             })
         };
+        // The primary's 429 alone cannot prove that standby admission was attempted.
+        let saw_dispatch = |event: &str| {
+            let expected =
+                format!("memeloop_token_center_codex_dispatch_total{{outcome=\"{event}\"}} 1");
+            fixture
+                .state
+                .metrics
+                .render(&crate::metrics::RuntimeMetrics::default())
+                .lines()
+                .any(|line| line == expected)
+        };
         if queued == 1 {
             tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let metrics = fixture
-                        .state
-                        .metrics
-                        .render(&crate::metrics::RuntimeMetrics::default());
-                    if metrics.contains(
-                        "memeloop_token_center_codex_dispatch_total{outcome=\"queued\"} 1",
-                    ) {
-                        break;
-                    }
+                while !saw_dispatch("queued") {
                     tokio::task::yield_now().await;
                 }
             })
@@ -233,14 +234,21 @@ async fn failover_dispatch_overload_preserves_response_archive_and_releases_old_
             drop(old_lane);
         }
         let response = request.await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        assert_eq!(body["error"]["type"], "service_overloaded");
-        assert_eq!(body["error"]["code"], code);
-        cancellation::assert_single_unknown_receipt(&fixture, 503, Some(code)).await;
+        assert!(saw_dispatch(outcome), "expected standby dispatch {outcome}");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "37");
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), original.as_slice());
+        upstream.verify().await;
+        assert_eq!(
+            upstream.received_requests().await.unwrap().len(),
+            1,
+            "only the primary may POST when the standby cannot acquire its lane"
+        );
+        cancellation::assert_single_unknown_receipt(&fixture, 429, Some("http_429")).await;
         let rows = fixture
             .state
             .db
@@ -248,9 +256,9 @@ async fn failover_dispatch_overload_preserves_response_archive_and_releases_old_
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status_code, Some(503));
+        assert_eq!(rows[0].status_code, Some(429));
         assert!(rows[0].completed_at.is_none());
-        assert_eq!(rows[0].error_code.as_deref(), Some(code));
+        assert_eq!(rows[0].error_code.as_deref(), Some("http_429"));
         assert!(rows[0].usage.tokens.is_none());
         assert_eq!(rows[0].billing.cost, None);
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -263,52 +271,10 @@ async fn failover_dispatch_overload_preserves_response_archive_and_releases_old_
             rows[0].upstream_account_id,
             Some(fixture.upstream_account_id)
         );
+        assert_eq!(rows[0].route_id, Some(fixture.route_id));
         pool.close().await;
         drain_archive_capture(&fixture).await;
-        let key = fixture
-            .state
-            .db
-            .authenticate_key(&fixture.key, fixture.state.config.key_pepper.as_bytes())
-            .await
-            .unwrap();
-        let attempt = fixture
-            .state
-            .archive
-            .response_attempt(key.tenant_id, rows[0].request_id, 1)
-            .await
-            .unwrap()
-            .expect("definite supplier rejection must survive next-lane overload");
-        assert_eq!(
-            attempt.attempt.upstream_account_id,
-            fixture.upstream_account_id
-        );
-        assert_eq!(attempt.attempt.model_route_id, fixture.route_id);
-        assert_eq!(attempt.attempt.status_code, 429);
-        let archived = fixture
-            .state
-            .archive
-            .get_tenant_content(key.tenant_id, &attempt.response, 1024)
-            .await
-            .unwrap();
-        let original =
-            serde_json::to_vec(&json!({"error":{"type":"rate_limit_exceeded"}})).unwrap();
-        assert_eq!(archived.as_ref(), original.as_slice());
-        assert_eq!(attempt.response.size_bytes, original.len() as u64);
-        assert_eq!(
-            attempt.response.blake3_digest,
-            blake3::hash(&original).to_hex().to_string()
-        );
-        assert!(
-            fixture
-                .state
-                .archive
-                .raw_capture_reference(key.tenant_id, rows[0].request_id, "response")
-                .await
-                .unwrap()
-                .is_none(),
-            "local overload must not masquerade as a supplier response"
-        );
-        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+        cancellation::assert_original_response(&fixture, rows[0].request_id, original).await;
         drop(held);
     }
 }
@@ -367,7 +333,11 @@ async fn admitted_invalid_dispatch_policy_finishes_as_configuration_error_withou
     let response = lifecycle::finish_dispatch_failure(
         &request,
         crate::codex_clients::DispatchError::InvalidPolicy,
-        Some((fixture.upstream_account_id, fixture.route_id)),
+        Some((
+            fixture.upstream_account_id,
+            fixture.route_id,
+            fixture.upstream_model.clone(),
+        )),
     )
     .await
     .unwrap();
@@ -385,6 +355,10 @@ async fn admitted_invalid_dispatch_policy_finishes_as_configuration_error_withou
         .await
         .unwrap();
     assert_eq!(rows[0].status_code, Some(502));
+    assert_eq!(
+        rows[0].upstream_model.as_deref(),
+        Some(fixture.upstream_model.as_str())
+    );
     assert!(rows[0].completed_at.is_some());
     assert_eq!(
         rows[0].error_code.as_deref(),

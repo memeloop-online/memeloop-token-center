@@ -199,6 +199,7 @@ async fn installed_hook_without_group_configuration_retains_native_candidates() 
     pool.close().await;
 }
 
+#[derive(Default)]
 struct HealthSnapshot {
     consecutive_failures: i64,
     cooldown_until: i64,
@@ -424,7 +425,7 @@ async fn preferred_account_real_gateway_uses_order_without_overriding_native_hea
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[1],
             preferred_generation,
             UpstreamFailureKind::RateLimitedUntil {
@@ -446,19 +447,24 @@ async fn preferred_account_real_gateway_uses_order_without_overriding_native_hea
 }
 
 async fn health(fixture: &ResilientRouteFixture, tenant: Uuid, generation: i64) -> HealthSnapshot {
-    let snapshot = fixture
+    use sqlx::Row;
+
+    let Some(row) = fixture
         .state
         .db
-        .group_routing_health(tenant, fixture.accounts[0], generation)
+        .account_health_row_for_test(fixture.accounts[0])
         .await
-        .unwrap()
-        .unwrap();
+    else {
+        return HealthSnapshot::default();
+    };
+    assert_eq!(row.get::<String, _>("tenant_id"), tenant.to_string());
+    assert_eq!(row.get::<i64, _>("credential_generation"), generation);
     HealthSnapshot {
-        consecutive_failures: snapshot.consecutive_failures,
-        cooldown_until: snapshot.cooldown_until,
-        probe_lease_until: snapshot.probe_lease_until,
-        last_failure_kind: snapshot.last_failure_kind,
-        updated_at: snapshot.updated_at,
+        consecutive_failures: row.get("consecutive_failures"),
+        cooldown_until: row.get("cooldown_until"),
+        probe_lease_until: row.get("probe_lease_until"),
+        last_failure_kind: row.get("last_failure_kind"),
+        updated_at: row.get("updated_at"),
     }
 }
 
@@ -477,7 +483,7 @@ async fn gateway_wasm_zero_transient_cooldown_recovers_only_after_durable_succes
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[0],
             generation,
             UpstreamFailureKind::Unavailable,
@@ -519,7 +525,7 @@ async fn gateway_same_wasm_probe_cannot_resurrect_hard_quota() {
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[0],
             generation,
             UpstreamFailureKind::RateLimitedUntil {
@@ -567,7 +573,7 @@ async fn gateway_wasm_observe_sets_transient_cooldown_without_replaying_503() {
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[0],
             generation,
             UpstreamFailureKind::Unavailable,
@@ -728,7 +734,7 @@ async fn gateway_group_component_invalid_wire_response_observes_failure_without_
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[0],
             generation,
             UpstreamFailureKind::Unavailable,
@@ -764,7 +770,7 @@ async fn gateway_component_hard_quota_survives_invalid_strategy_native_fallback(
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[0],
             generation,
             UpstreamFailureKind::RateLimitedUntil {
@@ -857,7 +863,7 @@ async fn gateway_component_without_configured_strategy_still_blocks_hard_quota()
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[0],
             generation,
             UpstreamFailureKind::RateLimitedUntil {

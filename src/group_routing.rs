@@ -246,35 +246,9 @@ impl RequestGroupRouting {
     ) -> Option<&CandidatePolicy> {
         self.policies.get(&(route, account, generation))
     }
-
-    pub(crate) fn transient_health_scope(
-        &self,
-        route: Uuid,
-        account: Uuid,
-        generation: i64,
-    ) -> Option<&TransientHealthScope> {
-        self.policy(route, account, generation)
-            .filter(|policy| policy.transient_signal_enabled)
-            .and_then(|policy| policy.transient_health_scope.as_ref())
-    }
-
-    pub(crate) fn active_transient_policy(
-        &self,
-        route: Uuid,
-        account: Uuid,
-        generation: i64,
-    ) -> Option<GroupRoutingTransientPolicy> {
-        self.policy(route, account, generation)
-            .and_then(CandidatePolicy::active_transient_policy)
-    }
 }
 
 impl CandidatePolicy {
-    fn health_directives_enabled(&self) -> bool {
-        self.transient_policy
-            .is_none_or(GroupRoutingTransientPolicy::is_active)
-    }
-
     fn current_transient_signal(&self) -> Option<GroupRoutingTransientSignal> {
         let scope = self.transient_health_scope.as_ref()?;
         self.transient_signal
@@ -300,39 +274,6 @@ impl CandidatePolicy {
 
     fn durable_v1_compatible(&self) -> bool {
         !self.transient_signal_enabled
-    }
-
-    pub(crate) fn transient_probe_controls(&self) -> Option<(bool, u64)> {
-        self.health_directives_enabled().then_some((
-            self.directive.allow_transient_probe,
-            self.directive.cooldown_ms,
-        ))
-    }
-
-    pub(crate) fn recovery_timing(
-        &self,
-        snapshot: &RequestGroupRouting,
-        core: tokio::time::Instant,
-        native_recheck: Duration,
-    ) -> (tokio::time::Instant, Duration) {
-        if !self.health_directives_enabled() {
-            return (core, native_recheck);
-        }
-        (
-            core.min(snapshot.started + Duration::from_millis(self.directive.recovery_wait_ms)),
-            Duration::from_millis(self.directive.recheck_ms),
-        )
-    }
-    pub(crate) fn active_transient_policy(&self) -> Option<GroupRoutingTransientPolicy> {
-        if self.candidate.health != GroupRoutingHealth::Transient {
-            return None;
-        }
-        self.transient_policy.filter(|policy| {
-            policy.is_active()
-                && self
-                    .current_transient_signal()
-                    .is_some_and(GroupRoutingTransientSignal::has_samples)
-        })
     }
 }
 

@@ -599,103 +599,6 @@ async fn generation_staging_lease(
 }
 
 #[tokio::test]
-async fn generation_idempotency_replays_before_any_duplicate_reservation() {
-    let (_directory, database, key, upstream_id, price) = fixture().await;
-    let request = json!({"prompt": "a small orange cat"});
-    let idempotency = GenerationJobIdempotency {
-        key: "generation-replay-1".to_owned(),
-        request_hash: generation_request_hash("image-test", &request),
-    };
-    let first = database
-        .start_generation_job(
-            start_input(
-                &key,
-                upstream_id,
-                &price,
-                Uuid::now_v7(),
-                "image-test",
-                &idempotency.request_hash,
-            ),
-            Some(&idempotency),
-        )
-        .await
-        .unwrap();
-    let first_job_id = match first {
-        CreateGenerationJobResult::Created(job) => job.job_id,
-        CreateGenerationJobResult::Replayed(_) => panic!("first request was unexpectedly replayed"),
-    };
-    assert_eq!(
-        database.key_view(&key).await.unwrap().available_balance,
-        "9.75"
-    );
-    assert_eq!(
-        database
-            .generation_job_by_idempotency(key.key_id, &idempotency)
-            .await
-            .unwrap()
-            .unwrap()
-            .job_id,
-        first_job_id
-    );
-
-    let replay = database
-        .start_generation_job(
-            start_input(
-                &key,
-                upstream_id,
-                &price,
-                Uuid::now_v7(),
-                "image-test",
-                &idempotency.request_hash,
-            ),
-            Some(&idempotency),
-        )
-        .await
-        .unwrap();
-    match replay {
-        CreateGenerationJobResult::Replayed(job) => assert_eq!(job.job_id, first_job_id),
-        CreateGenerationJobResult::Created(_) => panic!("replay created a second job"),
-    }
-    assert_eq!(
-        database.key_view(&key).await.unwrap().available_balance,
-        "9.75"
-    );
-
-    let mismatched = GenerationJobIdempotency {
-        key: idempotency.key.clone(),
-        request_hash: generation_request_hash("image-test", &json!({"prompt": "a dog"})),
-    };
-    assert!(matches!(
-        database
-            .start_generation_job(
-                start_input(
-                    &key,
-                    upstream_id,
-                    &price,
-                    Uuid::now_v7(),
-                    "image-test",
-                    &mismatched.request_hash,
-                ),
-                Some(&mismatched),
-            )
-            .await,
-        Err(AppError::BadRequest(_))
-    ));
-    assert_eq!(
-        database.key_view(&key).await.unwrap().available_balance,
-        "9.75"
-    );
-    assert_eq!(
-        database
-            .list_generation_jobs(key.key_id, 10)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-#[tokio::test]
 async fn staged_request_attach_binds_atomically_and_exactly_replays() {
     let (_directory, database, key, upstream_id, price) = fixture().await;
     let request_hash = generation_request_hash("image-test", &json!({"prompt": "tracked"}));
@@ -1464,16 +1367,6 @@ async fn expired_generation_preparation_is_taken_over_without_a_second_reservati
         .execute(&pool)
         .await
         .unwrap();
-    assert!(
-        fixture
-            .database
-            .generation_job_by_idempotency(fixture.key.key_id, &idempotency)
-            .await
-            .unwrap()
-            .is_none(),
-        "the API fast replay path must hand an expired preparation to the atomic owner CAS"
-    );
-
     let takeover = fixture
         .database
         .start_generation_job(

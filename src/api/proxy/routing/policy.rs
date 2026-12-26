@@ -1,6 +1,8 @@
 //! Request-local transport attempt policy.
 use super::*;
 
+const PREEXECUTION_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[cfg(test)]
 pub(in crate::api::proxy) fn test_preexecution_wait(
     account: Uuid,
@@ -21,35 +23,43 @@ pub(in crate::api::proxy) fn test_preexecution_wait(
 // One extra same-account POST at most across all candidates and both native
 // 400 and supplier pre-execution recovery paths. This is request-local state.
 pub(in crate::api::proxy) struct PreExecutionRecovery {
-    used: bool,
-    additional_attempts: usize,
+    state: RecoveryState,
     deadline: tokio::time::Instant,
+}
+
+enum RecoveryState {
+    Available,
+    Reserved,
+    Dispatched,
 }
 
 impl PreExecutionRecovery {
     pub(in crate::api::proxy) fn new(deadline: tokio::time::Instant) -> Self {
         Self {
-            used: false,
-            additional_attempts: 0,
+            state: RecoveryState::Available,
             deadline,
         }
     }
 
     pub(in crate::api::proxy) fn additional_attempts(&self) -> usize {
-        self.additional_attempts
+        usize::from(matches!(self.state, RecoveryState::Dispatched))
     }
 
     pub(super) fn can_claim(&self, within_attempt_budget: bool) -> bool {
-        !self.used && within_attempt_budget
+        matches!(self.state, RecoveryState::Available) && within_attempt_budget
     }
 
     pub(super) fn claim(&mut self, within_attempt_budget: bool) -> bool {
         if !self.can_claim(within_attempt_budget) {
             return false;
         }
-        self.used = true;
-        self.additional_attempts += 1;
+        // A reserved retry may still fail local credential preparation.
+        self.state = RecoveryState::Reserved;
         true
+    }
+
+    pub(super) fn record_dispatch(&mut self) {
+        self.state = RecoveryState::Dispatched;
     }
 
     pub(super) async fn wait_and_claim(
@@ -57,10 +67,10 @@ impl PreExecutionRecovery {
         within_attempt_budget: bool,
         retry_at: Option<i64>,
     ) -> bool {
-        if self.used || !within_attempt_budget {
+        if !self.can_claim(within_attempt_budget) {
             return false;
         }
-        let delay = retry_at.map_or(super::recovery_wait::RECHECK, |at| {
+        let delay = retry_at.map_or(PREEXECUTION_RECHECK, |at| {
             std::time::Duration::from_millis(at.saturating_sub(unix_millis()).max(0) as u64)
         });
         let Some(ready_at) = tokio::time::Instant::now().checked_add(delay) else {
@@ -75,6 +85,8 @@ impl PreExecutionRecovery {
         if tokio::time::Instant::now() >= self.deadline {
             return false;
         }
+        // Reserve the only retry before re-entering transport. A stale signed
+        // revision or a local preparation failure is not another outbound POST.
         self.claim(within_attempt_budget)
     }
 }
@@ -165,13 +177,6 @@ impl RequestAttemptBudget {
             self.rejected_attempts += 1;
         }
     }
-
-    pub(in crate::api::proxy) fn send<F>(&self, send: F, _wait_for_compaction: bool) -> F
-    where
-        F: std::future::Future<Output = Result<ProxyRouteResponse, ProxySendError>>,
-    {
-        send
-    }
 }
 
 #[cfg(test)]
@@ -213,6 +218,111 @@ mod tests {
                 header: "authorization".into(),
                 prefix: "Bearer ".into(),
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn native_400_is_superseded_and_counted_only_after_retry_dispatch() {
+        use futures_util::StreamExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        const FIRST: &str = r#"{"error":{"type":"temporarily_unavailable"}}"#;
+        const SECOND: &str = r#"{"error":{"type":"invalid_request_error"}}"#;
+        let (state, _directory) = crate::api::tests::test_state().await;
+        for (expires_at, extra, expected) in [(1, 0, FIRST), (i64::MAX, 1, SECOND)] {
+            let upstream = MockServer::start().await;
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            Mock::given(method("POST"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    ResponseTemplate::new(400)
+                        .set_body_raw(if first { FIRST } else { SECOND }, "application/json")
+                })
+                .mount(&upstream)
+                .await;
+            let mut account = route(codex_transport::DRIVER, None);
+            account.base_url = codex_transport::BASE_URL.into();
+            account.config =
+                json!({"network_scope":"public","reservation_token_bounds":{"test-model":64}});
+            account.upstream_model = "test-model".into();
+            account.credential = UpstreamCredential::OAuth {
+                access_token: "fixture-access".into(),
+                refresh_token: None,
+                expires_at: Some(expires_at),
+                header: "authorization".into(),
+                prefix: "Bearer ".into(),
+                adapter_state: Some(
+                    json!({"schema":"openai-codex-oauth-v1","account_id":"fixture-account"}),
+                ),
+                proxy_url: None,
+                proxy_network_scope: None,
+            };
+            let mut body = json!({"input":"test","stream":false});
+            let plan = codex_transport::prepare_request(
+                &mut body,
+                &account.upstream_model,
+                &account.config,
+            )
+            .unwrap();
+            let route = PreparedProxyRoute {
+                request_workspace: None,
+                inspect_stream_rejection: false,
+                route: account,
+                forwarded_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                component_input_bytes: 0,
+                upstream_stream: true,
+                codex: Some(plan),
+                component_request: None,
+                responses_chat: None,
+                upstream_path: codex_transport::RESPONSES_PATH,
+                compact_v2_bridge: false,
+                wrap_compact_as_sse: false,
+                responses_anthropic: None,
+            };
+            let mut recovery = PreExecutionRecovery::new(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            );
+            // Only the first credential application sees the pre-expiry clock.
+            let result = with_test_credential_application_now_once(
+                0,
+                codex_transport::with_test_endpoint(
+                    upstream.uri(),
+                    send_proxy_route(
+                        &state,
+                        &HeaderMap::new(),
+                        Protocol::OpenAiResponses,
+                        Uuid::new_v4(),
+                        &route,
+                        1,
+                        1,
+                        &mut recovery,
+                        true,
+                        &mut None,
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(!recovery.can_claim(true));
+            assert_eq!(recovery.additional_attempts(), extra);
+            assert_eq!(upstream.received_requests().await.unwrap().len(), 1 + extra);
+            assert_eq!(result.response.status(), StatusCode::BAD_REQUEST);
+            let mut stream = result.response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(bytes, expected.as_bytes());
+        }
+        // Both retries started, but only one reached transport. Preparation
+        // failure and a returned second 400 each settle the retry exactly once.
+        let metrics = state
+            .metrics
+            .render(&crate::metrics::RuntimeMetrics::default());
+        for outcome in ["started", "failed"] {
+            assert!(metrics.contains(&format!(
+                "memeloop_token_center_codex_bad_request_retries_total{{outcome=\"{outcome}\"}} 2"
+            )));
         }
     }
 
@@ -329,7 +439,6 @@ mod tests {
             version: 1,
         };
         assert_eq!(budget.terminal_reason(1), None);
-        assert_eq!(budget.terminal_reason(1), None);
         assert_eq!(
             budget.terminal_reason(2),
             Some("upstream_attempts_exhausted")
@@ -338,108 +447,13 @@ mod tests {
             budget.terminal_reason(3),
             Some("upstream_attempts_exhausted")
         );
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        let result = budget
-            .send(
-                async {
-                    Err(ProxySendError::NonRetryableTransport(
-                        TransportFailureKind::Request,
-                    ))
-                },
-                false,
-            )
-            .await;
-        assert!(matches!(
-            result,
-            Err(ProxySendError::NonRetryableTransport(
-                TransportFailureKind::Request
-            ))
-        ));
-        assert_eq!(budget.terminal_reason(1), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ordinary_dispatched_send_outlives_selection_without_replenishing_budget() {
-        let budget = RequestAttemptBudget::from_primary(
-            &route(codex_transport::DRIVER, None),
-            Uuid::from_u128(6),
-        )
-        .unwrap();
-        let started = tokio::time::Instant::now();
-        let result = budget
-            .send(
-                async {
-                    tokio::time::sleep(std::time::Duration::from_secs(1_300)).await;
-                    Err(ProxySendError::NonRetryableTransport(
-                        TransportFailureKind::Http2Reset,
-                    ))
-                },
-                false,
-            )
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(ProxySendError::NonRetryableTransport(
-                TransportFailureKind::Http2Reset
-            ))
-        );
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1_300));
-        assert_eq!(budget.terminal_reason(1), None);
-        let result = budget
-            .send(
-                async {
-                    Err(ProxySendError::NonRetryableTransport(
-                        TransportFailureKind::Request,
-                    ))
-                },
-                false,
-            )
-            .await;
-        assert!(matches!(
-            result,
-            Err(ProxySendError::NonRetryableTransport(
-                TransportFailureKind::Request
-            ))
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dispatched_send_remains_cancellable_after_selection_deadline() {
-        let budget = RequestAttemptBudget::from_primary(
-            &route(codex_transport::DRIVER, None),
-            Uuid::from_u128(7),
-        )
-        .unwrap();
-        let (dropped, mut observed) = tokio::sync::oneshot::channel::<()>();
-        let send = budget.send(
-            async move {
-                let _dropped = dropped;
-                std::future::pending().await
-            },
-            false,
-        );
-        let mut send = Box::pin(send);
-        tokio::select! {
-            _ = &mut send => panic!("selection budget must not cancel dispatched send"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(310)) => {}
-        }
-        assert!(matches!(
-            observed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        drop(send);
-        assert!(observed.await.is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quiet_time_does_not_create_a_request_deadline() {
-        let budget = RequestAttemptBudget::from_primary(
-            &route(codex_transport::DRIVER, None),
-            Uuid::from_u128(5),
-        )
-        .unwrap();
         tokio::time::advance(std::time::Duration::from_secs(1_300)).await;
         assert_eq!(budget.terminal_reason(0), None);
+        assert_eq!(budget.terminal_reason(1), None);
+        assert_eq!(
+            budget.terminal_reason(2),
+            Some("upstream_attempts_exhausted")
+        );
     }
 }
 
@@ -466,6 +480,8 @@ mod preexecution_tests {
         assert!(recovery.wait_and_claim(true, None).await);
         assert!(!recovery.claim(true));
         assert!(!recovery.wait_and_claim(true, None).await);
+        assert_eq!(recovery.additional_attempts(), 0);
+        recovery.record_dispatch();
         assert_eq!(recovery.additional_attempts(), 1);
     }
 }

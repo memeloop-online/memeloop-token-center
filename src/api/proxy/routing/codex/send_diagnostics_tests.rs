@@ -60,7 +60,7 @@ fn http2_attempt_evidence() -> Http2AttemptEvidence {
             request_id: Uuid::new_v4(),
             candidate_rank: 2,
             outbound_attempt: 1,
-            transport_policy: runtime_transport_policy(&Value::Null, 1).unwrap(),
+            transport_policy: runtime_transport_policy(&Value::Null).unwrap(),
             deadline: CodexRequestDeadline {
                 request: Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
                 read_inactivity: std::time::Duration::from_secs(5),

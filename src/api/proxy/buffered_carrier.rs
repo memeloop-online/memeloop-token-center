@@ -105,60 +105,40 @@ async fn read_captured(
         }
     };
     let memory = context.memory;
-    let mut reserved = if let Some(conversation) = context.conversation {
-        conversation
-            .reserve_for_buffered_shape(memory, length, nodes, context.adapter_envelope, None)
-            .await
-    } else {
-        memory
-            .try_reserve_buffered_shape_with_decode_budget(
-                length,
-                nodes,
-                context.adapter_envelope,
-                0,
-                1,
-            )
-            .is_some()
+    let envelope = context.adapter_envelope;
+    let reserve = async |deadline| {
+        if let Some(conversation) = context.conversation {
+            conversation
+                .reserve_for_buffered_shape(memory, length, nodes, envelope, deadline)
+                .await
+        } else if let Some(deadline) = deadline {
+            memory
+                .reserve_buffered_shape_with_decode_budget(length, nodes, envelope, 0, 1, deadline)
+                .await
+                .is_some()
+        } else {
+            memory
+                .try_reserve_buffered_shape_with_decode_budget(length, nodes, envelope, 0, 1)
+                .is_some()
+        }
     };
-    if !reserved {
-        // A failed atomic try owns no conversion credit. Offload the source
-        // before joining the shared queue so converters cannot pin fragments
-        // while waiting for each other's memory.
-        source
-            .seal_to_objects()
-            .await
-            .map_err(|_| BoundedUpstreamError::ObjectStore)?;
+    if !reserve(None).await {
+        // Offload before queueing so converters don't pin each other's memory.
+        // Both stages spend the same admission budget, starting after capture.
+        let deadline = tokio::time::Instant::now() + context.wait;
+        if !matches!(
+            tokio::time::timeout_at(deadline, source.seal_to_objects()).await,
+            Ok(Ok(()))
+        ) {
+            return Err(BoundedUpstreamError::ObjectStore);
+        }
         #[cfg(test)]
         if let Some(ready) = &context.conversion_ready {
             ready.notify_one();
         }
-        let deadline = tokio::time::Instant::now() + context.wait;
-        reserved = if let Some(conversation) = context.conversation {
-            conversation
-                .reserve_for_buffered_shape(
-                    memory,
-                    length,
-                    nodes,
-                    context.adapter_envelope,
-                    Some(deadline),
-                )
-                .await
-        } else {
-            memory
-                .reserve_buffered_shape_with_decode_budget(
-                    length,
-                    nodes,
-                    context.adapter_envelope,
-                    0,
-                    1,
-                    deadline,
-                )
-                .await
-                .is_some()
-        };
-    }
-    if !reserved {
-        return Err(BoundedUpstreamError::MemoryCapacity);
+        if !reserve(Some(deadline)).await {
+            return Err(BoundedUpstreamError::MemoryCapacity);
+        }
     }
     let mut guard = super::buffered_upstream::ResponseReadMemory {
         memory,

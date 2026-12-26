@@ -24,17 +24,35 @@ pub(in crate::api) async fn create_generation_for_modality(
 ) -> Result<Response, AppError> {
     let key = authenticate_downstream(&headers, &state).await?;
     let mut state = state.pin_application_plugins().await?;
-    // The prepared routing plan and durable job share one identity. A replay
-    // returns the existing job below without replacing its saved snapshot.
-    let job_id = Uuid::now_v7();
-    let routing_selection_seed = job_id;
-    let applied = apply_traffic_policy(
-        &state,
-        &key,
-        TrafficPolicyProtocols::same("generation"),
-        json!({"model": body.model, "input": body.input}),
-    )
-    .await?;
+    let client_key = headers
+        .get("idempotency-key")
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| AppError::BadRequest("Idempotency-Key must be valid ASCII".into()))
+        })
+        .transpose()?;
+    let replay = match client_key {
+        Some(client_key) => {
+            state
+                .db
+                .generation_job_by_idempotency(key.key_id, client_key)
+                .await?
+        }
+        None => None,
+    };
+    let request = json!({"model": body.model, "input": body.input});
+    let applied = if replay.is_some() {
+        apply_traffic_plugin_for_existing_idempotency(&state, &key, "generation", request).await?
+    } else {
+        apply_traffic_policy(
+            &state,
+            &key,
+            TrafficPolicyProtocols::same("generation"),
+            request,
+        )
+        .await?
+    };
     let mut body: CreateGenerationRequest =
         serde_json::from_value(applied.request_json).map_err(|_| {
             AppError::BadRequest("plugin-rewritten generation request is invalid".into())
@@ -44,12 +62,29 @@ pub(in crate::api) async fn create_generation_for_modality(
             "generation input must be a JSON object".into(),
         ));
     }
+    if let Some(replay) = replay {
+        // Only Seedance rewrites input. The HTTP JSON video profiles validate
+        // without rewriting, so a replay needs no live account configuration.
+        if replay.driver() == "volcengine-seedance" {
+            crate::generation::GenerationProtocolAdapter::SeedanceV3
+                .normalize_input(&mut body.input)?;
+        }
+        let hash = crate::generation::generation_request_hash(&body.model, &body.input);
+        let job = replay.checked_job(&hash)?;
+        if requested_modality == Some("image") && job.driver != "comfyui" {
+            return Err(AppError::upstream(
+                "generation_route_for_does_not_support_generation",
+            ));
+        }
+        return Ok((StatusCode::OK, Json(job)).into_response());
+    }
+    let job_id = Uuid::now_v7();
     let route = crate::generation::group_routing::prepare_route(
         &mut state,
         &key,
         &body.model,
         applied.upstream_account_hint,
-        routing_selection_seed,
+        job_id,
         job_id,
     )
     .await?;
@@ -70,29 +105,10 @@ pub(in crate::api) async fn create_generation_for_modality(
     // submit. This prevents alternate `duration`/`--dur` spellings from
     // reserving one amount while asking a permissive provider for another.
     let request_hash = crate::generation::generation_request_hash(&body.model, &body.input);
-    let idempotency = headers
-        .get("idempotency-key")
-        .map(|value| {
-            let value = value
-                .to_str()
-                .map_err(|_| AppError::BadRequest("Idempotency-Key must be valid ASCII".into()))?;
-            Ok::<_, AppError>(GenerationJobIdempotency {
-                key: value.to_owned(),
-                request_hash: request_hash.clone(),
-            })
-        })
-        .transpose()?;
-    if let Some(existing) = match idempotency.as_ref() {
-        Some(idempotency) => {
-            state
-                .db
-                .generation_job_by_idempotency(key.key_id, idempotency)
-                .await?
-        }
-        None => None,
-    } {
-        return Ok((StatusCode::OK, Json(existing)).into_response());
-    }
+    let idempotency = client_key.map(|key| GenerationJobIdempotency {
+        key: key.to_owned(),
+        request_hash: request_hash.clone(),
+    });
     let generation_price = state
         .db
         .generation_price(&body.model, &key.currency)

@@ -527,6 +527,276 @@ async fn generation_endpoints_enforce_route_modality_and_operator_cancel_scope()
     assert_eq!(cancelled["status"], "cancelled");
 }
 
+#[tokio::test]
+async fn generation_cancel_endpoints_leave_submitted_video_pollable() {
+    let fixture = generation_api_fixture(
+        "poll-only",
+        "http-json",
+        "job",
+        KeyPolicy {
+            allowed_models: vec!["generation-api-model-poll-only".to_owned()],
+            ..KeyPolicy::default()
+        },
+        Decimal::TEN,
+    )
+    .await;
+    let server = MockServer::start().await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query("UPDATE upstream_accounts SET config_json = $1 WHERE driver = 'http-json'")
+        .bind(json!({"base_url":server.uri(),"video_api":"siliconflow-v1","video_models":["workflow-v1"]}).to_string())
+        .execute(&pool).await.unwrap();
+    Mock::given(method("POST"))
+        .and(path("/video/submit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"requestId":"video-job"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/video/status"))
+        .and(wiremock::matchers::body_json(
+            json!({"requestId":"video-job"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"status":"InProgress"})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let created = post_generation(
+        &fixture,
+        None,
+        json!({"parameters":{"prompt":"cat","image_size":"960x960"}}),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let state = &fixture.state;
+    assert!(
+        crate::generation::process_one(state, "submit")
+            .await
+            .unwrap()
+    );
+    let job = state
+        .db
+        .list_generation_jobs(fixture.key_id, 1)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(job.status, "running");
+    let id = job.job_id;
+    let balance = generation_fixture_balance(&fixture).await;
+    for (role, uri, token) in [
+        (
+            RuntimeRole::Gateway,
+            format!("/self/v1/generations/{id}"),
+            fixture.key.as_str(),
+        ),
+        (
+            RuntimeRole::Control,
+            format!(
+                "/internal/v1/generations/{id}?tenant_external_id={}",
+                fixture.tenant
+            ),
+            "test-service-token",
+        ),
+    ] {
+        let response = router_for_role(state.clone(), role)
+            .oneshot(
+                Request::delete(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .db
+                .generation_job(fixture.key_id, id)
+                .await
+                .unwrap()
+                .status,
+            "running"
+        );
+    }
+    // A previously requested cancellation must also recover without another POST to submit.
+    sqlx::query(
+        "UPDATE generation_jobs SET status = 'cancelling', next_attempt_at = 0 WHERE id = $1",
+    )
+    .bind(id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(crate::generation::process_one(state, "poll").await.unwrap());
+    let current = state.db.generation_job(fixture.key_id, id).await.unwrap();
+    assert_eq!(current.status, "running");
+    assert_eq!(current.upstream_job_id.as_deref(), Some("video-job"));
+    assert_eq!(generation_fixture_balance(&fixture).await, balance);
+    server.verify().await;
+}
+
+async fn pending_seedance_cancel(
+    server: &MockServer,
+) -> (GenerationApiFixture, Uuid, sqlx::AnyPool) {
+    let fixture = generation_api_fixture(
+        "cancel-race",
+        "volcengine-seedance",
+        "second",
+        KeyPolicy {
+            allowed_models: vec!["generation-api-model-cancel-race".to_owned()],
+            ..KeyPolicy::default()
+        },
+        Decimal::TEN,
+    )
+    .await;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "UPDATE upstream_accounts SET config_json = $1 WHERE driver = 'volcengine-seedance'",
+    )
+    .bind(json!({"base_url":server.uri()}).to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let created = post_generation(&fixture, None, json!({"duration": 5})).await;
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let db = &fixture.state.db;
+    let id = db
+        .claim_generation_job("submit")
+        .await
+        .unwrap()
+        .unwrap()
+        .job_id;
+    let nonce = Uuid::now_v7();
+    db.mark_generation_submitting(id, "submit", nonce)
+        .await
+        .unwrap();
+    db.mark_generation_submitted(id, "submit", nonce, "finished")
+        .await
+        .unwrap();
+    db.cancel_generation_job(fixture.key_id, id).await.unwrap();
+    (fixture, id, pool)
+}
+
+#[tokio::test]
+async fn generation_cancel_is_dispatched_once_across_pending_polls_and_worker_loss() {
+    for (interrupted, expired) in [(false, false), (true, false), (false, true)] {
+        let server = MockServer::start().await;
+        let (fixture, id, pool) = pending_seedance_cancel(&server).await;
+        let state = &fixture.state;
+        let task = "/api/v3/contents/generations/tasks/finished";
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        Mock::given(method("DELETE"))
+            .and(path(task))
+            .respond_with(move |_: &wiremock::Request| {
+                if interrupted {
+                    // The provider has observed the DELETE, but the worker
+                    // disappears before it can record a response.
+                    stop.send_replace(true);
+                    return ResponseTemplate::new(202).set_delay(Duration::from_secs(5));
+                }
+                ResponseTemplate::new(if expired { 503 } else { 202 })
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pending = std::sync::atomic::AtomicBool::new(!interrupted);
+        Mock::given(method("GET"))
+            .and(path(task))
+            .respond_with(move |_: &wiremock::Request| {
+                let status = if pending.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    "running"
+                } else {
+                    "cancelled"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({"status": status}))
+            })
+            .expect(if interrupted || expired { 1 } else { 2 })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let completed = crate::generation::process_one_until_shutdown(state, "first", shutdown)
+            .await
+            .unwrap();
+        assert_eq!(completed, !interrupted);
+        let current = state.db.generation_job(fixture.key_id, id).await.unwrap();
+        assert_eq!(current.status, "cancelling");
+        assert_eq!(current.upstream_job_id.as_deref(), Some("finished"));
+        let pending = state
+            .db
+            .cancel_generation_job(fixture.key_id, id)
+            .await
+            .unwrap();
+        assert_eq!(pending.status, "cancelling");
+        assert_eq!(generation_fixture_balance(&fixture).await, "8.75");
+        let ready = sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0, next_attempt_at = 0, created_at = $2 WHERE id = $1 AND submission_nonce IS NOT NULL")
+            .bind(id.to_string())
+            .bind(if expired { 0 } else { current.created_at })
+            .execute(&pool).await.unwrap();
+        assert_eq!(ready.rows_affected(), 1);
+        assert!(
+            crate::generation::process_one(state, "takeover")
+                .await
+                .unwrap()
+        );
+        let result = state.db.generation_job(fixture.key_id, id).await.unwrap();
+        if expired {
+            assert_eq!(result.status, "failed");
+            assert_eq!(result.error_code.as_deref(), Some("generation_timeout"));
+        } else {
+            assert_eq!(result.status, "cancelled");
+            assert_eq!(result.error_code.as_deref(), Some("cancelled_by_user"));
+        }
+        assert_eq!(generation_fixture_balance(&fixture).await, "10");
+        server.verify().await;
+    }
+}
+
+#[tokio::test]
+async fn generation_unconfirmed_cancel_settles_the_actual_provider_result() {
+    let server = MockServer::start().await;
+    let (fixture, id, _pool) = pending_seedance_cancel(&server).await;
+    let task = "/api/v3/contents/generations/tasks/finished";
+    Mock::given(method("DELETE"))
+        .and(path(task))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(task))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status":"succeeded","duration":3,
+            "content":{"video_url":format!("{}/result.mp4",server.uri())}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/result.mp4"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 0-0/8")
+                .set_body_bytes(b"v"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let state = &fixture.state;
+    assert!(
+        crate::generation::process_one(state, "cancel")
+            .await
+            .unwrap()
+    );
+    let result = state.db.generation_job(fixture.key_id, id).await.unwrap();
+    assert_eq!(result.status, "succeeded");
+    assert_eq!(result.billed_units, Some(3));
+    assert_eq!(generation_fixture_balance(&fixture).await, "9.25");
+    server.verify().await;
+}
+
 async fn generation_fixture_balance(fixture: &GenerationApiFixture) -> String {
     let authenticated = fixture
         .state
@@ -796,8 +1066,8 @@ async fn upstream_rate_limit_status_is_preserved_but_its_body_is_sanitized() {
 async fn generation_archive_is_written_only_by_the_admitted_idempotency_owner() {
     let fixture = generation_api_fixture(
         "archive-owner",
-        "comfyui",
-        "job",
+        "volcengine-seedance",
+        "second",
         KeyPolicy {
             allowed_models: vec!["generation-api-model-archive-owner".to_owned()],
             max_concurrency: Some(1),
@@ -809,37 +1079,51 @@ async fn generation_archive_is_written_only_by_the_admitted_idempotency_owner() 
     let first = post_generation(
         &fixture,
         Some("archive-owner-key"),
-        json!({"parameters": {"prompt": "cat"}}),
+        json!({"content": [{"type": "text", "text": "cat --dur 7"}]}),
     )
     .await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let first = axum::body::to_bytes(first.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert_eq!(file_count(&fixture.archive_path), 1);
+    let balance = generation_fixture_balance(&fixture).await;
+    let input = json!({"duration": 7, "content": [{"type": "text", "text": "cat"}]});
+    let concurrency_rejected =
+        post_generation(&fixture, Some("archive-concurrency-key"), input.clone()).await;
+    assert_eq!(concurrency_rejected.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    let replay = post_generation(
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query("UPDATE model_routes SET enabled = 0, archived_at = 1 WHERE public_model = $1")
+        .bind(&fixture.model)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new_request = post_generation(&fixture, Some("new-key"), input.clone()).await;
+    assert_eq!(new_request.status(), StatusCode::FORBIDDEN);
+    let replay = post_generation_path(
         &fixture,
+        "/v1/videos/generations",
         Some("archive-owner-key"),
-        json!({"parameters": {"prompt": "cat"}}),
+        input,
     )
     .await;
     assert_eq!(replay.status(), StatusCode::OK);
-    assert_eq!(file_count(&fixture.archive_path), 1);
+    assert_eq!(
+        axum::body::to_bytes(replay.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+        first
+    );
 
     let mismatch = post_generation(
         &fixture,
         Some("archive-owner-key"),
-        json!({"parameters": {"prompt": "dog"}}),
+        json!({"duration": 7, "content": [{"type": "text", "text": "dog"}]}),
     )
     .await;
     assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(file_count(&fixture.archive_path), 1);
-
-    let concurrency_rejected = post_generation(
-        &fixture,
-        Some("archive-concurrency-key"),
-        json!({"parameters": {"prompt": "owl"}}),
-    )
-    .await;
-    assert_eq!(concurrency_rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(generation_fixture_balance(&fixture).await, balance);
     assert_eq!(file_count(&fixture.archive_path), 1);
     assert_eq!(
         fixture
@@ -1108,38 +1392,6 @@ fn upstream_image_idempotency_is_secret_and_scoped_to_stable_identity() {
 }
 
 #[tokio::test]
-async fn queued_image_permit_wait_heartbeats_and_stops_when_claim_is_lost() {
-    let semaphore = tokio::sync::Semaphore::new(0);
-    let heartbeats = std::sync::atomic::AtomicUsize::new(0);
-    let (permit, ()) = tokio::join!(
-        acquire_image_permit_with_heartbeat(&semaphore, Duration::from_millis(5), || {
-            heartbeats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            std::future::ready(Ok(true))
-        },),
-        async {
-            tokio::time::sleep(Duration::from_millis(24)).await;
-            semaphore.add_permits(1);
-        }
-    );
-    assert!(permit.expect("heartbeat wait succeeds").is_some());
-    assert!(
-        heartbeats.load(std::sync::atomic::Ordering::SeqCst) >= 3,
-        "a queued request must renew repeatedly before a permit is released"
-    );
-
-    let lost = tokio::sync::Semaphore::new(0);
-    let result = acquire_image_permit_with_heartbeat(&lost, Duration::from_millis(1), || {
-        std::future::ready(Ok(false))
-    })
-    .await
-    .expect("lost claim is a controlled outcome");
-    assert!(
-        result.is_none(),
-        "a lost owner must never reach the upstream"
-    );
-}
-
-#[tokio::test]
 async fn image_response_limit_accepts_exactly_16_mib_and_rejects_one_more_byte() {
     let server = MockServer::start().await;
     Mock::given(path("/exact"))
@@ -1173,58 +1425,6 @@ async fn image_response_limit_accepts_exactly_16_mib_and_rejects_one_more_byte()
 }
 
 #[test]
-fn responses_tool_requires_exactly_one_valid_base64_image() {
-    assert!(has_one_valid_bounded_image(&[STANDARD.encode(b"png")]));
-    assert!(!has_one_valid_bounded_image(&[] as &[&str]));
-    assert!(!has_one_valid_bounded_image(&[String::new()]));
-    assert!(!has_one_valid_bounded_image(&[
-        STANDARD.encode(b"one"),
-        STANDARD.encode(b"two"),
-    ]));
-    assert!(!has_one_valid_bounded_image(&["not-base64".to_owned()]));
-}
-
-#[test]
-fn responses_tool_moves_one_nested_image_and_rejects_duplicates() {
-    let encoded = STANDARD.encode(b"nested image");
-    let nested = json!({
-        "output": [{
-            "content": [{
-                "type": "container",
-                "items": [{
-                    "type": "image_generation_call",
-                    "result": encoded
-                }]
-            }]
-        }],
-        "usage": {
-            "total_tokens": 9,
-            "provider_secret": "must-not-leak"
-        }
-    });
-    let (extracted, usage) =
-        extract_responses_tool_image(nested).expect("one nested image is accepted");
-    assert_eq!(extracted, STANDARD.encode(b"nested image"));
-    assert_eq!(usage, Some(json!({"total_tokens": 9})));
-
-    let duplicate = json!({
-        "output": [
-            {"type": "image_generation_call", "result": STANDARD.encode(b"one")},
-            {"nested": {"type": "image_generation_call", "result": STANDARD.encode(b"two")}}
-        ]
-    });
-    assert!(extract_responses_tool_image(duplicate).is_err());
-    assert!(extract_responses_tool_image(json!({"output": []})).is_err());
-    assert!(
-        extract_responses_tool_image(json!({
-            "type": "image_generation_call",
-            "result": "invalid padding==="
-        }))
-        .is_err()
-    );
-}
-
-#[test]
 fn standard_base64_validation_rejects_invalid_padding_and_decoded_bounds() {
     assert!(is_valid_bounded_base64("YWJj", 3));
     assert!(!is_valid_bounded_base64("YWJj", 2));
@@ -1234,119 +1434,6 @@ fn standard_base64_validation_rejects_invalid_padding_and_decoded_bounds() {
     assert!(!is_valid_bounded_base64("YW=J", 3));
     assert!(!is_valid_bounded_base64("YQ=A", 3));
     assert!(!is_valid_bounded_base64("YWJj====", 6));
-}
-
-#[test]
-fn standard_image_results_match_requested_count_and_contain_real_data() {
-    assert!(
-        openai_image_urls(
-            &json!({"data": [{"b64_json": STANDARD.encode(b"png") }]}),
-            1
-        )
-        .is_ok()
-    );
-    assert!(
-        openai_image_urls(
-            &json!({"data": [{"url": "https://example.test/image.png"}]}),
-            1
-        )
-        .is_ok()
-    );
-    assert!(
-        openai_image_urls(
-            &json!({"data": [{"b64_json": STANDARD.encode(b"png") }]}),
-            2
-        )
-        .is_err()
-    );
-    assert!(openai_image_urls(&json!({"data": [{"b64_json": ""}]}), 1).is_err());
-    assert!(openai_image_urls(&json!({"data": [{"b64_json": "not-base64"}]}), 1).is_err());
-    assert!(openai_image_urls(&json!({"data": [{"url": ""}]}), 1).is_err());
-}
-
-#[test]
-fn image_success_response_is_a_whitelist_and_never_replays_provider_secrets() {
-    let request_id = Uuid::now_v7();
-    let asset_id = Uuid::now_v7();
-    let asset = crate::model::ArchivedGenerationAsset {
-        asset_id,
-        index: 0,
-        object_locator: format!("staging/synchronous/{request_id}/asset-0"),
-        mime_type: "image/png".to_owned(),
-        size_bytes: 3,
-        filename: "asset-0.png".to_owned(),
-    };
-    let upstream = json!({
-        "id": "provider-secret-response-id",
-        "debug_url": "https://provider.invalid/debug?token=must-not-leak",
-        "created": 42,
-        "data": [{
-            "url": "https://provider.invalid/download/SECRET_TOKEN.png?sig=must-not-leak",
-            "revised_prompt": "safe prompt",
-            "provider_trace": "must-not-leak"
-        }],
-        "usage": {
-            "total_tokens": 7,
-            "provider_debug": "must-not-leak",
-            "input_tokens_details": {"image_tokens": 3, "secret": "must-not-leak"}
-        }
-    });
-
-    let sanitized = sanitize_openai_image_response(upstream, request_id, &[asset])
-        .expect("valid provider response");
-    assert_eq!(sanitized["created"], 42);
-    assert_eq!(
-        sanitized["data"][0]["url"],
-        format!("/self/v1/requests/{request_id}/assets/{asset_id}")
-    );
-    assert_eq!(
-        sanitized["data"][0]["archived_asset"]["filename"],
-        "asset-0.png"
-    );
-    assert_eq!(sanitized["usage"]["total_tokens"], 7);
-    assert_eq!(
-        sanitized["usage"]["input_tokens_details"]["image_tokens"],
-        3
-    );
-    let rendered = sanitized.to_string();
-    assert!(!rendered.contains("must-not-leak"));
-    assert!(!rendered.contains("SECRET_TOKEN"));
-    assert!(!rendered.contains("provider-secret-response-id"));
-    assert!(!rendered.contains("provider_trace"));
-    assert!(!rendered.contains("provider_debug"));
-}
-
-#[test]
-fn base64_image_sanitization_preserves_the_response_contract() {
-    let request_id = Uuid::now_v7();
-    let encoded = STANDARD.encode(b"image bytes");
-    let upstream = json!({
-        "id": "provider-secret-response-id",
-        "created": 42,
-        "data": [{
-            "b64_json": encoded,
-            "revised_prompt": "safe prompt",
-            "provider_trace": "must-not-leak"
-        }],
-        "usage": {
-            "output_tokens": 11,
-            "provider_debug": "must-not-leak"
-        }
-    });
-
-    let sanitized = sanitize_openai_image_response(upstream, request_id, &[])
-        .expect("valid base64 provider response");
-    assert_eq!(
-        sanitized,
-        json!({
-            "created": 42,
-            "data": [{
-                "b64_json": STANDARD.encode(b"image bytes"),
-                "revised_prompt": "safe prompt"
-            }],
-            "usage": {"output_tokens": 11}
-        })
-    );
 }
 
 #[tokio::test]

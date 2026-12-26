@@ -3106,18 +3106,21 @@ async fn terminal_upstream_attribution_uses_only_dispatched_candidates() {
     let selected_route = Uuid::now_v7();
     let no_dispatch_request = Uuid::now_v7();
     let no_dispatch_reservation = database
-        .start_proxy_request(StartProxyRequest {
-            request_id: no_dispatch_request,
-            key: &key,
-            price: &price,
-            input_token_ceiling: 10,
-            output_token_ceiling: 10,
-            protocol: "openai",
-            model: "proxy-attribution",
-            request_object: "gap://proxy-attribution/no-dispatch-request",
-            upstream_account_id: Some(selected_account),
-            model_route_id: Some(selected_route),
-        })
+        .start_proxy_forwarding_request(
+            StartProxyRequest {
+                request_id: no_dispatch_request,
+                key: &key,
+                price: &price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 10,
+                protocol: "openai",
+                model: "proxy-attribution",
+                request_object: "gap://proxy-attribution/no-dispatch-request",
+                upstream_account_id: Some(selected_account),
+                model_route_id: Some(selected_route),
+            },
+            Some("selected-model"),
+        )
         .await
         .unwrap();
     database
@@ -3148,7 +3151,7 @@ async fn terminal_upstream_attribution_uses_only_dispatched_candidates() {
         .await
         .unwrap();
     let no_dispatch = sqlx::query(
-        "SELECT upstream_account_id, model_route_id FROM request_records WHERE id = $1",
+        "SELECT upstream_account_id, model_route_id, upstream_model FROM request_records WHERE id = $1",
     )
     .bind(no_dispatch_request.to_string())
     .fetch_one(&database.pool)
@@ -3159,23 +3162,27 @@ async fn terminal_upstream_attribution_uses_only_dispatched_candidates() {
         None
     );
     assert_eq!(no_dispatch.get::<Option<String>, _>("model_route_id"), None);
+    assert_eq!(no_dispatch.get::<Option<String>, _>("upstream_model"), None);
 
     let dispatched_account = Uuid::now_v7();
     let dispatched_route = Uuid::now_v7();
     let failover_request = Uuid::now_v7();
     let failover_reservation = database
-        .start_proxy_request(StartProxyRequest {
-            request_id: failover_request,
-            key: &key,
-            price: &price,
-            input_token_ceiling: 10,
-            output_token_ceiling: 10,
-            protocol: "openai",
-            model: "proxy-attribution",
-            request_object: "gap://proxy-attribution/failover-request",
-            upstream_account_id: Some(selected_account),
-            model_route_id: Some(selected_route),
-        })
+        .start_proxy_forwarding_request(
+            StartProxyRequest {
+                request_id: failover_request,
+                key: &key,
+                price: &price,
+                input_token_ceiling: 10,
+                output_token_ceiling: 10,
+                protocol: "openai",
+                model: "proxy-attribution",
+                request_object: "gap://proxy-attribution/failover-request",
+                upstream_account_id: Some(selected_account),
+                model_route_id: Some(selected_route),
+            },
+            Some("standby-model"),
+        )
         .await
         .unwrap();
     database
@@ -3204,12 +3211,13 @@ async fn terminal_upstream_attribution_uses_only_dispatched_candidates() {
             ProxyRequestUpstreamAttribution::LastDispatched(Some((
                 dispatched_account,
                 dispatched_route,
+                "dispatched-model".into(),
             ))),
         )
         .await
         .unwrap();
     let failover = sqlx::query(
-        "SELECT upstream_account_id, model_route_id FROM request_records WHERE id = $1",
+        "SELECT upstream_account_id, model_route_id, upstream_model FROM request_records WHERE id = $1",
     )
     .bind(failover_request.to_string())
     .fetch_one(&database.pool)
@@ -3222,5 +3230,9 @@ async fn terminal_upstream_attribution_uses_only_dispatched_candidates() {
     assert_eq!(
         failover.get::<Option<String>, _>("model_route_id"),
         Some(dispatched_route.to_string())
+    );
+    assert_eq!(
+        failover.get::<String, _>("upstream_model"),
+        "dispatched-model"
     );
 }

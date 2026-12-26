@@ -230,22 +230,7 @@ pub async fn process_one(state: &AppState, worker_id: &str) -> Result<bool, AppE
         }
         let next_failure = job.failure_count.saturating_add(1);
         tracing::warn!(job_id = %job.job_id, attempt = job.attempt_count, failure = next_failure, %error, "generation job attempt failed");
-        if job.status == "cancelling" {
-            // Never refund an upstream-submitted task merely because its
-            // cancellation endpoint is unavailable. Keep the fenced job and
-            // reservation retryable until the provider confirms cancellation.
-            let exponent = u32::try_from(next_failure).unwrap_or(6);
-            let delay = 1_000_i64.saturating_mul(2_i64.saturating_pow(exponent));
-            state
-                .db
-                .reschedule_generation_job(
-                    job.job_id,
-                    worker_id,
-                    delay.min(60_000),
-                    Some("upstream_cancel_retry"),
-                )
-                .await?;
-        } else if next_failure >= MAX_FAILURES {
+        if next_failure >= MAX_FAILURES {
             terminal_failure(state, worker_id, &job, "retry_exhausted").await?;
         } else {
             let exponent = u32::try_from(next_failure).unwrap_or(6);
@@ -384,21 +369,16 @@ async fn process_claimed(
     worker_id: &str,
     job: &GenerationJobWork,
 ) -> Result<(), AppError> {
-    let restored = group_routing::restore(state, job).await?;
-    let state = &restored;
     // Manual proof of a previously unknown delivery starts one bounded polling
-    // window. Preserve admission time and every ordinary job's timeout policy.
+    // window. Requesting cancellation never extends the original deadline.
     let deadline = job
         .reconciliation_deadline_at
         .unwrap_or_else(|| job.created_at.saturating_add(MAX_JOB_AGE_MILLIS));
-    if job.status != "cancelling" && unix_millis() > deadline {
+    if unix_millis() > deadline {
         return terminal_failure(state, worker_id, job, "generation_timeout").await;
     }
-    if job.status == "submitting"
-        && !generation_driver_capabilities(state, &job.driver).provable_submit_idempotency
-    {
-        return terminal_failure(state, worker_id, job, "submission_outcome_unknown").await;
-    }
+    let restored = group_routing::restore(state, job).await?;
+    let state = &restored;
     if let Some(staged) = job.staged_assets.as_ref() {
         if !generation_staged_manifest_is_well_formed(job, staged) {
             return terminal_failure(state, worker_id, job, "generation_staging_lost").await;
@@ -419,16 +399,37 @@ async fn process_claimed(
         .load_generation_upstream_snapshot(job, state.config.key_pepper.as_bytes())
         .await?
         .ok_or_else(|| AppError::upstream("generation_upstream_snapshot_is_unavailable"))?;
-    if job.status == "cancelling" {
-        let upstream_job_id = job
-            .upstream_job_id
-            .as_deref()
-            .ok_or(AppError::internal("generation_process_claimed_1"))?;
-        return cancel_upstream_generation(state, worker_id, job, &route, upstream_job_id).await;
+    if job.status == "queued" {
+        return submit(state, worker_id, job, &route).await;
     }
-    match job.upstream_job_id.as_deref() {
-        None => submit(state, worker_id, job, &route).await,
-        Some(upstream_job_id) => poll(state, worker_id, job, &route, upstream_job_id).await,
+    let upstream_job_id = job
+        .upstream_job_id
+        .as_deref()
+        .ok_or(AppError::internal("generation_missing_upstream_job_id"))?;
+    if job.status == "cancelling"
+        && job.submission_nonce.is_none()
+        && let Some(protocol) = CancellationProtocol::for_driver(&job.driver)
+        && cancel_upstream_generation(state, worker_id, job, &route, upstream_job_id, protocol)
+            .await?
+    {
+        return terminal_cancelled(state, worker_id, job, protocol).await;
+    }
+    poll(state, worker_id, job, &route, upstream_job_id).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CancellationProtocol {
+    Seedance,
+    ComfyUi,
+}
+
+impl CancellationProtocol {
+    pub(crate) fn for_driver(driver: &str) -> Option<Self> {
+        match driver {
+            "volcengine-seedance" => Some(Self::Seedance),
+            "comfyui" => Some(Self::ComfyUi),
+            _ => None,
+        }
     }
 }
 
@@ -438,12 +439,12 @@ async fn cancel_upstream_generation(
     job: &GenerationJobWork,
     route: &ResolvedUpstream,
     upstream_job_id: &str,
-) -> Result<(), AppError> {
+    protocol: CancellationProtocol,
+) -> Result<bool, AppError> {
     let upstream_job_id = validated_upstream_job_id(upstream_job_id)?;
-    let outbound_http = route_http(state, route, &route.base_url).await?;
-    let adapter = GenerationProtocolAdapter::for_route(route)?;
-    let (request, requires_delete_proof) = match adapter {
-        GenerationProtocolAdapter::SeedanceV3 => {
+    let outbound_http = mutation_http(state, route, &route.base_url).await?;
+    let (request, requires_delete_proof) = match protocol {
+        CancellationProtocol::Seedance => {
             let url = generation_url(
                 &route.base_url,
                 &[
@@ -457,7 +458,7 @@ async fn cancel_upstream_generation(
             )?;
             (outbound_http.delete(url), false)
         }
-        GenerationProtocolAdapter::ComfyUi => {
+        CancellationProtocol::ComfyUi => {
             let prefix = comfy_prefix(route)?;
             if prefix == "/api" {
                 let url =
@@ -475,23 +476,42 @@ async fn cancel_upstream_generation(
                 )
             }
         }
-        GenerationProtocolAdapter::SiliconFlowVideoV1
-        | GenerationProtocolAdapter::WasuWanV1
-        | GenerationProtocolAdapter::TkmarketSeedanceV1 => {
-            return Err(AppError::upstream("unsupported_generation_driver"));
-        }
     };
+    let request = route
+        .credential
+        .apply(request, unix_millis())?
+        .build()
+        .map_err(|error| sanitized_http_error(&error, "generation cancellation preparation"))?;
+    // From here on, a takeover can only query the original task.
+    state
+        .db
+        .mark_generation_cancel_dispatched(job.job_id, worker_id)
+        .await?;
     let _upstream_activity = state
         .metrics
         .active_upstream(&route.driver, "generation_cancel");
     let upstream_started = std::time::Instant::now();
-    let response_result = route.credential.apply(request, unix_millis())?.send().await;
+    let response_result = outbound_http.execute(request).await;
     state.metrics.observe_upstream(
         &route.driver,
         "generation_cancel",
         response_result.as_ref().ok().map(reqwest::Response::status),
         upstream_started.elapsed(),
     );
+    match confirm_cancellation(response_result, requires_delete_proof, upstream_job_id).await {
+        Ok(()) => Ok(true),
+        Err(error) => {
+            tracing::warn!(job_id = %job.job_id, %error, "generation cancellation unconfirmed; polling provider");
+            Ok(false)
+        }
+    }
+}
+
+async fn confirm_cancellation(
+    response_result: Result<Response, reqwest::Error>,
+    requires_delete_proof: bool,
+    upstream_job_id: &str,
+) -> Result<(), AppError> {
     let response = response_result
         .map_err(|error| sanitized_http_error(&error, "generation cancellation request"))?;
     let status = response.status();
@@ -502,6 +522,10 @@ async fn cancel_upstream_generation(
             status.as_u16(),
         ));
     }
+    if status == reqwest::StatusCode::ACCEPTED {
+        drain_bounded_control_response(response).await?;
+        return Err(AppError::upstream("generation_cancel_unconfirmed"));
+    }
     if requires_delete_proof {
         let body = bounded_json(response).await?;
         if !comfyui_delete_confirmed(&body, upstream_job_id) {
@@ -510,11 +534,7 @@ async fn cancel_upstream_generation(
     } else {
         drain_bounded_control_response(response).await?;
     }
-    // Only an explicit success proves cancellation. Treating a first 404 as
-    // success could refund a task that actually completed and was later
-    // purged by the provider, so absence remains retryable and keeps credit
-    // reserved for operator reconciliation.
-    terminal_cancelled(state, worker_id, job).await
+    Ok(())
 }
 
 fn comfyui_delete_confirmed(body: &Value, upstream_job_id: &str) -> bool {
@@ -554,9 +574,6 @@ async fn submit(
     route: &ResolvedUpstream,
 ) -> Result<(), AppError> {
     let mut attempt = attempt::Attempt::new(state, worker_id, job, route);
-    // Admission precedes even the durable submitting transition: an unsent
-    // cooldown rejection must remain safely queued, never delivery-unknown.
-    attempt.admit()?;
     let result = submit_attempt(state, worker_id, job, route, &mut attempt).await;
     attempt.finish(result).await
 }
@@ -568,29 +585,6 @@ async fn submit_attempt(
     route: &ResolvedUpstream,
     attempt: &mut attempt::Attempt<'_>,
 ) -> Result<(), AppError> {
-    let capabilities = generation_driver_capabilities(state, &route.driver);
-    let submission_nonce = if job.status == "submitting" {
-        if !capabilities.provable_submit_idempotency {
-            return terminal_failure(state, worker_id, job, "submission_outcome_unknown").await;
-        }
-        job.submission_nonce
-            .ok_or(AppError::internal("generation_submit_attempt_1"))?
-    } else {
-        let nonce = uuid::Uuid::now_v7();
-        state
-            .db
-            .mark_generation_submitting(job.job_id, worker_id, nonce)
-            .await?;
-        nonce
-    };
-    if job.status == "submitting"
-        && matches!(
-            GenerationProtocolAdapter::for_route(route)?,
-            GenerationProtocolAdapter::WasuWanV1 | GenerationProtocolAdapter::TkmarketSeedanceV1
-        )
-    {
-        return Err(AppError::upstream("wasu_wan_resubmit_rejected"));
-    }
     let archived = state
         .archive
         .get_bounded(&job.request_object, MAX_CONTROL_BODY)
@@ -680,21 +674,7 @@ async fn submit_attempt(
     } else {
         format!("{}{}", route.base_url, path)
     };
-    let outbound_http = if matches!(
-        adapter,
-        GenerationProtocolAdapter::WasuWanV1 | GenerationProtocolAdapter::TkmarketSeedanceV1
-    ) {
-        wasu_wan::submit_http(
-            &state.http,
-            &submit_url,
-            &route.config,
-            route.credential.proxy(),
-            state.config.allow_oauth_loopback,
-        )
-        .await?
-    } else {
-        route_http(state, route, &submit_url).await?
-    };
+    let outbound_http = mutation_http(state, route, &submit_url).await?;
     let mut request = outbound_http
         .post(submit_url)
         .header("idempotency-key", job.job_id.to_string())
@@ -702,20 +682,24 @@ async fn submit_attempt(
     if adapter == GenerationProtocolAdapter::WasuWanV1 {
         request = request.header("X-DashScope-Async", "enable");
     }
-    let request = route.credential.apply(request, unix_millis())?;
-    // Commit before send, including before its first poll, for both supervised
-    // and single-attempt workers. Only a durable provider ACK or an explicit
-    // provider rejection may clear this guard; transport/response/ACK errors
-    // and cancellation retain it for evidence-bearing reconciliation.
+    // RequestBuilder can defer URL, header and serialization errors until
+    // build. Nothing before the dispatch fence can have reached the provider.
+    let request = route
+        .credential
+        .apply(request, unix_millis())?
+        .build()
+        .map_err(|error| sanitized_http_error(&error, "generation submit preparation"))?;
+    attempt.admit()?;
+    let submission_nonce = uuid::Uuid::now_v7();
     state
         .db
-        .arm_generation_shutdown_quarantine(job.job_id, worker_id, submission_nonce)
+        .mark_generation_submitting(job.job_id, worker_id, submission_nonce)
         .await?;
     let _upstream_activity = state
         .metrics
         .active_upstream(&route.driver, "generation_submit");
     let upstream_started = std::time::Instant::now();
-    let response_result = request.send().await;
+    let response_result = outbound_http.execute(request).await;
     state.metrics.observe_upstream(
         &route.driver,
         "generation_submit",
@@ -758,25 +742,6 @@ async fn submit_attempt(
         .db
         .mark_generation_submitted(job.job_id, worker_id, submission_nonce, upstream_job_id)
         .await
-}
-
-#[derive(Clone, Copy, Debug)]
-struct GenerationDriverCapabilities {
-    provable_submit_idempotency: bool,
-}
-
-fn generation_driver_capabilities(state: &AppState, driver: &str) -> GenerationDriverCapabilities {
-    // Provider types, including plugin contributions, must explicitly declare
-    // generation guarantees. Unknown versions and omitted capabilities fail closed.
-    let provable_submit_idempotency = state
-        .providers
-        .get(driver)
-        .and_then(|provider| provider.generation_adapter.as_ref())
-        .filter(|adapter| adapter.api_version == "generation-adapter-v1")
-        .is_some_and(|adapter| adapter.provable_submit_idempotency);
-    GenerationDriverCapabilities {
-        provable_submit_idempotency,
-    }
 }
 
 fn provider_asset_reads_repeatable(state: &AppState, route: &ResolvedUpstream) -> bool {
@@ -1017,7 +982,11 @@ async fn poll_seedance(
                 .reschedule_generation_job(job.job_id, worker_id, 2_000, None)
                 .await
         }
-        Some("failed" | "cancelled") => {
+        Some("cancelled") => {
+            attempt.valid = true;
+            terminal_cancelled(state, worker_id, job, CancellationProtocol::Seedance).await
+        }
+        Some("failed") => {
             attempt.valid = true;
             terminal_failure(state, worker_id, job, "seedance_generation_failed").await
         }
@@ -1095,7 +1064,12 @@ async fn poll_comfy(
                     .reschedule_generation_job(job.job_id, worker_id, 2_000, None)
                     .await;
             }
-            Some("failed" | "cancelled") => {
+            Some("cancelled") => {
+                attempt.valid = true;
+                return terminal_cancelled(state, worker_id, job, CancellationProtocol::ComfyUi)
+                    .await;
+            }
+            Some("failed") => {
                 attempt.valid = true;
                 return terminal_failure(state, worker_id, job, "comfyui_failed").await;
             }
@@ -1227,6 +1201,23 @@ async fn bounded_json(response: Response) -> Result<Value, AppError> {
     }
     serde_json::from_slice(&bytes)
         .map_err(|_| AppError::upstream("generation_control_response_is_not_json"))
+}
+
+// Both submission and cancellation can have a provider-side effect. The
+// transport must never replay them, including on HTTP/2 REFUSED_STREAM.
+async fn mutation_http(
+    state: &AppState,
+    route: &ResolvedUpstream,
+    url: &str,
+) -> Result<reqwest::Client, AppError> {
+    wasu_wan::submit_http(
+        &state.http,
+        url,
+        &route.config,
+        route.credential.proxy(),
+        state.config.allow_oauth_loopback,
+    )
+    .await
 }
 
 pub(crate) async fn route_http(
@@ -1578,7 +1569,15 @@ async fn terminal_cancelled(
     state: &AppState,
     worker_id: &str,
     job: &GenerationJobWork,
+    protocol: CancellationProtocol,
 ) -> Result<(), AppError> {
+    // A later poll proves cancellation but cannot establish who requested
+    // it. Keep the provider's failure code unless we own a cancellation.
+    let error_code = match protocol {
+        _ if job.status == "cancelling" => "cancelled_by_user",
+        CancellationProtocol::ComfyUi => "comfyui_failed",
+        CancellationProtocol::Seedance => "seedance_generation_failed",
+    };
     state
         .db
         .finish_generation_job(FinishGenerationJobInput {
@@ -1586,7 +1585,7 @@ async fn terminal_cancelled(
             worker_id,
             status: "cancelled",
             billed_units: 0,
-            error_code: Some("cancelled_by_user"),
+            error_code: Some(error_code),
             assets: &[],
             staged_assets: None,
         })

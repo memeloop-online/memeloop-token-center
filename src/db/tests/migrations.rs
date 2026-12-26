@@ -387,22 +387,21 @@ async fn sqlite_v66_preserves_existing_upstream_cooldown_and_probe_lease() {
         .await
         .unwrap();
     transaction.commit().await.unwrap();
-    sqlx::query(
-        "UPDATE upstream_account_health SET cooldown_until = 0
-         WHERE upstream_account_id = $1",
+    let upgraded = sqlx::query(
+        "SELECT cooldown_until, probe_lease_until, credential_generation, transport_revision
+         FROM upstream_account_health WHERE upstream_account_id = $1",
     )
     .bind(account_id.to_string())
-    .execute(&database.pool)
+    .fetch_one(&database.pool)
     .await
     .unwrap();
-    assert!(
-        database
-            .claim_upstream_account_attempt(account_id, 7)
-            .await
-            .unwrap()
-            .is_unavailable(),
-        "the legacy probe lease remains exclusive after cooldown"
+    assert_eq!(upgraded.get::<i64, _>("cooldown_until"), cooldown_until);
+    assert_eq!(
+        upgraded.get::<i64, _>("probe_lease_until"),
+        probe_lease_until
     );
+    assert_eq!(upgraded.get::<i64, _>("credential_generation"), 7);
+    assert_eq!(upgraded.get::<i64, _>("transport_revision"), now);
 }
 
 #[tokio::test]

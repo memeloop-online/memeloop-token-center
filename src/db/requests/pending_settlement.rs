@@ -765,14 +765,6 @@ impl Database {
             }
             _ => {}
         }
-        let attribution = match upstream_attribution {
-            ProxyRequestUpstreamAttribution::KeepSelected => {
-                serde_json::json!({"kind": "keep_selected"})
-            }
-            ProxyRequestUpstreamAttribution::LastDispatched(ids) => {
-                serde_json::json!({"kind": "last_dispatched", "ids": ids})
-            }
-        };
         let value = serde_json::json!({
             "version": 1, "claim": claim, "evidence": evidence,
             "status": input.status_code, "error": input.error_code, "response": input.response_object,
@@ -783,7 +775,7 @@ impl Database {
             "cache_write": input.usage.cache_write_tokens, "output": input.usage.output_tokens,
             "tier": input.usage.service_tier, "cache_coverage": input.usage.cache_coverage.map(|c| (c.read_tokens, c.inclusive_input_tokens)),
             "routing_session": input.routing_session_id, "routing_at": input.routing_terminal_observed_at,
-            "attribution": attribution,
+            "attribution": upstream_attribution,
             "conversation": input.conversation.as_ref().map(|c| serde_json::json!({
                 "key": c.key.key_id, "tenant": c.key.tenant_id, "principal": c.key.principal_id,
                 // Match every field persisted as key_snapshot_json by the
@@ -826,8 +818,20 @@ pub(super) async fn guard(
     input: &FinishProxyRequest<'_>,
     receipt: Option<&Receipt<'_>>,
     locked_created_at: Option<i64>,
+    attribution: &ProxyRequestUpstreamAttribution,
 ) -> Result<Option<FinishProxyRequestResult>, AppError> {
-    let row = sqlx::query("SELECT tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,state,receipt_id,receipt_digest,cost_micros,status_code,error_code,response_object FROM pending_proxy_settlements WHERE request_id = $1")
+    let projection = match attribution {
+        ProxyRequestUpstreamAttribution::KeepSelected => "",
+        ProxyRequestUpstreamAttribution::LastDispatched(_) => {
+            ", p.contract_json, (SELECT o.receipt_id FROM proxy_operational_terminals o
+               WHERE o.request_id=p.request_id AND o.fence=p.fence AND o.contract_digest=p.contract_digest) AS operational_receipt"
+        }
+    };
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,state,
+                receipt_id,receipt_digest,cost_micros,status_code,error_code,response_object{projection}
+         FROM pending_proxy_settlements p WHERE request_id = $1"
+    )))
         .bind(input.request_id.to_string()).fetch_optional(&mut **tx).await?;
     let Some(row) = row else {
         return if receipt.is_none() {
@@ -893,15 +897,37 @@ pub(super) async fn guard(
         reservation_id: claim.reservation_id,
         token: claim.owner_token,
     };
-    if digest(&contract(
+    let mut live = contract(
         &owner,
         &reservation,
         &reservation,
         claim.input_token_ceiling,
         claim.output_token_ceiling,
         &claim.requested_service_tier,
-    )?)? != claim.contract_digest
+    )?;
+    // Only the same operational receipt can have replaced the selected
+    // candidate. Verify its published triple before checking the original
+    // contract against the live reservation, price and ceilings.
+    if let ProxyRequestUpstreamAttribution::LastDispatched(dispatch) = attribution
+        && row.try_get::<Option<String>, _>("operational_receipt")? == Some(receipt.id.to_string())
     {
+        let (account, route, model) = match dispatch {
+            Some((account, route, model)) => (Some(account), Some(route), Some(model)),
+            None => (None, None, None),
+        };
+        if live["upstream_account_id"] != serde_json::json!(account)
+            || live["model_route_id"] != serde_json::json!(route)
+            || live["upstream_model"] != serde_json::json!(model)
+        {
+            return Err(conflict());
+        }
+        let frozen: Value = serde_json::from_str(&row.try_get::<String, _>("contract_json")?)
+            .map_err(|_| conflict())?;
+        for field in ["upstream_account_id", "model_route_id", "upstream_model"] {
+            live[field] = frozen[field].clone();
+        }
+    }
+    if digest(&live)? != claim.contract_digest {
         return Err(conflict());
     }
     Ok(None)

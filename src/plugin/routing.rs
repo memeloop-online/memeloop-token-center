@@ -138,24 +138,6 @@ impl GroupRoutingTransientSignal {
             Self::default()
         }
     }
-
-    pub(crate) fn has_samples(self) -> bool {
-        self.sample_count > 0 && self.last_observed_at > 0 && self.revision > 0
-    }
-
-    pub(crate) fn should_open(self, minimum_samples: u32, open_threshold_micros: u32) -> bool {
-        self.sample_count >= u64::from(minimum_samples) && self.ewma_micros >= open_threshold_micros
-    }
-
-    #[cfg(test)]
-    pub(crate) fn should_recover(
-        self,
-        recover_threshold_micros: u32,
-        minimum_probe_successes: u32,
-    ) -> bool {
-        self.ewma_micros <= recover_threshold_micros
-            && self.recovery_successes >= u64::from(minimum_probe_successes)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -295,26 +277,12 @@ pub(crate) struct GroupRoutingExecutionDirective {
     pub(crate) transient_policy: Option<GroupRoutingTransientPolicy>,
 }
 
-impl GroupRoutingExecutionDirective {
-    /// V1 has no transient policy and retains its established directive
-    /// behavior. V2 shadow policy is observational only: none of its health
-    /// controls may change host admission, waiting, or cooldown state.
-    pub(crate) fn health_directives_enabled(&self) -> bool {
-        self.transient_policy
-            .is_none_or(GroupRoutingTransientPolicy::is_active)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct GroupRoutingExecutionPlan {
     pub(crate) candidates: Vec<GroupRoutingExecutionDirective>,
 }
 
 impl GroupRoutingTransientPolicy {
-    pub(crate) fn is_active(self) -> bool {
-        self.mode == GroupRoutingTransientPolicyMode::Active
-    }
-
     pub(crate) fn is_valid(self) -> bool {
         (1..=10_000).contains(&self.min_samples)
             && self.open_micros <= 1_000_000
@@ -1165,7 +1133,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(active.candidates[0].transient_policy.unwrap().is_active());
+        assert_eq!(
+            active.candidates[0].transient_policy.unwrap().mode,
+            GroupRoutingTransientPolicyMode::Active
+        );
         let mut invalid = directive(GroupRoutingTransientPolicyMode::Active);
         invalid.transient_policy.recover_micros = 700_001;
         assert!(

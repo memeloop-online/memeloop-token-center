@@ -588,10 +588,56 @@ pub struct FinishMeteredSynchronousRequest<'a> {
     pub response_object: &'a str,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "ids", rename_all = "snake_case")]
 pub(crate) enum ProxyRequestUpstreamAttribution {
     KeepSelected,
-    LastDispatched(Option<(Uuid, Uuid)>),
+    /// Account, route and model from the same send, never a later candidate.
+    LastDispatched(Option<(Uuid, Uuid, String)>),
+}
+
+impl ProxyRequestUpstreamAttribution {
+    // Both terminal writers already hold the request owner lock.
+    pub(super) async fn restore_dispatched(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request_id: Uuid,
+        tenant_id: Uuid,
+        key_id: Uuid,
+        reservation_id: Uuid,
+        created_at: i64,
+    ) -> Result<(), AppError> {
+        let Self::LastDispatched(dispatch) = self else {
+            return Ok(());
+        };
+        let partition = if tx.as_mut().backend_name() == "PostgreSQL" {
+            format!(" AND created_at={created_at}")
+        } else {
+            String::new()
+        };
+        let attributed = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET upstream_account_id=$1, model_route_id=$2, upstream_model=$3
+             WHERE id=$4 AND created_at=$5 AND tenant_id=$6 AND key_id=$7
+               AND reservation_id=$8 AND completed_at IS NULL{partition}",
+        )))
+        .persistent(partition.is_empty())
+        .bind(dispatch.as_ref().map(|(account, _, _)| account.to_string()))
+        .bind(dispatch.as_ref().map(|(_, route, _)| route.to_string()))
+        .bind(dispatch.as_ref().map(|(_, _, model)| model.as_str()))
+        .bind(request_id.to_string())
+        .bind(created_at)
+        .bind(tenant_id.to_string())
+        .bind(key_id.to_string())
+        .bind(reservation_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+        if attributed.rows_affected() != 1 {
+            return Err(AppError::Conflict(
+                "request terminal upstream attribution changed".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2070,6 +2116,7 @@ impl Database {
                 &input,
                 pending_receipt,
                 locked_created_at,
+                &upstream_attribution,
             )
             .await?
             {
@@ -2371,32 +2418,16 @@ impl Database {
             None
         };
 
-        if let ProxyRequestUpstreamAttribution::LastDispatched(assignment) = upstream_attribution {
-            let upstream_account_id = assignment.map(|(account_id, _)| account_id.to_string());
-            let model_route_id = assignment.map(|(_, route_id)| route_id.to_string());
-            let owner_partition = match self.backend {
-                DatabaseBackend::PostgreSql => format!(" AND created_at={created_at}"),
-                DatabaseBackend::Sqlite => String::new(),
-            };
-            let attributed = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE request_records SET upstream_account_id = $1, model_route_id = $2 WHERE id = $3 AND created_at = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL{owner_partition}",
-            )))
-            .persistent(owner_partition.is_empty())
-            .bind(upstream_account_id)
-            .bind(model_route_id)
-            .bind(&request_id)
-            .bind(created_at)
-            .bind(&tenant_id)
-            .bind(&key_id)
-            .bind(&reservation_id)
-            .execute(&mut *transaction)
+        upstream_attribution
+            .restore_dispatched(
+                &mut transaction,
+                input.request_id,
+                input.tenant_id,
+                input.reservation.key_id,
+                input.reservation.id,
+                created_at,
+            )
             .await?;
-            if attributed.rows_affected() != 1 {
-                return Err(AppError::Conflict(
-                    "request terminal upstream attribution changed".into(),
-                ));
-            }
-        }
 
         if let Some(archive) = buffered_archive.filter(|_| budget_reservation.is_some()) {
             BudgetHold::set_phase(&mut hold, "archive_capture");

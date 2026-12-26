@@ -150,10 +150,6 @@ async fn native_kimi_buffered_usage_with_route(output_tokens: i64, route: Option
         fixture.upstream_account_id,
         1,
         0,
-        UpstreamAttemptAdmission::Healthy {
-            failure_epoch: Uuid::now_v7(),
-        },
-        None,
     );
     let raw = reqwest::Client::new()
         .post(upstream.uri())
