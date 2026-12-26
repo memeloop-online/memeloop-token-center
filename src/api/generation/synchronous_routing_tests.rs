@@ -1,5 +1,6 @@
 use super::tests::post_openai_image_json;
 use super::*;
+use crate::group_routing::tests::routing_component;
 use crate::{
     config::Config,
     db::{
@@ -19,8 +20,6 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
-use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
-use wit_parser::Resolve;
 
 struct Fixture {
     state: AppState,
@@ -265,51 +264,6 @@ async fn post(state: AppState, credential: &str, idempotency: &str) -> Response 
     post_openai_image_json(&state, credential, idempotency, request_json()).await
 }
 
-fn component(plan: &Value, observation: &Value) -> Vec<u8> {
-    let plan = plan.to_string();
-    let observation = observation.to_string();
-    let escape = |value: &str| {
-        value
-            .bytes()
-            .map(|byte| format!("\\{byte:02x}"))
-            .collect::<String>()
-    };
-    let output = |offset, len| {
-        format!(
-            "i32.const 32 i32.const 0 i32.store i32.const 36 i32.const {offset} i32.store i32.const 40 i32.const {len} i32.store i32.const 32"
-        )
-    };
-    let source = format!(
-        r#"(module
-      (memory (export "memory") 2)
-      (global $heap (mut i32) (i32.const 8192))
-      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-        (local $result i32) global.get $heap local.set $result
-        global.get $heap local.get 3 i32.add global.set $heap local.get $result)
-      (data (i32.const 1024) "{}") (data (i32.const 4096) "{}")
-      (func (export "memeloop:token-center/group-routing-v1@0.2.0#plan") (param i32 i32) (result i32) {})
-      (func (export "memeloop:token-center/group-routing-v1@0.2.0#observe") (param i32 i32) (result i32) {})
-    )"#,
-        escape(&plan),
-        escape(&observation),
-        output(1024, plan.len()),
-        output(4096, observation.len())
-    );
-    let mut module = wat::parse_str(source).unwrap();
-    let mut resolve = Resolve::default();
-    let (package, _) = resolve.push_path("wit/token-center.wit").unwrap();
-    let world = resolve
-        .select_world(&[package], Some("group-routing-plugin"))
-        .unwrap();
-    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8).unwrap();
-    ComponentEncoder::default()
-        .module(&module)
-        .unwrap()
-        .validate(true)
-        .encode()
-        .unwrap()
-}
-
 async fn fixture(upstream: &MockServer) -> Fixture {
     fixture_with_archive(upstream, crate::config::ArchiveBackend::Memory).await
 }
@@ -440,20 +394,18 @@ async fn fixture_with_uri(
         )
         .await
         .unwrap();
-    let directive = |cooldown| {
-        json!({"tenant_id":group.tenant_id.to_string(),"route_id":route.id.to_string(),"account_id":account.id.to_string(),"generation":1,
-        "allow_transient_probe":false,"cooldown_ms":cooldown,"recovery_wait_ms":0,"recheck_ms":100,"stickiness":false})
-    };
+    let directive = json!({
+        "tenant_id":group.tenant_id.to_string(), "route_id":route.id.to_string(),
+        "account_id":account.id.to_string(), "generation":1,
+        "allow_transient_probe":false, "cooldown_ms":0,
+        "recovery_wait_ms":0, "recheck_ms":100, "stickiness":false
+    });
     let root = directory.path().join("plugins");
     let package = root.join("image-routing");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("plugin.json"),serde_json::to_vec(&json!({"id":"image-routing","version":"1.0.0","wit_version":"0.2.0","wasm":"plugin.wasm","capabilities":[],
         "contributions":{"group_routing":{"version":"group-routing-v1","schema":{"type":"object","additionalProperties":false,"properties":{"tag":{"type":"string","maxLength":32}}},"default":{}}}})).unwrap()).unwrap();
-    fs::write(
-        package.join("plugin.wasm"),
-        component(&json!({"candidates":[directive(0)]}), &directive(12345)),
-    )
-    .unwrap();
+    fs::write(package.join("plugin.wasm"), routing_component(&directive)).unwrap();
     state.plugins = PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
     Fixture {
         state,
@@ -743,7 +695,6 @@ async fn cancelling_after_image_send_keeps_owner_and_durable_no_replay_fence() {
 async fn durable_media_restore_pins_config_and_code_and_never_refreshes_deadline() {
     use crate::generation::group_routing::{prepare_route, snapshot};
     use crate::group_routing::durable::{deadline, restore_selected};
-    use crate::plugin::routing::GroupRoutingOutcome;
     let upstream = MockServer::start().await;
     let mut fixture = fixture(&upstream).await;
     let key = fixture
@@ -771,7 +722,7 @@ async fn durable_media_restore_pins_config_and_code_and_never_refreshes_deadline
         .expect("group inclusion must create a durable strategy snapshot");
     assert_eq!(persisted["policies"].as_array().unwrap().len(), 1);
     assert_eq!(persisted["policies"][0]["config"], json!({}));
-    let original_directive = persisted["policies"][0]["directive"].clone();
+    assert_eq!(persisted["policies"][0]["directive"]["cooldown_ms"], 0);
 
     // A later group update must not retroactively become this job's config.
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
@@ -783,11 +734,11 @@ async fn durable_media_restore_pins_config_and_code_and_never_refreshes_deadline
     // Change the actual component bytes and reload a separate runtime, keeping
     // the original runtime alive like a retained historical application pin.
     let root = fixture._directory.path().join("plugins");
-    let mut replacement = original_directive.clone();
+    let mut replacement = persisted["policies"][0]["directive"].clone();
     replacement["cooldown_ms"] = json!(24680);
     fs::write(
         root.join("image-routing/plugin.wasm"),
-        component(&json!({"candidates":[replacement.clone()]}), &replacement),
+        routing_component(&replacement),
     )
     .unwrap();
     let mut current = fixture.state.clone();
@@ -817,22 +768,8 @@ async fn durable_media_restore_pins_config_and_code_and_never_refreshes_deadline
     .await
     .unwrap();
     let retained = snapshot(&restored).unwrap().unwrap();
-    assert_eq!(retained["policies"][0]["config"], json!({}));
-    assert_eq!(retained["policies"][0]["directive"], original_directive);
-    let observed = crate::group_routing::observe(
-        &restored,
-        request_id,
-        route.route_id,
-        fixture.account,
-        route.credential_generation,
-        GroupRoutingOutcome::TransientFailure,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        observed.cooldown_ms, 12345,
-        "real old Wasm observe must remain pinned"
-    );
+    assert_eq!(retained["policies"], persisted["policies"]);
+    assert_eq!(retained["fingerprints"], persisted["fingerprints"]);
 
     let fallback = restore_selected(
         &current,
@@ -850,18 +787,6 @@ async fn durable_media_restore_pins_config_and_code_and_never_refreshes_deadline
             .unwrap()
             .is_empty(),
         "different component fingerprint must not substitute replacement code"
-    );
-    assert!(
-        crate::group_routing::observe(
-            &fallback,
-            request_id,
-            route.route_id,
-            fixture.account,
-            route.credential_generation,
-            GroupRoutingOutcome::TransientFailure
-        )
-        .await
-        .is_none()
     );
     assert!(
         restore_selected(

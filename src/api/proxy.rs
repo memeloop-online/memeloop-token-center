@@ -79,7 +79,7 @@ pub(in crate::api) mod upstream_response;
 #[cfg(test)]
 use crate::db::UpstreamFailureKind;
 use crate::{
-    db::{ProxyRequestUpstreamAttribution, SwitchProxyCandidateInput},
+    db::{DispatchPlan, ProxyRequestUpstreamAttribution, SwitchProxyCandidateInput},
     metrics::{UpstreamHealthEvent, UpstreamHealthReason},
     provider::AuthorizedUpstreamCandidate,
 };
@@ -91,11 +91,10 @@ pub(in crate::api) use conversation_hints::safe_conversation_hint as safe_respon
 use conversation_hints::{client_name, conversation_hints};
 use lifecycle::{finish_unavailable, run_bounded_proxy_lifecycle};
 use routing::{
-    AdmittedProxyRouteInput, CandidatePreparationSummary, CodexRetryTerminal,
-    CodexRetryTerminalGuard, NextSendableProxyRouteInput, PlannedProxyRoute, PreparedProxyRoute,
-    PreparedRouteReadiness, ProxyRequestContext, ProxySendError, UpstreamAttemptGuard,
-    UpstreamAttemptTerminal, candidate_reservation_bounds, exhausted_candidate_error,
-    load_proxy_route, next_planned_proxy_candidate, prepare_admitted_proxy_route,
+    CandidatePreparationSummary, CodexRetryTerminal, CodexRetryTerminalGuard, PlannedProxyRoute,
+    PreparedProxyRoute, PreparedRouteReadiness, ProxyRequestContext, ProxySendError,
+    UpstreamAttemptGuard, UpstreamAttemptTerminal, candidate_reservation_bounds,
+    exhausted_candidate_error, load_proxy_route, next_planned_proxy_candidate,
     prepared_input_reservation_bound, refresh_route_snapshot, retain_pinned_text_candidates,
     send_proxy_route,
 };
@@ -320,9 +319,22 @@ async fn prepare_authorized_proxy_routes(
     }))
 }
 
+struct NextSendableProxyRouteInput<'a> {
+    billing_checkout: Option<crate::db::AdmissionConnection>,
+    request: ProxyRequestContext<'a>,
+    original_body_length: usize,
+    output_choice_count: i64,
+    planned_candidate: &'a mut Option<PlannedProxyRoute>,
+    candidates: &'a mut std::vec::IntoIter<AuthorizedUpstreamCandidate>,
+    failover_reason: Option<UpstreamHealthReason>,
+    candidate_rank: &'a mut usize,
+    outbound_attempts: usize,
+}
+
 struct SelectedProxyRoute {
     route: PreparedProxyRoute,
-    guard: UpstreamAttemptGuard,
+    standby_bounds: Option<(i64, i64, Option<i64>)>,
+    failover_reason: Option<UpstreamHealthReason>,
     candidate_rank: usize,
     outbound_attempt: usize,
     checkout: Option<crate::db::AdmissionConnection>,
@@ -334,14 +346,8 @@ async fn next_sendable_proxy_route(
     let NextSendableProxyRouteInput {
         mut billing_checkout,
         request,
-        price,
-        reservation,
-        input_token_ceiling,
-        output_token_ceiling,
-        output_token_limit,
         original_body_length,
         output_choice_count,
-        assigned_route,
         planned_candidate,
         candidates,
         mut failover_reason,
@@ -384,7 +390,7 @@ async fn next_sendable_proxy_route(
             );
             continue;
         }
-        let (readiness, checkout) = if is_primary {
+        let (readiness, mut checkout) = if is_primary {
             planned
                 .refresh_for_dispatch(
                     state,
@@ -439,35 +445,26 @@ async fn next_sendable_proxy_route(
         }
         // The one-shot primary supplied the admitted bounds. Refresh rejects
         // driver/config changes and does not alter the planned payload or limits.
-        let (next_input_token_ceiling, next_output_token_ceiling, next_output_token_limit) =
-            if is_primary && *assigned_route == (planned.route.account_id, planned.route.route_id) {
-                (
-                    *input_token_ceiling,
-                    *output_token_ceiling,
-                    *output_token_limit,
-                )
-            } else {
-                candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?
-            };
-        return prepare_admitted_proxy_route(AdmittedProxyRouteInput {
+        let standby_bounds = if is_primary {
+            None
+        } else {
+            Some(candidate_reservation_bounds(
+                &planned,
+                original_body_length,
+                output_choice_count,
+            )?)
+        };
+        if planned.wire_shim_context.is_some() {
+            drop(checkout.take());
+        }
+        return Ok(Some(SelectedProxyRoute {
+            route: load_proxy_route(state, planned).await?,
             checkout,
-            request,
-            price,
-            reservation,
-            input_token_ceiling,
-            output_token_ceiling,
-            output_token_limit,
-            next_input_token_ceiling,
-            next_output_token_ceiling,
-            next_output_token_limit,
-            assigned_route,
+            standby_bounds,
             failover_reason,
-            planned,
             candidate_rank: rank,
             outbound_attempt,
-        })
-        .await
-        .map(Some);
+        }));
     }
     Ok(None)
 }
@@ -728,37 +725,32 @@ async fn execute_component_primary(
             Ok(ceiling) => ceiling,
             Err(_) => return finish_proxy_failure(&request, "provider_candidate_invalid").await,
         };
-    if next_input_token_ceiling != request.input_token_ceiling {
-        let assignment = (active_route.route.account_id, active_route.route.route_id);
-        let resized = match request
-            .state
-            .db
-            .switch_pending_proxy_candidate(SwitchProxyCandidateInput {
-                request_id: request.request_id,
-                tenant_id: request.tenant_id,
-                key,
-                price,
-                reservation: &request.reservation,
-                input_token_ceiling: next_input_token_ceiling,
-                output_token_ceiling: request.output_token_ceiling,
-                output_token_limit: request.output_token_limit,
-                upstream_model: &active_route.route.upstream_model,
-                expected_assignment: assignment,
-                next_assignment: assignment,
-            })
-            .await
-        {
-            Ok(resized) => resized,
-            Err(_) => return finish_proxy_failure(&request, "provider_candidate_invalid").await,
-        };
-        request.reservation = resized;
-        request.input_token_ceiling = next_input_token_ceiling;
-    }
     let Some((prepared, component_context)) = active_route.component_request.take() else {
         return finish_proxy_failure(&request, "provider_candidate_invalid").await;
     };
     active_route.release_request_buffers();
-    cancellation.prepare_dispatch(&request, None, None).await?;
+    let plan = if next_input_token_ceiling != request.input_token_ceiling {
+        let assignment = (active_route.route.account_id, active_route.route.route_id);
+        DispatchPlan::Switch(SwitchProxyCandidateInput {
+            request_id: request.request_id,
+            tenant_id: request.tenant_id,
+            key,
+            price,
+            reservation: &request.reservation,
+            input_token_ceiling: next_input_token_ceiling,
+            output_token_ceiling: request.output_token_ceiling,
+            output_token_limit: request.output_token_limit,
+            upstream_model: &active_route.route.upstream_model,
+            expected_assignment: assignment,
+            next_assignment: assignment,
+        })
+    } else {
+        DispatchPlan::Current
+    };
+    if let Some(resized) = cancellation.prepare_dispatch(&request, None, plan).await? {
+        request.reservation = resized;
+        request.input_token_ceiling = next_input_token_ceiling;
+    }
     execute_component_provider(
         request,
         &active_route.route,
@@ -1739,14 +1731,8 @@ fn dispatch_admitted_proxy_request<'a>(
             let selected = match next_sendable_proxy_route(NextSendableProxyRouteInput {
                 billing_checkout: billing_checkout.take(),
                 request: request_context,
-                price,
-                reservation: &mut buffered_request.reservation,
-                input_token_ceiling: &mut buffered_request.input_token_ceiling,
-                output_token_ceiling: &mut buffered_request.output_token_ceiling,
-                output_token_limit: &mut buffered_request.output_token_limit,
                 original_body_length: request_body_length,
                 output_choice_count,
-                assigned_route: &mut assigned_route,
                 planned_candidate: &mut planned_candidate,
                 candidates: &mut route_candidates,
                 failover_reason: next_failover_reason.take(),
@@ -1807,7 +1793,8 @@ fn dispatch_admitted_proxy_request<'a>(
             );
             let Some(SelectedProxyRoute {
                 route: mut active_route,
-                guard: mut upstream_attempt,
+                standby_bounds,
+                failover_reason,
                 candidate_rank: selected_candidate_rank,
                 outbound_attempt,
                 mut checkout,
@@ -1880,31 +1867,88 @@ fn dispatch_admitted_proxy_request<'a>(
                 Some(active_route.route.account_id),
                 Some(active_route.route.credential_generation),
             );
-            let first = (outbound_attempt == 1 && selected_candidate_rank == 1).then_some(
-                crate::db::FirstDispatch {
-                    reservation: &buffered_request.reservation,
-                    price,
-                    output_limit: buffered_request.output_token_limit,
-                    assignment: assigned_route,
-                    upstream_model: &active_route.route.upstream_model,
-                },
-            );
+            IndependentProbeTarget::validate_target(&active_route.route)?;
             let prepare = proxy_diagnostics::Phase::new(diagnostic_context, "prepare_dispatch");
-            if let Err(error) = cancellation
-                .prepare_dispatch(&buffered_request, checkout, first)
-                .await
-            {
-                prepare.finish(error.diagnostic_category(), None, None);
-                attempt.finish(error.diagnostic_category(), None, None);
-                if let Some(previous) = held {
-                    return previous.deliver(&mut buffered_request, last_dispatch).await;
+            let next_assignment = (active_route.route.account_id, active_route.route.route_id);
+            let registration = async {
+                let standby_price;
+                let plan = if let Some((input, output, limit)) = standby_bounds {
+                    (standby_price, checkout) = state
+                        .db
+                        .model_price_for_admission(
+                            &active_route.route.upstream_model,
+                            &key.currency,
+                            true,
+                        )
+                        .await?;
+                    DispatchPlan::Switch(SwitchProxyCandidateInput {
+                        request_id,
+                        tenant_id: key.tenant_id,
+                        key,
+                        price: &standby_price,
+                        reservation: &buffered_request.reservation,
+                        input_token_ceiling: input,
+                        output_token_ceiling: output,
+                        output_token_limit: limit,
+                        upstream_model: &active_route.route.upstream_model,
+                        expected_assignment: assigned_route,
+                        next_assignment,
+                    })
+                } else {
+                    DispatchPlan::First(crate::db::FirstDispatch {
+                        reservation: &buffered_request.reservation,
+                        price,
+                        output_limit: buffered_request.output_token_limit,
+                        assignment: assigned_route,
+                        upstream_model: &active_route.route.upstream_model,
+                    })
+                };
+                cancellation
+                    .prepare_dispatch(&buffered_request, checkout, plan)
+                    .await
+            }
+            .await;
+            match registration {
+                Ok(Some(resized)) => {
+                    let (input, output, limit) =
+                        standby_bounds.expect("only a standby resizes the reservation");
+                    buffered_request.reservation = resized;
+                    buffered_request.input_token_ceiling = input;
+                    buffered_request.output_token_ceiling = output;
+                    buffered_request.output_token_limit = limit;
+                    let reason = failover_reason.unwrap_or(UpstreamHealthReason::Unavailable);
+                    tracing::warn!(
+                        %request_id, failed_upstream_account_id = %assigned_route.0,
+                        next_upstream_account_id = %next_assignment.0,
+                        candidate_rank = selected_candidate_rank, outbound_attempt,
+                        ?reason, stage = "upstream_failover", "proxy switched to the next authorized upstream"
+                    );
+                    state
+                        .metrics
+                        .observe_upstream_health(UpstreamHealthEvent::Failover, reason);
+                    assigned_route = next_assignment;
                 }
-                let response = error.into_response();
-                cancellation.record_dispatch_failure(&response);
-                return Ok(response);
+                Ok(None) => {}
+                Err(error) => {
+                    prepare.finish(error.diagnostic_category(), None, None);
+                    attempt.finish(error.diagnostic_category(), None, None);
+                    if let Some(previous) = held {
+                        return previous.deliver(&mut buffered_request, last_dispatch).await;
+                    }
+                    let response = error.into_response();
+                    cancellation.record_dispatch_failure(&response);
+                    return Ok(response);
+                }
             }
             prepare.finish("completed", None, None);
-            IndependentProbeTarget::validate_target(&active_route.route)?;
+            let mut upstream_attempt = UpstreamAttemptGuard::new(
+                state,
+                request_id,
+                active_route.route.route_id,
+                active_route.route.account_id,
+                active_route.route.credential_generation,
+                active_route.route.transport_revision,
+            );
             let has_standby = !route_candidates.as_slice().is_empty();
             active_route.inspect_stream_rejection =
                 has_standby || independent_probe::TARGET.try_with(|_| ()).is_ok();

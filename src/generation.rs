@@ -425,9 +425,9 @@ pub(crate) enum CancellationProtocol {
 
 impl CancellationProtocol {
     pub(crate) fn for_driver(driver: &str) -> Option<Self> {
-        match driver {
-            "volcengine-seedance" => Some(Self::Seedance),
-            "comfyui" => Some(Self::ComfyUi),
+        match GenerationProtocolAdapter::native(driver) {
+            Some(GenerationProtocolAdapter::SeedanceV3) => Some(Self::Seedance),
+            Some(GenerationProtocolAdapter::ComfyUi) => Some(Self::ComfyUi),
             _ => None,
         }
     }

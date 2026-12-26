@@ -22,4 +22,4 @@ pub(super) use synchronous_image::{
 };
 
 #[cfg(test)]
-pub(super) use jobs::normalize_seedance_duration;
+pub(super) use crate::generation::normalize_seedance_duration;

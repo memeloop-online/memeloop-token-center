@@ -16,10 +16,6 @@ function tenantQuery(tenant: string) {
   return query.toString() ? '?' + query : '';
 }
 
-function canCancel(job: OperatorGenerationJob) {
-  return job.status === 'queued' || job.status === 'running';
-}
-
 function statusTone(status: OperatorGenerationJob['status']) {
   if (status === 'succeeded') return 'ok';
   if (status === 'failed' || status === 'cancelled') return 'bad';
@@ -78,7 +74,7 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
   };
 
   const cancel = async (job: OperatorGenerationJob) => {
-    if (!writeTenant || job.tenant_external_id !== writeTenant || !canCancel(job) || !await confirm(t('generations.confirmCancel', { model: job.model }))) return;
+    if (!await confirm(t('generations.confirmCancel', { model: job.model }))) return;
     const cancelToken = token.trim(); const cancelTenant = writeTenant;
     setBusy(job.job_id); setError(''); setMessage('');
     try {
@@ -86,7 +82,7 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
       if (scope.current.token.trim() !== cancelToken || scope.current.writeTenant !== cancelTenant) return;
       setJobs((current) => current.map((value) => value.job_id === cancelled.job_id ? cancelled : value));
       setDetail((current) => current?.job_id === cancelled.job_id ? cancelled : current);
-      setMessage(t('generations.cancelRequested'));
+      setMessage(t(cancelled.status === 'cancelling' ? 'generations.cancelRequested' : 'generations.status.cancelled'));
     } catch (reason) {
       if (scope.current.token.trim() === cancelToken && scope.current.writeTenant === cancelTenant) setError(reason instanceof Error ? reason.message : t('generations.cancelFailed'));
     } finally {
@@ -112,6 +108,10 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
 
   const canManage = (job: OperatorGenerationJob) => Boolean(writeTenant) && job.tenant_external_id === writeTenant;
 
+  const renderCancel = (job: OperatorGenerationJob) => canManage(job) && job.can_cancel
+    ? <button type="button" className="danger" disabled={busy === job.job_id} onClick={() => void cancel(job)}>{t('common.cancel')}</button>
+    : null;
+
   return <>{confirmationDialog}
     {!detail && error && <Notice>{error}</Notice>}
     {!detail && message && <div className="notice success" role="status">{message}</div>}
@@ -126,7 +126,7 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
           <td className="generation-model-cell"><code>{job.model}</code></td><td className="generation-driver-cell" data-label={t('generations.driver')}>{job.driver}</td><td className="generation-status-cell" data-label={t('request.status')}><span className={'status ' + statusTone(job.status)}>{t('generations.status.' + job.status)}</span></td>
           <td className="generation-units-cell" data-label={t('generations.units')}>{formatNumber(job.billed_units ?? job.estimated_units, locale)} · {t('billingUnit.' + job.billing_unit)}</td>
           <td className="generation-cost-cell" data-label={t('request.cost')}>{formatCurrency(job.cost, job.currency, locale)}</td>
-          <td className="generation-actions-cell"><div className="row-actions"><Button appearance="secondary" size="small" onClick={() => void select(job)}>{t('generations.details')}</Button>{canManage(job) && canCancel(job) && <button type="button" className="danger" disabled={busy === job.job_id} onClick={() => void cancel(job)}>{t('common.cancel')}</button>}</div></td>
+          <td className="generation-actions-cell"><div className="row-actions"><Button appearance="secondary" size="small" onClick={() => void select(job)}>{t('generations.details')}</Button>{renderCancel(job)}</div></td>
         </tr>)}</tbody>
       </table></div>}
     </article>
@@ -139,7 +139,7 @@ export function GenerationWorkspace({ token, tenant, writeTenant = tenant }: { t
       <h3>{t('request.error')}</h3><pre>{detail.error_code ?? t('common.none')}</pre>
       <h3>{t('generations.result')}</h3><pre>{JSON.stringify(detail.result, null, 2)}</pre>
       <h3>{t('generations.assets')}</h3>{detail.assets.length === 0 ? <p>{t('common.none')}</p> : <div className="row-actions">{detail.assets.map((asset) => <button type="button" className="secondary" key={asset.asset_id} onClick={() => void download(detail, asset)}>{asset.filename} · {formatNumber(asset.size_bytes, locale)} B</button>)}</div>}
-      {canManage(detail) && canCancel(detail) && <button type="button" className="danger" disabled={busy === detail.job_id} onClick={() => void cancel(detail)}>{t('common.cancel')}</button>}
+      {renderCancel(detail)}
     </DrawerFrame>}
   </>;
 }

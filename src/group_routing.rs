@@ -1,17 +1,14 @@
-//! Request-owned group policy. Authorization and health leases stay in core.
+//! Request-owned group ordering and durable policy snapshots. Authorization stays in core.
 mod allocation;
 pub(crate) mod durable;
 mod quota;
-#[cfg(test)]
-use crate::plugin::routing::{GroupRoutingObserveInput, GroupRoutingOutcome};
 use crate::{
     AppState,
     db::CandidateGroupStrategy,
     error::AppError,
     plugin::routing::{
         GROUP_ROUTING_V2_VERSION, GroupRoutingCandidate, GroupRoutingDirective, GroupRoutingHealth,
-        GroupRoutingInput, GroupRoutingTransientPolicy, GroupRoutingTransientSignal,
-        transient_health_window_ms,
+        GroupRoutingInput, transient_health_window_ms,
     },
     provider::AuthorizedUpstreamCandidate,
 };
@@ -85,14 +82,10 @@ impl Drop for SnapshotPhase {
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TransientHealthScope {
-    pub(crate) id: String,
-    pub(crate) window_ms: u64,
+#[derive(Debug, PartialEq, Eq)]
+struct TransientHealthScope {
+    id: String,
+    window_ms: u64,
 }
 
 fn hash_scope_field(hasher: &mut blake3::Hasher, value: &[u8]) {
@@ -171,27 +164,11 @@ fn reserve_native_bucket_ranks(
     start
 }
 
-#[cfg(test)]
-fn sort_plan_candidates(selection_seed: Uuid, directives: &mut [GroupRoutingDirective]) {
-    // Stable sort preserves plugin order among non-sticky candidates.
-    directives.sort_by_key(|directive| {
-        let rank = if directive.stickiness {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(selection_seed.as_bytes());
-            hasher.update(directive.route_id.as_bytes());
-            hasher.update(directive.account_id.as_bytes());
-            u64::from_le_bytes(hasher.finalize().as_bytes()[..8].try_into().unwrap())
-        } else {
-            0
-        };
-        (!directive.stickiness, rank)
-    });
-}
-
 fn sort_execution_candidates(
     selection_seed: Uuid,
     directives: &mut [crate::plugin::routing::GroupRoutingExecutionDirective],
 ) {
+    // Stable sort preserves plugin order among non-sticky candidates.
     directives.sort_by_key(|entry| {
         let directive = &entry.directive;
         let rank = if directive.stickiness {
@@ -209,24 +186,13 @@ fn sort_execution_candidates(
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CandidatePolicy {
+struct CandidatePolicy {
     plugin_id: String,
     group_id: String,
     strategy_version: i64,
     config: serde_json::Value,
     candidate: GroupRoutingCandidate,
     directive: GroupRoutingDirective,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    transient_policy: Option<GroupRoutingTransientPolicy>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    transient_signal_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    transient_signal: Option<GroupRoutingTransientSignal>,
-    /// Runtime-only identity. Durable plan v1 must remain readable by older
-    /// workers, so v2 policies are excluded from capture rather than adding a
-    /// field to its deny-unknown CandidatePolicy payload.
-    #[serde(skip)]
-    transient_health_scope: Option<TransientHealthScope>,
 }
 
 pub(crate) struct RequestGroupRouting {
@@ -235,46 +201,6 @@ pub(crate) struct RequestGroupRouting {
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
     policies: BTreeMap<(Uuid, Uuid, i64), CandidatePolicy>,
-}
-
-impl RequestGroupRouting {
-    pub(crate) fn policy(
-        &self,
-        route: Uuid,
-        account: Uuid,
-        generation: i64,
-    ) -> Option<&CandidatePolicy> {
-        self.policies.get(&(route, account, generation))
-    }
-}
-
-impl CandidatePolicy {
-    fn current_transient_signal(&self) -> Option<GroupRoutingTransientSignal> {
-        let scope = self.transient_health_scope.as_ref()?;
-        self.transient_signal
-            .map(|signal| signal.in_current_window(crate::db::unix_millis(), scope.window_ms))
-    }
-
-    fn has_valid_transient_snapshot(&self) -> bool {
-        if self.transient_signal_enabled {
-            return self.transient_signal.is_some()
-                && self
-                    .transient_policy
-                    .is_some_and(|policy| policy.is_valid())
-                && self.transient_health_scope.as_ref().is_some_and(|scope| {
-                    scope.id.len() == 64
-                        && (1_000..=crate::plugin::routing::MAX_TRANSIENT_HEALTH_WINDOW_MS)
-                            .contains(&scope.window_ms)
-                });
-        }
-        self.transient_signal.is_none()
-            && self.transient_policy.is_none()
-            && self.transient_health_scope.is_none()
-    }
-
-    fn durable_v1_compatible(&self) -> bool {
-        !self.transient_signal_enabled
-    }
 }
 
 /// Never repin application plugins here: state.plugins is the request's fixed
@@ -791,13 +717,9 @@ async fn prepare_inner(
         match Box::pin(result).await {
             Ok(plan) => {
                 for (position, execution) in plan.candidates.into_iter().enumerate() {
-                    let crate::plugin::routing::GroupRoutingExecutionDirective {
-                        directive,
-                        transient_policy,
-                    } = execution;
+                    let directive = execution.directive;
                     let candidate = planned_candidate(&input, &directive)
-                        .expect("validated exact candidate permutation")
-                        .clone();
+                        .expect("validated exact candidate permutation");
                     let key = (
                         Uuid::parse_str(&directive.route_id)
                             .map_err(|_| AppError::internal("group_routing_site_2"))?,
@@ -806,15 +728,8 @@ async fn prepare_inner(
                         directive.generation as i64,
                     );
                     ranks.insert(key, bucket_rank + position);
-                    if !native_health {
-                        let candidate_scope = transient_scopes.get(&key).filter(|_| plugin_is_v2);
-                        let frozen_signal = candidate_scope.map(|scope| {
-                            scoped_signals
-                                .get(&(key.1, key.2, scope.id.clone()))
-                                .copied()
-                                .unwrap_or_default()
-                                .for_group_routing_window(signal_now_ms, scope.window_ms)
-                        });
+                    // V2 transient policies participate in ordering only.
+                    if !native_health && execution.transient_policy.is_none() {
                         policies.insert(
                             key,
                             CandidatePolicy {
@@ -822,12 +737,8 @@ async fn prepare_inner(
                                 group_id: group_id.clone(),
                                 strategy_version: members[0].3,
                                 config: config.clone(),
-                                candidate,
+                                candidate: candidate.clone(),
                                 directive,
-                                transient_policy,
-                                transient_signal_enabled: plugin_is_v2,
-                                transient_signal: frozen_signal,
-                                transient_health_scope: candidate_scope.cloned(),
                             },
                         );
                     }
@@ -861,79 +772,4 @@ async fn prepare_inner(
 }
 
 #[cfg(test)]
-pub(crate) async fn observe_with_signal(
-    state: &AppState,
-    request_id: Uuid,
-    route: Uuid,
-    account: Uuid,
-    generation: i64,
-    outcome: GroupRoutingOutcome,
-    transient_signal: Option<GroupRoutingTransientSignal>,
-) -> Option<crate::plugin::routing::GroupRoutingExecutionDirective> {
-    let snapshot = state.group_routing.as_ref()?;
-    let policy = snapshot.policy(route, account, generation)?;
-    let mut candidate = policy.candidate.clone();
-    candidate.health = match outcome {
-        GroupRoutingOutcome::Success => GroupRoutingHealth::Healthy,
-        GroupRoutingOutcome::TransientFailure => GroupRoutingHealth::Transient,
-        GroupRoutingOutcome::HardQuota => GroupRoutingHealth::HardQuota,
-        GroupRoutingOutcome::Authentication => GroupRoutingHealth::Authentication,
-        GroupRoutingOutcome::Cancelled => candidate.health,
-    };
-    let input = GroupRoutingObserveInput {
-        tenant_id: snapshot.tenant_id.to_string(),
-        seed: snapshot.seed,
-        remaining_deadline_ms: snapshot
-            .deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .as_millis() as u64,
-        config: policy.config.clone(),
-        candidate,
-        outcome,
-    };
-    let runtime = state.plugins.clone();
-    let plugin_id = policy.plugin_id.clone();
-    let execution_signal = transient_signal.or(match outcome {
-        GroupRoutingOutcome::HardQuota
-        | GroupRoutingOutcome::Authentication
-        | GroupRoutingOutcome::Cancelled => policy.current_transient_signal(),
-        GroupRoutingOutcome::Success | GroupRoutingOutcome::TransientFailure => None,
-    });
-    match crate::api::plugin_execution::run_until(
-        state.metrics.clone(),
-        crate::metrics::plugin_execution::Phase::GroupRoutingObserve,
-        None,
-        move || {
-            runtime.execute_group_routing_observe_with_health(&plugin_id, &input, execution_signal)
-        },
-    )
-    .await
-    {
-        Ok(directive) if directive.transient_policy == policy.transient_policy => Some(directive),
-        Ok(_) => {
-            tracing::warn!(%request_id, upstream_account_id=%account,stage="group_routing_observe_fallback",reason="policy_changed","group observe changed its frozen transient policy; native health policy retained");
-            None
-        }
-        _ => {
-            tracing::warn!(%request_id, upstream_account_id=%account,stage="group_routing_observe_fallback","group observe failed; native health policy retained");
-            None
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) async fn observe(
-    state: &AppState,
-    request_id: Uuid,
-    route: Uuid,
-    account: Uuid,
-    generation: i64,
-    outcome: GroupRoutingOutcome,
-) -> Option<GroupRoutingDirective> {
-    observe_with_signal(state, request_id, route, account, generation, outcome, None)
-        .await
-        .map(|execution| execution.directive)
-}
-
-#[cfg(test)]
-mod tests;
+pub(crate) mod tests;

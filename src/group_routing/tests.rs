@@ -1,6 +1,57 @@
 use super::*;
 use tracing::instrument::WithSubscriber;
 
+/// The v1 component ABI requires both exports. Request tests exercise only the plan.
+pub(crate) fn routing_component(directive: &serde_json::Value) -> Vec<u8> {
+    use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
+    use wit_parser::Resolve;
+
+    let plan = serde_json::json!({"candidates":[directive]}).to_string();
+    let observe = directive.to_string();
+    let escape = |text: &str| {
+        text.bytes()
+            .map(|byte| format!("\\{byte:02x}"))
+            .collect::<String>()
+    };
+    let body = |offset, length| {
+        format!(
+            "i32.const 32 i32.const 0 i32.store i32.const 36 i32.const {offset} i32.store i32.const 40 i32.const {length} i32.store i32.const 32"
+        )
+    };
+    let source = format!(
+        r#"(module
+      (memory (export "memory") 2)
+      (global $heap (mut i32) (i32.const 8192))
+      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+        (local $result i32) global.get $heap local.set $result
+        global.get $heap local.get 3 i32.add global.set $heap local.get $result)
+      (data (i32.const 1024) "{}")
+      (data (i32.const 4096) "{}")
+      (func (export "memeloop:token-center/group-routing-v1@0.2.0#plan")
+        (param i32 i32) (result i32) {})
+      (func (export "memeloop:token-center/group-routing-v1@0.2.0#observe")
+        (param i32 i32) (result i32) {})
+    )"#,
+        escape(&plan),
+        escape(&observe),
+        body(1024, plan.len()),
+        body(4096, observe.len())
+    );
+    let mut module = wat::parse_str(source).unwrap();
+    let mut resolve = Resolve::default();
+    let (package, _) = resolve.push_path("wit/token-center.wit").unwrap();
+    let world = resolve
+        .select_world(&[package], Some("group-routing-plugin"))
+        .unwrap();
+    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8).unwrap();
+    ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap()
+}
+
 #[derive(Clone, Default)]
 struct SnapshotLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -279,34 +330,37 @@ fn seeded_sticky_order_is_repeatable_and_nonsticky_order_is_preserved() {
             let mut directive =
                 policy(tenant, Uuid::from_u128(id), Uuid::from_u128(id + 100)).directive;
             directive.stickiness = id % 2 == 0;
-            directive
+            crate::plugin::routing::GroupRoutingExecutionDirective {
+                directive,
+                transient_policy: None,
+            }
         })
         .collect();
     let native_tail: Vec<_> = directives
         .iter()
-        .filter(|d| !d.stickiness)
+        .filter(|d| !d.directive.stickiness)
         .cloned()
         .collect();
     let seed = Uuid::from_u128(123);
     let mut repeat = directives.clone();
-    sort_plan_candidates(seed, &mut directives);
-    sort_plan_candidates(seed, &mut repeat);
+    sort_execution_candidates(seed, &mut directives);
+    sort_execution_candidates(seed, &mut repeat);
     assert_eq!(directives, repeat);
-    assert!(directives[..8].iter().all(|d| d.stickiness));
+    assert!(directives[..8].iter().all(|d| d.directive.stickiness));
     assert_eq!(directives[8..], native_tail);
     // Sticky ordering depends on identity + request seed, not guest ordering.
     repeat[..8].reverse();
-    sort_plan_candidates(seed, &mut repeat);
+    sort_execution_candidates(seed, &mut repeat);
     assert_eq!(directives, repeat);
     assert!((124..140).all(|seed| {
         let mut other = directives.clone();
-        sort_plan_candidates(Uuid::from_u128(seed), &mut other);
+        sort_execution_candidates(Uuid::from_u128(seed), &mut other);
         other[8..] == native_tail
     }));
     assert!(
         (124..140).any(|seed| {
             let mut other = directives.clone();
-            sort_plan_candidates(Uuid::from_u128(seed), &mut other);
+            sort_execution_candidates(Uuid::from_u128(seed), &mut other);
             other[..8] != directives[..8]
         }),
         "different session seeds must not all select one fixed sticky ranking"
@@ -337,10 +391,6 @@ fn policy(tenant: Uuid, route: Uuid, account: Uuid) -> CandidatePolicy {
             recheck_ms: 100,
             stickiness: false,
         },
-        transient_policy: None,
-        transient_signal_enabled: false,
-        transient_signal: None,
-        transient_health_scope: None,
     }
 }
 
@@ -439,19 +489,4 @@ fn v2_health_scope_is_stable_and_isolates_route_group_plugin_revision_and_config
     ] {
         assert_ne!(scope.id, changed.id);
     }
-}
-
-#[test]
-fn durable_v1_never_serializes_runtime_scope_or_captures_v2_health_policy() {
-    let mut v2 = policy(Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
-    v2.transient_signal_enabled = true;
-    v2.transient_health_scope = Some(TransientHealthScope {
-        id: "a".repeat(64),
-        window_ms: 1_000,
-    });
-    assert!(!v2.durable_v1_compatible());
-    let encoded = serde_json::to_value(&v2).unwrap();
-    assert!(encoded.get("transient_health_scope").is_none());
-    assert!(encoded.get("transient_health_window_ms").is_none());
-    assert!(policy(Uuid::nil(), Uuid::nil(), Uuid::nil()).durable_v1_compatible());
 }

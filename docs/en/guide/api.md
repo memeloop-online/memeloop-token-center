@@ -37,7 +37,7 @@ A synchronous image request relays the upstream HTTP rejection status and origin
 
 Image requests with `input`, `POST /v1/generations` and `POST /v1/videos/generations` are asynchronous. New jobs return 202 on acceptance. A match on the effective `model` and `input` normalized for the original job returns that job with 200, without a new route or price lookup or a second quota reservation. Taking over an expired preparation still requires normal authorization and pricing.
 
-Use `GET /self/v1/generations/{job_id}` to check status and `DELETE` to request cancellation. Unclaimed queued jobs can be cancelled immediately. If cancellation after submission is unsupported, `DELETE` returns 400 and the gateway keeps polling with the reservation held. `cancelling` is not confirmation. Keep checking status; settlement follows the actual upstream outcome.
+Check `GET /self/v1/generations/{job_id}` and request cancellation only when the snapshot shows `can_cancel: true`. `DELETE` rechecks the current state in the transaction. If cancellation after submission is unsupported, `DELETE` returns 400 and the gateway keeps polling with the reservation held. While `cancelling`, check status instead of requesting cancellation again. Settlement follows the actual upstream outcome.
 
 ## Responses transport
 

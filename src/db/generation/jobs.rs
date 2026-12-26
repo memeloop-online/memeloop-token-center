@@ -10,7 +10,18 @@ use finish::{generation_assets_match, insert_generation_assets_in_transaction};
 
 const GENERATION_REQUEST_METADATA: &str =
     "metadata-only-json:{\"kind\":\"generation\",\"media_archived\":false}";
-const GENERATION_REPLAY_QUERY: &str = "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json, request_hash, lease_expires_at FROM generation_jobs WHERE key_id = $1 AND client_idempotency_key = $2";
+pub(super) const JOB_COLUMNS: &str = "j.id, j.created_at, j.updated_at, j.completed_at,
+    j.public_model, j.driver, j.billing_unit_snapshot, j.status, j.upstream_job_id,
+    j.estimated_units, j.billed_units, j.cost_micros, j.error_code, j.result_json,
+    j.lease_owner, j.lease_expires_at,
+    CAST(CASE WHEN j.staged_assets_json IS NULL THEN 0 ELSE 1 END AS BIGINT) AS finalizing";
+
+fn generation_replay_query() -> String {
+    format!(
+        "SELECT {JOB_COLUMNS}, j.request_hash FROM generation_jobs j
+             WHERE j.key_id = $1 AND j.client_idempotency_key = $2"
+    )
+}
 
 /// The stored driver determines how the effective input was normalized.
 /// Never expose the saved job before checking that same effective hash.
@@ -157,7 +168,7 @@ impl Database {
         client_key: &str,
     ) -> Result<Option<GenerationReplay>, AppError> {
         validate_idempotency_key(client_key, "Idempotency-Key")?;
-        let replay = sqlx::query(GENERATION_REPLAY_QUERY)
+        let replay = sqlx::query(sqlx::AssertSqlSafe(generation_replay_query()))
             .bind(key_id.to_string())
             .bind(client_key)
             .fetch_optional(&self.pool)
@@ -239,7 +250,7 @@ impl Database {
                 }
             }
 
-            if let Some(row) = sqlx::query(GENERATION_REPLAY_QUERY)
+            if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(generation_replay_query()))
                 .bind(input.key.key_id.to_string())
                 .bind(&idempotency.key)
                 .fetch_optional(&mut *transaction)
@@ -367,6 +378,7 @@ impl Database {
             driver: input.driver,
             billing_unit: input.billing_unit,
             status: "preparing".to_owned(),
+            can_cancel: false,
             upstream_job_id: None,
             estimated_units: input.estimated_units,
             billed_units: None,
@@ -778,6 +790,7 @@ impl Database {
             driver: input.driver,
             billing_unit: input.billing_unit,
             status: "queued".to_owned(),
+            can_cancel: true,
             upstream_job_id: None,
             estimated_units: input.estimated_units,
             billed_units: None,
@@ -793,9 +806,9 @@ impl Database {
         key_id: Uuid,
         limit: i64,
     ) -> Result<Vec<GenerationJobView>, AppError> {
-        let rows = sqlx::query(
-            "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json FROM generation_jobs WHERE key_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS} FROM generation_jobs j WHERE j.key_id = $1 ORDER BY j.created_at DESC, j.id DESC LIMIT $2",
+        )))
         .bind(key_id.to_string())
         .bind(limit)
         .fetch_all(&self.pool)
@@ -808,9 +821,9 @@ impl Database {
         key_id: Uuid,
         job_id: Uuid,
     ) -> Result<GenerationJobView, AppError> {
-        let row = sqlx::query(
-            "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json FROM generation_jobs WHERE id = $1 AND key_id = $2",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS} FROM generation_jobs j WHERE j.id = $1 AND j.key_id = $2",
+        )))
         .bind(job_id.to_string())
         .bind(key_id.to_string())
         .fetch_optional(&self.pool)
@@ -911,15 +924,19 @@ impl Database {
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
         lock_request_stats_writer_in_transaction(&mut transaction).await?;
-        let select = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT j.status, j.driver, j.lease_owner, j.lease_expires_at, j.staged_assets_json, j.created_at, j.tenant_id, j.public_model, r.id AS reservation_id, r.account_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start, r.status AS reservation_status, r.actual_micros FROM generation_jobs j JOIN usage_reservations r ON r.id = j.reservation_id WHERE j.id = $1 AND j.key_id = $2 FOR UPDATE"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT j.status, j.driver, j.lease_owner, j.lease_expires_at, j.staged_assets_json, j.created_at, j.tenant_id, j.public_model, r.id AS reservation_id, r.account_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start, r.status AS reservation_status, r.actual_micros FROM generation_jobs j JOIN usage_reservations r ON r.id = j.reservation_id WHERE j.id = $1 AND j.key_id = $2"
-            }
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => "FOR UPDATE",
+            DatabaseBackend::Sqlite => "",
         };
-        let row = sqlx::query(select)
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT j.status, j.driver, j.lease_owner, j.lease_expires_at,
+                    CAST(CASE WHEN j.staged_assets_json IS NULL THEN 0 ELSE 1 END AS BIGINT) AS finalizing,
+                    j.created_at, j.tenant_id, j.public_model, r.id AS reservation_id, r.account_id,
+                    r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start,
+                    r.status AS reservation_status, r.actual_micros
+               FROM generation_jobs j JOIN usage_reservations r ON r.id = j.reservation_id
+              WHERE j.id = $1 AND j.key_id = $2 {lock}"
+        )))
             .bind(job_id.to_string())
             .bind(key_id.to_string())
             .fetch_optional(&mut *transaction)
@@ -936,23 +953,15 @@ impl Database {
             transaction.commit().await?;
             return self.generation_job(key_id, job_id).await;
         }
-        if matches!(status.as_str(), "running" | "cancelling") {
-            let driver: String = row.try_get("driver")?;
-            if crate::generation::CancellationProtocol::for_driver(&driver).is_none() {
-                return Err(AppError::BadRequest(
-                    "this provider does not support cancellation after submission".into(),
-                ));
-            }
-            if status == "cancelling" {
-                transaction.commit().await?;
-                return self.generation_job(key_id, job_id).await;
-            }
-            let staged_assets: Option<String> = row.try_get("staged_assets_json")?;
-            if staged_assets.is_some() {
-                return Err(AppError::BadRequest(
-                    "generation result is already being finalized".into(),
-                ));
-            }
+        if status == "cancelling" {
+            transaction.commit().await?;
+            return self.generation_job(key_id, job_id).await;
+        }
+        let driver: String = row.try_get("driver")?;
+        if let Some(reason) = cancellation_blocker(&row, &status, &driver, now)? {
+            return Err(AppError::BadRequest(reason.into()));
+        }
+        if status == "running" {
             let requested = sqlx::query(
                 "UPDATE generation_jobs SET status = 'cancelling', next_attempt_at = $1, lease_owner = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = $2 WHERE id = $3 AND key_id = $4 AND status = 'running' AND staged_assets_json IS NULL",
             )
@@ -970,19 +979,6 @@ impl Database {
             transaction.commit().await?;
             return self.generation_job(key_id, job_id).await;
         }
-        if status != "queued" {
-            return Err(AppError::BadRequest(
-                "generation job cannot be cancelled in its current state".into(),
-            ));
-        }
-        let lease_owner: Option<String> = row.try_get("lease_owner")?;
-        let lease_expires_at: Option<i64> = row.try_get("lease_expires_at")?;
-        if lease_owner.is_some() && lease_expires_at.is_some_and(|expires_at| expires_at >= now) {
-            return Err(AppError::BadRequest(
-                "generation job is currently being submitted upstream".into(),
-            ));
-        }
-
         let reservation = UsageReservation {
             id: parse_uuid(row.try_get("reservation_id")?)?,
             account_id: parse_uuid(row.try_get("account_id")?)?,
@@ -1656,7 +1652,33 @@ async fn fail_preparing_generation_in_transaction(
     Ok(prepared)
 }
 
+// Evaluate the same rule on a read snapshot and under the cancellation lock.
+fn cancellation_blocker(
+    row: &AnyRow,
+    status: &str,
+    driver: &str,
+    now: i64,
+) -> Result<Option<&'static str>, AppError> {
+    Ok(match status {
+        "queued" => {
+            let owner: Option<String> = row.try_get("lease_owner")?;
+            let expires: Option<i64> = row.try_get("lease_expires_at")?;
+            (owner.is_some() && expires.is_some_and(|at| at >= now))
+                .then_some("generation job is currently being submitted upstream")
+        }
+        "running" if crate::generation::CancellationProtocol::for_driver(driver).is_none() => {
+            Some("this provider does not support cancellation after submission")
+        }
+        "running" => (row.try_get::<i64, _>("finalizing")? != 0)
+            .then_some("generation result is already being finalized"),
+        _ => Some("generation job cannot be cancelled in its current state"),
+    })
+}
+
 pub(super) fn generation_job_view(row: AnyRow) -> Result<GenerationJobView, AppError> {
+    let driver: String = row.try_get("driver")?;
+    let status: String = row.try_get("status")?;
+    let can_cancel = cancellation_blocker(&row, &status, &driver, unix_millis())?.is_none();
     let result_json: Option<String> = row.try_get("result_json")?;
     let mut result = result_json
         .map(|value| {
@@ -1681,9 +1703,10 @@ pub(super) fn generation_job_view(row: AnyRow) -> Result<GenerationJobView, AppE
         updated_at: row.try_get("updated_at")?,
         completed_at: row.try_get("completed_at")?,
         model: row.try_get("public_model")?,
-        driver: row.try_get("driver")?,
+        driver,
         billing_unit: row.try_get("billing_unit_snapshot")?,
-        status: row.try_get("status")?,
+        status,
+        can_cancel,
         upstream_job_id: row.try_get("upstream_job_id")?,
         estimated_units: row.try_get("estimated_units")?,
         billed_units: row.try_get("billed_units")?,

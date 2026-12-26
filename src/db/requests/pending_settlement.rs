@@ -103,7 +103,9 @@ fn digest(value: &Value) -> Result<String, AppError> {
     Ok(encode(value)?.1)
 }
 
-fn recovery_claim(row: &sqlx::any::AnyRow) -> Result<PendingProxySettlementClaim, AppError> {
+fn recovery_claim(
+    row: &sqlx::any::AnyRow,
+) -> Result<(PendingProxySettlementClaim, Value), AppError> {
     let request_id = parse_uuid(row.try_get("request_id")?)?;
     let tenant_id = parse_uuid(row.try_get("tenant_id")?)?;
     let key_id = parse_uuid(row.try_get("key_id")?)?;
@@ -148,7 +150,7 @@ fn recovery_claim(row: &sqlx::any::AnyRow) -> Result<PendingProxySettlementClaim
     if input_token_ceiling < 0 || output_token_ceiling < 0 {
         return Err(conflict());
     }
-    Ok(PendingProxySettlementClaim {
+    let claim = PendingProxySettlementClaim {
         request_id,
         tenant_id,
         key_id,
@@ -160,7 +162,14 @@ fn recovery_claim(row: &sqlx::any::AnyRow) -> Result<PendingProxySettlementClaim
         input_token_ceiling,
         output_token_ceiling,
         requested_service_tier,
-    })
+    };
+    Ok((claim, contract))
+}
+
+pub(crate) enum DispatchPlan<'a> {
+    Current,
+    First(FirstDispatch<'a>),
+    Switch(SwitchProxyCandidateInput<'a>),
 }
 
 pub(crate) struct FirstDispatch<'a> {
@@ -182,7 +191,7 @@ struct ContractTerms {
 }
 
 impl FirstDispatch<'_> {
-    fn terms(self) -> Result<ContractTerms, AppError> {
+    fn terms(&self) -> Result<ContractTerms, AppError> {
         Ok(ContractTerms {
             account_id: self.reservation.account_id,
             mode: self.reservation.enforcement_mode.as_str().to_owned(),
@@ -268,9 +277,6 @@ fn dispatch_version(partition: &str) -> String {
     )
 }
 
-// API journal integration is a separate owner/PR. These entry points must land
-// without requiring an output-path writer to edit the database implementation.
-#[allow(dead_code)]
 impl Database {
     #[cfg(test)]
     pub(crate) async fn claim_pending_proxy_settlement(
@@ -311,10 +317,11 @@ impl Database {
             tier,
             created,
             checkout,
-            first,
+            first.map_or(DispatchPlan::Current, DispatchPlan::First),
             Uuid::now_v7(),
         )
         .await
+        .map(|(claim, _)| claim)
     }
 
     // The caller retains this fresh fence only while awaiting the first
@@ -324,12 +331,18 @@ impl Database {
         &self,
         owner: &ProxyRequestOwner,
         fence: Uuid,
-    ) -> Result<Option<PendingProxySettlementClaim>, AppError> {
+    ) -> Result<Option<(PendingProxySettlementClaim, UsageReservation)>, AppError> {
+        // A first dispatch may have committed a resize before its caller
+        // observed the new reservation. Recover both from the same snapshot.
         let row = sqlx::query(
-            "SELECT request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json
-             FROM pending_proxy_settlements p WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3
-               AND reservation_id=$4 AND owner_token=$5 AND fence=$6 AND state='pending'
-               AND receipt_id IS NULL AND unknown_reason IS NULL
+            "SELECT p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,
+                    r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.rate_window_start,r.price_snapshot_json
+             FROM pending_proxy_settlements p JOIN usage_reservations r
+               ON r.id=p.reservation_id AND r.key_id=p.key_id AND r.account_id=p.account_id
+             WHERE p.request_id=$1 AND p.tenant_id=$2 AND p.key_id=$3
+               AND p.reservation_id=$4 AND p.owner_token=$5 AND p.fence=$6 AND p.state='pending'
+               AND p.receipt_id IS NULL AND p.unknown_reason IS NULL
+               AND r.status='reserved' AND r.reserved_units=0 AND r.price_snapshot_json IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=p.request_id)",
         )
         .bind(owner.request_id.to_string())
@@ -340,7 +353,36 @@ impl Database {
         .bind(fence.to_string())
         .fetch_optional(&self.pool)
         .await?;
-        row.as_ref().map(recovery_claim).transpose()
+        let Some(row) = row else { return Ok(None) };
+        let (claim, contract) = recovery_claim(&row)?;
+        let mode: String = row.try_get("enforcement_mode")?;
+        let reserved_micros: i64 = row.try_get("reserved_micros")?;
+        let reserved_tokens: i64 = row.try_get("reserved_tokens")?;
+        let snapshot: String = row.try_get("price_snapshot_json")?;
+        if contract["mode"] != mode
+            || contract["reserved_micros"] != reserved_micros
+            || contract["price_snapshot"] != snapshot
+            || claim
+                .input_token_ceiling
+                .checked_add(claim.output_token_ceiling)
+                != Some(reserved_tokens)
+        {
+            return Err(conflict());
+        }
+        let price: ModelPrice = serde_json::from_str(&snapshot).map_err(|_| conflict())?;
+        let reservation = UsageReservation {
+            id: claim.reservation_id,
+            account_id: claim.account_id,
+            key_id: claim.key_id,
+            enforcement_mode: EnforcementMode::from_storage(&mode).ok_or_else(conflict)?,
+            reserved_micros,
+            reserved_tokens,
+            rate_window_start: row.try_get("rate_window_start")?,
+            input_micros_per_million: price.input_micros_per_million,
+            output_micros_per_million: price.output_micros_per_million,
+            price_tiers: price.tiers,
+        };
+        Ok(Some((claim, reservation)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -352,9 +394,9 @@ impl Database {
         requested_service_tier: Option<&str>,
         request_created_at: Option<i64>,
         mut checkout: Option<crate::db::AdmissionConnection>,
-        first: Option<FirstDispatch<'_>>,
+        plan: DispatchPlan<'_>,
         fence: Uuid,
-    ) -> Result<PendingProxySettlementClaim, AppError> {
+    ) -> Result<(PendingProxySettlementClaim, Option<UsageReservation>), AppError> {
         if input_token_ceiling < 0 || output_token_ceiling < 0 {
             return Err(conflict());
         }
@@ -375,10 +417,11 @@ impl Database {
         };
         let postgres = matches!(self.backend, DatabaseBackend::PostgreSql);
         if postgres
+            && let DispatchPlan::First(first) = &plan
             && self.gateway_archive_retry_deadline().is_none()
             && let Some(at) = request_created_at
             && let Some(partition) = dispatch_partition(at)
-            && let Some(terms) = first.and_then(|hint| hint.terms().ok())
+            && let Ok(terms) = first.terms()
             && let Some(tokens) = input_token_ceiling.checked_add(output_token_ceiling)
         {
             let (json, digest) = encode(&contract_value(
@@ -449,7 +492,7 @@ impl Database {
                 .await?;
             if result.rows_affected() == 1 {
                 connection.finish();
-                return Ok(claim(terms.account_id, fence, digest));
+                return Ok((claim(terms.account_id, fence, digest), None));
             }
             checkout = Some(self.completed_read(connection));
         }
@@ -468,6 +511,25 @@ impl Database {
             request_created_at,
         )
         .await?;
+        // A failed new claim must leave the last dispatch's route, price and
+        // reservation intact. Read the claim terms only after the resize.
+        let resized = if let DispatchPlan::Switch(input) = plan {
+            if input.request_id != owner.request_id
+                || input.tenant_id != owner.tenant_id
+                || input.key.key_id != owner.key_id
+                || input.reservation.id != owner.reservation_id
+                || input.input_token_ceiling != input_token_ceiling
+                || input.output_token_ceiling != output_token_ceiling
+            {
+                return Err(conflict());
+            }
+            Some(
+                Box::pin(self.switch_proxy_candidate_in_transaction(&mut tx, input, &located))
+                    .await?,
+            )
+        } else {
+            None
+        };
         // Reuse the prepared UPDATE across dispatches on the same connection.
         let (timestamp, mut partition) = if let super::partition::RequestPartition::Located(at) =
             located
@@ -593,7 +655,7 @@ impl Database {
         {
             std::future::pending::<()>().await;
         }
-        Ok(claim(account_id, fence, contract_digest))
+        Ok((claim(account_id, fence, contract_digest), resized))
     }
 
     pub(crate) async fn mark_pending_proxy_settlement_unknown(
@@ -697,7 +759,7 @@ impl Database {
             let Ok(receipt_id) = Uuid::parse_str(&receipt_id) else {
                 continue;
             };
-            let Ok(claim) = recovery_claim(&row) else {
+            let Ok((claim, _)) = recovery_claim(&row) else {
                 continue;
             };
             let Some(operational_digest) =

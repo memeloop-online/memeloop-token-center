@@ -13602,7 +13602,7 @@
         ],
         "operationId": "cancelOperatorGeneration",
         "summary": "Request cancellation of a queued or running generation job",
-        "description": "A global service credential must explicitly select a tenant. Tenant-scoped credentials remain fixed to their tenant.\nAs with self-service cancellation, unsupported cancellation after submission returns 400\nwithout stopping polling or releasing the reservation. `cancelling` is not confirmation;\nsettlement follows the actual upstream outcome.\n",
+        "description": "A global service credential must explicitly select a tenant. Tenant-scoped credentials remain fixed to their tenant.\nUse `can_cancel` to offer cancellation. DELETE rechecks the current job state in the transaction.\nAs with self-service cancellation, unsupported cancellation after submission returns 400\nwithout stopping polling or releasing the reservation. `cancelling` is not confirmation;\nsettlement follows the actual upstream outcome.\n",
         "security": [
           {
             "serviceBearer": []
@@ -14994,7 +14994,7 @@
         ],
         "operationId": "cancelOwnGenerationJob",
         "summary": "Request cancellation of an owned generation job",
-        "description": "A queued job without an active worker lease is cancelled and refunded atomically.\nRunning jobs support cancellation only on `volcengine-seedance` and `comfyui`.\nUnsupported cancellation after submission returns 400 without stopping polling\nor releasing the reservation. `cancelling` is a request, not confirmation.\nConfirmed cancellation releases the reservation; otherwise polling continues\nand settlement follows the actual upstream outcome. Repeated requests for\nsupported jobs in `cancelling` or `cancelled` are idempotent. Preparing,\nsubmitting, finalizing, succeeded and failed jobs cannot be cancelled (400).\n",
+        "description": "Use `can_cancel` to offer cancellation. DELETE rechecks the current job state in the transaction.\nA queued job without an active submission lease is cancelled and refunded atomically.\nUnsupported cancellation after submission returns 400 without stopping polling\nor releasing the reservation. `cancelling` is a request, not confirmation.\nConfirmed cancellation releases the reservation; otherwise polling continues\nand settlement follows the actual upstream outcome. Repeated requests for\nsupported jobs in `cancelling` or `cancelled` are idempotent. Preparing,\nsubmitting, finalizing, succeeded and failed jobs cannot be cancelled (400).\n",
         "security": [
           {
             "clientBearer": []
@@ -31789,6 +31789,7 @@
           "driver",
           "billing_unit",
           "status",
+          "can_cancel",
           "upstream_job_id",
           "estimated_units",
           "billed_units",
@@ -31845,6 +31846,10 @@
               "failed",
               "cancelled"
             ]
+          },
+          "can_cancel": {
+            "type": "boolean",
+            "description": "Whether a new cancellation can be requested at the time of this snapshot.\nTrue for `queued` jobs without an active submission lease, or `running` jobs\nwhose protocol supports cancellation and whose result has not begun staging.\nFalse for all other states, including `cancelling`.\n"
           },
           "upstream_job_id": {
             "type": [

@@ -37,7 +37,7 @@ MTC 为客户端提供模型请求接口和凭证范围内的自助查询接口�
 
 带 `input` 的图片请求与 `POST /v1/generations`、`POST /v1/videos/generations` 均为异步任务。新任务受理返回 202。已有任务按原任务的规则规范化 `model` 和 `input` 后匹配，命中返回 200 和原任务，无需重新选路、查价或预扣额度。接管准备阶段已过期的任务仍须通过正常授权和计价。
 
-用 `GET /self/v1/generations/{job_id}` 查询任务，用 `DELETE` 请求取消。尚未被领取的排队任务可直接取消。若上游不支持提交后取消，`DELETE` 返回 400，网关继续轮询并保留预扣额度。`cancelling` 表示尚未确认取消；请继续查询，最终按上游实际结果结算。
+用 `GET /self/v1/generations/{job_id}` 查询任务。仅当快照中 `can_cancel` 为 `true` 时才发起取消；`DELETE` 会在事务内按当前状态重新判断。若上游不支持提交后取消，`DELETE` 返回 400，网关继续轮询并保留预扣额度。`cancelling` 表示取消尚未确认，请继续查询，不要重复发起。最终按上游实际结果结算。
 
 ## Responses 传输
 

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{db::Database, model::UsageReservation};
+use crate::{
+    db::{Database, DispatchPlan},
+    model::UsageReservation,
+};
 
 pub(in crate::api::proxy) struct CancellationGuard {
     owner: Option<Box<CancelledRequest>>,
@@ -49,22 +52,20 @@ impl DispatchPreparation {
 impl CancelledRequest {
     async fn register(
         &mut self,
-        reservation: &UsageReservation,
         input: i64,
         output: i64,
         tier: Option<&str>,
         checkout: Option<crate::db::AdmissionConnection>,
-        first: Option<crate::db::FirstDispatch<'_>>,
-    ) -> Result<crate::db::PendingProxySettlementClaim, AppError> {
+        plan: DispatchPlan<'_>,
+    ) -> Result<
+        (
+            crate::db::PendingProxySettlementClaim,
+            Option<UsageReservation>,
+        ),
+        AppError,
+    > {
         let fence = self.preparation.begin();
-        // Component preparation can resize the hold before the first claim.
-        // Drop must see that contract even if COMMIT wins but its reply is lost.
-        let initial = matches!(self.preparation, DispatchPreparation::RegisteringFirst(_));
-        if initial {
-            self.reservation.clone_from(reservation);
-        }
-        let claim = self
-            .database
+        self.database
             .claim_dispatch_with_fence(
                 &self.identity,
                 input,
@@ -72,14 +73,10 @@ impl CancelledRequest {
                 tier,
                 Some(self.request_created_at),
                 checkout,
-                first,
+                plan,
                 fence,
             )
-            .await?;
-        if !initial {
-            self.reservation.clone_from(reservation);
-        }
-        Ok(claim)
+            .await
     }
 }
 
@@ -123,20 +120,23 @@ impl CancellationGuard {
         &mut self,
         request: &BufferedRequest<'_>,
         checkout: Option<crate::db::AdmissionConnection>,
-        first: Option<crate::db::FirstDispatch<'_>>,
-    ) -> Result<(), AppError> {
+        plan: DispatchPlan<'_>,
+    ) -> Result<Option<UsageReservation>, AppError> {
         let owner = self
             .owner
             .as_mut()
             .ok_or(AppError::internal("cancellation_prepare_dispatch_1"))?;
-        let claim = owner
+        let (input, output) = match &plan {
+            DispatchPlan::Switch(next) => (next.input_token_ceiling, next.output_token_ceiling),
+            _ => (request.input_token_ceiling, request.output_token_ceiling),
+        };
+        let (claim, resized) = owner
             .register(
-                &request.reservation,
-                request.input_token_ceiling,
-                request.output_token_ceiling,
+                input,
+                output,
                 request.requested_service_tier.as_deref(),
                 checkout,
-                first,
+                plan,
             )
             .await?;
         // No await between consuming the first registration and invalidating
@@ -144,10 +144,13 @@ impl CancellationGuard {
         // inside a send, even if the provider never returns headers.
         owner.preparation = DispatchPreparation::MayHaveSent;
         owner.stage = "upstream_response_headers";
+        if let Some(reservation) = &resized {
+            owner.reservation.clone_from(reservation);
+        }
         // Each candidate's in-flight claim starts without delivery evidence.
         // Cancellation during its send must retain financial uncertainty.
         owner.pending.register_claim(claim);
-        Ok(())
+        Ok(resized)
     }
 
     pub(in crate::api::proxy) fn response_headers_received(&mut self) {
@@ -267,7 +270,6 @@ impl Drop for CancellationGuard {
                                 &owner.database,
                                 &owner.identity,
                                 *fence,
-                                &owner.reservation,
                                 duration_ms,
                             )
                             .await
@@ -331,18 +333,16 @@ mod tests {
             counter.start(),
             (f.owner.clone(), tokio::time::Instant::now(), created),
         );
-        let resized = f.resize_component(assignment).await;
-        assert_eq!(
-            (f.reservation.reserved_tokens, resized.reserved_tokens),
-            (30, 60)
-        );
+        assert_eq!(f.reservation.reserved_tokens, 30);
         let ready = Arc::new(tokio::sync::Notify::new());
         {
-            let registration = guard
-                .owner
-                .as_mut()
-                .unwrap()
-                .register(&resized, 40, 20, None, None, None);
+            let registration = guard.owner.as_mut().unwrap().register(
+                40,
+                20,
+                None,
+                None,
+                DispatchPlan::Switch(f.component_switch(assignment)),
+            );
             tokio::select! {
                 result = DISPATCH_COMMITTED.scope(ready.clone(), registration) => panic!("registration returned before cancellation: {result:?}"),
                 () = ready.notified() => {}

@@ -1732,12 +1732,20 @@ async fn running_cancellation_fences_the_polling_lease_and_refunds_only_after_co
         .unwrap()
         .expect("running job claim");
     assert_eq!(stale_claim.status, "running");
+    assert!(
+        database
+            .generation_job(key.key_id, job.job_id)
+            .await
+            .unwrap()
+            .can_cancel
+    );
 
     let cancelling = database
         .cancel_generation_job(key.key_id, job.job_id)
         .await
         .unwrap();
     assert_eq!(cancelling.status, "cancelling");
+    assert!(!cancelling.can_cancel);
     assert_eq!(
         database.key_view(&key).await.unwrap().available_balance,
         "9.75",
@@ -2330,6 +2338,13 @@ async fn an_active_generation_lease_blocks_client_cancellation() {
         .renew_generation_lease(job.job_id, "generation-test-worker")
         .await
         .unwrap();
+    assert!(
+        !database
+            .generation_job(key.key_id, job.job_id)
+            .await
+            .unwrap()
+            .can_cancel
+    );
     assert!(matches!(
         database.cancel_generation_job(key.key_id, job.job_id).await,
         Err(AppError::BadRequest(_))

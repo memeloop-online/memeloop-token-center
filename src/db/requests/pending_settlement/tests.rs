@@ -7,6 +7,7 @@ pub(crate) struct Fixture {
     isolated: PostgresTestDatabase,
     pub(crate) database: Database,
     key: AuthenticatedKey,
+    price: ModelPrice,
     pub(crate) owner: ProxyRequestOwner,
     pub(crate) reservation: UsageReservation,
 }
@@ -78,6 +79,7 @@ impl Fixture {
             isolated,
             database,
             key,
+            price,
             owner,
             reservation,
         })
@@ -91,28 +93,23 @@ impl Fixture {
         (created, assignment)
     }
 
-    pub(crate) async fn resize_component(&self, assignment: (Uuid, Uuid)) -> UsageReservation {
-        let price = self
-            .database
-            .upsert_model_price("receipt-model", "USD", Decimal::ONE, Decimal::ONE)
-            .await
-            .unwrap();
-        self.database
-            .switch_pending_proxy_candidate(SwitchProxyCandidateInput {
-                request_id: self.owner.request_id,
-                tenant_id: self.owner.tenant_id,
-                key: &self.key,
-                price: &price,
-                reservation: &self.reservation,
-                input_token_ceiling: 40,
-                output_token_ceiling: 20,
-                output_token_limit: None,
-                upstream_model: "receipt-model",
-                expected_assignment: assignment,
-                next_assignment: assignment,
-            })
-            .await
-            .unwrap()
+    pub(crate) fn component_switch(
+        &self,
+        assignment: (Uuid, Uuid),
+    ) -> SwitchProxyCandidateInput<'_> {
+        SwitchProxyCandidateInput {
+            request_id: self.owner.request_id,
+            tenant_id: self.owner.tenant_id,
+            key: &self.key,
+            price: &self.price,
+            reservation: &self.reservation,
+            input_token_ceiling: 40,
+            output_token_ceiling: 20,
+            output_token_limit: None,
+            upstream_model: "receipt-model",
+            expected_assignment: assignment,
+            next_assignment: assignment,
+        }
     }
 
     async fn claim(&self) -> PendingProxySettlementClaim {
@@ -403,10 +400,21 @@ async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
     );
     let fence = Uuid::now_v7();
     // Model losing the registration result after COMMIT but before any send.
-    f.database
-        .claim_dispatch_with_fence(&f.owner, 10, 20, None, None, None, None, fence)
+    let (_, resized) = f
+        .database
+        .claim_dispatch_with_fence(
+            &f.owner,
+            10,
+            20,
+            None,
+            None,
+            None,
+            DispatchPlan::Current,
+            fence,
+        )
         .await
         .unwrap();
+    assert!(resized.is_none());
     let created: i64 = sqlx::query_scalar("SELECT created_at FROM request_records WHERE id=$1")
         .bind(f.owner.request_id.to_string())
         .fetch_one(&f.database.pool)
@@ -426,20 +434,14 @@ async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
     ));
     assert!(
         !journal
-            .recover_cancelled_first_claim(
-                &f.database,
-                &f.owner,
-                Uuid::now_v7(),
-                &f.reservation,
-                10
-            )
+            .recover_cancelled_first_claim(&f.database, &f.owner, Uuid::now_v7(), 10)
             .await
             .unwrap()
     );
     f.assert_pending().await;
     assert!(
         journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, fence, &f.reservation, 10)
+            .recover_cancelled_first_claim(&f.database, &f.owner, fence, 10)
             .await
             .unwrap()
     );
@@ -448,12 +450,86 @@ async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
         .expect("pre-send cancellation must settle");
     assert!(
         !journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, fence, &f.reservation, 10)
+            .recover_cancelled_first_claim(&f.database, &f.owner, fence, 10)
             .await
             .unwrap()
     );
     f.assert_applied_once(0).await;
     journal.stop_for_test().await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn first_switch_rolls_back_a_stale_owner_and_recovers_the_committed_price_and_hold() {
+    let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
+        return;
+    };
+    let (created, original) = f.assign_component().await;
+    let next = (Uuid::now_v7(), Uuid::now_v7());
+    let price = f
+        .database
+        .upsert_model_price("standby", "USD", Decimal::from(2), Decimal::from(3))
+        .await
+        .unwrap();
+    let switch = || {
+        DispatchPlan::Switch(SwitchProxyCandidateInput {
+            price: &price,
+            upstream_model: "standby",
+            next_assignment: next,
+            ..f.component_switch(original)
+        })
+    };
+    let stale = ProxyRequestOwner {
+        token: Uuid::now_v7(),
+        ..f.owner.clone()
+    };
+    assert!(matches!(
+        f.database
+            .claim_dispatch_with_fence(
+                &stale,
+                40,
+                20,
+                None,
+                Some(created),
+                None,
+                switch(),
+                Uuid::now_v7()
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    // The same assignment CAS and original hold must still be usable.
+    let fence = Uuid::now_v7();
+    let (claim, resized) = f
+        .database
+        .claim_dispatch_with_fence(&f.owner, 40, 20, None, Some(created), None, switch(), fence)
+        .await
+        .unwrap();
+    let (recovered, reservation) = f
+        .database
+        .cancelled_first_claim(&f.owner, fence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim, recovered);
+    assert_eq!(
+        (claim.input_token_ceiling, claim.output_token_ceiling),
+        (40, 20)
+    );
+    for hold in [resized.unwrap(), reservation] {
+        assert_eq!(hold.id, f.reservation.id);
+        assert_eq!(hold.reserved_tokens, 60);
+        assert_eq!(hold.reserved_micros, 140);
+        assert_eq!(
+            hold.input_micros_per_million,
+            price.input_micros_per_million
+        );
+        assert_eq!(
+            hold.output_micros_per_million,
+            price.output_micros_per_million
+        );
+    }
+    f.assert_pending().await;
     f.close().await;
 }
 

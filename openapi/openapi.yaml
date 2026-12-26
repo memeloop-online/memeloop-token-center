@@ -6767,6 +6767,7 @@ paths:
       summary: Request cancellation of a queued or running generation job
       description: |
         A global service credential must explicitly select a tenant. Tenant-scoped credentials remain fixed to their tenant.
+        Use `can_cancel` to offer cancellation. DELETE rechecks the current job state in the transaction.
         As with self-service cancellation, unsupported cancellation after submission returns 400
         without stopping polling or releasing the reservation. `cancelling` is not confirmation;
         settlement follows the actual upstream outcome.
@@ -7417,8 +7418,8 @@ paths:
       operationId: cancelOwnGenerationJob
       summary: Request cancellation of an owned generation job
       description: |
-        A queued job without an active worker lease is cancelled and refunded atomically.
-        Running jobs support cancellation only on `volcengine-seedance` and `comfyui`.
+        Use `can_cancel` to offer cancellation. DELETE rechecks the current job state in the transaction.
+        A queued job without an active submission lease is cancelled and refunded atomically.
         Unsupported cancellation after submission returns 400 without stopping polling
         or releasing the reservation. `cancelling` is a request, not confirmation.
         Confirmed cancellation releases the reservation; otherwise polling continues
@@ -13662,7 +13663,7 @@ components:
 
     GenerationJob:
       type: object
-      required: [job_id, created_at, updated_at, completed_at, model, driver, billing_unit, status, upstream_job_id, estimated_units, billed_units, cost, error_code, result, assets]
+      required: [job_id, created_at, updated_at, completed_at, model, driver, billing_unit, status, can_cancel, upstream_job_id, estimated_units, billed_units, cost, error_code, result, assets]
       properties:
         job_id: { type: string, format: uuid }
         created_at: { type: integer, format: int64 }
@@ -13672,6 +13673,13 @@ components:
         driver: { type: string }
         billing_unit: { type: string, enum: [job, second, image, megapixel, million_tokens] }
         status: { type: string, enum: [preparing, queued, submitting, running, cancelling, succeeded, failed, cancelled] }
+        can_cancel:
+          type: boolean
+          description: |
+            Whether a new cancellation can be requested at the time of this snapshot.
+            True for `queued` jobs without an active submission lease, or `running` jobs
+            whose protocol supports cancellation and whose result has not begun staging.
+            False for all other states, including `cancelling`.
         upstream_job_id: { type: [string, 'null'] }
         estimated_units: { type: integer, format: int64 }
         billed_units: { type: [integer, 'null'], format: int64 }

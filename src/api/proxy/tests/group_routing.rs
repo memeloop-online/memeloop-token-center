@@ -6,64 +6,12 @@ use crate::{
         CreateGroupInput, GroupKind, GroupRoutingStrategy, ReplaceGroupMembersInput,
         UpdateGroupRoutingStrategyInput,
     },
+    group_routing::tests::routing_component,
     plugin::PluginRuntime,
 };
 use std::fs;
-use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
-use wit_parser::Resolve;
 
-fn routing_component(plan: &Value, observe: &Value) -> Vec<u8> {
-    let plan = plan.to_string();
-    let observe = observe.to_string();
-    let escape = |text: &str| {
-        text.bytes()
-            .map(|byte| format!("\\{byte:02x}"))
-            .collect::<String>()
-    };
-    let body = |offset, length| {
-        format!(
-            "i32.const 32 i32.const 0 i32.store i32.const 36 i32.const {offset} i32.store i32.const 40 i32.const {length} i32.store i32.const 32"
-        )
-    };
-    let source = format!(
-        r#"(module
-      (memory (export "memory") 2)
-      (global $heap (mut i32) (i32.const 8192))
-      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-        (local $result i32) global.get $heap local.set $result
-        global.get $heap local.get 3 i32.add global.set $heap local.get $result)
-      (data (i32.const 1024) "{}")
-      (data (i32.const 4096) "{}")
-      (func (export "memeloop:token-center/group-routing-v1@0.2.0#plan")
-        (param i32 i32) (result i32) {})
-      (func (export "memeloop:token-center/group-routing-v1@0.2.0#observe")
-        (param i32 i32) (result i32) {})
-    )"#,
-        escape(&plan),
-        escape(&observe),
-        body(1024, plan.len()),
-        body(4096, observe.len())
-    );
-    let mut module = wat::parse_str(source).unwrap();
-    let mut resolve = Resolve::default();
-    let (package, _) = resolve.push_path("wit/token-center.wit").unwrap();
-    let world = resolve
-        .select_world(&[package], Some("group-routing-plugin"))
-        .unwrap();
-    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8).unwrap();
-    ComponentEncoder::default()
-        .module(&module)
-        .unwrap()
-        .validate(true)
-        .encode()
-        .unwrap()
-}
-
-async fn install_strategy(
-    fixture: &mut ResilientRouteFixture,
-    label: &str,
-    observe_cooldown: u64,
-) -> (Uuid, i64) {
+async fn install_strategy(fixture: &mut ResilientRouteFixture, label: &str) -> (Uuid, i64) {
     let tenant_external_id = format!("resilient-{label}");
     let group = fixture
         .state
@@ -118,14 +66,12 @@ async fn install_strategy(
     sqlx::query("INSERT INTO model_route_included_provider_groups (tenant_id,model_route_id,provider_group_id,created_at) VALUES ($1,$2,$3,1)")
         .bind(group.tenant_id.to_string()).bind(&route_id).bind(group.id.to_string()).execute(&pool).await.unwrap();
     pool.close().await;
-    let directive = |cooldown, probe| {
-        json!({
-            "tenant_id":group.tenant_id.to_string(), "route_id":route_id,
-            "account_id":fixture.accounts[0].to_string(), "generation":generation,
-            "allow_transient_probe":probe, "cooldown_ms":cooldown,
-            "recovery_wait_ms":0, "recheck_ms":100, "stickiness":false
-        })
-    };
+    let directive = json!({
+        "tenant_id":group.tenant_id.to_string(), "route_id":route_id,
+        "account_id":fixture.accounts[0].to_string(), "generation":generation,
+        "allow_transient_probe":true, "cooldown_ms":0,
+        "recovery_wait_ms":0, "recheck_ms":100, "stickiness":false
+    });
     let root = fixture._directory.path().join("group-plugins");
     let package = root.join("recovery");
     fs::create_dir_all(&package).unwrap();
@@ -137,14 +83,7 @@ async fn install_strategy(
     })).unwrap()).unwrap();
     // The same plan tries an immediate transient probe in all tests. Hard
     // quota must reject this output and preserve native closed admission.
-    fs::write(
-        package.join("plugin.wasm"),
-        routing_component(
-            &json!({"candidates":[directive(0, true)]}),
-            &directive(observe_cooldown, false),
-        ),
-    )
-    .unwrap();
+    fs::write(package.join("plugin.wasm"), routing_component(&directive)).unwrap();
     fixture.state.plugins = PluginRuntime::load(root.to_str(), fixture.state.db.clone()).unwrap();
     (group.tenant_id, generation)
 }
@@ -154,7 +93,7 @@ async fn installed_hook_without_group_configuration_retains_native_candidates() 
     let upstream = MockServer::start().await;
     let label = "group-native-fast-path";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 0).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     assert!(fixture.state.plugins.has_group_routing_hooks());
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query("UPDATE provider_groups SET routing_strategy = NULL WHERE tenant_id = $1")
@@ -199,7 +138,7 @@ async fn installed_hook_without_group_configuration_retains_native_candidates() 
     pool.close().await;
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct HealthSnapshot {
     consecutive_failures: i64,
     cooldown_until: i64,
@@ -219,7 +158,7 @@ async fn broken_group_configuration_continues_to_the_upstream() {
         .await;
     let label = "group-broken-config-pass-through";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 0).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query("UPDATE provider_groups SET routing_strategy = $1 WHERE tenant_id = $2")
         .bind("{\"plugin_id\":42,\"config\":{}}")
@@ -263,6 +202,28 @@ async fn broken_group_configuration_continues_to_the_upstream() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     pool.close().await;
+}
+
+pub(super) async fn assert_order_only_snapshot(
+    state: &AppState,
+    tenant_id: Uuid,
+    selected: &crate::provider::AuthorizedUpstreamCandidate,
+) {
+    use crate::group_routing::durable::{capture, restore_selected};
+
+    let durable = capture(state).unwrap().unwrap();
+    assert_eq!(durable["policies"], json!([]));
+    let restored = restore_selected(
+        state,
+        Some(&durable),
+        tenant_id,
+        Some(selected.route_id),
+        selected.account_id,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(capture(&restored).unwrap().unwrap()["policies"], json!([]));
 }
 
 #[tokio::test]
@@ -374,45 +335,7 @@ async fn preferred_account_real_gateway_uses_order_without_overriding_native_hea
     .await
     .unwrap();
     assert_eq!(candidates[0].account_id, fixture.accounts[1]);
-    let snapshot = fixture.state.group_routing.as_ref().unwrap();
-    for candidate in &candidates {
-        assert!(
-            snapshot
-                .policy(
-                    candidate.route_id,
-                    candidate.account_id,
-                    candidate.credential_generation
-                )
-                .is_none(),
-            "order-only must never install recovery overrides"
-        );
-    }
-    let durable = crate::group_routing::durable::capture(&fixture.state)
-        .unwrap()
-        .unwrap();
-    assert!(durable["policies"].as_array().unwrap().is_empty());
-    let restored = crate::group_routing::durable::restore_selected(
-        &fixture.state,
-        Some(&durable),
-        group.tenant_id,
-        Some(candidates[0].route_id),
-        candidates[0].account_id,
-        Uuid::now_v7(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        restored
-            .group_routing
-            .as_ref()
-            .unwrap()
-            .policy(
-                candidates[0].route_id,
-                candidates[0].account_id,
-                preferred_generation
-            )
-            .is_none()
-    );
+    assert_order_only_snapshot(&fixture.state, group.tenant_id, &candidates[0]).await;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -469,7 +392,7 @@ async fn health(fixture: &ResilientRouteFixture, tenant: Uuid, generation: i64) 
 }
 
 #[tokio::test]
-async fn gateway_wasm_zero_transient_cooldown_recovers_only_after_durable_success() {
+async fn gateway_wasm_plan_and_customer_success_preserve_account_health() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -479,7 +402,7 @@ async fn gateway_wasm_zero_transient_cooldown_recovers_only_after_durable_succes
         .await;
     let label = "group-transient-recovery";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 12345).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     fixture
         .state
         .db
@@ -490,19 +413,19 @@ async fn gateway_wasm_zero_transient_cooldown_recovers_only_after_durable_succes
         )
         .await
         .unwrap();
-    assert!(health(&fixture, tenant, generation).await.cooldown_until > unix_millis());
+    let before = health(&fixture, tenant, generation).await;
+    assert!(before.cooldown_until > unix_millis());
+    assert_eq!(before.last_failure_kind, "unavailable");
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::OK);
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     responses_transport::wait_for_key_settlement(&fixture.state, fixture.key_id).await;
     fixture.state.routing_persistence.drain_for_test().await;
-    let recovered = health(&fixture, tenant, generation).await;
-    assert!(recovered.consecutive_failures > 0);
-    assert_eq!(recovered.last_failure_kind, "unavailable");
+    assert_eq!(health(&fixture, tenant, generation).await, before);
     let metrics = fixture.state.metrics.render(&Default::default());
     assert!(metrics.contains("phase=\"group_routing_plan\",outcome=\"returned\"} 1"));
-    assert!(!metrics.contains("phase=\"group_routing_observe\",outcome=\"returned\"} 1"));
+    assert!(metrics.contains("phase=\"group_routing_observe\",outcome=\"returned\"} 0"));
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let status: i64 = sqlx::query_scalar("SELECT status_code FROM request_records WHERE key_id = $1 ORDER BY created_at DESC LIMIT 1")
         .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
@@ -520,7 +443,7 @@ async fn gateway_same_wasm_probe_cannot_resurrect_hard_quota() {
         .await;
     let label = "group-hard-quota";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 0).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     let until = unix_millis() + 60_000;
     fixture
         .state
@@ -539,14 +462,12 @@ async fn gateway_same_wasm_probe_cannot_resurrect_hard_quota() {
     let response = send_resilient_chat(&fixture, None, false).await;
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
-    let after = health(&fixture, tenant, generation).await;
-    assert_eq!(after.cooldown_until, before.cooldown_until);
-    assert_eq!(after.last_failure_kind, "quota_exhausted");
-    assert_eq!(after.probe_lease_until, before.probe_lease_until);
+    assert_eq!(before.last_failure_kind, "quota_exhausted");
+    assert_eq!(health(&fixture, tenant, generation).await, before);
 }
 
 #[tokio::test]
-async fn gateway_wasm_observe_sets_transient_cooldown_without_replaying_503() {
+async fn gateway_wasm_preserves_account_health_without_replaying_503() {
     let upstream = MockServer::start().await;
     let standby = MockServer::start().await;
     Mock::given(method("POST"))
@@ -569,7 +490,7 @@ async fn gateway_wasm_observe_sets_transient_cooldown_without_replaying_503() {
         .await;
     let mut fixture =
         resilient_route_fixture(label, &[(upstream.uri(), 100), (standby.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 12345).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     fixture
         .state
         .db
@@ -580,6 +501,7 @@ async fn gateway_wasm_observe_sets_transient_cooldown_without_replaying_503() {
         )
         .await
         .unwrap();
+    let before = health(&fixture, tenant, generation).await;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert!(!response.status().is_success());
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
@@ -592,12 +514,8 @@ async fn gateway_wasm_observe_sets_transient_cooldown_without_replaying_503() {
         standby.received_requests().await.unwrap().is_empty(),
         "a confirmed POST response must not replay on the remaining authorized candidate"
     );
-    let before = health(&fixture, tenant, generation).await;
     fixture.state.routing_persistence.drain_for_test().await;
-    let observed = health(&fixture, tenant, generation).await;
-    assert_eq!(observed.last_failure_kind, before.last_failure_kind);
-    assert_eq!(observed.cooldown_until, before.cooldown_until);
-    assert_eq!(observed.updated_at, before.updated_at);
+    assert_eq!(health(&fixture, tenant, generation).await, before);
 }
 
 async fn install_component_provider(fixture: &mut ResilientRouteFixture) {
@@ -715,7 +633,7 @@ async fn gateway_component_small_normalized_response_fits_without_route_maximum_
 }
 
 #[tokio::test]
-async fn gateway_group_component_invalid_wire_response_observes_failure_without_replay() {
+async fn gateway_group_component_invalid_wire_response_preserves_health_without_replay() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/vendor/infer"))
@@ -729,7 +647,7 @@ async fn gateway_group_component_invalid_wire_response_observes_failure_without_
         .await;
     let label = "group-component-invalid-wire";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 12345).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     install_component_provider(&mut fixture).await;
     fixture
         .state
@@ -741,16 +659,13 @@ async fn gateway_group_component_invalid_wire_response_observes_failure_without_
         )
         .await
         .unwrap();
+    let before = health(&fixture, tenant, generation).await;
     let response = send_resilient_chat(&fixture, None, false).await;
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
-    let before = health(&fixture, tenant, generation).await;
     fixture.state.routing_persistence.drain_for_test().await;
-    let observed = health(&fixture, tenant, generation).await;
-    assert_eq!(observed.last_failure_kind, before.last_failure_kind);
-    assert_eq!(observed.cooldown_until, before.cooldown_until);
-    assert_eq!(observed.updated_at, before.updated_at);
+    assert_eq!(health(&fixture, tenant, generation).await, before);
 }
 
 #[tokio::test]
@@ -765,7 +680,7 @@ async fn gateway_component_hard_quota_survives_invalid_strategy_native_fallback(
         .await;
     let label = "group-component-hard-fallback";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 0).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     install_component_provider(&mut fixture).await;
     fixture
         .state
@@ -786,11 +701,8 @@ async fn gateway_component_hard_quota_survives_invalid_strategy_native_fallback(
     let response = send_resilient_chat(&fixture, None, false).await;
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
-    let after = health(&fixture, tenant, generation).await;
-    assert_eq!(after.last_failure_kind, "quota_exhausted");
-    assert_eq!(after.cooldown_until, before.cooldown_until);
-    assert_eq!(after.consecutive_failures, before.consecutive_failures);
-    assert_eq!(after.probe_lease_until, before.probe_lease_until);
+    assert_eq!(before.last_failure_kind, "quota_exhausted");
+    assert_eq!(health(&fixture, tenant, generation).await, before);
 }
 
 #[tokio::test]
@@ -806,7 +718,7 @@ async fn gateway_component_without_configured_strategy_dispatches_healthy_accoun
         .await;
     let label = "component-no-strategy-legacy";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 12345).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     install_component_provider(&mut fixture).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query("UPDATE provider_groups SET routing_strategy = NULL WHERE tenant_id = $1")
@@ -828,15 +740,8 @@ async fn gateway_component_without_configured_strategy_dispatches_healthy_accoun
         "normalized by component"
     );
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
-    let after = health(&fixture, tenant, generation).await;
-    assert_eq!(after.last_failure_kind, before.last_failure_kind);
-    assert_eq!(after.cooldown_until, before.cooldown_until);
-    assert_eq!(after.consecutive_failures, before.consecutive_failures);
-    assert_eq!(after.probe_lease_until, before.probe_lease_until);
-    assert_eq!(
-        after.updated_at, before.updated_at,
-        "a customer success is not an account health sample"
-    );
+    fixture.state.routing_persistence.drain_for_test().await;
+    assert_eq!(health(&fixture, tenant, generation).await, before);
 }
 
 #[tokio::test]
@@ -851,7 +756,7 @@ async fn gateway_component_without_configured_strategy_still_blocks_hard_quota()
         .await;
     let label = "component-no-strategy-hard-quota";
     let mut fixture = resilient_route_fixture(label, &[(upstream.uri(), 0)]).await;
-    let (tenant, generation) = install_strategy(&mut fixture, label, 12345).await;
+    let (tenant, generation) = install_strategy(&mut fixture, label).await;
     install_component_provider(&mut fixture).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     sqlx::query("UPDATE provider_groups SET routing_strategy = NULL WHERE tenant_id = $1")
@@ -877,12 +782,8 @@ async fn gateway_component_without_configured_strategy_still_blocks_hard_quota()
     let response = send_resilient_chat(&fixture, None, false).await;
     let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     assert_eq!(upstream.received_requests().await.unwrap().len(), 0);
-    let after = health(&fixture, tenant, generation).await;
-    assert_eq!(after.last_failure_kind, "quota_exhausted");
-    assert_eq!(after.cooldown_until, before.cooldown_until);
-    assert_eq!(after.consecutive_failures, before.consecutive_failures);
-    assert_eq!(after.probe_lease_until, before.probe_lease_until);
-    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(before.last_failure_kind, "quota_exhausted");
+    assert_eq!(health(&fixture, tenant, generation).await, before);
 }
 
 #[tokio::test]
@@ -891,7 +792,7 @@ async fn stale_refresh_enters_group_policy_with_current_snapshot_and_one_budget(
     let label = "group-stale-refresh";
     let mut fixture =
         resilient_route_fixture(label, &[(upstream.uri(), 0), (upstream.uri(), 10)]).await;
-    let (tenant, _) = install_strategy(&mut fixture, label, 0).await;
+    let (tenant, _) = install_strategy(&mut fixture, label).await;
     let key = fixture
         .state
         .db

@@ -228,45 +228,12 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
         started.elapsed(),
         fixture.state.group_routing.is_some()
     );
-    let snapshot = fixture.state.group_routing.as_ref().unwrap();
-    for candidate in &candidates {
-        assert!(
-            snapshot
-                .policy(
-                    candidate.route_id,
-                    candidate.account_id,
-                    candidate.credential_generation
-                )
-                .is_none(),
-            "order-only must never install recovery overrides"
-        );
-    }
-    let durable = crate::group_routing::durable::capture(&fixture.state)
-        .unwrap()
-        .unwrap();
-    assert!(durable["policies"].as_array().unwrap().is_empty());
-    let restored = crate::group_routing::durable::restore_selected(
+    super::group_routing::assert_order_only_snapshot(
         &fixture.state,
-        Some(&durable),
         group.tenant_id,
-        Some(candidates[0].route_id),
-        candidates[0].account_id,
-        Uuid::now_v7(),
+        &candidates[0],
     )
-    .await
-    .unwrap();
-    assert!(
-        restored
-            .group_routing
-            .as_ref()
-            .unwrap()
-            .policy(
-                candidates[0].route_id,
-                candidates[0].account_id,
-                preferred_generation
-            )
-            .is_none()
-    );
+    .await;
     // Exercise the real shared quota read and guest order after a controlled wait.
     // The established healthy account must survive past the former 250ms cut,
     // while a wait exceeding the single request budget retains native order.

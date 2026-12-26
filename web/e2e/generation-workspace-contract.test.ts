@@ -24,8 +24,9 @@ const baseJob = {
   key_alias: 'Fixture key',
   currency: 'USD',
 };
-const queuedJob = { ...baseJob, job_id: '019f0000-0000-7000-8000-000000000099', model: 'fixture-video-queued', status: 'queued' };
-const doneJob = { ...baseJob, job_id: '019f0000-0000-7000-8000-000000000097', model: 'fixture-image-done', status: 'succeeded', completed_at: 1_700_000_100_000 };
+const queuedJob = { ...baseJob, job_id: '019f0000-0000-7000-8000-000000000099', model: 'fixture-video-queued', status: 'queued', can_cancel: true };
+const runningJob = { ...baseJob, job_id: '019f0000-0000-7000-8000-000000000096', model: 'fixture-video-running', status: 'running', can_cancel: false };
+const doneJob = { ...baseJob, job_id: '019f0000-0000-7000-8000-000000000097', model: 'fixture-image-done', status: 'succeeded', can_cancel: false, completed_at: 1_700_000_100_000 };
 
 async function settle(page: Page) {
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
@@ -47,7 +48,7 @@ test('generation workspace keeps job lifecycle distinct from request traffic and
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.route('**/internal/v1/generations?**', route => route.fulfill({ json: [queuedJob, doneJob] }));
+    await page.route('**/internal/v1/generations?**', route => route.fulfill({ json: [queuedJob, runningJob, doneJob] }));
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/generation-workspace.html`);
     const panel = page.locator('.operator-generations');
     await panel.getByText('fixture-video-queued').waitFor();
@@ -56,12 +57,15 @@ test('generation workspace keeps job lifecycle distinct from request traffic and
     assert.equal(await panel.getByRole('button', { name: 'Image requests requiring review', exact: true }).count(), 0,
       'request reconciliation belongs to Requests, not generation jobs');
 
-    // Truthful status copy: queued reads Pending, succeeded reads Completed.
+    // Truthful status copy: queued reads Pending, running reads Generating, succeeded reads Completed.
     const queuedRow = panel.locator('tbody tr', { hasText: 'fixture-video-queued' });
+    const runningRow = panel.locator('tbody tr', { hasText: 'fixture-video-running' });
     const doneRow = panel.locator('tbody tr', { hasText: 'fixture-image-done' });
     await queuedRow.getByText('Pending', { exact: true }).waitFor();
+    await runningRow.getByText('Generating', { exact: true }).waitFor();
     await doneRow.getByText('Completed', { exact: true }).waitFor();
     assert.equal(await doneRow.getByRole('button', { name: 'Cancel', exact: true }).count(), 0, 'finished jobs render no cancel action');
+    assert.equal(await runningRow.getByRole('button', { name: 'Cancel', exact: true }).count(), 0, 'running jobs with can_cancel=false render no cancel action');
     assert.equal(await queuedRow.getByRole('button', { name: 'Cancel', exact: true }).isEnabled(), true);
 
     // Visual artifacts through the real application shell: theme x width.

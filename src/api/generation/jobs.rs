@@ -63,19 +63,13 @@ pub(in crate::api) async fn create_generation_for_modality(
         ));
     }
     if let Some(replay) = replay {
-        // Only Seedance rewrites input. The HTTP JSON video profiles validate
-        // without rewriting, so a replay needs no live account configuration.
-        if replay.driver() == "volcengine-seedance" {
-            crate::generation::GenerationProtocolAdapter::SeedanceV3
-                .normalize_input(&mut body.input)?;
-        }
+        crate::generation::GenerationProtocolAdapter::normalize_replay(
+            replay.driver(),
+            &mut body.input,
+            requested_modality,
+        )?;
         let hash = crate::generation::generation_request_hash(&body.model, &body.input);
         let job = replay.checked_job(&hash)?;
-        if requested_modality == Some("image") && job.driver != "comfyui" {
-            return Err(AppError::upstream(
-                "generation_route_for_does_not_support_generation",
-            ));
-        }
         return Ok((StatusCode::OK, Json(job)).into_response());
     }
     let job_id = Uuid::now_v7();
@@ -100,20 +94,16 @@ pub(in crate::api) async fn create_generation_for_modality(
             ));
         }
     }
-    adapter.normalize_input(&mut body.input)?;
-    // Hash and archive exactly the normalized request that the worker will
-    // submit. This prevents alternate `duration`/`--dur` spellings from
-    // reserving one amount while asking a permissive provider for another.
+    let generation_price = state
+        .db
+        .generation_price(&body.model, &key.currency)
+        .await?;
+    let estimated_units = adapter.prepare_input(&generation_price.billing_unit, &mut body.input)?;
     let request_hash = crate::generation::generation_request_hash(&body.model, &body.input);
     let idempotency = client_key.map(|key| GenerationJobIdempotency {
         key: key.to_owned(),
         request_hash: request_hash.clone(),
     });
-    let generation_price = state
-        .db
-        .generation_price(&body.model, &key.currency)
-        .await?;
-    let estimated_units = adapter.estimated_units(&generation_price.billing_unit, &body.input)?;
     if adapter == crate::generation::GenerationProtocolAdapter::TkmarketSeedanceV1
         && key.policy.enforcement_mode != crate::model::EnforcementMode::MeteredUnlimited
     {
@@ -121,15 +111,9 @@ pub(in crate::api) async fn create_generation_for_modality(
             "tkmarket video requires metered_unlimited: the supplier publishes no guaranteed token bound".into(),
         ));
     }
-    let mut reservation_price = generation_price
+    let reservation_price = generation_price
         .reservation_price()
         .ok_or_else(|| AppError::BadRequest("generation price is too large".into()))?;
-    if generation_price.billing_unit == "megapixel" {
-        // A megapixel price is stored in micros per 1,000,000 pixels. Pixel
-        // counts are the internal reservation unit so fractional megapixels
-        // settle exactly instead of rounding every image up to a whole MP.
-        reservation_price.output_micros_per_million = generation_price.micros_per_unit;
-    }
     let routing_snapshot = crate::generation::group_routing::snapshot(&state)?;
     let archived = serde_json::to_vec(&json!({
         "model": body.model,
@@ -245,9 +229,4 @@ pub(in crate::api) async fn create_generation_for_modality(
             Err(error)
         }
     }
-}
-
-#[cfg(test)]
-pub(in crate::api) fn normalize_seedance_duration(input: &mut Value) -> Result<i64, AppError> {
-    crate::generation::normalize_seedance_duration(input)
 }

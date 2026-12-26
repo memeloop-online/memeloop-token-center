@@ -2,7 +2,6 @@ use super::*;
 use crate::db::UpstreamFailureKind;
 use std::sync::Arc;
 
-mod admission;
 mod anthropic;
 mod candidates;
 mod capacity;
@@ -32,9 +31,6 @@ mod readiness;
 mod route_types;
 
 pub(super) use crate::provider::PROXY_ROUTING_POLICY;
-pub(super) use admission::{
-    AdmittedProxyRouteInput, NextSendableProxyRouteInput, prepare_admitted_proxy_route,
-};
 pub(super) use candidates::{
     CandidatePreparationSummary, candidate_reservation_bounds, exhausted_candidate_error,
     next_planned_proxy_candidate, prepared_input_reservation_bound, retain_pinned_text_candidates,

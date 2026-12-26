@@ -477,6 +477,8 @@ async fn generation_endpoints_enforce_route_modality_and_operator_cancel_scope()
     assert_eq!(listed[0]["job_id"], job_id);
     assert_eq!(listed[0]["tenant_external_id"], fixture.tenant);
     assert_eq!(listed[0]["key_id"], fixture.key_id.to_string());
+    assert_eq!(created["can_cancel"], true);
+    assert_eq!(listed[0]["can_cancel"], true);
 
     let forbidden = control
         .clone()
@@ -525,6 +527,7 @@ async fn generation_endpoints_enforce_route_modality_and_operator_cancel_scope()
     )
     .unwrap();
     assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["can_cancel"], false);
 }
 
 #[tokio::test]
@@ -581,6 +584,7 @@ async fn generation_cancel_endpoints_leave_submitted_video_pollable() {
         .pop()
         .unwrap();
     assert_eq!(job.status, "running");
+    assert!(!job.can_cancel);
     let id = job.job_id;
     let balance = generation_fixture_balance(&fixture).await;
     for (role, uri, token) in [
