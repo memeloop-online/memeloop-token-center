@@ -10,7 +10,10 @@ use tokio_tungstenite::{
     },
 };
 
-pub(in crate::api) type Socket = WebSocketStream<reqwest::Upgraded>;
+mod observed;
+use observed::Observed;
+
+pub(in crate::api) type Socket<S = reqwest::Upgraded> = WebSocketStream<Observed<S>>;
 pub(in crate::api) enum Handshake {
     Connected(Box<Socket>),
     Rejected(reqwest::Response),
@@ -83,7 +86,7 @@ pub(in crate::api) async fn connect(
     };
     Ok(Handshake::Connected(Box::new(
         WebSocketStream::from_raw_socket(
-            upgraded,
+            Observed::new(upgraded),
             Role::Client,
             Some(
                 WebSocketConfig::default()
@@ -116,22 +119,96 @@ fn validate_upgrade(response: &reqwest::Response, expected: &str) -> Result<(), 
     Ok(())
 }
 
-// Inspect only already available input. A quiet socket is not proof of liveness:
-// once send starts, even a write error must remain delivery-unknown.
-pub(in crate::api) async fn reusable<S>(socket: &mut WebSocketStream<S>) -> bool
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::api) enum IdleFailure {
+    Closed,
+    ResidualFrame,
+    PartialMessage,
+    ReadError,
+    FlushError,
+    TaskStopped,
+    Expired,
+}
+
+// The task owns both halves. Cancellation must also stop a blocked Pong flush.
+pub(in crate::api) struct Idle<S = reqwest::Upgraded> {
+    claim: Option<tokio::sync::oneshot::Sender<()>>,
+    owner: tokio::task::JoinHandle<Result<Socket<S>, IdleFailure>>,
+}
+
+impl<S> Drop for Idle<S> {
+    fn drop(&mut self) {
+        self.owner.abort();
+    }
+}
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Idle<S> {
+    pub(in crate::api) fn start(mut socket: Socket<S>) -> Self {
+        let (claim, mut claimed) = tokio::sync::oneshot::channel();
+        let owner = tokio::spawn(async move {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    result = &mut claimed => {
+                        result.map_err(|_| IdleFailure::TaskStopped)?;
+                        return Ok(socket);
+                    }
+                    frame = socket.next() => frame,
+                };
+                handle_idle(&mut socket, frame).await?;
+                tokio::task::yield_now().await;
+            }
+        });
+        Self {
+            claim: Some(claim),
+            owner,
+        }
+    }
+
+    pub(in crate::api) async fn resume(mut self) -> Result<Socket<S>, IdleFailure> {
+        // The owner may already have exited with the actual failure reason.
+        if let Some(claim) = self.claim.take() {
+            let _ = claim.send(());
+        }
+        let mut socket = (&mut self.owner)
+            .await
+            .map_err(|_| IdleFailure::TaskStopped)??;
+        reusable(&mut socket).await?;
+        Ok(socket)
+    }
+}
+
+async fn handle_idle<S>(
+    socket: &mut WebSocketStream<S>,
+    frame: Option<tokio_tungstenite::tungstenite::Result<Message>>,
+) -> Result<(), IdleFailure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    loop {
-        match socket.next().now_or_never() {
-            None => return socket.flush().await.is_ok(),
-            Some(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
-                tokio::task::yield_now().await;
-            }
-            // Unclaimed data must not be attributed to the next turn either.
-            Some(_) => return false,
-        }
+    match frame {
+        // Tungstenite queued the matching Pong during read.
+        Some(Ok(Message::Ping(_))) => socket.flush().await.map_err(|_| IdleFailure::FlushError),
+        Some(Ok(Message::Pong(_))) => Ok(()),
+        None | Some(Ok(Message::Close(_))) => Err(IdleFailure::Closed),
+        Some(Ok(_)) => Err(IdleFailure::ResidualFrame),
+        Some(Err(_)) => Err(IdleFailure::ReadError),
     }
+}
+
+// Drain frames queued across handoff. A quiet socket is not proof of liveness:
+// once send starts, even a write error must remain delivery-unknown.
+async fn reusable<S>(socket: &mut Socket<S>) -> Result<(), IdleFailure>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    while let Some(frame) = socket.next().now_or_never() {
+        handle_idle(socket, frame).await?;
+        tokio::task::yield_now().await;
+    }
+    if !socket.get_ref().between_messages() {
+        return Err(IdleFailure::PartialMessage);
+    }
+    socket.flush().await.map_err(|_| IdleFailure::FlushError)
 }
 
 pub(in crate::api) async fn send(
@@ -163,21 +240,128 @@ pub(in crate::api) async fn read<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{DuplexStream, duplex};
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
 
-    async fn pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+    async fn pair() -> (Socket<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (client, server) = duplex(1024);
         (
-            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(Observed::new(client), Role::Client, None).await,
             WebSocketStream::from_raw_socket(server, Role::Server, None).await,
         )
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_answers_before_resume_then_hands_back_same_socket() {
+        let (client, mut server) = pair().await;
+        let idle = Idle::start(client);
+        for payload in ["one", "two"] {
+            server.send(Message::Ping(payload.into())).await.unwrap();
+            let pong = tokio::time::timeout(std::time::Duration::from_secs(2), server.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(pong, Message::Pong(payload.into()));
+        }
+        let mut client = idle.resume().await.unwrap();
+        send(&mut client, "{}".into()).await.unwrap();
+        assert_eq!(
+            server.next().await.unwrap().unwrap(),
+            Message::Text("{}".into())
+        );
+        assert!(server.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_rejects_partial_text_read_ahead_with_terminal() {
+        for prefix in [
+            &b"\x81"[..],
+            b"\x81\x04la",
+            b"\x81\x7e\x01",
+            b"\x81\x7f\x00\x00",
+        ] {
+            let (mut client, mut server) = pair().await;
+            let bytes = [&b"\x81\x02{}"[..], prefix].concat();
+            server.get_mut().write_all(&bytes).await.unwrap();
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                Message::Text("{}".into())
+            );
+            assert!(client.next().now_or_never().is_none());
+            assert!(matches!(
+                Idle::start(client).resume().await,
+                Err(IdleFailure::PartialMessage)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_ping_does_not_clear_unfinished_text_fragment() {
+        let (client, mut server) = pair().await;
+        let idle = Idle::start(client);
+        server
+            .get_mut()
+            .write_all(b"\x01\x02la\x89\x01p")
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(std::time::Duration::from_secs(2), server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong, Message::Pong("p".into()));
+        assert!(matches!(
+            idle.resume().await,
+            Err(IdleFailure::PartialMessage)
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_accepts_completed_fragmented_turn_with_ping() {
+        let (mut client, mut server) = pair().await;
+        server
+            .get_mut()
+            .write_all(b"\x01\x01{\x89\x01p\x80\x01}")
+            .await
+            .unwrap();
+        assert_eq!(read(&mut client).await.unwrap(), serde_json::json!({}));
+        let _client = Idle::start(client).resume().await.unwrap();
+        assert_eq!(
+            server.next().await.unwrap().unwrap(),
+            Message::Pong("p".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_rejects_unclaimed_frames_across_handoff() {
+        for frame in [Message::Text("late".into()), Message::Binary("late".into())] {
+            let (client, mut server) = pair().await;
+            let idle = Idle::start(client);
+            server.send(frame).await.unwrap();
+            assert!(matches!(
+                idle.resume().await,
+                Err(IdleFailure::ResidualFrame)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_drop_releases_reader() {
+        let (client, mut server) = pair().await;
+        let idle = Idle::start(client);
+        tokio::task::yield_now().await;
+        drop(idle);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(2), server.next())
+            .await
+            .unwrap();
+        assert!(matches!(end, None | Some(Err(_))));
     }
 
     #[tokio::test]
     async fn websocket_idle_probe_drains_controls_and_detects_queued_close() {
         let (mut client, mut server) = pair().await;
         server.send(Message::Ping("probe".into())).await.unwrap();
-        assert!(reusable(&mut client).await);
+        reusable(&mut client).await.unwrap();
         assert_eq!(
             server.next().await.unwrap().unwrap(),
             Message::Pong("probe".into())
@@ -187,17 +371,17 @@ mod tests {
             .await
             .unwrap();
         server.close(None).await.unwrap();
-        assert!(!reusable(&mut client).await);
+        assert_eq!(reusable(&mut client).await, Err(IdleFailure::Closed));
     }
 
     #[tokio::test]
     async fn websocket_idle_failure_is_distinct_from_send_race() {
         let (mut client, server) = pair().await;
         drop(server);
-        assert!(!reusable(&mut client).await);
+        assert_eq!(reusable(&mut client).await, Err(IdleFailure::ReadError));
 
         let (mut client, server) = pair().await;
-        assert!(reusable(&mut client).await);
+        reusable(&mut client).await.unwrap();
         drop(server);
         assert_eq!(
             send(&mut client, "{}".into()).await,

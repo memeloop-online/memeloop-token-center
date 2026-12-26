@@ -75,7 +75,7 @@ impl Default for Session {
 
 #[derive(Default)]
 struct State {
-    idle: Option<Box<Native>>,
+    idle: Option<Box<Native<upstream::Idle>>>,
     empty_warmup: Option<String>,
     stateless: Option<Stateless>,
 }
@@ -160,8 +160,8 @@ enum Pending {
     },
 }
 
-struct Native {
-    socket: Socket,
+struct Native<S = Socket> {
+    socket: S,
     identity: Identity,
     response: String,
     created_at: Instant,
@@ -618,7 +618,13 @@ impl Turn {
                         .protocol
                         .as_ref()
                         .and_then(|protocol| protocol.control.clone());
-                    state.idle = Some(native);
+                    state.idle = Some(Box::new(Native {
+                        socket: upstream::Idle::start(native.socket),
+                        identity: native.identity,
+                        response: native.response,
+                        created_at: native.created_at,
+                        awaiting_ack: native.awaiting_ack,
+                    }));
                     return rule.map(|rule| (response, rule));
                 }
                 Some(Pending::EmptyWarmup(response)) => {
@@ -767,26 +773,27 @@ impl Turn {
             .take();
         let mut downstream = self.downstream.clone();
         let reusable = match idle {
-            Some(mut idle)
+            Some(idle)
                 if idle.identity == identity
                     && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
             {
                 let expired = socket_expired(idle.created_at, Instant::now(), max_connection_age);
                 // Check age only before reuse. A live turn keeps the socket it owns.
                 let ready = if expired {
-                    false
+                    Err(upstream::IdleFailure::Expired)
                 } else {
                     tokio::select! {
                         biased;
                         _ = downstream.changed() => return Err("downstream_disconnected"),
-                        ready = upstream::reusable(&mut idle.socket) => ready,
+                        ready = idle.socket.resume() => ready,
                     }
                 };
-                if !ready {
+                if let Err(reason) = &ready {
                     tracing::warn!(
                         request_id = %handshake.request_id,
                         continuation = self.previous.is_some(),
                         expired,
+                        idle_failure = ?reason,
                         missing_source = self
                             .previous
                             .is_some()
@@ -798,7 +805,7 @@ impl Turn {
                         return Err(MISSING);
                     }
                 }
-                ready.then_some((idle.socket, idle.created_at))
+                ready.ok().map(|socket| (socket, idle.created_at))
             }
             Some(old) if self.previous.is_some() => {
                 let old = &old.identity;
