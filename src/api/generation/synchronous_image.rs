@@ -388,7 +388,7 @@ pub(super) async fn execute_synchronous_image_request(
             } else {
                 crate::api::MediaAttemptTerminal::Inconclusive
             };
-            attempt.complete(terminal).await;
+            attempt.complete(terminal);
             return quarantine_image_request(context, None).await;
         }
     };
@@ -396,20 +396,14 @@ pub(super) async fn execute_synchronous_image_request(
     if !upstream_status.is_success() {
         // This route retains metadata only. The quota classifier returns its
         // prefetched bytes ahead of the unread supplier stream.
-        let mut response = transport.rejection_response(upstream);
-        if upstream_status == StatusCode::TOO_MANY_REQUESTS {
-            let (prefetched, kind) = crate::api::proxy::classify_image_rate_limit(response).await;
-            response = prefetched;
-            attempt
-                .complete(crate::generation::group_routing::media_rate_limit_terminal(
-                    kind,
-                ))
-                .await;
-        } else if let Some(terminal) =
-            crate::generation::group_routing::media_rejection_terminal(upstream_status)
-        {
-            attempt.complete(terminal).await;
-        }
+        let (response, _, terminal) = crate::api::proxy::inspect_http_rejection(
+            transport.rejection_response(upstream),
+            state,
+            route,
+            request_id,
+        )
+        .await;
+        attempt.complete(terminal);
         // Only an explicit rejection proves non-execution. A quota decision
         // changes route health, not whether this image can be generated again.
         if !upstream_status.is_client_error() || matches!(upstream_status.as_u16(), 408 | 425 | 429)
@@ -427,15 +421,11 @@ pub(super) async fn execute_synchronous_image_request(
     let response_bytes = match read_synchronous_image_response_bounded(upstream).await {
         Ok(bytes) => bytes,
         Err(ImageResponseReadError::Transport) => {
-            attempt
-                .complete(crate::api::MediaAttemptTerminal::invalid_response())
-                .await;
+            attempt.complete(crate::api::MediaAttemptTerminal::invalid_response());
             return quarantine_image_request(context, None).await;
         }
         Err(ImageResponseReadError::TooLarge) => {
-            attempt
-                .complete(crate::api::MediaAttemptTerminal::Inconclusive)
-                .await;
+            attempt.complete(crate::api::MediaAttemptTerminal::Inconclusive);
             return quarantine_image_request(context, None).await;
         }
     };
@@ -458,9 +448,7 @@ pub(super) async fn execute_synchronous_image_request(
             tracing::warn!(%request_id, error_category=error.diagnostic_category(),
                 "synchronous image response could not be delivered");
             if matches!(error, AppError::Upstream { .. }) {
-                attempt
-                    .complete(crate::api::MediaAttemptTerminal::invalid_response())
-                    .await;
+                attempt.complete(crate::api::MediaAttemptTerminal::invalid_response());
             }
             return quarantine_image_request(context, None).await;
         }
@@ -468,12 +456,7 @@ pub(super) async fn execute_synchronous_image_request(
     match commit_synchronous_image_terminal(context, image.status, None, &image.response_object)
         .await
     {
-        Ok(None) => {
-            attempt
-                .complete_committed(crate::api::MediaAttemptTerminal::Succeeded)
-                .await;
-            image.deliver(request_id)
-        }
+        Ok(None) => image.deliver(request_id),
         Ok(Some(winner)) => image_idempotency_replay_response(state, winner).await,
         Err(error) => {
             tracing::warn!(%request_id, error_category=error.diagnostic_category(),

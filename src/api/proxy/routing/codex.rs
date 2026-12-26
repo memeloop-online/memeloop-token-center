@@ -1,5 +1,5 @@
 use super::*;
-use crate::metrics::{CodexBadRequestRetry, CodexEgressFailureStage, CodexEgressPath};
+use crate::metrics::{CodexEgressFailureStage, CodexEgressPath};
 
 mod deferred;
 #[path = "codex/egress.rs"]
@@ -14,7 +14,7 @@ pub(in crate::api::proxy) mod send_diagnostics;
 #[path = "codex/wire_contract_tests.rs"]
 mod wire_contract_tests;
 
-use retry::{AttemptControl, CodexRetryState, observe_bad_request_disposition};
+use retry::observe_bad_request_disposition;
 pub(in crate::api::proxy) use retry::{CodexRetryTerminal, CodexRetryTerminalGuard};
 
 tokio::task_local! {
@@ -152,8 +152,8 @@ pub(super) async fn send_proxy_route(
     plan: &codex_transport::PreparedCodexRequest,
     candidate_rank: usize,
     outbound_attempt: usize,
-    recovery: &mut super::policy::PreExecutionRecovery,
-    within_attempt_budget: bool,
+    can_retry: bool,
+    previous: &mut Option<Box<upstream_error::RetainedResponse<'_>>>,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     let outbound_base_url = codex_transport::outbound_base_url(&route.route.base_url);
     network::validate_codex_transport(
@@ -164,8 +164,7 @@ pub(super) async fn send_proxy_route(
     )
     .await
     .map_err(|_| ProxySendError::CandidateUnavailable)?;
-    // Resolve once for the logical Responses POST, before retries and the
-    // HTTP / WebSocket split. The plan never receives payload or identity.
+    // Both transports use the prepared route's pinned session and body.
     let approved = state
         .providers
         .prepare_bound_post(
@@ -182,11 +181,6 @@ pub(super) async fn send_proxy_route(
     .ok_or(ProxySendError::CandidateUnavailable)?;
     let path = approved.map_or(codex_transport::RESPONSES_PATH, |approved| approved.path);
     let target_url = network::upstream_api_url(&outbound_base_url, path);
-    // `prepare_request_with_id` has forced the exact outbound document to be
-    // non-persistent. An HTTP 400 is still replayable only after a complete,
-    // bounded, domain-level classification identifies known transient
-    // semantics.
-    let mut retry = CodexRetryState::new(plan.store_disabled);
     let policy = retry::policy_for(state, &route.route);
     let transport_policy = runtime_transport_policy(&route.route.config)
         .map_err(|_| ProxySendError::CandidateUnavailable)?;
@@ -208,197 +202,130 @@ pub(super) async fn send_proxy_route(
         request: None,
         read_inactivity: std::time::Duration::ZERO,
     };
-    loop {
-        let (response, upstream_activity, egress_selection) = match send_codex_attempt(
-            state,
-            headers,
-            &target_url,
-            route,
-            session,
-            CodexAttemptContext {
-                request_id,
-                candidate_rank,
-                outbound_attempt,
-                transport_policy,
-                deadline,
+    let context = CodexAttemptContext {
+        request_id,
+        candidate_rank,
+        outbound_attempt,
+        transport_policy,
+        deadline,
+    };
+    let (response, upstream_activity, egress_selection) =
+        send_codex_attempt(state, headers, &target_url, route, session, context).await?;
+    // A new response owns cancellation capture before any body inspection.
+    upstream_error::supersede(previous);
+    let (response, codex_transient_bad_request) = if response.status() == StatusCode::BAD_REQUEST {
+        let archive_identity = RESPONSE_ARCHIVE_IDENTITY
+            .try_with(|identity| *identity)
+            .ok();
+        let (disposition, response) = codex_transport::inspect_bad_request_response(
+            response,
+            request_id,
+            policy,
+            super::signed_forward_revision_is_current(state, &route.route),
+            |response| {
+                if let Some(identity) = archive_identity {
+                    drop(response.with_original_archive_capture(state, identity));
+                }
             },
         )
-        .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                retry
-                    .outcome()
-                    .observe_terminal(&state.metrics, CodexRetryTerminal::Failed);
-                return Err(error);
-            }
-        };
-        let (response, codex_transient_bad_request) =
-            if response.status() == StatusCode::BAD_REQUEST {
-                let archive_identity = RESPONSE_ARCHIVE_IDENTITY
-                    .try_with(|identity| *identity)
-                    .ok();
-                let (disposition, response) = codex_transport::inspect_bad_request_response(
+        .await;
+        observe_bad_request_disposition(&state.metrics, disposition);
+        (
+            response,
+            disposition == codex_transport::BadRequestDisposition::DefiniteTransient,
+        )
+    } else {
+        (response, false)
+    };
+    if !response.status().is_success() {
+        return Ok(ProxyRouteResponse {
+            rejection_quota: None,
+            admission_authority: None,
+            preoutput_quota: None,
+            deferred_replay: None,
+            preoutput_replay_proven: false,
+            codex_transient_bad_request,
+            egress_selection,
+            response,
+            upstream_activity,
+            codex_retry: CodexRetryTerminalGuard::inactive(),
+            sse_framing_limits: transport_policy.sse_framing_limits,
+        });
+    }
+    // A synthesized Content-Type may split an upstream chunk during
+    // admission. Only the original declared SSE boundary proves no
+    // conflicting event was already buffered with the rejection.
+    let declared_event_stream = codex_transport::is_event_stream(&response);
+    let content_type_class = codex_transport::content_type_class(&response);
+    let http_version = codex_transport::http_version_class(&response);
+    match codex_transport::admit_event_stream_response(
+        response,
+        transport_policy.sse_framing_limits,
+    )
+    .await
+    {
+        Ok(response) => {
+            // Only the existing candidate inspection path may await a
+            // body event. A single route must deliver declared SSE headers
+            // before the downstream starts polling its body.
+            let eligible = declared_event_stream && plan.store_disabled && can_retry;
+            let inspect = route.inspect_stream_rejection
+                || (eligible
+                    && (!plan.downstream_stream || crate::api::responses_ws::current().is_some()));
+            let (response, preoutput_quota, preoutput_replay_proven) = if inspect {
+                quota::inspect_stream(
                     response,
-                    request_id,
+                    transport_policy.sse_framing_limits,
+                    &state.proxy_memory_budget,
+                    None,
                     policy,
-                    super::signed_forward_revision_is_current(state, &route.route),
-                    |response| {
-                        if let Some(identity) = archive_identity {
-                            drop(response.with_original_archive_capture(state, identity));
-                        }
-                    },
                 )
-                .await;
-                observe_bad_request_disposition(&state.metrics, disposition);
-                if recovery.can_claim(within_attempt_budget)
-                    && matches!(
-                        retry.after_bad_request(disposition),
-                        AttemptControl::RetrySameAccount
-                    )
-                    && recovery.claim(within_attempt_budget)
-                {
-                    // The immutable PreparedProxyRoute preserves body, identity,
-                    // session, and the store: false contract.
-                    state
-                        .metrics
-                        .observe_codex_bad_request_retry(CodexBadRequestRetry::Started);
-                    if let Some(identity) = archive_identity {
-                        drop(response.with_discarded_attempt_capture(
-                            state,
-                            identity,
-                            crate::archive::RawResponseAttempt {
-                                outbound_attempt,
-                                subattempt: 1,
-                                upstream_account_id: route.route.account_id,
-                                model_route_id: route.route.route_id,
-                                status_code: StatusCode::BAD_REQUEST.as_u16(),
-                            },
-                        ));
-                    }
-                    continue;
-                }
-                (
-                    response,
-                    disposition == codex_transport::BadRequestDisposition::DefiniteTransient,
-                )
+                .await
             } else {
-                (response, false)
+                (response, None, false)
             };
-        if !response.status().is_success() {
-            return Ok(ProxyRouteResponse {
+            Ok(ProxyRouteResponse {
+                deferred_replay: if eligible && !inspect {
+                    DeferredReplay::new(state, headers, route, target_url, context)
+                } else {
+                    None
+                },
                 rejection_quota: None,
                 admission_authority: None,
-                preoutput_quota: None,
-                deferred_replay: None,
-                preoutput_replay_proven: false,
-                codex_transient_bad_request,
+                preoutput_quota,
+                preoutput_replay_proven: declared_event_stream && preoutput_replay_proven,
+                codex_transient_bad_request: false,
                 egress_selection,
                 response,
                 upstream_activity,
-                codex_retry: CodexRetryTerminalGuard::new(state.metrics.clone(), retry.outcome()),
+                codex_retry: CodexRetryTerminalGuard::inactive(),
                 sse_framing_limits: transport_policy.sse_framing_limits,
-            });
+            })
         }
-        // A synthesized Content-Type may split an upstream chunk during
-        // admission. Only the original declared SSE boundary proves no
-        // conflicting event was already buffered with the rejection.
-        let declared_event_stream = codex_transport::is_event_stream(&response);
-        let content_type_class = codex_transport::content_type_class(&response);
-        let http_version = codex_transport::http_version_class(&response);
-        match codex_transport::admit_event_stream_response(
-            response,
-            transport_policy.sse_framing_limits,
-        )
-        .await
-        {
-            Ok(response) => {
-                // Only the existing candidate inspection path may await a
-                // body event. A single route must deliver declared SSE headers
-                // before the downstream starts polling its body.
-                let eligible = declared_event_stream
-                    && plan.store_disabled
-                    && recovery.can_claim(within_attempt_budget);
-                let inspect = route.inspect_stream_rejection
-                    || (eligible
-                        && (!plan.downstream_stream
-                            || crate::api::responses_ws::current().is_some()));
-                let (response, preoutput_quota, preoutput_replay_proven) = if inspect {
-                    quota::inspect_stream(
-                        response,
-                        transport_policy.sse_framing_limits,
-                        &state.proxy_memory_budget,
-                        None,
-                        policy,
-                    )
-                    .await
-                } else {
-                    (response, None, false)
-                };
-                return Ok(ProxyRouteResponse {
-                    deferred_replay: if eligible && !inspect {
-                        DeferredReplay::new(
-                            state,
-                            headers,
-                            route,
-                            target_url,
-                            CodexAttemptContext {
-                                request_id,
-                                candidate_rank,
-                                outbound_attempt,
-                                transport_policy,
-                                deadline,
-                            },
-                        )
-                    } else {
-                        None
-                    },
-                    rejection_quota: None,
-                    admission_authority: None,
-                    preoutput_quota,
-                    preoutput_replay_proven: declared_event_stream && preoutput_replay_proven,
-                    codex_transient_bad_request: false,
-                    egress_selection,
-                    response,
-                    upstream_activity,
-                    codex_retry: CodexRetryTerminalGuard::new(
-                        state.metrics.clone(),
-                        retry.outcome(),
-                    ),
-                    sse_framing_limits: transport_policy.sse_framing_limits,
-                });
-            }
-            Err(codex_transport::ResponseAdmissionError::Invalid(error_code)) => {
-                retry
-                    .outcome()
-                    .observe_terminal(&state.metrics, CodexRetryTerminal::Failed);
-                tracing::warn!(
-                    %request_id,
-                    upstream_account_id = %route.route.account_id,
-                    content_type_class,
-                    http_version,
-                    stage = error_code,
-                    "Codex upstream response failed framing admission"
-                );
-                // A successful HTTP response means the POST may already have
-                // executed and become billable. Framing invalidity is safe to
-                // reject, but never safe to replay on another account.
-                return Err(ProxySendError::AmbiguousResponse(error_code));
-            }
-            Err(codex_transport::ResponseAdmissionError::Ambiguous(error_code)) => {
-                retry
-                    .outcome()
-                    .observe_terminal(&state.metrics, CodexRetryTerminal::Failed);
-                tracing::warn!(
-                    %request_id,
-                    upstream_account_id = %route.route.account_id,
-                    content_type_class,
-                    http_version,
-                    stage = error_code,
-                    "Codex upstream response failed before framing admission completed"
-                );
-                return Err(ProxySendError::AmbiguousResponse(error_code));
-            }
+        Err(codex_transport::ResponseAdmissionError::Invalid(error_code)) => {
+            tracing::warn!(
+                %request_id,
+                upstream_account_id = %route.route.account_id,
+                content_type_class,
+                http_version,
+                stage = error_code,
+                "Codex upstream response failed framing admission"
+            );
+            // A successful HTTP response means the POST may already have
+            // executed and become billable. Framing invalidity is safe to
+            // reject, but never safe to replay on another account.
+            Err(ProxySendError::AmbiguousResponse(error_code))
+        }
+        Err(codex_transport::ResponseAdmissionError::Ambiguous(error_code)) => {
+            tracing::warn!(
+                %request_id,
+                upstream_account_id = %route.route.account_id,
+                content_type_class,
+                http_version,
+                stage = error_code,
+                "Codex upstream response failed before framing admission completed"
+            );
+            Err(ProxySendError::AmbiguousResponse(error_code))
         }
     }
 }

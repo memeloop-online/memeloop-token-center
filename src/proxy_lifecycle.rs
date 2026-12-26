@@ -194,7 +194,7 @@ pub(crate) async fn finish_proxy_request_with_retry(
             .finish_proxy_request_with_archive_staging_and_upstream_attribution(
                 input.clone(),
                 archive_attempt.map(|attempt| &attempt.lease),
-                upstream_attribution,
+                upstream_attribution.clone(),
             )
             .await
         {

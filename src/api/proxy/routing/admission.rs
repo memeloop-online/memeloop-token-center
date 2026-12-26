@@ -62,46 +62,30 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
     } = input;
     let state = request.state;
     let request_id = request.request_id;
-    // The candidate snapshot already applied quota. Forwarding never starts a probe.
-    let mut upstream_attempt = UpstreamAttemptGuard::new(
-        state,
-        request_id,
-        planned.route.route_id,
-        planned.route.account_id,
-        planned.route.credential_generation,
-        planned.route.transport_revision,
-        UpstreamAttemptAdmission::Observed,
-    );
     let next_assignment = (planned.route.account_id, planned.route.route_id);
     let reassigned = *assigned_route != next_assignment;
     let resize = reassigned
         || *input_token_ceiling != next_input_token_ceiling
         || *output_token_ceiling != next_output_token_ceiling
         || *output_token_limit != next_output_token_limit;
-    let (candidate_price, mut switch_checkout) = if reassigned {
-        // The refreshed route checkout cannot span the price read. Keep the
-        // same one-checkout handoff on the price read so the switch transaction
-        // does not queue for a second connection.
+    // A failed standby must not replace the reservation or attribution of
+    // the response we still hold. Do not hold a checkout across plugin work.
+    if reassigned || planned.component_context.is_some() || planned.wire_shim_context.is_some() {
         drop(checkout.take());
-        match state
+    }
+    let prepared = load_proxy_route(state, planned).await?;
+    let (candidate_price, switch_checkout) = if reassigned {
+        // Hand the price checkout directly to the switch transaction.
+        let (price, checkout) = state
             .db
-            .model_price_for_admission(&planned.route.upstream_model, &request.key.currency, true)
-            .await
-        {
-            Ok((price, checkout)) => (Some(price), checkout),
-            Err(error) => {
-                upstream_attempt
-                    .complete(UpstreamAttemptTerminal::Inconclusive)
-                    .await;
-                return Err(error);
-            }
-        }
+            .model_price_for_admission(&prepared.route.upstream_model, &request.key.currency, true)
+            .await?;
+        (Some(price), checkout)
     } else {
         (None, None)
     };
     if resize {
-        let switch_checkout = switch_checkout.take().or_else(|| checkout.take());
-        let resized = match state
+        *reservation = state
             .db
             .switch_pending_proxy_candidate_with_checkout(
                 SwitchProxyCandidateInput {
@@ -113,23 +97,13 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
                     input_token_ceiling: next_input_token_ceiling,
                     output_token_ceiling: next_output_token_ceiling,
                     output_token_limit: next_output_token_limit,
-                    upstream_model: &planned.route.upstream_model,
+                    upstream_model: &prepared.route.upstream_model,
                     expected_assignment: *assigned_route,
                     next_assignment,
                 },
-                switch_checkout,
+                switch_checkout.or_else(|| checkout.take()),
             )
-            .await
-        {
-            Ok(resized) => resized,
-            Err(error) => {
-                upstream_attempt
-                    .complete(UpstreamAttemptTerminal::Inconclusive)
-                    .await;
-                return Err(error);
-            }
-        };
-        *reservation = resized;
+            .await?;
         tracing::warn!(
             %request_id,
             failed_upstream_account_id = %assigned_route.0,
@@ -149,19 +123,16 @@ pub(in crate::api::proxy) async fn prepare_admitted_proxy_route(
         *output_token_ceiling = next_output_token_ceiling;
         *output_token_limit = next_output_token_limit;
     }
-    let prepared = match load_proxy_route(state, planned).await {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            drop(checkout);
-            upstream_attempt
-                .complete(UpstreamAttemptTerminal::Inconclusive)
-                .await;
-            return Err(error);
-        }
-    };
     Ok(SelectedProxyRoute {
+        guard: UpstreamAttemptGuard::new(
+            state,
+            request_id,
+            prepared.route.route_id,
+            prepared.route.account_id,
+            prepared.route.credential_generation,
+            prepared.route.transport_revision,
+        ),
         route: prepared,
-        guard: upstream_attempt,
         candidate_rank,
         outbound_attempt,
         checkout,

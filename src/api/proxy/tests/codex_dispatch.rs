@@ -333,7 +333,11 @@ async fn admitted_invalid_dispatch_policy_finishes_as_configuration_error_withou
     let response = lifecycle::finish_dispatch_failure(
         &request,
         crate::codex_clients::DispatchError::InvalidPolicy,
-        Some((fixture.upstream_account_id, fixture.route_id)),
+        Some((
+            fixture.upstream_account_id,
+            fixture.route_id,
+            fixture.upstream_model.clone(),
+        )),
     )
     .await
     .unwrap();
@@ -351,6 +355,10 @@ async fn admitted_invalid_dispatch_policy_finishes_as_configuration_error_withou
         .await
         .unwrap();
     assert_eq!(rows[0].status_code, Some(502));
+    assert_eq!(
+        rows[0].upstream_model.as_deref(),
+        Some(fixture.upstream_model.as_str())
+    );
     assert!(rows[0].completed_at.is_some());
     assert_eq!(
         rows[0].error_code.as_deref(),

@@ -155,17 +155,9 @@ impl Database {
     > {
         Box::pin(async move {
             validate(terminal)?;
-            let attribution = match upstream_attribution {
-                ProxyRequestUpstreamAttribution::KeepSelected => {
-                    serde_json::json!({"kind": "keep_selected"})
-                }
-                ProxyRequestUpstreamAttribution::LastDispatched(ids) => {
-                    serde_json::json!({"kind": "last_dispatched", "ids": ids})
-                }
-            };
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "version": 1, "claim": claim, "receipt_id": receipt_id,
-                "terminal": terminal, "attribution": attribution,
+                "terminal": terminal, "attribution": upstream_attribution,
             }))
             .map_err(|_| {
                 AppError::internal(
@@ -293,15 +285,15 @@ impl Database {
             } else {
                 // Use the frozen contract, not a mutable request/candidate lookup,
                 // so recovery has identical attribution after financial completion.
-                let ids = match upstream_attribution {
+                let ids = match &upstream_attribution {
                     ProxyRequestUpstreamAttribution::KeepSelected => (
                         contract["upstream_account_id"].as_str().map(str::to_owned),
                         contract["model_route_id"].as_str().map(str::to_owned),
                     ),
-                    ProxyRequestUpstreamAttribution::LastDispatched(ids) => (
-                        ids.map(|pair| pair.0.to_string()),
-                        ids.map(|pair| pair.1.to_string()),
-                    ),
+                    ProxyRequestUpstreamAttribution::LastDispatched(Some((account, route, _))) => {
+                        (Some(account.to_string()), Some(route.to_string()))
+                    }
+                    ProxyRequestUpstreamAttribution::LastDispatched(None) => (None, None),
                 };
                 if let Some(previous_receipt) = existing {
                     let row = &authority;
@@ -366,6 +358,20 @@ impl Database {
                 .bind(claim.key_id.to_string()).bind(claim.reservation_id.to_string()).bind(claim.account_id.to_string())
                 .execute(&mut *tx).await?;
                 } else {
+                    // Usage may remain unknown indefinitely. Publish the
+                    // sender with this receipt, without settling the hold.
+                    if authority.try_get::<String, _>("state")? == "pending" {
+                        upstream_attribution
+                            .restore_dispatched(
+                                &mut tx,
+                                claim.request_id,
+                                claim.tenant_id,
+                                claim.key_id,
+                                claim.reservation_id,
+                                created_at,
+                            )
+                            .await?;
+                    }
                     sqlx::query(
                 "INSERT INTO proxy_operational_terminals (request_id,request_created_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,receipt_id,operational_digest,status_code,error_code,terminal_cause_code,stage,completed_at,duration_ms,first_output_ms,generation_duration_ms,response_object,upstream_account_id,model_route_id,recorded_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)",
             )

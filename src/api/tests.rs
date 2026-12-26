@@ -678,7 +678,7 @@ async fn pending_seedance_cancel(
 
 #[tokio::test]
 async fn generation_cancel_is_dispatched_once_across_pending_polls_and_worker_loss() {
-    for interrupted in [false, true] {
+    for (interrupted, expired) in [(false, false), (true, false), (false, true)] {
         let server = MockServer::start().await;
         let (fixture, id, pool) = pending_seedance_cancel(&server).await;
         let state = &fixture.state;
@@ -693,7 +693,7 @@ async fn generation_cancel_is_dispatched_once_across_pending_polls_and_worker_lo
                     stop.send_replace(true);
                     return ResponseTemplate::new(202).set_delay(Duration::from_secs(5));
                 }
-                ResponseTemplate::new(202)
+                ResponseTemplate::new(if expired { 503 } else { 202 })
             })
             .expect(1)
             .mount(&server)
@@ -709,7 +709,12 @@ async fn generation_cancel_is_dispatched_once_across_pending_polls_and_worker_lo
                 };
                 ResponseTemplate::new(200).set_body_json(json!({"status": status}))
             })
-            .expect(if interrupted { 1 } else { 2 })
+            .expect(if interrupted || expired { 1 } else { 2 })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
             .mount(&server)
             .await;
         let completed = crate::generation::process_one_until_shutdown(state, "first", shutdown)
@@ -726,8 +731,10 @@ async fn generation_cancel_is_dispatched_once_across_pending_polls_and_worker_lo
             .unwrap();
         assert_eq!(pending.status, "cancelling");
         assert_eq!(generation_fixture_balance(&fixture).await, "8.75");
-        let ready = sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0, next_attempt_at = 0 WHERE id = $1 AND submission_nonce IS NOT NULL")
-            .bind(id.to_string()).execute(&pool).await.unwrap();
+        let ready = sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0, next_attempt_at = 0, created_at = $2 WHERE id = $1 AND submission_nonce IS NOT NULL")
+            .bind(id.to_string())
+            .bind(if expired { 0 } else { current.created_at })
+            .execute(&pool).await.unwrap();
         assert_eq!(ready.rows_affected(), 1);
         assert!(
             crate::generation::process_one(state, "takeover")
@@ -735,8 +742,13 @@ async fn generation_cancel_is_dispatched_once_across_pending_polls_and_worker_lo
                 .unwrap()
         );
         let result = state.db.generation_job(fixture.key_id, id).await.unwrap();
-        assert_eq!(result.status, "cancelled");
-        assert_eq!(result.error_code.as_deref(), Some("cancelled_by_user"));
+        if expired {
+            assert_eq!(result.status, "failed");
+            assert_eq!(result.error_code.as_deref(), Some("generation_timeout"));
+        } else {
+            assert_eq!(result.status, "cancelled");
+            assert_eq!(result.error_code.as_deref(), Some("cancelled_by_user"));
+        }
         assert_eq!(generation_fixture_balance(&fixture).await, "10");
         server.verify().await;
     }

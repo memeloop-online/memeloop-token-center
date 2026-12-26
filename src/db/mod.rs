@@ -301,8 +301,7 @@ pub use routing::{
     UpdateRoutedModelRouteInput,
 };
 pub(crate) use routing::{
-    GrantedModelCapabilitySource, UpstreamAttemptAdmission, UpstreamFailureKind,
-    UpstreamTransportDiagnostic, upstream_probe_heartbeat_interval,
+    GrantedModelCapabilitySource, UpstreamFailureKind, UpstreamTransportDiagnostic,
 };
 pub use upstream_account_availability::{
     UpstreamAccountAvailability, UpstreamAccountAvailabilityFilter,

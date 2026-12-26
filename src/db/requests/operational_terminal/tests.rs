@@ -466,7 +466,11 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
             &fixture.claim,
             receipt,
             &terminal,
-            ProxyRequestUpstreamAttribution::LastDispatched(Some((upstream, route))),
+            ProxyRequestUpstreamAttribution::LastDispatched(Some((
+                upstream,
+                route,
+                "sent-model".into(),
+            ))),
         )
         .await
         .unwrap();
@@ -475,12 +479,25 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
         .mark_pending_proxy_settlement_unknown(&fixture.claim)
         .await
         .unwrap();
-    let created_at: i64 =
-        sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id = $1")
-            .bind(fixture.claim.request_id.to_string())
-            .fetch_one(&fixture.database.pool)
-            .await
-            .unwrap();
+    let pending = sqlx::query(
+        "SELECT created_at, completed_at, upstream_account_id, model_route_id, upstream_model
+         FROM request_records WHERE id = $1",
+    )
+    .bind(fixture.claim.request_id.to_string())
+    .fetch_one(&fixture.database.pool)
+    .await
+    .unwrap();
+    let created_at = pending.get::<i64, _>("created_at");
+    assert!(pending.get::<Option<i64>, _>("completed_at").is_none());
+    assert_eq!(
+        pending.get::<String, _>("upstream_account_id"),
+        upstream.to_string()
+    );
+    assert_eq!(
+        pending.get::<String, _>("model_route_id"),
+        route.to_string()
+    );
+    assert_eq!(pending.get::<String, _>("upstream_model"), "sent-model");
     let filter = StatsFilter {
         from_created_at: Some(created_at),
         to_created_at: Some(created_at),
@@ -711,6 +728,23 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
     } else {
         Some(crate::model::RequestTerminalCause::StreamReadError)
     };
+    assert!(matches!(
+        fixture
+            .database
+            .finish_pending_proxy_settlement(
+                &fixture.claim,
+                receipt,
+                PendingProxySettlementEvidence::ProviderReported,
+                financial.clone(),
+                ProxyRequestUpstreamAttribution::LastDispatched(Some((
+                    upstream,
+                    route,
+                    "standby-model".into()
+                ))),
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
     let ack = fixture
         .database
         .finish_pending_proxy_settlement(
@@ -718,7 +752,11 @@ async fn operational_statistics_contract(fixture: Fixture, status: i64) {
             receipt,
             PendingProxySettlementEvidence::ProviderReported,
             financial,
-            ProxyRequestUpstreamAttribution::LastDispatched(Some((upstream, route))),
+            ProxyRequestUpstreamAttribution::LastDispatched(Some((
+                upstream,
+                route,
+                "sent-model".into(),
+            ))),
         )
         .await
         .unwrap();

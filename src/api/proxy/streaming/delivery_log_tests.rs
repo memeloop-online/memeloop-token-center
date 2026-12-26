@@ -51,7 +51,6 @@ async fn delivery_preserves_results_and_records_cancelled_capacity_waits() {
                     waits: &mut waits,
                     sender: &sender,
                     queued: &mut queued,
-                    probe: None,
                 },
                 SseDeliveryFrame {
                     bytes: bytes.clone(),
@@ -72,7 +71,6 @@ async fn delivery_preserves_results_and_records_cancelled_capacity_waits() {
                 waits: &mut waits,
                 sender: &sender,
                 queued: &mut queued,
-                probe: None,
             },
             SseDeliveryFrame {
                 bytes,
@@ -183,7 +181,6 @@ async fn delivery_failure_log_uses_only_fixed_safe_fields() {
                 waits: &mut waits,
                 sender: &sender,
                 queued: &mut queued,
-                probe: None,
             },
             SseDeliveryFrame {
                 bytes: Bytes::from_static(CANARY.as_bytes()),

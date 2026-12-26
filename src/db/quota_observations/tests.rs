@@ -94,7 +94,7 @@ async fn verify(config: Config) {
         .execute(&db.pool)
         .await
         .unwrap();
-    db.record_upstream_account_failure(
+    db.seed_upstream_account_health(
         recovering.id,
         recovering.credential_generation,
         UpstreamFailureKind::RateLimitedUntil {
@@ -560,6 +560,28 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .is_empty(),
         "same-source legacy and scoped exhaustion blocks actual dispatch"
     );
+    let fence = db
+        .upstream_quota_recovery_fence(
+            account.id,
+            account.credential_generation,
+            account.updated_at,
+        )
+        .await
+        .unwrap()
+        .expect("current exhausted quota has a recovery fence");
+    assert_eq!(fence.consecutive_failures, 1);
+    assert_eq!(fence.updated_at, started_at - 1);
+    for (generation, revision) in [
+        (account.credential_generation + 1, account.updated_at),
+        (account.credential_generation, account.updated_at + 1),
+    ] {
+        assert!(
+            db.upstream_quota_recovery_fence(account.id, generation, revision)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     let value = RoutingQuotaObservation {
         account_id: account.id,
         generation: account.credential_generation,
@@ -579,9 +601,36 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         ordinary_code_allowance: Some(OrdinaryCodeAllowance {
             started_at,
             window_ids: vec!["code:primary_window".into()],
-            legacy_fence: Some((1, started_at - 1)),
+            legacy_fence: Some((fence.consecutive_failures, fence.updated_at)),
         }),
     };
+    // A concurrent rejection in the same millisecond or a new probe lease
+    // invalidates the observation's permission to clear the legacy row.
+    for (failures, lease_until) in [(2_i64, 0_i64), (1, i64::MAX)] {
+        let mut raced = db.begin_write_transaction().await.unwrap();
+        sqlx::query(
+            "UPDATE upstream_account_health SET consecutive_failures=$2, probe_lease_until=$3
+             WHERE upstream_account_id=$1",
+        )
+        .bind(account.id.to_string())
+        .bind(failures)
+        .bind(lease_until)
+        .execute(&mut *raced)
+        .await
+        .unwrap();
+        db.publish_accepted_quota_observation(&mut raced, &value)
+            .await
+            .unwrap();
+        let retained: i64 = sqlx::query_scalar(
+            "SELECT consecutive_failures FROM upstream_account_health WHERE upstream_account_id=$1",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&mut *raced)
+        .await
+        .unwrap();
+        assert_eq!(retained, failures);
+        raced.rollback().await.unwrap();
+    }
     // Publication and both recovery fields share the caller transaction.
     // Aborting after every mutation must retain the original lease and blockers.
     let mut aborted = db.begin_write_transaction().await.unwrap();

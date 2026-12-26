@@ -1,6 +1,5 @@
 //! Strategy selection follows authorization; these queries never grant routes.
 use super::queued_reads::Read;
-use super::routing::TransientHealthSignal;
 use super::{AppError, Database, GroupRoutingStrategy};
 use sqlx::Row;
 use uuid::Uuid;
@@ -21,6 +20,41 @@ pub(crate) struct ScopedTransientHealthSignal {
     pub(crate) generation: i64,
     pub(crate) policy_scope: String,
     pub(crate) signal: TransientHealthSignal,
+}
+
+/// A stored signal only applies to its policy scope and aligned time window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TransientHealthSignal {
+    sample_count: i64,
+    ewma_micros: i64,
+    last_observed_at: i64,
+    recovery_successes: i64,
+    revision: i64,
+    transient_window_ms: i64,
+    window_started_at: i64,
+}
+
+impl TransientHealthSignal {
+    pub(crate) fn for_group_routing_window(
+        self,
+        now_ms: i64,
+        window_ms: u64,
+    ) -> crate::plugin::routing::GroupRoutingTransientSignal {
+        if i64::try_from(window_ms).ok() != Some(self.transient_window_ms)
+            || crate::plugin::routing::transient_health_window_start(now_ms, window_ms)
+                != Some(self.window_started_at)
+        {
+            return crate::plugin::routing::GroupRoutingTransientSignal::default();
+        }
+        crate::plugin::routing::GroupRoutingTransientSignal {
+            sample_count: self.sample_count.max(0) as u64,
+            ewma_micros: self.ewma_micros.clamp(0, 1_000_000) as u32,
+            last_observed_at: self.last_observed_at.max(0),
+            recovery_successes: self.recovery_successes.max(0) as u64,
+            revision: self.revision.max(0) as u64,
+        }
+        .in_current_window(now_ms, window_ms)
+    }
 }
 
 impl Database {

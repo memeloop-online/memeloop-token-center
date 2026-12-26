@@ -448,7 +448,7 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
                 UpstreamAttemptTerminal::invalid_response()
             }
         };
-    upstream_attempt.complete(attempt_terminal).await;
+    upstream_attempt.complete(attempt_terminal);
     codex_retry.complete(retry_terminal);
 }
 

@@ -239,7 +239,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     kind, reason, failure_stage: "upstream_response",
                 },
             );
-            upstream_attempt.complete(terminal).await;
+            upstream_attempt.complete(terminal);
             let request = BufferedRequest {
                 request_created_at,
                 archive_write_scope,
@@ -760,13 +760,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                     waits,
                                     sender: &body_sender,
                                     queued: &mut billable_queued,
-                                    probe: ((matches!(protocol, Protocol::OpenAiResponses)
-                                        || strict_openai_chat_usage
-                                        || is_codex_route)
-                                        && sse_capture.as_ref().is_some_and(
-                                            ResponsesSseCapture::can_confirm_probe_delivery,
-                                        ))
-                                    .then_some(&mut upstream_attempt),
                                 },
                                 frame,
                             )
@@ -937,13 +930,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             waits,
                             sender: &body_sender,
                             queued: &mut billable_queued,
-                            probe: ((matches!(protocol, Protocol::OpenAiResponses)
-                                || strict_openai_chat_usage
-                                || is_codex_route)
-                                && sse_summary
-                                    .as_ref()
-                                    .is_some_and(|summary| !summary.usage_invalid))
-                            .then_some(&mut upstream_attempt),
                         },
                         frame,
                     )

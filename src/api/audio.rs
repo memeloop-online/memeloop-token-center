@@ -205,99 +205,86 @@ pub(super) async fn create_audio_transcription(
                 Ok(attempt) => attempt,
                 Err(error) => {
                     super::proxy::persistence::record_capture_failure(&state, identity);
-                    finish_audio_request(
+                    finish_audio_failure(
                         &state,
                         &reservation,
                         request_id,
                         key.tenant_id,
                         audio,
                         started,
-                        StatusCode::BAD_GATEWAY,
-                        0,
-                        Some("audio_upstream_unavailable"),
+                        "audio_upstream_unavailable",
                     )
                     .await?;
                     return Err(error);
                 }
             };
-            let _activity = state.metrics.active_upstream(&route.driver, "audio");
-            let upstream_result = request.send().await;
-            let upstream = match upstream_result {
-                Ok(response) => response,
+            let sent = super::proxy::dispatch::HttpAttempt::new(
+                &state,
+                &route,
+                "audio",
+                request,
+                Some(started),
+            )
+            .execute_once()
+            .await;
+            let upstream = match sent.result {
+                Ok(response) => response.raw,
                 Err(_error) => {
                     super::proxy::persistence::record_capture_failure(&state, identity);
-                    attempt.complete(audio_transport_failure()).await;
-                    finish_audio_request(
+                    attempt.complete(audio_transport_failure());
+                    finish_audio_failure(
                         &state,
                         &reservation,
                         request_id,
                         key.tenant_id,
                         audio,
                         started,
-                        StatusCode::BAD_GATEWAY,
-                        0,
-                        Some("audio_upstream_transport"),
+                        "audio_upstream_transport",
                     )
                     .await?;
                     return Err(AppError::upstream("audio_upstream_transport_failed"));
                 }
             };
-            state.metrics.observe_upstream(
-                &route.driver,
-                "audio",
-                Some(upstream.status()),
-                started.elapsed(),
-            );
             let upstream_status = upstream.status();
-            // Parsing, rate-limit observation and safe delivery may stop early.
-            // The same original-body reader owns the bounded archive and drains
-            // the remaining supplier bytes independently of safe delivery.
+            // Capture before inspection so prefetched bytes are archived once.
             let upstream = super::proxy::upstream_response::UpstreamResponse::from(upstream)
                 .with_original_archive_capture(&state, identity);
-            if upstream_status == StatusCode::TOO_MANY_REQUESTS {
-                let kind = super::proxy::classify_archived_media_rate_limit(upstream).await;
-                attempt
-                    .complete(crate::generation::group_routing::media_rate_limit_terminal(
-                        kind,
-                    ))
-                    .await;
-                finish_audio_failure(
-                    &state,
-                    &reservation,
-                    request_id,
-                    key.tenant_id,
-                    audio,
-                    started,
-                    "audio_upstream_rate_limited",
-                )
-                .await?;
-                return Err(AppError::upstream("audio_upstream_rate_limited"));
-            }
             if !upstream_status.is_success() {
-                let terminal =
-                    crate::generation::group_routing::media_rejection_terminal(upstream_status)
-                        .unwrap_or(MediaAttemptTerminal::Inconclusive);
-                attempt.complete(terminal).await;
-                let rejection = crate::api::proxy::upstream_error::read_rejection(upstream).await;
-                let error_code = rejection
-                    .reason()
-                    .map_or("audio_upstream_rejected", |reason| reason.code());
-                finish_audio_failure(
+                let (upstream, _, terminal) =
+                    super::proxy::inspect_http_rejection(upstream, &state, &route, request_id)
+                        .await;
+                attempt.complete(terminal);
+                let error_code = format!("http_{}", upstream_status.as_u16());
+                if let Err(error) = finish_audio_request(
                     &state,
                     &reservation,
                     request_id,
                     key.tenant_id,
                     audio,
                     started,
-                    error_code,
+                    upstream_status,
+                    0,
+                    Some(&error_code),
                 )
-                .await?;
-                return Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header(header::CONTENT_TYPE, "application/json")
+                .await
+                {
+                    tracing::error!(
+                        %request_id,
+                        %upstream_status,
+                        error_category = error.diagnostic_category(),
+                        "audio rejection settlement not confirmed"
+                    );
+                }
+                let terminal = Response::builder()
                     .header(REQUEST_ID_HEADER, request_id.to_string())
-                    .body(Body::from(rejection.body))
-                    .map_err(|_| AppError::internal("audio_rejection_response"));
+                    .body(Body::empty())
+                    .expect("request UUID is a valid header");
+                let response =
+                    super::proxy::upstream_error::relay_http_error(upstream, terminal, true);
+                return Ok(super::auth::hold_response_body_permit(
+                    response,
+                    sent.activity,
+                ));
             }
             let upstream_body = match read_audio_response_bounded(upstream).await {
                 Ok(body) => body,
@@ -311,7 +298,7 @@ pub(super) async fn create_audio_transcription(
                             MediaAttemptTerminal::invalid_response(),
                         ),
                     };
-                    attempt.complete(terminal).await;
+                    attempt.complete(terminal);
                     finish_audio_failure(
                         &state,
                         &reservation,
@@ -335,9 +322,7 @@ pub(super) async fn create_audio_transcription(
             ) {
                 Ok(value) => value,
                 Err(error) => {
-                    attempt
-                        .complete(MediaAttemptTerminal::invalid_response())
-                        .await;
+                    attempt.complete(MediaAttemptTerminal::invalid_response());
                     finish_audio_failure(
                         &state,
                         &reservation,
@@ -363,9 +348,6 @@ pub(super) async fn create_audio_transcription(
                 None,
             )
             .await?;
-            attempt
-                .complete_committed(MediaAttemptTerminal::Succeeded)
-                .await;
             let body =
                 serde_json::to_vec(&normalized).map_err(|_| AppError::internal("audio_site_1"))?;
             Response::builder()
@@ -1007,34 +989,15 @@ mod tests {
         assert_eq!(body, br#"{"text":"complete"}"#[..]);
     }
 
-    #[tokio::test]
-    async fn transcription_routes_bills_measured_wav_seconds_and_archives_full_original_bodies() {
-        let upstream = MockServer::start().await;
-        let original_response = serde_json::to_vec(&json!({
-            "text":"sensitive transcript",
-            "duration":999,
-            "task":"transcribe",
-            "language":"en",
-            "segments":[{
-                "id":9,"seek":12,"start":0,"end":1.4,"text":"sensitive transcript",
-                "tokens":[1,2],"temperature":0.2,"avg_logprob":-0.3,
-                "compression_ratio":1.1,"no_speech_prob":0.01
-            }],
-            "words":[{"word":"sensitive","start":0,"end":0.7}]
-        }))
-        .unwrap();
-        Mock::given(method("POST"))
-            .and(path("/v1/audio/transcriptions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(original_response.clone(), "application/json"),
-            )
-            .expect(1)
-            .mount(&upstream)
-            .await;
-        let (state, _directory) = crate::api::tests::test_state().await;
-        let tenant = "audio-transcription-test";
-        let model = "local-asr-test";
+    const TEST_TENANT: &str = "audio-transcription-test";
+    const TEST_MODEL: &str = "local-asr-test";
+
+    async fn transcription_fixture(
+        endpoint: &str,
+    ) -> (AppState, tempfile::TempDir, crate::model::IssuedKey) {
+        let (state, directory) = crate::api::tests::test_state().await;
+        let tenant = TEST_TENANT;
+        let model = TEST_MODEL;
         let account = state
             .db
             .create_upstream_account(
@@ -1042,7 +1005,7 @@ mod tests {
                     tenant_external_id: tenant.to_owned(),
                     name: "local-asr".to_owned(),
                     driver: "http-json".to_owned(),
-                    config: json!({"base_url":upstream.uri(),"network_scope":"private"}),
+                    config: json!({"base_url":endpoint,"network_scope":"private"}),
                     credential: UpstreamCredential::None,
                     oauth_session_id: None,
                     oauth_driver: None,
@@ -1074,6 +1037,7 @@ mod tests {
                     currency: "USD".to_owned(),
                     policy: KeyPolicy {
                         tokens_per_minute: Some(1),
+                        max_concurrency: Some(1),
                         ..KeyPolicy::default()
                     },
                     initial_balance: Decimal::TEN,
@@ -1090,19 +1054,155 @@ mod tests {
             .upsert_generation_price(model, "USD", "second", Decimal::new(25, 2))
             .await
             .unwrap();
-        let audio = wav(16_000, 1, 24_001);
-        let (boundary, multipart) = multipart_body(model, &audio);
-        let response = router_for_role(state.clone(), RuntimeRole::Gateway)
-            .oneshot(
-                Request::post("/v1/audio/transcriptions")
-                    .header(header::AUTHORIZATION, format!("Bearer {}", issued.key))
-                    .header(
-                        header::CONTENT_TYPE,
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
-                    .body(Body::from(multipart.clone()))
-                    .unwrap(),
+        (state, directory, issued)
+    }
+
+    fn transcription_request(credential: &str, audio: &[u8]) -> (Request<Body>, Bytes) {
+        let (boundary, multipart) = multipart_body(TEST_MODEL, audio);
+        let multipart = Bytes::from(multipart);
+        let request = Request::post("/v1/audio/transcriptions")
+            .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
             )
+            .body(Body::from(multipart.clone()))
+            .unwrap();
+        (request, multipart)
+    }
+
+    async fn archived_transcription(
+        state: &AppState,
+        key_id: Uuid,
+        request_id: Uuid,
+    ) -> crate::model::RequestArchiveRefs {
+        state.persistence.drain_for_test().await;
+        let _writers = tokio::time::timeout(
+            Duration::from_secs(5),
+            state
+                .proxy_archive_stream_permits
+                .acquire_many(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        state
+            .db
+            .request_archive_refs(key_id, request_id)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn transcription_relays_and_archives_http_rejections_without_billing() {
+        for (status, content_type, original) in [
+            (
+                429_u16,
+                "application/json",
+                br#"{ "error": {"type":"usage_limit_reached","message":"quota"} }"#.to_vec(),
+            ),
+            (
+                403,
+                "application/json",
+                br#"{"error":{"code":"misalignment_policy_violation","message":"policy"}}"#
+                    .to_vec(),
+            ),
+            (503, "application/octet-stream", vec![0xff; 32 * 1024]),
+        ] {
+            let upstream = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/audio/transcriptions"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_raw(original.clone(), content_type)
+                        .insert_header("retry-after", "7")
+                        .insert_header("retry-after-ms", "7000")
+                        .insert_header("x-should-retry", "true")
+                        .insert_header("x-mtc-request-id", "supplier-id")
+                        .insert_header("set-cookie", "private=fixture"),
+                )
+                .expect(1)
+                .mount(&upstream)
+                .await;
+            let (state, _directory, issued) = transcription_fixture(&upstream.uri()).await;
+            let (request, _) = transcription_request(&issued.key, &wav(16_000, 1, 24_001));
+            let response = router_for_role(state.clone(), RuntimeRole::Gateway)
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let headers = response.headers();
+            let request_id = headers[REQUEST_ID_HEADER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(headers[header::CONTENT_TYPE], content_type);
+            assert_eq!(headers[header::RETRY_AFTER], "7");
+            assert_eq!(headers["retry-after-ms"], "7000");
+            assert_eq!(headers["x-should-retry"], "true");
+            assert!(!headers.contains_key(header::SET_COOKIE));
+            let delivered = axum::body::to_bytes(response.into_body(), original.len())
+                .await
+                .unwrap();
+            assert_eq!(delivered.as_ref(), original.as_slice());
+
+            let refs = archived_transcription(&state, issued.key_id, request_id).await;
+            assert_eq!(refs.view.status_code, Some(i64::from(status)));
+            assert_eq!(refs.view.error_code, Some(format!("http_{status}")));
+            assert_eq!(refs.view.usage.generation.unwrap().billed_units, Some(0));
+            assert_eq!(refs.view.cost, "0");
+            let archived = state
+                .archive
+                .get(refs.response_object.as_deref().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(archived.as_ref(), original.as_slice());
+            let key = state
+                .db
+                .authenticate_key(&issued.key, state.config.key_pepper.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                state.db.key_view(&key).await.unwrap().available_balance,
+                "10"
+            );
+            upstream.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn transcription_routes_bills_measured_wav_seconds_and_archives_full_original_bodies() {
+        let upstream = MockServer::start().await;
+        let original_response = serde_json::to_vec(&json!({
+            "text":"sensitive transcript",
+            "duration":999,
+            "task":"transcribe",
+            "language":"en",
+            "segments":[{
+                "id":9,"seek":12,"start":0,"end":1.4,"text":"sensitive transcript",
+                "tokens":[1,2],"temperature":0.2,"avg_logprob":-0.3,
+                "compression_ratio":1.1,"no_speech_prob":0.01
+            }],
+            "words":[{"word":"sensitive","start":0,"end":0.7}]
+        }))
+        .unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/audio/transcriptions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(original_response.clone(), "application/json"),
+            )
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let (state, _directory, issued) = transcription_fixture(&upstream.uri()).await;
+        let tenant = TEST_TENANT;
+        let model = TEST_MODEL;
+        let audio = wav(16_000, 1, 24_001);
+        let (request, multipart) = transcription_request(&issued.key, &audio);
+        let response = router_for_role(state.clone(), RuntimeRole::Gateway)
+            .oneshot(request)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -1176,21 +1276,7 @@ mod tests {
         }
         assert_eq!(files, 1);
 
-        state.persistence.drain_for_test().await;
-        let _writers = tokio::time::timeout(
-            Duration::from_secs(5),
-            state
-                .proxy_archive_stream_permits
-                .acquire_many(crate::PROXY_ARCHIVE_STREAM_CONCURRENCY as u32),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let refs = state
-            .db
-            .request_archive_refs(issued.key_id, request_id)
-            .await
-            .unwrap();
+        let refs = archived_transcription(&state, issued.key_id, request_id).await;
         assert_eq!(refs.view.protocol, AUDIO_AUDIT_PROTOCOL);
         assert_eq!(refs.view.generation_duration_ms, Some(1_500));
         assert_eq!(refs.view.input_tokens, 0);
@@ -1260,7 +1346,7 @@ mod tests {
                 .await
                 .unwrap()
                 .as_ref(),
-            multipart.as_slice()
+            multipart.as_ref()
         );
         assert_eq!(
             state
@@ -1368,73 +1454,8 @@ mod tests {
             }),
         );
         let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let (state, _directory) = crate::api::tests::test_state().await;
-        let tenant = "audio-cancellation-test";
-        let model = "local-asr-cancellation";
-        let account = state
-            .db
-            .create_upstream_account(
-                CreateUpstreamAccountInput {
-                    tenant_external_id: tenant.to_owned(),
-                    name: "local-asr-cancellation".to_owned(),
-                    driver: "http-json".to_owned(),
-                    config: json!({"base_url":endpoint,"network_scope":"private"}),
-                    credential: UpstreamCredential::None,
-                    oauth_session_id: None,
-                    oauth_driver: None,
-                    oauth_refresh_url: None,
-                },
-                state.config.key_pepper.as_bytes(),
-            )
-            .await
-            .unwrap();
-        let route = state
-            .db
-            .create_model_route(CreateModelRouteInput {
-                tenant_external_id: tenant.to_owned(),
-                public_model: model.to_owned(),
-                upstream_account_id: account.id,
-                upstream_model: "asr-upstream".to_owned(),
-                protocol: AUDIO_PROTOCOL.to_owned(),
-                priority: 0,
-            })
-            .await
-            .unwrap();
-        let issued = state
-            .db
-            .create_key_with_routing(
-                CreateKeyInput {
-                    tenant_external_id: tenant.to_owned(),
-                    principal_external_id: "member".to_owned(),
-                    alias: "audio-cancel".to_owned(),
-                    currency: "USD".to_owned(),
-                    policy: KeyPolicy {
-                        max_concurrency: Some(1),
-                        ..KeyPolicy::default()
-                    },
-                    initial_balance: Decimal::TEN,
-                    idempotency_key: None,
-                },
-                &[route.id],
-                &[],
-                state.config.key_pepper.as_bytes(),
-            )
-            .await
-            .unwrap();
-        state
-            .db
-            .upsert_generation_price(model, "USD", "second", Decimal::new(25, 2))
-            .await
-            .unwrap();
-        let (boundary, multipart) = multipart_body(model, &wav(16_000, 1, 24_001));
-        let request = Request::post("/v1/audio/transcriptions")
-            .header(header::AUTHORIZATION, format!("Bearer {}", issued.key))
-            .header(
-                header::CONTENT_TYPE,
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(Body::from(multipart))
-            .unwrap();
+        let (state, _directory, issued) = transcription_fixture(&endpoint).await;
+        let (request, _) = transcription_request(&issued.key, &wav(16_000, 1, 24_001));
         let mut task =
             tokio::spawn(router_for_role(state.clone(), RuntimeRole::Gateway).oneshot(request));
 

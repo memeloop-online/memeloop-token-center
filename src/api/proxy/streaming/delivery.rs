@@ -9,7 +9,6 @@ pub(super) struct FrameDelivery<'a> {
     pub waits: &'a mut wait_diagnostics::WaitDiagnostics,
     pub sender: &'a tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     pub queued: &'a mut bool,
-    pub probe: Option<&'a mut UpstreamAttemptGuard>,
 }
 
 pub(super) async fn send_frame(
@@ -35,9 +34,6 @@ pub(super) async fn send_frame(
             .downstream(input.sender.send(Ok(bytes)))
             .await
             .map_err(|_| "downstream_disconnected")?;
-    }
-    if billable && let Some(probe) = input.probe {
-        probe.delivered_validated_output().await;
     }
     Ok(billable)
 }
@@ -204,7 +200,6 @@ mod backpressure_tests {
                         waits: &mut waits,
                         sender: &sender,
                         queued: &mut queued,
-                        probe: None,
                     },
                     SseDeliveryFrame {
                         bytes: Bytes::from_static(b"next"),
@@ -239,7 +234,6 @@ mod backpressure_tests {
                     waits: &mut waits,
                     sender: &sender,
                     queued: &mut queued,
-                    probe: None,
                 },
                 SseDeliveryFrame {
                     bytes: Bytes::from_static(b"next"),

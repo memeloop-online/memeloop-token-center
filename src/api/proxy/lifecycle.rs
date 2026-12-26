@@ -8,7 +8,7 @@ pub(super) use cancellation::CancellationGuard;
 pub(super) async fn finish_dispatch_failure(
     request: &BufferedRequest<'_>,
     error: crate::codex_clients::DispatchError,
-    last_dispatched_upstream: Option<(Uuid, Uuid)>,
+    last_dispatched_upstream: Option<(Uuid, Uuid, String)>,
 ) -> Result<Response, AppError> {
     use crate::codex_clients::DispatchError;
     let (status, body, retryable) = match error {
@@ -47,7 +47,7 @@ pub(super) async fn finish_dispatch_failure(
 pub(super) async fn finish_unavailable(
     request: &BufferedRequest<'_>,
     error_code: &str,
-    last_dispatched_upstream: Option<(Uuid, Uuid)>,
+    last_dispatched_upstream: Option<(Uuid, Uuid, String)>,
 ) -> Result<Response, AppError> {
     let mut response = finish_local_buffered_error_with_upstream_attribution(
         request,

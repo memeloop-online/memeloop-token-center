@@ -604,7 +604,7 @@ async fn soonest_reset_real_gateway_uses_shared_evidence_and_preserves_native_he
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.accounts[1],
             preferred_generation,
             UpstreamFailureKind::RateLimitedUntil {

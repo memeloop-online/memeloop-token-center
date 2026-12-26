@@ -16,7 +16,7 @@ async fn codex_forwards_while_database_health_remains_in_cooldown() {
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.upstream_account_id,
             1,
             UpstreamFailureKind::Unavailable,

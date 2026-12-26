@@ -52,8 +52,6 @@ pub(super) use codex::{CodexRetryTerminal, CodexRetryTerminalGuard};
 pub(in crate::api) use compact_file::ValidatedCompact;
 pub(super) use outcome::{attempt_failure_stage, classify_attempt_failure, failover_disposition};
 pub(crate) use policy::RequestAttemptBudget;
-#[cfg(test)]
-use probe::current_gateway_failure_domain;
 pub(crate) use probe::{UpstreamAttemptGuard, UpstreamAttemptTerminal};
 pub(super) use readiness::{
     CandidateCompatibility, PreparedRouteReadiness, candidate_compatibility,
@@ -587,23 +585,17 @@ fn wire_shim_body(
 
     // After admission the only permitted change is removing an existing
     // metadata.user_id. All other fields, including unknown ones, are sealed.
-    let (Some(before), Some(after)) = (planned.as_object(), candidate.as_object()) else {
-        return Err(invalid());
+    let same_except = |before: &Value, after: &Value, key: &str| {
+        let (Some(a), Some(b)) = (before.as_object(), after.as_object()) else {
+            return false;
+        };
+        a.len() - usize::from(a.contains_key(key)) == b.len() - usize::from(b.contains_key(key))
+            && a.iter().all(|(k, v)| k == key || b.get(k) == Some(v))
     };
-    let (Some(metadata), Some(redacted)) = (
-        before.get("metadata").and_then(Value::as_object),
-        after.get("metadata").and_then(Value::as_object),
-    ) else {
-        return Err(invalid());
-    };
-    if before.len() != after.len()
-        || before
-            .iter()
-            .any(|(k, v)| k != "metadata" && after.get(k) != Some(v))
-        || !metadata.contains_key("user_id")
-        || redacted.contains_key("user_id")
-        || metadata.len() != redacted.len() + 1
-        || redacted.iter().any(|(k, v)| metadata.get(k) != Some(v))
+    if planned.pointer("/metadata/user_id").is_none()
+        || candidate.pointer("/metadata/user_id").is_some()
+        || !same_except(planned, &candidate, "metadata")
+        || !same_except(&planned["metadata"], &candidate["metadata"], "user_id")
     {
         return Err(invalid());
     }
@@ -770,13 +762,15 @@ pub(super) async fn classify_account_supplier_quota(
     state: &AppState,
     route: &ResolvedUpstream,
     response: UpstreamResponse,
+    identity: crate::db::ArchiveSpoolIdentity,
 ) -> codex::quota::SupplierInspection {
     let policy = if response.status() == StatusCode::FORBIDDEN {
         concurrency_policy_for_account(state, route)
     } else {
         codex::quota::ConcurrencyPolicy::Legacy
     };
-    let mut inspection = codex::quota::inspect_supplier_quota(response, policy).await;
+    let mut inspection =
+        codex::quota::inspect_supplier_quota(response, policy, Some((state, identity))).await;
     if inspection.quota.can_retry_same_account()
         && matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_))
         && !signed_forward_revision_is_current(state, route).await
@@ -788,8 +782,8 @@ pub(super) async fn classify_account_supplier_quota(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn send_proxy_route(
-    state: &AppState,
+pub(super) async fn send_proxy_route<'a>(
+    state: &'a AppState,
     headers: &HeaderMap,
     protocol: Protocol,
     request_id: Uuid,
@@ -798,6 +792,7 @@ pub(super) async fn send_proxy_route(
     outbound_attempt: usize,
     recovery: &mut policy::PreExecutionRecovery,
     within_attempt_budget: bool,
+    held: &mut Option<Box<upstream_error::RetainedResponse<'a>>>,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     // Catalog/quota support does not implement Cursor's AgentService Run
     // conversation protocol. Never send its OAuth token and an OpenAI payload
@@ -806,10 +801,29 @@ pub(super) async fn send_proxy_route(
     if route.route.driver == crate::cursor_native::DRIVER {
         return Err(ProxySendError::CandidateUnavailable);
     }
-    let mut retained: Option<Box<PreExecutionWaitResponse<'_>>> = None;
+    let mut retained: Option<Box<upstream_error::RetainedResponse<'a>>> = None;
+    let mut bad_request_retry = None;
+    let archive = codex::RESPONSE_ARCHIVE_IDENTITY
+        .try_with(|id| (state, *id))
+        .ok();
+    let retain = |result| {
+        upstream_error::RetainedResponse::hold(
+            archive,
+            &route.route,
+            outbound_attempt,
+            1,
+            result,
+            None,
+        )
+    };
     let replayable_codex = route.codex.as_ref().is_some_and(|plan| plan.store_disabled);
     loop {
-        let attempt = outbound_attempt.saturating_add(usize::from(retained.is_some()));
+        // Codex supersedes the previous response before its first body await.
+        // Snapshot the attempt number before that handoff consumes the guard.
+        let is_retry = retained.is_some();
+        let previous = if is_retry { &mut retained } else { &mut *held };
+        let attempt = outbound_attempt.saturating_add(usize::from(is_retry));
+        let mut can_retry = recovery.can_claim(within_attempt_budget);
         let sent = if let Some(plan) = &route.codex {
             codex::send_proxy_route(
                 state,
@@ -819,28 +833,43 @@ pub(super) async fn send_proxy_route(
                 plan,
                 candidate_rank,
                 attempt,
-                recovery,
-                within_attempt_budget,
+                can_retry,
+                previous,
             )
             .await
         } else {
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
                 .await
         };
-        if let Some(mut previous) = retained.take() {
-            if sent.as_ref().is_err_and(ProxySendError::is_undispatched) {
-                return Ok(previous.take());
+        if sent.as_ref().is_err_and(ProxySendError::is_undispatched) {
+            if let Some(mut original) = retained.take() {
+                return Ok(original.take());
             }
-            recovery.record_dispatch();
-            previous.discard(&route.route, outbound_attempt);
+        } else {
+            if is_retry {
+                recovery.record_dispatch();
+            }
+            upstream_error::supersede(previous);
         }
         let mut result = sent?;
+        if let Some(guard) = bad_request_retry.take() {
+            result.codex_retry = guard;
+        }
         let status = result.response.status();
         let check_standby =
             status == StatusCode::TOO_MANY_REQUESTS && route.inspect_stream_rejection;
-        let mut can_retry = recovery.can_claim(within_attempt_budget);
         if !can_retry && !check_standby {
             return Ok(result);
+        }
+        // The complete native 400 inspection already fenced the signed plan.
+        // It needs no pacing wait, but shares the same single replay allowance.
+        if replayable_codex && result.codex_transient_bad_request {
+            if !recovery.claim(within_attempt_budget) {
+                return Ok(result);
+            }
+            retained = Some(retain(result));
+            bad_request_retry = Some(CodexRetryTerminalGuard::start(&state.metrics));
+            continue;
         }
         let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
             && status == StatusCode::FORBIDDEN;
@@ -882,12 +911,17 @@ pub(super) async fn send_proxy_route(
             )
         } else {
             let inspection = if direct_admission.is_some() || check_standby {
-                codex::quota::inspect_direct_admission(result.response, direct_admission, policy)
-                    .await
+                codex::quota::inspect_direct_admission(
+                    result.response,
+                    direct_admission,
+                    policy,
+                    archive,
+                )
+                .await
             } else {
                 let policy = concurrency_policy_for_account(state, &route.route);
                 signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
-                codex::quota::inspect_supplier_quota(result.response, policy).await
+                codex::quota::inspect_supplier_quota(result.response, policy, archive).await
             };
             result.response = inspection.response;
             let reset_at = inspection.quota.evidence.reset_at;
@@ -898,11 +932,7 @@ pub(super) async fn send_proxy_route(
             }
             retry_at.max(reset_at)
         };
-        let mut previous = Box::new(PreExecutionWaitResponse {
-            result: Some(result),
-            state,
-            identity: codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|id| *id).ok(),
-        });
+        let mut previous = retain(result);
         #[cfg(test)]
         test_preexecution_wait(route.route.account_id).notify_one();
         let retry = recovery
@@ -921,52 +951,6 @@ pub(super) async fn send_proxy_route(
             return Ok(result);
         }
         retained = Some(previous);
-    }
-}
-
-// Keep the original source through the wait, signed recheck and retry. Only
-// a dispatched retry makes the original response a discarded attempt.
-struct PreExecutionWaitResponse<'a> {
-    result: Option<ProxyRouteResponse>,
-    state: &'a AppState,
-    identity: Option<crate::db::ArchiveSpoolIdentity>,
-}
-
-impl PreExecutionWaitResponse<'_> {
-    fn take(&mut self) -> ProxyRouteResponse {
-        self.result.take().expect("retained pre-execution response")
-    }
-
-    fn discard(&mut self, route: &ResolvedUpstream, outbound_attempt: usize) {
-        let result = self.take();
-        if let Some(identity) = self.identity {
-            let attempt = crate::archive::RawResponseAttempt {
-                outbound_attempt,
-                subattempt: 1,
-                upstream_account_id: route.account_id,
-                model_route_id: route.route_id,
-                status_code: result.response.status().as_u16(),
-            };
-            drop(
-                result
-                    .response
-                    .with_discarded_attempt_capture(self.state, identity, attempt),
-            );
-        }
-    }
-}
-
-impl Drop for PreExecutionWaitResponse<'_> {
-    fn drop(&mut self) {
-        if let Some(result) = self.result.take()
-            && let Some(identity) = self.identity
-        {
-            drop(
-                result
-                    .response
-                    .with_original_archive_capture(self.state, identity),
-            );
-        }
     }
 }
 

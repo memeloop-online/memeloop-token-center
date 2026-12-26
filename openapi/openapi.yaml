@@ -7847,10 +7847,14 @@ paths:
         pricing all apply. Actual duration is measured from the trusted WAV format/data
         chunks before dispatch; millisecond-resolution duration is retained in audit history and the
         configured `second` price bills the minimum whole seconds covering that duration.
-        Audio bytes, prompts, hotwords, and transcription text are not archived. Request
-        detail exposes only bounded accounting metadata with archive state `metadata_only`.
+        Original request and response bodies may be archived.
         The body limit is configured independently by `MTC_AUDIO_BODY_MAX_BYTES` (Helm
         `config.audioBodyMaxBytes`), defaults to 25 MiB, and never changes Responses limits.
+
+        Upstream HTTP rejections retain their original status (including unlisted codes)
+        and body, which may be empty or non-JSON. `Retry-After`, `Retry-After-Ms` and
+        `X-Should-Retry` may pass through. Connection failures and other gateway errors
+        use the gateway's JSON error format.
       security: [{ clientBearer: [] }]
       requestBody:
         required: true
@@ -7869,16 +7873,16 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/OpenAIAudioTranscriptionJson'
                   - $ref: '#/components/schemas/OpenAIAudioTranscriptionVerboseJson'
-        '400': { $ref: '#/components/responses/InvalidRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '408': { $ref: '#/components/responses/RequestTimeout' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '424': { $ref: '#/components/responses/UnpricedModel' }
-        '429': { $ref: '#/components/responses/UsageRejected' }
-        '502': { $ref: '#/components/responses/UpstreamError' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '400': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '401': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '403': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '408': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '413': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '415': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '424': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '429': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '502': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
+        '503': { $ref: '#/components/responses/AudioErrorOrUpstreamRejection' }
 
   /v1/messages:
     post:
@@ -8705,6 +8709,17 @@ components:
           schema: { $ref: '#/components/schemas/GenerationJob' }
     TextProxyErrorOrUpstreamRejection:
       description: A gateway-generated JSON error (see ErrorResponse and UsageLimitErrorResponse) or the final upstream HTTP rejection. If no later candidate sends a request, the last upstream rejection retains its status and body. The body may be empty, non-JSON or outside the gateway error schema. This excludes errors after streaming begins.
+      content:
+        application/json:
+          schema: {}
+        '*/*': {}
+    AudioErrorOrUpstreamRejection:
+      description: A gateway JSON error (ErrorResponse or UsageLimitErrorResponse) or the original upstream HTTP rejection body at this status.
+      headers:
+        X-MTC-Request-Id: { $ref: '#/components/headers/RequestId' }
+        Retry-After: { schema: { type: string } }
+        Retry-After-Ms: { schema: { type: string } }
+        X-Should-Retry: { schema: { type: string } }
       content:
         application/json:
           schema: {}

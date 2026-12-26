@@ -23,39 +23,43 @@ pub(in crate::api::proxy) fn test_preexecution_wait(
 // One extra same-account POST at most across all candidates and both native
 // 400 and supplier pre-execution recovery paths. This is request-local state.
 pub(in crate::api::proxy) struct PreExecutionRecovery {
-    used: bool,
-    dispatched: bool,
+    state: RecoveryState,
     deadline: tokio::time::Instant,
+}
+
+enum RecoveryState {
+    Available,
+    Reserved,
+    Dispatched,
 }
 
 impl PreExecutionRecovery {
     pub(in crate::api::proxy) fn new(deadline: tokio::time::Instant) -> Self {
         Self {
-            used: false,
-            dispatched: false,
+            state: RecoveryState::Available,
             deadline,
         }
     }
 
     pub(in crate::api::proxy) fn additional_attempts(&self) -> usize {
-        usize::from(self.dispatched)
+        usize::from(matches!(self.state, RecoveryState::Dispatched))
     }
 
     pub(super) fn can_claim(&self, within_attempt_budget: bool) -> bool {
-        !self.used && within_attempt_budget
+        matches!(self.state, RecoveryState::Available) && within_attempt_budget
     }
 
     pub(super) fn claim(&mut self, within_attempt_budget: bool) -> bool {
         if !self.can_claim(within_attempt_budget) {
             return false;
         }
-        self.used = true;
-        self.record_dispatch();
+        // A reserved retry may still fail local credential preparation.
+        self.state = RecoveryState::Reserved;
         true
     }
 
     pub(super) fn record_dispatch(&mut self) {
-        self.dispatched = true;
+        self.state = RecoveryState::Dispatched;
     }
 
     pub(super) async fn wait_and_claim(
@@ -83,8 +87,7 @@ impl PreExecutionRecovery {
         }
         // Reserve the only retry before re-entering transport. A stale signed
         // revision or a local preparation failure is not another outbound POST.
-        self.used = true;
-        true
+        self.claim(within_attempt_budget)
     }
 }
 
@@ -215,6 +218,111 @@ mod tests {
                 header: "authorization".into(),
                 prefix: "Bearer ".into(),
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn native_400_is_superseded_and_counted_only_after_retry_dispatch() {
+        use futures_util::StreamExt;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        const FIRST: &str = r#"{"error":{"type":"temporarily_unavailable"}}"#;
+        const SECOND: &str = r#"{"error":{"type":"invalid_request_error"}}"#;
+        let (state, _directory) = crate::api::tests::test_state().await;
+        for (expires_at, extra, expected) in [(1, 0, FIRST), (i64::MAX, 1, SECOND)] {
+            let upstream = MockServer::start().await;
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            Mock::given(method("POST"))
+                .respond_with(move |_: &wiremock::Request| {
+                    let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                    ResponseTemplate::new(400)
+                        .set_body_raw(if first { FIRST } else { SECOND }, "application/json")
+                })
+                .mount(&upstream)
+                .await;
+            let mut account = route(codex_transport::DRIVER, None);
+            account.base_url = codex_transport::BASE_URL.into();
+            account.config =
+                json!({"network_scope":"public","reservation_token_bounds":{"test-model":64}});
+            account.upstream_model = "test-model".into();
+            account.credential = UpstreamCredential::OAuth {
+                access_token: "fixture-access".into(),
+                refresh_token: None,
+                expires_at: Some(expires_at),
+                header: "authorization".into(),
+                prefix: "Bearer ".into(),
+                adapter_state: Some(
+                    json!({"schema":"openai-codex-oauth-v1","account_id":"fixture-account"}),
+                ),
+                proxy_url: None,
+                proxy_network_scope: None,
+            };
+            let mut body = json!({"input":"test","stream":false});
+            let plan = codex_transport::prepare_request(
+                &mut body,
+                &account.upstream_model,
+                &account.config,
+            )
+            .unwrap();
+            let route = PreparedProxyRoute {
+                request_workspace: None,
+                inspect_stream_rejection: false,
+                route: account,
+                forwarded_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+                component_input_bytes: 0,
+                upstream_stream: true,
+                codex: Some(plan),
+                component_request: None,
+                responses_chat: None,
+                upstream_path: codex_transport::RESPONSES_PATH,
+                compact_v2_bridge: false,
+                wrap_compact_as_sse: false,
+                responses_anthropic: None,
+            };
+            let mut recovery = PreExecutionRecovery::new(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            );
+            // Only the first credential application sees the pre-expiry clock.
+            let result = with_test_credential_application_now_once(
+                0,
+                codex_transport::with_test_endpoint(
+                    upstream.uri(),
+                    send_proxy_route(
+                        &state,
+                        &HeaderMap::new(),
+                        Protocol::OpenAiResponses,
+                        Uuid::new_v4(),
+                        &route,
+                        1,
+                        1,
+                        &mut recovery,
+                        true,
+                        &mut None,
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(!recovery.can_claim(true));
+            assert_eq!(recovery.additional_attempts(), extra);
+            assert_eq!(upstream.received_requests().await.unwrap().len(), 1 + extra);
+            assert_eq!(result.response.status(), StatusCode::BAD_REQUEST);
+            let mut stream = result.response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(bytes, expected.as_bytes());
+        }
+        // Both retries started, but only one reached transport. Preparation
+        // failure and a returned second 400 each settle the retry exactly once.
+        let metrics = state
+            .metrics
+            .render(&crate::metrics::RuntimeMetrics::default());
+        for outcome in ["started", "failed"] {
+            assert!(metrics.contains(&format!(
+                "memeloop_token_center_codex_bad_request_retries_total{{outcome=\"{outcome}\"}} 2"
+            )));
         }
     }
 

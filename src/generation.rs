@@ -230,8 +230,7 @@ pub async fn process_one(state: &AppState, worker_id: &str) -> Result<bool, AppE
         }
         let next_failure = job.failure_count.saturating_add(1);
         tracing::warn!(job_id = %job.job_id, attempt = job.attempt_count, failure = next_failure, %error, "generation job attempt failed");
-        // A failed cancellation is not proof of a failed generation.
-        if job.status != "cancelling" && next_failure >= MAX_FAILURES {
+        if next_failure >= MAX_FAILURES {
             terminal_failure(state, worker_id, &job, "retry_exhausted").await?;
         } else {
             let exponent = u32::try_from(next_failure).unwrap_or(6);
@@ -370,16 +369,16 @@ async fn process_claimed(
     worker_id: &str,
     job: &GenerationJobWork,
 ) -> Result<(), AppError> {
-    let restored = group_routing::restore(state, job).await?;
-    let state = &restored;
     // Manual proof of a previously unknown delivery starts one bounded polling
-    // window. Preserve admission time and every ordinary job's timeout policy.
+    // window. Requesting cancellation never extends the original deadline.
     let deadline = job
         .reconciliation_deadline_at
         .unwrap_or_else(|| job.created_at.saturating_add(MAX_JOB_AGE_MILLIS));
-    if job.status != "cancelling" && unix_millis() > deadline {
+    if unix_millis() > deadline {
         return terminal_failure(state, worker_id, job, "generation_timeout").await;
     }
+    let restored = group_routing::restore(state, job).await?;
+    let state = &restored;
     if let Some(staged) = job.staged_assets.as_ref() {
         if !generation_staged_manifest_is_well_formed(job, staged) {
             return terminal_failure(state, worker_id, job, "generation_staging_lost").await;

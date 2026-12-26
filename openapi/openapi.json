@@ -15908,7 +15908,7 @@
         ],
         "operationId": "createAudioTranscription",
         "summary": "Transcribe PCM16 WAV audio through an OpenAI-compatible ASR route",
-        "description": "Phase one accepts one uncompressed PCM16 WAV `file` and a required `model`.\n`prompt` and `hotwords` (a JSON string array encoded as a multipart text field)\nare optional. `temperature`, when present, must be between 0 and 1 and is\nforwarded to the selected upstream.\n`response_format` is `json` by default or `verbose_json`.\n\nAuthentication, explicit `openai-audio` model-route grants backed by the `audio`\nprovider modality, upstream health admission,\nkey RPM/concurrency limits, balance/budget reservation, and per-second generation\npricing all apply. Actual duration is measured from the trusted WAV format/data\nchunks before dispatch; millisecond-resolution duration is retained in audit history and the\nconfigured `second` price bills the minimum whole seconds covering that duration.\nAudio bytes, prompts, hotwords, and transcription text are not archived. Request\ndetail exposes only bounded accounting metadata with archive state `metadata_only`.\nThe body limit is configured independently by `MTC_AUDIO_BODY_MAX_BYTES` (Helm\n`config.audioBodyMaxBytes`), defaults to 25 MiB, and never changes Responses limits.\n",
+        "description": "Phase one accepts one uncompressed PCM16 WAV `file` and a required `model`.\n`prompt` and `hotwords` (a JSON string array encoded as a multipart text field)\nare optional. `temperature`, when present, must be between 0 and 1 and is\nforwarded to the selected upstream.\n`response_format` is `json` by default or `verbose_json`.\n\nAuthentication, explicit `openai-audio` model-route grants backed by the `audio`\nprovider modality, upstream health admission,\nkey RPM/concurrency limits, balance/budget reservation, and per-second generation\npricing all apply. Actual duration is measured from the trusted WAV format/data\nchunks before dispatch; millisecond-resolution duration is retained in audit history and the\nconfigured `second` price bills the minimum whole seconds covering that duration.\nOriginal request and response bodies may be archived.\nThe body limit is configured independently by `MTC_AUDIO_BODY_MAX_BYTES` (Helm\n`config.audioBodyMaxBytes`), defaults to 25 MiB, and never changes Responses limits.\n\nUpstream HTTP rejections retain their original status (including unlisted codes)\nand body, which may be empty or non-JSON. `Retry-After`, `Retry-After-Ms` and\n`X-Should-Retry` may pass through. Connection failures and other gateway errors\nuse the gateway's JSON error format.\n",
         "security": [
           {
             "clientBearer": []
@@ -15951,34 +15951,34 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/InvalidRequest"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "401": {
-            "$ref": "#/components/responses/Unauthorized"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "403": {
-            "$ref": "#/components/responses/Forbidden"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "408": {
-            "$ref": "#/components/responses/RequestTimeout"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "413": {
-            "$ref": "#/components/responses/PayloadTooLarge"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "415": {
-            "$ref": "#/components/responses/UnsupportedMediaType"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "424": {
-            "$ref": "#/components/responses/UnpricedModel"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "429": {
-            "$ref": "#/components/responses/UsageRejected"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "502": {
-            "$ref": "#/components/responses/UpstreamError"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           },
           "503": {
-            "$ref": "#/components/responses/ServiceUnavailable"
+            "$ref": "#/components/responses/AudioErrorOrUpstreamRejection"
           }
         }
       }
@@ -18832,6 +18832,29 @@
             "*/*": {}
           }
         },
+      "AudioErrorOrUpstreamRejection": {
+        "description": "A gateway JSON error (ErrorResponse or UsageLimitErrorResponse) or the original upstream HTTP rejection body at this status.",
+        "headers": {
+          "X-MTC-Request-Id": {
+            "$ref": "#/components/headers/RequestId"
+          },
+          "Retry-After": {
+            "schema": { "type": "string" }
+          },
+          "Retry-After-Ms": {
+            "schema": { "type": "string" }
+          },
+          "X-Should-Retry": {
+            "schema": { "type": "string" }
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {}
+          },
+          "*/*": {}
+        }
+      },
       "ImageErrorOrUpstreamRejection": {
         "description": "A local API error (ErrorResponse JSON) or the original synchronous upstream rejection body at this status.",
         "content": {

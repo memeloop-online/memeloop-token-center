@@ -478,7 +478,7 @@ async fn image_group_hard_quota_never_sends() {
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.account,
             1,
             UpstreamFailureKind::RateLimitedUntil {
@@ -494,12 +494,26 @@ async fn image_group_hard_quota_never_sends() {
     let health = fixture
         .state
         .db
-        .group_routing_health(fixture.tenant, fixture.account, 1)
+        .account_health_row_for_test(fixture.account)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(health.last_failure_kind, "quota_exhausted");
-    assert_eq!(health.probe_lease_until, 0);
+    assert_eq!(
+        health.get::<String, _>("last_failure_kind"),
+        "quota_exhausted"
+    );
+    assert_eq!(health.get::<i64, _>("probe_lease_until"), 0);
+}
+
+async fn assert_no_account_health_write(fixture: &Fixture) {
+    fixture.state.routing_persistence.drain_for_test().await;
+    assert!(
+        fixture
+            .state
+            .db
+            .account_health_row_for_test(fixture.account)
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -539,16 +553,7 @@ async fn verify_fenced_submission(response: ResponseTemplate, fail_settlement: b
     assert_eq!(body["error"]["code"], "image_submission_uncertain");
     assert_eq!(body["error"]["retryable"], false);
     assert_eq!(body["error"]["reconciliation_available"], true);
-    fixture.state.routing_persistence.drain_for_test().await;
-    let health = fixture
-        .state
-        .db
-        .group_routing_health(fixture.tenant, fixture.account, 1)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(health.consecutive_failures, 0);
-    assert!(health.last_failure_kind.is_empty());
+    assert_no_account_health_write(&fixture).await;
     sqlx::query("UPDATE synchronous_image_idempotency SET lease_expires_at = 0 WHERE key_id = $1")
         .bind(fixture.key_id.to_string())
         .execute(&pool)
@@ -929,15 +934,7 @@ async fn explicit_image_auth_rejection_settles_zero_and_never_replays() {
                 .is_none()
         );
         pool.close().await;
-        let health = fixture
-            .state
-            .db
-            .group_routing_health(fixture.tenant, fixture.account, 1)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(health.consecutive_failures, 0);
-        assert!(health.last_failure_kind.is_empty());
+        assert_no_account_health_write(&fixture).await;
         let replay = post(
             fixture.state.clone(),
             &fixture.credential,
@@ -1659,15 +1656,7 @@ async fn non_connect_image_send_timeout_keeps_health_unchanged_and_reservation_u
     .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
-    let health = fixture
-        .state
-        .db
-        .group_routing_health(fixture.tenant, fixture.account, 1)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(health.consecutive_failures, 0);
-    assert!(health.last_failure_kind.is_empty());
+    assert_no_account_health_write(&fixture).await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let row=sqlx::query("SELECT r.status, q.submission_started_at, q.submission_uncertain_at, q.completed_at FROM usage_reservations r JOIN request_records q ON q.reservation_id=r.id WHERE q.key_id=$1")
         .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();

@@ -1,8 +1,8 @@
-//! Media adapter for the shared group-routing-v1 runtime and core health gate.
+//! Media adapter for group routing and per-attempt transport diagnostics.
 use crate::{
     AppState,
     api::{MediaAttemptBudget, MediaAttemptGuard},
-    db::{RouteSelectionOptions, UpstreamAttemptAdmission},
+    db::RouteSelectionOptions,
     error::AppError,
     model::{AuthenticatedKey, GenerationJobWork},
     provider::ResolvedUpstream,
@@ -117,11 +117,10 @@ pub(crate) fn admit(
         route.account_id,
         route.credential_generation,
         route.transport_revision,
-        UpstreamAttemptAdmission::Observed,
     ))
 }
 
-/// HTTP health evidence shared by paid media handlers. Callers still own
+/// HTTP failure evidence shared by paid media handlers. Callers still own
 /// rejection delivery, body classification, and their durable submission fence.
 pub(crate) fn media_rejection_terminal(
     status: reqwest::StatusCode,

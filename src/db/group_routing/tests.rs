@@ -123,13 +123,18 @@ async fn verify_group_selection(config: Config) {
     assert_eq!((selected.priority, selected.version), (10, 7));
     assert_eq!(selected.strategy.plugin_id, "fixture");
     let signal_scope = "a".repeat(64);
-    db.record_transient_health_sample(
-        account,
-        1,
-        &signal_scope,
-        true,
-        crate::plugin::routing::DEFAULT_TRANSIENT_HEALTH_WINDOW_MS,
+    let window = crate::plugin::routing::DEFAULT_TRANSIENT_HEALTH_WINDOW_MS;
+    let start = window as i64;
+    sqlx::query(
+        "INSERT INTO group_routing_v2_transient_health_signals (
+             upstream_account_id, credential_generation, policy_scope, transient_window_ms,
+             window_started_at, sample_count, ewma_micros, last_observed_at, revision
+         ) VALUES ($1, 1, $2, $3, $3, 1, 1000000, $3, 1)",
     )
+    .bind(account.to_string())
+    .bind(&signal_scope)
+    .bind(start)
+    .execute(&db.pool)
     .await
     .unwrap();
     sqlx::query("UPDATE provider_groups SET routing_priority = 11 WHERE id = $1")
@@ -145,15 +150,21 @@ async fn verify_group_selection(config: Config) {
     assert_eq!(selected.id, format!("{}:provider", Uuid::from_u128(30)));
     assert_eq!(selected.priority, 11);
     let scoped = db
-        .group_routing_v2_transient_signals(&[(account, 1, signal_scope.clone())])
+        .group_routing_v2_transient_signals(&[
+            (account, 1, signal_scope.clone()),
+            (account, 2, signal_scope),
+            (account, 1, "b".repeat(64)),
+        ])
         .await
         .unwrap();
     assert_eq!(scoped.len(), 1);
-    assert_eq!(scoped[0].signal.sample_count, 1);
-    assert_eq!(scoped[0].signal.ewma_micros, 1_000_000);
+    let signal = scoped[0].signal;
+    let current = signal.for_group_routing_window(start, window);
+    assert_eq!(current.sample_count, 1);
+    assert_eq!(current.ewma_micros, 1_000_000);
     assert_eq!(
-        scoped[0].signal.transient_window_ms,
-        crate::plugin::routing::DEFAULT_TRANSIENT_HEALTH_WINDOW_MS as i64
+        signal.for_group_routing_window(2 * start, window),
+        Default::default()
     );
     // The host consumes one statement for the full candidate set, not one
     // lookup per candidate that could mix configuration/priority revisions.

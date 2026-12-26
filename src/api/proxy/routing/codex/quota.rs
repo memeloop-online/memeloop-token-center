@@ -895,22 +895,31 @@ fn stream_quota_evidence(
 pub(in crate::api::proxy) async fn classify_supplier_quota(
     response: UpstreamResponse,
 ) -> SupplierInspection {
-    inspect_supplier_quota(response, ConcurrencyPolicy::Legacy).await
+    inspect_supplier_quota(response, ConcurrencyPolicy::Legacy, None).await
 }
 
 pub(in crate::api::proxy) async fn inspect_supplier_quota(
     response: UpstreamResponse,
     concurrency: ConcurrencyPolicy<'_>,
+    archive: upstream_error::PreviewArchive<'_>,
 ) -> SupplierInspection {
-    inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await
+    inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy, archive).await
 }
 
 pub(in crate::api::proxy) async fn inspect_direct_admission(
     response: UpstreamResponse,
     authority: Option<SupplierAdmissionAuthority>,
     policy: RetryPolicy<'_>,
+    archive: upstream_error::PreviewArchive<'_>,
 ) -> SupplierInspection {
-    inspect_supplier_rejection(response, authority, ConcurrencyPolicy::Legacy, policy).await
+    inspect_supplier_rejection(
+        response,
+        authority,
+        ConcurrencyPolicy::Legacy,
+        policy,
+        archive,
+    )
+    .await
 }
 
 fn direct_temporary_rejection(value: &Value, policy: Option<RetryPolicy<'_>>) -> bool {
@@ -1038,6 +1047,7 @@ async fn inspect_supplier_rejection(
     direct: Option<SupplierAdmissionAuthority>,
     concurrency: ConcurrencyPolicy<'_>,
     policy: RetryPolicy<'_>,
+    archive: upstream_error::PreviewArchive<'_>,
 ) -> SupplierInspection {
     use upstream_error::InspectionEnd;
 
@@ -1079,44 +1089,36 @@ async fn inspect_supplier_rejection(
             },
         );
     }
-    let mut parts = response.into_parts();
-    parts.stream = Box::pin(parts.stream.fuse());
     let max_body = if forbidden || codex_capacity {
         upstream_error::MAX_ERROR_BYTES
     } else {
         MAX_BODY
     };
-    let (body, end, prefix) = upstream_error::read_preview(&mut parts, max_body, MAX_CHUNKS).await;
+    let preview = upstream_error::read_preview(response, max_body, MAX_CHUNKS, archive).await;
+    let body = &preview.body;
+    let end = preview.end;
+    let content_length = preview.response.content_length();
     let complete = matches!(end, InspectionEnd::Complete);
     // The delivery observer can still see EOF after a preview deadline or
     // chunk limit. It discards errored bodies and cannot exceed its byte cap.
     let observe_body = !codex_capacity
         && identity
         && body.len() <= upstream_error::MAX_ERROR_BYTES
-        && parts
-            .content_length
-            .is_none_or(|length| length <= upstream_error::MAX_ERROR_BYTES as u64)
+        && content_length.is_none_or(|length| length <= upstream_error::MAX_ERROR_BYTES as u64)
         && match end {
             InspectionEnd::TimedOut => true,
-            InspectionEnd::Truncated => prefix.len() == MAX_CHUNKS,
+            InspectionEnd::Truncated => preview.chunks == MAX_CHUNKS,
             InspectionEnd::Complete | InspectionEnd::StreamError(_) => false,
         };
-    let now = unix_millis();
-    let value = complete
-        .then(|| crate::api::sse::parse_unique_json(&body).ok())
-        .flatten();
-    let evidence = quota_evidence_from_value(&parts.headers, value.as_ref(), now);
-    let intact = complete
-        && identity
-        && parts
-            .content_length
-            .is_none_or(|length| length == body.len() as u64);
+    let value = preview.value.as_ref();
+    let evidence = quota_evidence_from_value(preview.response.headers(), value, unix_millis());
+    let intact =
+        complete && identity && content_length.is_none_or(|length| length == body.len() as u64);
     // Both destinations must pass the same execution-risk check, including
     // nested fields and empty/null output markers. Keep health evidence even
     // when the envelope is unsafe to replay.
-    let preexecution = value
-        .as_ref()
-        .filter(|value| intact && value.is_object() && !contains_execution_evidence(value));
+    let preexecution =
+        value.filter(|value| intact && value.is_object() && !contains_execution_evidence(value));
     // A supplier package can identify concurrency refusal, but definitive
     // exhaustion from the host must never enter the same-account retry.
     let concurrency_rejected = forbidden
@@ -1131,13 +1133,16 @@ async fn inspect_supplier_rejection(
     // or a reset before the first body byte. Never extend this to API keys.
     let native_rejection = (codex || status_only)
         && (matches!(
-            prefix.as_slice(),
-            [Err(upstream_response::UPSTREAM_HTTP2_RESET)]
+            (preview.chunks, end),
+            (
+                1,
+                InspectionEnd::StreamError(upstream_response::UPSTREAM_HTTP2_RESET)
+            )
         ) || (intact
             && content_class == "html"
             && !body.contains(&b'{')
             && !body.contains(&b'[')));
-    let rate_limit_rejected = parts.status == StatusCode::TOO_MANY_REQUESTS
+    let rate_limit_rejected = preview.response.status() == StatusCode::TOO_MANY_REQUESTS
         && direct != Some(SupplierAdmissionAuthority::DirectDeepSeek)
         && (native_rejection || (intact && body.is_empty()) || preexecution.is_some());
     let direct_rejected = (direct_429 || codex_capacity)
@@ -1162,18 +1167,11 @@ async fn inspect_supplier_rejection(
     } else {
         Some(quota_failure_kind(&evidence))
     };
-    let response = UpstreamResponse::Prefetched {
-        status: parts.status,
-        headers: parts.headers,
-        version: parts.version,
-        content_length: parts.content_length,
-        stream: Box::pin(stream::iter(prefix).chain(parts.stream)),
-    };
     let failover =
         (concurrency_rejected || quota_rejected || rate_limit_rejected).then_some(QuotaRejection {
             exhausted: evidence.exhausted,
         });
-    let diagnostic = upstream_error::inspected_rejection(body, value.as_ref(), end, &response);
+    let (diagnostic, response) = preview.finish();
     SupplierInspection {
         response,
         quota: SupplierRejection {
@@ -1229,6 +1227,7 @@ mod tests {
                 response,
                 Some(SupplierAdmissionAuthority::ReplayableCodex),
                 RetryPolicy::Legacy,
+                None,
             )
             .await
             .quota;
@@ -1276,6 +1275,7 @@ mod tests {
                 response,
                 Some(SupplierAdmissionAuthority::HttpJsonQueue),
                 RetryPolicy::Legacy,
+                None,
             )
             .await;
             assert_eq!(quota.can_retry_same_account(), expected, "{body}");
@@ -1339,7 +1339,7 @@ mod tests {
                         stream: Box::pin(stream::iter(chunks.clone())),
                     };
                     let SupplierInspection { response, quota } =
-                        inspect_supplier_quota(response, policy).await;
+                        inspect_supplier_quota(response, policy, None).await;
                     let matched = *expected
                         && content_length.is_none_or(|length| length == body.len() as u64);
                     assert!(!quota.evidence.exhausted);
@@ -1413,6 +1413,7 @@ mod tests {
             let SupplierInspection { response, quota } = inspect_supplier_quota(
                 response,
                 ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
+                None,
             )
             .await;
             assert!(!quota.can_retry_same_account());
@@ -1490,7 +1491,8 @@ mod tests {
                 inspect_direct_admission(
                     response,
                     Some(SupplierAdmissionAuthority::ReplayableCodex),
-                    policy
+                    policy,
+                    None,
                 )
                 .await
                 .quota
@@ -2181,6 +2183,7 @@ mod tests {
                 (status == StatusCode::SERVICE_UNAVAILABLE)
                     .then_some(SupplierAdmissionAuthority::ReplayableCodex),
                 RetryPolicy::Legacy,
+                None,
             )
             .await;
             assert_eq!(started.elapsed(), upstream_error::MAX_ERROR_WAIT);

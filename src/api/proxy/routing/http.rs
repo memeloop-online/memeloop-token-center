@@ -31,17 +31,15 @@ fn record_preparation_failure(
     error: Option<&AppError>,
 ) {
     let failure_category = log_preparation_failure(request_id, route.account_id, error);
-    super::probe::record_preparation_failure(
+    UpstreamAttemptGuard::new(
         state,
-        super::probe::PreparationFailure {
-            request_id,
-            route_id: route.route_id,
-            upstream_account_id: route.account_id,
-            credential_generation: route.credential_generation,
-            transport_revision: route.transport_revision,
-            failure_stage: failure_category,
-        },
-    );
+        request_id,
+        route.route_id,
+        route.account_id,
+        route.credential_generation,
+        route.transport_revision,
+    )
+    .record_preparation_failure(failure_category);
 }
 
 pub(super) async fn send_reqwest_proxy_route(
@@ -339,9 +337,10 @@ where
         super::oauth_rejection::uses_account_bearer(headers, &route.route.credential)
     });
     let outcome = attempt.execute_once().await;
-    if outcome.dispatched
-        && let Err(error) = &outcome.result
-    {
+    if !outcome.dispatched {
+        return Err(ProxySendError::CandidateUnavailable);
+    }
+    if let Err(error) = &outcome.result {
         let evidence = send_error_evidence(Some(error));
         tracing::warn!(
             %request_id,
@@ -2010,41 +2009,8 @@ mod tests {
             wrap_compact_as_sse: false,
             responses_anthropic: None,
         };
-        let pool = sqlx::AnyPool::connect(&state.config.database_url)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO upstream_accounts (
-                 id, tenant_id, name, driver, auth_kind, config_json, status,
-                 credential_generation, created_at, updated_at
-             ) VALUES ($1, $2, 'preparation-test', 'http-json', 'none', '{}', 'active', 7, 0, 42)",
-        )
-        .bind(account_id.to_string())
-        .bind(Uuid::now_v7().to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-        let admission = state
-            .db
-            .claim_upstream_account_attempt_at_revision_with_health_config(
-                account_id,
-                7,
-                42,
-                state.config.upstream_health,
-                Some(current_gateway_failure_domain()),
-            )
-            .await
-            .unwrap();
-        assert!(admission.is_healthy());
-        let mut guard = UpstreamAttemptGuard::new(
-            &state,
-            request_id,
-            route.route.route_id,
-            account_id,
-            7,
-            42,
-            admission,
-        );
+        let mut guard =
+            UpstreamAttemptGuard::new(&state, request_id, route.route.route_id, account_id, 7, 42);
         let result = send_reqwest_proxy_route_with_preparation(
             &state,
             &HeaderMap::new(),
@@ -2086,7 +2052,7 @@ mod tests {
             );
         }
         assert!(classify_attempt_failure(&result, None).is_none());
-        guard.complete(UpstreamAttemptTerminal::Inconclusive).await;
+        guard.complete(UpstreamAttemptTerminal::Inconclusive);
         state.routing_persistence.drain_for_test().await;
         let diagnostics = state
             .db
@@ -2103,14 +2069,13 @@ mod tests {
         assert_eq!(diagnostic.transport_revision, 42);
         assert_eq!(diagnostic.failure_kind, "preparation");
         assert_eq!(diagnostic.failure_stage, "destination_rejected");
-        // The queue accepts both the diagnostic and the terminal probe completion.
+        // An undispatched attempt has only the preparation diagnostic.
         assert!(
             queue.contains(
-                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 2\n"
+                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 1\n"
             ),
             "{queue}"
         );
-        pool.close().await;
     }
 
     #[tokio::test]

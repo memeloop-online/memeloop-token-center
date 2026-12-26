@@ -18,6 +18,7 @@ The public model interfaces follow common OpenAI and Anthropic protocols. Exact 
 
 - Responses carry `X-MTC-API-Version: v1` to identify the API version.
 - Gateway-generated errors use JSON and do not include provider credentials. Text proxies preserve the final upstream HTTP rejection status and body. If no later candidate sends a request, the last rejection still reaches the client. The body can be empty, non-JSON, or outside the gateway error format. This rule excludes gateway errors and errors after an SSE stream has begun.
+- `POST /v1/audio/transcriptions` preserves the original upstream HTTP rejection status (including 429) and body, and may forward `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. Connection failures and other gateway errors still use the gateway's JSON format.
 - New fields and endpoints can be added incrementally within v1; removing existing fields or behavior requires a public deprecation window.
 
 ## Retries and pagination

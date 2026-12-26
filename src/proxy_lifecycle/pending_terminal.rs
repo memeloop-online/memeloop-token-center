@@ -251,8 +251,7 @@ pub(crate) struct Snapshot {
     routing_session_id: Option<String>,
     routing_terminal_observed_at: Option<i64>,
     conversation: Option<OwnedConversation>,
-    keep_selected: bool,
-    last_dispatched: Option<(Uuid, Uuid)>,
+    attribution: ProxyRequestUpstreamAttribution,
     pub(crate) response_id: Option<String>,
     pub(crate) queued_billable: bool,
     claim: Option<crate::db::PendingProxySettlementClaim>,
@@ -278,10 +277,6 @@ impl Snapshot {
         queued_billable: bool,
         stage: &'static str,
     ) -> Self {
-        let (keep_selected, last_dispatched) = match attribution {
-            ProxyRequestUpstreamAttribution::KeepSelected => (true, None),
-            ProxyRequestUpstreamAttribution::LastDispatched(pair) => (false, pair),
-        };
         let operational_terminal = crate::db::PendingProxyOperationalTerminal {
             status_code: input.status_code,
             error_code: input.error_code.map(str::to_owned),
@@ -315,8 +310,7 @@ impl Snapshot {
             routing_session_id: input.routing_session_id.map(str::to_owned),
             routing_terminal_observed_at: input.routing_terminal_observed_at,
             conversation: input.conversation.map(OwnedConversation::capture),
-            keep_selected,
-            last_dispatched,
+            attribution,
             response_id,
             queued_billable,
             claim: None,
@@ -326,14 +320,6 @@ impl Snapshot {
             separate_conversation: true,
             conversation_state: ConversationState::NotRequested,
             reconciliation_required: false,
-        }
-    }
-
-    fn attribution(&self) -> ProxyRequestUpstreamAttribution {
-        if self.keep_selected {
-            ProxyRequestUpstreamAttribution::KeepSelected
-        } else {
-            ProxyRequestUpstreamAttribution::LastDispatched(self.last_dispatched)
         }
     }
 
@@ -376,14 +362,9 @@ impl Snapshot {
     }
 
     fn operational_digest(&self) -> Result<String, crate::error::AppError> {
-        let attribution = if self.keep_selected {
-            serde_json::json!({"kind": "keep_selected"})
-        } else {
-            serde_json::json!({"kind": "last_dispatched", "ids": self.last_dispatched})
-        };
         let bytes = serde_json::to_vec(&serde_json::json!({
             "version": 1, "claim": self.claim, "receipt_id": self.receipt_id,
-            "terminal": self.operational_terminal, "attribution": attribution,
+            "terminal": self.operational_terminal, "attribution": self.attribution,
         }))
         .map_err(|_| crate::error::AppError::internal("pending_terminal_operational_digest_1"))?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
@@ -1051,7 +1032,7 @@ impl Journal {
             crate::error::AppError::Conflict("operational observation unavailable".into())
         })?;
         let expected_digest = snapshot.operational_digest()?;
-        let attribution = snapshot.attribution();
+        let attribution = snapshot.attribution.clone();
         let ack = if snapshot.client_disconnected() {
             database
                 .observe_disconnect_write(claim, receipt_id, terminal, attribution, || {
@@ -2197,7 +2178,7 @@ impl Journal {
         let mut financial_ack = snapshot.financial_ack.clone();
         let mut reconcile = false;
         if !applied {
-            let attribution = snapshot.attribution();
+            let attribution = snapshot.attribution.clone();
             let result = match snapshot.terminal() {
                 Ok(input) => {
                     if let Some(claim) = snapshot.claim.as_ref() {
@@ -2680,6 +2661,23 @@ mod tests {
             false,
             "buffered_response_ready",
         )
+    }
+
+    #[test]
+    fn replay_preserves_dispatched_model() {
+        let mut snapshot = retry_snapshot();
+        snapshot.attribution = ProxyRequestUpstreamAttribution::LastDispatched(Some((
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+            "sent-model".into(),
+        )));
+        let wire = serde_json::to_vec(&snapshot).unwrap();
+        let replay: Snapshot = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(replay.attribution, snapshot.attribution);
+        assert_eq!(
+            replay.operational_digest().unwrap(),
+            snapshot.operational_digest().unwrap()
+        );
     }
 
     #[tokio::test]
