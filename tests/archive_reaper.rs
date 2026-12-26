@@ -593,6 +593,59 @@ async fn idle_pass_has_no_claims_or_state_mutations() {
 }
 
 #[tokio::test]
+async fn protected_and_first_empty_batches_drain_without_waiting_for_the_next_tick() {
+    use memeloop_token_center::archive_reaper::ARCHIVE_REAPER_CLAIM_BATCH as BATCH;
+    let fixture = Fixture::new(ArchiveBackend::Memory).await;
+    let mut retained = Vec::new();
+    for index in 0..(2 * BATCH + 1) {
+        let id = Uuid::from_u128(100 + index as u128);
+        let owner = if index < BATCH {
+            ArchiveStagingOwner::ProxyRequest(Uuid::now_v7())
+        } else {
+            ArchiveStagingOwner::GenerationJob(Uuid::now_v7())
+        };
+        let lease = fixture.make_attempt_with_owner(owner, id).await;
+        fixture
+            .database
+            .abandon_archive_staging_attempt(&lease)
+            .await
+            .unwrap();
+        fixture.make_due(id).await;
+        if index < BATCH {
+            let locator = format!("{}/body", lease.key.canonical_prefix());
+            fixture
+                .archive
+                .put(&locator, Bytes::from_static(b"keep"))
+                .await
+                .unwrap();
+            insert_request_reference(&fixture.inspection, lease.key.owner.id(), &locator).await;
+            retained.push(locator);
+        }
+    }
+    let counted = Arc::new(CountingStore::new(fixture.archive.clone()));
+    let reaper = fixture.reaper(counted.clone());
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move { reaper.run(shutdown).await });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let observed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM archive_staging_attempts WHERE state='cleanup_pending' AND empty_observed_at IS NOT NULL",
+            ).fetch_one(&fixture.inspection).await.unwrap();
+            if observed == (BATCH + 1) as i64 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("drain before the next scheduled pass");
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(counted.deletes.load(Ordering::SeqCst), BATCH + 1);
+    for locator in retained {
+        assert_eq!(fixture.archive.get(&locator).await.unwrap(), b"keep"[..]);
+    }
+}
+
+#[tokio::test]
 async fn one_pass_claims_only_the_configured_small_batch() {
     let fixture = Fixture::new(ArchiveBackend::Memory).await;
     for index in 1..=6_u128 {

@@ -405,7 +405,29 @@ impl Database {
         &self,
         owner: ArchiveStagingLeaseOwner,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
-        self.claim_archive_staging_cleanup_scoped(owner, None).await
+        Ok(self
+            .claim_archive_staging_cleanup_batch(owner, 1)
+            .await?
+            .pop())
+    }
+
+    /// Claim only as many leases as can start immediately. SQLite serializes
+    /// writers; do not spend another item's lease waiting on its store I/O.
+    pub(crate) async fn claim_archive_staging_cleanup_batch(
+        &self,
+        owner: ArchiveStagingLeaseOwner,
+        remaining: usize,
+    ) -> Result<Vec<ArchiveStagingCleanupLease>, AppError> {
+        let width = match self.backend {
+            DatabaseBackend::Sqlite => 1,
+            // Reference checks share the worker pool with other roles.
+            DatabaseBackend::PostgreSql => self
+                .auxiliary_pool_max_connections()
+                .min(self.pool.options().get_max_connections().saturating_sub(1))
+                .max(1) as usize,
+        };
+        self.claim_archive_staging_cleanup_scoped(owner, None, remaining.min(width))
+            .await
     }
 
     pub(crate) async fn claim_reviewed_staging_cleanup(
@@ -414,28 +436,31 @@ impl Database {
         key: ArchiveStagingKey,
         marker: &str,
     ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
-        self.claim_archive_staging_cleanup_scoped(owner, Some((key, marker)))
-            .await
+        Ok(self
+            .claim_archive_staging_cleanup_scoped(owner, Some((key, marker)), 1)
+            .await?
+            .pop())
     }
 
     async fn claim_archive_staging_cleanup_scoped(
         &self,
         owner: ArchiveStagingLeaseOwner,
         exact: Option<(ArchiveStagingKey, &str)>,
-    ) -> Result<Option<ArchiveStagingCleanupLease>, AppError> {
+        limit: usize,
+    ) -> Result<Vec<ArchiveStagingCleanupLease>, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = archive_database_now(&mut transaction, self.backend).await?;
         let query = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT 1"
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, lease_expires_at, attempt_id FOR UPDATE SKIP LOCKED LIMIT $3"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, attempt_id LIMIT 1"
+                "SELECT * FROM archive_staging_attempts WHERE state = 'cleanup_pending' AND (historical_retirement IS NULL OR historical_retirement LIKE 'verified:%') AND next_cleanup_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at <= $2) ORDER BY next_cleanup_at, lease_expires_at, attempt_id LIMIT $3"
             }
         };
-        let row = if let Some((key, marker)) = exact {
+        let rows = if let Some((key, marker)) = exact {
             if !marker.starts_with("verified:") {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 " FOR UPDATE SKIP LOCKED"
@@ -455,53 +480,56 @@ impl Database {
             if let Some(row) = &row
                 && archive_staging_key_from_row(row)? != key
             {
-                return Ok(None);
+                return Ok(Vec::new());
             }
-            row
+            row.into_iter().collect()
         } else {
             sqlx::query(query)
                 .bind(now)
                 .bind(now)
-                .fetch_optional(&mut *transaction)
+                .bind(limit as i64)
+                .fetch_all(&mut *transaction)
                 .await?
         };
-        let Some(row) = row else {
-            transaction.commit().await?;
-            return Ok(None);
-        };
-        let token = Uuid::now_v7();
+        let mut leases = Vec::with_capacity(rows.len());
         let expires_at = now
             .checked_add(ARCHIVE_STAGING_CLEANUP_LEASE_MILLIS)
             .ok_or(AppError::internal(
                 "archive_staging_claim_archive_staging_cleanup_1",
             ))?;
-        let attempt_id: String = row.try_get("attempt_id")?;
-        let updated = sqlx::query(
-            "UPDATE archive_staging_attempts SET lease_owner = $1, lease_token = $2, lease_expires_at = $3, updated_at = $4 WHERE attempt_id = $5 AND state = 'cleanup_pending' AND (lease_expires_at IS NULL OR lease_expires_at <= $6)",
-        )
-        .bind(owner.as_str())
-        .bind(token.to_string())
-        .bind(expires_at)
-        .bind(now)
-        .bind(&attempt_id)
-        .bind(now)
-        .execute(&mut *transaction)
-        .await?;
-        if updated.rows_affected() != 1 {
-            transaction.rollback().await?;
-            return Err(AppError::internal(
-                "archive_staging_claim_archive_staging_cleanup_2",
-            ));
+        for row in rows {
+            let token = Uuid::now_v7();
+            let attempt_id: String = row.try_get("attempt_id")?;
+            let updated = sqlx::query(
+                "UPDATE archive_staging_attempts SET lease_owner = $1, lease_token = $2, \
+                 lease_expires_at = $3, updated_at = $4 WHERE attempt_id = $5 \
+                 AND state = 'cleanup_pending' AND (lease_expires_at IS NULL OR lease_expires_at <= $6)",
+            )
+            .bind(owner.as_str())
+            .bind(token.to_string())
+            .bind(expires_at)
+            .bind(now)
+            .bind(&attempt_id)
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+            if updated.rows_affected() != 1 {
+                transaction.rollback().await?;
+                return Err(AppError::internal(
+                    "archive_staging_claim_archive_staging_cleanup_2",
+                ));
+            }
+            let mut attempt = archive_attempt_from_row(&row)?;
+            attempt.updated_at = now;
+            leases.push(ArchiveStagingCleanupLease {
+                attempt,
+                owner: owner.clone(),
+                token,
+                expires_at,
+            });
         }
-        let mut attempt = archive_attempt_from_row(&row)?;
-        attempt.updated_at = now;
         transaction.commit().await?;
-        Ok(Some(ArchiveStagingCleanupLease {
-            attempt,
-            owner,
-            token,
-            expires_at,
-        }))
+        Ok(leases)
     }
 
     pub async fn heartbeat_archive_staging_cleanup(
