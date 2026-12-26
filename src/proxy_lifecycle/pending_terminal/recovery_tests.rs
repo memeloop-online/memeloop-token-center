@@ -283,7 +283,7 @@ async fn cold_discovery_defers_replay_but_not_new_publications_or_db_pages() {
             biased;
             _ = journal.refresh_namespaces(&fixture.archive) => panic!("discovery stopped"),
             () = async {
-                assert!(journal.current_archive_snapshot(&fixture.archive, snapshot.receipt_id).await.is_err());
+                assert!(journal.current_archive_snapshot(&fixture.archive, snapshot.receipt_id, None).await.is_err());
                 assert!(!journal.recover_local(&fixture.database).await);
                 let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
                 assert_eq!((page.scanned, page.deferred, page.missing_receipt), (1, 1, 0));
@@ -311,6 +311,15 @@ async fn cold_discovery_defers_replay_but_not_new_publications_or_db_pages() {
     let before = fixture.financial().await;
     assert_eq!((before.1, before.3, before.4), (None, None, 0));
     assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let gap = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((gap.deferred, gap.settled), (1, 0));
+    assert_eq!(fixture.financial().await.4, 0);
+    // Even with an identical namespace list, a later successful discovery
+    // followed by fresh exact reads permits local-only recovery exactly once.
+    assert!(!journal.refresh_namespaces(&fixture.archive).await);
     let recovered = journal
         .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
         .await
@@ -372,6 +381,12 @@ async fn expired_inventory_cannot_publish_local_over_conflicting_historical_amou
     assert_eq!((expired.deferred, expired.missing_receipt), (1, 0));
     assert!(journal.refresh_namespaces(&fixture.archive).await);
     assert!(!journal.recover_local(&fixture.database).await);
+    let gap = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(gap.deferred, 1);
+    journal.refresh_namespaces(&fixture.archive).await;
     let conflict = journal
         .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
         .await
@@ -392,6 +407,12 @@ async fn expired_inventory_cannot_publish_local_over_conflicting_historical_amou
         ("pending", None, 0)
     );
     fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    let retry = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(retry.deferred, 1);
+    journal.refresh_namespaces(&fixture.archive).await;
     for expected in [1, 0] {
         let page = journal
             .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
@@ -401,6 +422,85 @@ async fn expired_inventory_cannot_publish_local_over_conflicting_historical_amou
     }
     let after = fixture.financial().await;
     assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn fresh_inventory_miss_cannot_hide_a_new_conflicting_namespace() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let journal = fixture.journal();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let mut historical = snapshot.clone();
+    historical.usage.input_tokens += 1;
+    fixture.store_receipt(OLD_NAMESPACE, &historical).await;
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    let path = journal
+        .directory
+        .join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+        tokio::select! {
+            biased;
+            _ = journal.refresh_namespaces(&fixture.archive) => panic!("LIST did not stall"),
+            () = async {
+                assert!(!journal.recover_local(&fixture.database).await);
+                for _ in 0..2 {
+                    let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
+                    assert_eq!((page.deferred, page.settled, page.missing_receipt), (1, 0, 0));
+                }
+            } => {},
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("gap triggered an inline LIST"),
+        }
+    }).await;
+    assert_eq!(fixture.financial().await.4, 0);
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(!journal.recover_local(&fixture.database).await);
+    let page = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((page.incompatible_receipt, page.settled), (1, 0));
+    assert!(path.exists());
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(CURRENT_NAMESPACE, snapshot.receipt_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after = fixture.financial().await;
+    assert_eq!((after.0.as_str(), after.3, after.4), ("pending", None, 0));
+}
+
+#[test]
+fn only_a_discovery_started_after_the_gap_covers_unchanged_local_evidence() {
+    let mut gaps = LocalReceiptGaps {
+        started: 2,
+        ..Default::default()
+    };
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    assert!(!gaps.verified(first, b"local", 1));
+    assert!(!gaps.verified(first, b"local", 2));
+    assert!(!gaps.verified(second, b"other", 2));
+    gaps.started = 3;
+    assert!(gaps.verified(first, b"local", 3));
+    assert!(gaps.verified(second, b"other", 3));
+    assert!(!gaps.verified(first, b"local", 3));
+    gaps.started = 4;
+    assert!(!gaps.verified(first, b"changed", 4));
 }
 
 #[tokio::test]
