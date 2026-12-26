@@ -611,7 +611,7 @@ pub(super) async fn prepare_component_provider(
     provider_id: &str,
     context: RequestContext,
     config: Value,
-    request_json: Value,
+    request_json: std::sync::Arc<Value>,
     memory: std::sync::Arc<crate::gateway_body::memory::ProxyMemoryReservation>,
 ) -> Result<PreparedProviderRequest, AppError> {
     #[cfg(test)]
@@ -622,7 +622,8 @@ pub(super) async fn prepare_component_provider(
     let provider_id = provider_id.to_owned();
     plugin_execution::run(state.metrics.clone(), Phase::Prepare, move || {
         let _memory = memory;
-        plugins.prepare_provider_request(&provider_id, context, &config, &request_json)
+        // Keep the immutable tree and its lease alive even if the caller times out.
+        plugins.prepare_provider_request(&provider_id, context, &config, request_json.as_ref())
     })
     .await?
     .ok_or_else(|| AppError::upstream("component_provider_adapter_is_declared_but_unavailable"))
