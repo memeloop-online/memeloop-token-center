@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { api } from '../api';
 import { CopyButton } from '../CopyButton.js';
 import { Shell } from '../components';
@@ -45,7 +45,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
   const [credentialVisible, setCredentialVisible] = useState(false);
   const [credentialView, setCredentialView] = useState<KeyView>();
   const [requestDetail, setRequestDetail] = useState<RequestDetail>();
-  const [sessionFocus, setSessionFocus] = useState<string>();
+  const [sessionFocus, setSessionFocus] = useState<{ sessionId: string; requestId?: string }>();
   const [error, setError] = useState('');
   const [authenticating, setAuthenticating] = useState(Boolean(credential));
   const [credentialScopeGeneration, setCredentialScopeGeneration] = useState(0);
@@ -54,6 +54,15 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
   const authController = useRef<AbortController | undefined>(undefined);
   const detailSequence = useRef(0);
   const detailController = useRef<AbortController | undefined>(undefined);
+
+  // The enclosing shell can change routes without calling navigate().
+  useLayoutEffect(() => {
+    setRequestDetail(undefined);
+    return () => {
+      detailSequence.current += 1;
+      detailController.current?.abort();
+    };
+  }, [activeRoute]);
 
   function navigate(next: SelfPortalRoute) {
     if (route === undefined) setInternalRoute(next);
@@ -133,8 +142,8 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
     }
   }
 
-  function openSession(sessionId: string) {
-    setSessionFocus(sessionId);
+  function openSession(sessionId: string, _keyId?: string, requestId?: string) {
+    setSessionFocus({ sessionId, requestId });
     navigate('sessions');
   }
 
@@ -143,8 +152,6 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
     return () => {
       authSequence.current += 1;
       authController.current?.abort();
-      detailSequence.current += 1;
-      detailController.current?.abort();
     };
   }, []);
 
@@ -174,7 +181,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
       page = <RequestsPage {...pageProps} onOpenRequest={(request) => void openRequest(request)} onOpenSession={openSession} />;
       break;
     case 'sessions':
-      page = <SessionsPage {...pageProps} focusSessionId={sessionFocus} onOpenRequest={(request) => void openRequest(request)} />;
+      page = <SessionsPage {...pageProps} focusSessionId={sessionFocus?.sessionId} focusRequestId={sessionFocus?.requestId} onOpenRequest={(request) => void openRequest(request)} />;
       break;
     case 'usage':
       page = <UsagePage {...pageProps} />;
@@ -193,7 +200,7 @@ export function SelfPortal({ route, onRouteChange, renderWorkspace, showNavigati
     {showNavigation && <SelfPortalNavigation activeRoute={activeRoute} onNavigate={navigate} />}
     {error && <Notice>{error}</Notice>}
     {page && <Suspense key={credentialScopeKey} fallback={<LoadingState label={t('common.loading')} level="page" />}>{page}</Suspense>}
-    {requestDetail && <RequestDetailDrawer detail={requestDetail} currency={credentialView?.currency} onOpenSession={(sessionId) => { setRequestDetail(undefined); openSession(sessionId); }} onClose={() => setRequestDetail(undefined)} />}
+    {requestDetail && <RequestDetailDrawer detail={requestDetail} currency={credentialView?.currency} onOpenSession={(sessionId) => { setRequestDetail(undefined); openSession(sessionId, undefined, requestDetail.request_id); }} onClose={() => setRequestDetail(undefined)} />}
   </div></PageLoadingRegion>;
 
   if (renderWorkspace) return renderWorkspace(content);

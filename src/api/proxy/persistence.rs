@@ -149,15 +149,23 @@ impl Persistence {
 
     #[cfg(test)]
     pub(crate) async fn drain_for_test(&self) {
-        tokio::time::timeout(Duration::from_secs(5), self.drain())
+        // Keep the same semaphore waiter. Allow a SQLite busy wait (10s)
+        // plus the original handoff interval, renewed only on real progress.
+        let drain = self.drain();
+        tokio::pin!(drain);
+        let mut remaining = self.pending_archives_for_test();
+        while tokio::time::timeout(Duration::from_secs(15), &mut drain)
             .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "archive handoff stalled: pending={}, available_jobs={}/{JOBS}",
-                    self.pending_archives_for_test(),
-                    self.jobs.available_permits(),
-                )
-            });
+            .is_err()
+        {
+            let pending = self.pending_archives_for_test();
+            assert!(
+                pending < remaining,
+                "archive handoff stalled: previous={remaining}, pending={pending}, available_jobs={}/{JOBS}",
+                self.jobs.available_permits(),
+            );
+            remaining = pending;
+        }
     }
 
     #[cfg(test)]

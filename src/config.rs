@@ -278,6 +278,10 @@ pub struct Config {
     /// Optional object backend. Primary S3 settings retain their meaning.
     #[serde(default)]
     pub archive_object_s3: Option<ArchiveObjectS3Config>,
+    /// Opt into split storage: S3 is the frozen legacy reader, object S3
+    /// owns permanent data, and staging S3 owns new temporary segments.
+    #[serde(default, skip_serializing)]
+    pub archive_staging_s3: Option<ArchiveObjectS3Config>,
     /// Optional read-only binding for existing qualified archive objects.
     #[serde(default)]
     pub archive_historical_object_s3: Option<ArchiveObjectS3Config>,
@@ -673,6 +677,17 @@ impl Config {
                 }),
                 None => None,
             },
+            archive_staging_s3: match env::var("MTC_ARCHIVE_STAGING_S3_ENDPOINT").ok() {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
+                    endpoint,
+                    bucket: required("MTC_ARCHIVE_STAGING_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_STAGING_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_STAGING_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_STAGING_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_STAGING_S3_ALLOW_HTTP", false),
+                }),
+                None => None,
+            },
             archive_response_write_rules: env::var("MTC_ARCHIVE_RESPONSE_WRITE_RULES").ok(),
             upstream_openai_url: env::var("MTC_UPSTREAM_OPENAI_URL").ok(),
             upstream_openai_key: env::var("MTC_UPSTREAM_OPENAI_KEY").ok(),
@@ -777,6 +792,7 @@ impl Config {
             s3_allow_http: true,
             s3_timeouts: S3Timeouts::default(),
             archive_object_s3: None,
+            archive_staging_s3: None,
             archive_historical_object_s3: None,
             archive_response_write_rules: None,
             upstream_openai_url: None,
