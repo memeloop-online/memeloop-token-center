@@ -956,7 +956,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     },
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
+    UPSTREAM_QUOTA_HISTORY,
 ];
+
+const UPSTREAM_QUOTA_HISTORY: Migration = Migration {
+    version: 178,
+    name: "upstream_quota_history",
+    sql: include_str!("../../../migrations/common/0178_upstream_quota_history.sql"),
+};
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
     version: 169,
@@ -1876,6 +1883,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     },
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
+    UPSTREAM_QUOTA_HISTORY,
 ];
 
 pub(super) use online174::{
@@ -2242,7 +2250,7 @@ impl Database {
                 index.ensure(&mut connection).await?;
             }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
-                generation: 177,
+                generation: 178,
             })?;
         }
         Ok(())

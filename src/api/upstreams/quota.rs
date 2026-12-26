@@ -31,6 +31,44 @@ pub(in crate::api) struct QuotaWindowMetadataRequest {
     tenant_external_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct QuotaHistoryRequest {
+    account_ids: Vec<Uuid>,
+    tenant_external_id: String,
+    from: i64,
+    to: i64,
+}
+
+pub(in crate::api) async fn upstream_quota_history(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<QuotaHistoryRequest>,
+) -> Result<impl IntoResponse, AppError> {
+    let service = super::require_upstream_statistics(&headers, &state).await?;
+    let tenant = body.tenant_external_id.trim();
+    require_service_tenant(&service, tenant)?;
+    if tenant.is_empty()
+        || body.account_ids.is_empty()
+        || body.account_ids.len() > MAX_QUOTA_BATCH_ACCOUNTS
+        || body.from >= body.to
+    {
+        return Err(AppError::BadRequest(
+            "quota history requires a tenant, 1 to 100 account_ids and from < to".into(),
+        ));
+    }
+    let results = state
+        .db
+        .quota_history(tenant, &body.account_ids, body.from, body.to)
+        .await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "cost_basis":"mtc_recorded","results":results
+        })),
+    ))
+}
+
 pub(in crate::api) async fn upstream_quota_windows(
     State(state): State<AppState>,
     headers: HeaderMap,
