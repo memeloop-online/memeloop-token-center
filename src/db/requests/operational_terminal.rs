@@ -103,17 +103,19 @@ impl Database {
 
     // Once checked out, unrelated pool turnover is no longer progress for
     // this writer. Keep the same acquisition and SQL future even on a stall.
-    pub(crate) async fn observe_disconnect_write(
+    pub(crate) async fn observe_disconnect_write<T>(
         &self,
         claim: &PendingProxySettlementClaim,
         receipt_id: Uuid,
         terminal: &PendingProxyOperationalTerminal,
         attribution: ProxyRequestUpstreamAttribution,
+        admission: impl std::future::Future<Output = T>,
         on_stall: impl FnOnce(),
     ) -> Result<PendingProxyOperationalTerminalAck, AppError> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let started = AtomicBool::new(false);
         let write = async {
+            let _admission = admission.await;
             let connection = self.acquire_request_connection("write_transaction").await?;
             started.store(true, Ordering::Release);
             self.record_pending_proxy_operational_terminal_inner(

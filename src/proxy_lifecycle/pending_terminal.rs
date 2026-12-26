@@ -497,15 +497,32 @@ impl Snapshot {
     }
 }
 
-// One gate per journal entry, never shared across receipts or recoveries.
+// ACKs belong to exactly one receipt, never shared across receipts or recoveries.
 // Failed and cancelled initializers leave the write retryable.
 #[derive(Default)]
 struct ReceiptWrites {
+    // Different receipts for the same request must arbitrate independently,
+    // but must not park a second connection behind the same owner row.
+    owner: Arc<tokio::sync::Mutex<()>>,
     operational: tokio::sync::OnceCell<()>,
     unknown: tokio::sync::OnceCell<()>,
 }
 
 impl ReceiptWrites {
+    async fn admit<'a>(
+        &'a self,
+        slots: &'a tokio::sync::Semaphore,
+    ) -> (
+        tokio::sync::MutexGuard<'a, ()>,
+        tokio::sync::SemaphorePermit<'a>,
+    ) {
+        // Take the request turn BEFORE joining the FIFO pool budget. This
+        // leaves other requests free to use the remaining connections.
+        let turn = self.owner.lock().await;
+        let slot = slots.acquire().await.expect("journal never closes slots");
+        (turn, slot)
+    }
+
     async fn mark_unknown(
         &self,
         database: &Database,
@@ -739,6 +756,7 @@ pub(crate) struct Journal {
     recovery_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     tasks: Mutex<Vec<(Work, tokio::task::JoinHandle<()>)>>,
     publication_permits: Arc<tokio::sync::Semaphore>,
+    write_slots: tokio::sync::Semaphore,
     #[cfg(test)]
     publication_failures: AtomicU64,
     #[cfg(test)]
@@ -798,6 +816,7 @@ impl RecoveryLane {
 }
 
 struct ClaimState {
+    writes: Arc<ReceiptWrites>,
     claim: crate::db::PendingProxySettlementClaim,
     body_backup: bool,
     transport_not_delivered: bool,
@@ -910,6 +929,9 @@ impl Journal {
             worker: Mutex::new(None),
             recovery_worker: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
+            write_slots: tokio::sync::Semaphore::new(
+                database.auxiliary_pool_max_connections() as usize
+            ),
             publication_permits: Arc::new(tokio::sync::Semaphore::new(
                 RECEIPT_PUBLICATION_CONCURRENCY,
             )),
@@ -1148,12 +1170,14 @@ impl Journal {
         };
         let request_id = snapshot.request_id;
         let receipt_id = snapshot.receipt_id;
+        let mut writes = ReceiptWrites::default();
         snapshot.claim = self
             .claims
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&request_id)
             .map(|entry| {
+                writes.owner = entry.writes.owner.clone();
                 snapshot.transport_not_delivered = entry.transport_not_delivered;
                 entry.claim
             });
@@ -1165,6 +1189,7 @@ impl Journal {
             .values()
             .find(|entry| entry.snapshot.request_id == request_id)
         {
+            writes.owner = existing.writes.owner.clone();
             if snapshot.claim.is_none() {
                 snapshot.claim = existing.snapshot.claim.clone();
                 snapshot.transport_not_delivered = existing.snapshot.transport_not_delivered;
@@ -1193,7 +1218,7 @@ impl Journal {
                 reconcile: false,
                 operational_running: false,
                 operational_attempted: false,
-                writes: Arc::default(),
+                writes: Arc::new(writes),
                 conversation_enqueued: false,
                 operational_reconcile: false,
                 preparation: Some(Box::pin(preparation)),
@@ -1231,7 +1256,7 @@ impl Journal {
         };
         writes
             .operational
-            .get_or_try_init(|| self.write_operational(database, &snapshot))
+            .get_or_try_init(|| self.write_operational(database, &snapshot, &writes))
             .await
             .copied()
     }
@@ -1240,6 +1265,7 @@ impl Journal {
         &self,
         database: &Database,
         snapshot: &Snapshot,
+        writes: &ReceiptWrites,
     ) -> Result<(), crate::error::AppError> {
         let request_id = snapshot.request_id;
         if snapshot.claim.is_none() {
@@ -1261,13 +1287,14 @@ impl Journal {
         let attribution = snapshot.attribution();
         let ack = if snapshot.client_disconnected() {
             database
-                .observe_disconnect_write(claim, receipt_id, terminal, attribution, || {
+                .observe_disconnect_write(claim, receipt_id, terminal, attribution, writes.admit(&self.write_slots), || {
                     if self.release_disconnected_owner(receipt_id) {
                         tracing::warn!(%request_id, %receipt_id, "disconnect writer stalled; released renewal");
                     }
                 })
                 .await?
         } else {
+            let _admission = writes.admit(&self.write_slots).await;
             database
                 .record_pending_proxy_operational_terminal(claim, receipt_id, terminal, attribution)
                 .await?
@@ -1293,6 +1320,7 @@ impl Journal {
             .insert(
                 claim.request_id,
                 ClaimState {
+                    writes: Arc::default(),
                     claim,
                     body_backup: crate::request_body_backup_allowed(),
                     transport_not_delivered: false,
@@ -1449,8 +1477,10 @@ impl Journal {
             let journal = self.clone();
             let database = database.clone();
             let claim = entry.claim.clone();
+            let writes = entry.writes.clone();
             let request_id = claim.request_id;
             let task = tokio::spawn(async move {
+                let _admission = writes.admit(&journal.write_slots).await;
                 let result = database.mark_pending_proxy_settlement_unknown(&claim).await;
                 if let Err(error) = &result {
                     tracing::error!(%request_id, financial_state = "unknown", error_category = error.diagnostic_category(), "unknown financial responsibility annotation requires retry");
@@ -2050,12 +2080,13 @@ impl Journal {
                     ))?;
                 writes
                     .operational
-                    .get_or_try_init(|| journal.write_operational(&database, &snapshot))
+                    .get_or_try_init(|| journal.write_operational(&database, &snapshot, &writes))
                     .await?;
                 if snapshot.client_disconnected() {
                     journal.release_disconnected_owner(receipt_id);
                 }
                 if snapshot.financial_evidence_unavailable() {
+                    let _admission = writes.admit(&journal.write_slots).await;
                     writes.mark_unknown(&database, claim).await?;
                 }
                 Ok(())
@@ -2175,12 +2206,14 @@ impl Journal {
                 // Only publication is outstanding for this revision. Its own
                 // retry clock remains active even after a failed PUT.
                 && entry.release_on_publication != Some(entry.snapshot_revision)
-                // Give the runtime receipt first use of the owner row, but
-                // do not require a successful runtime ACK to settle finance.
+                // Don't spawn a second pool waiter behind a queued first
+                // writer. A failed/cancelled attempt still unlocks finance;
+                // the fallback clock covers a missing writer, not an active one.
                 && (entry.snapshot.claim.is_none()
                     || entry.writes.operational.initialized()
                     || entry.operational_attempted
-                    || tokio::time::Instant::now() >= entry.retry_after + RETRY_INTERVAL)
+                    || (!entry.operational_running
+                        && tokio::time::Instant::now() >= entry.retry_after + RETRY_INTERVAL))
                 && (entry.snapshot.claim.is_some() || !entry.conversation_pending)
                 && tokio::time::Instant::now() >= entry.retry_after
         }) {
@@ -2792,6 +2825,9 @@ impl Journal {
         let mut reconcile = false;
         let mut authority_conflict = false;
         if !applied {
+            // Include the settlement's follow-up ACK read: a flood of new
+            // transactions must not queue ahead of every committed receipt.
+            let _admission = writes.admit(&self.write_slots).await;
             let attribution = snapshot.attribution();
             let result = match snapshot.terminal() {
                 Ok(input) => {
@@ -2937,9 +2973,12 @@ impl Journal {
                         // content. Publish it even while the durable source is
                         // pending, without acknowledging conversation completion
                         // or releasing receipt/body ownership below.
-                        let identity_enqueued = database
-                            .enqueue_operational_conversation_archive(claim, receipt_id, &input)
-                            .await;
+                        let identity_enqueued = {
+                            let _admission = writes.admit(&self.write_slots).await;
+                            database
+                                .enqueue_operational_conversation_archive(claim, receipt_id, &input)
+                                .await
+                        };
                         // A recovered receipt can predate raw retirement. Check
                         // the exact coverage ACK only after validating identity.
                         // Live requests still take the source-first path.
@@ -2974,7 +3013,10 @@ impl Journal {
                             pending_stage = "source";
                             let source = conversation_source(
                                 recovered,
-                                database.conversation_source_archived(request_id),
+                                async {
+                                    let _admission = writes.admit(&self.write_slots).await;
+                                    database.conversation_source_archived(request_id).await
+                                },
                                 raw_exists,
                             )
                             .await;
@@ -3325,6 +3367,103 @@ mod tests {
             false,
             "buffered_response_ready",
         )
+    }
+
+    #[tokio::test]
+    async fn terminal_write_turn_precedes_pool_budget_and_keeps_receipt_acks_independent() {
+        use futures_util::FutureExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect("sqlite::memory:")
+            .await
+            .unwrap()
+            .with_auxiliary_pool_max_connections(2);
+        let journal = Journal::create(directory.path().to_owned(), database, None, None);
+        let mut snapshot = retry_snapshot();
+        let first = journal.submit_with_preparation(snapshot.clone(), (), None, async { None });
+        snapshot.receipt_id = Uuid::now_v7();
+        let second = journal.submit_with_preparation(snapshot, (), None, async { None });
+        let (a, b) = {
+            let pending = journal.pending.lock().unwrap();
+            (
+                pending[&first].writes.clone(),
+                pending[&second].writes.clone(),
+            )
+        };
+        let slots = &journal.write_slots;
+        let operational = a.admit(slots).await;
+        let mut finance = Box::pin(a.admit(slots));
+        let mut duplicate = Box::pin(b.admit(slots));
+        assert!(finance.as_mut().now_or_never().is_none());
+        assert!(duplicate.as_mut().now_or_never().is_none());
+        let other = ReceiptWrites::default();
+        let independent = other.admit(slots).now_or_never().unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        let queued = ReceiptWrites::default();
+        assert!(queued.admit(slots).now_or_never().is_none());
+        drop(finance);
+        a.operational.set(()).unwrap();
+        drop(operational);
+        let next = duplicate.as_mut().now_or_never().unwrap();
+        assert!(!b.operational.initialized());
+        drop(next);
+        drop(independent);
+        assert_eq!(slots.available_permits(), 2);
+        assert!(queued.admit(slots).now_or_never().is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_operational_writer_does_not_spawn_finance_until_attempt_or_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect("sqlite::memory:").await.unwrap();
+        let journal = Journal::create(directory.path().to_owned(), database.clone(), None, None);
+        let snapshot = retry_snapshot();
+        journal.register_claim(crate::db::PendingProxySettlementClaim {
+            request_id: snapshot.request_id,
+            tenant_id: snapshot.tenant_id,
+            key_id: snapshot.reservation.key_id,
+            account_id: snapshot.reservation.account_id,
+            reservation_id: snapshot.reservation.id,
+            owner_token: Uuid::now_v7(),
+            fence: Uuid::now_v7(),
+            contract_digest: String::new(),
+            input_token_ceiling: 8,
+            output_token_ceiling: 8,
+            requested_service_tier: "default".to_owned(),
+        });
+        let _held = journal.hold_operational_for_test().await;
+        let _finance = journal.hold_writer_for_test().await;
+        let id = journal.submit_with_preparation(snapshot, (), None, async { None });
+        {
+            let mut pending = journal.pending.lock().unwrap();
+            let entry = pending.get_mut(&id).unwrap();
+            entry.conversation_pending = false;
+            entry.preparation = None;
+            entry.published_revision = Some(entry.snapshot_revision);
+            entry.durable = true;
+            entry.retry_after = tokio::time::Instant::now() - RETRY_INTERVAL * 2;
+        }
+        journal.start_operational_observation(id);
+        journal.start_pending(&database);
+        assert!(!journal.pending.lock().unwrap()[&id].running);
+        let handle = {
+            let tasks = journal.tasks.lock().unwrap();
+            assert_eq!(tasks.len(), 1);
+            tasks[0].1.abort_handle()
+        };
+        handle.abort();
+        while !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        journal.reap().await;
+        journal.start_pending(&database);
+        {
+            let pending = journal.pending.lock().unwrap();
+            let entry = &pending[&id];
+            assert!(entry.running && entry.operational_attempted);
+            assert!(!entry.applied && !entry.writes.operational.initialized());
+        }
+        journal.stop_for_test().await;
     }
 
     #[tokio::test]
