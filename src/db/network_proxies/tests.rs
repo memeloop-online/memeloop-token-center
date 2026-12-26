@@ -622,6 +622,69 @@ async fn signal_contract(database: &Database, proxy: Uuid, account: Uuid, extern
     assert_eq!(result["traffic"]["recorded_attempts"], 5);
     assert_eq!(result["traffic"]["request_payload_bytes"], 50);
     assert_eq!(result["traffic"]["response_payload_bytes"], 100);
+    // Replay the connection failure with 128 matching retries. The diagnostic
+    // cannot be attributed to any one attempt, even across the page boundary.
+    let request: String = sqlx::query_scalar(
+        "SELECT request_id FROM network_proxy_attempt_signals
+         WHERE proxy_id = $1 AND outcome = 'transport_failed'",
+    )
+    .bind(proxy.to_string())
+    .fetch_one(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH RECURSIVE retries(n) AS (
+            SELECT 1 UNION ALL SELECT n + 1 FROM retries WHERE n < 128
+         )
+         INSERT INTO request_egress_attempts
+            (request_id, attempt_id, outbound_attempt, connect_attempt, route_id,
+             upstream_account_id, credential_generation, transport_revision,
+             observed_at, snapshot_json, transport_json, completed)
+         SELECT request_id, 'retry-' || CAST(n AS TEXT), outbound_attempt, n + 1, route_id,
+                upstream_account_id, credential_generation, transport_revision,
+                observed_at, snapshot_json, transport_json, completed
+         FROM request_egress_attempts CROSS JOIN retries WHERE request_id = $1",
+    )
+    .bind(&request)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_proxy_attempt_signals
+            (request_id, attempt_id, proxy_id, proxy_version, observed_at, next_refresh_at)
+         SELECT request_id, attempt_id, $2, $3, observed_at, 0
+         FROM request_egress_attempts WHERE request_id = $1
+         ON CONFLICT (request_id, attempt_id) DO UPDATE SET outcome = 'pending', next_refresh_at = 0",
+    )
+    .bind(&request)
+    .bind(proxy.to_string())
+    .bind(version)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO network_proxy_attempt_signals
+            (request_id, attempt_id, proxy_id, proxy_version, observed_at, next_refresh_at)
+         VALUES ($1, 'missing', $2, $3, 10, -1)",
+    )
+    .bind(&request)
+    .bind(proxy.to_string())
+    .bind(version)
+    .execute(&database.pool)
+    .await
+    .unwrap();
+    for expected in [128_i64, 129] {
+        signals::merge_pending(&database.pool).await.unwrap();
+        let unknown: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM network_proxy_attempt_signals
+             WHERE request_id = $1 AND outcome = 'unknown'",
+        )
+        .bind(&request)
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(unknown, expected);
+    }
     assert!(matches!(
         database
             .network_proxy_observations(proxy, "other-tenant", 1, 20, KEY)
