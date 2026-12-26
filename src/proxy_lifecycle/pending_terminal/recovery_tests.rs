@@ -511,15 +511,73 @@ fn only_a_discovery_started_after_observation_covers_unchanged_evidence() {
     let second = Uuid::now_v7();
     let local = blake3::hash(b"local");
     let other = blake3::hash(b"other");
-    assert!(!gaps.verified(first, local, 1));
-    assert!(!gaps.verified(first, local, 2));
-    assert!(!gaps.verified(second, other, 2));
+    let path = ReceiptPath::Local;
+    assert!(!gaps.verified(first, local, 1, path));
+    assert!(!gaps.verified(first, local, 2, path));
+    assert!(!gaps.verified(second, other, 2, path));
     gaps.started = 3;
-    assert!(gaps.verified(first, local, 3));
-    assert!(gaps.verified(second, other, 3));
-    assert!(!gaps.verified(first, local, 3));
+    assert!(gaps.verified(first, local, 3, path));
+    assert!(gaps.verified(second, other, 3, path));
+    assert!(!gaps.verified(first, local, 3, path));
     gaps.started = 4;
-    assert!(!gaps.verified(first, blake3::hash(b"changed"), 4));
+    assert!(!gaps.verified(first, blake3::hash(b"changed"), 4, path));
+}
+
+#[test]
+fn bounded_window_rechecks_every_receipt_despite_a_repeating_oversized_prefix() {
+    let path = ReceiptPath::Database;
+    for reverse in [false, true] {
+        let mut window = DiscoveryWindow::<2>::default();
+        let mut ids = (1..=11).map(Uuid::from_u128).collect::<Vec<_>>();
+        if reverse {
+            ids.reverse();
+        }
+        let mut passed = std::collections::HashSet::new();
+        for generation in 1..=48 {
+            window.started = generation;
+            // Do not remove successful IDs: unknown receipts at the front
+            // of a real scan may stay in the durable queue indefinitely.
+            for &id in &ids {
+                if window.claim(id, generation, path)
+                    && window.verified(id, blake3::hash(id.as_bytes()), generation, path)
+                {
+                    assert!(generation > 1);
+                    passed.insert(id);
+                }
+                assert!(window.pending.len() <= 2);
+                assert!(window.probes.len() <= 2);
+            }
+            window.finish_pass(path);
+        }
+        assert_eq!(passed.len(), ids.len());
+    }
+}
+
+#[test]
+fn full_window_preserves_slow_rechecks_and_reclaims_only_after_source_pass() {
+    let mut window = DiscoveryWindow::<1> {
+        started: 1,
+        ..Default::default()
+    };
+    let retained = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let digest = blake3::hash(b"receipt");
+    let path = ReceiptPath::Orphan;
+    assert!(!window.verified(retained, digest, 1, path));
+    window.finish_pass(path);
+    for generation in 2..=10 {
+        window.started = generation;
+        assert!(!window.claim(other, generation, ReceiptPath::Database));
+        window.finish_pass(ReceiptPath::Database);
+    }
+    assert!(window.claim(retained, 10, path));
+    assert!(window.verified(retained, digest, 10, path));
+    assert!(window.claim(other, 10, path));
+    assert!(!window.verified(other, digest, 10, path));
+    window.finish_pass(path);
+    assert!(window.pending.contains_key(&other));
+    window.finish_pass(path);
+    assert!(window.pending.is_empty());
 }
 
 #[tokio::test]
@@ -589,7 +647,7 @@ async fn current_hit_requires_later_discovery_and_detects_new_conflicting_namesp
 }
 
 #[tokio::test]
-async fn orphan_stream_continues_after_item_error_and_backs_off_incomplete_pass() {
+async fn orphan_stream_continues_after_item_error_and_rechecks_known_tail_after_terminal_error() {
     let fixture = Fixture::new().await;
     let snapshot = fixture.snapshot(
         200,
@@ -602,32 +660,36 @@ async fn orphan_stream_continues_after_item_error_and_backs_off_incomplete_pass(
     fixture.record_operational(&snapshot).await;
     fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
     let journal = fixture.journal();
-    for _ in 0..2 {
+    for terminal_error in [false, true] {
         journal.refresh_namespaces(&fixture.archive).await;
-        let entries = futures_util::stream::iter([
-            Err(crate::error::AppError::NotFound),
-            Ok((journal.receipt_location(snapshot.receipt_id), None)),
-        ]);
+        let mut entries = vec![Err(crate::error::AppError::NotFound)];
+        if !terminal_error {
+            entries.push(Ok((journal.receipt_location(snapshot.receipt_id), None)));
+        }
         assert!(
             !journal
-                .recover_orphan_stream(&fixture.archive, &fixture.database, entries)
+                .recover_orphan_stream(
+                    &fixture.archive,
+                    &fixture.database,
+                    futures_util::stream::iter(entries)
+                )
                 .await
         );
+        assert_eq!(fixture.financial().await.4, i64::from(terminal_error));
     }
-    assert_eq!(fixture.financial().await.4, 1);
 }
 
 #[test]
 fn exact_probe_claims_are_per_receipt_and_generation() {
     let mut discovery = ReceiptDiscovery::default();
     let id = Uuid::now_v7();
-    assert!(discovery.claim(id, 1, false));
-    assert!(!discovery.claim(id, 1, true));
-    assert!(!discovery.claim(id, 1, false));
-    assert!(discovery.claim(Uuid::now_v7(), 1, true));
-    assert!(discovery.claim(id, 2, true));
-    assert!(!discovery.claim(id, 1, false));
-    assert!(!discovery.claim(id, 2, false));
+    assert!(discovery.claim(id, 1, ReceiptPath::Local));
+    assert!(!discovery.claim(id, 1, ReceiptPath::Database));
+    assert!(!discovery.claim(id, 1, ReceiptPath::Orphan));
+    assert!(discovery.claim(Uuid::now_v7(), 1, ReceiptPath::Database));
+    assert!(discovery.claim(id, 2, ReceiptPath::Database));
+    assert!(!discovery.claim(id, 1, ReceiptPath::Local));
+    assert!(!discovery.claim(id, 2, ReceiptPath::Orphan));
 }
 
 #[tokio::test]

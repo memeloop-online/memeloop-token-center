@@ -556,13 +556,31 @@ struct ReceiptNamespaces {
     names: Arc<[String]>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptPath {
+    Local,
+    Orphan,
+    Database,
+}
+
+struct Observation {
+    digest: blake3::Hash,
+    started: u64,
+    path: ReceiptPath,
+    seen: bool,
+}
+
+type ReceiptDiscovery = DiscoveryWindow<AWAITING_EVIDENCE_CAPACITY>;
+
 #[derive(Default)]
-struct ReceiptDiscovery {
+struct DiscoveryWindow<const CAPACITY: usize> {
     // Advance before LIST starts, not when its result is published. An
     // already-running discovery cannot cover evidence first seen during it.
     started: u64,
-    last_pruned: u64,
-    pending: HashMap<Uuid, (blake3::Hash, u64)>,
+    pending: HashMap<Uuid, Observation>,
+    cursor: Option<Uuid>,
+    priority: Option<Uuid>,
+    skipped: Option<Uuid>,
     probe_generation: u64,
     probes: HashMap<Uuid, Probe>,
 }
@@ -575,49 +593,107 @@ enum Probe {
     DatabaseOnly,
 }
 
-impl ReceiptDiscovery {
-    // Coalesce before GET without retaining receipt bodies or holding a lock
-    // across I/O. At capacity only this optimization is bypassed.
-    fn claim(&mut self, id: Uuid, generation: u64, database: bool) -> bool {
+impl<const CAPACITY: usize> DiscoveryWindow<CAPACITY> {
+    // Retained evidence owns its slot until rechecked. Reserve one free slot
+    // for the next skipped UUID in circular order, even if the same prefix
+    // keeps returning. The rest of the window can fill in scan order.
+    fn admit(&mut self, id: Uuid, generation: u64) -> bool {
         if generation < self.probe_generation {
             return false;
         }
-        if self.probe_generation != generation {
+        if generation != self.probe_generation {
             self.probes.clear();
             self.probe_generation = generation;
+            self.priority = self.skipped.take();
+        }
+        if self.pending.contains_key(&id) {
+            return true;
+        }
+        let reserved = usize::from(self.priority.is_some_and(|next| next != id));
+        if self.pending.len() + reserved < CAPACITY {
+            return true;
+        }
+        // Count skipped IDs on both sides of the priority's position in
+        // the stream. Reverse-order scans must not keep wrapping to its head.
+        let pivot = self.priority.or(self.cursor);
+        let order = |candidate: Uuid| {
+            (
+                Some(candidate) != self.priority,
+                Some(candidate) <= pivot,
+                candidate,
+            )
+        };
+        if self.skipped.is_none_or(|next| order(id) < order(next)) {
+            self.skipped = Some(id);
+        }
+        false
+    }
+
+    // A successful full pass, not the namespace clock, establishes that
+    // an observation's source disappeared. Slow scans may span many LISTs.
+    fn finish_pass(&mut self, path: ReceiptPath) {
+        self.pending
+            .retain(|_, entry| entry.path != path || std::mem::take(&mut entry.seen));
+    }
+
+    // Coalesce before GET without retaining receipt bodies or holding a lock
+    // across I/O. At capacity only this optimization is bypassed.
+    fn claim(&mut self, id: Uuid, generation: u64, path: ReceiptPath) -> bool {
+        if !self.admit(id, generation) {
+            return false;
+        }
+        if let Some(entry) = self.pending.get_mut(&id)
+            && entry.path == path
+        {
+            entry.seen = true;
         }
         if let Some(state) = self.probes.get_mut(&id) {
-            if database && *state == Probe::DatabaseOnly {
+            if path == ReceiptPath::Database && *state == Probe::DatabaseOnly {
                 *state = Probe::Claimed;
                 return true;
             }
             return false;
         }
-        if self.probes.len() < AWAITING_EVIDENCE_CAPACITY {
+        if self.probes.len() < CAPACITY {
             self.probes.insert(id, Probe::Claimed);
         }
         true
     }
 
-    fn verified(&mut self, id: Uuid, digest: blake3::Hash, generation: u64) -> bool {
-        if let Some((previous, observed)) = self.pending.get(&id)
-            && *previous == digest
+    fn verified(
+        &mut self,
+        id: Uuid,
+        digest: blake3::Hash,
+        generation: u64,
+        path: ReceiptPath,
+    ) -> bool {
+        if !self.admit(id, generation) {
+            return false;
+        }
+        if let Some(previous) = self.pending.get(&id)
+            && previous.digest == digest
         {
-            if generation > *observed {
+            if generation > previous.started {
                 self.pending.remove(&id);
                 return true;
             }
             return false;
         }
-        // The durable sources remain the queue. Eviction can only delay replay.
-        if self.pending.len() >= AWAITING_EVIDENCE_CAPACITY && self.last_pruned != generation {
-            self.pending
-                .retain(|_, (_, observed)| *observed >= generation);
-            self.last_pruned = generation;
+        if self.priority == Some(id) {
+            self.cursor = self.priority.take();
+            if self.skipped == Some(id) {
+                self.skipped = None;
+            }
         }
-        if self.pending.len() < AWAITING_EVIDENCE_CAPACITY {
-            self.pending.insert(id, (digest, self.started));
-        }
+        self.pending.insert(
+            id,
+            Observation {
+                digest,
+                started: self.started,
+                path,
+                seen: true,
+            },
+        );
         false
     }
 }
@@ -1689,13 +1765,13 @@ impl Journal {
         archive: &crate::archive::ArchiveStore,
         receipt_id: Uuid,
         inventory: &ReceiptNamespaces,
-        database: bool,
+        path: ReceiptPath,
     ) -> Result<Vec<(String, bytes::Bytes)>, crate::error::AppError> {
         if !self
             .receipt_discovery
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .claim(receipt_id, inventory.generation, database)
+            .claim(receipt_id, inventory.generation, path)
         {
             return Err(crate::error::AppError::storage(
                 "terminal_receipt_discovery_pending",
@@ -1717,6 +1793,7 @@ impl Journal {
         receipt_id: Uuid,
         evidence: &[u8],
         inventory: &ReceiptNamespaces,
+        path: ReceiptPath,
     ) -> Result<(), crate::error::AppError> {
         // All candidates share the existing namespace lane. Neither the DB
         // cursor nor local replay issues a LIST or waits for its completion.
@@ -1726,7 +1803,7 @@ impl Journal {
                 .receipt_discovery
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .verified(receipt_id, digest, inventory.generation)
+                .verified(receipt_id, digest, inventory.generation, path)
         {
             return Ok(());
         }
@@ -1735,17 +1812,48 @@ impl Journal {
         ))
     }
 
+    fn finish_receipt_pass(&self, path: ReceiptPath) {
+        if self.complete_namespaces().is_err() {
+            return;
+        }
+        self.receipt_discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_pass(path);
+    }
+
+    fn forget_missing_source(&self, id: Uuid, generation: u64, path: ReceiptPath) {
+        let mut discovery = self
+            .receipt_discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if discovery.probe_generation == generation
+            && discovery
+                .pending
+                .get(&id)
+                .is_some_and(|entry| entry.path == path)
+        {
+            discovery.pending.remove(&id);
+        }
+    }
+
     async fn recover_local(&self, database: &Database) -> bool {
         let mut progressed = false;
         let mut entries = match tokio::fs::read_dir(&self.directory).await {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return progressed,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.finish_receipt_pass(ReceiptPath::Local);
+                return progressed;
+            }
             Err(error) => {
                 tracing::error!(financial_state = "unknown", io_error_kind = ?error.kind(), "pending terminal journal directory is unavailable; recovery deferred");
                 return progressed;
             }
         };
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        while let Some(entry) = match entries.next_entry().await {
+            Ok(entry) => entry,
+            Err(_) => return progressed,
+        } {
             let path = entry.path();
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
@@ -1804,6 +1912,7 @@ impl Journal {
             }
             progressed |= self.recover_one(database, snapshot).await;
         }
+        self.finish_receipt_pass(ReceiptPath::Local);
         progressed
     }
 
@@ -2206,7 +2315,51 @@ impl Journal {
                 *known = version;
             }
         }
-        progressed && !incomplete
+        if incomplete {
+            // The LIST stream exposes no continuation token. A terminal
+            // error must not hide already observed IDs beyond the bad page.
+            // Snapshot IDs only; every retry still goes through exact reads.
+            if let Ok(inventory) = self.complete_namespaces() {
+                let retained = {
+                    let discovery = self
+                        .receipt_discovery
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    discovery
+                        .pending
+                        .iter()
+                        .filter_map(|(&id, observation)| {
+                            (observation.path == ReceiptPath::Orphan
+                                && observation.started < inventory.generation
+                                && (discovery.probe_generation != inventory.generation
+                                    || !discovery.probes.contains_key(&id)))
+                            .then_some(id)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                for (index, id) in retained.into_iter().enumerate() {
+                    if index > 0 && index % RECOVERY_BATCH_SIZE == 0 {
+                        tokio::time::sleep(RECOVERY_MIN_INTERVAL).await;
+                    }
+                    if self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&id)
+                    {
+                        continue;
+                    }
+                    if let Ok(Some(snapshot)) =
+                        self.current_archive_snapshot(archive, id, None).await
+                    {
+                        self.recover_one(database, snapshot).await;
+                    }
+                }
+            }
+            return false;
+        }
+        self.finish_receipt_pass(ReceiptPath::Orphan);
+        progressed
     }
 
     /// A LIST hit is not settlement authority. Re-read the current key and
@@ -2218,8 +2371,13 @@ impl Journal {
         local: Option<&[u8]>,
     ) -> Result<Option<Snapshot>, crate::error::AppError> {
         let inventory = self.complete_namespaces()?;
+        let path = if local.is_some() {
+            ReceiptPath::Local
+        } else {
+            ReceiptPath::Orphan
+        };
         let mut sources = self
-            .verified_archive_sources(archive, receipt_id, &inventory, false)
+            .verified_archive_sources(archive, receipt_id, &inventory, path)
             .await?
             .into_iter();
         let defer_to_database = || {
@@ -2236,8 +2394,11 @@ impl Journal {
         };
         let Some((location, bytes)) = sources.next() else {
             if let Some(local) = local {
-                self.require_post_observation_discovery(receipt_id, local, &inventory)?;
+                self.require_post_observation_discovery(receipt_id, local, &inventory, path)?;
             } else {
+                // Even a permanently truncated LIST can retire a vanished
+                // orphan from the window after a successful exact miss.
+                self.forget_missing_source(receipt_id, inventory.generation, path);
                 return Err(defer_to_database());
             }
             return Ok(None);
@@ -2261,7 +2422,7 @@ impl Journal {
                 return Err(defer_to_database());
             }
         }
-        self.require_post_observation_discovery(receipt_id, &bytes, &inventory)?;
+        self.require_post_observation_discovery(receipt_id, &bytes, &inventory, path)?;
         Ok(Some(snapshot))
     }
 
@@ -2376,7 +2537,7 @@ impl Journal {
         let inventory = if let Some(archive) = &self.archive {
             let names = self.complete_namespaces()?;
             let remote = self
-                .verified_archive_sources(archive, receipt_id, &names, true)
+                .verified_archive_sources(archive, receipt_id, &names, ReceiptPath::Database)
                 .await?;
             let current = remote
                 .first()
@@ -2385,7 +2546,12 @@ impl Journal {
             // The current remote key supersedes its own local cache. Without
             // it, compare local evidence with any historical copies instead.
             if current {
-                self.require_post_observation_discovery(receipt_id, &sources[0], &names)?;
+                self.require_post_observation_discovery(
+                    receipt_id,
+                    &sources[0],
+                    &names,
+                    ReceiptPath::Database,
+                )?;
                 return Ok(sources);
             }
             Some(names)
@@ -2395,13 +2561,23 @@ impl Journal {
         match tokio::fs::read(self.directory.join(format!("{receipt_id}.json"))).await {
             Ok(bytes) => {
                 if let Some(index) = &inventory {
-                    self.require_post_observation_discovery(receipt_id, &bytes, index)?;
+                    self.require_post_observation_discovery(
+                        receipt_id,
+                        &bytes,
+                        index,
+                        ReceiptPath::Database,
+                    )?;
                 }
                 sources.push(bytes.into());
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if let (Some(index), Some(bytes)) = (&inventory, sources.first()) {
-                    self.require_post_observation_discovery(receipt_id, bytes, index)?;
+                    self.require_post_observation_discovery(
+                        receipt_id,
+                        bytes,
+                        index,
+                        ReceiptPath::Database,
+                    )?;
                 }
             }
             Err(error) => {
@@ -2411,12 +2587,15 @@ impl Journal {
                 ));
             }
         }
-        if let Some(names) = inventory
-            && names.generation != self.complete_namespaces()?.generation
-        {
-            return Err(crate::error::AppError::storage(
-                "terminal_receipt_discovery_pending",
-            ));
+        if let Some(names) = inventory {
+            if names.generation != self.complete_namespaces()?.generation {
+                return Err(crate::error::AppError::storage(
+                    "terminal_receipt_discovery_pending",
+                ));
+            }
+            if sources.is_empty() {
+                self.forget_missing_source(receipt_id, names.generation, ReceiptPath::Database);
+            }
         }
         Ok(sources)
     }
@@ -2489,6 +2668,9 @@ impl Journal {
                     }
                 }
             }
+        }
+        if !scan.has_more() {
+            self.finish_receipt_pass(ReceiptPath::Database);
         }
         Ok(report)
     }
