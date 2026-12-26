@@ -40,6 +40,26 @@ pub(super) const SESSION_REBUILD: Index = Index {
     ..SESSION_DUE
 };
 
+// Retirement runs after projection, outside all the pending-only indexes.
+// Keep the NULL-as-zero retry order of SEMANTIC_RETIREMENT_PAGE.
+pub(super) const SEMANTIC_RETIREMENT: Index = Index {
+    name: "conversation_semantic_retirement_due_idx",
+    table: "conversation_projection_outbox",
+    keys: "( CASE WHEN lease_expires_at IS NULL THEN '0'::bigint ELSE lease_expires_at END), observed_at, request_id",
+    predicate: Some(
+        "((projected_at IS NOT NULL) AND (lease_owner = 'semantic-raw-retire-v1'::text))",
+    ),
+};
+
+// Both retirement and retention check for an active writer across owner
+// kinds. The general owner index starts with owner_kind, not owner_id.
+pub(super) const STAGING_WRITER: Index = Index {
+    name: "archive_staging_writing_owner_idx",
+    table: "archive_staging_attempts",
+    keys: "owner_id",
+    predicate: Some("(state = 'writing'::text)"),
+};
+
 pub(super) const SESSION_RECENT: Index = Index {
     name: "conversation_pending_recent_idx",
     table: "conversation_projection_outbox",

@@ -2239,6 +2239,8 @@ impl Database {
                 post_commit_indexes::SESSION_RECENT,
                 post_commit_indexes::SESSION_RETRY,
                 post_commit_indexes::SESSION_REBUILD,
+                post_commit_indexes::SEMANTIC_RETIREMENT,
+                post_commit_indexes::STAGING_WRITER,
             ] {
                 index.ensure(&mut connection).await?;
             }
