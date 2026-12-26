@@ -14,11 +14,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_limits(8, 2).await
+    }
+
+    async fn with_limits(main: u32, auxiliary: u32) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("pending-recovery.db").display()
-        ))
+        let database = Database::connect_with_max_and_auxiliary(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("pending-recovery.db").display()
+            ),
+            main,
+            auxiliary,
+        )
         .await
         .unwrap();
         database.migrate().await.unwrap();
@@ -228,6 +236,101 @@ fn provider_usage() -> TokenUsage {
         output_tokens: 7,
         ..TokenUsage::default()
     }
+}
+
+#[tokio::test]
+async fn blocked_worker_checkout_does_not_consume_live_terminal_capacity() {
+    let fixture = Fixture::with_limits(1, 1).await;
+    let main = &fixture.database;
+    let journal = Journal::with_background(
+        fixture.directory.path().join(CURRENT_NAMESPACE),
+        main.independent_persistence_pool_for("pending-terminals"),
+        fixture.archive.clone(),
+        None,
+    );
+    // Hold the only checkout, not a SQLite write transaction.
+    let _held = main
+        .acquire_readiness_connection(
+            &crate::db::DatabaseReadinessProgress::new(),
+            crate::db::DatabaseReadinessStage::Ping,
+        )
+        .await
+        .unwrap();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    let mut other = snapshot.clone();
+    other.receipt_id = Uuid::now_v7();
+    other.request_id = Uuid::now_v7();
+    other.claim.as_mut().unwrap().request_id = other.request_id;
+    let other_id = other.receipt_id;
+    let mut worker = Box::pin(journal.recover_one(main, other));
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert!(journal.contains_receipt_for_test(other_id));
+
+    journal.register_claim(fixture.claim.clone());
+    let id = journal.submit_with_preparation(snapshot, (), None, async { None });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        journal.record_operational_receipt(&journal.database, id),
+    )
+    .await
+    .expect("worker checkout must not gate the live pool")
+    .unwrap();
+    assert!(
+        journal.pending.lock().unwrap()[&id]
+            .writes
+            .operational
+            .initialized()
+    );
+    assert!(journal.contains_receipt_for_test(other_id));
+}
+
+#[tokio::test]
+async fn cancelled_recovery_releases_only_its_residency_and_replays_once() {
+    let fixture = Fixture::with_limits(1, 1).await;
+    let journal = fixture.journal();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    let id = snapshot.receipt_id;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let held = fixture
+        .database
+        .acquire_readiness_connection(
+            &crate::db::DatabaseReadinessProgress::new(),
+            crate::db::DatabaseReadinessStage::Ping,
+        )
+        .await
+        .unwrap();
+    let mut first = Box::pin(journal.recover_one(&fixture.database, snapshot.clone()));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(journal.contains_receipt_for_test(id));
+    drop(first);
+    assert!(!journal.contains_receipt_for_test(id));
+    assert!(
+        fixture
+            .archive
+            .source_object_exists(&journal.receipt_location(id))
+            .await
+            .unwrap()
+    );
+    drop(held);
+    assert!(journal.recover_one(&fixture.database, snapshot).await);
+    assert!(!journal.contains_receipt_for_test(id));
+    let financial = fixture.financial().await;
+    assert_eq!(financial.0, "applied");
+    assert_eq!((financial.4, financial.5), (1, 1));
 }
 
 #[test]
