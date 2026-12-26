@@ -59,6 +59,85 @@ async fn assert_allocation_once(db: &Database, key: &AuthenticatedKey, now: i64)
 }
 
 #[tokio::test]
+async fn postgres_event_delivery_rolls_back_on_missing_ack_and_retries_once() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
+        return;
+    };
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    let db = db
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
+        .unwrap();
+    let (_, _, id) = deferred_success(&db).await;
+    let state = async || {
+        sqlx::query_as::<_, (i64, Option<String>, i64, i64)>(
+            "SELECT finished_event_pending, finished_event_envelope_json,
+                    (SELECT COUNT(*) FROM request_events WHERE request_id=$1),
+                    (SELECT COUNT(*) FROM request_event_locators WHERE request_id=$1)
+             FROM proxy_operational_terminals WHERE request_id=$1",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = state().await;
+    assert_eq!(before.0, 1);
+    assert!(before.1.is_some());
+    let mut owner = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 FOR UPDATE",
+    )
+    .bind(id.to_string())
+    .fetch_one(&mut *owner)
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        db.publish_pending_request_events(false),
+    )
+    .await
+    .expect("delivery must skip the locked terminal")
+    .unwrap();
+    assert_eq!(state().await, before);
+    owner.rollback().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION skip_terminal_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RETURN NULL; END; $$;
+         CREATE TRIGGER skip_terminal_ack BEFORE UPDATE OF finished_event_pending
+         ON proxy_operational_terminals FOR EACH ROW EXECUTE FUNCTION skip_terminal_ack();",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        db.publish_pending_request_events(false).await,
+        Err(AppError::Storage {
+            code: "history_operational_event_ack_conflict",
+            ..
+        })
+    ));
+    assert_eq!(state().await, before);
+    sqlx::query("DROP TRIGGER skip_terminal_ack ON proxy_operational_terminals")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    db.publish_pending_request_events(false).await.unwrap();
+    let after = state().await;
+    assert_eq!(after, (0, None, before.2 + 1, before.3 + 1));
+    // A later settled envelope, if present, owns its own publication.
+    db.publish_pending_request_events(false).await.unwrap();
+    let drained = state().await;
+    db.publish_pending_request_events(false).await.unwrap();
+    assert_eq!(state().await, drained);
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
 async fn postgres_event_delivery_shares_live_slots_and_keeps_fifo() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
         assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");

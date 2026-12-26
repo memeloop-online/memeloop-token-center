@@ -107,38 +107,37 @@ impl FrozenArchiveEvents {
         })
     }
 
-    pub(crate) async fn publish_first(
+    pub(crate) fn prepare_first(
         mut self,
-        tx: &mut Transaction<'_, Any>,
+        mode: &LockedEventMode,
         identity: (&str, &str, &str),
-    ) -> Result<Option<String>, AppError> {
+    ) -> Result<(PreparedDelivery, Option<String>), AppError> {
         let event = self
             .entries
             .pop_front()
             .ok_or_else(|| AppError::storage("history_archive_event_envelope"))?;
-        let captures = locked_capture_mode(tx).await? != "off";
-        event.validate(identity, captures)?;
+        event.validate(identity, mode.captures)?;
         let event_at = event.event.draft.event_at;
         let started_at = event
             .started
             .as_ref()
             .map_or(event_at, |started| started.draft.event_at);
-        PreparedEventCapture::publish_pair_inner(
-            tx,
-            event.started,
-            Some(event.event),
-            started_at,
-            event_at,
-            true,
-        )
-        .await?;
-        if self.entries.is_empty() {
-            Ok(None)
+        let rest = if self.entries.is_empty() {
+            None
         } else {
             serde_json::to_string(&self)
                 .map(Some)
-                .map_err(|_| AppError::storage("history_archive_event_envelope"))
-        }
+                .map_err(|_| AppError::storage("history_archive_event_envelope"))?
+        };
+        Ok((
+            PreparedDelivery {
+                first: event.started,
+                second: Some(event.event),
+                first_at: started_at,
+                second_at: event_at,
+            },
+            rest,
+        ))
     }
 }
 

@@ -415,27 +415,12 @@ impl Database {
             let tenant_id: String = row.try_get("tenant_id")?;
             let key_id: String = row.try_get("key_id")?;
             let mut transaction = self.begin_write_transaction().await?;
-            if row.try_get::<i64, _>("generation")? == -1 {
-                let prepared = super::lifecycle::prepare_pending_started_in_transaction(
-                    &mut transaction,
-                    &id,
-                    true,
-                )
-                .await?;
-                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
-                    transaction.rollback().await?;
-                    continue;
-                }
-                crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-                    &mut transaction,
-                    prepared,
-                    unix_millis(),
-                )
-                .await?;
-                transaction.commit().await?;
+            let generation = row.try_get::<i64, _>("generation")?;
+            if generation == -1 {
+                Self::deliver_pending_start(transaction, &id).await?;
                 continue;
             }
-            if row.try_get::<i64, _>("generation")? != 0 {
+            if generation != 0 {
                 use crate::db::history_immutable_outbox::{
                     FrozenGenerationEvents, FrozenOperationalEvents,
                 };
@@ -457,20 +442,20 @@ impl Database {
                 let Some(envelope) = envelope else {
                     continue;
                 };
-                if !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
+                let Some(mode) = FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
+                else {
                     transaction.rollback().await?;
                     continue;
-                }
-                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
-                    transaction.rollback().await?;
-                    continue;
-                }
-                FrozenGenerationEvents::publish(
-                    &mut transaction,
+                };
+                let delivery = FrozenGenerationEvents::prepare_delivery(
+                    &mode,
                     &envelope,
                     (&tenant_id, &key_id, &id),
-                )
-                .await?;
+                )?;
+                if !delivery.try_publish(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
                 let ack = sqlx::query("UPDATE generation_jobs SET request_event_envelope_json=NULL WHERE id=$1 AND request_event_envelope_json=$2")
                     .bind(&id).bind(&envelope).execute(&mut *transaction).await?;
                 if ack.rows_affected() != 1 {
@@ -504,10 +489,17 @@ impl Database {
                 use crate::db::history_immutable_outbox::{
                     FrozenOperationalEvents, TerminalEventAuthority,
                 };
-                if archives && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
-                    transaction.rollback().await?;
-                    continue;
-                }
+                let archive_mode = if archives {
+                    let Some(mode) =
+                        FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
+                    else {
+                        transaction.rollback().await?;
+                        continue;
+                    };
+                    Some(mode)
+                } else {
+                    None
+                };
                 let archive_column = if archives {
                     "archive_event_envelope_json"
                 } else {
@@ -543,11 +535,28 @@ impl Database {
                     ),
                     None => (None, None),
                 };
-                let operational = sqlx::query_scalar::<_, String>(
-                    "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
-                )
-                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
-                    .fetch_optional(&mut *transaction).await?;
+                // Fold the operational row lock into its read only when no
+                // successor could mistake a skipped predecessor for a missing
+                // one. PostgreSQL starts have their own generation (-1).
+                let lock_on_read = matches!(self.backend, DatabaseBackend::PostgreSql)
+                    && settled.is_none()
+                    && archive.is_none();
+                let suffix = if lock_on_read { row_lock } else { "" };
+                let operational_query = format!(
+                    "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1{suffix}"
+                );
+                let operational =
+                    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(operational_query))
+                        .bind(&id)
+                        .bind(created_at)
+                        .bind(&tenant_id)
+                        .bind(&key_id)
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                if lock_on_read && operational.is_none() {
+                    transaction.rollback().await?;
+                    continue;
+                }
                 let selected = match (settled, operational) {
                     (Some(settled), Some(operational)) => {
                         if FrozenOperationalEvents::follows_operational(&settled)? {
@@ -562,7 +571,7 @@ impl Database {
                     }
                     (None, None) => None,
                 };
-                if let Some(archive) = archive {
+                if let (Some(archive), Some(mode)) = (archive, archive_mode.as_ref()) {
                     use crate::db::history_immutable_outbox::FrozenArchiveEvents;
                     let batch = FrozenArchiveEvents::read(&archive)?;
                     let waits_for_terminal = selected
@@ -571,13 +580,12 @@ impl Database {
                         .transpose()?
                         .unwrap_or(false);
                     if !waits_for_terminal {
-                        if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                        let (delivery, rest) =
+                            batch.prepare_first(mode, (&tenant_id, &key_id, &id))?;
+                        if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
                             continue;
                         }
-                        let rest = batch
-                            .publish_first(&mut transaction, (&tenant_id, &key_id, &id))
-                            .await?;
                         let ack = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND archive_event_envelope_json=$3")
                             .bind(rest).bind(&id).bind(archive).execute(&mut *transaction).await?;
                         if ack.rows_affected() != 1 {
@@ -589,6 +597,7 @@ impl Database {
                 }
                 if let Some((envelope, authority)) = selected {
                     if authority == TerminalEventAuthority::Operational
+                        && !lock_on_read
                         && matches!(self.backend, DatabaseBackend::PostgreSql)
                         && sqlx::query("SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1 FOR UPDATE SKIP LOCKED")
                             .bind(&id).fetch_optional(&mut *transaction).await?.is_none()
@@ -596,31 +605,27 @@ impl Database {
                         continue;
                     }
                     let identity = (tenant_id.as_str(), key_id.as_str(), id.as_str());
-                    if !archives
-                        && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
-                    {
+                    let mode = match archive_mode {
+                        Some(mode) => Some(mode),
+                        None => FrozenOperationalEvents::try_lock_mode(&mut transaction).await?,
+                    };
+                    let Some(mode) = mode else {
                         transaction.rollback().await?;
                         continue;
-                    }
-                    if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                    };
+                    let delivery = FrozenOperationalEvents::prepare_delivery(
+                        &mode, &envelope, identity, authority,
+                    )?;
+                    if !delivery.try_publish(&mut transaction).await? {
                         transaction.rollback().await?;
                         continue;
                     }
                     let ack_sql = match authority {
                         TerminalEventAuthority::Operational => {
-                            FrozenOperationalEvents::publish(&mut transaction, &envelope, identity)
-                                .await?;
-                            "UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1"
+                            "UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1 AND finished_event_envelope_json=$5"
                         }
                         TerminalEventAuthority::Settled => {
-                            FrozenOperationalEvents::publish_as(
-                                &mut transaction,
-                                &envelope,
-                                identity,
-                                authority,
-                            )
-                            .await?;
-                            "UPDATE request_record_locators SET finished_event_envelope_json=NULL WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_envelope_json IS NOT NULL"
+                            "UPDATE request_record_locators SET finished_event_envelope_json=NULL WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_envelope_json=$5"
                         }
                     };
                     let acknowledged = sqlx::query(ack_sql)
@@ -628,6 +633,7 @@ impl Database {
                         .bind(created_at)
                         .bind(&tenant_id)
                         .bind(&key_id)
+                        .bind(&envelope)
                         .execute(&mut *transaction)
                         .await?;
                     if acknowledged.rows_affected() != 1 {
@@ -637,25 +643,25 @@ impl Database {
                     continue;
                 }
             }
-            let prepared = super::lifecycle::prepare_pending_started_in_transaction(
-                &mut transaction,
-                &id,
-                true,
-            )
-            .await?;
-            if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
-                transaction.rollback().await?;
-                continue;
-            }
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-                &mut transaction,
-                prepared,
-                unix_millis(),
-            )
-            .await?;
-            transaction.commit().await?;
+            Self::deliver_pending_start(transaction, &id).await?;
         }
         self.recover_legacy_started_duty_page().await?;
+        Ok(())
+    }
+
+    async fn deliver_pending_start(
+        mut transaction: Transaction<'_, Any>,
+        id: &str,
+    ) -> Result<(), AppError> {
+        use crate::db::history_immutable_outbox::PreparedEventCapture;
+        let prepared =
+            super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, id, true)
+                .await?;
+        if PreparedEventCapture::try_publish_taken_start(&mut transaction, prepared).await? {
+            transaction.commit().await?;
+        } else {
+            transaction.rollback().await?;
+        }
         Ok(())
     }
 

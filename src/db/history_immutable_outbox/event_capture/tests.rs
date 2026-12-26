@@ -363,6 +363,21 @@ async fn postgres_slow_event_preparation_preserves_cursor_progress_originals_and
 #[tokio::test]
 #[ignore = "requires CI PostgreSQL"]
 async fn postgres_frozen_operational_events_preserve_identity_and_order_on_replay() {
+    async fn publish(
+        tx: &mut Transaction<'_, Any>,
+        envelope: &str,
+        identity: (&str, &str, &str),
+    ) -> Result<bool, AppError> {
+        let mode = FrozenOperationalEvents::try_lock_mode(tx).await?.unwrap();
+        FrozenOperationalEvents::prepare_delivery(
+            &mode,
+            envelope,
+            identity,
+            TerminalEventAuthority::Operational,
+        )?
+        .try_publish(tx)
+        .await
+    }
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let db = Database::connect(isolated.url()).await.unwrap();
@@ -389,7 +404,7 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
     );
     let mut interrupted = db.pool.begin().await.unwrap();
     assert!(
-        FrozenOperationalEvents::publish(
+        publish(
             &mut interrupted,
             &envelope,
             (identity.0, identity.1, "wrong")
@@ -397,9 +412,29 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
         .await
         .is_err()
     );
-    FrozenOperationalEvents::publish(&mut interrupted, &envelope, identity)
+    // Invalid input must not acquire the cursor. A valid pair must yield
+    // immediately to a different writer, without inserting either event.
+    let mut other = db.pool.begin().await.unwrap();
+    assert!(
+        crate::db::requests::try_request_event_cursor(&mut other)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !tokio::time::timeout(
+            Duration::from_secs(2),
+            publish(&mut interrupted, &envelope, identity)
+        )
         .await
-        .unwrap();
+        .unwrap()
+        .unwrap()
+    );
+    other.rollback().await.unwrap();
+    assert!(
+        publish(&mut interrupted, &envelope, identity)
+            .await
+            .unwrap()
+    );
     interrupted.rollback().await.unwrap();
     // Keep the started revision and discard only the finished revision, so
     // this exercises rollback after the first immutable envelope was inserted.
@@ -420,7 +455,7 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
     .execute(&mut *rejected)
     .await
     .unwrap();
-    let error = FrozenOperationalEvents::publish(&mut rejected, &envelope, identity)
+    let error = publish(&mut rejected, &envelope, identity)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -444,9 +479,7 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
     assert_eq!(counts, (0, 0, 0, 0));
 
     let mut replay = db.pool.begin().await.unwrap();
-    FrozenOperationalEvents::publish(&mut replay, &envelope, identity)
-        .await
-        .unwrap();
+    assert!(publish(&mut replay, &envelope, identity).await.unwrap());
     replay.commit().await.unwrap();
     let events: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT event_kind,input_tokens,output_tokens,cost_micros FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
