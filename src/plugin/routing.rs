@@ -138,10 +138,6 @@ impl GroupRoutingTransientSignal {
             Self::default()
         }
     }
-
-    pub(crate) fn has_samples(self) -> bool {
-        self.sample_count > 0 && self.last_observed_at > 0 && self.revision > 0
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -287,10 +283,6 @@ pub(crate) struct GroupRoutingExecutionPlan {
 }
 
 impl GroupRoutingTransientPolicy {
-    pub(crate) fn is_active(self) -> bool {
-        self.mode == GroupRoutingTransientPolicyMode::Active
-    }
-
     pub(crate) fn is_valid(self) -> bool {
         (1..=10_000).contains(&self.min_samples)
             && self.open_micros <= 1_000_000
@@ -1141,7 +1133,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(active.candidates[0].transient_policy.unwrap().is_active());
+        assert_eq!(
+            active.candidates[0].transient_policy.unwrap().mode,
+            GroupRoutingTransientPolicyMode::Active
+        );
         let mut invalid = directive(GroupRoutingTransientPolicyMode::Active);
         invalid.transient_policy.recover_micros = 700_001;
         assert!(

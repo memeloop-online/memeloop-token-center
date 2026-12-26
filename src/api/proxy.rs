@@ -2339,15 +2339,9 @@ fn dispatch_admitted_proxy_request<'a>(
             let result = finish_http_rejection(
                 &buffered_request, upstream, diagnostic, ProxyRequestUpstreamAttribution::KeepSelected,
             ).await;
-            upstream_attempt
-                .complete(if status.is_client_error() {
-                    // Typed auth, rate-limit and transient statuses were handled
-                    // by routing; ordinary caller-dependent rejections are neutral.
-                    UpstreamAttemptTerminal::Inconclusive
-                } else {
-                    UpstreamAttemptTerminal::invalid_response()
-                })
-                .await;
+            if !status.is_client_error() && !status.is_server_error() {
+                upstream_attempt.complete(UpstreamAttemptTerminal::invalid_response());
+            }
             codex_retry.complete(CodexRetryTerminal::Failed);
             return result.map(|response| {
                 super::auth::hold_response_body_permit(response, (upstream_activity, dispatch_permit))

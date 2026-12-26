@@ -246,16 +246,6 @@ impl RequestGroupRouting {
     ) -> Option<&CandidatePolicy> {
         self.policies.get(&(route, account, generation))
     }
-
-    pub(crate) fn active_transient_policy(
-        &self,
-        route: Uuid,
-        account: Uuid,
-        generation: i64,
-    ) -> Option<GroupRoutingTransientPolicy> {
-        self.policy(route, account, generation)
-            .and_then(CandidatePolicy::active_transient_policy)
-    }
 }
 
 impl CandidatePolicy {
@@ -284,18 +274,6 @@ impl CandidatePolicy {
 
     fn durable_v1_compatible(&self) -> bool {
         !self.transient_signal_enabled
-    }
-
-    pub(crate) fn active_transient_policy(&self) -> Option<GroupRoutingTransientPolicy> {
-        if self.candidate.health != GroupRoutingHealth::Transient {
-            return None;
-        }
-        self.transient_policy.filter(|policy| {
-            policy.is_active()
-                && self
-                    .current_transient_signal()
-                    .is_some_and(GroupRoutingTransientSignal::has_samples)
-        })
     }
 }
 

@@ -313,17 +313,6 @@ fn seeded_sticky_order_is_repeatable_and_nonsticky_order_is_preserved() {
     );
 }
 
-fn snapshot() -> RequestGroupRouting {
-    let started = tokio::time::Instant::now();
-    RequestGroupRouting {
-        tenant_id: Uuid::now_v7(),
-        seed: 7,
-        started,
-        deadline: started + Duration::from_secs(30),
-        policies: BTreeMap::new(),
-    }
-}
-
 fn policy(tenant: Uuid, route: Uuid, account: Uuid) -> CandidatePolicy {
     CandidatePolicy {
         group_id: "test-group".into(),
@@ -465,53 +454,4 @@ fn durable_v1_never_serializes_runtime_scope_or_captures_v2_health_policy() {
     assert!(encoded.get("transient_health_scope").is_none());
     assert!(encoded.get("transient_health_window_ms").is_none());
     assert!(policy(Uuid::nil(), Uuid::nil(), Uuid::nil()).durable_v1_compatible());
-}
-
-#[test]
-fn policy_identity_is_exact_and_transient_activation_requires_current_samples() {
-    let mut snapshot = snapshot();
-    let route = Uuid::now_v7();
-    let account = Uuid::now_v7();
-    assert!(snapshot.policy(route, account, 3).is_none());
-    snapshot.policies.insert(
-        (route, account, 3),
-        policy(snapshot.tenant_id, route, account),
-    );
-    assert!(snapshot.policy(route, account, 3).is_some());
-    assert_eq!(snapshot.active_transient_policy(route, account, 3), None);
-    assert!(snapshot.policy(route, account, 4).is_none());
-
-    let mut hard = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    hard.candidate.health = GroupRoutingHealth::HardQuota;
-    hard.transient_policy = Some(GroupRoutingTransientPolicy {
-        mode: crate::plugin::routing::GroupRoutingTransientPolicyMode::Active,
-        min_samples: 1,
-        open_micros: 1,
-        recover_micros: 0,
-        min_probe_successes: 1,
-    });
-    assert!(
-        hard.active_transient_policy().is_none(),
-        "hard quota recovery remains core-owned"
-    );
-    let mut expired = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    expired.transient_policy = hard.transient_policy;
-    expired.transient_signal_enabled = true;
-    expired.transient_health_scope = Some(TransientHealthScope {
-        id: "a".repeat(64),
-        window_ms: crate::plugin::routing::DEFAULT_TRANSIENT_HEALTH_WINDOW_MS,
-    });
-    expired.transient_signal = Some(GroupRoutingTransientSignal {
-        sample_count: 1,
-        ewma_micros: 1,
-        last_observed_at: 1,
-        recovery_successes: 0,
-        revision: 1,
-    });
-    assert!(
-        expired.active_transient_policy().is_none(),
-        "expired history cannot keep an active breaker half-open"
-    );
-    assert!(snapshot.policy(Uuid::now_v7(), account, 3).is_none());
-    assert!(snapshot.policy(route, Uuid::now_v7(), 3).is_none());
 }
