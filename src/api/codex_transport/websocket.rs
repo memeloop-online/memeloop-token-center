@@ -185,6 +185,7 @@ pub(in crate::api) struct Turn {
     previous: Option<String>,
     pending: Arc<Mutex<Option<Pending>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
+    pub(in crate::api) confirmed_interrupt: Arc<OnceLock<()>>,
     downstream: tokio::sync::watch::Receiver<()>,
     native: Arc<Mutex<Option<Binding>>>,
     pin: Option<(Uuid, Uuid)>,
@@ -341,6 +342,7 @@ impl Session {
                 previous,
                 pending: Arc::default(),
                 failure: Arc::default(),
+                confirmed_interrupt: Arc::default(),
                 downstream,
                 native: Arc::default(),
                 pin,
@@ -883,6 +885,7 @@ impl Turn {
                 controls,
                 created_at,
                 None::<String>,
+                None::<String>,
                 false,
             )),
             |state| async move {
@@ -894,6 +897,7 @@ impl Turn {
                     mut controls,
                     created_at,
                     mut awaiting,
+                    mut accepted_interrupt,
                     mut rejected,
                 )) = state
                 else {
@@ -926,16 +930,22 @@ impl Turn {
                         "upstream responses websocket error"
                     );
                 }
-                if let Some(accepted) = identity
+                if let Some((accepted, interrupt)) = identity
                     .protocol
                     .as_ref()
                     .and_then(|plan| plan.control.as_ref())
-                    .and_then(|rule| rule.acknowledgement(&event))
+                    .and_then(|rule| {
+                        rule.acknowledgement(&event)
+                            .map(|accepted| (accepted, rule.request == "response.interrupt"))
+                    })
                 {
                     if awaiting.is_none() || event["response_id"].as_str() != awaiting.as_deref() {
                         return Err(std::io::Error::other("unexpected_control_ack"));
                     }
-                    awaiting = None;
+                    let tracked = awaiting.take();
+                    if accepted && interrupt {
+                        accepted_interrupt = tracked;
+                    }
                     rejected = !accepted;
                 }
                 let missing = identity
@@ -956,6 +966,21 @@ impl Turn {
                     let _ = turn.failure.set((400, MISSING));
                 }
                 let next = if turn.observe(&event) {
+                    // An ACK alone can race a normal completion. Only bind
+                    // a provider-declared interruption to this exact command.
+                    if !rejected
+                        && let Some(id) = accepted_interrupt.as_deref()
+                        && event["type"] == "response.incomplete"
+                        && event.pointer("/response/id").and_then(Value::as_str) == Some(id)
+                        && event.pointer("/response/status").and_then(Value::as_str)
+                            == Some("incomplete")
+                        && event
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            == Some("interrupted")
+                    {
+                        let _ = turn.confirmed_interrupt.set(());
+                    }
                     // Never reuse a connection with a partially flushed frame.
                     // Dropping its pending write cannot delay terminal delivery.
                     if !rejected
@@ -979,7 +1004,15 @@ impl Turn {
                     None
                 } else {
                     Some((
-                        reader, writer, identity, turn, controls, created_at, awaiting, rejected,
+                        reader,
+                        writer,
+                        identity,
+                        turn,
+                        controls,
+                        created_at,
+                        awaiting,
+                        accepted_interrupt,
+                        rejected,
                     ))
                 };
                 Ok(Some((

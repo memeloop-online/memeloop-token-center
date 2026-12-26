@@ -187,6 +187,9 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     note_in_flight_stage(&buffered_request, "response_delivery");
     let background_state = state.clone();
     let pending_terminals = state.pending_terminals.clone();
+    // Carry only this turn's evidence into the detached stream owner, not
+    // the downstream session or the socket. The ACK may arrive after spawn.
+    let interrupt = crate::api::responses_ws::current().map(|turn| turn.confirmed_interrupt);
     let status_code = i64::from(status.as_u16());
     let BufferedRequest {
         request_created_at,
@@ -967,6 +970,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 is_codex_route,
                 transport_error,
                 sse_summary.as_ref(),
+                interrupt.as_ref().is_some_and(|proof| proof.get().is_some()),
             );
             // Framing and terminal-delivery buffers are gone once the stream
             // has a final classification. Return their process-wide envelope
@@ -1083,6 +1087,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     output_timing,
                     state: &background_state,
                     status_code,
+                    classification,
                     protocol,
                     is_codex_route,
                     codex_retry,

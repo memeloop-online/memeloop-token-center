@@ -1,0 +1,165 @@
+use super::*;
+use std::sync::atomic::Ordering;
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+async fn gateway_client(
+    fixture: &CodexRouteFixture,
+    upstream: &TcpListener,
+) -> (
+    WebSocketStream<MaybeTlsStream<TcpStream>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let endpoint = format!("http://{}", upstream.local_addr().unwrap());
+    let app = router_for_role(fixture.state.clone(), RuntimeRole::Gateway).layer(axum::Extension(
+        crate::api::responses_ws::TestEndpoint(endpoint),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let gateway = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut handshake = url.into_client_request().unwrap();
+    handshake.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", fixture.key).parse().unwrap(),
+    );
+    let (client, _) = connect_async(handshake).await.unwrap();
+    (client, gateway)
+}
+
+#[tokio::test]
+async fn websocket_interrupt_requires_matching_ack_and_terminal_and_never_commits_a_parent() {
+    for (ack, reason, status, code) in [
+        (
+            "response.interrupt.accepted",
+            "interrupted",
+            499,
+            "client_cancelled",
+        ),
+        (
+            "response.interrupt.failed",
+            "interrupted",
+            502,
+            "upstream_incomplete_response",
+        ),
+        (
+            "response.interrupt.accepted",
+            "max_output_tokens",
+            502,
+            "upstream_incomplete_response",
+        ),
+    ] {
+        let fixture = codex_route_fixture("websocket-interrupted-usage").await;
+        let (fixture, preparations) = super::super::codex_forward::bind(fixture).await;
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, gateway) = gateway_client(&fixture, &upstream).await;
+        let id = "resp-interrupt-test";
+        let peer = tokio::spawn(async move {
+            let (stream, _) = upstream.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let create = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&create).unwrap()["type"],
+                "response.create"
+            );
+            let mut response = completed_response_with_usage(3, 1);
+            response["id"] = json!(id);
+            response["status"] = json!("incomplete");
+            response["output"] = json!([]);
+            response["metadata"] = json!({"padding":"x".repeat(124000)});
+            response["incomplete_details"] = json!({"reason":reason});
+            // Eight messages, including two opaque envelopes between the
+            // acknowledgement and the large provider terminal.
+            for event in [
+                json!({"type":"response.created","response":{"id":id}}),
+                json!({"type":"response.in_progress","response":{"id":id}}),
+                json!({"type":"response.metadata","response_id":id}),
+                json!({"type":"responsesapi.websocket_timing"}),
+                json!({"type":ack,"response_id":id}),
+                json!({"type":"response.metadata","response_id":id}),
+                json!({"type":"responsesapi.websocket_timing"}),
+                json!({"type":"response.incomplete","response":response}),
+            ] {
+                if event["type"] == ack {
+                    let text = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(&text).unwrap(),
+                        json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+                    );
+                }
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            assert_socket_closes_without_business_frame(&mut socket).await;
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut create = json!({"type":"response.create","model":fixture.model,
+                "input":[{"role":"user","content":"first"}]});
+            client
+                .send(Message::Text(create.to_string().into()))
+                .await
+                .unwrap();
+            let created = client.next().await.unwrap().unwrap().into_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&created).unwrap()["response"]["id"],
+                id
+            );
+            client
+                .send(Message::Text(
+                    json!({"type":"response.interrupt","response_id":id,
+                "mode":"discard_partial_items"})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            for kind in ["response.in_progress", ack, "response.incomplete"] {
+                let text = client.next().await.unwrap().unwrap().into_text().unwrap();
+                let event: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(event["type"], kind);
+                if kind == "response.incomplete" {
+                    assert_eq!(event["response"]["incomplete_details"]["reason"], reason);
+                    assert_eq!(event["response"]["usage"]["output_tokens"], 1);
+                    assert_eq!(
+                        event["response"]["metadata"]["padding"]
+                            .as_str()
+                            .unwrap()
+                            .len(),
+                        124000
+                    );
+                }
+            }
+            create["previous_response_id"] = json!(id);
+            client
+                .send(Message::Text(create.to_string().into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                next_terminal(&mut client).await["error"]["code"],
+                "previous_response_not_found"
+            );
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+        wait_for_request_settlement(&fixture, 1).await;
+        let rows = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows[0].status_code, Some(status));
+        assert_eq!(rows[0].error_code.as_deref(), Some(code));
+        assert_eq!(
+            rows[0].usage_basis,
+            Some(crate::model::RequestUsageBasis::ProviderReported)
+        );
+        assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (3, 1));
+        assert_ne!(rows[0].cost, "0");
+        assert_eq!(preparations.load(Ordering::Relaxed), 1);
+        assert_exactly_once_side_effects(&fixture, rows[0].request_id, None).await;
+        gateway.abort();
+    }
+}
