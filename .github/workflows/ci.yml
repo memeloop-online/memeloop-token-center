@@ -941,8 +941,19 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: ./.github/actions/rust-cache
+        id: rust-cache
         with:
-          save-if: ${{ github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && startsWith(matrix.name, 'suite') && matrix.name != 'suite-2' }}
+          save-if: ${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}
+      - name: Save locked ARC registry before tests
+        if: steps.rust-cache.outputs.registry-key != ''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: ${{ steps.rust-cache.outputs.registry-key }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
@@ -1069,6 +1080,15 @@ jobs:
             printf 'nextest filterset: %s\n' "$filter"
             cargo nextest run --locked --all-targets --all-features --no-fail-fast --test-threads=4 -E "$filter"
           fi
+
+      - name: Save ARC dependencies after successful tests
+        if: success() && steps.rust-cache.outputs.target-key != ''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ steps.rust-cache.outputs.target-paths }}
+          key: ${{ steps.rust-cache.outputs.target-key }}
 
   migration-smoke:
     needs: [changes, memory-binary]

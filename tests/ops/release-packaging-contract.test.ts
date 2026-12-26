@@ -42,8 +42,10 @@ test('npm readers have no setup-node upload and only trusted packaging saves dow
 });
 
 test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
-  const { runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [hosted, arc, registry, retry, fetch, save, writer, reader] = steps;
+  const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
+    outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
+  };
+  const [hosted, arc, registry, retry, fetch, reader] = steps;
   assert.equal(hosted?.if, "runner.environment != 'self-hosted' && inputs.registry-only != 'true'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
@@ -60,18 +62,35 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
-  assert.equal(save?.if, "steps.fetch.outcome == 'success'");
-  assert.equal(save?.with?.path, registry?.with?.path);
-  assert.equal(save?.with?.key, '${{ steps.registry.outputs.cache-primary-key }}');
-  assert.equal(writer?.if, "inputs.registry-only != 'true' && steps.arc.outputs.writer == 'true'");
-  assert.equal(reader?.if, "inputs.registry-only != 'true' && steps.arc.outputs.writer == 'false'");
+  assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
+  assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
+  assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
+  assert.equal(reader?.id, 'target');
+  assert.equal(reader?.if, "runner.environment == 'self-hosted' && inputs.registry-only != 'true'");
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const metadata = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
   assert.deepEqual(metadata?.with, { 'registry-only': 'true' });
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
-  assert.deepEqual(writer?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
+  assert.deepEqual(reader?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
   assert.ok(arc.run?.includes('target/debug/deps/*.*'));
-  assert.deepEqual(reader?.with, writer?.with);
+  assert.ok(!steps.some(step => /^actions\/cache(?:@|\/save@)/.test(step.uses ?? '')));
+  const suite = jobs?.['rust-suite']?.steps ?? [];
+  const writer = suite.find(step => step.id === 'rust-cache');
+  assert.equal(writer?.with?.['save-if'], "${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}");
+  const saves = suite.filter(step => step.uses?.startsWith('actions/cache/save@'));
+  assert.equal(saves.length, 2);
+  for (const save of saves) {
+    assert.equal(save['timeout-minutes'], 2);
+    assert.equal(save['continue-on-error'], true);
+  }
+  const [early, late] = saves;
+  assert.ok(early && late);
+  const tests = suite.findIndex(step => step.run?.includes('cargo nextest run'));
+  assert.ok(suite.indexOf(early) < tests && tests < suite.indexOf(late));
+  assert.equal(early.if, "steps.rust-cache.outputs.registry-key != ''");
+  assert.deepEqual(early.with, { path: registry?.with?.path, key: '${{ steps.rust-cache.outputs.registry-key }}' });
+  assert.equal(late.if, "success() && steps.rust-cache.outputs.target-key != ''");
+  assert.deepEqual(late.with, { path: '${{ steps.rust-cache.outputs.target-paths }}', key: '${{ steps.rust-cache.outputs.target-key }}' });
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
