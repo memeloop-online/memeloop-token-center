@@ -76,6 +76,8 @@ impl Default for Session {
 #[derive(Default)]
 struct State {
     idle: Option<Box<Native<upstream::Idle>>>,
+    // A stateless commit may preserve an older native socket for branching.
+    latest_native: bool,
     empty_warmup: Option<String>,
     stateless: Option<Stateless>,
 }
@@ -267,6 +269,20 @@ impl<'a> WireSession<'a> {
 }
 
 impl Session {
+    pub(in crate::api) async fn idle_disconnected(&self) {
+        let signal = self.state.lock().ok().and_then(|state| {
+            state
+                .idle
+                .as_ref()
+                .filter(|_| state.latest_native)
+                .map(|idle| idle.socket.disconnected.clone())
+        });
+        match signal {
+            Some(signal) => signal.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub(in crate::api) fn prepare(
         &self,
         request: &mut Value,
@@ -614,6 +630,7 @@ impl Turn {
         {
             match pending.take() {
                 Some(Pending::Native(native)) => {
+                    state.latest_native = true;
                     let response = native.response.clone();
                     let rule = native
                         .identity
@@ -630,9 +647,11 @@ impl Turn {
                     return rule.map(|rule| (response, rule));
                 }
                 Some(Pending::EmptyWarmup(response)) => {
+                    state.latest_native = false;
                     state.empty_warmup = Some(response);
                 }
                 Some(Pending::Stateless { response, source }) => {
+                    state.latest_native = false;
                     state.stateless = Some(Stateless {
                         response,
                         source,

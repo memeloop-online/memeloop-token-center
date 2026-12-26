@@ -132,6 +132,7 @@ pub(in crate::api) enum IdleFailure {
 
 // The task owns both halves. Cancellation must also stop a blocked Pong flush.
 pub(in crate::api) struct Idle<S = reqwest::Upgraded> {
+    pub(in crate::api) disconnected: std::sync::Arc<tokio::sync::Notify>,
     claim: Option<tokio::sync::oneshot::Sender<()>>,
     owner: tokio::task::JoinHandle<Result<Socket<S>, IdleFailure>>,
 }
@@ -145,6 +146,8 @@ impl<S> Drop for Idle<S> {
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Idle<S> {
     pub(in crate::api) fn start(mut socket: Socket<S>) -> Self {
         let (claim, mut claimed) = tokio::sync::oneshot::channel();
+        let disconnected = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = disconnected.clone();
         let owner = tokio::spawn(async move {
             loop {
                 let frame = tokio::select! {
@@ -155,11 +158,21 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> I
                     }
                     frame = socket.next() => frame,
                 };
-                handle_idle(&mut socket, frame).await?;
+                if let Err(reason) = handle_idle(&mut socket, frame).await {
+                    if matches!(
+                        reason,
+                        IdleFailure::Closed | IdleFailure::ReadError | IdleFailure::FlushError
+                    ) {
+                        // Retain the wakeup even if the owner exits before commit returns.
+                        signal.notify_one();
+                    }
+                    return Err(reason);
+                }
                 tokio::task::yield_now().await;
             }
         });
         Self {
+            disconnected,
             claim: Some(claim),
             owner,
         }
@@ -248,6 +261,27 @@ mod tests {
             WebSocketStream::from_raw_socket(Observed::new(client), Role::Client, None).await,
             WebSocketStream::from_raw_socket(server, Role::Server, None).await,
         )
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_eof_wakes_only_its_owner_and_preserves_resume_failure() {
+        let (client, server) = pair().await;
+        let (other, _other_server) = pair().await;
+        let idle = Idle::start(client);
+        let other = Idle::start(other);
+        drop(server);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            idle.disconnected.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(other.disconnected.notified().now_or_never().is_none());
+        assert!(matches!(
+            idle.resume().await,
+            Err(IdleFailure::Closed | IdleFailure::ReadError)
+        ));
+        other.resume().await.unwrap();
     }
 
     #[tokio::test]
