@@ -303,6 +303,34 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   assert.equal(checkout('packaging')['sparse-checkout'], undefined);
 });
 
+test('changes checks out only scope and release inputs without waiting for artifacts', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const steps = jobs.changes!.steps!;
+  assert.equal(jobs.changes!.needs, undefined);
+  assert.equal(steps[0]?.run, '${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}');
+  assert.doesNotMatch(JSON.stringify(steps), /artifact|ci-source|RESTORE_CI_SOURCE|sleep /);
+  const checkouts = steps.filter(step => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(checkouts.length, 1);
+  const checkout = checkouts[0]!;
+  assert.equal(checkout.if, undefined);
+  assert.equal(checkout.with?.['fetch-depth'], 2);
+  assert.equal(checkout.with?.['persist-credentials'], false);
+  assert.equal(checkout.with?.['sparse-checkout-cone-mode'], false);
+  assert.deepEqual(String(checkout.with?.['sparse-checkout']).trim().split('\n'), [
+    '/Cargo.toml', '/Cargo.lock', '/package.json', '/package-lock.json',
+    '/web/package.json', '/web/package-lock.json', '/web/operator-ui-sdk/package.json',
+    '/charts/memeloop-token-center/Chart.yaml', '/charts/memeloop-token-center/values.yaml',
+    '/openapi/openapi.json', '/openapi/openapi.yaml', '/docs/releases/v*.md',
+    '/scripts/ci/github-release-notes.ts', '/scripts/ci/detect-expensive-ci-scopes.ts',
+    '/scripts/ci/resolve-release-metadata.ts',
+  ]);
+  const fetchBase = steps.find(step => step.env?.BEFORE === '${{ github.event.before }}')!;
+  assert.equal(fetchBase.if, "github.event_name == 'push'");
+  assert.ok(fetchBase.run?.includes('--filter=blob:none --depth=1 origin "$BEFORE"'));
+  assert.ok(steps.indexOf(checkout) < steps.indexOf(fetchBase));
+  assert.ok(steps.indexOf(fetchBase) < steps.findIndex(step => step.id === 'scope'));
+});
+
 test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
   const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
   type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
@@ -337,14 +365,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
   assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const scopeSteps = jobs.changes!.steps!;
-  const hosted = scopeSteps.find(step => step.uses?.startsWith('actions/checkout@') && step.if === "runner.environment != 'self-hosted'");
-  assert.equal(hosted?.with?.['fetch-depth'], 0);
-  const fetchBase = scopeSteps.find(step => step.env?.BEFORE === '${{ github.event.before }}');
-  assert.equal(fetchBase?.if, "runner.environment == 'self-hosted' && github.event_name == 'push'");
-  assert.equal(fetchBase?.env?.BASE_REMOTE, "${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}");
-  assert.ok(fetchBase?.run?.includes('--depth=1 "$BASE_REMOTE" "$BEFORE"'));
-  const consumers = ['changes', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
+  const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
@@ -360,13 +381,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
     assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
     assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
-    if (name === 'changes') {
-      assert.equal(fallback?.if, "runner.environment == 'self-hosted' && steps.source-restore.outcome != 'success'");
-      assert.equal(fallback?.with?.['fetch-depth'], 2);
-      assert.ok(fallback?.with?.['sparse-checkout']);
-    } else {
-      assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
-    }
+    assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
     assert.equal(fallback?.['continue-on-error'], undefined);
     assert.equal(fallback?.with?.['persist-credentials'], false);
   }
