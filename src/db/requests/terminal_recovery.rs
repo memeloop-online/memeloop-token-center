@@ -267,10 +267,70 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
+        self.recover_exact_terminal(identity, apply, false).await
+    }
+
+    pub(in crate::db) async fn resume_reviewed_body_completion(
+        &self,
+        request_id: Uuid,
+        tenant_id: Uuid,
+        key_id: Uuid,
+        created_at: i64,
+    ) -> Result<(), AppError> {
+        if !self.terminal_stats_write_enabled {
+            return Ok(());
+        }
+        let row = sqlx::query(
+            "SELECT account_id,reservation_id FROM terminal_projection_outbox
+             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4
+               AND projected_at IS NULL AND account_projected_at IS NOT NULL
+               AND statistics_outcome='applied'",
+        )
+        .bind(request_id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(key_id.to_string())
+        .bind(created_at)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let identity = TerminalRecoveryIdentity {
+            request_id,
+            tenant_id,
+            key_id,
+            created_at,
+            account_id: parse_uuid(row.try_get("account_id")?)?,
+            reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
+        };
+        // The archive-only schema check does not install the event drain gates.
+        self.verify_startup_capabilities(crate::db::capability::CapabilityRole::Maintenance)
+            .await?;
+        let publisher = self
+            .clone()
+            .with_deferred_request_events(self.deferred_request_events)?;
+        if !publisher.can_drain_archive_events() {
+            return Err(AppError::storage("reviewed_body_event_schema_unverified"));
+        }
+        publisher
+            .recover_exact_terminal(identity, true, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn recover_exact_terminal(
+        &self,
+        identity: TerminalRecoveryIdentity,
+        apply: bool,
+        events_only: bool,
+    ) -> Result<TerminalRecoveryReport, AppError> {
         let mut before = self.inspect_terminal_recovery(identity).await?;
         // Each commit may expose another ordered predecessor of projected.
         // On lock contention leave the writer lease and attempt count alone.
         while apply && matches!(before.state, "eligible" | "event_pending") {
+            if events_only && before.state != "event_pending" {
+                return Ok(before);
+            }
             match self.publish_exact_request_event(identity).await? {
                 ExactEventStep::Clear => break,
                 ExactEventStep::Published => {

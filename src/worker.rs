@@ -1769,6 +1769,7 @@ pub async fn connect_reviewed_session_archive(
     .await?;
     db.refresh_http_settings().await?;
     let archive = crate::archive::ArchiveStore::from_config(config).await?;
+    let db = db.with_terminal_stats_write_enabled(config.terminal_stats_write_enabled);
     Ok((db.with_archive(archive.clone()), archive))
 }
 
