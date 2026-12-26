@@ -15,6 +15,32 @@ type Workflow = {
 };
 const pinnedActionLine = /uses:\s+(?:\.\/[^\s#]+|[^\s@]+@[0-9a-fA-F]{40})(?:[ \t]+#[^\r\n]*)?[ \t]*$/;
 
+test('npm readers have no setup-node upload and only trusted packaging saves downloads', () => {
+  const { runs } = parse(read('.github/actions/restore-npm/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  assert.equal(runs.steps.length, 1);
+  const restore = runs.steps[0]!;
+  assert.match(restore.uses ?? '', /^actions\/cache\/restore@/);
+  assert.equal(restore.with?.path, '~/.npm/_cacache');
+  assert.ok(String(restore.with?.key).includes("hashFiles('package-lock.json', 'web/package-lock.json')"));
+  const writers: string[] = [];
+  for (const file of ['ci', 'docs', 'plugin-ui-projection']) {
+    const { jobs } = parse(read(`.github/workflows/${file}.yml`)) as Workflow;
+    for (const [job, { steps = [] }] of Object.entries(jobs ?? {})) {
+      for (const step of steps) {
+        if (step.uses?.startsWith('actions/setup-node@')) assert.equal(step.with?.cache, undefined, job);
+        if (!step.uses?.startsWith('actions/cache/save@') || step.with?.path !== restore.with?.path) continue;
+        writers.push(`${file}/${job}`);
+        assert.equal(step.with?.key, '${{ steps.npm-downloads.outputs.key }}');
+        assert.match(step.if ?? '', /github\.event_name == 'push' && github\.ref == 'refs\/heads\/master'/);
+        assert.ok(step.if?.includes("steps.npm-downloads.outputs.hit != 'true'"));
+        assert.equal(step['continue-on-error'], true);
+        assert.equal(step['timeout-minutes'], 2);
+      }
+    }
+  }
+  assert.deepEqual(writers, ['ci/packaging']);
+});
+
 test('ARC shares only locked registry data across compilers and publishes it once after fetch', () => {
   const { runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as { runs: { steps: WorkflowStep[] } };
   const [hosted, arc, registry, retry, fetch, save, writer, reader] = steps;
@@ -254,7 +280,8 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   const api = checkout('api-contract');
   assert.equal(api['sparse-checkout-cone-mode'], false);
   assert.deepEqual(String(api['sparse-checkout']).trim().split('\n'), [
-    '/package.json', '/package-lock.json', '/openapi/', '/src/', '/tests/ops/',
+    '/package.json', '/package-lock.json', '/web/package-lock.json', '/.github/actions/restore-npm/',
+    '/openapi/', '/src/', '/tests/ops/',
   ]);
   for (const name of ['repository-security', 'dependency-security', 'packaging']) {
     assert.equal(checkout(name)['sparse-checkout'], undefined, name);
