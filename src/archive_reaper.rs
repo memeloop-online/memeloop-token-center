@@ -24,6 +24,29 @@ pub const ARCHIVE_REAPER_INTERVAL: Duration = Duration::from_secs(10);
 pub const ARCHIVE_REAPER_OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub const ARCHIVE_REAPER_CLAIM_BATCH: usize = 4;
 
+// Only crash recovery needs prefix discovery. Normal publication and carrier
+// release use exact keys; SQL cleanup has its own independent drain loop.
+const MAX_DISCOVERY_DELAY: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy)]
+enum Discovery {
+    Source,
+    Carrier,
+}
+
+fn discovery_delay(previous: Duration, elapsed: Duration, cleared: u64) -> Duration {
+    // A costly walk should spend at least four times its duration asleep
+    // (up to the discovery cap), even if it found a little work.
+    let delay = if cleared == 0 {
+        previous.saturating_mul(2)
+    } else {
+        ARCHIVE_REAPER_INTERVAL
+    };
+    delay
+        .max(elapsed.saturating_mul(4))
+        .min(MAX_DISCOVERY_DELAY)
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ArchiveReaperPass {
     pub promoted: u64,
@@ -166,18 +189,18 @@ impl ArchiveReaper {
         })
     }
 
-    async fn retry_carrier_releases(&self) {
-        if let Err(error) = self
-            .archive
+    async fn retry_carrier_releases(&self) -> u64 {
+        self.archive
             .reap_released_carrier_objects(&self.database)
             .await
-        {
-            tracing::warn!(
-                stage = "carrier_cleanup",
-                error_category = error.diagnostic_category(),
-                "released carrier cleanup deferred"
-            );
-        }
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    stage = "carrier_cleanup",
+                    error_category = error.diagnostic_category(),
+                    "released carrier cleanup deferred"
+                );
+                0
+            })
     }
 
     pub async fn reap_once(&self) -> Result<ArchiveReaperPass, AppError> {
@@ -230,18 +253,18 @@ impl ArchiveReaper {
         Ok(pass)
     }
 
-    pub(crate) async fn replay_source_scan(&self) -> Result<(), AppError> {
+    pub(crate) async fn replay_source_scan(&self) -> Result<u64, AppError> {
         let archive = self.database.body_archive()?;
         let concurrency = self.database.auxiliary_pool_max_connections() as usize;
-        archive
+        let cleared = archive
             .source_recovery_scan()
-            .for_each_concurrent(concurrency.max(1), |entry| async move {
+            .map(|entry| async move {
                 let replay = async {
                     let key = entry?;
                     self.database.replay_source_receipt(&key).await
                 };
                 match tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, replay).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(cleared)) => return u64::from(cleared),
                     Ok(Err(error)) => tracing::warn!(
                         error_category = error.diagnostic_category(),
                         "request original retained for recovery"
@@ -250,22 +273,44 @@ impl ArchiveReaper {
                         "request original recovery attempt timed out; inbox retained"
                     ),
                 }
+                0
             })
+            .buffer_unordered(concurrency.max(1))
+            .fold(0_u64, |total, count| std::future::ready(total + count))
             .await;
-        Ok(())
+        Ok(cleared)
     }
 
     // Finish the listing before revisiting conflicts. Cleanup leases and the
     // periodic scan delay never sit between two pages of pending receipts.
-    async fn run_source_replay(&self) {
+    async fn run_discovery(&self, kind: Discovery) {
+        let mut delay = ARCHIVE_REAPER_INTERVAL;
+        let stage = match kind {
+            Discovery::Source => "source_recovery",
+            Discovery::Carrier => "carrier_cleanup",
+        };
         loop {
-            if let Err(error) = self.replay_source_scan().await {
-                tracing::warn!(
-                    error_category = error.diagnostic_category(),
-                    "request original recovery inbox deferred"
-                );
-            }
-            tokio::time::sleep(ARCHIVE_REAPER_INTERVAL).await;
+            let started = tokio::time::Instant::now();
+            let cleared = match kind {
+                Discovery::Carrier => self.retry_carrier_releases().await,
+                Discovery::Source => self.replay_source_scan().await.unwrap_or_else(|error| {
+                    tracing::warn!(
+                        error_category = error.diagnostic_category(),
+                        "request original recovery inbox deferred"
+                    );
+                    0
+                }),
+            };
+            let elapsed = started.elapsed();
+            delay = discovery_delay(delay, elapsed, cleared);
+            tracing::debug!(
+                stage,
+                cleared,
+                elapsed_ms = elapsed.as_millis() as u64,
+                delay_ms = delay.as_millis() as u64,
+                "archive discovery pass complete"
+            );
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -280,13 +325,8 @@ impl ArchiveReaper {
         tokio::select! {
             biased;
             _ = self.run_cleanup(shutdown) => {}
-            _ = self.run_source_replay() => {}
-            _ = async {
-                loop {
-                    self.retry_carrier_releases().await;
-                    tokio::time::sleep(ARCHIVE_REAPER_INTERVAL).await;
-                }
-            } => {}
+            _ = self.run_discovery(Discovery::Source) => {}
+            _ = self.run_discovery(Discovery::Carrier) => {}
         }
     }
 
@@ -455,3 +495,33 @@ const _: () = assert!(
             + (ARCHIVE_STAGING_CLEANUP_HEARTBEAT_MILLIS as u128)
             < ARCHIVE_STAGING_CLEANUP_LEASE_MILLIS as u128
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_discovery_backs_off_without_disabling_historical_recovery() {
+        let mut delay = ARCHIVE_REAPER_INTERVAL;
+        for seconds in [20, 40, 80, 160, 300, 300] {
+            delay = discovery_delay(delay, Duration::ZERO, 0);
+            assert_eq!(delay, Duration::from_secs(seconds));
+        }
+        assert_eq!(
+            discovery_delay(delay, Duration::ZERO, 1),
+            ARCHIVE_REAPER_INTERVAL
+        );
+    }
+
+    #[test]
+    fn slow_discovery_rests_even_when_it_cleared_work() {
+        let slow = Duration::from_secs(25);
+        let delay = discovery_delay(ARCHIVE_REAPER_INTERVAL, slow, 1);
+        assert_eq!(delay, Duration::from_secs(100));
+        assert_eq!(discovery_delay(delay, slow, 0), Duration::from_secs(200));
+        assert_eq!(
+            discovery_delay(delay, Duration::MAX, 1),
+            MAX_DISCOVERY_DELAY
+        );
+    }
+}
