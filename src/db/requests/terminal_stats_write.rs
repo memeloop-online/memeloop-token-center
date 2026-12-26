@@ -41,6 +41,12 @@ pub(super) enum TerminalWriteMode {
     HistoricalStats,
 }
 
+pub(super) enum ExactEventStep {
+    Clear,
+    Published,
+    Blocked,
+}
+
 // Bind positions are selected by the two in-process callers, never input SQL.
 pub(super) fn terminal_claim_eligibility(
     owner_parameter: usize,
@@ -381,22 +387,26 @@ impl Database {
 
     // Select only this request, never a backlog page or legacy start sweep.
     // The publisher takes the projection lock inside each publication transaction.
-    pub(super) async fn publish_exact_finished_event(
+    pub(super) async fn publish_exact_request_event(
         &self,
         identity: super::TerminalRecoveryIdentity,
-    ) -> Result<bool, AppError> {
+    ) -> Result<ExactEventStep, AppError> {
         if !self.can_drain_deferred_terminal_events() || self.legacy163_mode()? {
-            return Ok(false);
+            return Ok(ExactEventStep::Clear);
         }
-        let rows = sqlx::query(
+        // Use the writer's own gate, including an archive-only tail after
+        // finished committed. Older schemas have no archive envelope column.
+        let archives = self.can_drain_archive_events();
+        let locator_pending = pending_locator_event(archives);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT request_id AS id,request_created_at AS created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation
              FROM proxy_operational_terminals
              WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND request_created_at=$4
                AND account_id=$5 AND reservation_id=$6 AND (finished_event_pending=1
                  OR EXISTS (SELECT 1 FROM request_record_locators l
                    WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$4
-                     AND l.finished_event_envelope_json IS NOT NULL))"
-        )
+                     AND {locator_pending}))"
+        )))
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string())
         .bind(identity.key_id.to_string())
@@ -405,8 +415,17 @@ impl Database {
         .bind(identity.reservation_id.to_string())
         .fetch_all(&self.pool)
         .await?;
-        self.publish_request_event_rows(rows, self.can_drain_archive_events(), Some(identity))
-            .await
+        if rows.is_empty() {
+            return Ok(ExactEventStep::Clear);
+        }
+        if self
+            .publish_request_event_rows(rows, archives, Some(identity))
+            .await?
+        {
+            Ok(ExactEventStep::Published)
+        } else {
+            Ok(ExactEventStep::Blocked)
+        }
     }
 
     // True means a frozen request event (possibly an ordered predecessor)
@@ -593,9 +612,9 @@ impl Database {
                             Some((settled, TerminalEventAuthority::Settled))
                         }
                     }
-                    // A concurrent publisher won. Do not turn a stale exact
-                    // candidate into a standalone archive or started sweep.
-                    (None, None) if exact.is_some() => {
+                    // Only fall back to the standalone started sweep for
+                    // background candidates, never for a stale exact lookup.
+                    (None, None) if exact.is_some() && archive.is_none() => {
                         transaction.rollback().await?;
                         continue;
                     }

@@ -11,14 +11,71 @@ async fn pending(db: &Database, id: Uuid) -> (i64, i64) {
     .unwrap()
 }
 
+async fn archive_tail(db: &Database, id: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT archive_event_envelope_json FROM request_record_locators WHERE id=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn enqueue_archive_tail(db: &Database, key: &AuthenticatedKey, id: Uuid) {
+    use crate::db::history_immutable_outbox::{ArchiveEventTransition, EventDraft};
+    use crate::response_archive_spool::BufferedArchivePurpose;
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(id.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    }
+    for (kind, previous, transition) in [
+        ("archive_gap", "capturing", ArchiveEventTransition::Gap),
+        ("archive_bound", "gap", ArchiveEventTransition::Bound),
+    ] {
+        let prepared = EventDraft {
+            event_id: Uuid::nil().to_string(),
+            tenant_id: key.tenant_id.to_string(),
+            key_id: key.key_id.to_string(),
+            request_id: id.to_string(),
+            event_at: unix_millis(),
+            event_kind: kind.into(),
+            protocol: "openai".into(),
+            model: "archive-event-fixture".into(),
+            status_code: None,
+            duration_ms: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_micros: 0,
+            error_code: None,
+        }
+        .prepare(&mut tx)
+        .await
+        .unwrap();
+        db.publish_or_defer_archive_event_in_transaction(
+            &mut tx,
+            BufferedArchivePurpose::Request,
+            previous,
+            transition,
+            Some(prepared),
+            unix_millis(),
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
 async fn exact_finished(db: Database) {
     db.migrate().await.unwrap();
     let db = db
         .with_terminal_stats_write_enabled(true)
-        .with_deferred_request_events(crate::config::DeferredRequestEvents::Terminal)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
         .unwrap();
-    let (_, _, neighbor) = deferred_success(&db).await;
-    for historical in [false, true] {
+    for historical in [true, false] {
         let (key, reservation, id) = deferred_success(&db).await;
         let at: i64 = sqlx::query_scalar(
             "SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1",
@@ -52,6 +109,19 @@ async fn exact_finished(db: Database) {
                 1
             );
         }
+        enqueue_archive_tail(&db, &key, id).await;
+        if historical {
+            // Simulate interruption after the normal publisher committed
+            // finished. The next exact call must discover only the archive tail.
+            db.publish_pending_proxy_started_events().await.unwrap();
+            assert_eq!(pending(&db, id).await, (0, 1));
+        }
+        let tail = archive_tail(&db, id).await;
+        assert!(tail.is_some());
+        let (other_key, _, neighbor) = deferred_success(&db).await;
+        enqueue_archive_tail(&db, &other_key, neighbor).await;
+        let other_tail = archive_tail(&db, neighbor).await;
+        assert!(other_tail.is_some());
         let observed = db
             .recover_one_terminal_stats_write(identity, false)
             .await
@@ -76,18 +146,21 @@ async fn exact_finished(db: Database) {
             .await
             .is_err()
         );
-        let untouched = (1, i64::from(historical));
+        let untouched = (i64::from(!historical), i64::from(historical));
         assert_eq!(pending(&db, id).await, untouched);
+        assert_eq!(archive_tail(&db, id).await, tail);
         if matches!(db.backend, DatabaseBackend::PostgreSql) {
-            for lock in [
+            let mut locks = vec![
                 Some(
                     "SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 FOR UPDATE",
                 ),
-                Some(
-                    "SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 FOR UPDATE",
-                ),
+                Some("SELECT id FROM request_record_locators WHERE id=$1 FOR UPDATE"),
                 None,
-            ] {
+            ];
+            if !historical {
+                locks.push(Some("SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 FOR UPDATE"));
+            }
+            for lock in locks {
                 let mut gate = db.pool.begin().await.unwrap();
                 if let Some(statement) = lock {
                     sqlx::query(statement)
@@ -110,6 +183,7 @@ async fn exact_finished(db: Database) {
                 assert!(!skipped.applied);
                 gate.rollback().await.unwrap();
                 assert_eq!(pending(&db, id).await, untouched);
+                assert_eq!(archive_tail(&db, id).await, tail);
             }
         }
         let applied = db
@@ -124,16 +198,27 @@ async fn exact_finished(db: Database) {
             .unwrap();
         assert!(!replay.applied);
         assert_eq!(pending(&db, id).await, (0, untouched.1 + 1));
+        assert!(archive_tail(&db, id).await.is_none());
         assert_eq!(pending(&db, neighbor).await, (1, 0));
+        assert_eq!(archive_tail(&db, neighbor).await, other_tail);
         let events: Vec<String> = sqlx::query_scalar(
             "SELECT event_kind FROM request_events WHERE request_id=$1
-             AND event_kind IN ('started','finished','projected') ORDER BY event_at,event_id",
+             AND event_kind IN ('started','finished','archive_gap','archive_bound','projected') ORDER BY event_at,event_id",
         )
         .bind(id.to_string())
         .fetch_all(&db.pool)
         .await
         .unwrap();
-        assert_eq!(events, ["started", "finished", "projected"]);
+        assert_eq!(
+            events,
+            [
+                "started",
+                "finished",
+                "archive_gap",
+                "archive_bound",
+                "projected"
+            ]
+        );
         assert_counts_for_event(&db, id, reservation.id, 1, "finished").await;
         let totals: (i64, i64) = sqlx::query_as(
             "SELECT (SELECT requests FROM request_daily_aggregates WHERE key_id=$1),

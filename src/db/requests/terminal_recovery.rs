@@ -1,6 +1,6 @@
 use super::super::*;
 use super::terminal_stats_write::{
-    TERMINAL_CLAIM_TTL_MILLIS, TerminalWriteMode, terminal_claim_eligibility,
+    ExactEventStep, TERMINAL_CLAIM_TTL_MILLIS, TerminalWriteMode, terminal_claim_eligibility,
 };
 
 // An earlier unknown placeholder can be replaced while its settlement is
@@ -251,19 +251,33 @@ impl Database {
         ))
     }
 
+    async fn unclaimed_terminal_report(
+        &self,
+        identity: TerminalRecoveryIdentity,
+    ) -> Result<TerminalRecoveryReport, AppError> {
+        let mut current = self.inspect_terminal_recovery(identity).await?;
+        if current.state == "eligible" {
+            current.state = "not_claimed";
+        }
+        Ok(current)
+    }
+
     pub async fn recover_one_terminal_stats_write(
         &self,
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
         let mut before = self.inspect_terminal_recovery(identity).await?;
-        // Historical stats can already be durable while finished still fences
-        // the notification. Never replay the stats-only stage to unblock it.
-        while apply
-            && matches!(before.state, "eligible" | "event_pending")
-            && self.publish_exact_finished_event(identity).await?
-        {
-            before = self.inspect_terminal_recovery(identity).await?;
+        // Each commit may expose another ordered predecessor of projected.
+        // On lock contention leave the writer lease and attempt count alone.
+        while apply && matches!(before.state, "eligible" | "event_pending") {
+            match self.publish_exact_request_event(identity).await? {
+                ExactEventStep::Clear => break,
+                ExactEventStep::Published => {
+                    before = self.inspect_terminal_recovery(identity).await?
+                }
+                ExactEventStep::Blocked => return self.unclaimed_terminal_report(identity).await,
+            }
         }
         match self
             .recover_terminal_task(identity, apply, TerminalWriteMode::Exact(identity), before)
@@ -454,11 +468,10 @@ impl Database {
             claimed
         };
         if !claimed {
-            let mut current = self.inspect_terminal_recovery(identity).await?;
-            if current.state == "eligible" {
-                current.state = "not_claimed";
-            }
-            return Ok(RecoveryAttempt::Observed(current));
+            return self
+                .unclaimed_terminal_report(identity)
+                .await
+                .map(RecoveryAttempt::Observed);
         }
         // Recheck current authoritative source after claiming, before the
         // original writer performs any account update.
