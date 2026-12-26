@@ -453,7 +453,7 @@ struct LoadedPlugin {
     background_action_component:
         Option<background_actions::bindings::BackgroundActionsPluginPre<HostState>>,
     wire_shim_component: Option<wire_shim_component::WireShimPluginPre<HostState>>,
-    // Retained for component acceptance until signed activation is available.
+    // Read-only components run without host imports.
     upstream_read_component: Option<upstream_read::Prepared>,
     ui_modules: BTreeMap<String, Arc<[u8]>>,
     configuration_validator: Option<crate::schema::CompiledSchema>,
@@ -1073,6 +1073,15 @@ impl PluginRuntime {
                 )));
             }
             for provider in &manifest.contributions.providers {
+                // Connect accounts may only be registered by the verified snapshot.
+                if manifest
+                    .contributions
+                    .upstream_read
+                    .as_ref()
+                    .is_some_and(|r| r.connect.is_some())
+                {
+                    continue;
+                }
                 let mut provider = provider.clone();
                 provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
                 if providers

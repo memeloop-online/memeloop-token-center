@@ -6,8 +6,9 @@ on:
       - '.github/scripts/verified-actions-package.ts'
       - 'src/plugin.rs'
       - 'src/plugin/upstream_read.rs'
-      - 'src/cursor_native/**'
-      - 'src/upstream_quota/cursor.rs'
+      - 'src/connect_read/**'
+      - 'src/upstream_quota/period_usage.rs'
+      - 'schemas/plugin-manifest.schema.json'
       - 'src/provider/catalog.rs'
       - 'src/api/upstreams/models.rs'
       - 'wit/upstream-read/**'
@@ -32,7 +33,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: 937daf6cecf54f98b3509f17eaf1950d74951aba
+          ref: 9ea74e42958416aee13aae630453f283d15b412d
           path: .cursor-reader
           sparse-checkout: plugin-sources/cursor-read
           persist-credentials: false
@@ -72,9 +73,8 @@ jobs:
           MTC_CURSOR_READ_PACKAGE="$RUNNER_TEMP/cursor-quota" cargo test --locked --all-features --lib cursor_read_external_component_and_quota -- --ignored | tee "$RUNNER_TEMP/cursor-quota.log"
           grep -F 'cursor_read_external_component_and_quota ... ok' "$RUNNER_TEMP/cursor-quota.log"
           grep -F 'cursor_read_external_component_and_quota_windows ... ok' "$RUNNER_TEMP/cursor-quota.log"
-          cargo test --locked --all-features --lib upstream_quota::cursor::tests
-          cargo test --locked --all-features --lib cursor_default_catalog_requires_official_source_and_driver
-          cargo test --locked --all-features --lib cursor_login_cannot_inject_or_replace_a_catalog_binding | tee "$RUNNER_TEMP/cursor-oauth.log"
+          cargo test --locked --all-features --lib upstream_quota::period_usage::tests
+          MTC_CURSOR_READ_PACKAGE="$RUNNER_TEMP/cursor-quota" cargo test --locked --all-features --lib cursor_login_cannot_inject_or_replace_a_catalog_binding -- --ignored | tee "$RUNNER_TEMP/cursor-oauth.log"
           grep -F 'cursor_login_cannot_inject_or_replace_a_catalog_binding ... ok' "$RUNNER_TEMP/cursor-oauth.log"
-          cargo test --locked --all-features --lib cursor_native::models::tests
+          cargo test --locked --all-features --lib connect_read::
           cargo test --locked --all-features --lib native_cursor_never_uses_openai_http_fallback

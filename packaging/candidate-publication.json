@@ -25,7 +25,7 @@
     "src/api/upstreams/oauth.rs",
     "src/archive/mod.rs",
     "src/archive/terminal_receipts.rs",
-    "src/cursor_native/mod.rs",
+    "src/connect_read/mod.rs",
     "src/db/history_source_snapshot.rs",
     "src/db/migrations/mod.rs",
     "src/db/migrations/observation_prefix/tests.rs",

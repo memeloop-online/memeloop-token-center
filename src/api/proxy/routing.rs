@@ -734,11 +734,11 @@ pub(super) async fn send_proxy_route(
     recovery: &mut policy::PreExecutionRecovery,
     within_attempt_budget: bool,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
-    // Catalog/quota support does not implement Cursor's AgentService Run
-    // conversation protocol. Never send its OAuth token and an OpenAI payload
-    // through the generic HTTP fallback. This is a local, undispatched skip,
-    // not supplier failure or evidence that a retry would consume tokens.
-    if route.route.driver == crate::cursor_native::DRIVER {
+    // Read-only registrations do not authorize inference. Preserve this
+    // boundary even for pre-plugin routes while their provider is disabled.
+    if route.route.driver == crate::oauth::LEGACY_READ_DRIVER
+        || state.providers.has_connect_reader(&route.route.driver)
+    {
         return Err(ProxySendError::CandidateUnavailable);
     }
     let mut attempt = outbound_attempt;

@@ -32,7 +32,7 @@ pub(in crate::api) async fn create_upstream(
     let state = state.pin_application_plugins().await?;
     require_service_tenant(&service, &body.tenant_external_id)?;
     let driver = canonicalize_provider_driver(&body.driver).to_owned();
-    if driver == crate::cursor_native::DRIVER
+    if state.providers.has_connect_reader(&driver)
         && body
             .config
             .get(crate::plugin::upstream_read::CONFIG_KEY)
@@ -803,7 +803,9 @@ pub(in crate::api) async fn update_upstream(
         | crate::oauth::codex_device::PROVIDER_DRIVER => {
             Some(crate::plugin::provider_forward::CONFIG_KEY)
         }
-        crate::cursor_native::DRIVER => Some(crate::plugin::upstream_read::CONFIG_KEY),
+        driver if state.providers.has_connect_reader(driver) => {
+            Some(crate::plugin::upstream_read::CONFIG_KEY)
+        }
         _ => None,
     };
     if let Some(key) = managed_binding
@@ -832,8 +834,8 @@ pub(in crate::api) async fn update_upstream(
     let signed_forwarding = managed_binding == Some(crate::plugin::provider_forward::CONFIG_KEY);
     if signed_forwarding {
         state.providers.bound_forward_plan(&driver, &config)?;
-    } else if driver == crate::cursor_native::DRIVER {
-        state.providers.bound_model_catalog(&driver, &config)?;
+    } else if managed_binding == Some(crate::plugin::upstream_read::CONFIG_KEY) {
+        state.providers.connect_reader(&driver, &config)?;
     }
     validate_upstream_destination(&driver, &config, &service, &state).await?;
     let should_sync_models = !signed_forwarding

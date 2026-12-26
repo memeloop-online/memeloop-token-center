@@ -893,20 +893,30 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Cursor's transport and public field projection stay in the host. Never
-    // enter the compatibility catalog for a native account.
-    if account.driver == crate::cursor_native::DRIVER {
-        let binding = state
+    // Never send a read-only account to the generic compatibility endpoint.
+    if state.providers.has_connect_reader(&account.driver)
+        || account.driver == crate::oauth::LEGACY_READ_DRIVER
+    {
+        let (package, rpc) = state
             .providers
-            .cursor_catalog_reader(&account.config)
+            .connect_reader(&account.driver, &account.config)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
-        let body = crate::cursor_native::unary(
+        let body = crate::connect_read::unary(
             state,
             credential,
-            crate::cursor_native::Method::UsableModels,
+            account,
+            crate::connect_read::Method::UsableModels,
         )
         .await?;
-        return cursor_catalog(&state.plugins, binding, &body, blocking).await;
+        return connect_catalog(
+            &state.plugins,
+            package,
+            &account.driver,
+            rpc,
+            &body,
+            blocking,
+        )
+        .await;
     }
     if account.driver == crate::oauth::claude::PROVIDER_DRIVER {
         return discover_claude_models(state, account, credential).await;
@@ -1595,46 +1605,45 @@ async fn run_catalog_operation<T: Send + 'static>(
     }
 }
 
-async fn cursor_catalog(
+async fn connect_catalog(
     plugins: &crate::plugin::PluginRuntime,
-    binding: Option<&str>,
+    package: &str,
+    driver: &str,
+    rpc: &crate::plugin::upstream_read::ConnectRead,
     body: &[u8],
     blocking: Option<&crate::worker::BlockingTasks>,
 ) -> Result<(&'static str, Vec<DiscoveredUpstreamModel>), &'static str> {
-    let ids = crate::cursor_native::models::project_public_ids(body)?;
-    if let Some(package) = binding {
-        let plugins = plugins.clone();
-        let package = package.to_owned();
-        let models = run_catalog_operation(blocking, move || {
-            let order =
-                plugins.decode_model_catalog(&package, crate::cursor_native::DRIVER, &ids)?;
-            collect_cursor_public_catalog(ids, order)
-        })
-        .await??;
-        return Ok(("component", models));
-    }
-    let models = ids
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(cursor_public_model)
-        .collect();
-    Ok(("cursor_native", models))
+    let ids = crate::connect_read::models::project_public_ids(
+        body,
+        rpc.fields.models,
+        rpc.fields.model_id,
+    )?;
+    let plugins = plugins.clone();
+    let package = package.to_owned();
+    let driver = driver.to_owned();
+    let protocol = rpc.protocol.clone();
+    let models = run_catalog_operation(blocking, move || {
+        let order = plugins.decode_model_catalog(&package, &driver, &ids)?;
+        collect_public_catalog(ids, order, &protocol)
+    })
+    .await??;
+    Ok(("component", models))
 }
 
-fn cursor_public_model(model_id: String) -> DiscoveredUpstreamModel {
+fn public_catalog_model(model_id: String, protocol: &str) -> DiscoveredUpstreamModel {
     DiscoveredUpstreamModel {
         model_id,
-        protocol: "cursor_agent".into(),
+        protocol: protocol.into(),
         context_window: None,
         reservation_token_bound: None,
         reservation_bound_source: None,
     }
 }
 
-fn collect_cursor_public_catalog(
+fn collect_public_catalog(
     ids: Vec<String>,
     order: Vec<u32>,
+    protocol: &str,
 ) -> Result<Vec<DiscoveredUpstreamModel>, &'static str> {
     let mut remaining: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut models = Vec::with_capacity(order.len());
@@ -1647,7 +1656,7 @@ fn collect_cursor_public_catalog(
         {
             return Err("invalid_response");
         }
-        models.push(cursor_public_model(id.clone()));
+        models.push(public_catalog_model(id.clone(), protocol));
     }
     if !remaining.is_empty() {
         return Err("invalid_response");
@@ -1825,7 +1834,7 @@ mod tests {
             let original = std::fs::read(&path).unwrap();
             let mut manifest: Value = serde_json::from_slice(&original).unwrap();
             manifest["contributions"]["upstream_read"]["operations"] =
-                json!(["model_catalog", "cursor_quota"]);
+                json!(["model_catalog", "period_usage"]);
             std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
             assert!(crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).is_err());
             std::fs::write(&path, original).unwrap();
@@ -1841,14 +1850,14 @@ mod tests {
         )
         .unwrap();
         let plugins = crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
-        let driver = crate::cursor_native::DRIVER;
-        let mut config = json!({"model_catalog_binding":{"package_id":"mtc-cursor-read","package_digest":digest}});
-        let unbound = json!({});
-        assert_eq!(
-            state.providers.cursor_catalog_reader(&unbound).unwrap(),
-            None
-        );
-        assert!(state.providers.cursor_quota_reader(&config).is_err());
+        let driver = "cursor";
+        let unbound = json!({"base_url":"https://api2.cursor.sh","network_scope":"public","reservation_token_bounds":{}});
+        let mut config = unbound.clone();
+        config["model_catalog_binding"] =
+            json!({"package_id":"mtc-cursor-read","package_digest":digest});
+        assert!(!state.providers.is_public(driver));
+        assert!(plugins.provider_types().is_empty());
+        assert!(state.providers.connect_reader(driver, &unbound).is_err());
         assert!(
             state
                 .providers
@@ -1890,12 +1899,12 @@ mod tests {
         let providers = &pinned.providers;
         let plugins = &pinned.plugins;
         assert!(providers.bound_model_catalog("other", &config).is_err());
-        let pin = providers.cursor_catalog_reader(&config).unwrap();
-        assert_eq!(pin, Some("mtc-cursor-read"));
-        assert_eq!(providers.cursor_catalog_reader(&unbound).unwrap(), pin);
-        assert_eq!(providers.cursor_quota_reader(&unbound).unwrap(), None);
-        let quota = providers.cursor_quota_reader(&config).unwrap();
-        assert_eq!(quota, if with_quota { pin } else { None });
+        let pin = providers
+            .bound_model_catalog(driver, &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin, "mtc-cursor-read");
+        assert_eq!(providers.is_public(driver), with_quota);
         let fields = crate::plugin::upstream_read::Evidence {
             period_end: None,
             plan_end: Some(1_800_000_123_456),
@@ -1905,32 +1914,49 @@ mod tests {
             auto_percent: Some(0.0),
             api_percent: None,
         };
-        if let Some(package) = quota {
-            let usage = plugins.decode_cursor_quota(package, &fields).unwrap();
-            assert_eq!(usage.reset_at, Some(1_800_000_123_456));
-            assert_eq!(usage.included, Some(25.0));
-            assert_eq!((usage.auto, usage.api), (Some(0.0), None));
-        } else {
-            assert!(plugins.decode_cursor_quota(pin.unwrap(), &fields).is_err());
+        if !with_quota {
+            assert!(providers.connect_reader(driver, &config).is_err());
+            assert!(plugins.decode_period_usage(pin, driver, &fields).is_err());
+            assert_eq!(
+                plugins.decode_model_catalog(pin, driver, &["z".into(), "a".into()]),
+                Ok(vec![1, 0])
+            );
+            return;
         }
+        let (package, rpc) = providers.connect_reader(driver, &config).unwrap();
+        assert_eq!(package, pin);
+        assert_eq!(providers.connect_reader(driver, &unbound).unwrap().0, pin);
+        assert!(
+            providers
+                .connect_reader(driver, &json!({"base_url":"https://other.invalid"}))
+                .is_err()
+        );
+        let provider = providers.get(driver).unwrap();
+        crate::schema::validate_instance(&provider.config_schema, &unbound).unwrap();
+        crate::schema::validate_instance(&provider.config_schema, &config).unwrap();
+        let usage = plugins
+            .decode_period_usage(package, driver, &fields)
+            .unwrap();
+        assert_eq!(usage.reset_at, Some(1_800_000_123_456));
+        assert_eq!(usage.included, Some(25.0));
+        assert_eq!((usage.auto, usage.api), (Some(0.0), None));
         let body = [
             10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
         ];
-        let ids = crate::cursor_native::models::project_public_ids(&body).unwrap();
-        let (source, models) = cursor_catalog(plugins, pin, &body, None).await.unwrap();
+        let ids = crate::connect_read::models::project_public_ids(
+            &body,
+            rpc.fields.models,
+            rpc.fields.model_id,
+        )
+        .unwrap();
+        let (source, models) = connect_catalog(plugins, package, driver, rpc, &body, None)
+            .await
+            .unwrap();
         assert_eq!(source, "component");
-        let (source, native) = cursor_catalog(plugins, None, &body, None).await.unwrap();
-        assert_eq!(source, "cursor_native");
-        assert!(
-            models
-                .iter()
-                .map(|m| &m.model_id)
-                .eq(native.iter().map(|m| &m.model_id))
-        );
+        assert!(models.iter().all(|model| model.protocol == "cursor_agent"));
         config["model_catalog_binding"]["package_digest"] =
             json!(format!("sha256:{}", "b".repeat(64)));
-        assert!(providers.cursor_catalog_reader(&config).is_err());
-        assert!(providers.cursor_quota_reader(&config).is_err());
+        assert!(providers.connect_reader(driver, &config).is_err());
         assert_eq!(
             models
                 .iter()
@@ -1939,7 +1965,7 @@ mod tests {
             ["a", "z"]
         );
         for invalid in [vec![0], vec![0, 1], vec![1, 0, 2], vec![99]] {
-            assert!(collect_cursor_public_catalog(ids.clone(), invalid).is_err());
+            assert!(collect_public_catalog(ids.clone(), invalid, &rpc.protocol).is_err());
         }
     }
 

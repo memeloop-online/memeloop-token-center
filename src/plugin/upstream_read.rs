@@ -24,17 +24,17 @@ mod bindings {
 
 mod quota {
     wasmtime::component::bindgen!({
-        world: "cursor-quota-plugin",
+        world: "period-usage-plugin",
         path: "wit/upstream-read",
     });
 }
 
-pub(crate) use quota::exports::memeloop::upstream_read::cursor_quota::{Evidence, Usage};
+pub(crate) use quota::exports::memeloop::upstream_read::period_usage::{Evidence, Usage};
 
 #[derive(Clone)]
 pub(super) struct Prepared {
     catalog: bindings::UpstreamReadPluginPre<StoreLimits>,
-    cursor_quota: Option<quota::CursorQuotaPluginPre<StoreLimits>>,
+    period_usage: Option<quota::PeriodUsagePluginPre<StoreLimits>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -42,19 +42,48 @@ pub(super) struct Prepared {
 pub struct UpstreamReadContribution {
     pub drivers: Vec<String>,
     pub operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectRead>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectRead {
+    pub protocol: String,
+    pub catalog_path: String,
+    pub usage_path: String,
+    pub plan_path: String,
+    pub headers: BTreeMap<String, String>,
+    pub fields: ReadFields,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFields {
+    pub models: u32,
+    pub model_id: u32,
+    pub plan: u32,
+    pub plan_name: u32,
+    pub plan_end: u32,
+    pub period_end: u32,
+    pub usage: u32,
+    pub included_spend: u32,
+    pub included_limit: u32,
+    pub total_percent: u32,
+    pub auto_percent: u32,
+    pub api_percent: u32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     ModelCatalog,
-    CursorQuota,
+    PeriodUsage,
 }
 
 impl UpstreamReadContribution {
-    pub(crate) fn cursor_quota(&self) -> bool {
-        self.drivers == [crate::cursor_native::DRIVER]
-            && self.operations == [Operation::ModelCatalog, Operation::CursorQuota]
+    pub(crate) fn period_usage(&self) -> bool {
+        self.operations == [Operation::ModelCatalog, Operation::PeriodUsage]
     }
 }
 
@@ -96,11 +125,60 @@ pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
             .iter()
             .any(|driver| !safe_plugin_token(driver, MAX_PLUGIN_ID_BYTES))
         || contribution.drivers.iter().collect::<BTreeSet<_>>().len() != contribution.drivers.len()
-        || !(contribution.operations == [Operation::ModelCatalog] || contribution.cursor_quota())
+        || !(contribution.operations == [Operation::ModelCatalog] || contribution.period_usage())
+        || contribution.connect.is_some() != contribution.period_usage()
     {
         return Err(AppError::BadRequest(
             "invalid upstream read contribution".into(),
         ));
+    }
+    if let Some(rpc) = &contribution.connect {
+        let invalid = || AppError::BadRequest("invalid Connect read provider".into());
+        let [provider] = contributions.providers.as_slice() else {
+            return Err(invalid());
+        };
+        let origin = provider
+            .config_schema
+            .pointer("/properties/base_url/const")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let endpoint = reqwest::Url::parse(origin).map_err(|_| invalid())?;
+        if contribution.drivers != [provider.id.as_str()]
+            || provider.component_adapter.is_some()
+            || provider.generation_adapter.is_some()
+            || provider.oauth_adapter.as_ref().is_none_or(|oauth| {
+                !oauth.refresh_url.starts_with(&format!("{origin}/"))
+                    || !oauth.poll_url.starts_with(&format!("{origin}/"))
+            })
+            || endpoint.scheme() != "https"
+            || endpoint.origin().ascii_serialization() != origin
+            || rpc.protocol.is_empty()
+            || !rpc
+                .protocol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || [&rpc.catalog_path, &rpc.usage_path, &rpc.plan_path]
+                .iter()
+                .any(|path| {
+                    let parts: Vec<_> = path.split('/').collect();
+                    parts.len() != 3
+                        || !parts[0].is_empty()
+                        || parts[1..].iter().any(|part| {
+                            part.is_empty()
+                                || part.starts_with('.')
+                                || !part
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                        })
+                })
+            || rpc
+                .headers
+                .keys()
+                .any(|key| !key.starts_with("x-") || key == "x-request-id")
+            || validate_provider_headers(&rpc.headers, true).is_err()
+        {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
@@ -122,14 +200,14 @@ pub(super) fn prepare(
     let pre = Linker::<StoreLimits>::new(engine)
         .instantiate_pre(component)
         .map_err(invalid)?;
-    let cursor_quota = read
-        .cursor_quota()
-        .then(|| quota::CursorQuotaPluginPre::new(pre.clone()))
+    let period_usage = read
+        .period_usage()
+        .then(|| quota::PeriodUsagePluginPre::new(pre.clone()))
         .transpose()
         .map_err(invalid)?;
     Ok(Some(Prepared {
         catalog: bindings::UpstreamReadPluginPre::new(pre).map_err(invalid)?,
-        cursor_quota,
+        period_usage,
     }))
 }
 
@@ -179,22 +257,23 @@ impl PluginRuntime {
         Ok((pre, store))
     }
 
-    pub(crate) fn decode_cursor_quota(
+    pub(crate) fn decode_period_usage(
         &self,
         package: &str,
+        driver: &str,
         fields: &Evidence,
     ) -> Result<Usage, &'static str> {
         let (pre, mut store) = self
-            .read_component(package, crate::cursor_native::DRIVER)
+            .read_component(package, driver)
             .map_err(|_| "quota_plugin_unavailable")?;
         let bindings = pre
-            .cursor_quota
+            .period_usage
             .as_ref()
             .ok_or("quota_plugin_unavailable")?
             .instantiate(&mut store)
             .map_err(|_| "quota_plugin_unavailable")?;
         bindings
-            .memeloop_upstream_read_cursor_quota()
+            .memeloop_upstream_read_period_usage()
             .call_decode_period(&mut store, *fields)
             .map_err(|_| "quota_plugin_unavailable")
     }

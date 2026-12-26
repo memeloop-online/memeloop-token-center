@@ -453,31 +453,8 @@ pub(crate) struct ResponsesAdaptations {
 #[derive(Clone)]
 struct SignedCatalog {
     package_digest: String,
-    source: String,
-    cursor_quota: bool,
+    connect: Option<crate::plugin::upstream_read::ConnectRead>,
     drivers: Vec<String>,
-}
-
-#[cfg(test)]
-#[test]
-fn cursor_default_catalog_requires_official_source_and_driver() {
-    let mut providers = ProviderCatalog::builtins();
-    let config = json!({});
-    for (source, driver) in [
-        ("ghcr.io/example/mtc-cursor-read", "cursor"),
-        ("ghcr.io/memeloop-online/mtc-cursor-read", "other"),
-    ] {
-        Arc::make_mut(&mut providers.signed_catalogs).insert(
-            "mtc-cursor-read".into(),
-            SignedCatalog {
-                package_digest: format!("sha256:{}", "a".repeat(64)),
-                source: source.into(),
-                cursor_quota: false,
-                drivers: vec![driver.into()],
-            },
-        );
-        assert_eq!(providers.cursor_catalog_reader(&config).unwrap(), None);
-    }
 }
 
 #[derive(Clone)]
@@ -1018,29 +995,6 @@ impl ProviderCatalog {
             "readOnly": true
         });
         types.push(copilot);
-        types.push(builtin_interactive_oauth_provider(
-            "cursor",
-            "Cursor",
-            vec!["openai"],
-            "https://api2.cursor.sh",
-            InteractiveOAuthDefinition {
-                flow_kind: OAuthFlowKind::CursorPkce,
-                login_url: crate::oauth::DEFAULT_CURSOR_LOGIN_URL,
-                poll_url: crate::oauth::DEFAULT_CURSOR_POLL_URL,
-                refresh_url: crate::oauth::DEFAULT_CURSOR_REFRESH_URL,
-            },
-        ));
-        let cursor = types.last_mut().expect("Cursor provider was just inserted");
-        // Native source imports persist this empty compatibility field.
-        cursor.config_schema["properties"]["reservation_token_bounds"] =
-            json!({"type":"object","const":{},"readOnly":true});
-        let mut catalog_binding = forwarding_binding.clone();
-        catalog_binding["title"] = json!("Signed Cursor read package");
-        catalog_binding["description"] = json!(
-            "Pins the model catalog and, when declared, numeric personal quota decoding to this package digest."
-        );
-        cursor.config_schema["properties"][crate::plugin::upstream_read::CONFIG_KEY] =
-            catalog_binding;
         let mut kimi = builtin_managed_oauth_provider(
             crate::oauth::managed::kimi::PROVIDER_DRIVER,
             "Kimi Code OAuth",
@@ -1352,12 +1306,18 @@ impl ProviderCatalog {
                 Arc::make_mut(&mut self.catalog_refresh_drivers).insert(refresh.provider_id);
             }
             if let Some(read) = manifest.contributions.upstream_read {
+                if read.connect.is_some() {
+                    let mut providers = manifest.contributions.providers;
+                    for provider in &mut providers {
+                        provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
+                    }
+                    self.extend(providers)?;
+                }
                 Arc::make_mut(&mut self.signed_catalogs).insert(
                     manifest.id.clone(),
                     SignedCatalog {
                         package_digest: provenance.digest.clone(),
-                        source: provenance.source.clone(),
-                        cursor_quota: read.cursor_quota(),
+                        connect: read.connect,
                         drivers: read.drivers,
                     },
                 );
@@ -1423,41 +1383,37 @@ impl ProviderCatalog {
         &self.catalog_refresh_drivers
     }
 
-    /// Only an active, verified official reader can take over public IDs on
-    /// accounts without a pin. An explicit binding always takes precedence,
-    /// including when it no longer resolves.
-    pub(crate) fn cursor_catalog_reader<'a>(
-        &self,
-        config: &'a Value,
-    ) -> Result<Option<&'a str>, AppError> {
-        const OFFICIAL: &str = "mtc-cursor-read";
-        let driver = crate::cursor_native::DRIVER;
-        if let Some(pin) = self.bound_model_catalog(driver, config)? {
-            return Ok(Some(pin));
-        }
-        Ok(self
-            .signed_catalogs
-            .get(OFFICIAL)
-            .filter(|read| {
-                read.source == "ghcr.io/memeloop-online/mtc-cursor-read"
-                    && read.drivers.iter().any(|value| value == driver)
-            })
-            .map(|_| OFFICIAL))
+    pub(crate) fn has_connect_reader(&self, driver: &str) -> bool {
+        self.signed_catalogs
+            .values()
+            .any(|entry| entry.connect.is_some() && entry.drivers.iter().any(|id| id == driver))
     }
 
-    /// Personal quota evidence requires explicit per-account authorization.
-    /// The original catalog-only package never receives these values.
-    pub(crate) fn cursor_quota_reader<'a>(
+    /// Registration is unique by provider ID. A stored pin may narrow the
+    /// active owner but must never redirect a credential to another package.
+    pub(crate) fn connect_reader(
         &self,
-        config: &'a Value,
-    ) -> Result<Option<&'a str>, AppError> {
-        Ok(self
-            .bound_model_catalog(crate::cursor_native::DRIVER, config)?
-            .filter(|package| {
-                self.signed_catalogs
-                    .get(*package)
-                    .is_some_and(|read| read.cursor_quota)
-            }))
+        driver: &str,
+        config: &Value,
+    ) -> Result<(&str, &crate::plugin::upstream_read::ConnectRead), AppError> {
+        let pin = self.bound_model_catalog(driver, config)?;
+        let provider = self.get(driver).ok_or(AppError::Forbidden)?;
+        let origin = provider
+            .config_schema
+            .pointer("/properties/base_url/const")
+            .and_then(Value::as_str)
+            .ok_or(AppError::Forbidden)?;
+        if config.get("base_url").and_then(Value::as_str) != Some(origin) {
+            return Err(AppError::Forbidden);
+        }
+        self.signed_catalogs
+            .iter()
+            .find_map(|(package, entry)| {
+                let rpc = entry.connect.as_ref()?;
+                (entry.drivers.iter().any(|id| id == driver) && pin.is_none_or(|id| id == package))
+                    .then_some((package.as_str(), rpc))
+            })
+            .ok_or(AppError::Forbidden)
     }
 
     pub(crate) fn bound_model_catalog<'a>(

@@ -10,7 +10,7 @@ world upstream-read-plugin {
     export catalog;
 }
 
-interface cursor-quota {
+interface period-usage {
     // Only allowlisted numeric DashboardService fields. Absence is not zero.
     record evidence {
         period-end: option<u64>,
@@ -32,11 +32,11 @@ interface cursor-quota {
     decode-period: func(fields: evidence) -> usage;
 }
 
-world cursor-quota-plugin {
-    export cursor-quota;
+world period-usage-plugin {
+    export period-usage;
 }
 
-world cursor-read-plugin {
+world account-read-plugin {
     include upstream-read-plugin;
-    include cursor-quota-plugin;
+    include period-usage-plugin;
 }
