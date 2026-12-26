@@ -12,14 +12,9 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
-    await page.addInitScript(() => {
-      localStorage.setItem('mtc-locale', 'en');
-      let copied = '';
-      Object.defineProperty(navigator, 'clipboard', { value: {
-        writeText: async (value: string) => { copied = value; },
-        readText: async () => copied,
-      } });
-    });
+    const origin = `http://127.0.0.1:${address.port}`;
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     const scopes = ['service_tokens:read', 'service_tokens:write', 'tenants:read'];
     await page.route('**/operator/auth/session', route => route.fulfill({ json: { ...operatorFixtureSession, scopes } }));
     const path = '/internal/v1/service-tokens';
@@ -54,7 +49,7 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
       });
       return route.abort();
     });
-    await page.goto(`http://127.0.0.1:${address.port}/service-credentials`);
+    await page.goto(`${origin}/service-credentials`);
     const form = page.locator('form.service-credential-create');
     const row = page.locator('.managed-resource').filter({ hasText: 'First fixture' });
     const issue = async (name: string) => {
@@ -84,7 +79,7 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
     const copy = async () => {
       // The success message is identical across rotations; verify each generation directly.
       const expected = token();
-      assert.ok(await page.evaluate(async value => await navigator.clipboard.readText() !== value, expected));
+      await page.evaluate(() => navigator.clipboard.writeText('before-copy'));
       const [response] = await Promise.all([
         page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === `${path}/fixture-1/copy`),
         row.getByRole('button', { name: 'Copy credential', exact: true }).click(),
