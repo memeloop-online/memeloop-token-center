@@ -93,7 +93,9 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
     await history.click();
     const cycles = page.locator('.upstream-quota-window');
     await cycles.first().getByText('Used: 0%', { exact: true }).waitFor();
-    assert.equal(await cycles.count(), 2);
+    assert.equal(await cycles.count(), 3);
+    await page.getByText(/include only records processed so far/).waitFor();
+    await cycles.nth(1).getByText('No costs reported yet. This does not mean zero cost.').waitFor();
     assert.match(await cycles.first().innerText(), /Weekly usage at the same observation: .*75%/);
     assert.match(await cycles.last().innerText(), /Used: Unknown/);
     assert.equal(await page.getByText('alpha · 0 USD · Requests: 0', { exact: true }).count(), 2);

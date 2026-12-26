@@ -336,7 +336,10 @@ async fn quota_history_requires_both_read_scopes_and_matching_tenant() {
     );
     let (status, result) = request(&state, "POST", path, &caller.token, body("default")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(result, json!({"cost_basis":"mtc_recorded","results":[]}));
+    assert_eq!(
+        result,
+        json!({"cost_basis":"mtc_recorded","cost_coverage":"recorded_usage","results":[]})
+    );
 }
 
 #[tokio::test]

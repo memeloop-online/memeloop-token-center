@@ -17141,7 +17141,7 @@
         ],
         "operationId": "getUpstreamQuotaHistory",
         "summary": "Read completed upstream quota windows",
-        "description": "Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from that same sample. MTC recorded costs use daily usage aggregates and partial-day facts by creation time in [reset-period,reset), not supplier invoices. Empty costs indicate no matching facts. Overlapping windows are not additive.",
+        "description": "Filter supplier reset timestamps by [from,to) in epoch milliseconds. Only accepted Worker observations with absolute resets and known durations are retained. Weekly windows come from that same sample. MTC recorded costs use daily usage aggregates and partial-day facts by creation time in [reset-period,reset), not supplier invoices. Overlapping windows are not additive.",
         "security": [
           {
             "serviceBearer": []
@@ -17207,11 +17207,16 @@
                   "type": "object",
                   "required": [
                     "cost_basis",
+                    "cost_coverage",
                     "results"
                   ],
                   "properties": {
                     "cost_basis": {
                       "const": "mtc_recorded"
+                    },
+                    "cost_coverage": {
+                      "const": "recorded_usage",
+                      "description": "Counts and amounts include only usage records processed by the Worker. Even closed cycles can be incomplete. Empty costs mean no matching usage records, not zero usage or zero cost."
                     },
                     "results": {
                       "type": "array",

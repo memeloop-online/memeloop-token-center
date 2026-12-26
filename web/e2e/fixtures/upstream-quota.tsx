@@ -61,8 +61,9 @@ window.fetch = async (_input, init) => {
         { model: 'alpha', currency: 'EUR', cost_micros: 1, requests: 2 },
       ],
     };
-    return Response.json({ cost_basis: 'mtc_recorded', results: body.to <= cycle.reset_at ? [] : [
+    return Response.json({ cost_basis: 'mtc_recorded', cost_coverage: 'recorded_usage', results: body.to <= cycle.reset_at ? [] : [
       { ...cycle, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 1 },
+      { ...cycle, reset_at: cycle.reset_at - 18000000, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 0.5, costs: [] },
       { ...cycle, window_id: 'code:secondary_window', period_seconds: 604800, remaining_fraction: null, weekly: [] },
     ] });
   }

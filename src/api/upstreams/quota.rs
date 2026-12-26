@@ -64,7 +64,7 @@ pub(in crate::api) async fn upstream_quota_history(
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({
-            "cost_basis":"mtc_recorded","results":results
+            "cost_basis":"mtc_recorded","cost_coverage":"recorded_usage","results":results
         })),
     ))
 }
