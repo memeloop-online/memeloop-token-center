@@ -22,7 +22,7 @@ struct CancelledRequest {
     database: Database,
     pending: std::sync::Arc<crate::proxy_lifecycle::pending_terminal::Journal>,
     context: proxy_diagnostics::Context,
-    tenant_id: Uuid,
+    body_backup: bool,
     reservation: UsageReservation,
     permit: crate::proxy_lifecycle::ProxyLifecycleActivity,
     identity: crate::db::ProxyRequestOwner,
@@ -122,12 +122,11 @@ impl CancellationGuard {
             lease_started,
             self.lost.clone(),
         );
-        let tenant_id = identity.tenant_id;
         self.owner = Some(Box::new(CancelledRequest {
             database,
             pending,
             context,
-            tenant_id,
+            body_backup: crate::request_body_backup_allowed(),
             reservation,
             permit,
             identity,
@@ -169,7 +168,7 @@ impl CancellationGuard {
         }
         // Each candidate's in-flight claim starts without delivery evidence.
         // Cancellation during its send must retain financial uncertainty.
-        owner.pending.register_claim(claim);
+        owner.pending.register_claim(claim, owner.body_backup);
         Ok(resized)
     }
 
@@ -290,7 +289,7 @@ impl Drop for CancellationGuard {
                         }
                     };
                     if let Some((claim, not_delivered)) = registered {
-                        owner.pending.register_claim(claim);
+                        owner.pending.register_claim(claim, owner.body_backup);
                         owner
                             .pending
                             .record_transport_non_delivery(request_id, not_delivered);
@@ -308,7 +307,7 @@ impl Drop for CancellationGuard {
                     .database
                     .finish_unobserved_proxy_request(
                         request_id,
-                        owner.tenant_id,
+                        owner.identity.tenant_id,
                         &owner.reservation,
                         duration_ms,
                         terminal,
@@ -366,14 +365,16 @@ mod tests {
             let counter = Arc::new(ProxyLifecycleCounter::default());
             let mut guard = CancellationGuard::default();
             let (created, assignment) = f.assign_component().await;
-            guard.arm(
-                f.database.clone(),
-                journal.clone(),
-                proxy_diagnostics::Context::for_request(f.owner.request_id),
-                f.reservation.clone(),
-                counter.start(),
-                (f.owner.clone(), tokio::time::Instant::now(), created),
-            );
+            crate::REQUEST_BODY_BACKUP.sync_scope(false, || {
+                guard.arm(
+                    f.database.clone(),
+                    journal.clone(),
+                    proxy_diagnostics::Context::for_request(f.owner.request_id),
+                    f.reservation.clone(),
+                    counter.start(),
+                    (f.owner.clone(), tokio::time::Instant::now(), created),
+                );
+            });
             assert_eq!(f.reservation.reserved_tokens, 30);
             if let Some(not_delivered) = prior_non_delivery {
                 let (claim, _) = guard
@@ -383,7 +384,7 @@ mod tests {
                     .register(10, 20, None, None, DispatchPlan::Current)
                     .await
                     .unwrap();
-                journal.register_claim(claim);
+                journal.register_claim(claim, false);
                 guard.record_transport_non_delivery(not_delivered);
             }
             let ready = Arc::new(tokio::sync::Notify::new());
@@ -428,6 +429,7 @@ mod tests {
                 let receipts = journal.receipt_jsons_for_test();
                 assert_eq!(receipts.len(), 1);
                 assert_eq!(receipts[0]["status_code"], 429);
+                assert_eq!(receipts[0]["response_object"], crate::BODY_BACKUP_DISABLED);
                 assert_eq!(
                     receipts[0]["terminal_cause"],
                     RequestTerminalCause::UpstreamHttpStatus.as_str()

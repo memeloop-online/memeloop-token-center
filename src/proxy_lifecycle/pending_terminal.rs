@@ -1055,7 +1055,11 @@ impl Journal {
         Ok(())
     }
 
-    pub(crate) fn register_claim(&self, claim: crate::db::PendingProxySettlementClaim) {
+    pub(crate) fn register_claim(
+        &self,
+        claim: crate::db::PendingProxySettlementClaim,
+        body_backup: bool,
+    ) {
         self.claims
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1063,7 +1067,7 @@ impl Journal {
                 claim.request_id,
                 ClaimState {
                     claim,
-                    body_backup: crate::request_body_backup_allowed(),
+                    body_backup,
                     transport_not_delivered: false,
                     unknown: false,
                     running: false,

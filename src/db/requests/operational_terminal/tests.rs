@@ -845,7 +845,7 @@ async fn background_operational_observations_share_one_owner_acquisition() {
         db.clone(),
     );
     let hold = journal.hold_writer_for_test().await;
-    journal.register_claim(f.claim.clone());
+    journal.register_claim(f.claim.clone(), false);
     let receipt_id = journal.submit_with_preparation(
         Snapshot::capture(
             f.financial(),
