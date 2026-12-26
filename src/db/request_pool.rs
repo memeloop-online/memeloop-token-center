@@ -463,6 +463,61 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    async fn postgres_any_statement_cache_respects_zero_and_eviction_on_one_backend() {
+        let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+            return;
+        };
+        sqlx::any::install_default_drivers();
+        for (scheme, capacity) in [("postgres", "0"), ("postgresql", "00"), ("postgres", "2")] {
+            let mut endpoint = url::Url::parse(&url).unwrap();
+            endpoint.set_scheme(scheme).unwrap();
+            endpoint
+                .query_pairs_mut()
+                .append_pair("statement-cache-capacity", "1")
+                .append_pair("statement-cache-capacity", capacity);
+            let pool = AnyPoolOptions::new()
+                .max_connections(1)
+                .connect(endpoint.as_str())
+                .await
+                .unwrap();
+            // pg_prepared_statements is session-local. Keep a single checkout
+            // and inspect the server, not Any's default cached_statements_size().
+            let mut conn = pool.acquire().await.unwrap();
+            for n in 0..12_i64 {
+                let one: i64 = sqlx::query_scalar("SELECT $1::bigint /* mtc_cache_one */")
+                    .bind(n)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .unwrap();
+                assert_eq!(one, n);
+                let all: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT $1::bigint /* mtc_cache_many_{n} */"
+                )))
+                .bind(n)
+                .fetch_all(&mut *conn)
+                .await
+                .unwrap();
+                assert_eq!(all, [n]);
+                sqlx::query("SELECT $1::bigint /* mtc_cache_transient */")
+                    .bind(n)
+                    .persistent(false)
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+            }
+            let counts: (i64, i64) = sqlx::query_as(
+                "SELECT count(*), count(*) FILTER (WHERE statement LIKE '%mtc_cache_transient%')
+                 FROM pg_prepared_statements WHERE statement LIKE 'SELECT $1::bigint /* mtc_cache_%'",
+            )
+            .persistent(false)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+            assert_eq!(counts, (capacity.parse::<i64>().unwrap(), 0));
+        }
+    }
+
+    #[tokio::test]
     async fn postgres_paused_returning_stream_retains_transaction_until_drop_but_execute_commits() {
         let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
             return;
