@@ -214,6 +214,7 @@ async fn receive_upload(
     mut respond: http2::server::SendResponse<Bytes>,
     expected: Bytes,
     prime: bool,
+    speed: u32,
 ) -> Receipt {
     let received_headers = Instant::now();
     assert_eq!(request.method(), http::Method::POST);
@@ -243,7 +244,7 @@ async fn receive_upload(
         length += chunk.len();
         digest.update(&chunk);
         if !prime {
-            sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100) / speed).await;
         }
         body.flow_control().release_capacity(chunk.len()).unwrap();
         releases += 1;
@@ -254,7 +255,7 @@ async fn receive_upload(
     assert_eq!(length, expected.len());
     assert_eq!(digest, format!("{:x}", Sha256::digest(&expected)));
     if !prime {
-        sleep_until(received_headers + HEADERS_DELAY).await;
+        sleep_until(received_headers + HEADERS_DELAY / speed).await;
     }
     respond
         .send_response(http::Response::new(()), true)
@@ -275,7 +276,7 @@ struct UploadState {
     window_updates: usize,
 }
 
-fn assert_wire(wire: &Wire, length: usize, reused: bool) -> serde_json::Value {
+fn assert_wire(wire: &Wire, length: usize, reused: bool, speed: u32) -> serde_json::Value {
     let target_stream = if reused { 3 } else { 1 };
     let mut uploads = BTreeMap::<u32, UploadState>::new();
     let mut connection_window = WINDOW;
@@ -440,22 +441,22 @@ fn assert_wire(wire: &Wire, length: usize, reused: bool) -> serde_json::Value {
     assert!(connection_updates >= 2);
     assert!(
         !ping_times.is_empty(),
-        "30s production keepalive was not exercised"
+        "configured keepalive was not exercised"
     );
     assert!(pending_pings.is_empty());
     assert_eq!(ping_times.len(), ack_times.len());
     let request_at = request_at.unwrap();
     let response_at = response_at.unwrap();
-    assert!(response_at - request_at >= HEADERS_DELAY);
+    assert!(response_at - request_at >= HEADERS_DELAY / speed);
     let first_ping = ping_times[0] - request_at;
     if reused {
         assert!(
-            first_ping < Duration::from_secs(20),
+            first_ping < Duration::from_secs(20) / speed,
             "connection timer restarted per request"
         );
     } else {
-        assert!(first_ping >= Duration::from_secs(29));
-        assert!(first_ping < Duration::from_secs(40));
+        assert!(first_ping >= Duration::from_secs(29) / speed);
+        assert!(first_ping < Duration::from_secs(40) / speed);
     }
     for (ping, ack) in ping_times.iter().zip(&ack_times) {
         assert!(ack >= ping);
@@ -477,7 +478,8 @@ fn emit_evidence(evidence: serde_json::Value) {
     io::stderr().lock().write_all(record.as_bytes()).unwrap();
 }
 
-async fn upload_case(length: usize, reused: bool) {
+async fn upload_case(length: usize, reused: bool, speed: u32) {
+    let interval = crate::CODEX_HTTP2_KEEP_ALIVE_INTERVAL / speed;
     timeout(Duration::from_secs(90), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_url = format!("socks5h://{}", listener.local_addr().unwrap());
@@ -508,7 +510,7 @@ async fn upload_case(length: usize, reused: bool) {
                         requests += 1;
                         assert!(requests <= if reused { 2 } else { 1 }, "POST replayed");
                         let expected = if prime { Bytes::from_static(PRIME) } else { expected.clone() };
-                        handlers.spawn(receive_upload(request, respond, expected, prime));
+                        handlers.spawn(receive_upload(request, respond, expected, prime, speed));
                     }
                     accepted = listener.accept() => {
                         accepted.unwrap();
@@ -528,7 +530,7 @@ async fn upload_case(length: usize, reused: bool) {
         });
         let client = crate::codex_http_client_builder_with_proxy(
             CodexTransportPolicy::default(),
-            crate::CODEX_HTTP2_KEEP_ALIVE_INTERVAL,
+            interval,
             Some(&proxy_url),
         )
         .unwrap()
@@ -547,7 +549,7 @@ async fn upload_case(length: usize, reused: bool) {
             let response = send(Bytes::from_static(PRIME)).await.unwrap();
             assert_eq!(response.version(), http::Version::HTTP_2);
             assert!(response.bytes().await.unwrap().is_empty());
-            sleep(REUSE_IDLE).await;
+            sleep(REUSE_IDLE / speed).await;
         }
         let started = Instant::now();
         let response = send(body).await.unwrap();
@@ -558,14 +560,16 @@ async fn upload_case(length: usize, reused: bool) {
         shutdown.send(()).unwrap();
         let receipts = server.await.unwrap();
         let receipt = receipts.iter().find(|receipt| receipt.length == length).unwrap();
-        let frames = assert_wire(&wire.lock().unwrap(), length, reused);
+        let frames = assert_wire(&wire.lock().unwrap(), length, reused, speed);
         emit_evidence(serde_json::json!({
             "boundary": "socks5h-cleartext-h2-component-not-tls",
             "body_bytes": length,
             "sha256": receipt.digest,
             "release_calls": receipt.releases,
             "reused": reused,
-            "idle_seconds": if reused { REUSE_IDLE.as_secs() } else { 0 },
+            "timing_speedup": speed,
+            "keepalive_ms": interval.as_millis(),
+            "idle_seconds": if reused { (REUSE_IDLE / speed).as_secs() } else { 0 },
             "socks_handshakes": 1,
             "posts": receipts.len(),
             "send_ms": elapsed.as_millis(),
@@ -573,17 +577,28 @@ async fn upload_case(length: usize, reused: bool) {
         }));
     })
     .await
-    .expect("bounded 42s preheaders / 25s idle component scenario");
+    .expect("bounded preheaders / idle component scenario");
 }
 
 #[tokio::test]
 async fn socks_cleartext_h2_fresh_and_reused_uploads() {
-    // Each case owns a listener and client. Overlap the real idle and header delays.
+    // Keep real sockets and timers. Scale the entire timing profile together:
+    // reuse starts before the first ping, and both cases wait beyond one interval.
+    // Manual, release and local evidence retains production wall-clock timing.
+    assert_eq!(
+        crate::CODEX_HTTP2_KEEP_ALIVE_INTERVAL,
+        Duration::from_secs(30)
+    );
+    let speed = match std::env::var("GITHUB_EVENT_NAME").as_deref() {
+        Ok("pull_request") => 5,
+        Ok("push") if std::env::var("GITHUB_REF").as_deref() == Ok("refs/heads/master") => 5,
+        _ => 1,
+    };
     tokio::join!(
-        upload_case(243 * 1024, false),
-        upload_case(961 * 1024, false),
-        upload_case(243 * 1024, true),
-        upload_case(961 * 1024, true),
+        upload_case(243 * 1024, false, speed),
+        upload_case(961 * 1024, false, speed),
+        upload_case(243 * 1024, true, speed),
+        upload_case(961 * 1024, true, speed),
     );
 }
 
