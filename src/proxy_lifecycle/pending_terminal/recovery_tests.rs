@@ -245,6 +245,7 @@ async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it
     let fixture = Fixture::new().await;
     let control = fixture.journal();
     let worker = fixture.journal();
+    let mut local = ControlScan::default();
     let snapshot = fixture.snapshot(
         200,
         None,
@@ -262,7 +263,11 @@ async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it
     tokio::time::timeout(
         Duration::from_secs(5),
         crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
-            assert!(!control.recover_local_pass(&fixture.database, true).await);
+            assert!(
+                !control
+                    .recover_local_pass(&fixture.database, Some(&mut local))
+                    .await
+            );
         }),
     )
     .await
@@ -272,7 +277,11 @@ async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it
     tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
         .await
         .unwrap();
-    assert!(!control.recover_local_pass(&fixture.database, true).await);
+    assert!(
+        !control
+            .recover_local_pass(&fixture.database, Some(&mut local))
+            .await
+    );
     assert_eq!(control.receipt_discovery.lock().unwrap().started, 1);
     assert_eq!(fixture.financial().await.4, 0);
     assert!(path.exists());
@@ -285,9 +294,17 @@ async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it
         .await
         .unwrap();
     assert_eq!((page.deferred, page.settled), (1, 0));
-    assert!(control.recover_local_pass(&fixture.database, true).await);
+    assert!(
+        control
+            .recover_local_pass(&fixture.database, Some(&mut local))
+            .await
+    );
     assert!(!path.exists());
-    assert!(!control.recover_local_pass(&fixture.database, true).await);
+    assert!(
+        !control
+            .recover_local_pass(&fixture.database, Some(&mut local))
+            .await
+    );
     assert_eq!(control.receipt_discovery.lock().unwrap().started, 2);
     worker.refresh_namespaces(&fixture.archive).await;
     let repeat = worker
@@ -297,6 +314,89 @@ async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it
     assert_eq!(repeat, PendingProxySettlementRecoveryReport::default());
     let after = fixture.financial().await;
     assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn control_renews_expired_inventory_in_place_and_resumes_after_failed_refresh() {
+    for fail_refresh in [false, true] {
+        let fixture = Fixture::new().await;
+        let control = fixture.journal();
+        let mut scan = ControlScan::default();
+        tokio::fs::create_dir_all(&control.directory).await.unwrap();
+        let mut snapshot = fixture.snapshot(
+            200,
+            None,
+            None,
+            crate::model::RequestUsageBasis::ProviderReported,
+            provider_usage(),
+            false,
+        );
+        for _ in 0..4 {
+            snapshot.receipt_id = Uuid::now_v7();
+            tokio::fs::write(
+                control
+                    .directory
+                    .join(format!("{}.json", snapshot.receipt_id)),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::pause();
+        {
+            let pass = control.recover_local_pass(&fixture.database, Some(&mut scan));
+            tokio::pin!(pass);
+            // Poll between file reads; the pass retains its actual ReadDir.
+            // No assumption about filesystem iteration order is required.
+            let mut expired = false;
+            let mut failed = false;
+            loop {
+                if let std::task::Poll::Ready(progressed) = futures_util::poll!(&mut pass) {
+                    assert!(!progressed);
+                    break;
+                }
+                let (count, started) = {
+                    let state = control.receipt_discovery.lock().unwrap();
+                    (state.pending.len(), state.started)
+                };
+                if !expired && count == 1 {
+                    tokio::time::advance(RECOVERY_MAX_INTERVAL).await;
+                    expired = true;
+                } else if fail_refresh && !failed && started == 2 {
+                    // A LIST completing outside its freshness window cannot
+                    // authorize any GETs. The lane must back off at this file.
+                    tokio::time::advance(RECOVERY_MAX_INTERVAL).await;
+                    failed = true;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(expired);
+            assert_eq!(failed, fail_refresh);
+        }
+        tokio::time::resume();
+        assert_eq!(control.receipt_discovery.lock().unwrap().started, 2);
+        assert_eq!(scan.resume.is_some(), fail_refresh);
+        if fail_refresh {
+            assert_eq!(control.receipt_discovery.lock().unwrap().pending.len(), 1);
+            assert!(
+                !control
+                    .recover_local_pass(&fixture.database, Some(&mut scan))
+                    .await
+            );
+            assert!(scan.resume.is_none());
+        }
+        let state = control.receipt_discovery.lock().unwrap();
+        assert_eq!(state.started, 2 + u64::from(fail_refresh));
+        assert_eq!(state.pending.len(), 4);
+        assert_eq!(
+            state
+                .pending
+                .values()
+                .filter(|item| item.started == 1)
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

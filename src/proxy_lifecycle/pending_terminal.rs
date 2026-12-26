@@ -758,6 +758,12 @@ enum RecoveryLane {
     Orphans,
 }
 
+#[derive(Default)]
+struct ControlScan {
+    // A failed delimiter LIST backs off the lane, not each subsequent file.
+    resume: Option<(tokio::fs::ReadDir, tokio::fs::DirEntry)>,
+}
+
 impl RecoveryLane {
     fn for_role(role: RuntimeRole) -> &'static [Self] {
         match role {
@@ -1693,6 +1699,7 @@ impl Journal {
             _ => DISCOVERY_MIN_INTERVAL,
         };
         let mut interval = minimum;
+        let mut control = ControlScan::default();
         while let Some(journal) = weak.upgrade() {
             if journal.archive.is_some()
                 && matches!(lane, RecoveryLane::Local | RecoveryLane::Orphans)
@@ -1711,7 +1718,11 @@ impl Journal {
             }
             let progressed = match (lane, &journal.archive) {
                 (RecoveryLane::Local, _) => journal.recover_local(database).await,
-                (RecoveryLane::LocalOnly, _) => journal.recover_local_pass(database, true).await,
+                (RecoveryLane::LocalOnly, _) => {
+                    journal
+                        .recover_local_pass(database, Some(&mut control))
+                        .await
+                }
                 (RecoveryLane::Namespaces, Some(archive)) => {
                     journal.refresh_namespaces(archive).await
                 }
@@ -1858,26 +1869,44 @@ impl Journal {
     }
 
     async fn recover_local(&self, database: &Database) -> bool {
-        self.recover_local_pass(database, false).await
+        self.recover_local_pass(database, None).await
     }
 
-    async fn recover_local_pass(&self, database: &Database, mut discover_on_demand: bool) -> bool {
+    async fn recover_local_pass(
+        &self,
+        database: &Database,
+        mut control: Option<&mut ControlScan>,
+    ) -> bool {
         let mut progressed = false;
-        let mut entries = match tokio::fs::read_dir(&self.directory).await {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.finish_receipt_pass(ReceiptPath::Local);
-                return progressed;
-            }
-            Err(error) => {
-                tracing::error!(financial_state = "unknown", io_error_kind = ?error.kind(), "pending terminal journal directory is unavailable; recovery deferred");
-                return progressed;
+        let mut first = true;
+        let (mut entries, mut retry) = if let Some((entries, entry)) =
+            control.as_deref_mut().and_then(|scan| scan.resume.take())
+        {
+            (entries, Some(entry))
+        } else {
+            match tokio::fs::read_dir(&self.directory).await {
+                Ok(entries) => (entries, None),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.finish_receipt_pass(ReceiptPath::Local);
+                    return progressed;
+                }
+                Err(error) => {
+                    tracing::error!(financial_state = "unknown", io_error_kind = ?error.kind(), "pending terminal journal directory is unavailable; recovery deferred");
+                    return progressed;
+                }
             }
         };
-        while let Some(entry) = match entries.next_entry().await {
-            Ok(entry) => entry,
-            Err(_) => return progressed,
-        } {
+        loop {
+            let retrying = retry.is_some();
+            let entry = if let Some(entry) = retry.take() {
+                entry
+            } else {
+                match entries.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(_) => return progressed,
+                }
+            };
             let path = entry.path();
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
@@ -1919,13 +1948,22 @@ impl Journal {
                 }
             };
             if let Some(archive) = &self.archive {
-                // With no independent namespace lane, issue one delimiter
-                // LIST per nonempty pass, never one per file. Each pass still
-                // requires the shared post-observation fence before replay.
-                if std::mem::take(&mut discover_on_demand) {
+                // Control has no namespace lane. Start a new generation on
+                // each nonempty pass and renew it in place on long scans.
+                #[cfg(test)]
+                if control.is_some() {
+                    tokio::task::yield_now().await;
+                }
+                if let Some(scan) = control.as_deref_mut()
+                    && (first || self.complete_namespaces().is_err())
+                {
+                    first = false;
                     self.refresh_namespaces(archive).await;
+                    #[cfg(test)]
+                    tokio::task::yield_now().await;
                     if self.complete_namespaces().is_err() {
-                        return progressed;
+                        scan.resume = Some((entries, entry));
+                        return false;
                     }
                 }
                 match self
@@ -1938,7 +1976,15 @@ impl Journal {
                         progressed |= self.recover_one(database, remote).await;
                         continue;
                     }
-                    Err(_) => continue,
+                    Err(_) => {
+                        // Expiry during an exact GET also invalidates this
+                        // item. Retry once in place; a permanently slow key
+                        // must not prevent the next entry from being visited.
+                        if !retrying && control.is_some() && self.complete_namespaces().is_err() {
+                            retry = Some(entry);
+                        }
+                        continue;
+                    }
                     Ok(None) if !self.publish_receipt(&snapshot, None).await => continue,
                     Ok(None) => {}
                 }
