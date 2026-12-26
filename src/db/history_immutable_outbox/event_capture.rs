@@ -201,19 +201,57 @@ pub(crate) struct FrozenOperationalEvents {
     finished: PreparedEventCapture,
 }
 
-impl FrozenOperationalEvents {
-    pub(crate) async fn try_lock_mode(tx: &mut Transaction<'_, Any>) -> Result<bool, AppError> {
-        if tx.as_mut().backend_name() != "PostgreSQL" {
-            locked_capture_mode(tx).await?;
-            return Ok(true);
+/// Valid only within the transaction holding the history state share lock.
+pub(crate) struct LockedEventMode {
+    captures: bool,
+}
+
+/// Validate and assemble the whole delivery before trying the global cursor.
+pub(crate) struct PreparedDelivery {
+    first: Option<PreparedEventCapture>,
+    second: Option<PreparedEventCapture>,
+    first_at: i64,
+    second_at: i64,
+}
+
+impl PreparedDelivery {
+    pub(crate) async fn try_publish(self, tx: &mut Transaction<'_, Any>) -> Result<bool, AppError> {
+        if !crate::db::requests::try_request_event_cursor(tx).await? {
+            return Ok(false);
         }
-        match sqlx::query("SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT")
-            .fetch_one(&mut **tx)
-            .await
+        PreparedEventCapture::insert_pair_after_lock(
+            tx,
+            self.first,
+            self.second,
+            self.first_at,
+            self.second_at,
+            true,
+        )
+        .await?;
+        Ok(true)
+    }
+}
+
+impl FrozenOperationalEvents {
+    pub(crate) async fn try_lock_mode(
+        tx: &mut Transaction<'_, Any>,
+    ) -> Result<Option<LockedEventMode>, AppError> {
+        if tx.as_mut().backend_name() != "PostgreSQL" {
+            return Ok(Some(LockedEventMode {
+                captures: locked_capture_mode(tx).await? != "off",
+            }));
+        }
+        match sqlx::query_scalar::<_, String>(
+            "SELECT mode FROM request_history_state WHERE id=1 FOR SHARE NOWAIT",
+        )
+        .fetch_one(&mut **tx)
+        .await
         {
-            Ok(_) => Ok(true),
+            Ok(mode) => Ok(Some(LockedEventMode {
+                captures: mode != "off",
+            })),
             Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
-                Ok(false)
+                Ok(None)
             }
             Err(error) => Err(error.into()),
         }
@@ -253,26 +291,18 @@ impl FrozenOperationalEvents {
             .map_err(|_| AppError::storage("history_operational_event_envelope"))
     }
 
-    pub(crate) async fn publish(
-        tx: &mut Transaction<'_, Any>,
-        envelope: &str,
-        identity: (&str, &str, &str),
-    ) -> Result<(), AppError> {
-        Self::publish_as(tx, envelope, identity, TerminalEventAuthority::Operational).await
-    }
-
     pub(crate) fn follows_operational(envelope: &str) -> Result<bool, AppError> {
         let frozen: Self = serde_json::from_str(envelope)
             .map_err(|_| AppError::storage("history_operational_event_envelope"))?;
         Ok(frozen.follows_operational)
     }
 
-    pub(crate) async fn publish_as(
-        tx: &mut Transaction<'_, Any>,
+    pub(crate) fn prepare_delivery(
+        mode: &LockedEventMode,
         envelope: &str,
         identity: (&str, &str, &str),
         authority: TerminalEventAuthority,
-    ) -> Result<(), AppError> {
+    ) -> Result<PreparedDelivery, AppError> {
         let frozen: Self = serde_json::from_str(envelope)
             .map_err(|_| AppError::storage("history_operational_event_envelope"))?;
         let captures = match frozen.mode.as_str() {
@@ -315,21 +345,16 @@ impl FrozenOperationalEvents {
         {
             return Err(AppError::storage("history_operational_event_envelope"));
         }
-        let current = locked_capture_mode(tx).await?;
-        if (current == "off") == captures {
+        if mode.captures != captures {
             return Err(AppError::storage("history_event_capture_mode_changed"));
         }
         let event_at = frozen.finished.draft.event_at;
-        PreparedEventCapture::publish_pair_inner(
-            tx,
-            frozen.started,
-            Some(frozen.finished),
-            event_at,
-            event_at,
-            true,
-        )
-        .await?;
-        Ok(())
+        Ok(PreparedDelivery {
+            first: frozen.started,
+            second: Some(frozen.finished),
+            first_at: event_at,
+            second_at: event_at,
+        })
     }
 }
 
@@ -421,13 +446,12 @@ impl FrozenGenerationEvents {
         Ok(())
     }
 
-    pub(crate) async fn publish(
-        tx: &mut Transaction<'_, Any>,
+    pub(crate) fn prepare_delivery(
+        mode: &LockedEventMode,
         json: &str,
         identity: (&str, &str, &str),
-    ) -> Result<(), AppError> {
-        let captures = locked_capture_mode(tx).await? != "off";
-        let batch = Self::decode(json, identity, captures)?;
+    ) -> Result<PreparedDelivery, AppError> {
+        let batch = Self::decode(json, identity, mode.captures)?;
         let first_at = batch
             .started
             .as_ref()
@@ -436,20 +460,34 @@ impl FrozenGenerationEvents {
             .finished
             .as_ref()
             .map_or(0, |event| event.draft.event_at);
-        PreparedEventCapture::publish_pair_inner(
-            tx,
-            batch.started,
-            batch.finished,
+        Ok(PreparedDelivery {
+            first: batch.started,
+            second: batch.finished,
             first_at,
             second_at,
-            true,
-        )
-        .await?;
-        Ok(())
+        })
     }
 }
 
 impl PreparedEventCapture {
+    /// Only for a duty just taken in this transaction: started_duty::take
+    /// fences frozen off-mode drafts and fresh drafts lock mode in prepare().
+    pub(crate) async fn try_publish_taken_start(
+        tx: &mut Transaction<'_, Any>,
+        prepared: Option<Self>,
+    ) -> Result<bool, AppError> {
+        let Some(start) = prepared else {
+            // A consumed legacy duty can still need its deletion committed.
+            return Ok(true);
+        };
+        if !crate::db::requests::try_request_event_cursor(tx).await? {
+            return Ok(false);
+        }
+        let now = unix_millis();
+        Self::insert_pair_after_lock(tx, None, Some(start), now, now, false).await?;
+        Ok(true)
+    }
+
     pub(crate) fn publication_inputs(&self) -> (&EventDraft, bool) {
         (&self.draft, self.capture.is_some())
     }
@@ -482,17 +520,6 @@ impl PreparedEventCapture {
         first_now: i64,
         second_now: i64,
     ) -> Result<(u64, u64), AppError> {
-        Self::publish_pair_inner(tx, first, second, first_now, second_now, false).await
-    }
-
-    async fn publish_pair_inner(
-        tx: &mut Transaction<'_, Any>,
-        first: Option<Self>,
-        second: Option<Self>,
-        first_now: i64,
-        second_now: i64,
-        require_capture_revision: bool,
-    ) -> Result<(u64, u64), AppError> {
         if first.is_none() && second.is_none() {
             return Ok((0, 0));
         }
@@ -507,6 +534,17 @@ impl PreparedEventCapture {
             return Err(AppError::storage("history_event_capture_mode_changed"));
         }
         crate::db::requests::lock_request_event_cursor(tx).await?;
+        Self::insert_pair_after_lock(tx, first, second, first_now, second_now, false).await
+    }
+
+    async fn insert_pair_after_lock(
+        tx: &mut Transaction<'_, Any>,
+        first: Option<Self>,
+        second: Option<Self>,
+        first_now: i64,
+        second_now: i64,
+        require_capture_revision: bool,
+    ) -> Result<(u64, u64), AppError> {
         let mut inserted = [0, 0];
         let mut previous = None;
         for (position, (prepared, now)) in [(first, first_now), (second, second_now)]

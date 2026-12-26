@@ -151,9 +151,11 @@ pub(crate) use requests::owner::{
 use rotation::*;
 use rows::generation_asset_download;
 pub use session_analytics::{LogicalSessionListFilter, MAX_SESSION_SUMMARY_IDENTITIES};
+#[cfg(test)]
+pub(crate) use session_rollup::add_request_fact_to_session_rollup_in_transaction;
 pub(crate) use session_rollup::{
-    add_request_fact_to_session_rollup_in_transaction, merge_request_session_rollup_in_transaction,
-    rebuild_request_session_rollup_in_transaction, reclassify_request_session_in_transaction,
+    merge_request_session_rollup_in_transaction, rebuild_request_session_rollup_in_transaction,
+    reclassify_request_session_in_transaction,
 };
 pub(crate) use stats_lock::{
     lock_generation_jobs_stats_source_in_transaction,
@@ -323,6 +325,12 @@ fn postgres_application_name(role: &str) -> String {
     format!("{role}/{suffix}")
 }
 
+#[derive(Default)]
+struct TerminalFifoTurns {
+    ordered: std::sync::atomic::AtomicBool,
+    facts: std::sync::atomic::AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pub(crate) http_clients: std::sync::Arc<crate::http_settings::HttpClientFactory>,
@@ -337,7 +345,7 @@ pub struct Database {
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     price_reads: std::sync::Arc<queued_reads::PriceReads>,
     grant_reads: std::sync::Arc<queued_reads::GrantReads>,
-    terminal_fifo_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    terminal_fifo_turn: std::sync::Arc<TerminalFifoTurns>,
     archive_writers: std::sync::Arc<requests::conversations::ArchiveWriters>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
