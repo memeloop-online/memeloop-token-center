@@ -1020,6 +1020,10 @@ jobs:
           if [ "${{ matrix.name }}" = "cucumber" ]; then
             cargo test --locked --all-features --test archive_s3
             # cucumber's harness rejects nextest's --list probe.
+            # Isolate fixture syncs from runner disk traffic without moving Cargo's TMPDIR.
+            if [[ -d /dev/shm && -w /dev/shm ]]; then
+              export MTC_CUCUMBER_SQLITE_DIR=/dev/shm
+            fi
             cargo test --locked --all-features --test cucumber
           else
             # Keep a single filter: nextest 0.9.87 drops skip-only exact names.
