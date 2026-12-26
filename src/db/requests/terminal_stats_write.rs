@@ -782,9 +782,9 @@ impl Database {
         // ticks, including when different Database clones service those ticks.
         let live_limit = if limit == 1 {
             let turn = if facts_only {
-                &self.terminal_fact_fifo_turn
+                &self.terminal_fifo_turn.facts
             } else {
-                &self.terminal_fifo_turn
+                &self.terminal_fifo_turn.ordered
             };
             i64::from(!turn.fetch_xor(true, std::sync::atomic::Ordering::Relaxed))
         } else {

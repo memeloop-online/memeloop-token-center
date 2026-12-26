@@ -325,6 +325,12 @@ fn postgres_application_name(role: &str) -> String {
     format!("{role}/{suffix}")
 }
 
+#[derive(Default)]
+struct TerminalFifoTurns {
+    ordered: std::sync::atomic::AtomicBool,
+    facts: std::sync::atomic::AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pub(crate) http_clients: std::sync::Arc<crate::http_settings::HttpClientFactory>,
@@ -339,8 +345,7 @@ pub struct Database {
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     price_reads: std::sync::Arc<queued_reads::PriceReads>,
     grant_reads: std::sync::Arc<queued_reads::GrantReads>,
-    terminal_fifo_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    terminal_fact_fifo_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    terminal_fifo_turn: std::sync::Arc<TerminalFifoTurns>,
     archive_writers: std::sync::Arc<requests::conversations::ArchiveWriters>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
@@ -868,7 +873,6 @@ impl Database {
             price_reads: Default::default(),
             grant_reads: Default::default(),
             terminal_fifo_turn: Default::default(),
-            terminal_fact_fifo_turn: Default::default(),
             archive_writers: Default::default(),
             auxiliary_pool_max_connections: auxiliary_maximum_connections,
             connection_profile: profile,
@@ -1113,7 +1117,6 @@ impl Database {
             price_reads: Default::default(),
             grant_reads: Default::default(),
             terminal_fifo_turn: self.terminal_fifo_turn.clone(),
-            terminal_fact_fifo_turn: self.terminal_fact_fifo_turn.clone(),
             archive_writers: self.archive_writers.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
             connection_profile: self.connection_profile,
