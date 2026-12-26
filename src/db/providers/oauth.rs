@@ -643,7 +643,7 @@ impl Database {
         }
         if !matches!(
             input.oauth_driver.as_str(),
-            "cursor"
+            crate::oauth::LEGACY_READ_DRIVER
                 | "provider_adapter"
                 | "openai_codex_device"
                 | "anthropic_claude_manual_pkce"

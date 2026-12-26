@@ -1313,7 +1313,7 @@ pub(in crate::api) async fn rotate_codex_transport_proxy(
         crate::provider::validate_codex_proxy_url(&body.proxy_url)?;
     } else if matches!(
         oauth_driver.as_deref(),
-        Some("cursor") | Some(crate::oauth::copilot::OAUTH_DRIVER)
+        Some(crate::oauth::LEGACY_READ_DRIVER) | Some(crate::oauth::copilot::OAUTH_DRIVER)
     ) {
         crate::provider::validate_oauth_remote_dns_proxy_url(
             &body.proxy_url,

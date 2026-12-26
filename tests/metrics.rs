@@ -329,7 +329,10 @@ async fn gateway_and_control_roles_return_404_for_every_opposite_operation_famil
         (Method::GET, "/internal/v1/provider-types".to_owned()),
         (Method::GET, "/internal/v1/plugins".to_owned()),
         (Method::GET, "/internal/v1/schemas".to_owned()),
-        (Method::POST, "/internal/v1/oauth/cursor/start".to_owned()),
+        (
+            Method::POST,
+            "/internal/v1/oauth/provider-adapter/start".to_owned(),
+        ),
         (Method::GET, "/internal/v1/upstreams".to_owned()),
         (Method::GET, format!("/internal/v1/upstreams/{id}/models")),
         (Method::GET, "/internal/v1/requests".to_owned()),

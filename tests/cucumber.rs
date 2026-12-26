@@ -470,6 +470,9 @@ async fn assert_lifecycle_contract() {
     );
 }
 
+#[path = "support/polling.rs"]
+mod polling_fixture;
+
 #[given("a token center backed by SQLite and memory object storage")]
 async fn start_test_service(world: &mut TokenCenterWorld) {
     let temp_dir = tempfile::tempdir().expect("temporary directory");
@@ -479,9 +482,15 @@ async fn start_test_service(world: &mut TokenCenterWorld) {
     let mut config = Config::for_test(database_url);
     config.upstream_openai_url = Some(mock.uri());
     config.upstream_anthropic_url = Some(mock.uri());
-    let state = AppState::initialize(config)
+    let mut state = AppState::initialize(config)
         .await
         .expect("initialize test service");
+    let (proxy, origin, hosts, task) = spawn_cursor_socks5h_proxy(*mock.address()).await;
+    polling_fixture::register(&mut state, &format!("{origin}/cursor/auth"));
+    world.cursor_mock_origin = origin;
+    world.cursor_proxy_url = proxy;
+    world.cursor_proxy_hosts = hosts;
+    world.cursor_proxy_task = Some(task);
     start_test_http_service(world, state, mock).await;
     world.temp_dir = Some(temp_dir);
 }
@@ -6234,13 +6243,6 @@ async fn oauth_upstream_retains_id(world: &mut TokenCenterWorld) {
 
 #[given("the mock Cursor OAuth server and compatible upstream are ready")]
 async fn mock_cursor_oauth(world: &mut TokenCenterWorld) {
-    let target = *world.mock.as_ref().expect("mock server").address();
-    let (proxy_url, mock_origin, proxy_hosts, proxy_task) =
-        spawn_cursor_socks5h_proxy(target).await;
-    world.cursor_mock_origin = mock_origin;
-    world.cursor_proxy_url = proxy_url;
-    world.cursor_proxy_hosts = proxy_hosts;
-    world.cursor_proxy_task = Some(proxy_task);
     Mock::given(method("GET"))
         .and(path("/cursor/auth/poll"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -6251,7 +6253,7 @@ async fn mock_cursor_oauth(world: &mut TokenCenterWorld) {
         .mount(world.mock.as_ref().expect("mock server"))
         .await;
     Mock::given(method("POST"))
-        .and(path("/cursor/auth/exchange_user_api_key"))
+        .and(path("/cursor/auth/refresh"))
         .and(header("authorization", "Bearer cursor-refresh-1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "accessToken": "cursor-access-2",
@@ -6283,20 +6285,15 @@ async fn start_cursor_oauth(world: &mut TokenCenterWorld) {
     let response = world
         .client
         .post(format!(
-            "{}/internal/v1/oauth/cursor/start",
+            "{}/internal/v1/oauth/provider-adapter/start",
             world.service_url
         ))
         .bearer_auth("test-service-token")
         .json(&json!({
             "account_name": "cursor-oauth",
-            "provider_driver": "http-json",
+            "provider_driver": "fixture-polling",
             "provider_config": {"base_url": mock_url},
-            "proxy_url": world.cursor_proxy_url.clone(),
-            "endpoints": {
-                "login_url": format!("{mock_url}/cursor/loginDeepControl"),
-                "poll_url": format!("{mock_url}/cursor/auth/poll"),
-                "refresh_url": format!("{mock_url}/cursor/auth/exchange_user_api_key")
-            }
+            "proxy_url": world.cursor_proxy_url.clone()
         }))
         .send()
         .await
@@ -6331,7 +6328,7 @@ async fn poll_cursor_oauth(world: &mut TokenCenterWorld) {
         world
             .client
             .post(format!(
-                "{}/internal/v1/oauth/cursor/poll",
+                "{}/internal/v1/oauth/provider-adapter/poll",
                 world.service_url
             ))
             .bearer_auth("test-service-token")
@@ -6482,20 +6479,15 @@ async fn start_cursor_oauth_reauthorization(world: &mut TokenCenterWorld) {
     let response = world
         .client
         .post(format!(
-            "{}/internal/v1/oauth/cursor/start",
+            "{}/internal/v1/oauth/provider-adapter/start",
             world.service_url
         ))
         .bearer_auth("test-service-token")
         .json(&json!({
             "account_name": "cursor-oauth",
-            "provider_driver": "http-json",
+            "provider_driver": "fixture-polling",
             "provider_config": {"base_url": mock_url},
-            "upstream_account_id": account_id,
-            "endpoints": {
-                "login_url": format!("{mock_url}/cursor/loginDeepControl"),
-                "poll_url": format!("{mock_url}/cursor/auth/poll"),
-                "refresh_url": format!("{mock_url}/cursor/auth/exchange_user_api_key")
-            }
+            "upstream_account_id": account_id
         }))
         .send()
         .await
@@ -6522,7 +6514,7 @@ async fn poll_cursor_oauth_reauthorization(world: &mut TokenCenterWorld) {
         world
             .client
             .post(format!(
-                "{}/internal/v1/oauth/cursor/poll",
+                "{}/internal/v1/oauth/provider-adapter/poll",
                 world.service_url
             ))
             .bearer_auth("test-service-token")

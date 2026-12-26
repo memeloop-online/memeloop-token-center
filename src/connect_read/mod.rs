@@ -200,7 +200,9 @@ mod tests {
                 crate::db::CreateUpstreamAccountInput {
                     tenant_external_id: "cursor-rejection".into(),
                     name: "fixture".into(),
-                    driver: "cursor".into(),
+                    // This test exercises the rejection queue on a registered
+                    // provider; uninstalled read providers are not schedulable.
+                    driver: "http-json".into(),
                     config: serde_json::json!({"base_url":"https://cursor.example.test"}),
                     credential: UpstreamCredential::OAuth {
                         access_token: "fixture-token".into(),

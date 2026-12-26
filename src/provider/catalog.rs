@@ -20,6 +20,8 @@ pub struct OAuthAdapterContribution {
     pub login_url: String,
     pub poll_url: String,
     pub refresh_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polling: Option<crate::oauth::PollingRecipe>,
     /// How the authorization code returns. Absent means the standard
     /// query-parameter callback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,8 +171,9 @@ impl ResolvedManagedOAuthAdapter {
 pub enum OAuthFlowKind {
     /// Host-owned standard authorization code flow with S256 PKCE.
     AuthorizationCodePkce,
-    /// Cursor-compatible redirect/PKCE login and polling contract.
-    CursorPkce,
+    /// Server-mediated polling with an explicit wire contract.
+    #[serde(alias = "cursor_pkce")]
+    PollingPkce,
     /// OpenAI's server-owned Codex device authorization flow.
     OpenaiDevice,
     /// Claude Code's browser PKCE flow completed by pasting code#state.
@@ -942,6 +945,7 @@ impl ProviderCatalog {
             refresh_url: crate::oauth::codex_device::TOKEN_ENDPOINT.to_owned(),
             response_mode: None,
             identity: None,
+            polling: None,
             authorization_code: None,
         });
         let mut claude = builtin_interactive_oauth_provider(
@@ -1017,6 +1021,7 @@ impl ProviderCatalog {
             refresh_url: crate::oauth::managed::kimi::TOKEN_ENDPOINT.to_owned(),
             response_mode: None,
             identity: None,
+            polling: None,
             authorization_code: None,
         });
         kimi.request_compatibility = RequestCompatibility {
@@ -1110,11 +1115,6 @@ impl ProviderCatalog {
                 DRIVER_ALIASES
                     .iter()
                     .filter_map(|&(alias, target)| self.is_public(target).then_some(alias)),
-            )
-            // Existing polling credentials retain rejection recovery across
-            // provider upgrades. This does not register a public provider.
-            .chain(
-                std::iter::once(crate::oauth::LEGACY_READ_DRIVER).filter(|id| !self.is_public(id)),
             )
             // Quota rejection recovery also serves existing Antigravity accounts
             // independently of the plugin that exposes interactive onboarding.
@@ -1737,6 +1737,7 @@ fn builtin_interactive_oauth_provider(
             refresh_url: oauth.refresh_url.to_owned(),
             response_mode: None,
             identity: None,
+            polling: None,
             authorization_code: None,
         }),
         component_adapter: None,

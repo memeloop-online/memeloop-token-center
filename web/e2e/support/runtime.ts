@@ -388,19 +388,14 @@ class E2ERuntime {
         assert.notEqual(this.oidcOtherAccount.id, id);
       }
       const mockOrigin = this.mockOrigin;
-      const login = await requestJson<{ session_token: string }>('/internal/v1/oauth/cursor/start', {
+      const login = await requestJson<{ session_token: string }>('/internal/v1/oauth/provider-adapter/start', {
         method: 'POST', credential: bootstrapToken,
         body: {
           tenant_external_id: tenant, account_name: 'Synthetic managed OAuth account',
-          provider_driver: 'http-json', provider_config: { base_url: mockOrigin },
-          endpoints: {
-            login_url: `${mockOrigin}/__e2e/oidc-oauth/login`,
-            poll_url: `${mockOrigin}/__e2e/oidc-oauth/poll`,
-            refresh_url: `${mockOrigin}/__e2e/oidc-oauth/refresh`,
-          },
+          provider_driver: 'browser-polling', provider_config: { base_url: mockOrigin },
         },
       });
-      this.oidcOAuthAccount = await requestJson<{ id: string; credential_generation: number }>('/internal/v1/oauth/cursor/poll', {
+      this.oidcOAuthAccount = await requestJson<{ id: string; credential_generation: number }>('/internal/v1/oauth/provider-adapter/poll', {
         method: 'POST', credential: bootstrapToken, body: { session_token: login.session_token },
       });
     }

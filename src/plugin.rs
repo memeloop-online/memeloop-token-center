@@ -3475,7 +3475,7 @@ fn validate_provider_contribution(
         if adapter.api_version != "oauth-adapter-v1"
             || !matches!(
                 adapter.flow_kind,
-                crate::provider::OAuthFlowKind::CursorPkce
+                crate::provider::OAuthFlowKind::PollingPkce
                     | crate::provider::OAuthFlowKind::AuthorizationCodePkce
             )
         {
@@ -3494,12 +3494,36 @@ fn validate_provider_contribution(
                 provider.id
             ))
         })?;
+        if adapter.polling.as_ref().is_some_and(|wire| {
+            adapter.flow_kind != crate::provider::OAuthFlowKind::PollingPkce || !wire.valid()
+        }) {
+            return Err(AppError::BadRequest("invalid OAuth polling recipe".into()));
+        }
         for (field, endpoint) in [
             ("login_url", &adapter.login_url),
             ("poll_url", &adapter.poll_url),
             ("refresh_url", &adapter.refresh_url),
         ] {
-            crate::oauth::validate_oauth_adapter_endpoint(endpoint, field)?;
+            if adapter.polling.is_some()
+                && (cfg!(test)
+                    || std::env::var("MTC_ALLOW_OAUTH_LOOPBACK").as_deref() == Ok("true"))
+                && endpoint.starts_with("http://127.0.0.1:")
+            {
+                // A synthetic loopback declaration has no network authority.
+                // Start, poll and refresh all check the runtime loopback policy.
+                let url = crate::oauth::oauth_adapter_endpoint_scope(
+                    endpoint,
+                    field,
+                    true,
+                    crate::network::OutboundScope::Public,
+                )?
+                .0;
+                if url.host_str() != Some("127.0.0.1") {
+                    return Err(AppError::Forbidden);
+                }
+            } else {
+                crate::oauth::validate_oauth_adapter_endpoint(endpoint, field)?;
+            }
         }
     }
     if let Some(adapter) = &provider.component_adapter
@@ -4547,7 +4571,7 @@ mod tests {
             .oauth_adapter
             .as_mut()
             .unwrap()
-            .flow_kind = crate::provider::OAuthFlowKind::CursorPkce;
+            .flow_kind = crate::provider::OAuthFlowKind::PollingPkce;
         assert!(validate_manifest(&invalid).is_err());
         let mut invalid = manifest.clone();
         invalid.contributions.providers[0]

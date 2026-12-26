@@ -78,10 +78,22 @@ pub(in crate::api) async fn native_oauth_import_capabilities(
 ) -> Result<impl IntoResponse, AppError> {
     let service = require_service(&headers, &state, "upstreams:import:write").await?;
     require_global_service(&service)?;
+    let state = state.pin_application_plugins().await?;
+    let mut types = vec!["kimi".to_owned()];
+    let mut contracts = std::collections::BTreeMap::new();
+    for provider in state.providers.list() {
+        if state.providers.has_connect_reader(&provider.id)
+            && provider.id == crate::oauth::LEGACY_READ_DRIVER
+        {
+            let source = crate::oauth::PollingSource::resolve(&state.providers, &provider.id)?;
+            types.push(source.driver.clone());
+            contracts.insert(source.driver, source.mapping.contract);
+        }
+    }
     Ok(Json(json!({
         "contract_version": CONTRACT_VERSION,
-        "source_types": ["kimi", "cursor"],
-        "single_account_contracts": {"cursor": "source-bound-native-cursor-v1"},
+        "source_types": types,
+        "single_account_contracts": contracts,
         "source_identity_contract": SOURCE_IDENTITY_CONTRACT,
         "account_name_policies": {"kimi": ACCOUNT_NAME_POLICY},
         "atomic_cohort_contracts": [KIMI_COHORT_CONTRACT],

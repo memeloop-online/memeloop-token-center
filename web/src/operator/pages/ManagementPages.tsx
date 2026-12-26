@@ -587,7 +587,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
     providerIdentity: <ProviderAccountIdentity account={editing} editing />,
     providerConnectionTitle: connectionCopy.network,
     providerConnection: <>
-      <UpstreamConnection key={`${token}\0${writeTenant}\0${editing.id}\0${editing.credential_generation}`} embedded account={editing} token={token} tenant={writeTenant} disabled={!canManage(editing) || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} onSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'settings' && current.account.id === updated.id ? { ...current, account: { ...updated, name: current.account.name, config: current.account.config } } : current); }} />
+      <UpstreamConnection key={`${token}\0${writeTenant}\0${editing.id}\0${editing.credential_generation}`} embedded account={editing} pollingProxy={editProvider?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={writeTenant} disabled={!canManage(editing) || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} onSaved={updated => { if (ownsWorkspace()) setWorkspaceState(current => current?.kind === 'settings' && current.account.id === updated.id ? { ...current, account: { ...updated, name: current.account.name, config: current.account.config } } : current); }} />
       {proxyEditorOpen && <p role="status">{t('connection.finishProxyFirst')}</p>}
     </>,
     providerAuthentication: <FormSection title={connectionCopy.authentication}>
@@ -655,7 +655,7 @@ function UpstreamProviders({ tenantBound, renderResetSettings, token, tenant, wr
             <ProviderAccountStatus account={value} />
             {needsReauthorization && reauthorizationAction(value, true)}
             <ProviderAccountIdentity account={value} />
-            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
+            <UpstreamConnection key={`connection\0${token}\0${writeTenant}\0${value.id}`} readOnOpen blockOwnerOnRead={false} account={value} pollingProxy={providers.find(provider => provider.id === value.driver)?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={writeTenant} disabled={!manageable || Boolean(busy)} onChanged={onChanged} onEditingChange={updateProxyEditing} />
             <Disclosure title={t('providers.recentAvailability')}><UpstreamAvailability account={value} snapshot={availabilitySnapshot} window={availabilityWindow} loading={availabilityLoading} manualHealth={currentHealth} onOpenRequest={onOpenRequest} /></Disclosure>
             {quotaCapability(value) && <UpstreamQuota key={`${token}\0${tenant}\0${value.id}\0${generation}`} accountId={value.id} accountName={value.name} resetSettings={snapshot => renderResetSettings?.(value, snapshot)} credentialGeneration={generation} tenant={value.tenant_external_id ?? tenant} token={token} readState={cachedQuota && cachedQuota.generation === generation ? cachedQuota : undefined} onRefresh={() => void quotaReads.read(value)} refreshDisabled={Boolean(cachedQuota && cachedQuota.generation === generation && cachedQuota.busy)} canRecover={manageable} />}
           </div>
@@ -975,7 +975,7 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
       <p>{selectedProvider?.display_name ?? existing.driver} · {t('providers.oauth')}</p>
       <ProviderAccountIdentity account={existing} editing />
       <p>{journeyCopy.network}</p>
-      <UpstreamConnection key={`${existing.id}-${existing.credential_generation}`} account={existing} token={token} tenant={tenant} readOnOpen
+      <UpstreamConnection key={`${existing.id}-${existing.credential_generation}`} account={existing} pollingProxy={selectedProvider?.oauth_adapter?.flow_kind === "polling_pkce"} token={token} tenant={tenant} readOnOpen
         disabled={authorizing || Boolean(session) || nativeLocked || listLoading} onChanged={onConnectionChanged} onSaved={onAccountSaved} onEditingChange={setConnectionEditing} />
       {connectionEditing && <p role="status">{journeyCopy.proxyEditing}</p>}
     </>}

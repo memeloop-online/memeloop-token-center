@@ -38,12 +38,14 @@ pub(crate) use adapter::{
 pub(crate) use endpoint::validate_oauth_endpoint;
 pub(crate) use endpoint::{oauth_adapter_endpoint_scope, validate_oauth_adapter_endpoint};
 pub use polling::{
-    DEFAULT_CURSOR_LOGIN_URL, DEFAULT_CURSOR_POLL_URL, DEFAULT_CURSOR_REFRESH_URL, OAuthLoginStart,
-    OAuthReauthorizationTarget, PollAuthority, PollAuthority as CursorPollAuthority, PollResult,
-    PollResult as CursorPollResult, PollingEndpoints, PollingEndpoints as CursorOAuthEndpoints,
-    PollingRecipe, ReadyPollingLogin as ReadyCursorLogin, StartPollingLogin,
-    StartPollingLogin as StartCursorLogin, poll_login, poll_login as poll_cursor_login,
-    polling_account_id as cursor_account_id, refresh_cursor_credential, start_cursor_login,
+    OAuthLoginStart, OAuthReauthorizationTarget, PollAuthority, PollResult, PollingEndpoints,
+    PollingRecipe, SourceImport, StartPollingLogin, poll_login,
+};
+#[cfg(test)]
+use polling::{
+    PollAuthority as CursorPollAuthority, PollResult as CursorPollResult,
+    PollingEndpoints as CursorOAuthEndpoints, StartPollingLogin as StartCursorLogin,
+    poll_login as poll_cursor_login, refresh_cursor_credential, start_cursor_login,
 };
 
 const MAX_OAUTH_LOGIN_CONFIG_BYTES: usize = 64 * 1024;
@@ -479,7 +481,20 @@ mod tests {
             .mount(&server)
             .await;
         let (_directory, database) = sqlite_database().await;
-        let providers = ProviderCatalog::builtins();
+        let mut providers = ProviderCatalog::builtins();
+        let mut provider = providers.get("http-json").unwrap().clone();
+        provider.id = "replay-polling".into();
+        provider.oauth_adapter = Some(
+            serde_json::from_value(json!({
+                "api_version":"oauth-adapter-v1", "flow_kind":"polling_pkce",
+                "login_url":format!("{}/auth/login",server.uri()),
+                "poll_url":format!("{}/auth/poll",server.uri()),
+                "refresh_url":format!("{}/auth/refresh",server.uri()),
+                "polling":PollingRecipe::fixture()
+            }))
+            .unwrap(),
+        );
+        providers.extend([provider]).unwrap();
         let now = crate::db::unix_millis();
         let key_material = b"test material with at least 32 bytes";
         let started = start_cursor_login(
@@ -488,14 +503,14 @@ mod tests {
                 application_plugin_revision: None,
                 tenant_external_id: "cursor-replay".to_owned(),
                 account_name: "cursor-primary".to_owned(),
-                provider_driver: "http-json".to_owned(),
+                provider_driver: "replay-polling".to_owned(),
                 provider_config: json!({"base_url": "https://provider.example"}),
                 endpoints: CursorOAuthEndpoints {
                     login_url: format!("{}/auth/login", server.uri()),
                     poll_url: format!("{}/auth/poll", server.uri()),
                     refresh_url: format!("{}/auth/refresh", server.uri()),
                 },
-                oauth_driver: "cursor".to_owned(),
+                oauth_driver: "provider_adapter".to_owned(),
                 proxy_url: None,
                 reauthorize: None,
             },
@@ -602,7 +617,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "configured upstream is unavailable: cursor_oauth_refresh_failed"
+            "configured upstream is unavailable: polling_oauth_refresh_failed"
         );
         let rendered = format!("{error:?} {error}");
         let address = address.to_string();

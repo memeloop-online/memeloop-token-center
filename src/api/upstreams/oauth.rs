@@ -1,6 +1,6 @@
 use super::super::*;
 use super::accounts::{
-    default_provider_driver, validate_provider_config_schema, validate_provider_schema,
+    validate_provider_config_schema, validate_provider_schema,
     validate_upstream_destination_with_proxy,
 };
 
@@ -456,31 +456,6 @@ async fn codex_oauth_response(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::api) struct StartCursorOAuthRequest {
-    #[serde(default = "default_tenant")]
-    tenant_external_id: String,
-    account_name: String,
-    #[serde(default = "default_provider_driver")]
-    provider_driver: String,
-    provider_config: Value,
-    #[serde(default)]
-    endpoints: Option<PollingEndpoints>,
-    #[serde(default)]
-    upstream_account_id: Option<Uuid>,
-    #[serde(default)]
-    proxy_url: Option<String>,
-}
-
-pub(in crate::api) async fn start_cursor_oauth(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(body): Json<StartCursorOAuthRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    start_polling_oauth(state, headers, body, true).await
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(in crate::api) struct StartProviderAdapterOAuthRequest {
     #[serde(default = "default_tenant")]
     tenant_external_id: String,
@@ -496,30 +471,7 @@ pub(in crate::api) struct StartProviderAdapterOAuthRequest {
 pub(in crate::api) async fn start_provider_adapter_oauth(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<StartProviderAdapterOAuthRequest>,
-) -> Result<impl IntoResponse, AppError> {
-    start_polling_oauth(
-        state,
-        headers,
-        StartCursorOAuthRequest {
-            tenant_external_id: body.tenant_external_id,
-            account_name: body.account_name,
-            provider_driver: body.provider_driver,
-            provider_config: body.provider_config,
-            upstream_account_id: body.upstream_account_id,
-            proxy_url: body.proxy_url,
-            endpoints: None,
-        },
-        false,
-    )
-    .await
-}
-
-async fn start_polling_oauth(
-    state: AppState,
-    headers: HeaderMap,
-    mut body: StartCursorOAuthRequest,
-    legacy_route: bool,
+    Json(mut body): Json<StartProviderAdapterOAuthRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     let service = require_service(&headers, &state, "oauth:write").await?;
     let state = state.pin_application_plugins().await?;
@@ -542,39 +494,13 @@ async fn start_polling_oauth(
     let provider = state.providers.get(&body.provider_driver).ok_or_else(|| {
         AppError::BadRequest(format!("unknown provider driver: {}", body.provider_driver))
     })?;
-    let signed = state.providers.has_connect_reader(&body.provider_driver);
-    let configured = if legacy_route && !signed {
-        PollingEndpoints::default()
-    } else {
-        let adapter = provider
-            .oauth_adapter
-            .as_ref()
-            .filter(|adapter| {
-                adapter.api_version == "oauth-adapter-v1"
-                    && adapter.flow_kind == crate::provider::OAuthFlowKind::CursorPkce
-            })
-            .ok_or_else(|| {
-                AppError::BadRequest("provider has no compatible polling adapter".into())
-            })?;
-        PollingEndpoints {
-            login_url: adapter.login_url.clone(),
-            poll_url: adapter.poll_url.clone(),
-            refresh_url: adapter.refresh_url.clone(),
-        }
-    };
-    if body
-        .endpoints
+    let adapter = provider
+        .oauth_adapter
         .as_ref()
-        .is_some_and(|custom| custom != &configured)
-        && (signed || !state.config.allow_oauth_loopback)
-    {
-        return Err(AppError::BadRequest(
-            "custom Cursor OAuth endpoints are disabled".into(),
-        ));
-    }
+        .ok_or_else(|| AppError::BadRequest("provider has no polling adapter".into()))?;
     // The contributed provider is presented through the adapter endpoint,
     // but existing polling accounts retain their durable identity lifecycle.
-    let lifecycle = if signed || legacy_route {
+    let lifecycle = if body.provider_driver == crate::oauth::LEGACY_READ_DRIVER {
         crate::oauth::LEGACY_READ_DRIVER
     } else {
         "provider_adapter"
@@ -589,17 +515,14 @@ async fn start_polling_oauth(
         lifecycle,
     )
     .await?;
-    let recipe = if signed {
-        Some(
-            &state
-                .providers
-                .connect_reader(&body.provider_driver, &body.provider_config)?
-                .1
-                .polling,
-        )
-    } else {
-        None
-    };
+    let recipe = crate::oauth::PollingRecipe::bound(
+        &state.providers,
+        &body.provider_driver,
+        &body.provider_config,
+        lifecycle,
+        &adapter.refresh_url,
+        Some(&adapter.poll_url),
+    )?;
     let (_, secret_patch) =
         super::config_secrets::split_for_storage(&provider.config_schema, &body.provider_config)?;
     crate::provider::validate_provider_adapter_secret_patch(&secret_patch)?;
@@ -644,14 +567,19 @@ async fn start_polling_oauth(
                 account_name: body.account_name,
                 provider_driver: body.provider_driver,
                 provider_config: body.provider_config,
-                endpoints: body.endpoints.unwrap_or(configured),
+                endpoints: PollingEndpoints {
+                    login_url: adapter.login_url.clone(),
+                    poll_url: adapter.poll_url.clone(),
+                    refresh_url: adapter.refresh_url.clone(),
+                },
                 oauth_driver: lifecycle.to_owned(),
                 proxy_url: session_proxy_url,
                 reauthorize,
             },
             service.service_id,
-            recipe,
+            &recipe,
             unix_millis(),
+            state.config.allow_oauth_loopback,
         )
         .await?,
     ))
@@ -659,14 +587,14 @@ async fn start_polling_oauth(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::api) struct PollCursorOAuthRequest {
+pub(in crate::api) struct PollProviderAdapterOAuthRequest {
     session_token: String,
 }
 
-pub(in crate::api) async fn poll_cursor_oauth(
+pub(in crate::api) async fn poll_provider_adapter_oauth(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<PollCursorOAuthRequest>,
+    Json(body): Json<PollProviderAdapterOAuthRequest>,
 ) -> Result<Response, AppError> {
     let service = require_service(&headers, &state, "oauth:write").await?;
     let revision = crate::oauth::polling_login_application_revision(
@@ -768,7 +696,7 @@ pub(in crate::api) async fn poll_cursor_oauth(
                             != crate::oauth::polling_account_id(&ready.credential)?
                         {
                             return Err(AppError::Conflict(
-                                "reauthorization must use the same Cursor account".into(),
+                                "reauthorization must use the same provider account".into(),
                             ));
                         }
                     }
@@ -1126,27 +1054,14 @@ async fn refresh_managed_upstream_oauth_impl(
                 .await?
             }
             (None, crate::oauth::LEGACY_READ_DRIVER | "provider_adapter") => {
-                let recipe = if state.providers.has_connect_reader(&account.driver) {
-                    let adapter = state
-                        .providers
-                        .get(&account.driver)
-                        .and_then(|provider| provider.oauth_adapter.as_ref())
-                        .ok_or(AppError::Forbidden)?;
-                    if driver != crate::oauth::LEGACY_READ_DRIVER
-                        || adapter.refresh_url != refresh_url
-                    {
-                        return Err(AppError::Conflict("OAuth refresh binding changed".into()));
-                    }
-                    Some(
-                        &state
-                            .providers
-                            .connect_reader(&account.driver, &account.config)?
-                            .1
-                            .polling,
-                    )
-                } else {
-                    None
-                };
+                let recipe = crate::oauth::PollingRecipe::bound(
+                    &state.providers,
+                    &account.driver,
+                    &account.config,
+                    &driver,
+                    &refresh_url,
+                    None,
+                )?;
                 let refresh_scope = if driver == "provider_adapter" {
                     crate::oauth::oauth_adapter_endpoint_scope(
                         &refresh_url,
@@ -1182,7 +1097,7 @@ async fn refresh_managed_upstream_oauth_impl(
                     unix_millis(),
                     refresh_scope,
                     &request_guard,
-                    recipe,
+                    &recipe,
                 )
                 .await?
             }
@@ -1353,7 +1268,7 @@ fn supports_oauth_refresh_proxy(driver: &str) -> bool {
             | crate::oauth::authorization_code::FLOW
             | crate::oauth::claude::OAUTH_DRIVER
             | crate::oauth::copilot::OAUTH_DRIVER
-            | "cursor"
+            | crate::oauth::LEGACY_READ_DRIVER
             | "provider_adapter"
     )
 }
@@ -1405,7 +1320,7 @@ mod oauth_proxy_tests {
                     },
                     oauth_session_id: Some(Uuid::now_v7()),
                     oauth_driver: Some("cursor".into()),
-                    oauth_refresh_url: Some(crate::oauth::DEFAULT_CURSOR_REFRESH_URL.into()),
+                    oauth_refresh_url: Some("https://example.test/refresh".into()),
                 },
                 key,
             )
@@ -1426,7 +1341,10 @@ mod oauth_proxy_tests {
             .token;
         let router =
             crate::api::router_for_role(state.clone(), crate::config::RuntimeRole::Control);
-        for endpoint in ["cursor", "provider-adapter"] {
+        for (endpoint, expected) in [
+            ("cursor", StatusCode::NOT_FOUND),
+            ("provider-adapter", StatusCode::BAD_REQUEST),
+        ] {
             let request = Request::post(format!("/internal/v1/oauth/{endpoint}/start"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
@@ -1435,7 +1353,7 @@ mod oauth_proxy_tests {
                     "provider_config":config
                 }).to_string())).unwrap();
             let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), expected);
         }
         let original = config.clone();
         assert!(

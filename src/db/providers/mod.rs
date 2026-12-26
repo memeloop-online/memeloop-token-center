@@ -27,7 +27,7 @@ pub use model_picker::{
 pub use native_oauth_imports::{
     NativeOAuthImportAccountInput, NativeOAuthImportApproval, NativeOAuthImportCohortResult,
 };
-pub use native_oauth_sources::{NativeCursorImportInput, NativeCursorImportResult};
+pub use native_oauth_sources::{PollingImportInput, PollingImportResult};
 pub(crate) use oauth::OAuthScanCursor;
 pub use oauth::{
     ClaimUpstreamOAuthRefreshResult, ClaimedUpstreamOAuthRefresh, ReauthorizeUpstreamAccountInput,
@@ -54,7 +54,7 @@ pub(super) fn upstream_can_reauthorize(
         && matches!(
             oauth_driver,
             Some(
-                "cursor"
+                crate::oauth::LEGACY_READ_DRIVER
                     | "provider_adapter"
                     | "openai_codex_device"
                     | "anthropic_claude_manual_pkce"

@@ -272,12 +272,13 @@ async fn provider_adapter_secret_cycles_are_rejected_before_oauth_start_or_reaut
     // never polls or makes a provider call; the account endpoint is a mock.
     let adapter = OAuthAdapterContribution {
         api_version: "oauth-adapter-v1".into(),
-        flow_kind: OAuthFlowKind::CursorPkce,
+        flow_kind: OAuthFlowKind::PollingPkce,
         login_url: "https://provider.example/login".into(),
         poll_url: "https://provider.example/poll".into(),
         refresh_url: "https://provider.example/refresh".into(),
         response_mode: None,
         identity: None,
+        polling: Some(serde_json::from_str(include_str!("fixtures/polling-wire.json")).unwrap()),
         authorization_code: None,
     };
     let config = json!({"base_url":mock.uri(),"tree":{"next":{}}});
@@ -367,12 +368,13 @@ async fn provider_adapter_reauthorization_restores_only_the_current_secret_confi
     let pool = sqlx::AnyPool::connect(&database_url).await.unwrap();
     let adapter = OAuthAdapterContribution {
         api_version: "oauth-adapter-v1".into(),
-        flow_kind: OAuthFlowKind::CursorPkce,
+        flow_kind: OAuthFlowKind::PollingPkce,
         login_url: "https://provider.example/login".into(),
         poll_url: "https://provider.example/poll".into(),
         refresh_url: "https://provider.example/refresh".into(),
         response_mode: None,
         identity: None,
+        polling: Some(serde_json::from_str(include_str!("fixtures/polling-wire.json")).unwrap()),
         authorization_code: None,
     };
     let mut provider = state.providers.get("http-json").unwrap().clone();

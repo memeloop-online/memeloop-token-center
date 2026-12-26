@@ -1895,7 +1895,7 @@ mod tests {
             .await
             .unwrap();
         let snapshot = cold().request_snapshot().await.unwrap().unwrap();
-        let pinned = state.with_pinned_application_plugins(snapshot);
+        let pinned = state.clone().with_pinned_application_plugins(snapshot);
         let providers = &pinned.providers;
         let plugins = &pinned.plugins;
         assert!(providers.bound_model_catalog("other", &config).is_err());
@@ -1922,10 +1922,8 @@ mod tests {
         }
         let (package, rpc) = providers.connect_reader(driver, &config).unwrap();
         assert_eq!(package, pin);
-        let source = crate::oauth::PollingSource::resolve(providers).unwrap();
-        assert_eq!(source.config, unbound);
-        assert_eq!(source.recipe, rpc.polling);
-        assert_eq!(source.recipe, crate::oauth::PollingRecipe::legacy());
+        let source = crate::oauth::PollingSource::resolve(providers, driver).unwrap();
+        assert_eq!(source.mapping.config, unbound);
         let adapter = providers
             .get(driver)
             .unwrap()
@@ -1933,6 +1931,27 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(source.refresh_url, adapter.refresh_url);
+        let wire = crate::oauth::PollingRecipe::bound(
+            providers,
+            driver,
+            &config,
+            driver,
+            &source.refresh_url,
+            Some(&adapter.poll_url),
+        )
+        .unwrap();
+        assert_eq!(wire, crate::oauth::PollingRecipe::fixture());
+        assert!(
+            crate::oauth::PollingRecipe::bound(
+                providers,
+                driver,
+                &config,
+                driver,
+                "https://changed.invalid/refresh",
+                None
+            )
+            .is_err()
+        );
         let started = crate::oauth::start_polling_login(
             &pinned.db,
             crate::oauth::StartPollingLogin {
@@ -1951,8 +1970,9 @@ mod tests {
                 reauthorize: None,
             },
             None,
-            Some(&rpc.polling),
+            &wire,
             unix_millis(),
+            false,
         )
         .await
         .unwrap();
@@ -1967,15 +1987,16 @@ mod tests {
         let jwt = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let store = json!({
             "accessToken":format!("{}.{}.fixture",jwt.encode(br#"{"alg":"RS256"}"#),jwt.encode(br#"{"sub":"existing","exp":42}"#)),
-            "refreshToken":"rotation", "accountId":"untrusted-display-field"
+            "refreshToken":"fixture-refresh-secret", "accountId":"untrusted-display-field"
         });
         let imported =
-            crate::oauth::credential_from_auth_store(&source.recipe, &store, None).unwrap();
+            crate::oauth::credential_from_auth_store(&source.mapping, &store, None).unwrap();
         assert_eq!(
             crate::oauth::polling_account_id(&imported).unwrap(),
             "existing"
         );
         assert_eq!(imported.expires_at(), Some(42_000));
+        super::super::polling_import::verify_source_upgrade(&state, &pinned, store).await;
         assert_eq!(providers.connect_reader(driver, &unbound).unwrap().0, pin);
         assert!(
             providers

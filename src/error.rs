@@ -1358,29 +1358,29 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "请求失败。失败阶段 github_copilot_authorization_failed",
             "GitHub Copilot authorization failed",
         ),
-        "cursor_oauth_poll_returned" => (
-            "Cursor 登录轮询返回了失败状态",
-            "the Cursor login poll returned an unsuccessful status",
+        "polling_oauth_poll_returned" => (
+            "授权登录轮询返回了失败状态",
+            "the OAuth login poll returned an unsuccessful status",
         ),
-        "cursor_oauth_returned_invalid_json" => (
-            "请求失败。失败阶段 cursor_oauth_returned_invalid_json",
-            "Cursor OAuth returned invalid JSON",
+        "polling_oauth_returned_invalid_json" => (
+            "请求失败。失败阶段 polling_oauth_returned_invalid_json",
+            "OAuth returned invalid JSON",
         ),
-        "cursor_oauth_refresh_failed" => (
-            "请求失败。失败阶段 cursor_oauth_refresh_failed",
-            "Cursor OAuth refresh failed",
+        "polling_oauth_refresh_failed" => (
+            "请求失败。失败阶段 polling_oauth_refresh_failed",
+            "OAuth refresh failed",
         ),
-        "cursor_oauth_refresh_returned" => (
-            "Cursor 登录刷新返回了失败状态",
-            "the Cursor login refresh returned an unsuccessful status",
+        "polling_oauth_refresh_returned" => (
+            "授权登录刷新返回了失败状态",
+            "the OAuth login refresh returned an unsuccessful status",
         ),
-        "cursor_oauth_refresh_returned_invalid_json" => (
-            "请求失败。失败阶段 cursor_oauth_refresh_returned_invalid_json",
-            "Cursor OAuth refresh returned invalid JSON",
+        "polling_oauth_refresh_returned_invalid_json" => (
+            "请求失败。失败阶段 polling_oauth_refresh_returned_invalid_json",
+            "OAuth refresh returned invalid JSON",
         ),
-        "cursor_oauth_did_not_return_a_stable_account_identity" => (
-            "请求失败。失败阶段 cursor_oauth_did_not_return_a_stable_account_identity",
-            "Cursor OAuth did not return a stable account identity",
+        "polling_oauth_did_not_return_a_stable_account_identity" => (
+            "请求失败。失败阶段 polling_oauth_did_not_return_a_stable_account_identity",
+            "OAuth did not return a stable account identity",
         ),
         "kimi_oauth_request_failed" => (
             "请求失败。失败阶段 kimi_oauth_request_failed",

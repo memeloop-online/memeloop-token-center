@@ -1849,6 +1849,7 @@ mod tests {
                 refresh_url: token_endpoint,
                 response_mode: None,
                 identity: None,
+                polling: None,
                 authorization_code: None,
             },
             proxy_url: None,
@@ -2519,7 +2520,7 @@ mod tests {
             .unwrap()
             .redirect_uri = "https://user:secret@provider.example/callback".into();
         assert!(default_client("fixture-provider", &adapter).is_err());
-        adapter.flow_kind = OAuthFlowKind::CursorPkce;
+        adapter.flow_kind = OAuthFlowKind::PollingPkce;
         assert!(validate_contribution(&adapter).is_err());
     }
 
