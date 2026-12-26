@@ -162,18 +162,23 @@ impl Fixture {
             .unwrap();
     }
 
+    fn journal(&self) -> Arc<Journal> {
+        Journal::with_background(
+            self.directory.path().join(CURRENT_NAMESPACE),
+            self.database.clone(),
+            self.archive.clone(),
+            false,
+        )
+    }
+
     async fn recover_page(
         &self,
     ) -> (
         PendingProxySettlementRecoveryReport,
         crate::db::PendingProxySettlementRecoveryScan,
     ) {
-        let journal = Journal::with_archive(
-            self.directory.path().join(CURRENT_NAMESPACE),
-            self.database.clone(),
-            self.archive.clone(),
-        );
-        journal.stop_for_test().await;
+        let journal = self.journal();
+        assert!(journal.refresh_namespaces(&self.archive).await);
         let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
         let report = journal
             .recover_pending_proxy_settlements_page(&self.database, 100, &mut scan)
@@ -214,6 +219,119 @@ fn provider_usage() -> TokenUsage {
         output_tokens: 7,
         ..TokenUsage::default()
     }
+}
+
+#[tokio::test]
+async fn stalled_namespace_refresh_does_not_block_current_or_historical_exact_replay() {
+    for namespace in [CURRENT_NAMESPACE, OLD_NAMESPACE] {
+        let fixture = Fixture::new().await;
+        let snapshot = fixture.snapshot(
+            200,
+            None,
+            None,
+            crate::model::RequestUsageBasis::ProviderReported,
+            provider_usage(),
+            false,
+        );
+        fixture.record_operational(&snapshot).await;
+        fixture.store_receipt(namespace, &snapshot).await;
+        let journal = fixture.journal();
+        assert!(journal.refresh_namespaces(&fixture.archive).await);
+        crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+            let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+            tokio::select! {
+                biased;
+                _ = journal.refresh_namespaces(&fixture.archive) => panic!("LIST did not stall"),
+                page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan) => {
+                    assert_eq!(page.unwrap().settled, 1);
+                },
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("exact replay waited for LIST"),
+            }
+        }).await;
+        let financial = fixture.financial().await;
+        assert_eq!((financial.3, financial.4, financial.5), (Some(12), 1, 1));
+    }
+}
+
+#[tokio::test]
+async fn local_journal_progresses_while_first_discovery_is_stalled() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let journal = fixture.journal();
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    tokio::fs::write(
+        journal
+            .directory
+            .join(format!("{}.json", snapshot.receipt_id)),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .await
+    .unwrap();
+    let weak = Arc::downgrade(&journal);
+    crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+        tokio::select! {
+            biased;
+            _ = Journal::recovery_loop(&weak, &fixture.database, RecoveryLane::Namespaces) => panic!("discovery stopped"),
+            applied = journal.recover_local(&fixture.database) => assert!(applied),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("local replay waited for LIST"),
+        }
+    }).await;
+    let financial = fixture.financial().await;
+    assert_eq!((financial.3, financial.4, financial.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn conflicting_exact_copies_cannot_race_the_orphan_scan_or_local_cache() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let mut other = snapshot.clone();
+    other.usage.input_tokens += 1;
+    fixture.store_receipt(OLD_NAMESPACE, &other).await;
+    let journal = fixture.journal();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    let cold = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((cold.deferred, cold.missing_receipt), (1, 0));
+    assert!(fixture.financial().await.1.is_none());
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(
+        !journal
+            .recover_archive(&fixture.archive, &fixture.database)
+            .await
+    );
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    tokio::fs::write(
+        journal
+            .directory
+            .join(format!("{}.json", snapshot.receipt_id)),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(!journal.recover_local(&fixture.database).await);
+    let (page, _) = fixture.recover_page().await;
+    assert_eq!(page.incompatible_receipt, 1);
+    let financial = fixture.financial().await;
+    assert_eq!((financial.0.as_str(), financial.4), ("pending", 0));
 }
 
 #[tokio::test]

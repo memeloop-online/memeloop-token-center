@@ -24,6 +24,7 @@ mod recovery_tests;
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const RECOVERY_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const RECOVERY_MAX_INTERVAL: Duration = Duration::from_secs(300);
+const DISCOVERY_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_BATCH_SIZE: usize = 32;
 const RECEIPT_PUBLICATION_CONCURRENCY: usize = 4;
 
@@ -552,6 +553,7 @@ pub(crate) struct Journal {
     directory: PathBuf,
     database: Database,
     archive: Option<crate::archive::ArchiveStore>,
+    receipt_namespaces: tokio::sync::watch::Sender<Option<Arc<[String]>>>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     awaiting_evidence: Mutex<AwaitingEvidence>,
     claims: Mutex<HashMap<Uuid, ClaimState>>,
@@ -589,6 +591,13 @@ enum RecoveryReceipt {
     Missing,
     Incompatible,
     Ready(Box<Snapshot>),
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryLane {
+    Local,
+    Namespaces,
+    Orphans,
 }
 
 struct ClaimState {
@@ -694,6 +703,7 @@ impl Journal {
             directory,
             database: database.clone(),
             archive,
+            receipt_namespaces: tokio::sync::watch::channel(None).0,
             pending: Mutex::new(HashMap::new()),
             awaiting_evidence: Mutex::new(AwaitingEvidence::default()),
             claims: Mutex::new(HashMap::new()),
@@ -744,18 +754,13 @@ impl Journal {
             .unwrap_or_else(|error| error.into_inner()) = Some(worker);
         let weak = Arc::downgrade(&journal);
         let recovery = tokio::spawn(async move {
-            let mut interval = RECOVERY_MIN_INTERVAL;
-            while let Some(journal) = weak.upgrade() {
-                let progressed = journal.recover(&recovery_database).await;
-                journal.wake.notify_one();
-                drop(journal);
-                interval = if progressed {
-                    RECOVERY_MIN_INTERVAL
-                } else {
-                    interval.saturating_mul(2).min(RECOVERY_MAX_INTERVAL)
-                };
-                tokio::time::sleep(interval).await;
-            }
+            // One cancellation boundary, independent clocks. A paginated scan
+            // can stay open for hours without delaying local or DB recovery.
+            tokio::join!(
+                Self::recovery_loop(&weak, &recovery_database, RecoveryLane::Local),
+                Self::recovery_loop(&weak, &recovery_database, RecoveryLane::Namespaces),
+                Self::recovery_loop(&weak, &recovery_database, RecoveryLane::Orphans),
+            );
         });
         *journal
             .recovery_worker
@@ -1506,11 +1511,65 @@ impl Journal {
             .clear();
     }
 
-    async fn recover(&self, database: &Database) -> bool {
-        let mut progressed = false;
-        if let Some(archive) = &self.archive {
-            progressed |= self.recover_archive(archive, database).await;
+    async fn recovery_loop(weak: &std::sync::Weak<Self>, database: &Database, lane: RecoveryLane) {
+        let minimum = match lane {
+            RecoveryLane::Local => RECOVERY_MIN_INTERVAL,
+            _ => DISCOVERY_MIN_INTERVAL,
+        };
+        let mut interval = minimum;
+        if matches!(lane, RecoveryLane::Orphans) {
+            let Some(mut index) = weak
+                .upgrade()
+                .map(|journal| journal.receipt_namespaces.subscribe())
+            else {
+                return;
+            };
+            if index.wait_for(Option::is_some).await.is_err() {
+                return;
+            }
         }
+        while let Some(journal) = weak.upgrade() {
+            let progressed = match (lane, &journal.archive) {
+                (RecoveryLane::Local, _) => journal.recover_local(database).await,
+                (RecoveryLane::Namespaces, Some(archive)) => {
+                    journal.refresh_namespaces(archive).await
+                }
+                (RecoveryLane::Orphans, Some(archive)) => {
+                    journal.recover_archive(archive, database).await
+                }
+                (_, None) => return,
+            };
+            journal.wake.notify_one();
+            drop(journal);
+            interval = if progressed {
+                minimum
+            } else {
+                interval.saturating_mul(2).min(RECOVERY_MAX_INTERVAL)
+            };
+            tokio::time::sleep(interval).await;
+        }
+    }
+
+    async fn refresh_namespaces(&self, archive: &crate::archive::ArchiveStore) -> bool {
+        let Ok(discovered) = archive
+            .terminal_receipt_namespaces(self.receipt_namespace())
+            .await
+        else {
+            // A transient LIST error must not erase previously discovered sources.
+            return false;
+        };
+        let previous = self.receipt_namespaces.borrow().clone();
+        if previous.as_deref() == Some(discovered.as_slice()) {
+            return false;
+        }
+        let _ = self
+            .receipt_namespaces
+            .send_replace(Some(discovered.into()));
+        true
+    }
+
+    async fn recover_local(&self, database: &Database) -> bool {
+        let mut progressed = false;
         let mut entries = match tokio::fs::read_dir(&self.directory).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return progressed,
@@ -1561,15 +1620,16 @@ impl Journal {
                 }
             };
             if let Some(archive) = &self.archive {
-                match archive
-                    .source_object_exists(&self.receipt_location(receipt_id))
-                    .await
-                {
+                match self.current_archive_snapshot(archive, receipt_id).await {
                     // Remote state is authoritative; never overwrite it from a
                     // cache that may predate its latest acknowledged update.
-                    Ok(true) | Err(_) => continue,
-                    Ok(false) if !self.publish_receipt(&snapshot, None).await => continue,
-                    Ok(false) => {}
+                    Ok(Some(remote)) => {
+                        progressed |= self.recover_one(database, remote).await;
+                        continue;
+                    }
+                    Err(_) => continue,
+                    Ok(None) if !self.publish_receipt(&snapshot, None).await => continue,
+                    Ok(None) => {}
                 }
             }
             progressed |= self.recover_one(database, snapshot).await;
@@ -1938,15 +1998,10 @@ impl Journal {
             {
                 continue;
             }
-            let Ok(bytes) = archive.get(&location).await else {
+            let Ok(Some(snapshot)) = self.current_archive_snapshot(archive, receipt_id).await
+            else {
                 continue;
             };
-            let Ok(snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
-                continue;
-            };
-            if snapshot.receipt_id != receipt_id || snapshot.terminal().is_err() {
-                continue;
-            }
             progressed |= self.recover_one(database, snapshot).await;
             if let Some((_, known)) = self
                 .awaiting_evidence
@@ -1959,6 +2014,49 @@ impl Journal {
             }
         }
         progressed
+    }
+
+    /// A LIST hit is not settlement authority. Re-read the current key and
+    /// reject divergent copies before the orphan path can race the DB page.
+    async fn current_archive_snapshot(
+        &self,
+        archive: &crate::archive::ArchiveStore,
+        receipt_id: Uuid,
+    ) -> Result<Option<Snapshot>, crate::error::AppError> {
+        let namespaces = self.receipt_namespaces.borrow().clone();
+        let mut sources = archive
+            .terminal_receipt_sources(
+                self.receipt_namespace(),
+                namespaces.as_deref().unwrap_or_default(),
+                receipt_id,
+            )
+            .await?
+            .into_iter();
+        let Some((location, bytes)) = sources.next() else {
+            return Ok(None);
+        };
+        // A historical-only copy belongs to the DB-driven recovery path.
+        // Never publish a stale local cache over that authority.
+        if namespaces.is_none() || location != self.receipt_location(receipt_id) {
+            return Err(crate::error::AppError::storage(
+                "terminal_receipt_replay_deferred",
+            ));
+        }
+        let invalid = || crate::error::AppError::storage("terminal_receipt_incompatible");
+        let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if snapshot.receipt_id != receipt_id || snapshot.terminal().is_err() {
+            return Err(invalid());
+        }
+        for (_, other) in sources {
+            let mut other: Snapshot = serde_json::from_slice(&other).map_err(|_| invalid())?;
+            other.financial_ack.clone_from(&snapshot.financial_ack);
+            if serde_json::to_value(&snapshot).map_err(|_| invalid())?
+                != serde_json::to_value(other).map_err(|_| invalid())?
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Some(snapshot))
     }
 
     /// One recovery attempt at a time. The object/local stream remains the
@@ -2067,18 +2165,25 @@ impl Journal {
     async fn recovery_receipt_sources(
         &self,
         receipt_id: Uuid,
-        archive_namespaces: Option<&[String]>,
     ) -> Result<Vec<bytes::Bytes>, crate::error::AppError> {
-        if let (Some(archive), Some(namespaces)) = (&self.archive, archive_namespaces) {
-            let mut sources = Vec::new();
-            for namespace in namespaces {
-                if let Some((_, bytes)) = archive.terminal_receipt_at(namespace, receipt_id).await?
-                {
-                    sources.push(bytes);
-                }
+        if let Some(archive) = &self.archive {
+            let namespaces = self.receipt_namespaces.borrow().clone();
+            let sources = archive
+                .terminal_receipt_sources(
+                    self.receipt_namespace(),
+                    namespaces.as_deref().unwrap_or_default(),
+                    receipt_id,
+                )
+                .await?;
+            // Before first discovery a current hit cannot rule out a conflicting
+            // historical copy, nor can a miss prove the evidence is absent.
+            if namespaces.is_none() {
+                return Err(crate::error::AppError::storage(
+                    "terminal_receipt_discovery_pending",
+                ));
             }
             if !sources.is_empty() {
-                return Ok(sources);
+                return Ok(sources.into_iter().map(|(_, bytes)| bytes).collect());
             }
         }
         match tokio::fs::read(self.directory.join(format!("{receipt_id}.json"))).await {
@@ -2127,24 +2232,8 @@ impl Journal {
             scanned: page.scanned,
             ..Default::default()
         };
-        let archive_namespaces = match (&self.archive, page.candidates.is_empty()) {
-            (Some(archive), false) => match archive
-                .terminal_receipt_namespaces(self.receipt_namespace())
-                .await
-            {
-                Ok(namespaces) => Some(namespaces),
-                Err(_) => {
-                    report.deferred += page.candidates.len() as u64;
-                    return Ok(report);
-                }
-            },
-            _ => None,
-        };
         for candidate in page.candidates {
-            let sources = match self
-                .recovery_receipt_sources(candidate.receipt_id, archive_namespaces.as_deref())
-                .await
-            {
+            let sources = match self.recovery_receipt_sources(candidate.receipt_id).await {
                 Ok(sources) => sources,
                 Err(_) => {
                     report.deferred += 1;
