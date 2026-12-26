@@ -164,8 +164,22 @@ impl ArchiveStore {
         Ok(backend)
     }
 
+    pub(super) fn is_cache_staging(&self, location: &str) -> Result<bool, AppError> {
+        Ok(split_staging(location)?.is_some_and(|(identity, _)| {
+            self.staging_objects
+                .as_ref()
+                .is_some_and(|cache| cache.identity == identity)
+        }))
+    }
+
+    pub(super) fn staging_writer(&self) -> Option<&BoundObjectBackend> {
+        self.staging_objects
+            .as_ref()
+            .filter(|_| self.write_rules.staging_rollout != StagingRollout::Reader)
+    }
+
     fn staging_backend(&self, identity: &str) -> Result<&BoundObjectBackend, AppError> {
-        match &self.staging_objects {
+        match self.staging_writer() {
             Some(cache) if cache.identity == identity => Ok(cache),
             _ => self.bound_backend(identity),
         }
@@ -175,7 +189,12 @@ impl ArchiveStore {
         &self,
         key: crate::archive_staging::ArchiveStagingKey,
     ) -> Result<crate::archive_staging::ArchiveStagingKey, AppError> {
-        if let Some(identity) = key.backend_identity_text() {
+        if let Some(identity) = key.backend_identity_text()
+            && !self
+                .staging_objects
+                .as_ref()
+                .is_some_and(|cache| cache.identity == identity)
+        {
             self.staging_backend(&identity)?;
         }
         Ok(key)
@@ -195,7 +214,10 @@ impl ArchiveStore {
         } else {
             key
         };
-        self.validate_staging_key(key)
+        if let Some(identity) = key.backend_identity_text() {
+            self.staging_backend(&identity)?;
+        }
+        Ok(key)
     }
 
     pub(super) fn cas_backend_identity(&self) -> Result<Option<&str>, AppError> {
@@ -244,10 +266,21 @@ impl From<&crate::model::AuthenticatedKey> for TrustedArchiveWriteScope {
         }
     }
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StagingRollout {
+    #[default]
+    Standard,
+    Reader,
+    Writer,
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ArchiveWriteRules {
     version: u32,
+    #[serde(default)]
+    staging_rollout: StagingRollout,
     rules: Vec<ArchiveWriteRule>,
     #[serde(default)]
     historical_staging_cleanup_identity: Option<String>,
@@ -272,6 +305,7 @@ impl Default for ArchiveWriteRules {
     fn default() -> Self {
         Self {
             version: 1,
+            staging_rollout: StagingRollout::Standard,
             rules: Vec::new(),
             historical_staging_cleanup_identity: None,
             defaults: ArchivePlacementDefaults::default(),
@@ -279,6 +313,10 @@ impl Default for ArchiveWriteRules {
     }
 }
 impl ArchiveWriteRules {
+    pub(super) fn staging_only(&self) -> bool {
+        self.staging_rollout != StagingRollout::Standard
+    }
+
     pub(super) fn validate_cleanup_backend(
         &self,
         historical: Option<&BoundObjectBackend>,
@@ -308,18 +346,27 @@ impl ArchiveWriteRules {
         if rules.version != 1 {
             return Err(AppError::storage("archive_write_rules_version_invalid"));
         }
-        for (selected, expected) in [
-            (rules.defaults.cas_backend_identity.as_deref(), identity),
-            (rules.defaults.staging_backend_identity.as_deref(), staging),
-        ] {
-            if selected != expected && (selected.is_some() || staging != identity) {
-                return Err(AppError::storage("archive_write_rules_invalid"));
-            }
+        let distinct = staging.is_some() && staging != identity;
+        if rules.staging_only() && !distinct {
+            return Err(AppError::storage("archive_write_rules_invalid"));
+        }
+        let default_cas = rules.defaults.cas_backend_identity.as_deref();
+        let default_staging = rules.defaults.staging_backend_identity.as_deref();
+        let target = match rules.staging_rollout {
+            StagingRollout::Reader => identity,
+            _ => staging,
+        };
+        // Until the separately frozen root cutover, retain the original CAS
+        // policy. Reader mode also keeps all existing scoped staging rules.
+        if default_cas != identity && (default_cas.is_some() || (distinct && !rules.staging_only()))
+            || default_staging != target && (default_staging.is_some() || target != identity)
+        {
+            return Err(AppError::storage("archive_write_rules_invalid"));
         }
         let mut seen = std::collections::HashSet::new();
         for rule in &rules.rules {
             if rule.purpose != "response"
-                || Some(rule.backend_identity.as_str()) != staging
+                || Some(rule.backend_identity.as_str()) != target
                 || !seen.insert((rule.tenant, rule.key))
             {
                 return Err(AppError::storage("archive_write_rules_invalid"));

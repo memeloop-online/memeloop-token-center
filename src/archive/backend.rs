@@ -223,11 +223,8 @@ impl ArchiveStore {
             .transpose()?;
         let rules = config.archive_response_write_rules.as_deref();
         let active = bound_objects.as_ref().map(|s| s.identity.as_str());
-        let legacy_staging = staging_objects.as_ref().map(|_| inner.clone());
+        let mut legacy_staging = None;
         let (inner, write_rules) = if let Some(cache) = &staging_objects {
-            let durable = bound_objects
-                .as_ref()
-                .ok_or_else(|| AppError::storage("archive_object_backend_missing"))?;
             let overlaps = |s: &crate::config::ArchiveObjectS3Config| {
                 config.s3_bucket.as_deref() == Some(s.bucket.as_str())
                     && config
@@ -258,7 +255,17 @@ impl ArchiveStore {
                 active,
                 Some(&cache.identity),
             )?;
-            (super::cutover::overlay(durable.store.clone(), inner), rules)
+            if rules.staging_only() {
+                // Both rolling phases keep the original physical root. Only
+                // the separately frozen full cutover may install the overlay.
+                (inner, rules)
+            } else {
+                let durable = bound_objects
+                    .as_ref()
+                    .ok_or_else(|| AppError::storage("archive_object_backend_missing"))?;
+                legacy_staging = Some(inner.clone());
+                (super::cutover::overlay(durable.store.clone(), inner), rules)
+            }
         } else {
             (
                 inner,

@@ -227,7 +227,7 @@ impl ArchiveStore {
     }
 
     pub(super) fn archive_source_needs_restaging(&self, source: &str) -> Result<bool, AppError> {
-        if self.staging_objects.is_some() {
+        if self.legacy_staging.is_some() || self.is_cache_staging(source)? {
             return Ok(false);
         }
         let Some(identity) = self.cas_backend_identity()? else {
@@ -318,18 +318,19 @@ impl ArchiveStore {
         let compressed = staged.object_locator.ends_with(super::compressed::SUFFIX);
         let key = path::tenant_cas_location(tenant_id, &staged.blake3_digest, compressed)?;
         let staging = super::routing::split_staging(&staged.object_locator)?;
-        let locator = if self.staging_objects.is_some() {
-            self.resolve_read(&staged.object_locator)?;
-            self.new_cas_locator(key)?
-        } else {
-            match staging {
-                Some((identity, _)) => format!(
-                    "{}{identity}/{key}",
-                    super::routing::LEGACY_QUALIFIED_CAS_PREFIX
-                ),
-                None => key,
-            }
-        };
+        let locator =
+            if self.legacy_staging.is_some() || self.is_cache_staging(&staged.object_locator)? {
+                self.resolve_read(&staged.object_locator)?;
+                self.new_cas_locator(key)?
+            } else {
+                match staging {
+                    Some((identity, _)) => format!(
+                        "{}{identity}/{key}",
+                        super::routing::LEGACY_QUALIFIED_CAS_PREFIX
+                    ),
+                    None => key,
+                }
+            };
         Ok(CasArchiveObject {
             object_locator: locator,
             blake3_digest: staged.blake3_digest.clone(),

@@ -245,7 +245,7 @@ impl ArchiveStore {
             let durable = self.bound_objects.as_ref().ok_or_else(invalid)?;
             stores.push((super::cutover::primary(durable.store.clone()), None));
         }
-        for backend in self.bound_objects.iter().chain(&self.staging_objects) {
+        for backend in self.bound_objects.iter().chain(self.staging_writer()) {
             stores.push((backend.store.clone(), Some(backend.identity.clone())));
         }
         let mut cleaned = 0;

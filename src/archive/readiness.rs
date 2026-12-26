@@ -458,7 +458,7 @@ impl ArchiveStore {
     }
 
     async fn run_readiness_canary(&self, progress: CanaryProgress) -> Result<(), CanaryFailure> {
-        if let Some(staging) = &self.staging_objects {
+        if let Some(staging) = self.staging_writer() {
             tokio::try_join!(
                 self.check_store(&self.inner, progress.clone()),
                 self.check_store(&staging.store, progress)
