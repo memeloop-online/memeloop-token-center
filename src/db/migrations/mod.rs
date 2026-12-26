@@ -2232,6 +2232,7 @@ impl Database {
                 .await?;
             for index in [
                 post_commit_indexes::TERMINAL_ORDER,
+                post_commit_indexes::TERMINAL_FACT_ORDER,
                 post_commit_indexes::TERMINAL_SESSION,
                 post_commit_indexes::EDGE_SOURCE,
                 post_commit_indexes::UNKNOWN_RECOVERY,

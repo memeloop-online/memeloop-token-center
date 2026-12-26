@@ -25,6 +25,16 @@ pub(super) const TERMINAL_SESSION: Index = Index {
     predicate: None,
 };
 
+// Once facts commit, notification-only backlog must not lengthen either
+// direction of the facts queue, even when no new work remains.
+pub(super) const TERMINAL_FACT_ORDER: Index = Index {
+    name: "terminal_pending_fact_order_idx",
+    predicate: Some(
+        "((projected_at IS NULL) AND (statistics_outcome IS NULL) AND (usage_basis = 'provider_reported'::text) AND (error_code = ''::text))",
+    ),
+    ..TERMINAL_ORDER
+};
+
 pub(super) const SESSION_DUE: Index = Index {
     name: "conversation_pending_due_idx",
     table: "conversation_projection_outbox",

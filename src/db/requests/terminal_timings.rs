@@ -27,6 +27,8 @@ pub(crate) enum StatsWriteStage {
 }
 
 pub(crate) struct TerminalStatsWriteTimings {
+    pub cursor_busy: bool,
+    pub events_pending: bool,
     pub micros: [u64; 10],
     pub failure_stage: Option<usize>,
     current: StatsWriteStage,
@@ -35,6 +37,8 @@ pub(crate) struct TerminalStatsWriteTimings {
 impl TerminalStatsWriteTimings {
     pub fn new() -> Self {
         Self {
+            cursor_busy: false,
+            events_pending: false,
             micros: [0; 10],
             failure_stage: None,
             current: StatsWriteStage::AccountReceipt,
@@ -60,6 +64,8 @@ impl TerminalStatsWriteTimings {
 
 #[derive(Default)]
 pub(crate) struct TerminalStatsWriteBatchTimings {
+    pub cursor_busy: u64,
+    pub events_pending: u64,
     pub attempted: u64,
     pub projected: u64,
     pub deferred: u64,
@@ -73,7 +79,11 @@ impl TerminalStatsWriteBatchTimings {
         self.attempted += 1;
         match outcome {
             Some(true) => self.projected += 1,
-            Some(false) => self.deferred += 1,
+            Some(false) => {
+                self.deferred += 1;
+                self.cursor_busy += u64::from(timings.cursor_busy);
+                self.events_pending += u64::from(timings.events_pending);
+            }
             None => self.failed += 1,
         }
         for i in 0..10 {
@@ -95,9 +105,11 @@ mod tests {
         let mut t = TerminalStatsWriteTimings::new();
         t.micros = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         batch.observe(Some(true), &t);
+        t.cursor_busy = true;
         batch.observe(Some(false), &t);
         t.failure_stage = Some(StatsWriteStage::StatsGate as usize);
         batch.observe(None, &t);
+        assert_eq!((batch.cursor_busy, batch.events_pending), (1, 0));
         assert_eq!(
             (
                 batch.attempted,

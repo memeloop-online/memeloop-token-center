@@ -58,6 +58,102 @@ async fn assert_allocation_once(db: &Database, key: &AuthenticatedKey, now: i64)
     assert_eq!(usage.iter().map(|row| row.requests).sum::<u64>(), 1);
 }
 
+#[tokio::test]
+async fn postgres_worker_commits_new_and_old_facts_while_events_are_blocked() {
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
+        return;
+    };
+    let isolated = PostgresTestDatabase::create(&url).await;
+    let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    let db = db
+        .with_auxiliary_pool_max_connections(4)
+        .with_terminal_stats_write_enabled(true)
+        .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
+        .unwrap();
+    assert!(db.terminal_fact_capacity(4) <= 2);
+    let (_, oldest_reservation, oldest) = deferred_success(&db).await;
+    let (_, _, middle) = deferred_success(&db).await;
+    let (_, newest_reservation, newest) = deferred_success(&db).await;
+    let now = unix_millis();
+    for (id, time) in [
+        (oldest, now - 3_600_000),
+        (middle, now - 1000),
+        (newest, now),
+    ] {
+        sqlx::query("UPDATE terminal_projection_outbox SET completed_at=$2 WHERE request_id=$1")
+            .bind(id.to_string())
+            .bind(time)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+    let mut cursor = db.pool.begin().await.unwrap();
+    crate::db::requests::lock_request_event_cursor(&mut cursor)
+        .await
+        .unwrap();
+    assert!(db.terminal_fact_capacity(4) <= 1);
+    assert!(
+        db.claim_terminal_stats_batch(Uuid::now_v7(), 4)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for id in [newest, oldest] {
+        let owner = Uuid::now_v7();
+        let claims = db.claim_terminal_batch(owner, 1, true).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].request_id, id);
+        let write = db.write_claimed_terminal_stats_with_timings(owner, claims[0]);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), write)
+                .await
+                .expect("statistics cannot wait for the event cursor")
+                .0
+                .unwrap()
+        );
+        assert!(
+            !db.write_claimed_terminal_stats_with_timings(owner, claims[0])
+                .await
+                .0
+                .unwrap()
+        );
+        assert!(projected_event_ids(&db, id).await.is_empty());
+        let receipt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM terminal_projection_outbox t
+             JOIN request_stats_facts f ON f.request_id=t.request_id
+             JOIN usage_analysis_daily a ON a.key_id=t.key_id AND a.requests=1 AND a.cost_micros=f.cost_micros
+             WHERE t.request_id=$1 AND t.statistics_outcome='applied'
+               AND t.account_projected_at IS NOT NULL AND t.projected_at IS NULL")
+            .bind(id.to_string()).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(receipt, 1);
+    }
+    let remaining = db
+        .claim_terminal_batch(Uuid::now_v7(), 4, true)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].request_id, middle);
+    cursor.rollback().await.unwrap();
+    // A settled envelope can follow the operational one on a later pass.
+    db.publish_pending_proxy_started_events().await.unwrap();
+    db.publish_pending_proxy_started_events().await.unwrap();
+    let owner = Uuid::now_v7();
+    let notifications = db.claim_terminal_stats_write_tasks(owner, 4).await.unwrap();
+    for (id, reservation) in [(oldest, oldest_reservation), (newest, newest_reservation)] {
+        assert!(notifications.contains(&id));
+        assert!(
+            db.write_claimed_terminal_stats_task(owner, id)
+                .await
+                .unwrap()
+        );
+        assert_counts(&db, id, reservation.id, 1).await;
+    }
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
 async fn exact_contract(db: &Database) {
     let (key, reservation, id) = admitted(db, true).await;
     db.finish_proxy_request_deferred(finish(&key, &reservation, id))

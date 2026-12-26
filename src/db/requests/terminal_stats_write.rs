@@ -23,6 +23,7 @@ const LIVE_STATS_WINDOW_MILLIS: i64 = 15 * 60 * 1_000;
 pub(crate) struct TerminalStatsClaim {
     pub(crate) request_id: Uuid,
     account_projected: bool,
+    facts_only: bool,
 }
 
 impl From<Uuid> for TerminalStatsClaim {
@@ -30,6 +31,7 @@ impl From<Uuid> for TerminalStatsClaim {
         Self {
             request_id,
             account_projected: false,
+            facts_only: false,
         }
     }
 }
@@ -720,6 +722,30 @@ impl Database {
         lease_owner: Uuid,
         limit: i64,
     ) -> Result<Vec<TerminalStatsClaim>, AppError> {
+        self.claim_terminal_batch(lease_owner, limit, false).await
+    }
+
+    // Share the existing worker pool. Do not pre-lease more facts than can
+    // start now, and leave at least half of the spare slots for other duties.
+    pub(crate) fn terminal_fact_capacity(&self, limit: i64) -> i64 {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql)
+            || !self.can_drain_deferred_terminal_events()
+        {
+            return 0;
+        }
+        let busy = (self.pool.size() as usize).saturating_sub(self.pool.num_idle());
+        let spare = (self.pool.options().get_max_connections() as usize).saturating_sub(busy);
+        limit
+            .min(i64::from(self.auxiliary_pool_max_connections()))
+            .min((spare / 2) as i64)
+    }
+
+    pub(crate) async fn claim_terminal_batch(
+        &self,
+        lease_owner: Uuid,
+        limit: i64,
+        facts_only: bool,
+    ) -> Result<Vec<TerminalStatsClaim>, AppError> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
@@ -729,9 +755,24 @@ impl Database {
             DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
             DatabaseBackend::Sqlite => "",
         };
-        let mut eligibility =
-            terminal_claim_eligibility(1, 3, self.can_drain_deferred_terminal_events());
-        if self.can_drain_deferred_terminal_events() {
+        let require_events = !facts_only && self.can_drain_deferred_terminal_events();
+        let mut eligibility = terminal_claim_eligibility(1, 3, require_events);
+        let alias = if facts_only { " AS t" } else { "" };
+        if facts_only {
+            // Only these settled successes can subsequently pass SUCCESS_FACT_MATCH.
+            // Unknown placeholders, failures and pruned rows retain the normal
+            // ordered writer. No event is emitted by this lane.
+            eligibility.push_str(&format!(
+                " AND statistics_outcome IS NULL AND usage_basis='provider_reported'
+                  AND status_code BETWEEN 200 AND 399 AND error_code=''
+                  AND {NO_UNKNOWN_SETTLEMENT}
+                  AND EXISTS (SELECT 1 FROM usage_reservations u WHERE u.id=t.reservation_id
+                              AND u.account_id=t.account_id AND u.key_id=t.key_id
+                              AND u.status='settled' AND u.actual_micros=t.cost_micros)
+                  AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b
+                                  WHERE b.scope='global' AND b.before_day>t.created_at/86400000)"
+            ));
+        } else if require_events {
             let pending = pending_locator_event(self.can_drain_archive_events());
             eligibility.push_str(&format!(
                 " AND NOT EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=terminal_projection_outbox.request_id AND {pending})"
@@ -740,11 +781,12 @@ impl Database {
         // Always reserve FIFO progress. A single-slot worker alternates across
         // ticks, including when different Database clones service those ticks.
         let live_limit = if limit == 1 {
-            i64::from(
-                !self
-                    .terminal_fifo_turn
-                    .fetch_xor(true, std::sync::atomic::Ordering::Relaxed),
-            )
+            let turn = if facts_only {
+                &self.terminal_fact_fifo_turn
+            } else {
+                &self.terminal_fifo_turn
+            };
+            i64::from(!turn.fetch_xor(true, std::sync::atomic::Ordering::Relaxed))
         } else {
             limit - (limit / 4).max(1)
         };
@@ -767,7 +809,7 @@ impl Database {
                 ("", "completed_at, request_id")
             };
             let statement = format!(
-                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id, account_projected_at"
+                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox{alias} WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id, account_projected_at"
             );
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(lease_owner.to_string())
@@ -808,6 +850,7 @@ impl Database {
                 Some(TerminalStatsClaim {
                     request_id: parse_uuid(id).ok()?,
                     account_projected,
+                    facts_only,
                 })
             })
             .collect();
@@ -835,7 +878,12 @@ impl Database {
         lease_owner: Uuid,
         claim: TerminalStatsClaim,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
-        self.write_terminal_stats_with_recovery(lease_owner, claim, TerminalWriteMode::Worker)
+        let mode = if claim.facts_only {
+            TerminalWriteMode::HistoricalStats
+        } else {
+            TerminalWriteMode::Worker
+        };
+        self.write_terminal_stats_with_recovery(lease_owner, claim, mode)
             .await
     }
 
@@ -903,6 +951,13 @@ impl Database {
         }
         timings.enter(StatsWriteStage::FactWrite);
         let pruned = task.try_get::<i64, _>("pruned")? != 0;
+        if pruned && claim.facts_only {
+            // Retention advanced after claim. Only the event-fenced lane can
+            // publish a pruned acknowledgement.
+            transaction.rollback().await?;
+            self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+            return Ok(false);
+        }
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
@@ -1061,6 +1116,8 @@ impl Database {
         if self.can_drain_deferred_terminal_events() {
             let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
             if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
+                timings.cursor_busy = cursor_busy;
+                timings.events_pending = !cursor_busy;
                 transaction.rollback().await?;
                 // Only a committed fact can cross the rollback boundary. A
                 // started duty still belongs to its original transaction.
