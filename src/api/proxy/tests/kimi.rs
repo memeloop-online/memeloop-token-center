@@ -1240,7 +1240,7 @@ async fn opaque_checkpoint_requires_an_authorized_native_route() {
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
 
     let native = MockServer::start().await;
-    add_native_chat_standby_route(&fixture, "opaque-native", &native.uri()).await;
+    add_native_chat_standby_route(&fixture, "compatibility-route-opaque", &native.uri()).await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))
         .respond_with(ResponseTemplate::new(200).set_body_json(completed_response_with_usage(2, 1)))
