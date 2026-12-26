@@ -91,12 +91,15 @@ async fn recovery_pages_contract(database: &Database) {
         None
     );
     // Already queued rows still advance the cursor without loading owner fields.
+    // PostgreSQL also has an earlier recovered row. Inspect the inclusive upper bound.
     let projected: (String, Option<String>, Option<String>, Option<String>, i64) =
         sqlx::query_as(Database::UNKNOWN_RECOVERY_PAGE)
             .bind("00000000-0000-0000-0000-000000000063")
             .bind(first.request_id.to_string())
-            .fetch_one(&database.pool)
+            .fetch_all(&database.pool)
             .await
+            .unwrap()
+            .pop()
             .unwrap();
     assert_eq!(
         projected,
