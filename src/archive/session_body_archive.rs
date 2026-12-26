@@ -30,7 +30,24 @@ fn character_count(bytes: &[u8]) -> u64 {
 fn invalid() -> AppError {
     AppError::storage("session_body_json_invalid")
 }
-fn io_error(_: impl std::fmt::Display) -> AppError {
+fn io_error(error: impl Into<io::Error>) -> AppError {
+    // Keep the sanitized store/pool classification across the blocking
+    // reader and writer adapters. Never classify a digest mismatch as a timeout.
+    if let Some(inner) = error.into().into_inner()
+        && let Ok(error) = inner.downcast::<AppError>()
+        && matches!(
+            &*error,
+            AppError::Storage {
+                code: "object_storage_failed",
+                ..
+            } | AppError::Capacity {
+                code: "database_pool_exhausted",
+                ..
+            }
+        )
+    {
+        return *error;
+    }
     AppError::storage("session_body_stream_failed")
 }
 
@@ -1689,6 +1706,26 @@ mod tests {
                 assert_eq!(reference.chars, decoded.to_string().chars().count() as u64);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn download_failure_keeps_only_safe_retry_facts() {
+        let failure = object_store::Error::Generic {
+            store: "test",
+            source: Box::new(io::Error::other("SECRET")),
+        };
+        let chunks = futures_util::stream::iter([Ok(Bytes::from_static(b"x")), Err(failure)]);
+        let mut stream = super::super::download::verified_download_stream(Box::pin(chunks), 1);
+        let error = io_error(stream.next().await.unwrap().unwrap_err());
+        assert!(!format!("{error:?}").contains("SECRET"));
+        assert!(
+            matches!(error, AppError::Storage { code: "object_storage_failed", facts }
+            if facts.kind == Some("transport_or_service"))
+        );
+        assert_eq!(
+            io_error(io::Error::other("digest mismatch")).diagnostic_category(),
+            "session_body_stream_failed"
+        );
     }
 
     #[tokio::test]

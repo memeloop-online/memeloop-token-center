@@ -123,18 +123,8 @@ impl From<ConversationContentError> for AppError {
 }
 
 impl Database {
-    // A failed renewal or object read can end a worker before the final
-    // archive transaction. Do not leave a stopped worker's five-minute
-    // claim in place. The normal deferral CAS excludes completed, already
-    // deferred and reassigned rows; never replay a write in this task.
-    pub(crate) async fn defer_transient_archive_failure(
-        &self,
-        foreground: &Database,
-        owner: Uuid,
-        request: Uuid,
-        error: &AppError,
-    ) -> Result<(), AppError> {
-        let transient = match error {
+    pub(crate) fn is_transient_archive_failure(&self, error: &AppError) -> bool {
+        match error {
             AppError::Capacity {
                 code: "database_pool_exhausted",
                 facts,
@@ -151,8 +141,21 @@ impl Database {
                     && facts.kind == Some("database_busy")
             }
             _ => false,
-        };
-        if !transient {
+        }
+    }
+
+    // A failed renewal or object read can end a worker before the final
+    // archive transaction. Do not leave a stopped worker's five-minute
+    // claim in place. The normal deferral CAS excludes completed, already
+    // deferred and reassigned rows; never replay a write in this task.
+    pub(crate) async fn defer_transient_archive_failure(
+        &self,
+        foreground: &Database,
+        owner: Uuid,
+        request: Uuid,
+        error: &AppError,
+    ) -> Result<(), AppError> {
+        if !self.is_transient_archive_failure(error) {
             return Ok(());
         }
         // Never borrow a shared foreground slot. A saturated auxiliary pool
@@ -160,27 +163,26 @@ impl Database {
         if Arc::ptr_eq(self.pool.diagnostics(), foreground.pool.diagnostics()) {
             return Err(AppError::storage("archive_retry_pool_shared"));
         }
-        let timeout = || AppError::storage("archive_retry_handoff_timeout");
-        let mut connection = match self.pool.try_acquire() {
-            Some(connection) => connection,
-            // Bound lazy connection setup independently of the actual write.
-            None if self.pool.size() < self.pool.options().get_max_connections() => {
-                tokio::time::timeout(crate::worker::WRITE_INTERVAL, self.pool.acquire())
-                    .await
-                    .map_err(|_| timeout())??
-            }
-            None => return Err(AppError::storage("archive_retry_pool_busy")),
-        };
-        connection.query_phase(false);
-        // One tick is not a SQL deadline: cancelling a slow CAS can leave the
-        // full body lease in place. Allow one bounded pool budget, never replay.
-        let write_budget = foreground
+        let budget = foreground
             .pool
             .options()
             .get_acquire_timeout()
             .max(crate::worker::WRITE_INTERVAL);
-        tokio::time::timeout(
-            write_budget,
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut connection = match self.pool.try_acquire() {
+            Some(connection) => connection,
+            // Lazy connection setup and the fenced write share one deadline.
+            // A scheduling tick is not a connection establishment timeout.
+            None if self.pool.size() < self.pool.options().get_max_connections() => {
+                tokio::time::timeout_at(deadline, self.pool.acquire())
+                    .await
+                    .map_err(|_| AppError::storage("archive_retry_connect_timeout"))??
+            }
+            None => return Err(AppError::storage("archive_retry_pool_busy")),
+        };
+        connection.query_phase(false);
+        tokio::time::timeout_at(
+            deadline,
             Self::defer_session_body_retry(
                 &mut *connection,
                 owner,
@@ -189,7 +191,7 @@ impl Database {
             ),
         )
         .await
-        .map_err(|_| timeout())??;
+        .map_err(|_| AppError::storage("archive_retry_handoff_timeout"))??;
         connection.finish();
         Ok(())
     }

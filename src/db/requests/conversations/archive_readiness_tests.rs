@@ -1699,6 +1699,50 @@ async fn transient_archive_read_contract(url: String) {
 }
 
 #[tokio::test]
+async fn late_preparation_transport_failure_does_not_inherit_five_minute_backoff() {
+    run_sqlite(|url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url,
+            false,
+            None,
+            None,
+            ArchiveBeforeTerminal::Bound,
+            true,
+        )
+        .await;
+        let owner = fixture.claim_ready().await;
+        let id = fixture.request_id;
+        let db = &fixture.state.db;
+        sqlx::query("UPDATE conversation_projection_outbox SET attempts=7 WHERE request_id=$1")
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let start = unix_millis();
+        let error = Database::with_semantic_coverage_fault(
+            "source_prepare_transport",
+            crate::worker::archive_session_body(&fixture.state, owner, id),
+        )
+        .await
+        .unwrap_err();
+        assert!(db.is_transient_archive_failure(&error));
+        let until: i64 = sqlx::query_scalar(
+            "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+             WHERE request_id=$1 AND projected_at IS NULL AND attempts=7
+               AND lease_owner='terminal-v118' AND terminal_lease_owner IS NULL",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!((start + 1000..=unix_millis() + 2000).contains(&until));
+        let replacement = fixture.claim().await;
+        fixture.assert_completed_by(replacement, true).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sqlite_transient_object_read_yields_unfinished_archive() {
     run_sqlite(transient_archive_read_contract).await;
 }
@@ -1802,6 +1846,48 @@ async fn postgres_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
         Some("archive pool handoff regression requires CI PostgreSQL"),
         archive_pool_exhaustion_contract,
     )
+    .await;
+}
+
+#[tokio::test]
+async fn cold_archive_handoff_can_connect_past_one_worker_tick() {
+    run_sqlite(|url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url,
+            false,
+            None,
+            None,
+            ArchiveBeforeTerminal::Bound,
+            true,
+        )
+        .await;
+        let owner = fixture.claim_ready().await;
+        let db = &fixture.state.db;
+        let mut auxiliary = fixture.state.persistence_db.clone();
+        auxiliary.pool = db
+            .pool
+            .options()
+            .clone()
+            .min_connections(0)
+            .after_connect(|_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(
+                        crate::worker::WRITE_INTERVAL + std::time::Duration::from_millis(100),
+                    )
+                    .await;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(db.pool.connect_options().as_ref().clone())
+            .into();
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        let start = unix_millis();
+        auxiliary
+            .defer_transient_archive_failure(db, owner, fixture.request_id, &error)
+            .await
+            .unwrap();
+        assert_short_archive_retry(&fixture, owner, &error, start).await;
+    })
     .await;
 }
 
