@@ -624,9 +624,9 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     .await
     .unwrap();
     assert_eq!(count, 1);
-    // Yesterday at noon UTC: the two-day cycle has two half-day edges
-    // and one full day. Every fact is also projected into both rollups.
-    let reset = now / 86_400_000 * 86_400_000 - 43_200_000;
+    // Yesterday at 12:30 UTC: two partial hours surround complete hours.
+    // Each fact also contributes to both rollups, so double counts are visible.
+    let reset = now / 86_400_000 * 86_400_000 - 41_400_000;
     let mut past = value.clone();
     past.started_at = reset - 500;
     past.observed_at = reset - 100;
@@ -653,6 +653,8 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         (-172_800_000_i64, "USD", 11_i64),
         (-86_400_000, "USD", 13),
         (-18_000_000_i64, "USD", 3_i64),
+        (-16_200_000, "USD", 7), // 08:00: first complete hour
+        (-1_800_000, "USD", 9),  // 12:00: start of the final partial hour
         (-1, "USD", 4),
         (-2, "EUR", 5),
         (0, "USD", 8),
@@ -680,7 +682,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         rows[1]["costs"],
         json!([
             {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
-            {"model":"example","currency":"USD","requests":4,"cost_micros":31}
+            {"model":"example","currency":"USD","requests":6,"cost_micros":47}
         ])
     );
     assert_eq!(rows[0]["remaining_fraction"], 0.32);
@@ -689,7 +691,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         rows[0]["costs"],
         json!([
             {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
-            {"model":"example","currency":"USD","requests":2,"cost_micros":7}
+            {"model":"example","currency":"USD","requests":4,"cost_micros":23}
         ])
     );
     assert!(

@@ -58,30 +58,32 @@ impl Database {
             DatabaseBackend::PostgreSql => "SELECT jsonb_array_elements_text(CAST($1 AS jsonb))",
             DatabaseBackend::Sqlite => "SELECT value FROM json_each($1)",
         };
-        // Aggregate before attaching evidence. Different windows may overlap;
+        // Use the indexed hourly totals even for short provider windows.
+        // Only the two partial hours need facts. Different windows may overlap;
         // costs belong to each interval separately, never sum across windows.
         // Match usage_analysis: request facts also contain audio transcription
         // tagged as generation. source_kind alone cannot select the fact table.
         let statement = format!(
             "WITH cycles AS (
-            SELECT h.*, (h.window_start+86399999)/86400000 AS first_day,
-                   h.reset_at/86400000 AS end_day
+            SELECT h.*, (h.window_start+3599999)/3600000 AS first_hour,
+                   h.reset_at/3600000 AS end_hour
             FROM upstream_quota_history h JOIN tenants t ON t.id=h.tenant_id
             WHERE h.upstream_account_id IN ({ids}) AND t.external_id=$2
               AND h.reset_at >= $3 AND h.reset_at < $4 AND h.reset_at <= $5
         ), edges AS (
             SELECT tenant_id,upstream_account_id,reset_at,window_id,window_start AS lo,
-                   CASE WHEN first_day < end_day THEN first_day*86400000 ELSE reset_at END AS hi
+                   CASE WHEN first_hour < end_hour THEN first_hour*3600000 ELSE reset_at END AS hi
             FROM cycles
+            WHERE window_start <> first_hour*3600000 OR first_hour >= end_hour
             UNION ALL
-            SELECT tenant_id,upstream_account_id,reset_at,window_id,end_day*86400000,reset_at
-            FROM cycles WHERE first_day < end_day
+            SELECT tenant_id,upstream_account_id,reset_at,window_id,end_hour*3600000,reset_at
+            FROM cycles WHERE first_hour < end_hour AND end_hour*3600000 < reset_at
         ), activity AS (
             SELECT h.upstream_account_id,h.reset_at,h.window_id,a.model,a.currency,a.requests,a.cost_micros
-            FROM cycles h JOIN usage_analysis_daily a ON a.tenant_id=h.tenant_id
+            FROM cycles h JOIN usage_analysis_hourly a ON a.tenant_id=h.tenant_id
               AND a.upstream_account_id=h.upstream_account_id AND a.upstream_account_id <> ''
               AND a.source_kind IN ('request','generation')
-              AND a.day_bucket >= h.first_day AND a.day_bucket < h.end_day
+              AND a.hour_bucket >= h.first_hour AND a.hour_bucket < h.end_hour
             UNION ALL
             SELECT h.upstream_account_id,h.reset_at,h.window_id,f.model,f.currency,1,f.cost_micros
             FROM edges h JOIN request_stats_facts f ON f.tenant_id=h.tenant_id
