@@ -1229,6 +1229,10 @@ fn flush_owned_bare_parts(turns: &mut Vec<SessionBodyTurn>, parts: &mut Vec<Valu
     }
 }
 
+pub(crate) fn is_compaction_event(kind: &str) -> bool {
+    matches!(kind, "compaction_trigger" | "compaction")
+}
+
 fn turn_from_owned_entry(mut entry: Value, origin: &str) -> SessionBodyTurn {
     let mut reasoning = Vec::new();
     if push_reasoning_part(&mut reasoning, &entry) {
@@ -1253,7 +1257,10 @@ fn turn_from_owned_entry(mut entry: Value, origin: &str) -> SessionBodyTurn {
         )
         .to_owned();
     // Entry-level tool fields retain the existing protocol-specific serialization.
-    if kind == "function_call" || kind == "function_call_output" || role == "tool" {
+    if is_compaction_event(kind)
+        || matches!(kind, "function_call" | "function_call_output")
+        || role == "tool"
+    {
         return turn_from_entry(&entry, origin);
     }
     let call_id = entry
@@ -1428,12 +1435,23 @@ fn turn_from_entry(entry: &Value, origin: &str) -> SessionBodyTurn {
     let role = entry.get("role").and_then(Value::as_str).unwrap_or(
         if matches!(kind, "function_call" | "function_call_output") {
             "tool"
-        } else if origin == "return" {
+        } else if kind == "compaction" || origin == "return" {
             "assistant"
         } else {
             "user"
         },
     );
+    if is_compaction_event(kind) {
+        // Keep only the event discriminator, never checkpoint data or provider IDs.
+        return SessionBodyTurn {
+            role: role.into(),
+            origin: origin.into(),
+            parts: vec![SessionBodyPart {
+                kind: kind.into(),
+                ..empty_part()
+            }],
+        };
+    }
     let call_id = entry
         .get("call_id")
         .and_then(Value::as_str)
@@ -2539,6 +2557,54 @@ mod tests {
         assert!(streamed_atoms(b"{").is_err());
         assert!(streamed_atoms(b"{\"messages\":[1,]}").is_err());
         assert!(streamed_atoms(b"{\"messages\":[1}").is_err());
+    }
+
+    #[test]
+    fn replayed_checkpoint_extends_the_return_prefix_without_changing_its_role() {
+        let trigger = json!({"type":"compaction_trigger"});
+        let checkpoint = json!({"type":"compaction","encrypted_content":"private"});
+        let first = session_body_from_documents(
+            &json!({"input":[trigger]}),
+            &json!({"output":[checkpoint]}),
+        );
+        let replay = SessionBody::from_request_document(json!({"input":[
+            trigger, checkpoint, {"role":"user","content":"next"}
+        ]}));
+        let (original, prefix) = first.into_prefix();
+        let (echo, nodes, _) = replay.into_archive_parts();
+        assert_eq!(original[0].role, "user");
+        assert_eq!(original[1].role, "assistant");
+        assert_eq!(echo[1].role, "assistant");
+        assert_eq!(original[1].content["origin"], "return");
+        assert_eq!(echo[1].content["origin"], "request");
+        let legacy = digest_value(&json!({"role":"assistant","parts":[]}));
+        assert_ne!(original[1].content_hash, legacy);
+        assert_eq!(prefix, nodes[..2]);
+        assert_eq!(infer_relation(&original, &echo).0, RelationKind::Continues);
+    }
+
+    #[test]
+    fn compaction_events_keep_only_their_kind_in_both_archive_paths() {
+        let checkpoint = json!({"type":"compaction","id":"private","encrypted_content":"secret"});
+        let request =
+            json!({"input":[{"type":"compaction_trigger"},checkpoint,{"type":"message"}]});
+        let response = json!({"output":[checkpoint]});
+        let borrowed = session_body_from_documents(&request, &response);
+        let mut owned = SessionBody::from_request_document(request);
+        owned.append_return_document(response);
+        assert_eq!(owned, borrowed);
+        let (atoms, _, _) = owned.into_archive_parts();
+        for (index, kind) in [
+            (0, "compaction_trigger"),
+            (1, "compaction"),
+            (3, "compaction"),
+        ] {
+            assert_eq!(
+                atoms[index].content["parts"],
+                json!([{"part_index":0,"kind":kind}])
+            );
+        }
+        assert_eq!(atoms[2].content["parts"], json!([]));
     }
 
     #[test]

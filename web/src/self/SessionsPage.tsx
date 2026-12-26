@@ -17,10 +17,11 @@ import { useSelfRequestRefresh } from './useSelfRequestRefresh';
 import './requestFilters.css';
 import '../styles/request-surfaces.css';
 
-export function SessionsPage({ credential, credentialView, focusSessionId, onOpenRequest }: {
+export function SessionsPage({ credential, credentialView, focusSessionId, focusRequestId, onOpenRequest }: {
   credential: string;
   credentialView: KeyView;
   focusSessionId?: string;
+  focusRequestId?: string;
   onOpenRequest: (request: RequestView) => void;
 }) {
   const { locale, t } = useI18n();
@@ -95,7 +96,10 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
       else historyLoaded.current = false;
       if (!before && focusSessionId) {
         const focused = response.sessions.find((session) => session.session_id === focusSessionId);
-        if (focused) void selectSession(focused);
+        if (focused) {
+          focusDetail.current = true;
+          void selectSession(focused);
+        }
         else setListError(t('self.resourceMissing'));
       } else if (!before && response.sessions[0]) {
         void selectSession(response.sessions[0]);
@@ -236,7 +240,7 @@ export function SessionsPage({ credential, credentialView, focusSessionId, onOpe
               : <Button appearance="secondary" onClick={() => void selectSession(selected)}>{t('sessions.retryDetail')}</Button>}
             {!detail && <Button appearance="secondary" onClick={returnToList}>{t('common.close')}</Button>}
           </>}>{detailError.message}</Notice>}
-          {detail && <SessionDetailSurface detail={detail} marker={markers.get(detail.session_id)} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={returnToList} />}
+          {detail && <SessionDetailSurface detail={detail} initialRequestId={detail.session_id === focusSessionId ? focusRequestId : undefined} marker={markers.get(detail.session_id)} summary={selected} currency={credentialView.currency} loading={detailLoading} onLoadOlder={() => void fetchEarlierDetail()} loadReplayArchive={loadReplayArchive} loadArchiveRange={loadArchiveRange} contextLoader={contextLoader} semanticLoader={semanticLoader} onSelect={(request) => { closeSession(); onOpenRequest(request); }} onClose={returnToList} />}
         </div>
       </div>
     </article>

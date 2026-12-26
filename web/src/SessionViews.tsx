@@ -334,7 +334,8 @@ function SessionActivity({ detail, summary, currency, loading, onSelect }: {
   </div>;
 }
 
-export function SessionDetailSurface({ detail, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, marker = '' }: {
+export function SessionDetailSurface({ detail, initialRequestId, summary, currency, showDiagnosticIds = false, loading, onLoadOlder, earlierFailure, onSelect, onClose, loadReplayArchive, loadArchiveRange, titleAction, taskRelations, backNav, parentNav, contextLoader, semanticLoader, marker = '' }: {
+  initialRequestId?: string;
   marker?: string;
   detail: LogicalSessionDetail;
   summary?: LogicalSessionSummary;
@@ -382,7 +383,7 @@ export function SessionDetailSurface({ detail, summary, currency, showDiagnostic
     {titleAction}
     {taskRelations}
     {showDiagnosticIds && <div className="session-diagnostics"><Disclosure title={t('sessions.diagnostics')}><small>{t('filter.field.session_id')}</small><code className="break-anywhere">{detail.session_id}</code><CopyDiagnostic value={detail.session_id} kind="session" />{reportedSessionId && <><small>{t('sessions.reportedSession')}</small><code className="break-anywhere">{reportedSessionId}</code><CopyDiagnostic value={reportedSessionId} kind="session" /><small>{t('sessions.identitySource')}</small><span>{reportedIdentitySources.join(' · ')}</span></>}</Disclosure></div>}
-    {semanticLoader && !detail.unlinked && <SemanticSessionPanel key={`${summary?.key_id}:${detail.session_id}`} detail={detail} loader={semanticLoader} />}
+    {semanticLoader && !detail.unlinked && <SemanticSessionPanel key={`${summary?.key_id}:${detail.session_id}:${initialRequestId ?? ''}`} initialRequestId={initialRequestId} detail={detail} loader={semanticLoader} />}
     {!semanticLoader && contextLoader && !detail.unlinked && <SessionContextPanel key={`${summary?.key_id}:${detail.session_id}`} detail={detail} loader={contextLoader} />}
     {!semanticLoader && !(detail.unlinked && detail.session_id.startsWith('unlinked:')) && (contextLoader && !detail.unlinked
       ? <DeferredSessionDetails label={t('sessionReplay.originalArchives')}><SessionReplayPanel detail={detail} scopeKey={summary?.key_id ?? detail.session_id} loadArchiveDetail={loadReplayArchive} loadArchiveRange={loadArchiveRange} onLoadEarlierRequests={onLoadOlder} loadingEarlier={loading} /></DeferredSessionDetails>

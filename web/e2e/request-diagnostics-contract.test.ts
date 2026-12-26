@@ -7,7 +7,6 @@ import type { RequestView, RequestEvent } from '../src/types.js';
 
 const components = await readFile(new URL('../src/components.tsx', import.meta.url), 'utf8');
 const selfDrawers = await readFile(new URL('../src/self/SelfDrawers.tsx', import.meta.url), 'utf8');
-const selfPortal = await readFile(new URL('../src/self/SelfPortal.tsx', import.meta.url), 'utf8');
 const operatorRequests = await readFile(new URL('../src/operator/pages/RequestsPage.tsx', import.meta.url), 'utf8');
 const types = await readFile(new URL('../src/types.ts', import.meta.url), 'utf8');
 
@@ -54,7 +53,6 @@ test('raw supplier details stay viewable without allowlist parsing, and mapped c
 test('both Requests drawers reuse the durable request diagnostics surface and session drilldown', () => {
   assert.match(selfDrawers, /<RequestDiagnostics request=\{detail\}/);
   assert.match(selfDrawers, /onOpenSession/);
-  assert.match(selfPortal, /setRequestDetail\(undefined\); openSession\(sessionId\)/);
   assert.match(operatorRequests, /<RequestDiagnostics request=\{detail\} onOpenSession=\{onOpenSession\}/);
   assert.match(components, /context\.association === 'confirmed'/);
   assert.match(components, /context\.session_id/);

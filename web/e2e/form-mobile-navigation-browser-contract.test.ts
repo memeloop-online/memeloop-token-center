@@ -37,6 +37,13 @@ test('mobile navigation closes before editing and uses an opaque surface', { tim
     await label.waitFor({ state: 'hidden' });
     await toggle.click();
     await label.waitFor({ state: 'visible' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const menu = page.getByRole('button', { name: '打开导航', exact: true });
+    await menu.click();
+    await page.waitForFunction(() => document.activeElement?.closest('.app-sidebar') != null);
+    await page.locator('.app-nav-backdrop').click({ position: { x: 360, y: 350 } });
+    await menu.waitFor();
+    assert.ok(await menu.evaluate(element => document.activeElement === element), 'backdrop dismissal restores focus to the menu');
     await page.setViewportSize({ width: 320, height: 1000 });
     await editProviderAccount(page);
     assert.equal(await page.getByRole('heading', { name: '编辑 研发订阅', exact: true }).count(), 1);

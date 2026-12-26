@@ -144,10 +144,17 @@ const forwardingInputs = new Set([
   'src/plugin/provider_forward.rs',
   'src/plugin/provider_forward/retry.rs',
 ]);
-// Browser fixtures exercise forwarding through mocks. Session detail, however,
-// reads conversations.rs directly; other source readers stay outside the list.
+// The mock browser suite reads these Rust files directly. The separate
+// web-e2e job still exercises the actual server for runtime changes.
+const browserSourceInputs = new Set([
+  'src/api/web.rs',
+  'src/provider/catalog.rs',
+  'src/db/credentials/service_tokens.rs',
+  'src/db/requests/conversations.rs',
+  'src/db/session_analytics.rs',
+]);
 const browserUnchanged = verifiedPr && paths.every(path =>
-  path !== 'src/db/requests/conversations.rs' && (serviceOnly(path) || forwardingInputs.has(path)));
+  !browserSourceInputs.has(path) && (/^src\/.+\.rs$/.test(path) || runtimeInputs.has(path) || forwardingInputs.has(path)));
 const browserContracts = web && !browserUnchanged;
 
 // The migrate CLI and the fixed PostgreSQL plan probes do not run proxy routing
