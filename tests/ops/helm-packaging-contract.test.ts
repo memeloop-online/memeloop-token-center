@@ -156,6 +156,7 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     const output: Record<string, string> = {
       default: render('default'),
       terminalNamespace: render('terminal-namespace', ['--show-only', 'templates/deployment.yaml', '--set-string', `config.terminalNamespace=${'a'.repeat(64)}`]),
+      terminalHistory: render('terminal-history', ['--show-only', 'templates/deployment.yaml', '--set-string', 'config.terminalNamespace=current', '--set-string', 'config.terminalHistoryNamespaces={first,second}']),
       terminalStatsDisabled: render('default', ['--set', 'config.terminalProjectionEnabled=false']),
       terminalProjectionEnabled: render('default', ['--set', 'config.terminalProjectionEnabled=true']),
       terminalStatsAll: render('terminal-projection-all', ['--set', 'config.terminalProjectionEnabled=true', '--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.all.enabled=true', '--set', 'roles.gateway.enabled=false', '--set', 'roles.control.enabled=false', '--set', 'roles.worker.enabled=false']),
@@ -324,6 +325,8 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     assert.ok(!output.default!.includes('MTC_RESPONSES_REQUEST_SPOOL_BYTES'));
     lacks('default', 'name: MTC_TERMINAL_NAMESPACE');
     count('terminalNamespace', /name: MTC_TERMINAL_NAMESPACE\n\s+value: "a{64}"/, 3);
+    lacks('terminalNamespace', 'name: MTC_TERMINAL_HISTORY_NAMESPACES');
+    count('terminalHistory', /name: MTC_TERMINAL_HISTORY_NAMESPACES\n\s+value: "first,second"/, 3);
     count('default', /name: MTC_RESPONSES_REQUEST_SPOOL_PATH\n\s+value: \/var\/lib\/memeloop-token-center\/request-spool/, 2);
     assert.ok(!output.default!.includes('responses-request-spool'));
     const deployments = parseAllDocuments(output.default!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment');
@@ -444,6 +447,10 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['config.terminalProjectionEnabled=not-a-boolean'], ['config.terminalProjectionEnabled=1'],
       ['config.terminalNamespace='], ['config.terminalNamespace=.'], ['config.terminalNamespace=..'],
       ['config.terminalNamespace=../escape'], [`config.terminalNamespace=${'a'.repeat(129)}`],
+      ['config.terminalHistoryNamespaces[0]=old'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces[0]=current'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces[0]=../old'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces={old,old}'],
       ['config.archiveSpoolCompression.enabled=not-a-boolean'], ['config.archiveSpoolCompression.unknown=true'],
       ['config.archiveObjectCompression.enabled=not-a-boolean'], ['config.archiveObjectCompression.unknown=true'],
       ['config.proxyMemoryBudgetBytes=268435455'], ['config.proxyMemoryBudgetBytes=2147483649'],

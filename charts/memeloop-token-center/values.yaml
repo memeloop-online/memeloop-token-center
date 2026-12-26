@@ -169,6 +169,8 @@ config:
   # Optional: pin the existing journal directory name before changing the database URL.
   # Use the same value across roles, unique per database. Omit for the legacy URL hash.
   # terminalNamespace: "example-ledger"
+  # Only list previous names for this same database. New writes use terminalNamespace.
+  # terminalHistoryNamespaces: ["example-ledger-old"]
   deferredRequestEvents: "off"
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
   databaseMaxConnections: 4

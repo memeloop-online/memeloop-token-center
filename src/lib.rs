@@ -409,8 +409,12 @@ impl AppState {
         let proxy_lifecycles =
             proxy_lifecycle::ProxyLifecycleCounter::with_renewals(early_db.clone());
         let (early_path, pending_path) = config.terminal_journal_paths();
-        let early_requests =
-            early_request::Journal::with_background(early_path, early_db, background);
+        let early_requests = early_request::Journal::with_background(
+            early_path,
+            archive.terminal_scope(),
+            early_db,
+            background,
+        );
         let pending_terminals = proxy_lifecycle::pending_terminal::Journal::with_background(
             pending_path,
             db.independent_persistence_pool_for("pending-terminals"),

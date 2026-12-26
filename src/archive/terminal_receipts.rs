@@ -10,7 +10,7 @@ use crate::error::AppError;
 
 type TerminalReceipt = (String, Option<[u8; 32]>);
 const TERMINAL_RECEIPT_ROOT: &str = "terminal-receipts/v1";
-const TERMINAL_RECEIPT_READ_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const TERMINAL_RECEIPT_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 fn terminal_receipt_location(namespace: &str, receipt_id: Uuid) -> String {
     format!("{TERMINAL_RECEIPT_ROOT}/{namespace}/{receipt_id}.json")
@@ -30,6 +30,7 @@ impl ArchiveStore {
         &self,
         namespace: &str,
     ) -> Result<impl Stream<Item = Result<TerminalReceipt, AppError>> + Send + '_, AppError> {
+        self.check_terminal_namespace(namespace)?;
         let prefix = archive_path(&format!("terminal-receipts/v1/{namespace}"))?;
         Ok(self.inner.list(Some(&prefix)).filter_map(move |entry| {
             let prefix = prefix.clone();
@@ -52,6 +53,10 @@ impl ArchiveStore {
         &self,
         current_namespace: &str,
     ) -> Result<Vec<String>, AppError> {
+        if let Some(names) = self.terminal_scope() {
+            self.check_terminal_namespace(current_namespace)?;
+            return Ok(names.to_vec());
+        }
         let root = archive_path(TERMINAL_RECEIPT_ROOT)?;
         let listed = self.inner.list_with_delimiter(Some(&root)).await?;
         let root_prefix = format!("{TERMINAL_RECEIPT_ROOT}/");
@@ -76,6 +81,7 @@ impl ArchiveStore {
         namespace: &str,
         receipt_id: Uuid,
     ) -> Result<Option<(String, Bytes)>, AppError> {
+        self.check_terminal_namespace(namespace)?;
         if !valid_receipt_namespace(namespace) {
             return Ok(None);
         }
@@ -99,6 +105,20 @@ impl ArchiveStore {
             bytes.extend_from_slice(&chunk);
         }
         Ok(Some((location, bytes.freeze())))
+    }
+
+    pub(crate) fn terminal_scope(&self) -> Option<&[String]> {
+        self.terminal_scope.as_deref()
+    }
+
+    fn check_terminal_namespace(&self, namespace: &str) -> Result<(), AppError> {
+        if self
+            .terminal_scope()
+            .is_some_and(|names| !names.iter().any(|name| name == namespace))
+        {
+            return Err(AppError::storage("terminal_namespace_out_of_scope"));
+        }
+        Ok(())
     }
 }
 

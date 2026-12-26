@@ -208,6 +208,167 @@ impl Fixture {
     }
 }
 
+async fn pinned_fixture(history: &[&str]) -> Fixture {
+    let mut fixture = Fixture::new().await;
+    let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
+    config.terminal_namespace = Some(CURRENT_NAMESPACE.to_owned().try_into().unwrap());
+    config.terminal_history_namespaces = history
+        .iter()
+        .map(|name| name.to_string().try_into().unwrap())
+        .collect();
+    fixture.archive = crate::archive::ArchiveStore::from_config(&config)
+        .await
+        .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn early_replay_only_drains_explicit_history_directories() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE, "second"]).await;
+    let root = fixture.directory.path().join("early-terminals");
+    let journal = crate::early_request::Journal::with_background(
+        root.join(CURRENT_NAMESPACE),
+        fixture.archive.terminal_scope(),
+        fixture.database.clone(),
+        false,
+    );
+    let now = crate::db::unix_millis();
+    for name in [OLD_NAMESPACE, "second", "other-database"] {
+        let record = crate::db::EarlyRequestTerminal {
+            request_id: Uuid::now_v7(),
+            tenant_id: fixture.claim.tenant_id,
+            key_id: fixture.claim.key_id,
+            created_at: now,
+            completed_at: now,
+            duration_ms: 0,
+            protocol: "openai".into(),
+            model: "recovery-model".into(),
+            status_code: 503,
+            error_code: "no_authorized_upstream_candidate".into(),
+        };
+        write_compact_receipt(
+            &root.join(name),
+            &serde_json::to_vec(&record).unwrap(),
+            record.request_id,
+        )
+        .await
+        .unwrap();
+    }
+    journal.drain_for_test().await;
+    for (name, count) in [(OLD_NAMESPACE, 0), ("second", 0), ("other-database", 1)] {
+        assert_eq!(std::fs::read_dir(root.join(name)).unwrap().count(), count);
+    }
+}
+
+#[tokio::test]
+async fn pinned_receipt_scope_excludes_other_databases_without_history() {
+    let fixture = pinned_fixture(&[]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    assert_eq!(
+        fixture
+            .archive
+            .terminal_receipt_namespaces(CURRENT_NAMESPACE)
+            .await
+            .unwrap(),
+        [CURRENT_NAMESPACE]
+    );
+    assert!(fixture.archive.terminal_receipts(OLD_NAMESPACE).is_err());
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(OLD_NAMESPACE, snapshot.receipt_id)
+            .await
+            .is_err()
+    );
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!((report.missing_receipt, report.settled), (1, 0));
+    assert_eq!(fixture.financial().await.4, 0);
+}
+
+#[tokio::test]
+async fn pinned_history_checks_remote_and_disk_before_settling() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE, "second"]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let mut conflict = snapshot.clone();
+    conflict.claim.as_mut().unwrap().fence = Uuid::now_v7();
+    fixture.store_receipt("other-database", &conflict).await;
+    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    fixture.store_receipt("second", &conflict).await;
+    let journal = Journal::with_archive(
+        fixture.directory.path().join(CURRENT_NAMESPACE),
+        fixture.database.clone(),
+        fixture.archive.clone(),
+    );
+    journal.stop_for_test().await;
+    assert!(
+        !journal
+            .recover_one(&fixture.database, snapshot.clone())
+            .await
+    );
+    assert_eq!(fixture.financial().await.4, 0);
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!((report.incompatible_receipt, report.settled), (1, 0));
+    fixture.store_receipt("second", &snapshot).await;
+    let dir = fixture.directory.path().join("second");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let path = dir.join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, serde_json::to_vec(&conflict).unwrap())
+        .await
+        .unwrap();
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!((report.incompatible_receipt, report.settled), (1, 0));
+    assert!(path.exists());
+    assert_eq!(fixture.financial().await.4, 0);
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!(report.settled, 1);
+    assert_eq!(fixture.financial().await.4, 1);
+}
+
+#[tokio::test]
+async fn pinned_history_recovers_local_only_receipt_by_database_id() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE, "second"]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let dir = fixture.directory.path().join("second");
+    write_compact_receipt(
+        &dir,
+        &serde_json::to_vec(&snapshot).unwrap(),
+        snapshot.receipt_id,
+    )
+    .await
+    .unwrap();
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!(report.settled, 1);
+    assert_eq!(fixture.financial().await.4, 1);
+}
+
 fn provider_usage() -> TokenUsage {
     TokenUsage {
         input_tokens: 5,

@@ -251,6 +251,8 @@ pub struct Config {
     pub responses_request_spool_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_namespace: Option<TerminalNamespace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_history_namespaces: Vec<TerminalNamespace>,
     /// Maximum `/v1/audio/transcriptions` multipart body size. This is kept
     /// independent from Responses so audio uploads cannot widen text ingress.
     #[serde(default = "default_audio_body_max_bytes")]
@@ -537,6 +539,24 @@ impl OperatorOidcTiming {
 }
 
 impl Config {
+    pub(crate) fn terminal_scope(&self) -> Result<Option<Vec<String>>, ConfigError> {
+        let Some(current) = &self.terminal_namespace else {
+            return if self.terminal_history_namespaces.is_empty() {
+                Ok(None)
+            } else {
+                Err(ConfigError::InvalidTerminalHistory)
+            };
+        };
+        let mut names = vec![current.0.clone()];
+        for name in &self.terminal_history_namespaces {
+            if names.contains(&name.0) {
+                return Err(ConfigError::InvalidTerminalHistory);
+            }
+            names.push(name.0.clone());
+        }
+        Ok(Some(names))
+    }
+
     pub(crate) fn terminal_journal_paths(&self) -> (std::path::PathBuf, std::path::PathBuf) {
         let root = std::path::Path::new(&self.responses_request_spool_path);
         // Keep the original URL fingerprint byte-for-byte unless explicitly pinned.
@@ -635,6 +655,16 @@ impl Config {
                 Err(env::VarError::NotPresent) => None,
                 Err(env::VarError::NotUnicode(_)) => {
                     return Err(ConfigError::InvalidTerminalNamespace);
+                }
+            },
+            terminal_history_namespaces: match env::var("MTC_TERMINAL_HISTORY_NAMESPACES") {
+                Ok(value) => value
+                    .split(',')
+                    .map(|s| s.to_owned().try_into())
+                    .collect::<Result<_, ConfigError>>()?,
+                Err(env::VarError::NotPresent) => Vec::new(),
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::InvalidTerminalHistory);
                 }
             },
             audio_body_max_bytes: env_u32(
@@ -760,6 +790,7 @@ impl Config {
             runtime_profiling_enabled: env_bool("MTC_RUNTIME_PROFILING_ENABLED", false),
         };
         config.validate_proxy_memory_budget()?;
+        config.terminal_scope()?;
         Ok(config)
     }
 
@@ -808,6 +839,7 @@ impl Config {
                 .to_string_lossy()
                 .into_owned(),
             terminal_namespace: None,
+            terminal_history_namespaces: Vec::new(),
             audio_body_max_bytes: DEFAULT_AUDIO_BODY_MAX_BYTES,
             responses_body_read_concurrency: DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             upstream_health: UpstreamHealthConfig::DEFAULT,
@@ -1030,6 +1062,10 @@ pub enum ConfigError {
     )]
     InvalidTerminalNamespace,
     #[error(
+        "MTC_TERMINAL_HISTORY_NAMESPACES requires a pinned MTC_TERMINAL_NAMESPACE and distinct historical names"
+    )]
+    InvalidTerminalHistory,
+    #[error(
         "S3 timeouts must be bounded: connect/readiness 100..30000 ms, request 100..120000 ms, connect <= request"
     )]
     InvalidS3Timeouts,
@@ -1090,6 +1126,26 @@ mod tests {
         document["terminal_namespace"] = fingerprint.into();
         let pinned: Config = serde_json::from_value(document).unwrap();
         assert_eq!(pinned.terminal_journal_paths(), legacy);
+    }
+
+    #[test]
+    fn terminal_history_requires_a_pin_and_distinct_names() {
+        let mut config = Config::for_test("sqlite::memory:".into());
+        assert!(config.terminal_scope().unwrap().is_none());
+        config.terminal_history_namespaces = vec!["older".to_owned().try_into().unwrap()];
+        assert!(config.terminal_scope().is_err());
+        config.terminal_namespace = Some("active".to_owned().try_into().unwrap());
+        config
+            .terminal_history_namespaces
+            .push("old".to_owned().try_into().unwrap());
+        assert_eq!(
+            config.terminal_scope().unwrap().unwrap(),
+            ["active", "older", "old"]
+        );
+        for invalid in ["active", "older"] {
+            config.terminal_history_namespaces[1] = invalid.to_owned().try_into().unwrap();
+            assert!(config.terminal_scope().is_err());
+        }
     }
 
     #[test]

@@ -624,6 +624,7 @@ fn recovery_snapshot_matches(
 fn verified_recovery_snapshot(
     sources: Vec<bytes::Bytes>,
     candidate: &crate::db::PendingProxySettlementRecovery,
+    pinned: bool,
 ) -> RecoveryReceipt {
     if sources.is_empty() {
         return RecoveryReceipt::Missing;
@@ -632,9 +633,15 @@ fn verified_recovery_snapshot(
     let mut selected_value = None;
     for bytes in sources {
         let Ok(mut snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
+            if pinned {
+                return RecoveryReceipt::Incompatible;
+            }
             continue;
         };
         if !recovery_snapshot_matches(&snapshot, candidate) {
+            if pinned {
+                return RecoveryReceipt::Incompatible;
+            }
             continue;
         }
         // The database says this settlement is still pending. A receipt-local
@@ -1560,6 +1567,9 @@ impl Journal {
                     continue;
                 }
             };
+            if !self.pinned_replay_agrees(&snapshot).await {
+                continue;
+            }
             if let Some(archive) = &self.archive {
                 match archive
                     .source_object_exists(&self.receipt_location(receipt_id))
@@ -1572,7 +1582,7 @@ impl Journal {
                     Ok(false) => {}
                 }
             }
-            progressed |= self.recover_one(database, snapshot).await;
+            progressed |= self.recover_verified(database, snapshot).await;
         }
         progressed
     }
@@ -1965,6 +1975,11 @@ impl Journal {
     /// checkpoint while waiting; unknown predecessors never fill an in-memory
     /// backlog or prevent later receipts from being visited.
     async fn recover_one(&self, database: &Database, snapshot: Snapshot) -> bool {
+        self.pinned_replay_agrees(&snapshot).await
+            && self.recover_verified(database, snapshot).await
+    }
+
+    async fn recover_verified(&self, database: &Database, snapshot: Snapshot) -> bool {
         let digest = serde_json::to_vec(&snapshot)
             .ok()
             .map(|bytes| *blake3::hash(&bytes).as_bytes());
@@ -2093,6 +2108,93 @@ impl Journal {
         }
     }
 
+    // Historical copies are evidence, not independent orphan queues. Only a
+    // matching database claim may replay a historical-only pending receipt.
+    async fn append_pinned_local_sources(
+        &self,
+        receipt_id: Uuid,
+        sources: &mut Vec<bytes::Bytes>,
+    ) -> Result<(), crate::error::AppError> {
+        let Some(names) = self.archive.as_ref().and_then(|a| a.terminal_scope()) else {
+            return Ok(());
+        };
+        for name in names {
+            let directory = self.directory.with_file_name(name);
+            let path = directory.join(format!("{receipt_id}.json"));
+            let unreadable = || crate::error::AppError::storage("terminal_receipt_read_failed");
+            match tokio::fs::symlink_metadata(&directory).await {
+                Ok(meta) if meta.is_dir() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err(unreadable()),
+            }
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(meta)
+                    if meta.is_file()
+                        && meta.len() <= crate::archive::TERMINAL_RECEIPT_READ_LIMIT as u64 => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return Err(unreadable()),
+            }
+            match tokio::fs::read(path).await {
+                Ok(bytes)
+                    if !sources
+                        .iter()
+                        .any(|source| source.as_ref() == bytes.as_slice()) =>
+                {
+                    sources.push(bytes.into())
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(unreadable()),
+            }
+        }
+        Ok(())
+    }
+
+    // The orphan and local lanes must not bypass cross-namespace arbitration
+    // by publishing or applying the first copy they happen to encounter.
+    async fn pinned_replay_agrees(&self, snapshot: &Snapshot) -> bool {
+        let Some(archive) = &self.archive else {
+            return true;
+        };
+        let Some(names) = archive.terminal_scope() else {
+            return true;
+        };
+        let receipt_id = snapshot.receipt_id;
+        let mut sources = Vec::new();
+        for name in names {
+            match archive.terminal_receipt_at(name, receipt_id).await {
+                Ok(Some((_, bytes))) => sources.push(bytes),
+                Ok(None) => {}
+                Err(_) => {
+                    tracing::warn!(%receipt_id, "terminal receipt probe failed; replay deferred");
+                    return false;
+                }
+            }
+        }
+        if self
+            .append_pinned_local_sources(receipt_id, &mut sources)
+            .await
+            .is_err()
+        {
+            tracing::warn!(%receipt_id, "local terminal receipt probe failed; replay deferred");
+            return false;
+        }
+        let Ok(expected) = serde_json::to_value(snapshot) else {
+            return false;
+        };
+        for bytes in sources {
+            if let Ok(mut other) = serde_json::from_slice::<Snapshot>(&bytes) {
+                other.financial_ack.clone_from(&snapshot.financial_ack);
+                if serde_json::to_value(other).is_ok_and(|value| value == expected) {
+                    continue;
+                }
+            }
+            tracing::error!(%receipt_id, "conflicting terminal receipts retained; replay deferred");
+            return false;
+        }
+        true
+    }
+
     async fn annotate_recovery_unknown(
         &self,
         database: &Database,
@@ -2151,12 +2253,26 @@ impl Journal {
                     continue;
                 }
             };
-            match verified_recovery_snapshot(sources, &candidate) {
+            let mut sources = sources;
+            if self
+                .append_pinned_local_sources(candidate.receipt_id, &mut sources)
+                .await
+                .is_err()
+            {
+                report.deferred += 1;
+                continue;
+            }
+            let pinned = self
+                .archive
+                .as_ref()
+                .is_some_and(|a| a.terminal_scope().is_some());
+            match verified_recovery_snapshot(sources, &candidate, pinned) {
                 RecoveryReceipt::Missing => {
                     report.missing_receipt += 1;
                     self.annotate_recovery_unknown(database, &candidate).await;
                 }
                 RecoveryReceipt::Incompatible => {
+                    tracing::warn!(receipt_id = %candidate.receipt_id, "incompatible terminal receipt evidence retained");
                     report.incompatible_receipt += 1;
                     self.annotate_recovery_unknown(database, &candidate).await;
                 }
@@ -2168,7 +2284,7 @@ impl Journal {
                             pending_settlement_evidence(&input, snapshot.transport_not_delivered)
                         })
                         .is_some();
-                    if self.recover_one(database, *snapshot).await {
+                    if self.recover_verified(database, *snapshot).await {
                         report.settled += 1;
                     } else if authoritative_evidence {
                         report.deferred += 1;
