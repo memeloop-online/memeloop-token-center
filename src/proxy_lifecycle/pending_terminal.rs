@@ -549,11 +549,22 @@ impl AwaitingEvidence {
     }
 }
 
+struct ReceiptNamespaces {
+    started: tokio::time::Instant,
+    names: Arc<[String]>,
+}
+
+impl ReceiptNamespaces {
+    fn fresh(&self) -> bool {
+        self.started.elapsed() < RECOVERY_MAX_INTERVAL
+    }
+}
+
 pub(crate) struct Journal {
     directory: PathBuf,
     database: Database,
     archive: Option<crate::archive::ArchiveStore>,
-    receipt_namespaces: tokio::sync::watch::Sender<Option<Arc<[String]>>>,
+    receipt_namespaces: tokio::sync::watch::Sender<Option<ReceiptNamespaces>>,
     pending: Mutex<HashMap<Uuid, Pending>>,
     awaiting_evidence: Mutex<AwaitingEvidence>,
     claims: Mutex<HashMap<Uuid, ClaimState>>,
@@ -1517,18 +1528,22 @@ impl Journal {
             _ => DISCOVERY_MIN_INTERVAL,
         };
         let mut interval = minimum;
-        if matches!(lane, RecoveryLane::Orphans) {
-            let Some(mut index) = weak
-                .upgrade()
-                .map(|journal| journal.receipt_namespaces.subscribe())
-            else {
-                return;
-            };
-            if index.wait_for(Option::is_some).await.is_err() {
-                return;
-            }
-        }
         while let Some(journal) = weak.upgrade() {
+            if journal.archive.is_some()
+                && !matches!(lane, RecoveryLane::Namespaces)
+                && journal.complete_namespaces().is_err()
+            {
+                let mut index = journal.receipt_namespaces.subscribe();
+                drop(journal);
+                if index
+                    .wait_for(|value| value.as_ref().is_some_and(ReceiptNamespaces::fresh))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
+            }
             let progressed = match (lane, &journal.archive) {
                 (RecoveryLane::Local, _) => journal.recover_local(database).await,
                 (RecoveryLane::Namespaces, Some(archive)) => {
@@ -1544,28 +1559,65 @@ impl Journal {
             interval = if progressed {
                 minimum
             } else {
-                interval.saturating_mul(2).min(RECOVERY_MAX_INTERVAL)
+                // Leave time for refresh before the last complete inventory expires.
+                let maximum = if matches!(lane, RecoveryLane::Namespaces) {
+                    RECOVERY_MAX_INTERVAL / 2
+                } else {
+                    RECOVERY_MAX_INTERVAL
+                };
+                interval.saturating_mul(2).min(maximum)
             };
             tokio::time::sleep(interval).await;
         }
     }
 
     async fn refresh_namespaces(&self, archive: &crate::archive::ArchiveStore) -> bool {
+        let started = tokio::time::Instant::now();
         let Ok(discovered) = archive
             .terminal_receipt_namespaces(self.receipt_namespace())
             .await
         else {
-            // A transient LIST error must not erase previously discovered sources.
+            let _ = self.receipt_namespaces.send_replace(None);
             return false;
         };
-        let previous = self.receipt_namespaces.borrow().clone();
-        if previous.as_deref() == Some(discovered.as_slice()) {
-            return false;
-        }
+        let next = ReceiptNamespaces {
+            started,
+            names: discovered.into(),
+        };
+        let changed = self.complete_namespaces().ok().as_deref() != Some(next.names.as_ref());
         let _ = self
             .receipt_namespaces
-            .send_replace(Some(discovered.into()));
-        true
+            .send_replace(next.fresh().then_some(next));
+        changed
+    }
+
+    fn complete_namespaces(&self) -> Result<Arc<[String]>, crate::error::AppError> {
+        self.receipt_namespaces
+            .borrow()
+            .as_ref()
+            .filter(|index| index.fresh())
+            .map(|index| index.names.clone())
+            .ok_or_else(|| crate::error::AppError::storage("terminal_receipt_discovery_pending"))
+    }
+
+    /// Only a complete delimiter LIST can rule out additional namespaces.
+    /// Recheck after I/O so a timeout or newly discovered source cannot turn
+    /// an incomplete probe into permission to publish or settle.
+    async fn verified_archive_sources(
+        &self,
+        archive: &crate::archive::ArchiveStore,
+        receipt_id: Uuid,
+    ) -> Result<Vec<(String, bytes::Bytes)>, crate::error::AppError> {
+        let names = self.complete_namespaces()?;
+        let sources = archive
+            .terminal_receipt_sources(self.receipt_namespace(), &names, receipt_id)
+            .await?;
+        if names != self.complete_namespaces()? {
+            return Err(crate::error::AppError::storage(
+                "terminal_receipt_discovery_pending",
+            ));
+        }
+        Ok(sources)
     }
 
     async fn recover_local(&self, database: &Database) -> bool {
@@ -2023,13 +2075,8 @@ impl Journal {
         archive: &crate::archive::ArchiveStore,
         receipt_id: Uuid,
     ) -> Result<Option<Snapshot>, crate::error::AppError> {
-        let namespaces = self.receipt_namespaces.borrow().clone();
-        let mut sources = archive
-            .terminal_receipt_sources(
-                self.receipt_namespace(),
-                namespaces.as_deref().unwrap_or_default(),
-                receipt_id,
-            )
+        let mut sources = self
+            .verified_archive_sources(archive, receipt_id)
             .await?
             .into_iter();
         let Some((location, bytes)) = sources.next() else {
@@ -2037,7 +2084,7 @@ impl Journal {
         };
         // A historical-only copy belongs to the DB-driven recovery path.
         // Never publish a stale local cache over that authority.
-        if namespaces.is_none() || location != self.receipt_location(receipt_id) {
+        if location != self.receipt_location(receipt_id) {
             return Err(crate::error::AppError::storage(
                 "terminal_receipt_replay_deferred",
             ));
@@ -2166,36 +2213,41 @@ impl Journal {
         &self,
         receipt_id: Uuid,
     ) -> Result<Vec<bytes::Bytes>, crate::error::AppError> {
-        if let Some(archive) = &self.archive {
-            let namespaces = self.receipt_namespaces.borrow().clone();
-            let sources = archive
-                .terminal_receipt_sources(
-                    self.receipt_namespace(),
-                    namespaces.as_deref().unwrap_or_default(),
-                    receipt_id,
-                )
-                .await?;
-            // Before first discovery a current hit cannot rule out a conflicting
-            // historical copy, nor can a miss prove the evidence is absent.
-            if namespaces.is_none() {
-                return Err(crate::error::AppError::storage(
-                    "terminal_receipt_discovery_pending",
-                ));
+        let mut sources = Vec::new();
+        let inventory = if let Some(archive) = &self.archive {
+            let names = self.complete_namespaces()?;
+            let remote = self.verified_archive_sources(archive, receipt_id).await?;
+            let current = remote
+                .first()
+                .is_some_and(|(path, _)| *path == self.receipt_location(receipt_id));
+            sources.extend(remote.into_iter().map(|(_, bytes)| bytes));
+            // The current remote key supersedes its own local cache. Without
+            // it, compare local evidence with any historical copies instead.
+            if current {
+                return Ok(sources);
             }
-            if !sources.is_empty() {
-                return Ok(sources.into_iter().map(|(_, bytes)| bytes).collect());
-            }
-        }
+            Some(names)
+        } else {
+            None
+        };
         match tokio::fs::read(self.directory.join(format!("{receipt_id}.json"))).await {
-            Ok(bytes) => Ok(vec![bytes.into()]),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(bytes) => sources.push(bytes.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 tracing::error!(%receipt_id, io_error_kind = ?error.kind(), "pending terminal receipt cannot be read; recovery deferred");
-                Err(crate::error::AppError::storage(
+                return Err(crate::error::AppError::storage(
                     "terminal_receipt_read_failed",
-                ))
+                ));
             }
         }
+        if let Some(names) = inventory
+            && names != self.complete_namespaces()?
+        {
+            return Err(crate::error::AppError::storage(
+                "terminal_receipt_discovery_pending",
+            ));
+        }
+        Ok(sources)
     }
 
     async fn annotate_recovery_unknown(
