@@ -380,7 +380,7 @@ fn pricing_query_has_only_model_summary_and_disjoint_indexable_edges() {
         },
     );
     assert!(scoped_or_filtered.contains("JOIN key_records"));
-    assert!(!scoped_or_filtered.contains(EDGE_PREDICATE));
+    assert!(!scoped_or_filtered.contains("f.created_at < $17 OR f.created_at >= $18"));
     assert_eq!(
         scoped_or_filtered.matches("AND f.created_at < $17").count(),
         2
