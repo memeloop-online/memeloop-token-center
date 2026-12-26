@@ -64,8 +64,8 @@ function HistoryPage({ accountId, tenant, token, provider, to }: Scope & { to: n
   </Notice>;
   if (!result.length) return <p>{t('quota.historyEmpty')}</p>;
   const unknown = t('quota.historyUnknown');
-  const used = (remaining: number | null) => remaining == null || !Number.isFinite(remaining)
-    ? unknown : formatPercent(1 - remaining, locale);
+  const percent = (fraction: number | null) => fraction == null || !Number.isFinite(fraction)
+    ? unknown : formatPercent(fraction, locale);
   const name = (id: string, period_seconds: number) => label(provider, { id, label: id, period_seconds });
   return <>
     <p>{t('quota.historyCosts')}</p>
@@ -74,9 +74,9 @@ function HistoryPage({ accountId, tenant, token, provider, to }: Scope & { to: n
         <b>{name(row.window_id, row.period_seconds)}</b>
         <p>{t('quota.resetAt', { time: new Date(row.reset_at).toLocaleString(locale) })}</p>
         <p>{t('quota.historyObserved', { time: new Date(row.observed_at).toLocaleString(locale) })}</p>
-        <p>{t('quota.historyUsed', { value: used(row.remaining_fraction) })}</p>
+        <p>{t('quota.historyUsed', { value: percent(row.remaining_fraction == null ? null : 1 - row.remaining_fraction) })}</p>
         <p>{t('quota.historyWeekly', { value: row.weekly.map(w =>
-          `${name(w.id, w.period_seconds)} ${used(w.remaining_fraction)}`).join(' · ') || unknown })}</p>
+          `${name(w.id, w.period_seconds)} ${percent(w.remaining_fraction)}`).join(' · ') || unknown })}</p>
         {row.costs.length ? row.costs.map(cost =>
           <p key={JSON.stringify([cost.model, cost.currency])}>{t('quota.historyCost', {
             model: cost.model || unknown, currency: cost.currency || unknown,

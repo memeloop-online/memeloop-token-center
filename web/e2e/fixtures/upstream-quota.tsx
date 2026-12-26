@@ -59,11 +59,14 @@ window.fetch = async (_input, init) => {
       costs: [
         { model: 'alpha', currency: 'USD', cost_micros: 0, requests: 0 },
         { model: 'alpha', currency: 'EUR', cost_micros: 1, requests: 2 },
+        { model: 'beta', currency: 'EUR', cost_micros: 250000, requests: 3 },
       ],
     };
+    Object.assign(window, { quotaObservedAt: cycle.observed_at });
     return Response.json({ cost_basis: 'mtc_recorded', cost_coverage: 'recorded_usage', results: body.to <= cycle.reset_at ? [] : [
       { ...cycle, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 1 },
-      { ...cycle, reset_at: cycle.reset_at - 18000000, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 0.5, costs: [] },
+      { ...cycle, reset_at: cycle.reset_at - 18000000, observed_at: cycle.observed_at - 18000000,
+        window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 0.5, costs: [] },
       { ...cycle, window_id: 'code:secondary_window', period_seconds: 604800, remaining_fraction: null, weekly: [] },
     ] });
   }
