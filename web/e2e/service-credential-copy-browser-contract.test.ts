@@ -3,6 +3,111 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { operatorFixtureSession, operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
+
+test('global service writer discovers the sole tenant, issues, copies, rotates and replaces a server-revoked credential', { timeout: 60_000 }, async () => {
+  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
+  await server.listen();
+  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const page = await browser.newPage();
+    const origin = `http://127.0.0.1:${address.port}`;
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
+    await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
+    const scopes = ['service_tokens:read', 'service_tokens:write', 'tenants:read'];
+    await page.route('**/operator/auth/session', route => route.fulfill({ json: { ...operatorFixtureSession, scopes } }));
+    const path = '/internal/v1/service-tokens';
+    const tenant = 'sole-tenant';
+    const rows: { service_id: string; name: string; tenant_external_id: string; scopes: string[]; credential_generation: number; status: string }[] = [];
+    const writes: string[] = [];
+    const token = () => `mts_fixture_${rows.length}_${rows.at(-1)?.credential_generation}`;
+    await page.route('**/internal/v1/**', route => {
+      const request = route.request();
+      const { pathname } = new URL(request.url());
+      const reply = (json: unknown) => route.fulfill({ headers: operatorFixtureSessionHeaders, json });
+      if (request.method() === 'GET') {
+        if (pathname === '/internal/v1/tenant-management') return reply([{ external_id: tenant, status: 'active' }]);
+        if (pathname === path) return reply(rows.map(row => ({
+          ...row, credential_copy_available: row.status === 'active', fingerprint: 'fixture', created_at: 1_700_000_000_000,
+        })));
+        return reply([]);
+      }
+      writes.push(`${request.method()} ${pathname}`);
+      if (pathname === path) {
+        rows.push({ ...request.postDataJSON(), service_id: `fixture-${rows.length + 1}`, credential_generation: 1, status: 'active' });
+        return reply({ token: token() });
+      }
+      const row = rows[0];
+      if (row?.status !== 'active') return route.abort();
+      if (pathname === `${path}/${row.service_id}/rotate`) {
+        row.credential_generation++;
+        return reply({ token: token() });
+      }
+      if (pathname === `${path}/${row.service_id}/copy`) return reply({
+        service_id: row.service_id, credential_generation: row.credential_generation, token: token(),
+      });
+      return route.abort();
+    });
+    await page.goto(`${origin}/service-credentials`);
+    const form = page.locator('form.service-credential-create');
+    const row = page.locator('.managed-resource').filter({ hasText: 'First fixture' });
+    const issue = async (name: string) => {
+      const input = form.getByRole('textbox', { name: 'Name', exact: true });
+      await input.waitFor();
+      assert.equal(await input.inputValue(), '');
+      assert.equal(await form.getByRole('textbox', { name: 'Tenant scope' }).inputValue(), tenant);
+      await input.fill(name);
+      await form.getByRole('button', { name: 'Create service credential', exact: true }).click();
+      await page.locator('aside.one-time code').waitFor();
+      assert.ok(await page.locator('aside.one-time code').textContent() === token());
+      const issued = rows.at(-1)!;
+      assert.equal(issued.name, name);
+      assert.equal(issued.tenant_external_id, tenant);
+      assert.deepEqual(issued.scopes, ['requests:read']);
+    };
+    const dismiss = async () => {
+      page.once('dialog', dialog => void dialog.accept());
+      await page.getByRole('button', { name: 'Close', exact: true }).click();
+      await page.locator('aside.one-time').waitFor({ state: 'detached' });
+    };
+    await page.getByRole('button', { name: 'Create service credential form', exact: true }).click();
+    assert.equal(await form.getByRole('textbox', { name: 'Tenant scope' }).isEditable(), false);
+    await form.getByRole('checkbox', { name: /requests:read/ }).check();
+    await issue('First fixture');
+    await dismiss();
+    const copy = async () => {
+      // The success message is identical across rotations; verify each generation directly.
+      const expected = token();
+      await page.evaluate(() => navigator.clipboard.writeText('before-copy'));
+      const [response] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === `${path}/fixture-1/copy`),
+        row.getByRole('button', { name: 'Copy credential', exact: true }).click(),
+      ]);
+      assert.equal(response.status(), 200);
+      await page.waitForFunction(async value => await navigator.clipboard.readText() === value, expected);
+    };
+    await copy();
+    await row.getByRole('button', { name: 'Rotate service credential' }).click();
+    await page.getByRole('button', { name: 'Confirm and continue' }).click();
+    await page.locator('aside.one-time code').waitFor();
+    assert.equal(rows[0].credential_generation, 2);
+    assert.ok(await page.locator('aside.one-time code').textContent() === token());
+    await dismiss();
+    await copy();
+
+    // Revocation is external: the UI offers suspension, not revocation.
+    rows[0].status = 'revoked';
+    await page.reload();
+    await page.getByRole('button', { name: 'Show inactive (1)' }).click();
+    await row.getByRole('button', { name: 'Reissue with previous permissions' }).click();
+    assert.equal(await row.getByRole('button', { name: /Copy credential|Rotate service credential/ }).count(), 0);
+    await issue('Replacement fixture');
+    await dismiss();
+    assert.deepEqual(rows.map(item => item.status), ['revoked', 'active']);
+    assert.deepEqual(writes, [`POST ${path}`, `POST ${path}/fixture-1/copy`, `POST ${path}/fixture-1/rotate`, `POST ${path}/fixture-1/copy`, `POST ${path}`]);
+  } finally { await browser.close(); await server.close(); }
+});
 
 test('service credential copying uses original values and explains every unavailable state', { timeout: 60_000 }, async () => {
   const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
