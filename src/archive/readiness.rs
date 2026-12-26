@@ -831,6 +831,7 @@ mod tests {
             readiness_deadline: READINESS_DEADLINE,
             readiness_metrics: Arc::default(),
             write_observations: Arc::default(),
+            terminal_scope: None,
             write_rules: Default::default(),
         }
     }
