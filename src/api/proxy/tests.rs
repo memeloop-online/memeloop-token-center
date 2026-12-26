@@ -663,10 +663,16 @@ async fn proxy_sqlite_url(path: std::path::PathBuf) -> String {
     use crate::db::Database;
 
     let url = Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", path.display()));
-    let Some(root) = std::env::var_os("MTC_PROXY_TEST_SCHEMA_DIR") else {
+    let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) else {
         return url;
     };
-    let template = std::path::Path::new(&root).join("schema.db");
+    // Nextest shares a run ID across processes. Actions cleans up the job directory.
+    let root = std::path::PathBuf::from(temp).join(format!("proxy-schema-{run_id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let template = root.join("schema.db");
     if !template.exists() {
         // Cold nextest processes can race. Publish only a closed, checkpointed
         // database, before any AppState or test-specific data exists.
