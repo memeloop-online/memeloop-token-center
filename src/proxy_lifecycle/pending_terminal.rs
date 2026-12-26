@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::{ProxyLifecycleActivity, finish_proxy_request_with_retry};
 use crate::{
+    config::RuntimeRole,
     db::{Database, FinishProxyRequest, FinishProxyRequestResult, ProxyRequestUpstreamAttribution},
     model::{AuthenticatedKey, TokenUsage, UsageReservation},
 };
@@ -749,11 +750,26 @@ enum RecoveryReceipt {
     Ready(Box<Snapshot>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecoveryLane {
     Local,
+    LocalOnly,
     Namespaces,
     Orphans,
+}
+
+impl RecoveryLane {
+    fn for_role(role: RuntimeRole) -> &'static [Self] {
+        match role {
+            // Control neither serves proxy traffic nor runs the DB recovery
+            // cursor. It can still inherit a spool from an earlier process.
+            RuntimeRole::Control => &[Self::LocalOnly],
+            RuntimeRole::Gateway | RuntimeRole::Worker | RuntimeRole::All => {
+                &[Self::Local, Self::Namespaces, Self::Orphans]
+            }
+            RuntimeRole::ConversationProjector => &[],
+        }
+    }
 }
 
 struct ClaimState {
@@ -828,7 +844,7 @@ fn verified_recovery_snapshot(
 impl Journal {
     #[cfg(test)]
     pub(crate) fn new(directory: PathBuf, database: Database) -> Arc<Self> {
-        Self::create(directory, database, None, true)
+        Self::create(directory, database, None, Some(RuntimeRole::All))
     }
 
     #[cfg(test)]
@@ -837,14 +853,14 @@ impl Journal {
         database: Database,
         archive: crate::archive::ArchiveStore,
     ) -> Arc<Self> {
-        Self::create(directory, database, Some(archive), true)
+        Self::create(directory, database, Some(archive), Some(RuntimeRole::All))
     }
 
     pub(crate) fn with_background(
         directory: PathBuf,
         database: Database,
         archive: crate::archive::ArchiveStore,
-        background: bool,
+        background: Option<RuntimeRole>,
     ) -> Arc<Self> {
         Self::create(directory, database, Some(archive), background)
     }
@@ -853,7 +869,7 @@ impl Journal {
         directory: PathBuf,
         database: Database,
         archive: Option<crate::archive::ArchiveStore>,
-        background: bool,
+        background: Option<RuntimeRole>,
     ) -> Arc<Self> {
         let journal = Arc::new(Self {
             directory,
@@ -885,7 +901,8 @@ impl Journal {
             #[cfg(test)]
             preparation_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         });
-        if !background {
+        let lanes = background.map(RecoveryLane::for_role).unwrap_or_default();
+        if lanes.is_empty() {
             return journal;
         }
         let recovery_database = database.clone();
@@ -913,11 +930,13 @@ impl Journal {
         let recovery = tokio::spawn(async move {
             // One cancellation boundary, independent clocks. A paginated scan
             // can stay open for hours without delaying local or DB recovery.
-            tokio::join!(
-                Self::recovery_loop(&weak, &recovery_database, RecoveryLane::Local),
-                Self::recovery_loop(&weak, &recovery_database, RecoveryLane::Namespaces),
-                Self::recovery_loop(&weak, &recovery_database, RecoveryLane::Orphans),
-            );
+            futures_util::future::join_all(
+                lanes
+                    .iter()
+                    .copied()
+                    .map(|lane| Self::recovery_loop(&weak, &recovery_database, lane)),
+            )
+            .await;
         });
         *journal
             .recovery_worker
@@ -1676,7 +1695,7 @@ impl Journal {
         let mut interval = minimum;
         while let Some(journal) = weak.upgrade() {
             if journal.archive.is_some()
-                && !matches!(lane, RecoveryLane::Namespaces)
+                && matches!(lane, RecoveryLane::Local | RecoveryLane::Orphans)
                 && journal.complete_namespaces().is_err()
             {
                 let mut index = journal.receipt_namespaces.subscribe();
@@ -1692,6 +1711,7 @@ impl Journal {
             }
             let progressed = match (lane, &journal.archive) {
                 (RecoveryLane::Local, _) => journal.recover_local(database).await,
+                (RecoveryLane::LocalOnly, _) => journal.recover_local_pass(database, true).await,
                 (RecoveryLane::Namespaces, Some(archive)) => {
                     journal.refresh_namespaces(archive).await
                 }
@@ -1838,6 +1858,10 @@ impl Journal {
     }
 
     async fn recover_local(&self, database: &Database) -> bool {
+        self.recover_local_pass(database, false).await
+    }
+
+    async fn recover_local_pass(&self, database: &Database, mut discover_on_demand: bool) -> bool {
         let mut progressed = false;
         let mut entries = match tokio::fs::read_dir(&self.directory).await {
             Ok(entries) => entries,
@@ -1895,6 +1919,15 @@ impl Journal {
                 }
             };
             if let Some(archive) = &self.archive {
+                // With no independent namespace lane, issue one delimiter
+                // LIST per nonempty pass, never one per file. Each pass still
+                // requires the shared post-observation fence before replay.
+                if std::mem::take(&mut discover_on_demand) {
+                    self.refresh_namespaces(archive).await;
+                    if self.complete_namespaces().is_err() {
+                        return progressed;
+                    }
+                }
                 match self
                     .current_archive_snapshot(archive, receipt_id, Some(&bytes))
                     .await

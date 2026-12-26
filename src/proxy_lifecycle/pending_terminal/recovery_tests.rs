@@ -167,7 +167,7 @@ impl Fixture {
             self.directory.path().join(CURRENT_NAMESPACE),
             self.database.clone(),
             self.archive.clone(),
-            false,
+            None,
         )
     }
 
@@ -228,6 +228,75 @@ fn provider_usage() -> TokenUsage {
         output_tokens: 7,
         ..TokenUsage::default()
     }
+}
+
+#[test]
+fn control_keeps_local_recovery_without_background_archive_enumeration() {
+    use RecoveryLane::*;
+    assert_eq!(RecoveryLane::for_role(RuntimeRole::Control), &[LocalOnly]);
+    for role in [RuntimeRole::Gateway, RuntimeRole::Worker, RuntimeRole::All] {
+        assert_eq!(RecoveryLane::for_role(role), &[Local, Namespaces, Orphans]);
+    }
+    assert!(RecoveryLane::for_role(RuntimeRole::ConversationProjector).is_empty());
+}
+
+#[tokio::test]
+async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it_again() {
+    let fixture = Fixture::new().await;
+    let control = fixture.journal();
+    let worker = fixture.journal();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    tokio::fs::create_dir_all(&control.directory).await.unwrap();
+    let path = control
+        .directory
+        .join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, b"invalid").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+            assert!(!control.recover_local_pass(&fixture.database, true).await);
+        }),
+    )
+    .await
+    .expect("invalid cache triggered archive discovery");
+    assert_eq!(control.receipt_discovery.lock().unwrap().started, 0);
+
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    assert!(!control.recover_local_pass(&fixture.database, true).await);
+    assert_eq!(control.receipt_discovery.lock().unwrap().started, 1);
+    assert_eq!(fixture.financial().await.4, 0);
+    assert!(path.exists());
+    // A worker can already have observed the pending row before the
+    // inherited local receipt is recovered by the control process.
+    worker.refresh_namespaces(&fixture.archive).await;
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    let page = worker
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((page.deferred, page.settled), (1, 0));
+    assert!(control.recover_local_pass(&fixture.database, true).await);
+    assert!(!path.exists());
+    assert!(!control.recover_local_pass(&fixture.database, true).await);
+    assert_eq!(control.receipt_discovery.lock().unwrap().started, 2);
+    worker.refresh_namespaces(&fixture.archive).await;
+    let repeat = worker
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(repeat, PendingProxySettlementRecoveryReport::default());
+    let after = fixture.financial().await;
+    assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
 }
 
 #[tokio::test]
