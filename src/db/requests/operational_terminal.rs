@@ -109,11 +109,13 @@ impl Database {
         receipt_id: Uuid,
         terminal: &PendingProxyOperationalTerminal,
         attribution: ProxyRequestUpstreamAttribution,
+        owner_turn: &tokio::sync::Mutex<()>,
         on_stall: impl FnOnce(),
     ) -> Result<PendingProxyOperationalTerminalAck, AppError> {
         use std::sync::atomic::{AtomicBool, Ordering};
         let started = AtomicBool::new(false);
         let write = async {
+            let _turn = owner_turn.lock().await;
             let connection = self.acquire_request_connection("write_transaction").await?;
             started.store(true, Ordering::Release);
             self.record_pending_proxy_operational_terminal_inner(
