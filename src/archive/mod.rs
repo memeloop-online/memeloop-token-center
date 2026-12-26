@@ -30,6 +30,7 @@ mod cas;
 pub(crate) mod compressed;
 mod conversation;
 mod conversation_stream;
+mod cutover;
 mod download;
 mod durable_roots;
 mod history_roots;
@@ -107,6 +108,8 @@ pub use staging::ArchiveStagingObjectStore;
 pub struct ArchiveStore {
     inner: Arc<dyn ObjectStore>,
     bound_objects: Option<routing::BoundObjectBackend>,
+    staging_objects: Option<routing::BoundObjectBackend>,
+    legacy_staging: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
     historical_objects: Option<routing::BoundObjectBackend>,
     write_rules: Arc<routing::ArchiveWriteRules>,
     readiness: Arc<tokio::sync::Mutex<ReadinessCache>>,

@@ -42,6 +42,10 @@ impl ObjectStore for SinglePutMemoryTransport {
         self.0.put_multipart_opts(path, opts).await
     }
 
+    async fn put_multipart_create(&self, path: &Path) -> Result<Box<dyn MultipartUpload>> {
+        self.0.put_multipart_create(path).await
+    }
+
     async fn get_opts(&self, path: &Path, opts: GetOptions) -> Result<GetResult> {
         self.0.get_opts(path, opts).await
     }

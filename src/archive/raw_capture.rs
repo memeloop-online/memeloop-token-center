@@ -604,10 +604,13 @@ impl ArchiveStore {
 }
 
 #[cfg(test)]
-mod retirement_contracts {
+pub(super) mod retirement_contracts {
     use super::*;
 
-    async fn retire_complete_sources_contract(archive: ArchiveStore) {
+    pub(in crate::archive) async fn retire_complete_sources_contract(
+        archive: ArchiveStore,
+        cutover: bool,
+    ) {
         let tenant = Uuid::now_v7();
         let request = Uuid::now_v7();
         let input = archive
@@ -642,6 +645,12 @@ mod retirement_contracts {
             projected_at: 1,
         };
         let path = archive_path(&root(tenant, request, "request").unwrap()).unwrap();
+        let frozen = archive.clone();
+        let archive = if cutover {
+            super::super::cutover::split_memory(&archive)
+        } else {
+            archive
+        };
         let original_meta = archive.inner.head(&path).await.unwrap();
         let other = archive
             .put_tenant_content(
@@ -725,6 +734,22 @@ mod retirement_contracts {
             .await
             .unwrap()
             .unwrap();
+        if cutover {
+            assert_eq!(
+                frozen
+                    .raw_capture_reference(tenant, request, "request")
+                    .await
+                    .unwrap(),
+                Some(input.clone())
+            );
+            assert_eq!(
+                frozen
+                    .raw_capture_reference(tenant, request, "response")
+                    .await
+                    .unwrap(),
+                Some(response.clone())
+            );
+        }
         for (side, object) in [("request", input.clone()), ("response", response.clone())] {
             let classified = archive
                 .raw_reader_authority(
@@ -857,7 +882,7 @@ mod retirement_contracts {
 
     #[tokio::test]
     async fn complete_coverage_retires_exact_roots_and_rejects_stale_backend_versions() {
-        retire_complete_sources_contract(ArchiveStore::memory_for_test()).await;
+        retire_complete_sources_contract(ArchiveStore::memory_for_test(), false).await;
     }
 
     #[tokio::test]
@@ -947,7 +972,8 @@ mod retirement_contracts {
             Some(std::env::var("MTC_RUSTFS_TEST_SECRET_KEY").expect("RustFS secret required"));
         config.s3_region = "us-east-1".into();
         config.s3_allow_http = true;
-        retire_complete_sources_contract(ArchiveStore::from_config(&config).await.unwrap()).await;
+        retire_complete_sources_contract(ArchiveStore::from_config(&config).await.unwrap(), false)
+            .await;
     }
 
     #[tokio::test]
