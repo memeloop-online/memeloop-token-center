@@ -1227,6 +1227,41 @@ async fn assert_no_compaction_candidate_health_failure(fixture: &CodexRouteFixtu
 }
 
 #[tokio::test]
+async fn opaque_checkpoint_requires_an_authorized_native_route() {
+    let preferred = MockServer::start().await;
+    let standby = MockServer::start().await;
+    let fixture = compaction_candidate_fixture("opaque", &preferred, &standby, false, false).await;
+    let request = json!({"model":fixture.model,"stream":false,"input":[
+        {"type":"compaction","id":"cmp_external","encrypted_content":"opaque"},
+        {"role":"user","content":"continue"}
+    ]});
+    let rejected =
+        send_official_codex_responses_request(&fixture, &request, "application/json").await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+    let native = MockServer::start().await;
+    add_native_chat_standby_route(&fixture, "compatibility-route-opaque", &native.uri()).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(completed_response_with_usage(2, 1)))
+        .expect(1)
+        .mount(&native)
+        .await;
+    let response =
+        send_official_codex_responses_request(&fixture, &request, "application/json").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert!(preferred.received_requests().await.unwrap().is_empty());
+    assert!(standby.received_requests().await.unwrap().is_empty());
+    let sent = native.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 1);
+    let wire: Value = sent[0].body_json().unwrap();
+    assert_eq!(wire["input"], request["input"]);
+}
+
+#[tokio::test]
 async fn active_host_tool_requires_native_candidate_before_single_dispatch() {
     let label = "active-search";
     let preferred = MockServer::start().await;

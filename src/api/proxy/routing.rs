@@ -1185,6 +1185,66 @@ mod compact_bridge_tests {
     }
 
     #[test]
+    fn single_native_route_preserves_foreign_state_across_model_changes() {
+        let request = Arc::new(
+            json!({"model":"source-model","previous_response_id":"resp_source","input":[
+                {"id":"cmp_resp_source","type":"compaction","encrypted_content":"opaque"},
+                {"type":"function_call_output","namespace":"agent","name":"goal_objective","output":"goal"},
+                {"type":"compaction","encrypted_content":"foreign","content":[
+                    {"type":"input_text","text":"first"},{"type":"output_text","text":"second"}]},
+                {"type":"function_call_output","namespace":"codex_app","name":"send_message_to_thread","output":"context"},
+                {"type":"function_call","call_id":"c","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"done"}
+            ]}),
+        );
+        for model in ["GLM-5.3", "kimi-k3.1-pro"] {
+            let mut route = route("http-json", json!({}));
+            route.upstream_model = model.into();
+            let mut forwarded = forward_native_request(&route, &request);
+            prepare_compact_bridge(
+                &route,
+                Protocol::OpenAiResponses,
+                &crate::api::new_api_transport::compact_input(&request),
+                true,
+                Some("Summarize this conversation."),
+                &mut forwarded,
+            )
+            .unwrap();
+            assert_eq!(forwarded["model"], model);
+            assert_eq!(forwarded["previous_response_id"], "resp_source");
+            let items = &forwarded["input"];
+            for index in [0, 4, 5] {
+                assert_eq!(items[index], request["input"][index]);
+            }
+            for index in [1, 2, 3] {
+                assert_eq!(items[index]["role"], "user");
+            }
+            assert!(
+                items[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("first\nsecond")
+            );
+            assert_eq!(request["input"][2]["type"], "compaction");
+        }
+    }
+
+    #[test]
+    fn unreadable_checkpoint_keeps_its_parent_for_http_and_websocket() {
+        let mut checkpoint = crate::api::kimi_transport::responses::compaction_item(
+            "cmp_resp_test",
+            "continue the task",
+        );
+        checkpoint["summary"] = json!([{"type":"future_part"}]);
+        let original = json!({"previous_response_id":"resp_test","input":[checkpoint]});
+        let mut request = Arc::new(original.clone());
+        crate::api::new_api_transport::detach_checkpoint_parent(Arc::make_mut(&mut request));
+        assert_eq!(*request, original);
+        crate::api::new_api_transport::restore_checkpoints(&mut request).unwrap();
+        assert_eq!(*request, original);
+    }
+
+    #[test]
     fn summary_bridge_restores_tool_history_and_can_compact_again() {
         let route = route("http-json", json!({}));
         let checkpoint = crate::api::kimi_transport::responses::compaction_item(
