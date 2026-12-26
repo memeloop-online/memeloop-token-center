@@ -60,7 +60,7 @@ function HistoryPage({ accountId, tenant, token, provider, to }: Scope & { to: n
 
   if (!result) return <LoadingState label={t('common.loading')} variant="compact" />;
   if (typeof result === 'string') return <Notice><p>{t(result)}</p>
-    <Button type="button" onClick={() => { setResult(undefined); setAttempt(attempt + 1); }}>{t('common.retry')}</Button>
+    {result === 'quota.historyFailed' && <Button type="button" onClick={() => { setResult(undefined); setAttempt(attempt + 1); }}>{t('common.retry')}</Button>}
   </Notice>;
   if (!result.length) return <p>{t('quota.historyEmpty')}</p>;
   const unknown = t('quota.historyUnknown');
@@ -80,8 +80,8 @@ function HistoryPage({ accountId, tenant, token, provider, to }: Scope & { to: n
         {row.costs.length ? row.costs.map(cost =>
           <p key={JSON.stringify([cost.model, cost.currency])}>{t('quota.historyCost', {
             model: cost.model || unknown, currency: cost.currency || unknown,
-            amount: Number.isFinite(cost.cost_micros) ? formatNumber(cost.cost_micros / 1_000_000, locale, 6) : unknown,
-            count: Number.isFinite(cost.requests) ? formatNumber(cost.requests, locale) : unknown,
+            amount: Number.isSafeInteger(cost.cost_micros) ? formatNumber(cost.cost_micros / 1_000_000, locale, 6) : unknown,
+            count: Number.isSafeInteger(cost.requests) ? formatNumber(cost.requests, locale) : unknown,
           })}</p>) : <p>{t('quota.historyNoCost')}</p>}
       </section>)}</div>
   </>;
