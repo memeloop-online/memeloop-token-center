@@ -207,7 +207,7 @@
               ]
             }
           },
-          "if": { "properties": { "operations": { "contains": { "const": "cursor_quota" } } } },
+          "if": { "properties": { "operations": { "const": ["model_catalog", "cursor_quota"] } } },
           "then": { "properties": { "drivers": { "const": ["cursor"] } } }
         },
         "wire_shim": {
