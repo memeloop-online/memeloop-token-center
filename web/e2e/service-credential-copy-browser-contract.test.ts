@@ -49,7 +49,9 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
         row.credential_generation++;
         return reply({ token: token() });
       }
-      if (pathname === `${path}/${row.service_id}/copy`) return reply({ ...row, token: token() });
+      if (pathname === `${path}/${row.service_id}/copy`) return reply({
+        service_id: row.service_id, credential_generation: row.credential_generation, token: token(),
+      });
       return route.abort();
     });
     await page.goto(`http://127.0.0.1:${address.port}/service-credentials`);
@@ -80,9 +82,15 @@ test('global service writer discovers the sole tenant, issues, copies, rotates a
     await issue('First fixture');
     await dismiss();
     const copy = async () => {
-      await row.getByRole('button', { name: 'Copy credential', exact: true }).click();
-      await page.getByRole('status').filter({ hasText: 'Copied First fixture.' }).waitFor();
-      assert.ok(await page.evaluate(async expected => await navigator.clipboard.readText() === expected, token()));
+      // The success message is identical across rotations; verify each generation directly.
+      const expected = token();
+      assert.ok(await page.evaluate(async value => await navigator.clipboard.readText() !== value, expected));
+      const [response] = await Promise.all([
+        page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === `${path}/fixture-1/copy`),
+        row.getByRole('button', { name: 'Copy credential', exact: true }).click(),
+      ]);
+      assert.equal(response.status(), 200);
+      await page.waitForFunction(async value => await navigator.clipboard.readText() === value, expected);
     };
     await copy();
     await row.getByRole('button', { name: 'Rotate service credential' }).click();
