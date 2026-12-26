@@ -3,11 +3,15 @@ use super::proto::{WireValue, fields};
 /// Deliberately project only the public model ID. The current catalog has no
 /// display-name fields. Never retain raw ModelDetails: it can contain BYOK
 /// credentials. This schema provides no context/output token limit.
-pub(crate) fn project_public_ids(body: &[u8]) -> Result<Vec<String>, &'static str> {
+pub(crate) fn project_public_ids(
+    body: &[u8],
+    records: u32,
+    identifier: u32,
+) -> Result<Vec<String>, &'static str> {
     let mut ids = Vec::new();
     let mut count = 0;
     for field in fields(body)? {
-        if field.number != 1 {
+        if field.number != records {
             continue;
         }
         count += 1;
@@ -19,7 +23,7 @@ pub(crate) fn project_public_ids(body: &[u8]) -> Result<Vec<String>, &'static st
         };
         let mut id = None;
         for field in fields(model)? {
-            if field.number != 1 {
+            if field.number != identifier {
                 continue;
             }
             let WireValue::Bytes(value) = field.value else {
@@ -49,16 +53,19 @@ mod tests {
         let body = [
             10, 14, 10, 1, b'x', 34, 1, b'y', 66, 6, b's', b'e', b'c', b'r', b'e', b't',
         ];
-        let models = project_public_ids(&body).unwrap();
+        let models = project_public_ids(&body, 1, 1).unwrap();
         assert_eq!(models, ["x"]);
-        assert!(project_public_ids(&[]).unwrap().is_empty());
+        assert!(project_public_ids(&[], 1, 1).unwrap().is_empty());
         for body in [
             &[10, 0][..],
             &[10, 2, 8, 1],
             &[10, 3, 10, 1, 255],
             &[10, 6, 10, 1, b'x', 10, 1, b'y'],
         ] {
-            assert_eq!(project_public_ids(body).err(), Some("invalid_response"));
+            assert_eq!(
+                project_public_ids(body, 1, 1).err(),
+                Some("invalid_response")
+            );
         }
     }
 }

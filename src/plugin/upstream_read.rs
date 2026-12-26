@@ -22,23 +22,85 @@ mod bindings {
     });
 }
 
-pub(super) type Prepared = bindings::UpstreamReadPluginPre<StoreLimits>;
+mod quota {
+    wasmtime::component::bindgen!({
+        world: "period-usage-plugin",
+        path: "wit/upstream-read",
+    });
+}
+
+#[cfg(test)]
+pub(crate) use quota::exports::memeloop::upstream_read::period_usage::Window;
+pub(crate) use quota::exports::memeloop::upstream_read::period_usage::{Evidence, Source, Usage};
+
+#[derive(Clone)]
+pub(super) struct Prepared {
+    catalog: bindings::UpstreamReadPluginPre<StoreLimits>,
+    period_usage: Option<quota::PeriodUsagePluginPre<StoreLimits>>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamReadContribution {
     pub drivers: Vec<String>,
     pub operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectRead>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectRead {
+    pub protocol: String,
+    pub catalog_path: String,
+    pub usage_path: String,
+    pub plan_path: String,
+    pub headers: BTreeMap<String, String>,
+    pub fields: ReadFields,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFields {
+    pub models: u32,
+    pub model_id: u32,
+    pub plan: u32,
+    pub plan_name: u32,
+    pub plan_end: u32,
+    pub period_end: u32,
+    pub usage: u32,
+    pub amounts: Vec<u32>,
+    pub percentages: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     ModelCatalog,
+    PeriodUsage,
+}
+
+impl UpstreamReadContribution {
+    pub(crate) fn period_usage(&self) -> bool {
+        self.operations == [Operation::ModelCatalog, Operation::PeriodUsage]
+    }
 }
 
 pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
     let contributions = &manifest.contributions;
+    if contributions
+        .providers
+        .iter()
+        .any(|p| p.id == crate::oauth::LEGACY_READ_DRIVER)
+        && contributions
+            .upstream_read
+            .as_ref()
+            .is_none_or(|read| read.connect.is_none())
+    {
+        return Err(AppError::BadRequest(
+            "legacy read accounts require a verified read provider".into(),
+        ));
+    }
     if let Some(refresh) = &contributions.model_catalog_refresh {
         let driver = &refresh.provider_id;
         let native = contributions
@@ -75,11 +137,66 @@ pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
             .iter()
             .any(|driver| !safe_plugin_token(driver, MAX_PLUGIN_ID_BYTES))
         || contribution.drivers.iter().collect::<BTreeSet<_>>().len() != contribution.drivers.len()
-        || contribution.operations.as_slice() != [Operation::ModelCatalog]
+        || !(contribution.operations == [Operation::ModelCatalog] || contribution.period_usage())
+        || contribution.connect.is_some() != contribution.period_usage()
     {
         return Err(AppError::BadRequest(
             "invalid upstream read contribution".into(),
         ));
+    }
+    if let Some(rpc) = &contribution.connect {
+        let invalid = || AppError::BadRequest("invalid Connect read provider".into());
+        let [provider] = contributions.providers.as_slice() else {
+            return Err(invalid());
+        };
+        let origin = provider
+            .config_schema
+            .pointer("/properties/base_url/const")
+            .and_then(Value::as_str)
+            .ok_or_else(invalid)?;
+        let endpoint = reqwest::Url::parse(origin).map_err(|_| invalid())?;
+        if contribution.drivers != [provider.id.as_str()]
+            || rpc
+                .fields
+                .amounts
+                .iter()
+                .any(|field| rpc.fields.percentages.contains(field))
+            || provider.component_adapter.is_some()
+            || provider.generation_adapter.is_some()
+            || provider.oauth_adapter.as_ref().is_none_or(|oauth| {
+                oauth.flow_kind != crate::provider::OAuthFlowKind::CursorPkce
+                    || !oauth.refresh_url.starts_with(&format!("{origin}/"))
+                    || !oauth.poll_url.starts_with(&format!("{origin}/"))
+            })
+            || endpoint.scheme() != "https"
+            || endpoint.origin().ascii_serialization() != origin
+            || rpc.protocol.is_empty()
+            || !rpc
+                .protocol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || [&rpc.catalog_path, &rpc.usage_path, &rpc.plan_path]
+                .iter()
+                .any(|path| {
+                    let parts: Vec<_> = path.split('/').collect();
+                    parts.len() != 3
+                        || !parts[0].is_empty()
+                        || parts[1..].iter().any(|part| {
+                            part.is_empty()
+                                || part.starts_with('.')
+                                || !part
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+                        })
+                })
+            || rpc
+                .headers
+                .keys()
+                .any(|key| !key.starts_with("x-") || key == "x-request-id")
+            || validate_provider_headers(&rpc.headers, true).is_err()
+        {
+            return Err(invalid());
+        }
     }
     Ok(())
 }
@@ -89,9 +206,9 @@ pub(super) fn prepare(
     manifest: &PluginManifest,
     component: Option<&Component>,
 ) -> Result<Option<Prepared>, AppError> {
-    if manifest.contributions.upstream_read.is_none() {
+    let Some(read) = &manifest.contributions.upstream_read else {
         return Ok(None);
-    }
+    };
     fn invalid<T>(_: T) -> AppError {
         AppError::BadRequest("incompatible upstream read ABI".into())
     }
@@ -101,16 +218,23 @@ pub(super) fn prepare(
     let pre = Linker::<StoreLimits>::new(engine)
         .instantiate_pre(component)
         .map_err(invalid)?;
-    Prepared::new(pre).map(Some).map_err(invalid)
+    let period_usage = read
+        .period_usage()
+        .then(|| quota::PeriodUsagePluginPre::new(pre.clone()))
+        .transpose()
+        .map_err(invalid)?;
+    Ok(Some(Prepared {
+        catalog: bindings::UpstreamReadPluginPre::new(pre).map_err(invalid)?,
+        period_usage,
+    }))
 }
 
 impl PluginRuntime {
-    pub(crate) fn decode_model_catalog(
+    fn read_component(
         &self,
         package: &str,
         driver: &str,
-        ids: &[String],
-    ) -> Result<Vec<u32>, &'static str> {
+    ) -> Result<(&Prepared, Store<StoreLimits>), &'static str> {
         let plugin = self
             .plugins
             .iter()
@@ -148,7 +272,39 @@ impl PluginRuntime {
         store
             .set_fuel(self.fuel)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
+        Ok((pre, store))
+    }
+
+    pub(crate) fn decode_period_usage(
+        &self,
+        package: &str,
+        driver: &str,
+        fields: &Evidence,
+    ) -> Result<Usage, &'static str> {
+        let (pre, mut store) = self
+            .read_component(package, driver)
+            .map_err(|_| "quota_plugin_unavailable")?;
         let bindings = pre
+            .period_usage
+            .as_ref()
+            .ok_or("quota_plugin_unavailable")?
+            .instantiate(&mut store)
+            .map_err(|_| "quota_plugin_unavailable")?;
+        bindings
+            .memeloop_upstream_read_period_usage()
+            .call_decode_period(&mut store, fields)
+            .map_err(|_| "quota_plugin_unavailable")
+    }
+
+    pub(crate) fn decode_model_catalog(
+        &self,
+        package: &str,
+        driver: &str,
+        ids: &[String],
+    ) -> Result<Vec<u32>, &'static str> {
+        let (pre, mut store) = self.read_component(package, driver)?;
+        let bindings = pre
+            .catalog
             .instantiate(&mut store)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
         let selection = bindings

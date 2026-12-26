@@ -1,4 +1,4 @@
-//! Protobuf wire reader for the read-only Cursor RPC surface.
+//! Protobuf wire reader for read-only Connect RPCs.
 //! Unknown proto3 fields are skipped by consumers; no generated/vendor code.
 
 #[derive(Clone, Copy, Debug, PartialEq)]

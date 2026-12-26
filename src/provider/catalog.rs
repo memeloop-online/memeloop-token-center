@@ -453,6 +453,7 @@ pub(crate) struct ResponsesAdaptations {
 #[derive(Clone)]
 struct SignedCatalog {
     package_digest: String,
+    connect: Option<crate::plugin::upstream_read::ConnectRead>,
     drivers: Vec<String>,
 }
 
@@ -994,26 +995,6 @@ impl ProviderCatalog {
             "readOnly": true
         });
         types.push(copilot);
-        types.push(builtin_interactive_oauth_provider(
-            "cursor",
-            "Cursor",
-            vec!["openai"],
-            "https://api2.cursor.sh",
-            InteractiveOAuthDefinition {
-                flow_kind: OAuthFlowKind::CursorPkce,
-                login_url: crate::oauth::DEFAULT_CURSOR_LOGIN_URL,
-                poll_url: crate::oauth::DEFAULT_CURSOR_POLL_URL,
-                refresh_url: crate::oauth::DEFAULT_CURSOR_REFRESH_URL,
-            },
-        ));
-        let cursor = types.last_mut().expect("Cursor provider was just inserted");
-        // Native source imports persist this empty compatibility field.
-        cursor.config_schema["properties"]["reservation_token_bounds"] =
-            json!({"type":"object","const":{},"readOnly":true});
-        let mut catalog_binding = forwarding_binding.clone();
-        catalog_binding["title"] = json!("Signed model catalog package");
-        cursor.config_schema["properties"][crate::plugin::upstream_read::CONFIG_KEY] =
-            catalog_binding;
         let mut kimi = builtin_managed_oauth_provider(
             crate::oauth::managed::kimi::PROVIDER_DRIVER,
             "Kimi Code OAuth",
@@ -1129,6 +1110,11 @@ impl ProviderCatalog {
                 DRIVER_ALIASES
                     .iter()
                     .filter_map(|&(alias, target)| self.is_public(target).then_some(alias)),
+            )
+            // Existing polling credentials retain rejection recovery across
+            // provider upgrades. This does not register a public provider.
+            .chain(
+                std::iter::once(crate::oauth::LEGACY_READ_DRIVER).filter(|id| !self.is_public(id)),
             )
             // Quota rejection recovery also serves existing Antigravity accounts
             // independently of the plugin that exposes interactive onboarding.
@@ -1325,10 +1311,18 @@ impl ProviderCatalog {
                 Arc::make_mut(&mut self.catalog_refresh_drivers).insert(refresh.provider_id);
             }
             if let Some(read) = manifest.contributions.upstream_read {
+                if read.connect.is_some() {
+                    let mut providers = manifest.contributions.providers;
+                    for provider in &mut providers {
+                        provider.source = format!("plugin:{}@{}", manifest.id, manifest.version);
+                    }
+                    self.extend(providers)?;
+                }
                 Arc::make_mut(&mut self.signed_catalogs).insert(
                     manifest.id.clone(),
                     SignedCatalog {
                         package_digest: provenance.digest.clone(),
+                        connect: read.connect,
                         drivers: read.drivers,
                     },
                 );
@@ -1392,6 +1386,39 @@ impl ProviderCatalog {
 
     pub(crate) fn catalog_refresh_drivers(&self) -> &std::collections::BTreeSet<String> {
         &self.catalog_refresh_drivers
+    }
+
+    pub(crate) fn has_connect_reader(&self, driver: &str) -> bool {
+        self.signed_catalogs
+            .values()
+            .any(|entry| entry.connect.is_some() && entry.drivers.iter().any(|id| id == driver))
+    }
+
+    /// Registration is unique by provider ID. A stored pin may narrow the
+    /// active owner but must never redirect a credential to another package.
+    pub(crate) fn connect_reader(
+        &self,
+        driver: &str,
+        config: &Value,
+    ) -> Result<(&str, &crate::plugin::upstream_read::ConnectRead), AppError> {
+        let pin = self.bound_model_catalog(driver, config)?;
+        let provider = self.get(driver).ok_or(AppError::Forbidden)?;
+        let origin = provider
+            .config_schema
+            .pointer("/properties/base_url/const")
+            .and_then(Value::as_str)
+            .ok_or(AppError::Forbidden)?;
+        if config.get("base_url").and_then(Value::as_str) != Some(origin) {
+            return Err(AppError::Forbidden);
+        }
+        self.signed_catalogs
+            .iter()
+            .find_map(|(package, entry)| {
+                let rpc = entry.connect.as_ref()?;
+                (entry.drivers.iter().any(|id| id == driver) && pin.is_none_or(|id| id == package))
+                    .then_some((package.as_str(), rpc))
+            })
+            .ok_or(AppError::Forbidden)
     }
 
     pub(crate) fn bound_model_catalog<'a>(

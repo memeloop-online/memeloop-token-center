@@ -49,7 +49,8 @@ async fn reauthorization_target_from_public_config(
     oauth_driver: &str,
 ) -> Result<Option<OAuthReauthorizationTarget>, AppError> {
     let Some(account_id) = account_id else {
-        if provider_driver == crate::cursor_native::DRIVER
+        if (state.providers.has_connect_reader(provider_driver)
+            || provider_driver == crate::oauth::LEGACY_READ_DRIVER)
             && provider_config
                 .get(crate::plugin::upstream_read::CONFIG_KEY)
                 .is_some()
@@ -541,8 +542,19 @@ pub(in crate::api) async fn start_cursor_oauth(
         &state,
     )
     .await?;
-    let endpoints = body.endpoints.unwrap_or_default();
-    if !state.config.allow_oauth_loopback && endpoints != CursorOAuthEndpoints::default() {
+    let mut configured = CursorOAuthEndpoints::default();
+    if state.providers.has_connect_reader(&body.provider_driver) {
+        let adapter = state
+            .providers
+            .get(&body.provider_driver)
+            .and_then(|provider| provider.oauth_adapter.as_ref())
+            .ok_or(AppError::Forbidden)?;
+        configured.login_url = adapter.login_url.clone();
+        configured.poll_url = adapter.poll_url.clone();
+        configured.refresh_url = adapter.refresh_url.clone();
+    }
+    let endpoints = body.endpoints.unwrap_or_else(|| configured.clone());
+    if !state.config.allow_oauth_loopback && endpoints != configured {
         return Err(AppError::BadRequest(
             "custom Cursor OAuth endpoints are disabled".into(),
         ));
@@ -623,6 +635,13 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
             body.provider_driver
         )));
     }
+    // The contributed provider is presented through the adapter endpoint,
+    // but existing polling accounts retain their durable identity lifecycle.
+    let lifecycle = if state.providers.has_connect_reader(&body.provider_driver) {
+        crate::oauth::LEGACY_READ_DRIVER
+    } else {
+        "provider_adapter"
+    };
     let reauthorize = reauthorization_target_from_public_config(
         &state,
         body.upstream_account_id,
@@ -630,7 +649,7 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
         &body.account_name,
         &body.provider_driver,
         &mut body.provider_config,
-        "provider_adapter",
+        lifecycle,
     )
     .await?;
     let (_, secret_patch) =
@@ -644,7 +663,7 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
                 &body.tenant_external_id,
                 target.expected_updated_at,
                 target.expected_credential_generation,
-                "provider_adapter",
+                lifecycle,
                 state.config.key_pepper.as_bytes(),
             )
             .await?
@@ -676,7 +695,7 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
                     poll_url: adapter.poll_url.clone(),
                     refresh_url: adapter.refresh_url.clone(),
                 },
-                oauth_driver: "provider_adapter".to_owned(),
+                oauth_driver: lifecycle.to_owned(),
                 proxy_url: session_proxy_url,
                 reauthorize,
             },
@@ -1372,14 +1391,21 @@ mod oauth_proxy_tests {
     use super::supports_oauth_refresh_proxy;
 
     #[tokio::test]
+    #[ignore = "requires the external read-provider manifest built by CI"]
     async fn cursor_login_cannot_inject_or_replace_a_catalog_binding() {
         use super::*;
         use axum::{body::Body, http::Request};
         use tower::ServiceExt;
-        let (state, _directory) = crate::api::tests::test_state().await;
+        let (mut state, _directory) = crate::api::tests::test_state().await;
+        let package = std::env::var("MTC_CURSOR_READ_PACKAGE").unwrap();
+        let runtime = crate::plugin::PluginRuntime::load(Some(&package), state.db.clone()).unwrap();
+        state
+            .providers
+            .extend(runtime.manifests().remove(0).contributions.providers)
+            .unwrap();
         let key = state.config.key_pepper.as_bytes();
         let tenant = "catalog-tenant";
-        let driver = crate::cursor_native::DRIVER;
+        let driver = "cursor";
         let mut config = json!({
             "base_url": "https://api2.cursor.sh", "network_scope": "public",
             "reservation_token_bounds": {},

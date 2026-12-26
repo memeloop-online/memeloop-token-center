@@ -1,13 +1,13 @@
-//! Native read-only Cursor OAuth Connect RPCs, not an OpenAI or CLI bridge.
-//! Protocol provenance and intentionally unsupported inference: docs/cursor-native-protocol.md.
+//! Empty-message unary Connect RPC transport for verified read-only providers.
 
 pub(crate) mod models;
 pub(crate) mod proto;
 
-use crate::{AppState, network, provider::UpstreamCredential};
-
-pub(crate) const DRIVER: &str = "cursor";
-const BACKEND: &str = "https://api2.cursor.sh";
+use crate::{
+    AppState, network,
+    provider::{UpstreamAccountView, UpstreamCredential},
+};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Method {
@@ -16,24 +16,15 @@ pub(crate) enum Method {
     PlanInfo,
 }
 
-impl Method {
-    fn path(self) -> &'static str {
-        match self {
-            Self::UsableModels => "/aiserver.v1.AiService/GetUsableModels",
-            Self::CurrentPeriodUsage => "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
-            Self::PlanInfo => "/aiserver.v1.DashboardService/GetPlanInfo",
-        }
-    }
-}
-
 /// Only fixed, read-only methods. No account-configured endpoint/headers, no
 /// refresh, retry, server-config redirect, CLI process, or paid inference.
 pub(crate) async fn unary(
     state: &AppState,
     credential: &UpstreamCredential,
+    account: &UpstreamAccountView,
     method: Method,
 ) -> Result<Vec<u8>, &'static str> {
-    unary_with_rejection(state, credential, method, None).await
+    unary_with_rejection(state, credential, account, method, None).await
 }
 
 /// Only the main usage RPC can supply quota-triggered renewal evidence.
@@ -47,6 +38,7 @@ pub(crate) async fn quota_usage(
     unary_with_rejection(
         state,
         credential,
+        account,
         Method::CurrentPeriodUsage,
         quota_rejection(account.id, account.credential_generation, trigger),
     )
@@ -65,23 +57,39 @@ fn quota_rejection(
 async fn unary_with_rejection(
     state: &AppState,
     credential: &UpstreamCredential,
+    account: &UpstreamAccountView,
     method: Method,
     rejection: Option<(uuid::Uuid, i64)>,
 ) -> Result<Vec<u8>, &'static str> {
     let now = crate::db::unix_millis();
     credential.validate(now).map_err(|_| "credential_invalid")?;
-    crate::oauth::cursor_account_id(credential).map_err(|_| "credential_invalid")?;
+    let (_, rpc) = state
+        .providers
+        .connect_reader(&account.driver, &account.config)
+        .map_err(|_| "destination_invalid")?;
+    let backend = account
+        .config
+        .get("base_url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("destination_invalid")?;
+    let path = match method {
+        Method::UsableModels => &rpc.catalog_path,
+        Method::CurrentPeriodUsage => &rpc.usage_path,
+        Method::PlanInfo => &rpc.plan_path,
+    };
+    crate::oauth::polling_account_id(credential).map_err(|_| "credential_invalid")?;
     let UpstreamCredential::OAuth { access_token, .. } = credential else {
         return Err("credential_invalid");
     };
     let client =
-        network::client_for_oauth_url_no_retry(&state.http, BACKEND, credential.proxy(), false)
+        network::client_for_oauth_url_no_retry(&state.http, backend, credential.proxy(), false)
             .await
             .map_err(|_| "destination_invalid")?;
     send_with_rejection(
         &client,
-        &format!("{BACKEND}{}", method.path()),
+        &format!("{backend}{path}"),
         access_token,
+        &rpc.headers,
         rejection.map(|(id, generation)| (state, id, generation)),
     )
     .await
@@ -93,29 +101,37 @@ async fn send(
     url: &str,
     access_token: &str,
 ) -> Result<Vec<u8>, &'static str> {
-    send_with_rejection(client, url, access_token, None).await
+    send_with_rejection(
+        client,
+        url,
+        access_token,
+        &BTreeMap::from([("x-read-only".into(), "true".into())]),
+        None,
+    )
+    .await
 }
 
 async fn send_with_rejection(
     client: &reqwest::Client,
     url: &str,
     access_token: &str,
+    headers: &BTreeMap<String, String>,
     rejection: Option<(&AppState, uuid::Uuid, i64)>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut authorization =
         reqwest::header::HeaderValue::from_str(&format!("Bearer {access_token}"))
             .map_err(|_| "credential_invalid")?;
     authorization.set_sensitive(true);
-    let response = client
-        .post(url)
+    let mut request = client.post(url);
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = request
         .version(reqwest::Version::HTTP_11)
         .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::CONTENT_TYPE, "application/proto")
         .header(reqwest::header::ACCEPT, "application/proto")
         .header("connect-protocol-version", "1")
-        .header("x-ghost-mode", "true")
-        .header("x-cursor-client-version", "cli-2026.07.23-e383d2b")
-        .header("x-cursor-client-type", "cli")
         .header("x-request-id", uuid::Uuid::now_v7().to_string())
         // Empty protobuf: no custom model IDs or team override.
         .body(Vec::new())
@@ -228,6 +244,7 @@ mod tests {
                     &client,
                     &format!("{}/{status}", server.uri()),
                     "fixture-token",
+                    &BTreeMap::new(),
                     evidence.map(|(id, generation)| (&state, id, generation))
                 )
                 .await,
@@ -258,6 +275,7 @@ mod tests {
                         &client,
                         &format!("{}/401", server.uri()),
                         "fixture-token",
+                        &BTreeMap::new(),
                         evidence.map(|(id, generation)| (&state, id, generation))
                     )
                 )
@@ -297,13 +315,13 @@ mod tests {
     #[tokio::test]
     async fn binary_unary_contract_and_redacted_errors() {
         let server = MockServer::start().await;
-        let path_value = Method::UsableModels.path();
+        let path_value = "/example.v1.Models/List";
         Mock::given(method("POST"))
             .and(path(path_value))
             .and(header("authorization", "Bearer fixture-token"))
             .and(header("content-type", "application/proto"))
             .and(header("connect-protocol-version", "1"))
-            .and(header("x-ghost-mode", "true"))
+            .and(header("x-read-only", "true"))
             .and(body_bytes(Vec::<u8>::new()))
             .respond_with(
                 ResponseTemplate::new(200)

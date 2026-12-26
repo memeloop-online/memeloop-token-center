@@ -1,11 +1,11 @@
-//! Personal plan quota from first-party Cursor DashboardService protobuf.
-//! No CLI, token refresh, inference, enterprise aggregation, on-demand limit
-//! inference or reset operation. See docs/cursor-native-protocol.md.
+//! A verified read provider projects numeric protobuf fields to an isolated
+//! period decoder. Raw responses and the optional plan name stay local.
 use super::*;
-use crate::cursor_native::{
+use crate::connect_read::{
     self, Method,
     proto::{Field, WireValue, fields},
 };
+use crate::plugin::upstream_read::{Evidence, ReadFields, Source, Usage};
 
 pub(super) async fn read(
     state: &AppState,
@@ -14,23 +14,35 @@ pub(super) async fn read(
     mut snapshot: QuotaSnapshot,
     trigger: QuotaReadTrigger,
 ) -> Result<QuotaSnapshot, &'static str> {
+    let (package, rpc) = state
+        .providers
+        .connect_reader(&account.driver, &account.config)
+        .map_err(|_| "quota_plugin_unavailable")?;
     // The existing quota cache supplies the overall eight-second deadline.
     // Optional plan metadata must not hold a successful quota read until that
     // deadline; failure leaves its name/reset fallback unknown.
     let (usage, plan_info) = tokio::join!(
-        cursor_native::quota_usage(state, credential, account, trigger),
+        connect_read::quota_usage(state, credential, account, trigger),
         tokio::time::timeout(
             Duration::from_secs(3),
-            cursor_native::unary(state, credential, Method::PlanInfo)
+            connect_read::unary(state, credential, account, Method::PlanInfo)
         ),
     );
     let usage = usage.map_err(error_code)?;
     let metadata = plan_info
         .ok()
         .and_then(Result::ok)
-        .and_then(|bytes| metadata(&bytes).ok())
+        .and_then(|bytes| project_metadata(&bytes, &rpc.fields).ok())
         .unwrap_or_default();
-    snapshot.windows = windows(&usage, metadata.reset_at)?;
+    snapshot.windows = decode_windows(
+        &state.plugins,
+        package,
+        &account.driver,
+        &rpc.fields,
+        &usage,
+        metadata.reset_at,
+    )
+    .await?;
     snapshot.plan_type = metadata.name;
     let now = unix_millis();
     snapshot.status = "ready";
@@ -38,6 +50,26 @@ pub(super) async fn read(
     snapshot.observed_at = Some(now);
     snapshot.stale_after = Some(now + FRESH_MS);
     Ok(snapshot)
+}
+
+async fn decode_windows(
+    plugins: &crate::plugin::PluginRuntime,
+    package: &str,
+    driver: &str,
+    mapping: &ReadFields,
+    usage: &[u8],
+    fallback_reset: Option<i64>,
+) -> Result<Vec<QuotaWindow>, &'static str> {
+    let evidence = project_usage(usage, fallback_reset, mapping)?;
+    let plugins = plugins.clone();
+    let package = package.to_owned();
+    let driver = driver.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let decoded = plugins.decode_period_usage(&package, &driver, &evidence)?;
+        render(&evidence, decoded)
+    })
+    .await
+    .map_err(|_| "quota_plugin_unavailable")?
 }
 
 fn error_code(error: &str) -> &'static str {
@@ -84,14 +116,6 @@ fn integer(fields: &[Field<'_>], number: u32) -> Result<Option<u64>, &'static st
     }
 }
 
-fn amount(fields: &[Field<'_>], number: u32) -> Result<Option<f64>, &'static str> {
-    // Signed int32 plan fields are used only for the first-party percent ratio.
-    // Their unit is unverified; never label them dollars/cents/tokens.
-    Ok(integer(fields, number)?
-        .and_then(|value| i32::try_from(value).ok())
-        .map(f64::from))
-}
-
 fn instant(fields: &[Field<'_>], number: u32) -> Result<Option<i64>, &'static str> {
     Ok(integer(fields, number)?
         .and_then(|value| i64::try_from(value).ok())
@@ -115,13 +139,13 @@ struct Metadata {
     reset_at: Option<i64>,
 }
 
-fn metadata(bytes: &[u8]) -> Result<Metadata, &'static str> {
+fn project_metadata(bytes: &[u8], mapping: &ReadFields) -> Result<Metadata, &'static str> {
     let outer = decode(bytes)?;
-    let Some(inner) = message(&outer, 1)? else {
+    let Some(inner) = message(&outer, mapping.plan)? else {
         return Ok(Metadata::default());
     };
     let inner = decode(inner)?;
-    let name = message(&inner, 1)?
+    let name = message(&inner, mapping.plan_name)?
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
         .filter(|name| {
             !name.trim().is_empty() && name.len() <= 160 && !name.chars().any(char::is_control)
@@ -129,7 +153,7 @@ fn metadata(bytes: &[u8]) -> Result<Metadata, &'static str> {
         .map(str::to_owned);
     Ok(Metadata {
         name,
-        reset_at: instant(&inner, 4)?,
+        reset_at: instant(&inner, mapping.plan_end)?,
     })
 }
 
@@ -144,35 +168,93 @@ fn row(id: &str, label: &str, reset_at: Option<i64>, used_percent: Option<f64>) 
         unit: None,
         reset_at,
         period_seconds: None,
-        source: "cursor_period_usage",
+        source: "component_period_usage",
         reset_is_estimated: false,
         allowed: None,
         limit_reached: None,
     }
 }
 
-fn windows(bytes: &[u8], fallback_reset: Option<i64>) -> Result<Vec<QuotaWindow>, &'static str> {
+fn project_usage(
+    bytes: &[u8],
+    fallback_reset: Option<i64>,
+    mapping: &ReadFields,
+) -> Result<Evidence, &'static str> {
     let outer = decode(bytes)?;
-    let Some(plan) = message(&outer, 3)? else {
+    let Some(plan) = message(&outer, mapping.usage)? else {
         return Err("quota_usage_unavailable");
     };
     let plan = decode(plan)?;
-    // First-party usage-data.ts prefers the current response's positive epoch
-    // millisecond end, then PlanInfo. It never substitutes OAuth token expiry.
-    let reset_at = instant(&outer, 2)?.or(fallback_reset);
-    let used = amount(&plan, 2)?; // included_spend, deliberately not total_spend (1).
-    let limit = amount(&plan, 5)?;
-    let total_percent = percent(&plan, 14)?.or_else(|| {
-        used.zip(limit)
-            .filter(|(_, limit)| *limit > 0.0)
-            .map(|(used, limit)| used / limit * 100.0)
-    });
-    let mut result = vec![row("included", "Included plan", reset_at, total_percent)];
-    for (id, label, percent_field) in [("auto", "Auto usage", 12), ("api", "API usage", 13)] {
-        let used_percent = percent(&plan, percent_field)?;
-        if used_percent.is_some() {
-            result.push(row(id, label, reset_at, used_percent));
+    let mut amounts = Vec::new();
+    let mut percentages = Vec::new();
+    for &key in &mapping.amounts {
+        if let Some(value) = integer(&plan, key)? {
+            amounts.push((key, value));
         }
+    }
+    for &key in &mapping.percentages {
+        if let Some(value) = percent(&plan, key)? {
+            percentages.push((key, value));
+        }
+    }
+    Ok(Evidence {
+        period_end: instant(&outer, mapping.period_end)?.map(|value| value as u64),
+        plan_end: fallback_reset.map(|value| value as u64),
+        amounts,
+        percentages,
+    })
+}
+
+fn render(fields: &Evidence, usage: Usage) -> Result<Vec<QuotaWindow>, &'static str> {
+    const INVALID: &str = "quota_invalid_payload";
+    if usage.windows.is_empty()
+        || usage.reset_at.is_some_and(|reset| {
+            reset <= 0 || ![fields.period_end, fields.plan_end].contains(&Some(reset as u64))
+        })
+    {
+        return Err(INVALID);
+    }
+    let amount = |key| {
+        fields
+            .amounts
+            .iter()
+            .find(|(id, _)| *id == key)
+            .map(|(_, value)| *value)
+            .ok_or(INVALID)
+    };
+    let mut result = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for window in &usage.windows {
+        if window.id.is_empty()
+            || !window
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            || !ids.insert(&window.id)
+            || window.label.trim().is_empty()
+            || window.label.chars().any(char::is_control)
+        {
+            return Err(INVALID);
+        }
+        let used = match window.basis {
+            Source::Unknown => None,
+            Source::Reported(key) => Some(
+                fields
+                    .percentages
+                    .iter()
+                    .find(|(id, _)| *id == key)
+                    .ok_or(INVALID)?
+                    .1,
+            ),
+            Source::Ratio((numerator, denominator)) => {
+                let limit = amount(denominator)?;
+                if limit == 0 || numerator == denominator {
+                    return Err(INVALID);
+                }
+                Some(amount(numerator)? as f64 / limit as f64 * 100.0)
+            }
+        };
+        result.push(row(&window.id, &window.label, usage.reset_at, used));
     }
     Ok(result)
 }
@@ -180,6 +262,72 @@ fn windows(bytes: &[u8], fallback_reset: Option<i64>) -> Result<Vec<QuotaWindow>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::upstream_read::Window;
+
+    fn sample() -> ReadFields {
+        ReadFields {
+            models: 1,
+            model_id: 1,
+            plan: 1,
+            plan_name: 1,
+            plan_end: 4,
+            period_end: 2,
+            usage: 3,
+            amounts: vec![2, 5],
+            percentages: vec![14, 12, 13],
+        }
+    }
+
+    fn metadata(bytes: &[u8]) -> Result<Metadata, &'static str> {
+        project_metadata(bytes, &sample())
+    }
+
+    fn project(bytes: &[u8], reset: Option<i64>) -> Result<Evidence, &'static str> {
+        project_usage(bytes, reset, &sample())
+    }
+
+    fn window(basis: Source) -> Window {
+        Window {
+            id: "sample".into(),
+            label: "Sample".into(),
+            basis,
+        }
+    }
+
+    fn sample_usage(fields: &Evidence) -> Usage {
+        let mut windows = vec![window(Source::Unknown)];
+        if let [(2, used), (5, limit)] = fields.amounts.as_slice()
+            && i32::try_from(*used).is_ok()
+            && *limit > 0
+        {
+            windows[0].basis = Source::Ratio((2, 5));
+        }
+        for &(key, _) in &fields.percentages {
+            if key == 14 {
+                windows[0].basis = Source::Reported(key);
+            } else {
+                windows.push(Window {
+                    id: key.to_string(),
+                    ..window(Source::Reported(key))
+                });
+            }
+        }
+        Usage {
+            reset_at: fields
+                .period_end
+                .or(fields.plan_end)
+                .map(|value| value as i64),
+            windows,
+        }
+    }
+
+    fn windows(
+        bytes: &[u8],
+        fallback_reset: Option<i64>,
+    ) -> Result<Vec<QuotaWindow>, &'static str> {
+        let fields = project(bytes, fallback_reset)?;
+        render(&fields, sample_usage(&fields))
+    }
 
     // Independently encoded wire fixtures, not generated/vendored client code.
     fn varint(mut value: u64) -> Vec<u8> {
@@ -208,6 +356,92 @@ mod tests {
             value.to_le_bytes().to_vec(),
         ]
         .concat()
+    }
+
+    #[test]
+    fn projected_quota_cannot_add_unknown_windows_or_change_supplier_values() {
+        let ratio = project(&bytes(3, &[number(2, 20), number(5, 0)].concat()), None).unwrap();
+        let fabricated = Usage {
+            windows: vec![window(Source::Ratio((2, 5)))],
+            ..sample_usage(&ratio)
+        };
+        assert!(matches!(
+            render(&ratio, fabricated),
+            Err("quota_invalid_payload")
+        ));
+        let plan = [double(14, 0.0), bytes(90, b"discarded")].concat();
+        let fields = project(&bytes(3, &plan), None).unwrap();
+        for invalid in [
+            Usage {
+                windows: vec![window(Source::Reported(90))],
+                ..sample_usage(&fields)
+            },
+            Usage {
+                windows: vec![],
+                ..sample_usage(&fields)
+            },
+            Usage {
+                windows: vec![window(Source::Unknown), window(Source::Reported(14))],
+                ..sample_usage(&fields)
+            },
+            Usage {
+                reset_at: Some(1),
+                ..sample_usage(&fields)
+            },
+        ] {
+            assert!(matches!(
+                render(&fields, invalid),
+                Err("quota_invalid_payload")
+            ));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the external Cursor quota component built by CI"]
+    async fn cursor_read_external_component_and_quota_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("period-usage.db").display()
+        )))
+        .await
+        .unwrap();
+        let path = std::env::var("MTC_CURSOR_READ_PACKAGE").unwrap();
+        let plugins = crate::plugin::PluginRuntime::load(Some(&path), state.db.clone()).unwrap();
+        let pin = "mtc-cursor-read";
+        let mapping = plugins
+            .manifests()
+            .remove(0)
+            .contributions
+            .upstream_read
+            .unwrap()
+            .connect
+            .unwrap()
+            .fields;
+        let plan = [
+            number(1, 999),
+            number(2, 15),
+            number(5, 60),
+            double(12, 0.0),
+        ]
+        .concat();
+        let body = [bytes(3, &plan), bytes(99, b"discarded")].concat();
+        let rows = decode_windows(&plugins, pin, "cursor", &mapping, &body, Some(123))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].used_percent, Some(25.0));
+        assert_eq!(rows[1].used_percent, Some(0.0));
+        assert!(rows.iter().all(|row| row.reset_at == Some(123)));
+        let rows = decode_windows(&plugins, pin, "cursor", &mapping, &bytes(3, &[]), None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].used_percent.is_none() && rows[0].reset_at.is_none());
+        assert!(matches!(
+            decode_windows(&plugins, "missing", "cursor", &mapping, &body, None).await,
+            Err("quota_plugin_unavailable")
+        ));
     }
 
     #[test]
@@ -338,7 +572,7 @@ mod tests {
 
     #[test]
     fn cursor_capabilities_do_not_claim_reset_money_units_or_subscription_expiry() {
-        let capabilities = QuotaCapabilities::for_provider("cursor");
+        let capabilities = QuotaCapabilities::for_reader("cursor", true);
         assert!(capabilities.read && capabilities.plan && capabilities.window_percent);
         assert!(capabilities.supplier_read_only && !capabilities.refreshes_credentials);
         assert!(!capabilities.window_amounts && !capabilities.window_amount_unit);

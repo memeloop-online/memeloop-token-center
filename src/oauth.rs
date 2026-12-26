@@ -8,6 +8,10 @@ pub mod claude;
 pub mod codex_device;
 pub mod copilot;
 mod cursor;
+// A persisted read-only lifecycle must not become a generic proxy target
+// when its provider is disabled or not yet installed.
+pub(crate) const LEGACY_READ_DRIVER: &str = "cursor";
+pub(crate) use cursor::cursor_account_id as polling_account_id;
 pub mod kimi_device;
 pub(crate) use cursor::{credential_from_cursor_auth_store, cursor_login_application_revision};
 mod endpoint;
