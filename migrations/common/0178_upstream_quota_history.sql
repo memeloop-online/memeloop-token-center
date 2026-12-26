@@ -1,4 +1,4 @@
-CREATE TABLE IF NOT EXISTS codex_quota_history (
+CREATE TABLE IF NOT EXISTS upstream_quota_history (
     tenant_id TEXT NOT NULL,
     upstream_account_id TEXT NOT NULL,
     reset_at BIGINT NOT NULL,

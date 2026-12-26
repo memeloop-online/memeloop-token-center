@@ -3,6 +3,18 @@ use serde_json::{Value, json};
 
 // One winning observation per supplier reset, including all simultaneous windows.
 // Relative countdowns jitter between samples and cannot identify a cycle.
+pub(super) fn cycles(sample: &RoutingQuotaObservation) -> impl Iterator<Item = (&str, i64, i64)> {
+    sample.windows.iter().filter_map(|window| {
+        let reset = window.reset_at?;
+        let start = reset.checked_sub(window.period_seconds?.checked_mul(1000)?)?;
+        (!window.reset_is_estimated && (start..reset).contains(&sample.observed_at)).then_some((
+            window.id.as_str(),
+            start,
+            reset,
+        ))
+    })
+}
+
 pub(super) async fn record(
     tx: &mut sqlx::Transaction<'_, sqlx::Any>,
     tenant: Uuid,
@@ -10,34 +22,28 @@ pub(super) async fn record(
 ) -> Result<(), AppError> {
     let evidence =
         serde_json::to_string(sample).map_err(|_| AppError::internal("quota_history_serialize"))?;
-    for window in &sample.windows {
-        let (Some(reset), Some(seconds)) = (window.reset_at, window.period_seconds) else {
-            continue;
-        };
-        let Some(start) = seconds
-            .checked_mul(1000)
-            .and_then(|ms| reset.checked_sub(ms))
-        else {
-            continue;
-        };
-        if window.reset_is_estimated || !(start..reset).contains(&sample.observed_at) {
-            continue;
-        }
-        sqlx::query("INSERT INTO codex_quota_history
+    for (id, start, reset) in cycles(sample) {
+        sqlx::query("INSERT INTO upstream_quota_history
             (tenant_id,upstream_account_id,reset_at,window_id,window_start,observed_at,observation_json)
             VALUES ($1,$2,$3,$4,$5,$6,$7)
             ON CONFLICT(tenant_id,upstream_account_id,reset_at,window_id) DO UPDATE SET
               window_start=excluded.window_start,observed_at=excluded.observed_at,
               observation_json=excluded.observation_json
-            WHERE codex_quota_history.observed_at <= excluded.observed_at")
+            WHERE upstream_quota_history.observed_at <= excluded.observed_at")
             .bind(tenant.to_string()).bind(sample.account_id.to_string()).bind(reset)
-            .bind(&window.id).bind(start).bind(sample.observed_at).bind(&evidence)
+            .bind(id).bind(start).bind(sample.observed_at).bind(&evidence)
             .execute(&mut **tx).await?;
     }
     Ok(())
 }
 
 impl Database {
+    pub(super) fn supports_quota_history(&self) -> bool {
+        self.schema_track
+            .get()
+            .is_some_and(|track| track.linear_generation() >= 178)
+    }
+
     pub(crate) async fn quota_history(
         &self,
         tenant: &str,
@@ -45,11 +51,7 @@ impl Database {
         from: i64,
         to: i64,
     ) -> Result<Vec<Value>, AppError> {
-        if self
-            .schema_track
-            .get()
-            .is_none_or(|track| track.linear_generation() < 178)
-        {
+        if !self.supports_quota_history() {
             return Err(AppError::internal("quota_history_migration_required"));
         }
         let ids = match self.backend {
@@ -58,11 +60,13 @@ impl Database {
         };
         // Aggregate before attaching evidence. Different windows may overlap;
         // costs belong to each interval separately, never sum across windows.
+        // Match usage_analysis: request facts also contain audio transcription
+        // tagged as generation. source_kind alone cannot select the fact table.
         let statement = format!(
             "WITH cycles AS (
             SELECT h.*, (h.window_start+86399999)/86400000 AS first_day,
                    h.reset_at/86400000 AS end_day
-            FROM codex_quota_history h JOIN tenants t ON t.id=h.tenant_id
+            FROM upstream_quota_history h JOIN tenants t ON t.id=h.tenant_id
             WHERE h.upstream_account_id IN ({ids}) AND t.external_id=$2
               AND h.reset_at >= $3 AND h.reset_at < $4 AND h.reset_at <= $5
         ), edges AS (
@@ -76,16 +80,17 @@ impl Database {
             SELECT h.upstream_account_id,h.reset_at,h.window_id,a.model,a.currency,a.requests,a.cost_micros
             FROM cycles h JOIN usage_analysis_daily a ON a.tenant_id=h.tenant_id
               AND a.upstream_account_id=h.upstream_account_id AND a.upstream_account_id <> ''
+              AND a.source_kind IN ('request','generation')
               AND a.day_bucket >= h.first_day AND a.day_bucket < h.end_day
             UNION ALL
             SELECT h.upstream_account_id,h.reset_at,h.window_id,f.model,f.currency,1,f.cost_micros
             FROM edges h JOIN request_stats_facts f ON f.tenant_id=h.tenant_id
-              AND f.upstream_account_id=h.upstream_account_id
+              AND f.upstream_account_id=h.upstream_account_id AND f.upstream_account_id <> ''
               AND f.created_at >= h.lo AND f.created_at < h.hi
             UNION ALL
             SELECT h.upstream_account_id,h.reset_at,h.window_id,f.model,f.currency,1,f.cost_micros
             FROM edges h JOIN generation_stats_facts f ON f.tenant_id=h.tenant_id
-              AND f.upstream_account_id=h.upstream_account_id
+              AND f.upstream_account_id=h.upstream_account_id AND f.upstream_account_id <> ''
               AND f.created_at >= h.lo AND f.created_at < h.hi
         ), costs AS (
             SELECT upstream_account_id,reset_at,window_id,model,currency,

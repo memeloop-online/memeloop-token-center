@@ -956,13 +956,13 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     },
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
-    CODEX_QUOTA_HISTORY,
+    UPSTREAM_QUOTA_HISTORY,
 ];
 
-const CODEX_QUOTA_HISTORY: Migration = Migration {
+const UPSTREAM_QUOTA_HISTORY: Migration = Migration {
     version: 178,
-    name: "codex_quota_history",
-    sql: include_str!("../../../migrations/common/0178_codex_quota_history.sql"),
+    name: "upstream_quota_history",
+    sql: include_str!("../../../migrations/common/0178_upstream_quota_history.sql"),
 };
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
@@ -1883,7 +1883,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     },
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
-    CODEX_QUOTA_HISTORY,
+    UPSTREAM_QUOTA_HISTORY,
 ];
 
 pub(super) use online174::{

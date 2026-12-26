@@ -60,7 +60,7 @@ pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperat
     let mut rows = requirements(role);
     if version >= 178 && matches!(role, CapabilityRole::Worker | CapabilityRole::Control) {
         rows.push(RelationOperations {
-            table: "codex_quota_history",
+            table: "upstream_quota_history",
             operations: if matches!(role, CapabilityRole::Worker) {
                 &["SELECT", "INSERT", "UPDATE"]
             } else {

@@ -616,14 +616,17 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     db.finish_quota_observation(&target, lease, Some(&value), now + 10_000)
         .await
         .unwrap();
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM codex_quota_history WHERE upstream_account_id=$1")
-            .bind(account.id.to_string())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM upstream_quota_history WHERE upstream_account_id=$1",
+    )
+    .bind(account.id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
     assert_eq!(count, 1);
-    let reset = now - 1000;
+    // Yesterday at noon UTC: the two-day cycle has two half-day edges
+    // and one full day. Every fact is also projected into both rollups.
+    let reset = now / 86_400_000 * 86_400_000 - 43_200_000;
     let mut past = value.clone();
     past.started_at = reset - 500;
     past.observed_at = reset - 100;
@@ -636,31 +639,50 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         remaining_fraction: Some(0.32),
         exhausted: None,
     });
+    past.windows.push(RoutingQuotaWindow {
+        id: "two-day".into(),
+        period_seconds: Some(172_800),
+        ..past.windows[1].clone()
+    });
     let mut tx = db.begin_write_transaction().await.unwrap();
     history::record(&mut tx, tenant_id, &past).await.unwrap();
     past.observed_at -= 100;
     past.windows[1].remaining_fraction = None;
     history::record(&mut tx, tenant_id, &past).await.unwrap();
     for (offset, currency, amount) in [
+        (-172_800_000_i64, "USD", 11_i64),
+        (-86_400_000, "USD", 13),
         (-18_000_000_i64, "USD", 3_i64),
         (-1, "USD", 4),
         (-2, "EUR", 5),
         (0, "USD", 8),
     ] {
+        let request_id = Uuid::now_v7().to_string();
         sqlx::query("INSERT INTO request_stats_facts
             (request_id,tenant_id,key_id,created_at,model,protocol,status_class,error_code,
              upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros)
             VALUES ($1,$2,$3,$4,'example','openai','success','',$5,$6,1,1,1,$7,$8)")
-            .bind(Uuid::now_v7().to_string()).bind(tenant_id.to_string()).bind(key.key_id.to_string())
+            .bind(&request_id).bind(tenant_id.to_string()).bind(key.key_id.to_string())
             .bind(reset+offset).bind(account.id.to_string()).bind(route.id.to_string())
             .bind(currency).bind(amount).execute(&mut *tx).await.unwrap();
+        crate::db::requests::project_request_usage_fixture(&mut tx, &request_id)
+            .await
+            .unwrap();
     }
     tx.commit().await.unwrap();
     let rows = db
         .quota_history(tenant, &[account.id], reset, now + 86_400_001)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["window_id"], "two-day");
+    assert_eq!(
+        rows[1]["costs"],
+        json!([
+            {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
+            {"model":"example","currency":"USD","requests":4,"cost_micros":31}
+        ])
+    );
     assert_eq!(rows[0]["remaining_fraction"], 0.32);
     assert_eq!(rows[0]["weekly"][0]["remaining_fraction"], 0.98);
     assert_eq!(

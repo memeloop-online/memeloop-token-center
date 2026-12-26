@@ -272,11 +272,8 @@ impl Database {
             && self
                 .publish_accepted_quota_observation(&mut transaction, observation)
                 .await?
-            && observation.provider == "openai-codex"
-            && self
-                .schema_track
-                .get()
-                .is_some_and(|track| track.linear_generation() >= 178)
+            && self.supports_quota_history()
+            && history::cycles(observation).next().is_some()
         {
             // A failed analytics write must not roll back routing recovery.
             let mut history_tx = sqlx::Acquire::begin(&mut transaction).await?;
