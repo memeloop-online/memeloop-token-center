@@ -48,7 +48,19 @@ use archive_retry::ConversationContentError;
 pub(crate) struct ArchiveWriters {
     locks: archive_retry::ArchiveWriters,
     // Per-database hints only. Losing a cursor just restarts the ordered scan.
-    scans: std::sync::Mutex<[Option<ClaimCursor>; 5]>,
+    scans: std::sync::Mutex<[ClaimScan; 5]>,
+}
+
+// Count actual visits to each lane, not global turns: the weighted schedule
+// can otherwise keep a lane permanently out of phase with its probe.
+const CLAIM_REVISIT_INTERVAL: u8 = 4;
+
+#[derive(Clone, Default, PartialEq)]
+struct ClaimScan {
+    forward: Option<ClaimCursor>,
+    prefix_end: Option<ClaimCursor>,
+    prefix_after: Option<ClaimCursor>,
+    visits: u8,
 }
 
 #[derive(Clone, PartialEq)]
@@ -99,14 +111,18 @@ pub(in crate::db) const SESSION_CLAIM_ORDER: &str = "( CASE WHEN lease_owner = '
 
 const CLAIM_PAGE_MIN: i64 = 128;
 
-fn due_claim_page(index: usize, lane: &str, resume: bool, update: &str) -> String {
+fn due_claim_page(index: usize, lane: &str, resume: bool, revisit: bool, update: &str) -> String {
     // Only retry and rebuild have matching partial indexes. In particular,
     // filtering first attempts here could scan every pending retry/rebuild.
     let predicate = if matches!(index, 1 | 2) { lane } else { "TRUE" };
-    let seek = if resume {
-        format!("AND ({SESSION_CLAIM_ORDER}) > ($6, $7, $8)")
-    } else {
-        String::new()
+    let seek = match (resume, revisit) {
+        (false, false) => String::new(),
+        (true, false) => format!("AND ({SESSION_CLAIM_ORDER}) > ($6, $7, $8)"),
+        (false, true) => format!("AND ({SESSION_CLAIM_ORDER}) <= ($6, $7, $8)"),
+        (true, true) => format!(
+            "AND ({SESSION_CLAIM_ORDER}) > ($6, $7, $8)
+             AND ({SESSION_CLAIM_ORDER}) <= ($9, $10, $11)"
+        ),
     };
     // The extra row is a continuation hint, never a claim. OFFSET is local
     // to the materialized page; the next poll seeks directly by the full key.
@@ -1230,51 +1246,92 @@ impl Database {
                     ORDER BY {order} LIMIT $4{lock}
                  ) RETURNING request_id, observed_at"
             );
-            let cursor = if paged {
+            let previous = if paged {
                 self.archive_writers
                     .scans
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())[index]
                     .clone()
             } else {
-                None
+                ClaimScan::default()
             };
-            let statement = if paged {
-                due_claim_page(index, lane, cursor.is_some(), &statement)
-            } else {
-                statement
-            };
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
-                .bind(lease_owner.to_string())
-                .bind(expires_at)
-                .bind(now)
-                .bind(budget);
-            if paged {
-                query = query.bind(budget.max(CLAIM_PAGE_MIN));
-                if let Some(key) = &cursor {
-                    query = query
-                        .bind(key.due)
-                        .bind(key.observed_at)
-                        .bind(&key.request_id);
+            let mut scan = previous.clone();
+            if scan.forward.is_some() {
+                scan.visits += 1;
+            }
+            let probe = scan.visits == CLAIM_REVISIT_INTERVAL;
+            if probe {
+                scan.visits = 0;
+                // Freeze the skipped range for this sweep, even if the
+                // forward cursor keeps moving under continuous arrivals.
+                if scan.prefix_end.is_none() {
+                    scan.prefix_end.clone_from(&scan.forward);
                 }
             }
-            let before = rows.len();
-            let mut next = None;
-            for row in query.fetch_all(&mut *transaction).await? {
-                if paged && let Some(due) = row.try_get::<Option<i64>, _>("cursor_due")? {
-                    next = Some(ClaimCursor {
-                        due,
-                        observed_at: row.try_get("observed_at")?,
-                        request_id: row.try_get("request_id")?,
-                    });
+            let mut remaining = budget;
+            for revisit in [true, false] {
+                if revisit && !probe {
+                    continue;
+                }
+                let cursor = if revisit {
+                    &scan.prefix_after
                 } else {
-                    rows.push(row);
+                    &scan.forward
+                };
+                let statement = if paged {
+                    due_claim_page(index, lane, cursor.is_some(), revisit, &statement)
+                } else {
+                    statement.clone()
+                };
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .bind(lease_owner.to_string())
+                    .bind(expires_at)
+                    .bind(now)
+                    .bind(remaining);
+                if paged {
+                    query = query.bind(budget.max(CLAIM_PAGE_MIN));
+                    for key in cursor
+                        .iter()
+                        .chain(scan.prefix_end.iter().filter(|_| revisit))
+                    {
+                        query = query
+                            .bind(key.due)
+                            .bind(key.observed_at)
+                            .bind(&key.request_id);
+                    }
+                }
+                let before = rows.len();
+                let mut next = None;
+                for row in query.fetch_all(&mut *transaction).await? {
+                    if paged && let Some(due) = row.try_get::<Option<i64>, _>("cursor_due")? {
+                        next = Some(ClaimCursor {
+                            due,
+                            observed_at: row.try_get("observed_at")?,
+                            request_id: row.try_get("request_id")?,
+                        });
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                // A full claim may leave eligible rows on this page. Only move
+                // past an exhausted page; a short page wraps back to the head.
+                remaining -= (rows.len() - before) as i64;
+                if !paged || remaining == 0 {
+                    break;
+                }
+                if revisit {
+                    scan.prefix_after = next;
+                    if scan.prefix_after.is_none() {
+                        scan.prefix_end = None;
+                    }
+                } else if next.is_some() {
+                    scan.forward = next;
+                } else {
+                    scan = ClaimScan::default();
                 }
             }
-            // A full claim may leave eligible rows on this page. Only move
-            // past an exhausted page; a short page wraps back to the head.
-            if paged && ((rows.len() - before) as i64) < budget {
-                advances.push((index, cursor, next));
+            if scan != previous {
+                advances.push((index, previous, scan));
             }
         }
         transaction.commit().await?;

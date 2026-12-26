@@ -47,6 +47,75 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
+async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
+    let db = &fixture.state.db;
+    let prefix = 2 * CLAIM_PAGE_MIN;
+    let released = CLAIM_PAGE_MIN + 1;
+    let probe_turn = 2 * i64::from(CLAIM_REVISIT_INTERVAL);
+    // Single-slot FIFO, retry, rebuild, and recent-without-snapshots (overflow).
+    for turn in [0, 2, 3, 1] {
+        let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
+        let enqueue = |first: i64, last: i64| async move {
+            sqlx::query(
+                "INSERT INTO conversation_projection_outbox
+                    (request_id, tenant_id, key_id, principal_id, request_json, hints_json,
+                     observed_at, attempts, statistics_outcome, lease_owner, lease_expires_at)
+                 SELECT lpad(to_hex(i), 32, '0')::uuid::text, tenant_id, key_id, principal_id,
+                        request_json, hints_json, 43, $3, $4,
+                        CASE WHEN i <= $5 THEN 'held' END,
+                        CASE WHEN i <= $5 THEN 9223372036854775807 END
+                 FROM conversation_projection_outbox CROSS JOIN generate_series($1::bigint, $2::bigint) i
+                 WHERE request_id = $6",
+            )
+            .bind(first)
+            .bind(last)
+            .bind(i64::from(turn == 2))
+            .bind((turn == 3).then_some("session_body"))
+            .bind(prefix)
+            .bind(fixture.request_id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        };
+        enqueue(1, prefix).await;
+        assert!(poll().await.unwrap().is_empty());
+        assert!(poll().await.unwrap().is_empty());
+        for visit in 1..=probe_turn + 1 {
+            let id = prefix + visit;
+            enqueue(id, id).await;
+            if visit == 2 {
+                sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1")
+                    .bind(Uuid::from_u128(released as u128).to_string())
+                    .execute(&db.pool).await.unwrap();
+            }
+            let batch = poll().await.unwrap();
+            assert_eq!(batch.len(), 1, "turn {turn}, visit {visit}");
+            // The first probe misses and must still fill from the tail. The
+            // second finds the released row; the next visit resumes the tail.
+            let expected = if visit == probe_turn {
+                released
+            } else if visit > probe_turn {
+                id - 1
+            } else {
+                id
+            };
+            assert_eq!(
+                batch[0].request_id,
+                Uuid::from_u128(expected as u128),
+                "turn {turn}, visit {visit}"
+            );
+        }
+        sqlx::query(
+            "DELETE FROM conversation_projection_outbox WHERE observed_at=43 AND request_id<>$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(poll().await.unwrap().is_empty());
+    }
+}
+
 async fn postgres_claim_pages(fixture: &Fixture) {
     let db = &fixture.state.db;
     // Equal due and observation times force the request_id tie-breaker.
@@ -104,6 +173,7 @@ async fn fair_archive_queue_contract(database_url: String) {
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = NULL WHERE request_id = $1")
         .bind(fixture.request_id.to_string()).execute(&db.pool).await.unwrap();
     if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        postgres_claim_revisits_under_continuous_arrivals(&fixture).await;
         postgres_claim_pages(&fixture).await;
     }
     let mut fresh = Vec::new();
