@@ -8,6 +8,19 @@ inputs:
     description: Whether this job may populate master caches.
     required: false
     default: 'false'
+outputs:
+  index-key:
+    description: Missing ARC index for the trusted writer after an exact restore or locked fetch
+    value: ${{ steps.arc.outputs.writer == 'true' && steps.index.outputs.cache-hit != 'true' && (steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') && steps.index.outputs.cache-primary-key || '' }}
+  registry-key:
+    description: ARC registry key only after a successful locked fetch
+    value: ${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}
+  target-key:
+    description: ARC target key only for the designated writer on a miss
+    value: ${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}
+  target-paths:
+    description: Same dependency paths used for the ARC restore
+    value: ${{ steps.arc.outputs.paths }}
 runs:
   using: composite
   steps:
@@ -48,36 +61,26 @@ runs:
           ~/.cargo/registry/cache
         key: ${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
         restore-keys: ${{ steps.arc.outputs.registry }}
-    # A timed-out blob is reported as a miss. Try once more before Cargo
-    # downloads hundreds of crates. A usable prefix match needs no retry.
-    - id: registry-retry
-      if: runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''
+    # Never retry the full blob. An exact hit can seed the independent index
+    # on master without downloading it. Keep a usable prefix restore intact.
+    - id: index
+      if: runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
       with:
-        path: |
-          ~/.cargo/registry/index
-          ~/.cargo/registry/cache
-        key: ${{ steps.registry.outputs.cache-primary-key }}
-        restore-keys: ${{ steps.arc.outputs.registry }}
-    # Publish a complete registry before unrelated suite failures or cancellation.
+        path: ~/.cargo/registry/index
+        key: sparse-${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
+        restore-keys: sparse-${{ steps.arc.outputs.registry }}
+        lookup-only: ${{ steps.registry.outputs.cache-matched-key != '' }}
+    # The caller saves caches with separate step deadlines, never in ARC post.
     - id: fetch
-      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'
+      if: steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'
       shell: node {0}
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });
-    - if: steps.fetch.outcome == 'success'
-      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-      with:
-        path: |
-          ~/.cargo/registry/index
-          ~/.cargo/registry/cache
-        key: ${{ steps.registry.outputs.cache-primary-key }}
-    - if: inputs.registry-only != 'true' && steps.arc.outputs.writer == 'true'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-      with:
-        path: ${{ steps.arc.outputs.paths }}
-        key: ${{ steps.arc.outputs.target }}
-    - if: inputs.registry-only != 'true' && steps.arc.outputs.writer == 'false'
+    - id: target
+      if: runner.environment == 'self-hosted' && inputs.registry-only != 'true'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.arc.outputs.paths }}
