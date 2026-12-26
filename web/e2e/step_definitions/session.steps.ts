@@ -519,6 +519,63 @@ Then('其他凭据事件和无事件重连不会污染已打开的会话', async
   await eventually(async () => assert.match(await page.locator('.session-live-state').textContent() ?? '', /正在重新连接/), 4_000);
 });
 
+Then('从自助请求列表打开较早请求时读取该条会话正文', async function (this: DogfoodWorld) {
+  const page = this.requirePage();
+  const credential = runtime.requireSeed().sessionClientCredential;
+  const ready = await observations.get(this)!.sessionReadyRequests!;
+  const path = `/self/v1/sessions/${encodeURIComponent(ready.sessionId)}`;
+  const { requests } = await requestJson<{ requests: Array<{ request_id: string }> }>(path, { credential });
+  assert.equal(requests.length, 4);
+  const target = requests[0].request_id;
+  // Exercise real cursor pagination with the four committed turns.
+  await page.route(url => url.pathname === path, route => {
+    const url = new URL(route.request().url());
+    url.searchParams.set('limit', '2');
+    return route.continue({ url: url.href });
+  });
+  await this.open('/portal', { theme: 'light', locale: 'zh-CN', viewport: { width: 1440, height: 900 } });
+  await clientCredentialInput(page).fill(credential);
+  await enterPortalOverview(page);
+  await openAppRoute(page, 'portal', 'requests');
+  const [response] = await Promise.all([
+    page.waitForResponse(r => new URL(r.url()).pathname.startsWith(`${path}/requests/`) && r.url().endsWith('/semantic-view')),
+    page.locator(`tr[data-request-id="${target}"] .request-session-cell .table-link`).click(),
+  ]);
+  assert.equal(new URL(response.url()).pathname, `${path}/requests/${target}/semantic-view`);
+  assert.equal(response.status(), 200);
+  const context = page.locator('.self-sessions .session-detail select');
+  assert.equal(await context.inputValue(), target);
+  assert.equal(await context.locator('option').count(), 3, 'the linked turn remains available outside the latest page');
+  const earlier = page.locator('.self-sessions .session-detail').getByRole('button', { name: '加载更早请求' });
+  await earlier.click();
+  await earlier.waitFor({ state: 'detached' });
+  const labels = await context.locator('option').allTextContents();
+  assert.equal(new Set(labels).size, requests.length);
+  const checkContext = async (id: string, action: () => Promise<unknown>) => {
+    const [read] = await Promise.all([
+      page.waitForResponse(`${new URL(response.url()).origin}${path}/requests/${id}/semantic-view`),
+      action(),
+    ]);
+    assert.equal(read.status(), 200);
+    assert.equal(await context.inputValue(), id);
+  };
+  const manual = requests[1].request_id;
+  const latest = requests.at(-1)!.request_id;
+  await checkContext(manual, () => context.selectOption(manual));
+  await checkContext(latest, () => page.locator('.self-sessions .session-open[aria-pressed="true"]').click());
+  assert.equal(await context.locator(`option[value="${manual}"]`).count(), 0);
+  await earlier.click();
+  await earlier.waitFor({ state: 'detached' });
+  assert.equal(await context.inputValue(), latest);
+
+  // Re-enter through a different off-page turn so stale list focus cannot pass.
+  await openAppRoute(page, 'portal', 'requests');
+  await page.locator(`tr[data-request-id="${manual}"] .table-action`).click();
+  const drawer = page.locator('.drawer[role="dialog"]');
+  await checkContext(manual, () => drawer.locator('.request-detail-session .request-diagnostic-session').click());
+  await drawer.waitFor({ state: 'detached' });
+});
+
 Then('实际轮换后的新凭据保留旧会话历史而旧凭据和其他身份被拒', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();

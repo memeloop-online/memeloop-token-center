@@ -331,7 +331,7 @@ impl super::ArchiveStore {
     // stream above with an explicit decoder allocation owner, not store
     // arbitrary JSON through this unbudgeted helper.
     #[cfg(test)]
-    async fn get_semantic_atom(
+    pub(super) async fn get_semantic_atom(
         &self,
         tenant: Uuid,
         instance: &SemanticTurnInstance,

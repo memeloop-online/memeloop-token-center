@@ -672,6 +672,16 @@ async fn assert_operational_observation_is_background(label: &str, stream: bool)
         "the response path must not write the operational observation directly"
     );
     drop(held);
+    // Let the queued writer finish before polling the full request view.
+    // This fence is after both response-path deadlines and the visibility check.
+    drop(
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            fixture.state.pending_terminals.hold_operational_for_test(),
+        )
+        .await
+        .expect("released operational writer must finish"),
+    );
     let record = wait_for_operational(&fixture).await;
     assert_eq!(record.status_code, Some(200));
     wait_for_request_settlement(&fixture, 1).await;

@@ -77,7 +77,10 @@ const loader: SemanticViewLoader = {
     window.semanticAtomReads++;
     const instance = cursor.startsWith('item-') ? cursor : cursor === 'latest-atom' ? 'latest' : 'earlier';
     return { manifest_revision: '18446744073709551615', instance_id: instance, role: 'assistant', next_cursor: null,
-      parts: [
+      parts: scenario === 'empty' ? [] : scenario === 'compaction' ? [
+        { part_index: 0, kind: 'compaction_trigger', fields: [] },
+        { part_index: 1, kind: 'compaction', fields: [] },
+      ] : [
         { part_index: 0, kind: 'text', fields: [{ name: 'text', format: 'text', content_cursor: `${instance}:text`, ...(scenario?.startsWith('preview') ? { preview: { text: '😀首窗', byte_offset: 0 as const, complete: scenario === 'preview', next_cursor: scenario === 'preview' ? null : `${instance}:text:1` } } : {}) }] },
         { part_index: 1, kind: 'reasoning', fields: [{ name: 'text', format: 'text', content_cursor: `${instance}:reasoning` }] },
         { part_index: 2, kind: 'tool_call', tool_name: 'lookup', call_id: 'call-1', fields: [{ name: 'arguments', format: 'json', content_cursor: `${instance}:arguments` }] },

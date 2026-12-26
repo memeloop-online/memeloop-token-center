@@ -135,12 +135,33 @@ test('self request polling is accessible, identity-safe, visibility-aware, and h
     await page.locator('.request-model-cell code').filter({ hasText: /^second-00$/ }).waitFor();
     const restoredCadence = page.getByRole('slider', { name: 'Refresh cadence', exact: true });
     assert.equal(await restoredCadence.inputValue(), '2', 'the selected cadence is restored from storage');
+    // Simulate a transport that delivers the old detail even after cancellation.
+    await page.evaluate(detail => {
+      const original = window.fetch;
+      window.fetch = async (input, init) => {
+        if (String(input) !== `/self/v1/requests/${detail.request_id}`) return original(input, init);
+        window.fetch = original;
+        document.body.dataset.detailPending = 'true';
+        init?.signal?.addEventListener('abort', () => { document.body.dataset.detailAborted = 'true'; });
+        await new Promise<void>(resolve => window.addEventListener('release-detail', () => resolve(), { once: true }));
+        return Response.json(detail);
+      };
+    }, firstPage[0]);
+    await page.locator('tr[data-request-id="second-00"] .table-action').click();
+    await page.locator('body[data-detail-pending]').waitFor();
     await page.getByRole('tab', { name: 'My sessions and requests', exact: true }).click();
+    await page.locator('.self-sessions').waitFor();
+    assert.equal(await page.locator('body').getAttribute('data-detail-aborted'), 'true');
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('release-detail'));
+      return new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    });
     const sessionsCadence = page.getByRole('slider', { name: 'Refresh cadence', exact: true });
     assert.equal(await sessionsCadence.inputValue(), '2', 'Requests and Sessions share the cadence preference');
     const surface = page.locator('.self-sessions');
     await surface.getByText('No matching sessions or unlinked requests').waitFor();
     await surface.getByText(/^0 loaded/).waitFor();
+    assert.equal(await page.locator('.drawer').count(), 0, 'a late request detail cannot open on the sessions page');
     await page.getByRole('tab', { name: 'Recent requests', exact: true }).click();
     assert.equal(await page.getByRole('slider', { name: 'Refresh cadence', exact: true }).inputValue(), '2');
     await page.evaluate(() => localStorage.removeItem('mtc.self.request-refresh-ms.v1'));
