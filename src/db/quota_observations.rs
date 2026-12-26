@@ -7,6 +7,19 @@ use futures_util::TryStreamExt;
 use std::collections::BTreeMap;
 mod history;
 
+fn valid_windows(value: &RoutingQuotaObservation, now: i64) -> bool {
+    !value.windows.is_empty()
+        && value.windows.len() <= 64
+        && value.windows.iter().all(|window| {
+            !window.id.is_empty()
+                && window.id.len() <= 512
+                && window
+                    .remaining_fraction
+                    .is_none_or(|fraction| fraction.is_finite() && (0.0..=1.0).contains(&fraction))
+                && window.reset_at.is_none_or(|at| at > now)
+        })
+}
+
 #[derive(Clone, Default)]
 pub(super) struct QuotaBatch {
     cutoff: i64,
@@ -269,21 +282,13 @@ impl Database {
             && observation.account_id == target.account_id
             && observation.generation == target.generation
             && observation.config_revision == target.config_revision
-            && self
+            && let Some(tenant) = self
                 .publish_accepted_quota_observation(&mut transaction, observation)
                 .await?
-            && self.supports_quota_history()
-            && history::cycles(observation).next().is_some()
         {
-            // A failed analytics write must not roll back routing recovery.
-            let mut history_tx = sqlx::Acquire::begin(&mut transaction).await?;
-            match history::record(&mut history_tx, target.tenant_id, observation).await {
-                Ok(()) => history_tx.commit().await?,
-                Err(error) => {
-                    history_tx.rollback().await?;
-                    tracing::warn!(%error, account_id = %target.account_id, "quota history write failed; retry on next observation");
-                }
-            }
+            transaction.commit().await?;
+            self.store_quota_history(tenant, observation).await;
+            return Ok(());
         }
         transaction.commit().await?;
         Ok(())
@@ -294,9 +299,16 @@ impl Database {
         observation: &RoutingQuotaObservation,
     ) -> Result<(), AppError> {
         let mut transaction = self.begin_write_transaction().await?;
-        self.publish_accepted_quota_observation(&mut transaction, observation)
+        let accepted = self
+            .publish_accepted_quota_observation(&mut transaction, observation)
             .await?;
         transaction.commit().await?;
+        // Operator requests must not wait for history locks or another pool slot.
+        if let Some(tenant) = accepted {
+            let db = self.clone();
+            let sample = observation.clone();
+            tokio::spawn(async move { db.store_quota_history(tenant, &sample).await });
+        }
         Ok(())
     }
 
@@ -304,37 +316,47 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
         observation: &RoutingQuotaObservation,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Option<Uuid>, AppError> {
         let now = unix_millis();
         if observation.started_at < 0
             || observation.started_at > observation.observed_at
             || observation.observed_at > now
-            || observation.valid_until <= observation.observed_at
+            || observation.valid_until <= now
+            || !valid_windows(observation, now)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let json = serde_json::to_string(observation)
             .map_err(|_| AppError::internal("quota_observation_serialize"))?;
-        let published = sqlx::query("INSERT INTO upstream_quota_observations
+        let published: Option<String> = sqlx::query_scalar("INSERT INTO upstream_quota_observations
             (upstream_account_id,tenant_id,credential_generation,config_revision,observation_json,valid_until,observed_at,started_at)
             SELECT id,tenant_id,$2,$3,$4,$5,$6,$7 FROM upstream_accounts
-            WHERE id=$1 AND credential_generation=$2 AND updated_at=$3 AND status='active'
+            WHERE id=$1 AND credential_generation=$2 AND updated_at=$3 AND status='active' AND driver=$8
             ON CONFLICT(upstream_account_id) DO UPDATE SET
                 tenant_id=excluded.tenant_id,credential_generation=excluded.credential_generation,
                 config_revision=excluded.config_revision,observation_json=excluded.observation_json,
                 valid_until=excluded.valid_until,observed_at=excluded.observed_at,started_at=excluded.started_at
             WHERE upstream_quota_observations.credential_generation<>excluded.credential_generation
                OR upstream_quota_observations.config_revision<>excluded.config_revision
-               OR upstream_quota_observations.started_at<excluded.started_at
-               OR (upstream_quota_observations.started_at=excluded.started_at AND upstream_quota_observations.observed_at<excluded.observed_at)")
+               OR (upstream_quota_observations.started_at<excluded.started_at
+                   AND upstream_quota_observations.observed_at<=excluded.observed_at)
+               OR (upstream_quota_observations.started_at=excluded.started_at AND upstream_quota_observations.observed_at<excluded.observed_at)
+            RETURNING tenant_id")
             .bind(observation.account_id.to_string()).bind(observation.generation)
             .bind(observation.config_revision).bind(json).bind(observation.valid_until)
-            .bind(observation.observed_at).bind(observation.started_at).execute(&mut **transaction).await?.rows_affected();
-        if published == 1 {
-            self.recover_supplier_quota_from_usage(transaction, observation)
-                .await?;
+            .bind(observation.observed_at).bind(observation.started_at).bind(&observation.provider)
+            .fetch_optional(&mut **transaction).await?;
+        let Some(tenant) = published else {
+            return Ok(None);
+        };
+        self.recover_supplier_quota_from_usage(transaction, observation)
+            .await?;
+        if !self.supports_quota_history() || history::cycles(observation).next().is_none() {
+            return Ok(None);
         }
-        Ok(published == 1)
+        Uuid::parse_str(&tenant)
+            .map(Some)
+            .map_err(|_| AppError::internal("quota_history_tenant"))
     }
 
     async fn recover_supplier_quota_from_usage(
@@ -444,15 +466,7 @@ impl Database {
                 && value.observed_at >= 0
                 && value.observed_at <= now
                 && value.valid_until > now
-                && value.windows.len() <= 64
-                && value.windows.iter().all(|window| {
-                    !window.id.is_empty()
-                        && window.id.len() <= 512
-                        && window.remaining_fraction.is_none_or(|fraction| {
-                            fraction.is_finite() && (0.0..=1.0).contains(&fraction)
-                        })
-                        && window.reset_at.is_none_or(|at| at > now)
-                })
+                && valid_windows(value, now)
                 && candidates.iter().any(|candidate| {
                     candidate.account_id == value.account_id
                         && candidate.credential_generation == value.generation

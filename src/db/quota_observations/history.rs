@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 // Relative countdowns jitter between samples and cannot identify a cycle.
 pub(super) fn cycles(sample: &RoutingQuotaObservation) -> impl Iterator<Item = (&str, i64, i64)> {
     sample.windows.iter().filter_map(|window| {
+        if !(0.0..=1.0).contains(&window.remaining_fraction?) {
+            return None;
+        }
         let reset = window.reset_at?;
         let start = reset.checked_sub(window.period_seconds?.checked_mul(1000)?)?;
         (!window.reset_is_estimated && (start..reset).contains(&sample.observed_at)).then_some((
@@ -29,7 +32,7 @@ pub(super) async fn record(
             ON CONFLICT(tenant_id,upstream_account_id,reset_at,window_id) DO UPDATE SET
               window_start=excluded.window_start,observed_at=excluded.observed_at,
               observation_json=excluded.observation_json
-            WHERE upstream_quota_history.observed_at <= excluded.observed_at")
+            WHERE upstream_quota_history.observed_at < excluded.observed_at")
             .bind(tenant.to_string()).bind(sample.account_id.to_string()).bind(reset)
             .bind(id).bind(start).bind(sample.observed_at).bind(&evidence)
             .execute(&mut **tx).await?;
@@ -38,6 +41,20 @@ pub(super) async fn record(
 }
 
 impl Database {
+    pub(super) async fn store_quota_history(&self, tenant: Uuid, sample: &RoutingQuotaObservation) {
+        let result: Result<(), AppError> = async {
+            let mut tx = self.begin_write_transaction().await?;
+            record(&mut tx, tenant, sample).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, account_id = %sample.account_id, observed_at = sample.observed_at,
+                "quota history write failed; observation needs replay");
+        }
+    }
+
     pub(super) fn supports_quota_history(&self) -> bool {
         self.schema_track
             .get()
