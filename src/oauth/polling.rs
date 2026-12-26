@@ -24,45 +24,201 @@ use super::{
     validate_oauth_login_config,
 };
 
-const CURSOR_ADAPTER_SCHEMA: &str = "cursor-oauth-v1";
-const MAX_CURSOR_IDENTITY_BYTES: usize = 512;
-const MAX_CURSOR_TOKEN_BYTES: usize = 128 * 1024;
-const MAX_CURSOR_JWT_PAYLOAD_BYTES: usize = 16 * 1024;
+const LEGACY_IDENTITY_SCHEMA: &str = "cursor-oauth-v1";
+const MAX_IDENTITY_BYTES: usize = 512;
+const MAX_TOKEN_BYTES: usize = 128 * 1024;
+const MAX_JWT_PAYLOAD_BYTES: usize = 16 * 1024;
 
 pub const DEFAULT_CURSOR_LOGIN_URL: &str = "https://cursor.com/loginDeepControl";
 pub const DEFAULT_CURSOR_POLL_URL: &str = "https://api2.cursor.sh/auth/poll";
 pub const DEFAULT_CURSOR_REFRESH_URL: &str = "https://api2.cursor.sh/auth/exchange_user_api_key";
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CursorTokens {
-    access_token: String,
-    #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
-    account_id: Option<String>,
-    #[serde(default)]
-    user_id: Option<String>,
-    #[serde(default)]
-    account: Option<CursorIdentityObject>,
-    #[serde(default)]
-    user: Option<CursorIdentityObject>,
+pub(crate) struct PollingSource {
+    pub recipe: PollingRecipe,
+    pub config: Value,
+    pub refresh_url: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct CursorIdentityObject {
-    id: String,
+impl PollingSource {
+    pub(crate) fn legacy() -> Self {
+        Self {
+            recipe: PollingRecipe::legacy(),
+            config: json!({"base_url":"https://api2.cursor.sh", "network_scope":"public", "reservation_token_bounds":{}}),
+            refresh_url: DEFAULT_CURSOR_REFRESH_URL.into(),
+        }
+    }
+
+    pub(crate) fn resolve(providers: &ProviderCatalog) -> Result<Self, AppError> {
+        let driver = super::LEGACY_READ_DRIVER;
+        let Some(provider) = providers.get(driver) else {
+            // Existing v1 source clients can still recover before installation.
+            // This does not register a provider or grant model access.
+            return Ok(Self::legacy());
+        };
+        let adapter = provider.oauth_adapter.as_ref().ok_or(AppError::Forbidden)?;
+        let origin = provider
+            .config_schema
+            .pointer("/properties/base_url/const")
+            .and_then(Value::as_str)
+            .ok_or(AppError::Forbidden)?;
+        let config =
+            json!({"base_url":origin, "network_scope":"public", "reservation_token_bounds":{}});
+        let (_, rpc) = providers.connect_reader(driver, &config)?;
+        // A source file has no package binding of its own. Do not let a
+        // replacement manifest redirect an existing store's refresh token.
+        if adapter.refresh_url != DEFAULT_CURSOR_REFRESH_URL {
+            return Err(AppError::Forbidden);
+        }
+        Ok(Self {
+            recipe: rpc.polling.clone(),
+            config,
+            refresh_url: adapter.refresh_url.clone(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PollingRecipe {
+    pub login_parameters: std::collections::BTreeMap<String, String>,
+    pub challenge_parameter: String,
+    pub session_parameter: String,
+    pub verifier_parameter: String,
+    pub pending_status: u16,
+    pub access_field: String,
+    pub refresh_field: String,
+    refresh_exchange: RefreshExchange,
+    pub identity_fields: Vec<String>,
+    pub opaque_ttl_seconds: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RefreshExchange {
+    BearerEmptyJson,
+}
+
+impl PollingRecipe {
+    pub(crate) fn valid(&self) -> bool {
+        let name = |s: &str| {
+            (1..=64).contains(&s.len())
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        };
+        let reserved = [
+            &self.challenge_parameter,
+            &self.session_parameter,
+            &self.verifier_parameter,
+        ];
+        let fields = [&self.access_field, &self.refresh_field];
+        reserved.iter().chain(fields.iter()).all(|s| name(s))
+            && reserved
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == 3
+            && self.access_field != self.refresh_field
+            && self.login_parameters.len() <= 8
+            && self
+                .login_parameters
+                .iter()
+                .all(|(key, value)| name(key) && !reserved.contains(&key) && name(value))
+            && matches!(self.pending_status, 202 | 404)
+            && (1..=3600).contains(&self.opaque_ttl_seconds)
+            && (1..=8).contains(&self.identity_fields.len())
+            && self
+                .identity_fields
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.identity_fields.len()
+            && self.identity_fields.iter().all(|path| {
+                let (parent, field) = path.split_once('.').unwrap_or(("", path));
+                (parent.is_empty() && !path.contains('.') || name(parent))
+                    && name(field)
+                    && matches!(
+                        field,
+                        "id" | "accountId" | "userId" | "account_id" | "user_id" | "sub"
+                    )
+                    && !fields.iter().any(|key| *key == field || *key == parent)
+            })
+    }
+
+    // Only for v1 sessions, adapter clients and durable accounts predating
+    // signed polling recipes. Never infer a new provider from this profile.
+    pub(crate) fn legacy() -> Self {
+        Self {
+            login_parameters: [
+                ("mode".into(), "login".into()),
+                ("redirectTarget".into(), "cli".into()),
+            ]
+            .into(),
+            challenge_parameter: "challenge".into(),
+            session_parameter: "uuid".into(),
+            verifier_parameter: "verifier".into(),
+            pending_status: 404,
+            access_field: "accessToken".into(),
+            refresh_field: "refreshToken".into(),
+            refresh_exchange: RefreshExchange::BearerEmptyJson,
+            identity_fields: ["accountId", "account.id", "userId", "user.id"]
+                .map(String::from)
+                .into(),
+            opaque_ttl_seconds: 3600,
+        }
+    }
+
+    fn decode(&self, body: &[u8]) -> Result<PollingTokens, AppError> {
+        let invalid = || AppError::upstream("upstream_invalid_response");
+        let doc =
+            crate::gateway_body::unique_json::parse_unique_json(body).map_err(|_| invalid())?;
+        let access_token = doc[&self.access_field]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(invalid)?;
+        let refresh_token = match &doc[&self.refresh_field] {
+            Value::Null => None,
+            value => Some(value.as_str().ok_or_else(invalid)?.to_owned()),
+        };
+        let mut identity = None;
+        for path in &self.identity_fields {
+            let value = if let Some((parent, key)) = path.split_once('.') {
+                if doc[parent].is_null() {
+                    continue;
+                }
+                doc[parent][key].as_str().ok_or_else(invalid)?
+            } else {
+                if doc[path].is_null() {
+                    continue;
+                }
+                doc[path].as_str().ok_or_else(invalid)?
+            };
+            // Keep the first authoritative ID, but reject malformed secondary
+            // fields too, just as the typed v1 decoder did.
+            identity.get_or_insert_with(|| value.to_owned());
+        }
+        Ok(PollingTokens {
+            access_token: access_token.to_owned(),
+            refresh_token,
+            identity,
+        })
+    }
+}
+
+struct PollingTokens {
+    access_token: String,
+    refresh_token: Option<String>,
+    identity: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct CursorAdapterState {
+struct PollingIdentity {
     schema: String,
     account_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct CursorOAuthEndpoints {
+pub struct PollingEndpoints {
     #[serde(default = "default_login_url")]
     pub login_url: String,
     #[serde(default = "default_poll_url")]
@@ -71,7 +227,7 @@ pub struct CursorOAuthEndpoints {
     pub refresh_url: String,
 }
 
-impl Default for CursorOAuthEndpoints {
+impl Default for PollingEndpoints {
     fn default() -> Self {
         Self {
             login_url: default_login_url(),
@@ -94,13 +250,13 @@ fn default_refresh_url() -> String {
 }
 
 #[derive(Clone, Debug)]
-pub struct StartCursorLogin {
+pub struct StartPollingLogin {
     pub application_plugin_revision: Option<i64>,
     pub tenant_external_id: String,
     pub account_name: String,
     pub provider_driver: String,
     pub provider_config: Value,
-    pub endpoints: CursorOAuthEndpoints,
+    pub endpoints: PollingEndpoints,
     pub oauth_driver: String,
     pub proxy_url: Option<String>,
     pub reauthorize: Option<OAuthReauthorizationTarget>,
@@ -124,7 +280,9 @@ pub struct OAuthLoginStart {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct CursorLoginState {
+struct PollingLoginState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipe: Option<PollingRecipe>,
     #[serde(default)]
     application_plugin_revision: Option<i64>,
     session_id: Uuid,
@@ -145,7 +303,7 @@ struct CursorLoginState {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct CursorLoginSessionToken {
+struct PollingSessionToken {
     #[serde(default)]
     application_plugin_revision: Option<i64>,
     session_id: Uuid,
@@ -156,7 +314,7 @@ struct CursorLoginSessionToken {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ReadyCursorLogin {
+pub struct ReadyPollingLogin {
     #[serde(default)]
     pub application_plugin_revision: Option<i64>,
     pub session_id: Uuid,
@@ -171,7 +329,7 @@ pub struct ReadyCursorLogin {
 }
 
 #[derive(Clone, Debug)]
-pub enum CursorPollResult {
+pub enum PollResult {
     Pending {
         retry_after_seconds: u64,
     },
@@ -181,15 +339,25 @@ pub enum CursorPollResult {
     },
     Ready {
         lease_owner: Uuid,
-        login: Box<ReadyCursorLogin>,
+        login: Box<ReadyPollingLogin>,
     },
 }
 
 pub async fn start_cursor_login(
     db: &Database,
-    input: StartCursorLogin,
+    input: StartPollingLogin,
     operator_service_id: Option<Uuid>,
     _key_material: &[u8],
+    now: i64,
+) -> Result<OAuthLoginStart, AppError> {
+    start_polling_login(db, input, operator_service_id, None, now).await
+}
+
+pub(crate) async fn start_polling_login(
+    db: &Database,
+    input: StartPollingLogin,
+    operator_service_id: Option<Uuid>,
+    recipe: Option<&PollingRecipe>,
     now: i64,
 ) -> Result<OAuthLoginStart, AppError> {
     if input.account_name.trim().is_empty()
@@ -200,7 +368,10 @@ pub async fn start_cursor_login(
             "OAuth account name must contain 1 to 200 non-control characters".into(),
         ));
     }
-    if !matches!(input.oauth_driver.as_str(), "cursor" | "provider_adapter") {
+    if !matches!(
+        input.oauth_driver.as_str(),
+        super::LEGACY_READ_DRIVER | "provider_adapter"
+    ) {
         return Err(AppError::BadRequest(
             "unsupported OAuth adapter protocol".into(),
         ));
@@ -244,15 +415,23 @@ pub async fn start_cursor_login(
     let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let uuid = Uuid::now_v7().to_string();
+    let legacy;
+    let wire = match recipe {
+        Some(wire) => wire,
+        None => {
+            legacy = PollingRecipe::legacy();
+            &legacy
+        }
+    };
     login_url
         .query_pairs_mut()
-        .append_pair("challenge", &challenge)
-        .append_pair("uuid", &uuid)
-        .append_pair("mode", "login")
-        .append_pair("redirectTarget", "cli");
+        .append_pair(&wire.challenge_parameter, &challenge)
+        .append_pair(&wire.session_parameter, &uuid)
+        .extend_pairs(&wire.login_parameters);
     let expires_at = now.saturating_add(10 * 60 * 1000);
     let session_id = Uuid::now_v7();
-    let state = CursorLoginState {
+    let state = PollingLoginState {
+        recipe: recipe.cloned(),
         application_plugin_revision: input.application_plugin_revision,
         session_id,
         tenant_external_id: input.tenant_external_id,
@@ -268,10 +447,10 @@ pub async fn start_cursor_login(
         expires_at,
         reauthorize: input.reauthorize,
     };
-    let session = CursorLoginSessionToken {
+    let session = PollingSessionToken {
         application_plugin_revision: state.application_plugin_revision,
         session_id,
-        flow_kind: if oauth_driver == "cursor" {
+        flow_kind: if oauth_driver == super::LEGACY_READ_DRIVER {
             "cursor_pkce"
         } else {
             "provider_adapter_cursor_pkce"
@@ -283,12 +462,7 @@ pub async fn start_cursor_login(
     };
     db.begin_oauth_login_session(BeginOAuthLoginSession {
         session_id,
-        flow_kind: if oauth_driver == "cursor" {
-            "cursor_pkce"
-        } else {
-            "provider_adapter_cursor_pkce"
-        }
-        .to_owned(),
+        flow_kind: session.flow_kind.clone(),
         tenant_external_id: state.tenant_external_id.clone(),
         operator_service_id,
         state_ciphertext: super::seal_oauth_login_state(&state)?,
@@ -310,19 +484,19 @@ pub async fn start_cursor_login(
 // authorization context explicit makes every caller provide tenant, operator,
 // clock, and loopback policy instead of hiding authority in shared state.
 #[derive(Clone, Copy)]
-pub struct CursorPollAuthority<'a> {
+pub struct PollAuthority<'a> {
     pub required_tenant: Option<&'a str>,
     pub operator_service_id: Option<Uuid>,
     pub allow_test_loopback: bool,
 }
 
-pub(crate) fn cursor_login_application_revision(
+pub(crate) fn polling_login_application_revision(
     session_token: &str,
     _key_material: &[u8],
     now: i64,
-    authority: CursorPollAuthority<'_>,
+    authority: PollAuthority<'_>,
 ) -> Result<Option<i64>, AppError> {
-    let session: CursorLoginSessionToken = decode_handle(session_token)
+    let session: PollingSessionToken = decode_handle(session_token)
         .map_err(|_| AppError::BadRequest("invalid OAuth session token".into()))?;
     if authority
         .required_tenant
@@ -343,16 +517,16 @@ pub(crate) fn cursor_login_application_revision(
     Ok(session.application_plugin_revision)
 }
 
-pub async fn poll_cursor_login(
+pub async fn poll_login(
     db: &Database,
     providers: &ProviderCatalog,
     http: &dyn crate::http_settings::HttpClientSource,
     session_token: &str,
     _key_material: &[u8],
     now: i64,
-    authority: CursorPollAuthority<'_>,
-) -> Result<CursorPollResult, AppError> {
-    let session: CursorLoginSessionToken = decode_handle(session_token)
+    authority: PollAuthority<'_>,
+) -> Result<PollResult, AppError> {
+    let session: PollingSessionToken = decode_handle(session_token)
         .map_err(|_| AppError::BadRequest("invalid OAuth session token".into()))?;
     if authority
         .required_tenant
@@ -375,12 +549,12 @@ pub async fn poll_cursor_login(
         OAuthLoginClaim::Pending {
             retry_after_seconds,
         } => {
-            return Ok(CursorPollResult::Pending {
+            return Ok(PollResult::Pending {
                 retry_after_seconds,
             });
         }
         OAuthLoginClaim::Consumed { account_id } => {
-            return Ok(CursorPollResult::Consumed {
+            return Ok(PollResult::Consumed {
                 account_id,
                 tenant_external_id: session.tenant_external_id,
             });
@@ -389,7 +563,7 @@ pub async fn poll_cursor_login(
             lease_owner,
             ready_ciphertext,
         } => {
-            let login: ReadyCursorLogin = decode_handle(&ready_ciphertext)?;
+            let login: ReadyPollingLogin = decode_handle(&ready_ciphertext)?;
             if login.application_plugin_revision != session.application_plugin_revision {
                 return Err(AppError::Forbidden);
             }
@@ -401,7 +575,7 @@ pub async fn poll_cursor_login(
                     "OAuth provider driver is no longer available".into(),
                 ));
             }
-            return Ok(CursorPollResult::Ready {
+            return Ok(PollResult::Ready {
                 lease_owner,
                 login: Box::new(login),
             });
@@ -411,7 +585,7 @@ pub async fn poll_cursor_login(
             state_ciphertext,
         } => (
             lease_owner,
-            decode_handle::<CursorLoginState>(&state_ciphertext)?,
+            decode_handle::<PollingLoginState>(&state_ciphertext)?,
         ),
     };
     if state.application_plugin_revision != session.application_plugin_revision {
@@ -425,6 +599,21 @@ pub async fn poll_cursor_login(
             "OAuth provider driver is no longer available".into(),
         ));
     }
+    if let Some(recipe) = &state.recipe {
+        let matches = providers
+            .get(&state.provider_driver)
+            .and_then(|p| p.oauth_adapter.as_ref())
+            .is_some_and(|a| a.poll_url == state.poll_url && a.refresh_url == state.refresh_url)
+            && providers
+                .connect_reader(&state.provider_driver, &state.provider_config)
+                .is_ok_and(|(_, rpc)| &rpc.polling == recipe);
+        if !matches {
+            db.release_oauth_login_poll(state.session_id, lease_owner, now)
+                .await?;
+            return Err(AppError::Conflict("OAuth polling contract changed".into()));
+        }
+    }
+    let wire = state.recipe.unwrap_or_else(PollingRecipe::legacy);
     let (mut poll_url, scope) = if state.oauth_driver == "provider_adapter" {
         oauth_adapter_endpoint_scope(
             &state.poll_url,
@@ -440,8 +629,8 @@ pub async fn poll_cursor_login(
     };
     poll_url
         .query_pairs_mut()
-        .append_pair("uuid", &state.uuid)
-        .append_pair("verifier", &state.verifier);
+        .append_pair(&wire.session_parameter, &state.uuid)
+        .append_pair(&wire.verifier_parameter, &state.verifier);
     let outbound_http = if let Some(proxy_url) = state.proxy_url.as_deref() {
         network::client_for_oauth_url_no_retry(
             http,
@@ -473,11 +662,11 @@ pub async fn poll_cursor_login(
             return Err(error);
         }
     };
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
+    if response.status().as_u16() == wire.pending_status {
         drop(response);
         db.release_oauth_login_poll(state.session_id, lease_owner, now)
             .await?;
-        return Ok(CursorPollResult::Pending {
+        return Ok(PollResult::Pending {
             retry_after_seconds: 1,
         });
     }
@@ -501,29 +690,29 @@ pub async fn poll_cursor_login(
             return Err(error);
         }
     };
-    let tokens: CursorTokens = serde_json::from_slice(&body)
-        .map_err(|_| AppError::upstream("cursor_oauth_returned_invalid_json"))?;
-    if tokens.access_token.is_empty() {
-        return Err(AppError::upstream_with(
-            "upstream_unavailable",
-            crate::error::ErrorFacts::new().stage("cursor_poll_cursor_login"),
-        ));
-    }
+    let tokens = match wire.decode(&body) {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            db.release_oauth_login_poll(state.session_id, lease_owner, now)
+                .await?;
+            return Err(error);
+        }
+    };
     let expires_at = token_expiry_millis(&tokens.access_token)
-        .unwrap_or_else(|| now.saturating_add(60 * 60 * 1000));
-    let adapter_state = if state.oauth_driver == "cursor" {
+        .unwrap_or_else(|| now.saturating_add(i64::from(wire.opaque_ttl_seconds) * 1000));
+    let adapter_state = if state.oauth_driver == super::LEGACY_READ_DRIVER {
         let account_id = match required_stable_account_id(&tokens) {
             Ok(account_id) => account_id,
             Err(_) => {
                 let _ = db
                     .release_oauth_login_poll(state.session_id, lease_owner, now)
                     .await;
-                return Err(cursor_identity_upstream_error());
+                return Err(polling_identity_upstream_error());
             }
         };
         Some(
-            serde_json::to_value(CursorAdapterState {
-                schema: CURSOR_ADAPTER_SCHEMA.to_owned(),
+            serde_json::to_value(PollingIdentity {
+                schema: LEGACY_IDENTITY_SCHEMA.to_owned(),
                 account_id,
             })
             .map_err(|_| AppError::internal("cursor_site_1"))?,
@@ -531,7 +720,7 @@ pub async fn poll_cursor_login(
     } else {
         None
     };
-    let ready = ReadyCursorLogin {
+    let ready = ReadyPollingLogin {
         application_plugin_revision: state.application_plugin_revision,
         session_id: state.session_id,
         tenant_external_id: state.tenant_external_id,
@@ -558,17 +747,17 @@ pub async fn poll_cursor_login(
         OAuthLoginClaim::Ready {
             lease_owner,
             ready_ciphertext,
-        } => Ok(CursorPollResult::Ready {
+        } => Ok(PollResult::Ready {
             lease_owner,
             login: Box::new(decode_handle(&ready_ciphertext)?),
         }),
-        OAuthLoginClaim::Consumed { account_id } => Ok(CursorPollResult::Consumed {
+        OAuthLoginClaim::Consumed { account_id } => Ok(PollResult::Consumed {
             account_id,
             tenant_external_id: session.tenant_external_id,
         }),
         OAuthLoginClaim::Pending {
             retry_after_seconds,
-        } => Ok(CursorPollResult::Pending {
+        } => Ok(PollResult::Pending {
             retry_after_seconds,
         }),
         OAuthLoginClaim::Claimed { .. } => Err(AppError::internal("cursor_site_1")),
@@ -583,6 +772,27 @@ pub async fn refresh_cursor_credential(
     configured_scope: OutboundScope,
     request_guard: &dyn OAuthRefreshRequestGuard,
 ) -> Result<UpstreamCredential, AppError> {
+    refresh_polling_credential(
+        http,
+        refresh_url,
+        credential,
+        now,
+        configured_scope,
+        request_guard,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn refresh_polling_credential(
+    http: &dyn crate::http_settings::HttpClientSource,
+    refresh_url: &str,
+    credential: &UpstreamCredential,
+    now: i64,
+    configured_scope: OutboundScope,
+    request_guard: &dyn OAuthRefreshRequestGuard,
+    recipe: Option<&PollingRecipe>,
+) -> Result<UpstreamCredential, AppError> {
     let UpstreamCredential::OAuth {
         refresh_token: Some(refresh_token),
         ..
@@ -594,18 +804,34 @@ pub async fn refresh_cursor_credential(
     };
     let refresh_url =
         validate_oauth_endpoint_with_scope(refresh_url, "refresh_url", configured_scope)?;
+    let current_account_id = has_polling_identity(credential)
+        .then(|| polling_account_id(credential))
+        .transpose()?;
+    if recipe.is_some() && credential.adapter_state().is_some() && current_account_id.is_none() {
+        return Err(polling_identity_error());
+    }
     let http = http.http_client(crate::http_settings::ClientOptions {
         purpose: Some(crate::http_settings::HttpPurpose::Oauth),
         no_retry: true,
         ..Default::default()
     })?;
-    let request = http
-        .post(refresh_url.as_str())
-        .bearer_auth(refresh_token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body("{}")
-        .build()
-        .map_err(|_| AppError::upstream("cursor_oauth_refresh_failed"))?;
+    let legacy;
+    let wire = match recipe {
+        Some(wire) => wire,
+        None => {
+            legacy = PollingRecipe::legacy();
+            &legacy
+        }
+    };
+    let request = match wire.refresh_exchange {
+        RefreshExchange::BearerEmptyJson => http
+            .post(refresh_url.as_str())
+            .bearer_auth(refresh_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body("{}"),
+    }
+    .build()
+    .map_err(|_| AppError::upstream("cursor_oauth_refresh_failed"))?;
     request_guard.mark_request_started().await?;
     let response = http
         .execute(request)
@@ -618,30 +844,19 @@ pub async fn refresh_cursor_credential(
         ));
     }
     let body = bounded_body(response).await?;
-    let tokens: CursorTokens = serde_json::from_slice(&body)
-        .map_err(|_| AppError::upstream("cursor_oauth_refresh_returned_invalid_json"))?;
-    if tokens.access_token.is_empty() {
-        return Err(AppError::upstream_with(
-            "upstream_unavailable",
-            crate::error::ErrorFacts::new().stage("cursor_refresh_cursor_credential"),
-        ));
-    }
+    let tokens = wire.decode(&body)?;
     let expires_at = token_expiry_millis(&tokens.access_token)
-        .unwrap_or_else(|| now.saturating_add(60 * 60 * 1000));
-    let manages_cursor_identity =
-        has_cursor_adapter_state(credential) || refresh_url.as_str() == DEFAULT_CURSOR_REFRESH_URL;
-    let current_account_id = if has_cursor_adapter_state(credential) {
-        Some(cursor_account_id(credential)?)
+        .unwrap_or_else(|| now.saturating_add(i64::from(wire.opaque_ttl_seconds) * 1000));
+    let manages_identity = recipe.is_some()
+        || current_account_id.is_some()
+        || refresh_url.as_str() == DEFAULT_CURSOR_REFRESH_URL;
+    let refreshed_account_id = if manages_identity {
+        stable_account_id_from_tokens(&tokens).map_err(|_| polling_identity_upstream_error())?
     } else {
         None
     };
-    let refreshed_account_id = if manages_cursor_identity {
-        stable_account_id_from_tokens(&tokens).map_err(|_| cursor_identity_upstream_error())?
-    } else {
-        None
-    };
-    if manages_cursor_identity && current_account_id.is_none() && refreshed_account_id.is_none() {
-        return Err(cursor_identity_upstream_error());
+    if manages_identity && current_account_id.is_none() && refreshed_account_id.is_none() {
+        return Err(polling_identity_upstream_error());
     }
     if current_account_id
         .as_ref()
@@ -654,8 +869,8 @@ pub async fn refresh_cursor_credential(
     }
     let adapter_state = match current_account_id.or(refreshed_account_id) {
         Some(account_id) => Some(
-            serde_json::to_value(CursorAdapterState {
-                schema: CURSOR_ADAPTER_SCHEMA.to_owned(),
+            serde_json::to_value(PollingIdentity {
+                schema: LEGACY_IDENTITY_SCHEMA.to_owned(),
                 account_id,
             })
             .map_err(|_| AppError::internal("cursor_refresh_cursor_credential_1"))?,
@@ -683,39 +898,40 @@ pub async fn refresh_cursor_credential(
     })
 }
 
-pub fn cursor_account_id(credential: &UpstreamCredential) -> Result<String, AppError> {
+pub fn polling_account_id(credential: &UpstreamCredential) -> Result<String, AppError> {
     let UpstreamCredential::OAuth {
         adapter_state: Some(value),
         ..
     } = credential
     else {
-        return Err(cursor_identity_error());
+        return Err(polling_identity_error());
     };
-    let state: CursorAdapterState =
-        serde_json::from_value(value.clone()).map_err(|_| cursor_identity_error())?;
-    if state.schema != CURSOR_ADAPTER_SCHEMA || !valid_stable_identity(&state.account_id) {
-        return Err(cursor_identity_error());
+    let state: PollingIdentity =
+        serde_json::from_value(value.clone()).map_err(|_| polling_identity_error())?;
+    if state.schema != LEGACY_IDENTITY_SCHEMA || !valid_stable_identity(&state.account_id) {
+        return Err(polling_identity_error());
     }
     Ok(state.account_id)
 }
 
-/// Project a source-bound official Cursor auth store into the native lifecycle.
+/// Project a source-bound auth store into the polling lifecycle.
 /// Only OAuth fields are copied: the file may contain unrelated CLI settings.
 /// The importer owns provenance verification; a filename or display email is
 /// never used as account identity, and expired tokens are left expired for the
 /// existing generation-locked worker to refresh before any model dispatch.
-pub(crate) fn credential_from_cursor_auth_store(
+pub(crate) fn credential_from_auth_store(
+    wire: &PollingRecipe,
     document: &Value,
     proxy_url: Option<String>,
 ) -> Result<UpstreamCredential, AppError> {
     let invalid = || {
         AppError::BadRequest("Cursor OAuth source has no usable native identity or expiry".into())
     };
-    let access = document["accessToken"].as_str().ok_or_else(invalid)?;
-    let refresh = document["refreshToken"].as_str().ok_or_else(invalid)?;
+    let access = document[&wire.access_field].as_str().ok_or_else(invalid)?;
+    let refresh = document[&wire.refresh_field].as_str().ok_or_else(invalid)?;
     if access.is_empty()
         || refresh.is_empty()
-        || refresh.len() > MAX_CURSOR_TOKEN_BYTES
+        || refresh.len() > MAX_TOKEN_BYTES
         || refresh.trim() != refresh
         || refresh.chars().any(char::is_control)
     {
@@ -735,7 +951,7 @@ pub(crate) fn credential_from_cursor_auth_store(
         expires_at: Some(expires_at),
         header: "authorization".into(),
         prefix: "Bearer ".into(),
-        adapter_state: Some(json!({"schema":CURSOR_ADAPTER_SCHEMA,"account_id":account_id})),
+        adapter_state: Some(json!({"schema":LEGACY_IDENTITY_SCHEMA,"account_id":account_id})),
         proxy_network_scope: proxy_url.as_ref().map(|_| OutboundScope::Private),
         proxy_url,
     };
@@ -743,16 +959,10 @@ pub(crate) fn credential_from_cursor_auth_store(
     Ok(credential)
 }
 
-fn stable_account_id_from_tokens(tokens: &CursorTokens) -> Result<Option<String>, AppError> {
-    let explicit = tokens
-        .account_id
-        .as_deref()
-        .or_else(|| tokens.account.as_ref().map(|account| account.id.as_str()))
-        .or(tokens.user_id.as_deref())
-        .or_else(|| tokens.user.as_ref().map(|user| user.id.as_str()));
-    if let Some(explicit) = explicit {
+fn stable_account_id_from_tokens(tokens: &PollingTokens) -> Result<Option<String>, AppError> {
+    if let Some(explicit) = tokens.identity.as_deref() {
         if !valid_stable_identity(explicit) {
-            return Err(cursor_identity_upstream_error());
+            return Err(polling_identity_upstream_error());
         }
         return Ok(Some(explicit.to_owned()));
     }
@@ -761,25 +971,25 @@ fn stable_account_id_from_tokens(tokens: &CursorTokens) -> Result<Option<String>
         .filter(|subject| valid_stable_identity(subject)))
 }
 
-fn required_stable_account_id(tokens: &CursorTokens) -> Result<String, AppError> {
-    stable_account_id_from_tokens(tokens)?.ok_or_else(cursor_identity_upstream_error)
+fn required_stable_account_id(tokens: &PollingTokens) -> Result<String, AppError> {
+    stable_account_id_from_tokens(tokens)?.ok_or_else(polling_identity_upstream_error)
 }
 
-fn has_cursor_adapter_state(credential: &UpstreamCredential) -> bool {
+fn has_polling_identity(credential: &UpstreamCredential) -> bool {
     credential
         .adapter_state()
         .and_then(|state| state.get("schema"))
         .and_then(Value::as_str)
-        == Some(CURSOR_ADAPTER_SCHEMA)
+        == Some(LEGACY_IDENTITY_SCHEMA)
 }
 
 fn valid_stable_identity(value: &str) -> bool {
-    (1..=MAX_CURSOR_IDENTITY_BYTES).contains(&value.len())
+    (1..=MAX_IDENTITY_BYTES).contains(&value.len())
         && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
 fn jwt_payload(token: &str) -> Option<Value> {
-    if token.len() > MAX_CURSOR_TOKEN_BYTES {
+    if token.len() > MAX_TOKEN_BYTES {
         return None;
     }
     let mut segments = token.split('.');
@@ -791,7 +1001,7 @@ fn jwt_payload(token: &str) -> Option<Value> {
         return None;
     }
     let header = decode_base64url(header)?;
-    if header.len() > MAX_CURSOR_JWT_PAYLOAD_BYTES {
+    if header.len() > MAX_JWT_PAYLOAD_BYTES {
         return None;
     }
     let header: Value = serde_json::from_slice(&header).ok()?;
@@ -800,7 +1010,7 @@ fn jwt_payload(token: &str) -> Option<Value> {
         return None;
     }
     let payload = decode_base64url(payload)?;
-    if payload.len() > MAX_CURSOR_JWT_PAYLOAD_BYTES {
+    if payload.len() > MAX_JWT_PAYLOAD_BYTES {
         return None;
     }
     serde_json::from_slice(&payload).ok()
@@ -817,11 +1027,11 @@ fn token_expiry_millis(token: &str) -> Option<i64> {
     jwt_payload(token)?.get("exp")?.as_i64()?.checked_mul(1_000)
 }
 
-fn cursor_identity_error() -> AppError {
+fn polling_identity_error() -> AppError {
     AppError::BadRequest("Cursor OAuth credential has no stable account identity".into())
 }
 
-fn cursor_identity_upstream_error() -> AppError {
+fn polling_identity_upstream_error() -> AppError {
     AppError::upstream("cursor_oauth_did_not_return_a_stable_account_identity")
 }
 
@@ -836,14 +1046,11 @@ mod tests {
         format!("{header}.{payload}.trusted-endpoint-signature")
     }
 
-    fn tokens(access_token: String) -> CursorTokens {
-        CursorTokens {
+    fn tokens(access_token: String) -> PollingTokens {
+        PollingTokens {
             access_token,
             refresh_token: Some("refresh-secret".into()),
-            account_id: None,
-            user_id: None,
-            account: None,
-            user: None,
+            identity: None,
         }
     }
 
@@ -855,11 +1062,106 @@ mod tests {
             header: "authorization".into(),
             prefix: "Bearer ".into(),
             adapter_state: Some(json!({
-                "schema": CURSOR_ADAPTER_SCHEMA,
+                "schema": LEGACY_IDENTITY_SCHEMA,
                 "account_id": account_id,
             })),
             proxy_url: None,
             proxy_network_scope: None,
+        }
+    }
+
+    #[test]
+    fn polling_wire_fields_are_bounded_and_do_not_select_display_identity() {
+        let mut wire = PollingRecipe::legacy();
+        assert!(wire.valid());
+        wire.identity_fields = vec!["email".into()];
+        assert!(!wire.valid());
+        wire.identity_fields = vec!["owner.id".into(), "user_id".into()];
+        wire.access_field = "token".into();
+        wire.refresh_field = "rotate".into();
+        assert!(wire.valid());
+        let response = wire.decode(br#"{"token":"opaque","rotate":"next","owner":{"id":"primary"},"user_id":"secondary"}"#).unwrap();
+        assert_eq!(required_stable_account_id(&response).unwrap(), "primary");
+        assert_eq!(response.refresh_token.as_deref(), Some("next"));
+        for invalid in [
+            r#"{"token":"a","token":"b"}"#,
+            r#"{"token":"a","owner":{"id":"a","id":"b"}}"#,
+            r#"{"token":"a","owner":{"id":"a"},"user_id":123}"#,
+            r#"{"token":"a","owner":{},"user_id":"fallback"}"#,
+            r#"{"accessToken":"legacy","accountId":"legacy"}"#,
+        ] {
+            assert!(wire.decode(invalid.as_bytes()).is_err());
+        }
+        wire.login_parameters
+            .insert(wire.session_parameter.clone(), "collision".into());
+        assert!(!wire.valid());
+    }
+
+    #[tokio::test]
+    async fn polling_rotation_preserves_identity_proxy_and_refresh_secret_and_rejects_switches() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{header, method, path},
+        };
+        let server = MockServer::start().await;
+        let mut current = credential("original", "before");
+        if let UpstreamCredential::OAuth {
+            proxy_url,
+            proxy_network_scope,
+            ..
+        } = &mut current
+        {
+            *proxy_url = Some("socks5h://private.example:1080".into());
+            *proxy_network_scope = Some(OutboundScope::Private);
+        }
+        let mut wire = PollingRecipe::legacy();
+        wire.access_field = "session".into();
+        wire.refresh_field = "renewal".into();
+        wire.opaque_ttl_seconds = 30;
+        for (route, body) in [
+            ("/keep", json!({"session":"new"})),
+            (
+                "/rotate",
+                json!({"session":"new","account":{"id":"original"},"renewal":"rotated"}),
+            ),
+            ("/switch", json!({"session":"new","accountId":"different"})),
+        ] {
+            Mock::given(method("POST"))
+                .and(path(route))
+                .and(header("authorization", "Bearer refresh-secret"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let refreshed = refresh_polling_credential(
+                &crate::build_http_client().unwrap(),
+                &format!("{}{route}", server.uri()),
+                &current,
+                10,
+                OutboundScope::Public,
+                &crate::oauth::TEST_OAUTH_REFRESH_REQUEST_GUARD,
+                Some(&wire),
+            )
+            .await;
+            if route == "/switch" {
+                assert!(matches!(refreshed, Err(AppError::Conflict(_))));
+                continue;
+            }
+            let refreshed = refreshed.unwrap();
+            assert_eq!(polling_account_id(&refreshed).unwrap(), "original");
+            assert_eq!(refreshed.proxy(), current.proxy());
+            assert_eq!(refreshed.expires_at(), Some(30_010));
+            let UpstreamCredential::OAuth { refresh_token, .. } = refreshed else {
+                panic!()
+            };
+            assert_eq!(
+                refresh_token.as_deref(),
+                Some(if route == "/keep" {
+                    "refresh-secret"
+                } else {
+                    "rotated"
+                })
+            );
         }
     }
 
@@ -871,9 +1173,10 @@ mod tests {
             "accountId":"unrelated-setting-must-not-override-subject",
             "theme":"dark", "permissions":{"allow":["Read"]}
         });
-        let credential = credential_from_cursor_auth_store(&source, None).unwrap();
+        let credential =
+            credential_from_auth_store(&PollingRecipe::legacy(), &source, None).unwrap();
         assert_eq!(
-            cursor_account_id(&credential).unwrap(),
+            polling_account_id(&credential).unwrap(),
             "cursor-native-subject"
         );
         assert_eq!(credential.expires_at(), Some(100_000));
@@ -897,7 +1200,7 @@ mod tests {
         ] {
             let invalid =
                 json!({"accessToken":jwt(claims),"refreshToken":"native-refresh-fixture"});
-            assert!(credential_from_cursor_auth_store(&invalid, None).is_err());
+            assert!(credential_from_auth_store(&PollingRecipe::legacy(), &invalid, None).is_err());
         }
     }
 
@@ -907,7 +1210,7 @@ mod tests {
             "sub": "jwt-subject-must-not-override-official-id",
             "name": "untrusted-display-name"
         })));
-        response.account_id = Some("cursor-account-123".into());
+        response.identity = Some("cursor-account-123".into());
         assert_eq!(
             required_stable_account_id(&response).unwrap(),
             "cursor-account-123"
@@ -916,12 +1219,12 @@ mod tests {
         let first = credential("cursor-account-123", "first-access-secret");
         let second = credential("cursor-account-123", "second-access-secret");
         assert_eq!(
-            cursor_account_id(&first).unwrap(),
-            cursor_account_id(&second).unwrap()
+            polling_account_id(&first).unwrap(),
+            polling_account_id(&second).unwrap()
         );
         assert_ne!(
-            cursor_account_id(&first).unwrap(),
-            cursor_account_id(&credential("cursor-account-456", "third-secret")).unwrap()
+            polling_account_id(&first).unwrap(),
+            polling_account_id(&credential("cursor-account-456", "third-secret")).unwrap()
         );
     }
 
@@ -946,13 +1249,18 @@ mod tests {
     #[test]
     fn missing_stable_identity_fails_closed_without_leaking_secrets() {
         let opaque_secret = "opaque-access-secret-without-identity";
-        let response: CursorTokens = serde_json::from_value(json!({
-            "accessToken": opaque_secret,
-            "refreshToken": "refresh-secret-that-must-not-leak",
-            "name": "arbitrary-display-name-secret",
-            "email": "display-secret@example.test"
-        }))
-        .unwrap();
+        let response = PollingRecipe::legacy()
+            .decode(
+                json!({
+                    "accessToken": opaque_secret,
+                    "refreshToken": "refresh-secret-that-must-not-leak",
+                    "name": "arbitrary-display-name-secret",
+                    "email": "display-secret@example.test"
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
         let error = required_stable_account_id(&response).unwrap_err();
         let rendered = error.to_string();
         assert_eq!(
@@ -990,13 +1298,13 @@ mod tests {
             header: "authorization".into(),
             prefix: "Bearer ".into(),
             adapter_state: Some(json!({
-                "schema": CURSOR_ADAPTER_SCHEMA,
+                "schema": LEGACY_IDENTITY_SCHEMA,
                 "display_name": "identity-display-secret"
             })),
             proxy_url: None,
             proxy_network_scope: None,
         };
-        let rendered = cursor_account_id(&malformed).unwrap_err().to_string();
+        let rendered = polling_account_id(&malformed).unwrap_err().to_string();
         assert_eq!(
             rendered,
             "invalid request: Cursor OAuth credential has no stable account identity"

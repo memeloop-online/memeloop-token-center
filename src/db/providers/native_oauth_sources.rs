@@ -30,9 +30,19 @@ impl Database {
         input: NativeCursorImportInput,
         key_material: &[u8],
     ) -> Result<NativeCursorImportResult, AppError> {
+        self.import_polling_source(input, &crate::oauth::PollingSource::legacy(), key_material)
+            .await
+    }
+
+    pub(crate) async fn import_polling_source(
+        &self,
+        input: NativeCursorImportInput,
+        source: &crate::oauth::PollingSource,
+        key_material: &[u8],
+    ) -> Result<NativeCursorImportResult, AppError> {
         validate_upstream_account_name(&input.account_name)?;
         input.credential.validate(i64::MIN)?;
-        let subject = crate::oauth::cursor_account_id(&input.credential)?;
+        let subject = crate::oauth::polling_account_id(&input.credential)?;
         let now = unix_millis();
         let mut tx = self.begin_write_transaction().await?;
         let tenant_id =
@@ -64,7 +74,7 @@ impl Database {
                 &row.try_get::<String, _>("credential_ciphertext")?,
                 key_material,
             )?;
-            if crate::oauth::cursor_account_id(&current)? != subject {
+            if crate::oauth::polling_account_id(&current)? != subject {
                 return Err(AppError::Conflict(
                     "native Cursor account identity changed".into(),
                 ));
@@ -160,8 +170,8 @@ impl Database {
             let id = Uuid::now_v7().to_string();
             sqlx::query("INSERT INTO upstream_accounts (id, tenant_id, name, driver, auth_kind, config_json, status, credential_generation, oauth_session_id, oauth_driver, oauth_refresh_url, created_at, updated_at) VALUES ($1, $2, $3, 'cursor', 'oauth', $4, 'active', 1, $1, 'cursor', $5, $6, $6)")
                 .bind(&id).bind(&tenant_id).bind(&input.account_name)
-                .bind(serde_json::json!({"base_url":"https://api2.cursor.sh", "network_scope":"public", "reservation_token_bounds":{}}).to_string())
-                .bind(crate::oauth::DEFAULT_CURSOR_REFRESH_URL).bind(now).execute(&mut *tx).await?;
+                .bind(source.config.to_string())
+                .bind(&source.refresh_url).bind(now).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO upstream_credentials (id, upstream_account_id, generation, credential_ciphertext, expires_at, created_at) VALUES ($1, $2, 1, $3, $4, $5)")
                 .bind(Uuid::now_v7().to_string()).bind(&id).bind(seal_credential(&input.credential, key_material)?)
                 .bind(input.credential.expires_at()).bind(now).execute(&mut *tx).await?;

@@ -198,14 +198,14 @@ use crate::{
     model::{AuthenticatedKey, AuthenticatedService, KeyPolicy, KeyPolicyInput, TokenUsage},
     network::{self, OutboundScope},
     oauth::{
-        CursorOAuthEndpoints, CursorPollResult, OAuthReauthorizationTarget, StartCursorLogin,
+        OAuthReauthorizationTarget, PollResult, PollingEndpoints, StartPollingLogin,
         codex_device::{
             CodexDevicePollResult, CodexDevicePollScope, OAUTH_DRIVER as CODEX_OAUTH_DRIVER,
             PROVIDER_DRIVER as CODEX_PROVIDER_DRIVER, StartCodexDeviceLogin,
             poll_codex_device_login, start_codex_device_login,
         },
-        poll_cursor_login, refresh_cursor_credential, refresh_managed_oauth_credential,
-        start_cursor_login,
+        poll_login, refresh_managed_oauth_credential, refresh_polling_credential,
+        start_polling_login,
     },
     plugin::{PreparedProviderRequest, memeloop::token_center::types::RequestContext},
     provider::{ResolvedUpstream, UpstreamCredential, validate_config},

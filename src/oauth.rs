@@ -7,13 +7,15 @@ pub mod authorization_code;
 pub mod claude;
 pub mod codex_device;
 pub mod copilot;
-mod cursor;
+mod polling;
 // A persisted read-only lifecycle must not become a generic proxy target
 // when its provider is disabled or not yet installed.
 pub(crate) const LEGACY_READ_DRIVER: &str = "cursor";
-pub(crate) use cursor::cursor_account_id as polling_account_id;
 pub mod kimi_device;
-pub(crate) use cursor::{credential_from_cursor_auth_store, cursor_login_application_revision};
+pub(crate) use polling::{
+    PollingSource, credential_from_auth_store, polling_account_id,
+    polling_login_application_revision, refresh_polling_credential, start_polling_login,
+};
 mod endpoint;
 mod form_refresh;
 mod refresh_diagnostics;
@@ -32,15 +34,17 @@ pub(crate) use adapter::{
     refresh_managed_oauth_credential, resolve_bound_refresh_for_credential,
     resolve_managed_oauth_refresh_adapter,
 };
-pub use cursor::{
-    CursorOAuthEndpoints, CursorPollAuthority, CursorPollResult, DEFAULT_CURSOR_LOGIN_URL,
-    DEFAULT_CURSOR_POLL_URL, DEFAULT_CURSOR_REFRESH_URL, OAuthLoginStart,
-    OAuthReauthorizationTarget, ReadyCursorLogin, StartCursorLogin, cursor_account_id,
-    poll_cursor_login, refresh_cursor_credential, start_cursor_login,
-};
 #[cfg(test)]
 pub(crate) use endpoint::validate_oauth_endpoint;
 pub(crate) use endpoint::{oauth_adapter_endpoint_scope, validate_oauth_adapter_endpoint};
+pub use polling::{
+    DEFAULT_CURSOR_LOGIN_URL, DEFAULT_CURSOR_POLL_URL, DEFAULT_CURSOR_REFRESH_URL, OAuthLoginStart,
+    OAuthReauthorizationTarget, PollAuthority, PollAuthority as CursorPollAuthority, PollResult,
+    PollResult as CursorPollResult, PollingEndpoints, PollingEndpoints as CursorOAuthEndpoints,
+    PollingRecipe, ReadyPollingLogin as ReadyCursorLogin, StartPollingLogin,
+    StartPollingLogin as StartCursorLogin, poll_login, poll_login as poll_cursor_login,
+    polling_account_id as cursor_account_id, refresh_cursor_credential, start_cursor_login,
+};
 
 const MAX_OAUTH_LOGIN_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_OAUTH_LOGIN_STATE_BYTES: usize = 64 * 1024;

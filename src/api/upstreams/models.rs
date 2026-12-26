@@ -1922,6 +1922,60 @@ mod tests {
         }
         let (package, rpc) = providers.connect_reader(driver, &config).unwrap();
         assert_eq!(package, pin);
+        let source = crate::oauth::PollingSource::resolve(providers).unwrap();
+        assert_eq!(source.config, unbound);
+        assert_eq!(source.recipe, rpc.polling);
+        assert_eq!(source.recipe, crate::oauth::PollingRecipe::legacy());
+        let adapter = providers
+            .get(driver)
+            .unwrap()
+            .oauth_adapter
+            .as_ref()
+            .unwrap();
+        assert_eq!(source.refresh_url, adapter.refresh_url);
+        let started = crate::oauth::start_polling_login(
+            &pinned.db,
+            crate::oauth::StartPollingLogin {
+                application_plugin_revision: pinned.application_plugin_revision(),
+                tenant_external_id: "polling-tenant".into(),
+                account_name: "existing".into(),
+                provider_driver: driver.into(),
+                provider_config: config.clone(),
+                endpoints: crate::oauth::PollingEndpoints {
+                    login_url: adapter.login_url.clone(),
+                    poll_url: adapter.poll_url.clone(),
+                    refresh_url: adapter.refresh_url.clone(),
+                },
+                oauth_driver: driver.into(),
+                proxy_url: None,
+                reauthorize: None,
+            },
+            None,
+            Some(&rpc.polling),
+            unix_millis(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.driver, driver);
+        let login = url::Url::parse(&started.login_url).unwrap();
+        let query = login.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(query["mode"], "login");
+        assert_eq!(query["redirectTarget"], "cli");
+        assert!(query.contains_key("challenge") && query.contains_key("uuid"));
+        assert!(!query.contains_key("verifier"));
+        use base64::Engine as _;
+        let jwt = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let store = json!({
+            "accessToken":format!("{}.{}.fixture",jwt.encode(br#"{"alg":"RS256"}"#),jwt.encode(br#"{"sub":"existing","exp":42}"#)),
+            "refreshToken":"rotation", "accountId":"untrusted-display-field"
+        });
+        let imported =
+            crate::oauth::credential_from_auth_store(&source.recipe, &store, None).unwrap();
+        assert_eq!(
+            crate::oauth::polling_account_id(&imported).unwrap(),
+            "existing"
+        );
+        assert_eq!(imported.expires_at(), Some(42_000));
         assert_eq!(providers.connect_reader(driver, &unbound).unwrap().0, pin);
         assert!(
             providers

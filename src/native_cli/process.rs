@@ -108,7 +108,6 @@ fn spawn(spec: &RuntimeCommand) -> Result<SupervisedChild, RuntimeError> {
         .env_clear()
         .env("HOME", &spec.home)
         .env("NO_OPEN_BROWSER", "1")
-        .env("CURSOR_INVOKED_AS", "cursor-agent")
         .env("COPILOT_AUTO_UPDATE", "false")
         .current_dir(&spec.workspace)
         .stdin(Stdio::piped())
@@ -396,15 +395,7 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 4);
         for name in names {
-            assert!(
-                [
-                    "HOME",
-                    "NO_OPEN_BROWSER",
-                    "CURSOR_INVOKED_AS",
-                    "COPILOT_AUTO_UPDATE"
-                ]
-                .contains(&name)
-            );
+            assert!(["HOME", "NO_OPEN_BROWSER", "COPILOT_AUTO_UPDATE"].contains(&name));
         }
     }
 

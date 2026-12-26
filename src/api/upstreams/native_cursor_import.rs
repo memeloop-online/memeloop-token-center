@@ -72,12 +72,14 @@ pub(in crate::api) async fn import_native_cursor_oauth(
     }
     // Reuse credential validation and the same proxy policy as native Cursor
     // login. The source's bridge service URL is never used as a network proxy.
+    let state = state.pin_application_plugins().await?;
+    let source = crate::oauth::PollingSource::resolve(&state.providers)?;
     let credential =
-        crate::oauth::credential_from_cursor_auth_store(&body.document, body.proxy_url)?;
+        crate::oauth::credential_from_auth_store(&source.recipe, &body.document, body.proxy_url)?;
     if let Some((proxy, _)) = credential.proxy() {
         crate::provider::validate_oauth_remote_dns_proxy_url(proxy, false)?;
     }
-    let subject = crate::oauth::cursor_account_id(&credential)?;
+    let subject = crate::oauth::polling_account_id(&credential)?;
     let pepper = state.config.key_pepper.as_bytes();
     let provider_subject_hash = keyed_digest(
         pepper,
@@ -98,7 +100,7 @@ pub(in crate::api) async fn import_native_cursor_oauth(
     )?;
     let result = state
         .db
-        .import_native_cursor_source(
+        .import_polling_source(
             crate::db::NativeCursorImportInput {
                 tenant_external_id: body.tenant_external_id,
                 source_identity_hash: body.source_identity_hash,
@@ -112,6 +114,7 @@ pub(in crate::api) async fn import_native_cursor_oauth(
                 expected_credential_generation: body.expected_current_credential_generation,
                 credential,
             },
+            &source,
             pepper,
         )
         .await?;

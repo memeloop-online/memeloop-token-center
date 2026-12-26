@@ -51,6 +51,7 @@ pub struct UpstreamReadContribution {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectRead {
+    pub polling: crate::oauth::PollingRecipe,
     pub protocol: String,
     pub catalog_path: String,
     pub usage_path: String,
@@ -156,6 +157,7 @@ pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
             .ok_or_else(invalid)?;
         let endpoint = reqwest::Url::parse(origin).map_err(|_| invalid())?;
         if contribution.drivers != [provider.id.as_str()]
+            || !rpc.polling.valid()
             || rpc
                 .fields
                 .amounts
@@ -165,6 +167,15 @@ pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
             || provider.generation_adapter.is_some()
             || provider.oauth_adapter.as_ref().is_none_or(|oauth| {
                 oauth.flow_kind != crate::provider::OAuthFlowKind::CursorPkce
+                    || [&oauth.login_url, &oauth.poll_url, &oauth.refresh_url]
+                        .iter()
+                        .any(|raw| {
+                            !reqwest::Url::parse(raw).is_ok_and(|url| {
+                                url.scheme() == "https"
+                                    && url.query().is_none()
+                                    && url.as_str() == raw.as_str()
+                            })
+                        })
                     || !oauth.refresh_url.starts_with(&format!("{origin}/"))
                     || !oauth.poll_url.starts_with(&format!("{origin}/"))
             })

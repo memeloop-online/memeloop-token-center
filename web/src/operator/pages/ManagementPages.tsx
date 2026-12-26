@@ -864,8 +864,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/copilot/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
       } else if (isKimi) {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/kimi/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, ...proxy, ...target }) }));
-      } else if (flow === 'cursor_pkce' && selectedProvider.source === 'builtin') {
-        await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/cursor/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, provider_driver: selectedProvider.id, provider_config: existing?.config ?? { base_url: 'https://api2.cursor.sh', network_scope: 'public' }, ...proxy, ...target }) }));
       } else {
         await begin(api<NativeAuthorizationSession>('/internal/v1/oauth/provider-adapter/start', token, { method: 'POST', body: JSON.stringify({ tenant_external_id: tenant, account_name: name, provider_driver: selectedProvider.id, provider_config: existing?.config ?? providerConfig, ...proxy, ...target }) }));
       }
@@ -889,7 +887,6 @@ function AuthorizationConnection({ token, tenant, providers, existing, active = 
     const path = flow === 'openai_device' ? '/internal/v1/oauth/codex/poll'
       : flow === 'github_device_copilot' ? '/internal/v1/oauth/copilot/poll'
       : isKimi ? '/internal/v1/oauth/kimi/poll'
-      : flow === 'cursor_pkce' && selectedProvider.source === 'builtin' ? '/internal/v1/oauth/cursor/poll'
       : '/internal/v1/oauth/provider-adapter/poll';
     pollLock.current = true;
     const request = new AbortController(); pollRequest.current = request;

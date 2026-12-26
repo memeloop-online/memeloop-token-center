@@ -209,8 +209,24 @@
             "connect": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["protocol", "catalog_path", "usage_path", "plan_path", "headers", "fields"],
+              "required": ["protocol", "catalog_path", "usage_path", "plan_path", "headers", "fields", "polling"],
               "properties": {
+                "polling": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["login_parameters", "challenge_parameter", "session_parameter", "verifier_parameter", "pending_status", "access_field", "refresh_field", "refresh_exchange", "identity_fields", "opaque_ttl_seconds"],
+                  "properties": {
+                    "login_parameters": {"type":"object","maxProperties":8,"additionalProperties":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"}},
+                    "challenge_parameter": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                    "session_parameter": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                    "verifier_parameter": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                    "pending_status": {"enum":[202,404]},
+                    "access_field": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                    "refresh_field": {"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+                    "refresh_exchange": {"const":"bearer_empty_json"},
+                    "identity_fields": {"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"type":"string","pattern":"^([a-zA-Z0-9_-]{1,64}\\.)?(id|accountId|userId|account_id|user_id|sub)$"}},
+                    "opaque_ttl_seconds": {"type":"integer","minimum":1,"maximum":3600}
+                  }
+                },
                 "protocol": { "type": "string", "minLength": 1 },
                 "catalog_path": { "type": "string" },
                 "usage_path": { "type": "string" },
