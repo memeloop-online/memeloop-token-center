@@ -29,6 +29,17 @@ pub struct ArchiveReaperPass {
     pub promoted: u64,
     pub claimed: u64,
     pub cleaned: u64,
+    pub protected: u64,
+    pub observed_empty: u64,
+}
+
+impl ArchiveReaperPass {
+    fn should_drain(self) -> bool {
+        // Both reference backoff and first-empty verification move a row
+        // out of the due queue. Do not spin on a batch of actual failures.
+        self.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64
+            && self.cleaned + self.protected + self.observed_empty > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -192,17 +203,28 @@ impl ArchiveReaper {
 
     async fn cleanup_batch(&self) -> Result<ArchiveReaperPass, AppError> {
         let mut pass = ArchiveReaperPass::default();
-        for _ in 0..ARCHIVE_REAPER_CLAIM_BATCH {
-            let Some(lease) = self
+        while (pass.claimed as usize) < ARCHIVE_REAPER_CLAIM_BATCH {
+            let leases = self
                 .database
-                .claim_archive_staging_cleanup(self.owner.clone())
-                .await?
-            else {
+                .claim_archive_staging_cleanup_batch(
+                    self.owner.clone(),
+                    ARCHIVE_REAPER_CLAIM_BATCH - pass.claimed as usize,
+                )
+                .await?;
+            if leases.is_empty() {
                 break;
-            };
-            pass.claimed = pass.claimed.saturating_add(1);
-            if self.cleanup_claim(lease).await == CleanupClaimResult::Cleaned {
-                pass.cleaned = pass.cleaned.saturating_add(1);
+            }
+            let mut results = futures_util::stream::iter(leases)
+                .map(|lease| self.cleanup_claim(lease))
+                .buffer_unordered(ARCHIVE_REAPER_CLAIM_BATCH);
+            while let Some(result) = results.next().await {
+                pass.claimed += 1;
+                match result {
+                    CleanupClaimResult::Cleaned => pass.cleaned += 1,
+                    CleanupClaimResult::Protected => pass.protected += 1,
+                    CleanupClaimResult::ObservedEmpty => pass.observed_empty += 1,
+                    CleanupClaimResult::Failed => {}
+                }
             }
         }
         Ok(pass)
@@ -292,7 +314,7 @@ impl ArchiveReaper {
                 result = async {
                     if full_pass { self.promote_and_clean().await } else { self.cleanup_batch().await }
                 } => {
-                    drain = matches!(result, Ok(pass) if pass.claimed == ARCHIVE_REAPER_CLAIM_BATCH as u64 && pass.cleaned > 0);
+                    drain = matches!(result, Ok(pass) if pass.should_drain());
                     if result.is_err() {
                         tracing::error!(error_code = "reaper_pass_failed", "archive staging reaper pass failed");
                     }

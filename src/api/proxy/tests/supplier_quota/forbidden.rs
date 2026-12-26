@@ -64,7 +64,16 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
         }
         fixture.state.routing_persistence.drain_for_test().await;
         let kind: String = sqlx::query_scalar("SELECT failure_kind FROM request_upstream_transport_diagnostics WHERE upstream_account_id=$1")
-            .bind(fixture.accounts[0].to_string()).fetch_one(&pool).await.unwrap();
+            .bind(fixture.accounts[0].to_string())
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {failure} diagnostic after routing drain: {}",
+                    fixture.state.routing_persistence.render_routing()
+                )
+            });
         assert_eq!(kind, failure);
         let after = fixture
             .state
