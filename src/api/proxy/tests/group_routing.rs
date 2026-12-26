@@ -575,6 +575,88 @@ async fn install_component_provider_with_limit(
 }
 
 #[tokio::test]
+async fn gateway_component_unfunded_first_resize_releases_the_original_hold_without_dispatch() {
+    let upstream = MockServer::start().await;
+    let mut fixture = resilient_route_fixture("hold", &[(upstream.uri(), 0)]).await;
+    install_component_provider(&mut fixture).await;
+
+    // The fixture charges one micro per token. Its upstream model is shorter
+    // than the public name, so only the component's prepared body needs more.
+    let max_tokens = 1_i64;
+    let body =
+        serde_json::to_vec(&json!({"model": fixture.model, "max_tokens": max_tokens})).unwrap();
+    let prepared_len = crate::gateway_body::memory::json_encoded_length(
+        &json!({"prompt":"from-component","model":"vendor-model"}),
+    )
+    .unwrap();
+    assert!(body.len() < prepared_len);
+    let balance = body.len() as i64 + max_tokens;
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "UPDATE credit_accounts SET available_micros = $1
+         WHERE id = (SELECT account_id FROM key_records WHERE id = $2)",
+    )
+    .bind(balance)
+    .bind(fixture.key_id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let request = Request::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {}", fixture.key))
+        .body(Body::from(body))
+        .unwrap();
+    let prepares = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let response = crate::api::traffic::with_test_component_prepare_counter(
+        prepares.clone(),
+        send_proxy_test_request(fixture.state.clone(), request),
+    )
+    .await;
+    assert_eq!(prepares.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    let request_id = response.headers()[REQUEST_ID_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "insufficient_quota");
+    assert_eq!(body["error"]["reason"], "balance_exhausted");
+    assert_eq!(body["error"]["retryable"], false);
+
+    responses_transport::wait_for_key_settlement(&fixture.state, fixture.key_id).await;
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+    let row = sqlx::query(
+        "SELECT q.status_code, q.error_code, q.usage_basis, r.status, r.reserved_micros, r.actual_micros,
+                a.available_micros, a.reserved_micros AS account_hold, k.reserved_micros AS key_hold,
+                (SELECT COUNT(*) FROM pending_proxy_settlements WHERE request_id = q.id) AS claims,
+                (SELECT COUNT(*) FROM ledger_entries WHERE source = r.id) AS ledgers
+         FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id
+         JOIN credit_accounts a ON a.id = r.account_id JOIN key_budget_state k ON k.key_id = r.key_id
+         WHERE q.id = $1 AND q.completed_at IS NOT NULL",
+    )
+    .bind(request_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("status_code"), 429);
+    assert_eq!(row.get::<String, _>("error_code"), "insufficient_quota");
+    assert_eq!(row.get::<String, _>("usage_basis"), "not_observed");
+    assert_eq!(row.get::<String, _>("status"), "settled");
+    assert_eq!(row.get::<i64, _>("reserved_micros"), balance);
+    assert_eq!(row.get::<i64, _>("available_micros"), balance);
+    assert_eq!(row.get::<i64, _>("ledgers"), 1);
+    for field in ["claims", "actual_micros", "account_hold", "key_hold"] {
+        assert_eq!(row.get::<i64, _>(field), 0, "{field}");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn gateway_component_small_normalized_response_fits_without_route_maximum_prepaid() {
     for occupied_mib in [128, 240] {
         let upstream = MockServer::start().await;

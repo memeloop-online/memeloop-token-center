@@ -923,15 +923,10 @@ impl Journal {
         };
         let request_id = snapshot.request_id;
         let receipt_id = snapshot.receipt_id;
-        snapshot.claim = self
-            .claims
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&request_id)
-            .map(|entry| {
-                snapshot.transport_not_delivered = entry.transport_not_delivered;
-                entry.claim
-            });
+        snapshot.claim = self.take_claim(request_id).map(|(claim, not_delivered)| {
+            snapshot.transport_not_delivered = not_delivered;
+            claim
+        });
         let mut pending = self
             .pending
             .lock()
@@ -1083,6 +1078,17 @@ impl Journal {
             .contains_key(&request_id)
     }
 
+    pub(crate) fn take_claim(
+        &self,
+        request_id: Uuid,
+    ) -> Option<(crate::db::PendingProxySettlementClaim, bool)> {
+        self.claims
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&request_id)
+            .map(|entry| (entry.claim, entry.transport_not_delivered))
+    }
+
     pub(crate) fn record_transport_non_delivery(
         &self,
         request_id: Uuid,
@@ -1098,51 +1104,12 @@ impl Journal {
         }
     }
 
-    pub(crate) async fn recover_cancelled_first_claim(
-        self: &Arc<Self>,
-        database: &Database,
-        owner: &crate::db::ProxyRequestOwner,
-        fence: Uuid,
-        duration_ms: i64,
-    ) -> Result<bool, crate::error::AppError> {
-        let Some((claim, reservation)) = database.cancelled_first_claim(owner, fence).await? else {
-            return Ok(false);
-        };
-        self.register_claim(claim);
-        self.record_transport_non_delivery(owner.request_id, true);
-        self.submit_cancelled(
-            owner.request_id,
-            &reservation,
-            duration_ms,
-            "upstream_response_headers",
-        );
-        Ok(true)
-    }
-
-    pub(crate) fn submit_cancelled(
-        self: &Arc<Self>,
-        request_id: Uuid,
-        reservation: &UsageReservation,
-        duration_ms: i64,
-        stage: &'static str,
-    ) {
-        self.submit_unobserved(
-            request_id,
-            reservation,
-            duration_ms,
-            (499, "client_cancelled"),
-            Some(crate::model::RequestTerminalCause::ClientDisconnected),
-            stage,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_unobserved(
         self: &Arc<Self>,
         request_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
-        terminal: (i64, &'static str),
+        terminal: (i64, &str, ProxyRequestUpstreamAttribution),
         cause: Option<crate::model::RequestTerminalCause>,
         stage: &'static str,
     ) {
@@ -1181,7 +1148,7 @@ impl Journal {
                 routing_terminal_observed_at: None,
                 conversation: None,
             },
-            ProxyRequestUpstreamAttribution::KeepSelected,
+            terminal.2,
             None,
             false,
             stage,

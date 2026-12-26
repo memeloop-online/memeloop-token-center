@@ -1765,32 +1765,13 @@ impl Database {
         .await
     }
 
-    pub(crate) async fn finish_cancelled_proxy_request(
+    pub(crate) async fn finish_unobserved_proxy_request(
         &self,
         request_id: Uuid,
         tenant_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
-        request_created_at: i64,
-    ) -> Result<FinishProxyRequestResult, AppError> {
-        self.finish_unobserved_proxy_request(
-            request_id,
-            tenant_id,
-            reservation,
-            duration_ms,
-            (499, "request_cancelled"),
-            Some(request_created_at),
-        )
-        .await
-    }
-
-    async fn finish_unobserved_proxy_request(
-        &self,
-        request_id: Uuid,
-        tenant_id: Uuid,
-        reservation: &UsageReservation,
-        duration_ms: i64,
-        terminal: (i64, &'static str),
+        terminal: (i64, &str),
         request_created_at: Option<i64>,
     ) -> Result<FinishProxyRequestResult, AppError> {
         let partition = super::partition::request_partition_with_created_at(

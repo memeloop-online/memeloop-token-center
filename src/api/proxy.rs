@@ -747,9 +747,15 @@ async fn execute_component_primary(
     } else {
         DispatchPlan::Current
     };
-    if let Some(resized) = cancellation.prepare_dispatch(&request, None, plan).await? {
-        request.reservation = resized;
-        request.input_token_ceiling = next_input_token_ceiling;
+    match cancellation.prepare_dispatch(&request, None, plan).await {
+        Ok(Some(resized)) => {
+            request.reservation = resized;
+            request.input_token_ceiling = next_input_token_ceiling;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return finish_registration_error(&mut request, cancellation, error, None, None).await;
+        }
     }
     execute_component_provider(
         request,
@@ -1755,28 +1761,7 @@ fn dispatch_admitted_proxy_request<'a>(
                         "proxy candidate selection failed"
                     );
                     if matches!(error, AppError::Capacity { .. } | AppError::Overloaded) {
-                        let code = error.diagnostic_category().to_owned();
-                        let response = error.into_response();
-                        let (parts, body) = response.into_parts();
-                        let body = axum::body::to_bytes(body, 64 * 1024)
-                            .await
-                            .map_err(|_| AppError::internal("local_admission_error_body"))?;
-                        let mut response = finish_buffered_request(
-                            &buffered_request,
-                            parts.status,
-                            body,
-                            "application/json",
-                            (
-                                TokenUsage::default(),
-                                crate::model::RequestUsageBasis::NotObserved,
-                            ),
-                            Some(code),
-                        )
-                        .await?;
-                        response
-                            .headers_mut()
-                            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-                        return Ok(response);
+                        return finish_admission_error(&buffered_request, error).await;
                     }
                     return finish_proxy_failure(&buffered_request, "upstream_candidate_invalid")
                         .await;
@@ -1932,12 +1917,14 @@ fn dispatch_admitted_proxy_request<'a>(
                 Err(error) => {
                     prepare.finish(error.diagnostic_category(), None, None);
                     attempt.finish(error.diagnostic_category(), None, None);
-                    if let Some(previous) = held {
-                        return previous.deliver(&mut buffered_request, last_dispatch).await;
-                    }
-                    let response = error.into_response();
-                    cancellation.record_dispatch_failure(&response);
-                    return Ok(response);
+                    return finish_registration_error(
+                        &mut buffered_request,
+                        cancellation,
+                        error,
+                        held,
+                        last_dispatch,
+                    )
+                    .await;
                 }
             }
             prepare.finish("completed", None, None);
@@ -3656,6 +3643,71 @@ async fn finish_proxy_failure_with_cause(
         },
     )
     .await
+}
+
+async fn finish_registration_error(
+    request: &mut BufferedRequest<'_>,
+    cancellation: &mut lifecycle::CancellationGuard,
+    error: AppError,
+    held: Option<Box<upstream_error::RetainedResponse<'_>>>,
+    last_dispatch: Option<(Uuid, Uuid, String)>,
+) -> Result<Response, AppError> {
+    if !cancellation.unresolved() {
+        return match held {
+            Some(previous) => previous.deliver(request, last_dispatch).await,
+            None => finish_admission_error(request, error).await,
+        };
+    }
+    // The reply is known; only the reservation needs a fresh database lookup.
+    let mut response = if let Some(mut previous) = held {
+        let result = previous.prepare_delivery(request).await;
+        super::auth::hold_response_body_permit(
+            upstream_error::relay_http_error(result.response, Response::new(Body::empty()), true),
+            result.upstream_activity,
+        )
+    } else {
+        error.into_response()
+    };
+    response.headers_mut().insert(
+        REQUEST_ID_HEADER,
+        request.request_id.to_string().parse().unwrap(),
+    );
+    cancellation.defer_reply(
+        &response,
+        ProxyRequestUpstreamAttribution::LastDispatched(last_dispatch),
+    );
+    Ok(response)
+}
+
+// Admission has reserved credit even when the first dispatch fails to register.
+// Submit a terminal on either side of that boundary, preserving the local reply.
+async fn finish_admission_error(
+    request: &BufferedRequest<'_>,
+    error: AppError,
+) -> Result<Response, AppError> {
+    let (parts, body) = error.into_response().into_parts();
+    let code = parts
+        .extensions
+        .get::<crate::error::PublicErrorCode>()
+        .map(|code| code.0.to_owned());
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .map_err(|_| AppError::internal("local_admission_error_body"))?;
+    let mut response = finish_local_buffered_error(
+        request,
+        parts.status,
+        body,
+        "application/json",
+        (
+            TokenUsage::default(),
+            crate::model::RequestUsageBasis::NotObserved,
+        ),
+        code,
+    )
+    .await?;
+    response.headers_mut().extend(parts.headers);
+    response.extensions_mut().extend(parts.extensions);
+    Ok(response)
 }
 
 async fn finish_local_buffered_error(

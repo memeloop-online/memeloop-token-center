@@ -389,18 +389,12 @@ async fn assert_synchronous_terminal_has_one_stats_gate(mode: EnforcementMode) {
 }
 
 #[tokio::test]
-async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
+async fn interrupted_dispatch_requires_the_exact_owner_and_fence() {
     let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
         return;
     };
-    let directory = tempfile::tempdir().unwrap();
-    let journal = crate::proxy_lifecycle::pending_terminal::Journal::new(
-        directory.path().to_owned(),
-        f.database.clone(),
-    );
     let fence = Uuid::now_v7();
-    // Model losing the registration result after COMMIT but before any send.
-    let (_, resized) = f
+    let (claim, resized) = f
         .database
         .claim_dispatch_with_fence(
             &f.owner,
@@ -422,40 +416,135 @@ async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
         .unwrap();
     assert!(matches!(
         f.database
-            .finish_cancelled_proxy_request(
+            .finish_unobserved_proxy_request(
                 f.owner.request_id,
                 f.key.tenant_id,
                 &f.reservation,
                 10,
-                created
+                (499, "request_cancelled"),
+                Some(created),
             )
             .await,
         Err(AppError::Conflict(_))
     ));
-    assert!(
-        !journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, Uuid::now_v7(), 10)
+    for (owner, other_fence) in [
+        (f.owner.clone(), Uuid::now_v7()),
+        (
+            ProxyRequestOwner {
+                token: Uuid::now_v7(),
+                ..f.owner.clone()
+            },
+            fence,
+        ),
+        (
+            ProxyRequestOwner {
+                tenant_id: Uuid::now_v7(),
+                ..f.owner.clone()
+            },
+            fence,
+        ),
+    ] {
+        assert!(
+            f.database
+                .interrupted_dispatch(&owner, other_fence)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let (registered, reservation) = f
+        .database
+        .interrupted_dispatch(&f.owner, fence)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(registered, claim);
+    assert_eq!(reservation.id, f.reservation.id);
+    assert_eq!(reservation.reserved_tokens, f.reservation.reserved_tokens);
+    // Simulate a lost commit acknowledgement without replaying registration.
+    let confirm = |digest| {
+        f.database.confirm_dispatch_commit(
+            &f.owner,
+            fence,
+            digest,
+            false,
+            sqlx::Error::PoolTimedOut,
+        )
+    };
+    let (confirmed, resized) = confirm(&claim.contract_digest).await.unwrap();
+    assert_eq!(confirmed, claim);
+    assert!(resized.is_none());
+    assert_eq!(
+        confirm("different-contract")
             .await
-            .unwrap()
+            .unwrap_err()
+            .diagnostic_category(),
+        "database_pool_exhausted"
     );
     f.assert_pending().await;
-    assert!(
-        journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, fence, 10)
-            .await
-            .unwrap()
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(10), journal.drain())
+    f.close().await;
+}
+
+#[tokio::test]
+async fn interrupted_dispatch_waits_for_the_switch_before_reading_its_fence() {
+    use std::time::Duration;
+
+    let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
+        return;
+    };
+    let original = f.claim().await;
+    for commit in [false, true] {
+        let mut writer = f.database.begin_write_transaction().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM request_records WHERE id=$1 FOR NO KEY UPDATE",
+        )
+        .bind(f.owner.request_id.to_string())
+        .fetch_one(&mut *writer)
         .await
-        .expect("pre-send cancellation must settle");
-    assert!(
-        !journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, fence, 10)
+        .unwrap();
+        let fence = Uuid::now_v7();
+        let mut lookup = Box::pin(f.database.interrupted_dispatch(&f.owner, fence));
+        // Only the request is locked. A lookup which takes a claim snapshot
+        // before that lock is released would miss the committed fence.
+        tokio::select! {
+            early = &mut lookup => panic!("lookup bypassed the request lock: {early:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let blocked: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))",
+                    )
+                    .bind(blocker)
+                    .fetch_one(&f.database.pool)
+                    .await
+                    .unwrap();
+                    if blocked > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.expect("lookup never waited for the switching request"),
+        }
+        sqlx::query("UPDATE pending_proxy_settlements SET fence=$1 WHERE request_id=$2")
+            .bind(fence.to_string())
+            .bind(f.owner.request_id.to_string())
+            .execute(&mut *writer)
             .await
-            .unwrap()
-    );
-    f.assert_applied_once(0).await;
-    journal.stop_for_test().await;
+            .unwrap();
+        if commit {
+            writer.commit().await.unwrap();
+        } else {
+            writer.rollback().await.unwrap();
+        }
+        let found = lookup.await.unwrap();
+        assert_eq!(found.map(|(claim, _)| claim.fence), commit.then_some(fence));
+        let previous = f
+            .database
+            .interrupted_dispatch(&f.owner, original.fence)
+            .await
+            .unwrap();
+        assert_eq!(previous.is_some(), !commit);
+    }
+    f.assert_pending().await;
     f.close().await;
 }
 
@@ -507,16 +596,21 @@ async fn first_switch_rolls_back_a_stale_owner_and_recovers_the_committed_price_
         .unwrap();
     let (recovered, reservation) = f
         .database
-        .cancelled_first_claim(&f.owner, fence)
+        .confirm_dispatch_commit(
+            &f.owner,
+            fence,
+            &claim.contract_digest,
+            true,
+            sqlx::Error::PoolTimedOut,
+        )
         .await
-        .unwrap()
         .unwrap();
     assert_eq!(claim, recovered);
     assert_eq!(
         (claim.input_token_ceiling, claim.output_token_ceiling),
         (40, 20)
     );
-    for hold in [resized.unwrap(), reservation] {
+    for hold in [resized.unwrap(), reservation.unwrap()] {
         assert_eq!(hold.id, f.reservation.id);
         assert_eq!(hold.reserved_tokens, 60);
         assert_eq!(hold.reserved_micros, 140);
@@ -569,7 +663,7 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
         .unwrap();
     assert!(
         f.database
-            .cancelled_first_claim(&f.owner, claim.fence)
+            .interrupted_dispatch(&f.owner, claim.fence)
             .await
             .unwrap()
             .is_none()

@@ -575,18 +575,22 @@ async fn cancellation_reloads_resized_reservation_and_settles_once() {
     let recovered_database = crate::db::Database::connect(&fixture.database_url)
         .await
         .unwrap();
+    let cancel = |duration| {
+        recovered_database.finish_unobserved_proxy_request(
+            request_id,
+            key.tenant_id,
+            &reservation,
+            duration,
+            (499, "request_cancelled"),
+            Some(durable.3),
+        )
+    };
     assert!(matches!(
-        recovered_database
-            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 100, durable.3)
-            .await
-            .unwrap(),
+        cancel(100).await.unwrap(),
         FinishProxyRequestResult::Finished { .. }
     ));
     assert!(matches!(
-        recovered_database
-            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 200, durable.3)
-            .await
-            .unwrap(),
+        cancel(200).await.unwrap(),
         FinishProxyRequestResult::AlreadyFinished {
             status_code: 499,
             ..

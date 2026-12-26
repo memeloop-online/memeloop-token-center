@@ -242,8 +242,11 @@ mod tests {
                 .await;
             let mut account = route(codex_transport::DRIVER, None);
             account.base_url = codex_transport::BASE_URL.into();
-            account.config =
-                json!({"network_scope":"public","reservation_token_bounds":{"test-model":64}});
+            account.config = json!({
+                "base_url": account.base_url.as_str(),
+                "network_scope": "public",
+                "reservation_token_bounds": {"test-model": 64}
+            });
             account.upstream_model = "test-model".into();
             account.credential = UpstreamCredential::OAuth {
                 access_token: "fixture-access".into(),

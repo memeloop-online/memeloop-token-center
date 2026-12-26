@@ -1120,7 +1120,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     request_id,
                     &deadline_reservation,
                     diagnostic_context.elapsed_millis_at(Instant::now()),
-                    (504, "request_lifecycle_timeout"),
+                    (504, "request_lifecycle_timeout", crate::db::ProxyRequestUpstreamAttribution::KeepSelected),
                     None,
                     "response_delivery",
                 );

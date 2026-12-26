@@ -324,19 +324,41 @@ impl Database {
         .map(|(claim, _)| claim)
     }
 
-    // The caller retains this fresh fence only while awaiting the first
-    // registration. Neither a lease expiry nor an operational 502 proves
-    // that dispatch did not start.
-    pub(crate) async fn cancelled_first_claim(
+    pub(crate) async fn interrupted_dispatch(
         &self,
         owner: &ProxyRequestOwner,
         fence: Uuid,
     ) -> Result<Option<(PendingProxySettlementClaim, UsageReservation)>, AppError> {
-        // A first dispatch may have committed a resize before its caller
-        // observed the new reservation. Recover both from the same snapshot.
-        let row = sqlx::query(
+        // A registration may still be committing. Wait for its request lock
+        // before taking the claim snapshot (SQLite already has BEGIN IMMEDIATE).
+        let mut tx = self.begin_write_transaction().await?;
+        let request_id = owner.request_id.to_string();
+        let partition = super::request_partition(&mut *tx, self.backend, &request_id)
+            .await?
+            .predicate();
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => " FOR NO KEY UPDATE",
+            DatabaseBackend::Sqlite => "",
+        };
+        let owned = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT proxy_owner_expires_at FROM request_records
+             WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND reservation_id=$4 AND proxy_owner_token=$5
+               AND completed_at IS NULL AND submission_started_at IS NULL{partition}{lock}"
+        )))
+        .persistent(partition.is_empty())
+        .bind(&request_id)
+        .bind(owner.tenant_id.to_string())
+        .bind(owner.key_id.to_string())
+        .bind(owner.reservation_id.to_string())
+        .bind(owner.token.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(owned) = owned else { return Ok(None) };
+        // PostgreSQL READ COMMITTED needs a separate statement after the wait.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,
-                    r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.rate_window_start,r.price_snapshot_json
+                    r.enforcement_mode,r.reserved_micros,r.reserved_tokens,r.rate_window_start,r.price_snapshot_json,
+                    {} AS owner_now
              FROM pending_proxy_settlements p JOIN usage_reservations r
                ON r.id=p.reservation_id AND r.key_id=p.key_id AND r.account_id=p.account_id
              WHERE p.request_id=$1 AND p.tenant_id=$2 AND p.key_id=$3
@@ -344,16 +366,25 @@ impl Database {
                AND p.receipt_id IS NULL AND p.unknown_reason IS NULL
                AND r.status='reserved' AND r.reserved_units=0 AND r.price_snapshot_json IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id=p.request_id)",
-        )
-        .bind(owner.request_id.to_string())
+            self.request_owner_clock_sql()
+        )))
+        .bind(request_id)
         .bind(owner.tenant_id.to_string())
         .bind(owner.key_id.to_string())
         .bind(owner.reservation_id.to_string())
         .bind(owner.token.to_string())
         .bind(fence.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         let Some(row) = row else { return Ok(None) };
+        let now: i64 = row.try_get("owner_now")?;
+        if owned
+            .try_get::<Option<i64>, _>("proxy_owner_expires_at")?
+            .is_none_or(|expires| expires <= now)
+        {
+            return Err(conflict());
+        }
         let (claim, contract) = recovery_claim(&row)?;
         let mode: String = row.try_get("enforcement_mode")?;
         let reserved_micros: i64 = row.try_get("reserved_micros")?;
@@ -383,6 +414,23 @@ impl Database {
             price_tiers: price.tiers,
         };
         Ok(Some((claim, reservation)))
+    }
+
+    async fn confirm_dispatch_commit(
+        &self,
+        owner: &ProxyRequestOwner,
+        fence: Uuid,
+        digest: &str,
+        resized: bool,
+        error: sqlx::Error,
+    ) -> Result<(PendingProxySettlementClaim, Option<UsageReservation>), AppError> {
+        match self.interrupted_dispatch(owner, fence).await {
+            Ok(Some((claim, reservation))) if claim.contract_digest == digest => {
+                Ok((claim, resized.then_some(reservation)))
+            }
+            Ok(_) => Err(error.into()),
+            Err(_) => Err(AppError::internal("dispatch_commit_unconfirmed")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -468,8 +516,8 @@ impl Database {
                 None => Box::pin(self.acquire_request_connection("write_transaction")).await?,
             };
             connection.query_phase(false);
-            // Drain through ReadyForQuery before dispatch. SQL/commit errors
-            // propagate; only a confirmed no-op can enter the fallback.
+            // The statement includes an implicit commit. Never replay an
+            // uncertain write; only a confirmed no-op can enter the fallback.
             let result = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(owner.request_id.to_string())
                 .bind(owner.tenant_id.to_string())
@@ -489,7 +537,17 @@ impl Database {
                 .bind(tokens)
                 .bind(terms.price_snapshot)
                 .execute(&mut *connection)
-                .await?;
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    drop(connection);
+                    return Box::pin(
+                        self.confirm_dispatch_commit(owner, fence, &digest, false, error),
+                    )
+                    .await;
+                }
+            };
             if result.rows_affected() == 1 {
                 connection.finish();
                 return Ok((claim(terms.account_id, fence, digest), None));
@@ -626,7 +684,7 @@ impl Database {
             tier,
         )?;
         let (contract_json, contract_digest) = encode(&contract)?;
-        let fence = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        let registered_fence = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "{INSERT_CLAIM}
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10,$10)
              ON CONFLICT(request_id) DO UPDATE SET
@@ -644,10 +702,19 @@ impl Database {
             .bind(owner.token.to_string()).bind(fence.to_string()).bind(&contract_digest)
             .bind(contract_json).bind(now).fetch_optional(&mut *tx).await?
             .ok_or_else(conflict)?;
-        let fence = parse_uuid(fence)?;
+        let registered_fence = parse_uuid(registered_fence)?;
         // Do not write delivery_prepared/started: registration is neither
         // downstream delivery evidence nor a prohibition on route failover.
-        tx.commit().await?;
+        if let Err(error) = tx.commit().await {
+            return Box::pin(self.confirm_dispatch_commit(
+                owner,
+                fence,
+                &contract_digest,
+                resized.is_some(),
+                error,
+            ))
+            .await;
+        }
         #[cfg(test)]
         if crate::db::test_support::DISPATCH_COMMITTED
             .try_with(|ready| ready.notify_one())
@@ -655,7 +722,10 @@ impl Database {
         {
             std::future::pending::<()>().await;
         }
-        Ok((claim(account_id, fence, contract_digest), resized))
+        Ok((
+            claim(account_id, registered_fence, contract_digest),
+            resized,
+        ))
     }
 
     pub(crate) async fn mark_pending_proxy_settlement_unknown(

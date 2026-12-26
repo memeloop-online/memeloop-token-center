@@ -76,19 +76,27 @@ impl<'a> RetainedResponse<'a> {
         }
     }
 
+    pub(super) async fn prepare_delivery(
+        &mut self,
+        request: &mut BufferedRequest<'_>,
+    ) -> routing::ProxyRouteResponse {
+        let mut result = self.take();
+        if let Some(selection) = result.egress_selection.take() {
+            selection.select();
+        }
+        result.response = request.capture_original_response(result.response).await;
+        result
+    }
+
     pub(super) async fn deliver(
         mut self: Box<Self>,
         request: &mut BufferedRequest<'_>,
         source: Option<(uuid::Uuid, uuid::Uuid, String)>,
     ) -> Result<Response, AppError> {
-        let result = self.take();
-        if let Some(selection) = result.egress_selection {
-            selection.select();
-        }
-        let response = request.capture_original_response(result.response).await;
+        let result = self.prepare_delivery(request).await;
         super::finish_http_rejection(
             request,
-            response,
+            result.response,
             self.diagnostic.take(),
             ProxyRequestUpstreamAttribution::LastDispatched(source),
         )
