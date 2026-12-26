@@ -893,12 +893,12 @@ async fn discover_models(
             None
         };
     let credential = selected_credential.as_ref().unwrap_or(credential);
-    // Cursor's transport and public field fields stay in the host. Never
+    // Cursor's transport and public field projection stay in the host. Never
     // enter the compatibility catalog for a native account.
     if account.driver == crate::cursor_native::DRIVER {
         let binding = state
             .providers
-            .bound_model_catalog(&account.driver, &account.config)
+            .cursor_catalog_reader(&account.config)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
         let body = crate::cursor_native::unary(
             state,
@@ -1791,6 +1791,18 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the external Cursor component built by the example repository"]
     async fn cursor_catalog_external_component_fields() {
+        check_cursor_reader(false).await;
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    #[tokio::test]
+    #[ignore = "requires the Cursor quota component built by the example repository"]
+    async fn cursor_read_external_component_and_quota() {
+        check_cursor_reader(true).await;
+    }
+
+    #[cfg(feature = "experimental-plugin-revisions")]
+    async fn check_cursor_reader(with_quota: bool) {
         use crate::plugin::{
             application::{ApplicationPlugins, PreinstalledInventory, PublishApplicationPlugin},
             lifecycle::{PluginGrant, manifest_digest},
@@ -1808,11 +1820,21 @@ mod tests {
         for name in ["plugin.json", "plugin.wasm"] {
             std::fs::copy(std::path::Path::new(&path).join(name), root.join(name)).unwrap();
         }
+        if !with_quota {
+            let path = root.join("plugin.json");
+            let original = std::fs::read(&path).unwrap();
+            let mut manifest: Value = serde_json::from_slice(&original).unwrap();
+            manifest["contributions"]["upstream_read"]["operations"] =
+                json!(["model_catalog", "cursor_quota"]);
+            std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).is_err());
+            std::fs::write(&path, original).unwrap();
+        }
         let digest = format!("sha256:{}", "a".repeat(64));
         std::fs::write(
             root.join(".mtc-oci-install.json"),
             serde_json::to_vec(&json!({
-                "format_version":1, "source":"ghcr.io/example/mtc-cursor-read", "digest":digest,
+                "format_version":1, "source":"ghcr.io/memeloop-online/mtc-cursor-read", "digest":digest,
                 "signature_policy":"cosign-public-key"
             }))
             .unwrap(),
@@ -1821,6 +1843,12 @@ mod tests {
         let plugins = crate::plugin::PluginRuntime::load(root.to_str(), state.db.clone()).unwrap();
         let driver = crate::cursor_native::DRIVER;
         let mut config = json!({"model_catalog_binding":{"package_id":"mtc-cursor-read","package_digest":digest}});
+        let unbound = json!({});
+        assert_eq!(
+            state.providers.cursor_catalog_reader(&unbound).unwrap(),
+            None
+        );
+        assert!(state.providers.cursor_quota_reader(&config).is_err());
         assert!(
             state
                 .providers
@@ -1862,7 +1890,29 @@ mod tests {
         let providers = &pinned.providers;
         let plugins = &pinned.plugins;
         assert!(providers.bound_model_catalog("other", &config).is_err());
-        let pin = providers.bound_model_catalog(driver, &config).unwrap();
+        let pin = providers.cursor_catalog_reader(&config).unwrap();
+        assert_eq!(pin, Some("mtc-cursor-read"));
+        assert_eq!(providers.cursor_catalog_reader(&unbound).unwrap(), pin);
+        assert_eq!(providers.cursor_quota_reader(&unbound).unwrap(), None);
+        let quota = providers.cursor_quota_reader(&config).unwrap();
+        assert_eq!(quota, if with_quota { pin } else { None });
+        let fields = crate::plugin::upstream_read::Evidence {
+            period_end: None,
+            plan_end: Some(1_800_000_123_456),
+            included_spend: Some(20),
+            included_limit: Some(80),
+            total_percent: None,
+            auto_percent: Some(0.0),
+            api_percent: None,
+        };
+        if let Some(package) = quota {
+            let usage = plugins.decode_cursor_quota(package, &fields).unwrap();
+            assert_eq!(usage.reset_at, Some(1_800_000_123_456));
+            assert_eq!(usage.included, Some(25.0));
+            assert_eq!((usage.auto, usage.api), (Some(0.0), None));
+        } else {
+            assert!(plugins.decode_cursor_quota(pin.unwrap(), &fields).is_err());
+        }
         let body = [
             10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
         ];
@@ -1879,7 +1929,8 @@ mod tests {
         );
         config["model_catalog_binding"]["package_digest"] =
             json!(format!("sha256:{}", "b".repeat(64)));
-        assert!(providers.bound_model_catalog(driver, &config).is_err());
+        assert!(providers.cursor_catalog_reader(&config).is_err());
+        assert!(providers.cursor_quota_reader(&config).is_err());
         assert_eq!(
             models
                 .iter()

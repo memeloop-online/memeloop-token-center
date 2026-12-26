@@ -200,8 +200,15 @@
               "uniqueItems": true,
               "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-z0-9-]+$" }
             },
-            "operations": { "const": ["model_catalog"] }
-          }
+            "operations": {
+              "oneOf": [
+                { "const": ["model_catalog"] },
+                { "const": ["model_catalog", "cursor_quota"] }
+              ]
+            }
+          },
+          "if": { "properties": { "operations": { "contains": { "const": "cursor_quota" } } } },
+          "then": { "properties": { "drivers": { "const": ["cursor"] } } }
         },
         "wire_shim": {
           "type": ["object", "null"],

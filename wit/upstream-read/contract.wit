@@ -9,3 +9,34 @@ interface catalog {
 world upstream-read-plugin {
     export catalog;
 }
+
+interface cursor-quota {
+    // Only allowlisted numeric DashboardService fields. Absence is not zero.
+    record evidence {
+        period-end: option<u64>,
+        plan-end: option<u64>,
+        included-spend: option<u64>,
+        included-limit: option<u64>,
+        total-percent: option<f64>,
+        auto-percent: option<f64>,
+        api-percent: option<f64>,
+    }
+
+    record usage {
+        reset-at: option<s64>,
+        included: option<f64>,
+        auto: option<f64>,
+        api: option<f64>,
+    }
+
+    decode-period: func(fields: evidence) -> usage;
+}
+
+world cursor-quota-plugin {
+    export cursor-quota;
+}
+
+world cursor-read-plugin {
+    include upstream-read-plugin;
+    include cursor-quota-plugin;
+}

@@ -22,7 +22,20 @@ mod bindings {
     });
 }
 
-pub(super) type Prepared = bindings::UpstreamReadPluginPre<StoreLimits>;
+mod quota {
+    wasmtime::component::bindgen!({
+        world: "cursor-quota-plugin",
+        path: "wit/upstream-read",
+    });
+}
+
+pub(crate) use quota::exports::memeloop::upstream_read::cursor_quota::{Evidence, Usage};
+
+#[derive(Clone)]
+pub(super) struct Prepared {
+    catalog: bindings::UpstreamReadPluginPre<StoreLimits>,
+    cursor_quota: Option<quota::CursorQuotaPluginPre<StoreLimits>>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +48,14 @@ pub struct UpstreamReadContribution {
 #[serde(rename_all = "snake_case")]
 pub enum Operation {
     ModelCatalog,
+    CursorQuota,
+}
+
+impl UpstreamReadContribution {
+    pub(crate) fn cursor_quota(&self) -> bool {
+        self.drivers == [crate::cursor_native::DRIVER]
+            && self.operations == [Operation::ModelCatalog, Operation::CursorQuota]
+    }
 }
 
 pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
@@ -75,7 +96,7 @@ pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
             .iter()
             .any(|driver| !safe_plugin_token(driver, MAX_PLUGIN_ID_BYTES))
         || contribution.drivers.iter().collect::<BTreeSet<_>>().len() != contribution.drivers.len()
-        || contribution.operations.as_slice() != [Operation::ModelCatalog]
+        || !(contribution.operations == [Operation::ModelCatalog] || contribution.cursor_quota())
     {
         return Err(AppError::BadRequest(
             "invalid upstream read contribution".into(),
@@ -89,9 +110,9 @@ pub(super) fn prepare(
     manifest: &PluginManifest,
     component: Option<&Component>,
 ) -> Result<Option<Prepared>, AppError> {
-    if manifest.contributions.upstream_read.is_none() {
+    let Some(read) = &manifest.contributions.upstream_read else {
         return Ok(None);
-    }
+    };
     fn invalid<T>(_: T) -> AppError {
         AppError::BadRequest("incompatible upstream read ABI".into())
     }
@@ -101,16 +122,23 @@ pub(super) fn prepare(
     let pre = Linker::<StoreLimits>::new(engine)
         .instantiate_pre(component)
         .map_err(invalid)?;
-    Prepared::new(pre).map(Some).map_err(invalid)
+    let cursor_quota = read
+        .cursor_quota()
+        .then(|| quota::CursorQuotaPluginPre::new(pre.clone()))
+        .transpose()
+        .map_err(invalid)?;
+    Ok(Some(Prepared {
+        catalog: bindings::UpstreamReadPluginPre::new(pre).map_err(invalid)?,
+        cursor_quota,
+    }))
 }
 
 impl PluginRuntime {
-    pub(crate) fn decode_model_catalog(
+    fn read_component(
         &self,
         package: &str,
         driver: &str,
-        ids: &[String],
-    ) -> Result<Vec<u32>, &'static str> {
+    ) -> Result<(&Prepared, Store<StoreLimits>), &'static str> {
         let plugin = self
             .plugins
             .iter()
@@ -148,7 +176,38 @@ impl PluginRuntime {
         store
             .set_fuel(self.fuel)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
+        Ok((pre, store))
+    }
+
+    pub(crate) fn decode_cursor_quota(
+        &self,
+        package: &str,
+        fields: &Evidence,
+    ) -> Result<Usage, &'static str> {
+        let (pre, mut store) = self
+            .read_component(package, crate::cursor_native::DRIVER)
+            .map_err(|_| "quota_plugin_unavailable")?;
         let bindings = pre
+            .cursor_quota
+            .as_ref()
+            .ok_or("quota_plugin_unavailable")?
+            .instantiate(&mut store)
+            .map_err(|_| "quota_plugin_unavailable")?;
+        bindings
+            .memeloop_upstream_read_cursor_quota()
+            .call_decode_period(&mut store, fields)
+            .map_err(|_| "quota_plugin_unavailable")
+    }
+
+    pub(crate) fn decode_model_catalog(
+        &self,
+        package: &str,
+        driver: &str,
+        ids: &[String],
+    ) -> Result<Vec<u32>, &'static str> {
+        let (pre, mut store) = self.read_component(package, driver)?;
+        let bindings = pre
+            .catalog
             .instantiate(&mut store)
             .map_err(|_| "model_catalog_plugin_unavailable")?;
         let selection = bindings

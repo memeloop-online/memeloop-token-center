@@ -453,6 +453,8 @@ pub(crate) struct ResponsesAdaptations {
 #[derive(Clone)]
 struct SignedCatalog {
     package_digest: String,
+    source: String,
+    cursor_quota: bool,
     drivers: Vec<String>,
 }
 
@@ -1011,7 +1013,10 @@ impl ProviderCatalog {
         cursor.config_schema["properties"]["reservation_token_bounds"] =
             json!({"type":"object","const":{},"readOnly":true});
         let mut catalog_binding = forwarding_binding.clone();
-        catalog_binding["title"] = json!("Signed model catalog package");
+        catalog_binding["title"] = json!("Signed Cursor read package");
+        catalog_binding["description"] = json!(
+            "Pins the model catalog and, when declared, numeric personal quota decoding to this package digest."
+        );
         cursor.config_schema["properties"][crate::plugin::upstream_read::CONFIG_KEY] =
             catalog_binding;
         let mut kimi = builtin_managed_oauth_provider(
@@ -1329,6 +1334,8 @@ impl ProviderCatalog {
                     manifest.id.clone(),
                     SignedCatalog {
                         package_digest: provenance.digest.clone(),
+                        source: provenance.source.clone(),
+                        cursor_quota: read.cursor_quota(),
                         drivers: read.drivers,
                     },
                 );
@@ -1392,6 +1399,39 @@ impl ProviderCatalog {
 
     pub(crate) fn catalog_refresh_drivers(&self) -> &std::collections::BTreeSet<String> {
         &self.catalog_refresh_drivers
+    }
+
+    /// Only an active, verified official reader can take over public IDs on
+    /// accounts without a pin. An explicit binding always takes precedence,
+    /// including when it no longer resolves.
+    pub(crate) fn cursor_catalog_reader<'a>(
+        &self,
+        config: &'a Value,
+    ) -> Result<Option<&'a str>, AppError> {
+        const OFFICIAL: &str = "mtc-cursor-read";
+        let driver = crate::cursor_native::DRIVER;
+        if let Some(pin) = self.bound_model_catalog(driver, config)? {
+            return Ok(Some(pin));
+        }
+        Ok(self
+            .signed_catalogs
+            .get(OFFICIAL)
+            .filter(|read| {
+                read.source == "ghcr.io/memeloop-online/mtc-cursor-read"
+                    && read.drivers.iter().any(|value| value == driver)
+            })
+            .map(|_| OFFICIAL))
+    }
+
+    /// Personal quota evidence requires explicit per-account authorization.
+    /// The original catalog-only package never receives these values.
+    pub(crate) fn cursor_quota_reader<'a>(
+        &self,
+        config: &'a Value,
+    ) -> Result<Option<&'a str>, AppError> {
+        Ok(self
+            .bound_model_catalog(crate::cursor_native::DRIVER, config)?
+            .filter(|package| self.signed_catalogs[*package].cursor_quota))
     }
 
     pub(crate) fn bound_model_catalog<'a>(

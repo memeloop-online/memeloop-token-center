@@ -6,6 +6,7 @@ use crate::cursor_native::{
     self, Method,
     proto::{Field, WireValue, fields},
 };
+use crate::plugin::upstream_read::{Evidence, Usage};
 
 pub(super) async fn read(
     state: &AppState,
@@ -14,6 +15,10 @@ pub(super) async fn read(
     mut snapshot: QuotaSnapshot,
     trigger: QuotaReadTrigger,
 ) -> Result<QuotaSnapshot, &'static str> {
+    let reader = state
+        .providers
+        .cursor_quota_reader(&account.config)
+        .map_err(|_| "quota_plugin_unavailable")?;
     // The existing quota cache supplies the overall eight-second deadline.
     // Optional plan metadata must not hold a successful quota read until that
     // deadline; failure leaves its name/reset fallback unknown.
@@ -30,7 +35,17 @@ pub(super) async fn read(
         .and_then(Result::ok)
         .and_then(|bytes| metadata(&bytes).ok())
         .unwrap_or_default();
-    snapshot.windows = windows(&usage, metadata.reset_at)?;
+    let evidence = project(&usage, metadata.reset_at)?;
+    let decoded = if let Some(package) = reader {
+        let plugins = state.plugins.clone();
+        let package = package.to_owned();
+        tokio::task::spawn_blocking(move || plugins.decode_cursor_quota(&package, &evidence))
+            .await
+            .map_err(|_| "quota_plugin_unavailable")??
+    } else {
+        legacy_usage(&evidence)
+    };
+    snapshot.windows = render(&evidence, decoded)?;
     snapshot.plan_type = metadata.name;
     let now = unix_millis();
     snapshot.status = "ready";
@@ -84,12 +99,10 @@ fn integer(fields: &[Field<'_>], number: u32) -> Result<Option<u64>, &'static st
     }
 }
 
-fn amount(fields: &[Field<'_>], number: u32) -> Result<Option<f64>, &'static str> {
+fn amount(fields: &[Field<'_>], number: u32) -> Result<Option<u64>, &'static str> {
     // Signed int32 plan fields are used only for the first-party percent ratio.
     // Their unit is unverified; never label them dollars/cents/tokens.
-    Ok(integer(fields, number)?
-        .and_then(|value| i32::try_from(value).ok())
-        .map(f64::from))
+    Ok(integer(fields, number)?.filter(|&value| i32::try_from(value).is_ok()))
 }
 
 fn instant(fields: &[Field<'_>], number: u32) -> Result<Option<i64>, &'static str> {
@@ -151,25 +164,68 @@ fn row(id: &str, label: &str, reset_at: Option<i64>, used_percent: Option<f64>) 
     }
 }
 
-fn windows(bytes: &[u8], fallback_reset: Option<i64>) -> Result<Vec<QuotaWindow>, &'static str> {
+fn project(bytes: &[u8], fallback_reset: Option<i64>) -> Result<Evidence, &'static str> {
     let outer = decode(bytes)?;
     let Some(plan) = message(&outer, 3)? else {
         return Err("quota_usage_unavailable");
     };
     let plan = decode(plan)?;
-    // First-party usage-data.ts prefers the current response's positive epoch
-    // millisecond end, then PlanInfo. It never substitutes OAuth token expiry.
-    let reset_at = instant(&outer, 2)?.or(fallback_reset);
-    let used = amount(&plan, 2)?; // included_spend, deliberately not total_spend (1).
-    let limit = amount(&plan, 5)?;
-    let total_percent = percent(&plan, 14)?.or_else(|| {
-        used.zip(limit)
-            .filter(|(_, limit)| *limit > 0.0)
-            .map(|(used, limit)| used / limit * 100.0)
-    });
-    let mut result = vec![row("included", "Included plan", reset_at, total_percent)];
-    for (id, label, percent_field) in [("auto", "Auto usage", 12), ("api", "API usage", 13)] {
-        let used_percent = percent(&plan, percent_field)?;
+    Ok(Evidence {
+        period_end: instant(&outer, 2)?.map(|value| value as u64),
+        plan_end: fallback_reset.map(|value| value as u64),
+        included_spend: amount(&plan, 2)?, // Never total_spend (1).
+        included_limit: amount(&plan, 5)?,
+        total_percent: percent(&plan, 14)?,
+        auto_percent: percent(&plan, 12)?,
+        api_percent: percent(&plan, 13)?,
+    })
+}
+
+// Unbound and v0.1 catalog-only accounts do not authorize personal quota exports.
+fn legacy_usage(fields: &Evidence) -> Usage {
+    Usage {
+        reset_at: fields
+            .period_end
+            .or(fields.plan_end)
+            .map(|value| value as i64),
+        included: fields.total_percent.or_else(|| {
+            fields
+                .included_spend
+                .zip(fields.included_limit)
+                .filter(|(_, limit)| *limit > 0)
+                .map(|(used, limit)| used as f64 / limit as f64 * 100.0)
+        }),
+        auto: fields.auto_percent,
+        api: fields.api_percent,
+    }
+}
+
+fn render(fields: &Evidence, usage: Usage) -> Result<Vec<QuotaWindow>, &'static str> {
+    // A component cannot supply a reset, add windows or replace an explicit
+    // supplier percentage. The only derived value is the included ratio.
+    let ratio_available =
+        fields.included_spend.is_some() && fields.included_limit.is_some_and(|limit| limit > 0);
+    if usage.reset_at
+        != fields
+            .period_end
+            .or(fields.plan_end)
+            .map(|value| value as i64)
+        || usage.auto != fields.auto_percent
+        || usage.api != fields.api_percent
+        || usage.included.is_some() != (fields.total_percent.is_some() || ratio_available)
+        || usage
+            .included
+            .is_some_and(|value| !value.is_finite() || value < 0.0)
+        || (fields.total_percent.is_some() && usage.included != fields.total_percent)
+    {
+        return Err("quota_invalid_payload");
+    }
+    let reset_at = usage.reset_at;
+    let mut result = vec![row("included", "Included plan", reset_at, usage.included)];
+    for (id, label, used_percent) in [
+        ("auto", "Auto usage", usage.auto),
+        ("api", "API usage", usage.api),
+    ] {
         if used_percent.is_some() {
             result.push(row(id, label, reset_at, used_percent));
         }
@@ -180,6 +236,14 @@ fn windows(bytes: &[u8], fallback_reset: Option<i64>) -> Result<Vec<QuotaWindow>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn windows(
+        bytes: &[u8],
+        fallback_reset: Option<i64>,
+    ) -> Result<Vec<QuotaWindow>, &'static str> {
+        let fields = project(bytes, fallback_reset)?;
+        render(&fields, legacy_usage(&fields))
+    }
 
     // Independently encoded wire fixtures, not generated/vendored client code.
     fn varint(mut value: u64) -> Vec<u8> {
@@ -208,6 +272,35 @@ mod tests {
             value.to_le_bytes().to_vec(),
         ]
         .concat()
+    }
+
+    #[test]
+    fn projected_quota_cannot_add_unknown_windows_or_change_supplier_values() {
+        let plan = [double(14, 0.0), bytes(90, b"discarded")].concat();
+        let fields = project(&bytes(3, &plan), None).unwrap();
+        for invalid in [
+            Usage {
+                included: Some(1.0),
+                ..legacy_usage(&fields)
+            },
+            Usage {
+                included: None,
+                ..legacy_usage(&fields)
+            },
+            Usage {
+                api: Some(0.0),
+                ..legacy_usage(&fields)
+            },
+            Usage {
+                reset_at: Some(1),
+                ..legacy_usage(&fields)
+            },
+        ] {
+            assert!(matches!(
+                render(&fields, invalid),
+                Err("quota_invalid_payload")
+            ));
+        }
     }
 
     #[test]
