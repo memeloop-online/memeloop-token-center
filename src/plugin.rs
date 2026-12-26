@@ -248,6 +248,12 @@ impl ClientHeaders {
                     .any(|part| matches!(part, "telemetry" | "analytics")))
     }
 
+    pub(crate) fn owns_namespace(&self, name: &str) -> bool {
+        self.session_id
+            .strip_suffix("session-id")
+            .is_some_and(|prefix| name.starts_with(prefix))
+    }
+
     fn valid(&self) -> bool {
         let Some(prefix) = self.session_id.strip_suffix("-session-id") else {
             return false;
@@ -294,8 +300,12 @@ impl ClientHeaders {
     pub(crate) fn single<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
         let mut values = headers.get_all(name).iter();
         let value = values.next()?.to_str().ok()?.trim();
-        (values.next().is_none() && !value.is_empty() && value.len() <= 256 && !value.contains(','))
-            .then_some(value)
+        (values.next().is_none()
+            && !value.is_empty()
+            && value.len() <= 256
+            && !value.contains(',')
+            && !value.chars().any(char::is_control))
+        .then_some(value)
     }
 
     pub(crate) fn apply(
@@ -4228,6 +4238,8 @@ mod tests {
     #[cfg(feature = "experimental-plugin-revisions")]
     fn check_client_headers(catalog: &crate::provider::ProviderCatalog) {
         let policy = catalog.client_headers("anthropic-claude").unwrap();
+        assert!(policy.owns_namespace("x-claude-code-future"));
+        assert!(!policy.owns_namespace("x-other-client-extension"));
         assert!(catalog.client_headers("http-json").is_none());
         let mut headers = axum::http::HeaderMap::new();
         for (name, value) in [

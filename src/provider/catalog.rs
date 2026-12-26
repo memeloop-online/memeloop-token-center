@@ -1358,13 +1358,12 @@ impl ProviderCatalog {
             for provider in adoptions {
                 Arc::make_mut(&mut self.signed_adoptions).insert(provider.id.clone());
             }
-            if let Some((driver, headers)) = client {
-                if Arc::make_mut(&mut self.signed_client_headers)
+            if let Some((driver, headers)) = client
+                && Arc::make_mut(&mut self.signed_client_headers)
                     .insert(driver.clone(), headers.clone())
                     .is_some()
-                {
-                    return Err(AppError::Conflict("Duplicate client header policy".into()));
-                }
+            {
+                return Err(AppError::Conflict("Duplicate client header policy".into()));
             }
             if let Some(crate::plugin::ClientCompaction::ResponsesV2 {
                 summary_instruction,
@@ -1448,6 +1447,19 @@ impl ProviderCatalog {
             if let Some(forward) = forward {
                 Arc::make_mut(&mut self.signed_forward).insert(manifest.id, forward);
             }
+        }
+        // Reserve the entire namespace against static injection, including
+        // unknown extensions. Check after loading so package order is irrelevant.
+        if self.signed_forward.values().any(|forward| {
+            forward.plan.approved_static_headers().keys().any(|name| {
+                self.signed_client_headers
+                    .values()
+                    .any(|client| client.owns_namespace(name.as_str()))
+            })
+        }) {
+            return Err(AppError::Conflict(
+                "Static headers overlap a client namespace".into(),
+            ));
         }
         Ok(())
     }
