@@ -12,10 +12,12 @@ test('GitHub workflow policy rejects malicious fixtures', () => {
   const fixture = mkdtempSync(join(tmpdir(), 'mtc-github-policy-fixture-'));
   try {
     const workflow = join(fixture, '.github/workflows/ci.yml');
+    const security = join(fixture, '.github/workflows/security.yml');
     mkdirSync(join(fixture, '.github/workflows'), { recursive: true });
     run('git', ['-C', fixture, 'init', '--quiet']);
     const writeGood = (): void => {
       cpSync(join(repository, '.github/workflows/ci.yml'), workflow);
+      cpSync(join(repository, '.github/workflows/security.yml'), security);
       writeFileSync(join(fixture, 'README.md'), 'clean fixture\n');
       run('git', ['-C', fixture, 'add', '--all']);
     };
@@ -30,7 +32,6 @@ test('GitHub workflow policy rejects malicious fixtures', () => {
       const payload = parse(readFileSync(workflow, 'utf8')) as Workflow;
       const publish = payload.jobs['publish-ghcr'];
       const verifier = payload.jobs['verify-ghcr-release'];
-      const dependency = payload.jobs['dependency-security'];
       const buildStep = publish.steps.find((step: Workflow) => String(step.uses ?? '').startsWith('docker/build-push-action@'));
       switch (mode) {
         case 'top-permissions': payload.permissions.actions = 'write'; break;
@@ -43,9 +44,13 @@ test('GitHub workflow policy rejects malicious fixtures', () => {
         case 'other-actions-write': payload.jobs.rust.permissions = { actions: 'write' }; break;
         case 'other-extra-scope': payload.jobs.rust.permissions = { contents: 'read', checks: 'read' }; break;
         case 'rustsec-folded-ignore': {
+          const scans = parse(readFileSync(security, 'utf8')) as Workflow;
+          const dependency = scans.jobs['dependency-security'];
           const audit = dependency.steps.find((step: Workflow) => String(step.run ?? '').includes('audit --deny warnings'));
           assert.ok(audit);
-          audit.run = `${audit.run.trimEnd()} \\\n  --ignore RUSTSEC-2099-0001`; break;
+          audit.run = `${audit.run.trimEnd()} \\\n  --ignore RUSTSEC-2099-0001`;
+          writeFileSync(security, stringify(scans));
+          return;
         }
         case 'exporter-downgrade': buildStep.with.outputs = 'type=image,push=true'; break;
         case 'push-shorthand-conflict': buildStep.with.push = true; break;
