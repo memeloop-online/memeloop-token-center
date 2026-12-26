@@ -397,6 +397,16 @@ async fn post_generation_path(
 
 #[tokio::test]
 async fn generation_endpoints_enforce_route_modality_and_operator_cancel_scope() {
+    async fn json_reply(response: axum::response::Response, status: StatusCode) -> Value {
+        assert_eq!(response.status(), status);
+        serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
     let fixture = generation_api_fixture(
         "operator-scope",
         "volcengine-seedance",
@@ -432,15 +442,17 @@ async fn generation_endpoints_enforce_route_modality_and_operator_cancel_scope()
         json!({"duration": 5, "content": [{"type": "text", "text": "cat"}]}),
     )
     .await;
-    assert_eq!(created.status(), StatusCode::ACCEPTED);
-    let created: Value = serde_json::from_slice(
-        &axum::body::to_bytes(created.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let created = json_reply(created, StatusCode::ACCEPTED).await;
     let job_id = created["job_id"].as_str().unwrap();
     let control = router_for_role(fixture.state.clone(), RuntimeRole::Control);
+    let send = |request: axum::http::request::Builder, token: &str| {
+        control.clone().oneshot(
+            request
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
     let read_only = fixture
         .state
         .db
@@ -454,80 +466,38 @@ async fn generation_endpoints_enforce_route_modality_and_operator_cancel_scope()
         )
         .await
         .unwrap();
-    let list = control
-        .clone()
-        .oneshot(
-            Request::get(format!(
-                "/internal/v1/generations?tenant_external_id={}",
-                fixture.tenant
-            ))
-            .header(header::AUTHORIZATION, format!("Bearer {}", read_only.token))
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(list.status(), StatusCode::OK);
-    let listed: Value = serde_json::from_slice(
-        &axum::body::to_bytes(list.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let scope = format!("?tenant_external_id={}", fixture.tenant);
+    let list = format!("/internal/v1/generations{scope}");
+    let job = format!("/internal/v1/generations/{job_id}");
+    let scoped = format!("{job}{scope}");
+    let read = async |uri: &str| {
+        let response = send(Request::get(uri), &read_only.token).await.unwrap();
+        json_reply(response, StatusCode::OK).await
+    };
+    let listed = read(&list).await;
+    assert_eq!(listed[0], read(&scoped).await);
     assert_eq!(listed[0]["job_id"], job_id);
     assert_eq!(listed[0]["tenant_external_id"], fixture.tenant);
     assert_eq!(listed[0]["key_id"], fixture.key_id.to_string());
     assert_eq!(created["can_cancel"], true);
     assert_eq!(listed[0]["can_cancel"], true);
 
-    let forbidden = control
-        .clone()
-        .oneshot(
-            Request::delete(format!(
-                "/internal/v1/generations/{job_id}?tenant_external_id={}",
-                fixture.tenant
-            ))
-            .header(header::AUTHORIZATION, format!("Bearer {}", read_only.token))
-            .body(Body::empty())
-            .unwrap(),
-        )
+    let forbidden = send(Request::delete(scoped.as_str()), &read_only.token)
         .await
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-
-    let unscoped = control
-        .clone()
-        .oneshot(
-            Request::delete(format!("/internal/v1/generations/{job_id}"))
-                .header(header::AUTHORIZATION, "Bearer test-service-token")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let cancel = async |uri: &str| {
+        send(Request::delete(uri), "test-service-token")
+            .await
+            .unwrap()
+    };
+    let unscoped = cancel(&job).await;
     assert_eq!(unscoped.status(), StatusCode::BAD_REQUEST);
 
-    let cancelled = control
-        .oneshot(
-            Request::delete(format!(
-                "/internal/v1/generations/{job_id}?tenant_external_id={}",
-                fixture.tenant
-            ))
-            .header(header::AUTHORIZATION, "Bearer test-service-token")
-            .body(Body::empty())
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(cancelled.status(), StatusCode::OK);
-    let cancelled: Value = serde_json::from_slice(
-        &axum::body::to_bytes(cancelled.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let cancelled = json_reply(cancel(&scoped).await, StatusCode::OK).await;
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["can_cancel"], false);
+    assert_eq!(cancelled, read(&list).await[0]);
 }
 
 #[tokio::test]
@@ -925,145 +895,6 @@ async fn rejected_proxy_admission_does_not_write_the_archive() {
         String::from_utf8_lossy(&response_body)
     );
     assert_eq!(file_count(&archive_path), 0);
-}
-
-#[tokio::test]
-async fn upstream_rate_limit_status_is_preserved_but_its_body_is_sanitized() {
-    let upstream = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
-            "error": {"message": "provider secret: must-not-reach-client"},
-            "debug_token": "provider-sensitive-token"
-        })))
-        .expect(1)
-        .mount(&upstream)
-        .await;
-
-    let directory = tempfile::tempdir().unwrap();
-    let database_url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("upstream-429.db").display()
-    );
-    let config = Config::for_test(database_url);
-    let state = AppState::initialize(config).await.unwrap();
-    state
-        .db
-        .upsert_model_price("upstream-429-model", "USD", Decimal::ONE, Decimal::ONE)
-        .await
-        .unwrap();
-    let upstream_account = state
-        .db
-        .create_upstream_account(
-            CreateUpstreamAccountInput {
-                tenant_external_id: "upstream-429".to_owned(),
-                name: "upstream-429".to_owned(),
-                driver: "http-json".to_owned(),
-                config: json!({
-                    "base_url": upstream.uri(),
-                    "network_scope": "public"
-                }),
-                credential: UpstreamCredential::ApiKey {
-                    value: "test-upstream-key".to_owned(),
-                    header: "authorization".to_owned(),
-                    prefix: "Bearer ".to_owned(),
-                },
-                oauth_session_id: None,
-                oauth_driver: None,
-                oauth_refresh_url: None,
-            },
-            state.config.key_pepper.as_bytes(),
-        )
-        .await
-        .unwrap();
-    let route = state
-        .db
-        .create_model_route(CreateModelRouteInput {
-            tenant_external_id: "upstream-429".to_owned(),
-            public_model: "upstream-429-model".to_owned(),
-            upstream_account_id: upstream_account.id,
-            upstream_model: "upstream-429-model".to_owned(),
-            protocol: "openai".to_owned(),
-            priority: 0,
-        })
-        .await
-        .unwrap();
-    let issued = state
-        .db
-        .create_key_with_routing(
-            CreateKeyInput {
-                tenant_external_id: "upstream-429".to_owned(),
-                principal_external_id: "member".to_owned(),
-                alias: "upstream-429".to_owned(),
-                currency: "USD".to_owned(),
-                policy: KeyPolicy {
-                    allowed_models: vec!["upstream-429-model".to_owned()],
-                    ..KeyPolicy::default()
-                },
-                initial_balance: Decimal::ONE,
-                idempotency_key: None,
-            },
-            &[route.id],
-            &[],
-            state.config.key_pepper.as_bytes(),
-        )
-        .await
-        .unwrap();
-    // Keep both lanes behind the response handoff so the lifecycle permit
-    // attaches before either writer can acknowledge the receipt.
-    let writer = state.pending_terminals.hold_writer_for_test().await;
-    let operational = state.pending_terminals.hold_operational_for_test().await;
-    let response = router_for_role(state.clone(), RuntimeRole::Gateway)
-        .oneshot(
-            Request::post("/v1/chat/completions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {}", issued.key))
-                .body(Body::from(
-                    serde_json::to_vec(&json!({
-                        "model": "upstream-429-model",
-                        "messages": [{"role": "user", "content": "hello"}]
-                    }))
-                    .unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    let body = String::from_utf8(body.to_vec()).unwrap();
-    assert!(body.contains("must-not-reach-client"));
-    assert!(body.contains("provider-sensitive-token"));
-
-    // With settlement blocked, only the operational write followed by the
-    // unknown annotation can release this request's lifecycle permit.
-    assert_eq!(state.proxy_lifecycles.active(), 1);
-    drop(operational);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        state.proxy_lifecycles.wait_for_idle(),
-    )
-    .await
-    .expect("upstream rejection must become operationally terminal without settling unknown usage");
-    let requests = state.db.list_requests(issued.key_id, 10).await.unwrap();
-    drop(writer);
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0]
-            .operational_terminal
-            .as_ref()
-            .unwrap()
-            .financial_state,
-        crate::model::RequestFinancialState::Unknown
-    );
-    assert_eq!(requests[0].status_code, Some(429));
-    assert_eq!(requests[0].error_code.as_deref(), Some("http_429"));
-    assert!(requests[0].completed_at.is_none());
-    assert!(requests[0].usage.tokens.is_none());
-    assert!(requests[0].billing.cost.is_none());
-    upstream.verify().await;
 }
 
 #[tokio::test]

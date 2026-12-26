@@ -1,8 +1,8 @@
 use super::super::*;
 use super::synchronous_image::{
-    ImageResponseFormat, SyncImageRequest, SynchronousImageUpstreamRequest,
-    execute_synchronous_image_request, image_idempotency_replay_response,
-    responses_tool_image_request, scoped_upstream_image_idempotency,
+    ImageResponseFormat, SyncImageRequest, execute_synchronous_image_request,
+    image_idempotency_replay_response, responses_tool_image_request,
+    scoped_upstream_image_idempotency,
 };
 
 #[cfg(test)]
@@ -203,12 +203,10 @@ async fn proxy_openai_image_generation(
             .reservation_price()
             .ok_or_else(|| AppError::BadRequest("generation price is too large".into()))?;
         let request = if native_codex {
-            SynchronousImageUpstreamRequest::Codex(
-                crate::api::proxy::codex_transport::prepare_image_request(
-                    &state, &route, &forwarded, request_id,
-                )
-                .await?,
+            crate::api::proxy::codex_transport::prepare_image_request(
+                &state, &route, &forwarded, request_id,
             )
+            .await?
         } else {
             let upstream_idempotency = image_idempotency.as_ref().map(|idempotency| {
                 scoped_upstream_image_idempotency(
@@ -237,7 +235,7 @@ async fn proxy_openai_image_generation(
             if let Some(upstream_idempotency) = upstream_idempotency.as_deref() {
                 request = request.header("idempotency-key", upstream_idempotency);
             }
-            request = if let Some(config) = legacy_config {
+            if let Some(config) = legacy_config {
                 config.authorize_request(&route.credential, request)?
             } else {
                 let request = route.credential.apply(request, unix_millis())?;
@@ -246,8 +244,7 @@ async fn proxy_openai_image_generation(
                 } else {
                     request
                 }
-            };
-            SynchronousImageUpstreamRequest::Reqwest(request)
+            }
         };
         Ok::<_, AppError>((
             route,

@@ -412,7 +412,6 @@ impl Drop for DeferredOriginalCapture {
 pub(in crate::api) enum UpstreamResponse {
     DeferredOriginal(Box<DeferredOriginalCapture>),
     Reqwest(reqwest::Response),
-    Codex(reqwest::Response),
     Prefetched {
         status: StatusCode,
         headers: HeaderMap,
@@ -473,7 +472,6 @@ impl UpstreamResponse {
         match self {
             Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().status(),
             Self::Reqwest(response) => response.status(),
-            Self::Codex(response) => response.status(),
             Self::Prefetched { status, .. } | Self::ValidatedCompact { status, .. } => *status,
         }
     }
@@ -482,7 +480,6 @@ impl UpstreamResponse {
         match self {
             Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().headers(),
             Self::Reqwest(response) => response.headers(),
-            Self::Codex(response) => response.headers(),
             Self::Prefetched { headers, .. } | Self::ValidatedCompact { headers, .. } => headers,
         }
     }
@@ -491,7 +488,6 @@ impl UpstreamResponse {
         match self {
             Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().version(),
             Self::Reqwest(response) => response.version(),
-            Self::Codex(response) => response.version(),
             Self::Prefetched { version, .. } | Self::ValidatedCompact { version, .. } => *version,
         }
     }
@@ -500,7 +496,6 @@ impl UpstreamResponse {
         match self {
             Self::DeferredOriginal(capture) => capture.response.as_ref().unwrap().content_length(),
             Self::Reqwest(response) => response.content_length(),
-            Self::Codex(response) => response.content_length(),
             Self::Prefetched { content_length, .. }
             | Self::ValidatedCompact { content_length, .. } => *content_length,
         }
@@ -788,12 +783,6 @@ impl UpstreamResponse {
         match self {
             Self::DeferredOriginal(mut capture) => capture.activate().bytes_stream(),
             Self::Reqwest(response) => Box::pin(response.bytes_stream().map(|chunk| {
-                chunk.map_err(|error| {
-                    codex_http2_failure(&error)
-                        .map_or(UPSTREAM_STREAM_ERROR, CodexHttp2Failure::error_code)
-                })
-            })),
-            Self::Codex(response) => Box::pin(response.bytes_stream().map(|chunk| {
                 chunk.map_err(|error| {
                     codex_http2_failure(&error)
                         .map_or(UPSTREAM_STREAM_ERROR, CodexHttp2Failure::error_code)

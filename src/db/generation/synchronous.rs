@@ -50,6 +50,7 @@ pub enum SynchronousImageIdempotencyClaim {
     },
     Failed {
         request_id: Uuid,
+        response_status: i64,
         error_code: String,
     },
 }
@@ -152,7 +153,7 @@ impl Database {
             }
             return Ok(Some(SynchronousImageIdempotencyClaim::Claimed));
         }
-        synchronous_image_claim_from_row(row).map(Some)
+        synchronous_image_claim_from_row(&row).map(Some)
     }
 
     pub async fn claim_synchronous_image_idempotency(
@@ -214,7 +215,7 @@ impl Database {
             return Ok(SynchronousImageIdempotencyClaim::Claimed);
         }
         transaction.commit().await?;
-        synchronous_image_claim_from_row(row)
+        synchronous_image_claim_from_row(&row)
     }
 
     pub async fn start_synchronous_image_request(
@@ -309,25 +310,26 @@ impl Database {
                     "Idempotency-Key was already used for a different image request".into(),
                 ));
             }
-            let status: String = row.try_get("status")?;
-            let existing_request_id = parse_uuid(row.try_get("request_id")?)?;
-            if status != "pending"
-                || row.try_get::<Option<String>, _>("error_code")?.as_deref()
-                    == Some("image_submission_uncertain")
-            {
-                let replay = synchronous_image_claim_from_row(row)?;
-                transaction.commit().await?;
-                return Ok(StartSynchronousImageResult::Replay(replay));
-            }
-            let existing_reservation_id: Option<String> = row.try_get("reservation_id")?;
-            if existing_request_id == input.request_id && existing_reservation_id.is_some() {
-                transaction.commit().await?;
-                return Ok(StartSynchronousImageResult::Replay(
-                    SynchronousImageIdempotencyClaim::Pending {
-                        request_id: existing_request_id,
-                    },
-                ));
-            }
+            let existing_request_id = match synchronous_image_claim_from_row(&row)? {
+                SynchronousImageIdempotencyClaim::Pending { request_id }
+                    if request_id == input.request_id
+                        && row
+                            .try_get::<Option<String>, _>("reservation_id")?
+                            .is_none() =>
+                {
+                    request_id
+                }
+                SynchronousImageIdempotencyClaim::Pending { request_id }
+                    if request_id != input.request_id
+                        && row.try_get::<i64, _>("lease_expires_at")? <= now =>
+                {
+                    request_id
+                }
+                replay => {
+                    transaction.commit().await?;
+                    return Ok(StartSynchronousImageResult::Replay(replay));
+                }
+            };
             if existing_request_id == input.request_id {
                 let renewed = sqlx::query(
                     "UPDATE synchronous_image_idempotency SET lease_expires_at = $1 WHERE key_id = $2 AND idempotency_key = $3 AND request_id = $4 AND reservation_id IS NULL AND status = 'pending'",
@@ -344,52 +346,36 @@ impl Database {
                     ));
                 }
             } else {
-                if row.try_get::<i64, _>("lease_expires_at")? > now {
-                    transaction.commit().await?;
-                    return Ok(StartSynchronousImageResult::Replay(
-                        SynchronousImageIdempotencyClaim::Pending {
-                            request_id: existing_request_id,
-                        },
-                    ));
-                }
-                if let Some(replay) = recover_expired_synchronous_image_owner(
+                let replay = recover_expired_synchronous_image_owner(
                     &mut transaction,
                     input.key.key_id,
                     &idempotency.key,
                     existing_request_id,
                     now,
                 )
-                .await?
-                {
-                    if matches!(replay, SynchronousImageIdempotencyClaim::Failed { .. }) {
-                        super::cleanup_archive_staging_purpose_in_transaction(
-                            &mut transaction,
-                            ArchiveStagingOwner::SynchronousRequest(existing_request_id),
-                            ArchiveStagingPurpose::Result,
-                        )
-                        .await?;
-                        super::cleanup_writing_archive_staging_purpose_in_transaction(
-                            &mut transaction,
-                            ArchiveStagingOwner::SynchronousRequest(existing_request_id),
-                            ArchiveStagingPurpose::Request,
-                        )
-                        .await?;
-                    }
+                .await?;
+                if matches!(
+                    replay,
+                    None | Some(SynchronousImageIdempotencyClaim::Failed { .. })
+                ) {
+                    let owner = ArchiveStagingOwner::SynchronousRequest(existing_request_id);
+                    super::cleanup_archive_staging_purpose_in_transaction(
+                        &mut transaction,
+                        owner,
+                        ArchiveStagingPurpose::Result,
+                    )
+                    .await?;
+                    super::cleanup_writing_archive_staging_purpose_in_transaction(
+                        &mut transaction,
+                        owner,
+                        ArchiveStagingPurpose::Request,
+                    )
+                    .await?;
+                }
+                if let Some(replay) = replay {
                     transaction.commit().await?;
                     return Ok(StartSynchronousImageResult::Replay(replay));
                 }
-                super::cleanup_archive_staging_purpose_in_transaction(
-                    &mut transaction,
-                    ArchiveStagingOwner::SynchronousRequest(existing_request_id),
-                    ArchiveStagingPurpose::Result,
-                )
-                .await?;
-                super::cleanup_writing_archive_staging_purpose_in_transaction(
-                    &mut transaction,
-                    ArchiveStagingOwner::SynchronousRequest(existing_request_id),
-                    ArchiveStagingPurpose::Request,
-                )
-                .await?;
                 let takeover = sqlx::query(
                     "UPDATE synchronous_image_idempotency SET request_id = $1, reservation_id = NULL, created_at = $2, lease_expires_at = $3, response_status = NULL, response_object = NULL, error_code = NULL, completed_at = NULL WHERE key_id = $4 AND idempotency_key = $5 AND request_hash = $6 AND request_id = $7 AND status = 'pending' AND lease_expires_at <= $2",
                 )
@@ -512,8 +498,8 @@ impl Database {
         if !deferred {
             lock_request_stats_writer_in_transaction(&mut transaction).await?;
         }
-        if let Some(idempotency_key) = input.idempotency_key {
-            let owner = sqlx::query(
+        let owner = if let Some(idempotency_key) = input.idempotency_key {
+            sqlx::query(
                 "UPDATE synchronous_image_idempotency SET lease_expires_at = lease_expires_at WHERE key_id = $1 AND idempotency_key = $2 AND request_id = $3 AND reservation_id = $4 AND status = 'pending'",
             )
             .bind(&key_id)
@@ -521,8 +507,19 @@ impl Database {
             .bind(&request_id)
             .bind(&reservation_id)
             .execute(&mut *transaction)
-            .await?;
-            if owner.rows_affected() != 1 {
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE request_records SET completed_at = completed_at WHERE id = $1 AND key_id = $2 AND reservation_id = $3 AND completed_at IS NULL",
+            )
+            .bind(&request_id)
+            .bind(&key_id)
+            .bind(&reservation_id)
+            .execute(&mut *transaction)
+            .await?
+        };
+        if owner.rows_affected() != 1 {
+            let replay = if let Some(idempotency_key) = input.idempotency_key {
                 let row = sqlx::query(
                     "SELECT request_hash, request_id, status, response_status, response_object, error_code, lease_expires_at FROM synchronous_image_idempotency WHERE key_id = $1 AND idempotency_key = $2",
                 )
@@ -531,42 +528,20 @@ impl Database {
                 .fetch_optional(&mut *transaction)
                 .await?
                 .ok_or(AppError::NotFound)?;
-                let replay = synchronous_image_claim_from_row(row)?;
-                settle_synchronous_image_result_attempt(
-                    &mut transaction,
-                    self.backend,
-                    &input,
-                    result_lease,
-                    &replay,
-                )
-                .await?;
-                transaction.commit().await?;
-                return Ok(FinishSynchronousImageResult::Replay(replay));
-            }
-        } else {
-            let owner = sqlx::query(
-                "UPDATE request_records SET completed_at = completed_at WHERE id = $1 AND key_id = $2 AND reservation_id = $3 AND completed_at IS NULL",
+                synchronous_image_claim_from_row(&row)?
+            } else {
+                recover_non_idempotent_synchronous_image_terminal(&mut transaction, &input).await?
+            };
+            settle_synchronous_image_result_attempt(
+                &mut transaction,
+                self.backend,
+                &input,
+                result_lease,
+                &replay,
             )
-            .bind(&request_id)
-            .bind(&key_id)
-            .bind(&reservation_id)
-            .execute(&mut *transaction)
             .await?;
-            if owner.rows_affected() != 1 {
-                let replay =
-                    recover_non_idempotent_synchronous_image_terminal(&mut transaction, &input)
-                        .await?;
-                settle_synchronous_image_result_attempt(
-                    &mut transaction,
-                    self.backend,
-                    &input,
-                    result_lease,
-                    &replay,
-                )
-                .await?;
-                transaction.commit().await?;
-                return Ok(FinishSynchronousImageResult::Replay(replay));
-            }
+            transaction.commit().await?;
+            return Ok(FinishSynchronousImageResult::Replay(replay));
         }
         let request_owner =
             sqlx::query("SELECT reservation_id FROM request_records WHERE id = $1 AND key_id = $2")
@@ -608,23 +583,24 @@ impl Database {
             settle_token_usage_in_transaction(&mut transaction, input.reservation, &usage, now)
                 .await?
         };
+        let record = FinishRequest {
+            first_output_ms: None,
+            generation_duration_ms: None,
+            request_id: input.request_id,
+            status_code: input.status_code,
+            duration_ms: input.duration_ms,
+            input_tokens: input.input_tokens,
+            cached_input_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: input.output_tokens,
+            service_tier: None,
+            cost_micros,
+            error_code: input.error_code.map(str::to_owned),
+            response_object: input.response_object.to_owned(),
+        };
         let finished = super::super::requests::record_request_finished_with_stats_in_transaction(
             &mut transaction,
-            &FinishRequest {
-                first_output_ms: None,
-                generation_duration_ms: None,
-                request_id: input.request_id,
-                status_code: input.status_code,
-                duration_ms: input.duration_ms,
-                input_tokens: input.input_tokens,
-                cached_input_tokens: 0,
-                cache_write_tokens: 0,
-                output_tokens: input.output_tokens,
-                service_tier: None,
-                cost_micros,
-                error_code: input.error_code.map(str::to_owned),
-                response_object: input.response_object.to_owned(),
-            },
+            &record,
             now,
             (!deferred).then_some(input.reservation.enforcement_mode.enforces_prepaid_limits()),
         )
@@ -642,8 +618,7 @@ impl Database {
             ))?;
             if existing.try_get::<i64, _>("status_code")? != input.status_code
                 || existing.try_get::<i64, _>("cost_micros")? != cost_micros
-                || existing.try_get::<Option<String>, _>("error_code")?
-                    != input.error_code.map(str::to_owned)
+                || existing.try_get::<Option<String>, _>("error_code")? != record.error_code
                 || existing
                     .try_get::<Option<String>, _>("response_object")?
                     .as_deref()
@@ -655,38 +630,15 @@ impl Database {
             }
         }
         if let Some(idempotency_key) = input.idempotency_key {
-            let terminal = if let Some(error_code) = input.error_code {
-                sqlx::query(
-                    "UPDATE synchronous_image_idempotency SET status = 'failed', response_status = $1, response_object = NULL, error_code = $2, completed_at = $3 WHERE key_id = $4 AND idempotency_key = $5 AND request_id = $6 AND reservation_id = $7 AND status = 'pending'",
-                )
-                .bind(input.status_code)
-                .bind(error_code)
-                .bind(now)
-                .bind(&key_id)
-                .bind(idempotency_key)
-                .bind(&request_id)
-                .bind(&reservation_id)
-                .execute(&mut *transaction)
-                .await?
-            } else {
-                sqlx::query(
-                    "UPDATE synchronous_image_idempotency SET status = 'completed', response_status = $1, response_object = $2, error_code = NULL, completed_at = $3 WHERE key_id = $4 AND idempotency_key = $5 AND request_id = $6 AND reservation_id = $7 AND status = 'pending'",
-                )
-                .bind(input.status_code)
-                .bind(input.response_object)
-                .bind(now)
-                .bind(&key_id)
-                .bind(idempotency_key)
-                .bind(&request_id)
-                .bind(&reservation_id)
-                .execute(&mut *transaction)
-                .await?
-            };
-            if terminal.rows_affected() != 1 {
-                return Err(AppError::Conflict(
-                    "synchronous image idempotency owner changed before terminal commit".into(),
-                ));
-            }
+            publish_image_terminal(
+                &mut transaction,
+                &key_id,
+                idempotency_key,
+                &reservation_id,
+                &ImageTerminal::from(record),
+                now,
+            )
+            .await?;
         }
         if input.error_code.is_some() {
             super::cleanup_archive_staging_purpose_in_transaction(
@@ -972,32 +924,102 @@ fn synchronous_provider_assets(
     )
 }
 
+struct ImageTerminal {
+    request_id: Uuid,
+    response_status: i64,
+    response_object: Option<String>,
+    error_code: Option<String>,
+}
+
+impl From<FinishRequest> for ImageTerminal {
+    fn from(record: FinishRequest) -> Self {
+        Self {
+            request_id: record.request_id,
+            response_status: record.status_code,
+            response_object: Some(record.response_object),
+            error_code: record.error_code,
+        }
+    }
+}
+
+impl ImageTerminal {
+    fn into_claim(self) -> Result<SynchronousImageIdempotencyClaim, AppError> {
+        match self.error_code {
+            Some(error_code) => Ok(SynchronousImageIdempotencyClaim::Failed {
+                request_id: self.request_id,
+                response_status: self.response_status,
+                error_code,
+            }),
+            None => Ok(SynchronousImageIdempotencyClaim::Completed {
+                request_id: self.request_id,
+                response_status: self.response_status,
+                response_object: self
+                    .response_object
+                    .ok_or(AppError::internal("synchronous_image_response_missing"))?,
+            }),
+        }
+    }
+}
+
+async fn publish_image_terminal(
+    tx: &mut Transaction<'_, Any>,
+    key_id: &str,
+    idempotency_key: &str,
+    reservation_id: &str,
+    record: &ImageTerminal,
+    now: i64,
+) -> Result<(), AppError> {
+    let (status, response_object) = if record.error_code.is_some() {
+        ("failed", None)
+    } else {
+        ("completed", record.response_object.as_deref())
+    };
+    let updated = sqlx::query(
+        "UPDATE synchronous_image_idempotency
+         SET status = $1, response_status = $2, response_object = $3, error_code = $4, completed_at = $5
+         WHERE key_id = $6 AND idempotency_key = $7 AND request_id = $8
+           AND reservation_id = $9 AND status = 'pending'",
+    )
+    .bind(status)
+    .bind(record.response_status)
+    .bind(response_object)
+    .bind(record.error_code.as_deref())
+    .bind(now)
+    .bind(key_id)
+    .bind(idempotency_key)
+    .bind(record.request_id.to_string())
+    .bind(reservation_id)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(AppError::Conflict(
+            "synchronous image idempotency owner changed before terminal commit".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn synchronous_image_claim_from_row(
-    row: AnyRow,
+    row: &AnyRow,
 ) -> Result<SynchronousImageIdempotencyClaim, AppError> {
     let request_id = parse_uuid(row.try_get("request_id")?)?;
-    if row.try_get::<String, _>("status")? == "pending"
-        && row.try_get::<Option<String>, _>("error_code")?.as_deref()
-            == Some("image_submission_uncertain")
-    {
-        return Ok(SynchronousImageIdempotencyClaim::Uncertain { request_id });
-    }
     match row.try_get::<String, _>("status")?.as_str() {
+        "pending"
+            if row.try_get::<Option<String>, _>("error_code")?.as_deref()
+                == Some("image_submission_uncertain") =>
+        {
+            Ok(SynchronousImageIdempotencyClaim::Uncertain { request_id })
+        }
         "pending" => Ok(SynchronousImageIdempotencyClaim::Pending { request_id }),
         "completed" => Ok(SynchronousImageIdempotencyClaim::Completed {
             request_id,
-            response_status: row.try_get::<Option<i64>, _>("response_status")?.ok_or(
-                AppError::internal("synchronous_synchronous_image_claim_from_row_1"),
-            )?,
-            response_object: row.try_get::<Option<String>, _>("response_object")?.ok_or(
-                AppError::internal("synchronous_synchronous_image_claim_from_row_2"),
-            )?,
+            response_status: row.try_get::<i64, _>("response_status")?,
+            response_object: row.try_get("response_object")?,
         }),
         "failed" => Ok(SynchronousImageIdempotencyClaim::Failed {
             request_id,
-            error_code: row
-                .try_get::<Option<String>, _>("error_code")?
-                .unwrap_or_else(|| "image_generation_failed".to_owned()),
+            response_status: row.try_get::<i64, _>("response_status")?,
+            error_code: row.try_get("error_code")?,
         }),
         _ => Err(AppError::internal(
             "synchronous_synchronous_image_claim_from_row_3",
@@ -1072,9 +1094,6 @@ async fn recover_expired_synchronous_image_owner(
             request_id,
         }));
     }
-    let status_code: Option<i64> = row.try_get("status_code")?;
-    let error_code: Option<String> = row.try_get("error_code")?;
-    let response_object: Option<String> = row.try_get("response_object")?;
     let reservation_status: String = row.try_get("reservation_status")?;
     let reservation = UsageReservation {
         id: parse_uuid(row.try_get("reservation_id")?)?,
@@ -1094,128 +1113,40 @@ async fn recover_expired_synchronous_image_owner(
         reserved_tokens: row.try_get("reserved_tokens")?,
     };
 
-    if completed_at.is_some() {
-        let retryable_expiry = matches!(
+    if reservation_status == "reserved" {
+        settle_token_usage_in_transaction(tx, &reservation, &TokenUsage::default(), now).await?;
+    }
+    let terminal = if completed_at.is_some() {
+        let error_code: Option<String> = row.try_get("error_code")?;
+        if matches!(
             error_code.as_deref(),
             Some("request_expired" | "idempotency_claim_expired")
-        );
-        if reservation_status == "reserved" {
-            settle_token_usage_in_transaction(tx, &reservation, &TokenUsage::default(), now)
-                .await?;
-        }
-        if retryable_expiry {
+        ) {
             // The generic orphan reaper and the owner-specific takeover path
             // may race. Both terminal records mean that no upstream result was
             // committed, so preserve the old failure audit row but allow the
             // same request hash to take ownership and execute again.
             return Ok(None);
         }
-        let is_success = status_code.is_some_and(|status| (200..400).contains(&status))
-            && error_code.is_none()
-            && response_object.is_some();
-        if is_success {
-            let response_status = status_code.ok_or(AppError::internal(
-                "synchronous_recover_expired_synchronous_image_owner_2",
-            ))?;
-            let response_object = response_object.ok_or(AppError::internal(
-                "synchronous_recover_expired_synchronous_image_owner_3",
-            ))?;
-            let updated = sqlx::query(
-                "UPDATE synchronous_image_idempotency SET status = 'completed', response_status = $1, response_object = $2, error_code = NULL, completed_at = $3 WHERE key_id = $4 AND idempotency_key = $5 AND request_id = $6 AND status = 'pending'",
-            )
-            .bind(response_status)
-            .bind(&response_object)
-            .bind(now)
-            .bind(key_id.to_string())
-            .bind(idempotency_key)
-            .bind(request_id.to_string())
-            .execute(&mut **tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                return Err(AppError::Conflict(
-                    "expired synchronous image owner changed during recovery".into(),
-                ));
-            }
-            return Ok(Some(SynchronousImageIdempotencyClaim::Completed {
-                request_id,
-                response_status,
-                response_object,
-            }));
-        }
-        let error_code = error_code.unwrap_or_else(|| "idempotency_claim_expired".to_owned());
-        let updated = sqlx::query(
-            "UPDATE synchronous_image_idempotency SET status = 'failed', response_status = $1, response_object = NULL, error_code = $2, completed_at = $3 WHERE key_id = $4 AND idempotency_key = $5 AND request_id = $6 AND status = 'pending'",
-        )
-        .bind(status_code.unwrap_or(502))
-        .bind(&error_code)
-        .bind(now)
-        .bind(key_id.to_string())
-        .bind(idempotency_key)
-        .bind(request_id.to_string())
-        .execute(&mut **tx)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(AppError::Conflict(
-                "expired synchronous image owner changed during recovery".into(),
+        let response_status = row.try_get::<i64, _>("status_code")?;
+        if !(200..400).contains(&response_status) && error_code.is_none() {
+            return Err(AppError::internal(
+                "synchronous_image_rejection_code_missing",
             ));
         }
-        return Ok(Some(SynchronousImageIdempotencyClaim::Failed {
+        ImageTerminal {
             request_id,
+            response_status,
+            response_object: row.try_get("response_object")?,
             error_code,
-        }));
-    }
-
-    if reservation_status == "settled" {
-        let error_code = "idempotency_claim_expired";
-        let cost_micros = row.try_get::<Option<i64>, _>("actual_micros")?.unwrap_or(0);
-        record_request_finished_in_transaction(
-            tx,
-            &FinishRequest {
-                first_output_ms: None,
-                generation_duration_ms: None,
-                request_id,
-                status_code: 502,
-                duration_ms: now.saturating_sub(created_at),
-                input_tokens: 0,
-                cached_input_tokens: 0,
-                cache_write_tokens: 0,
-                output_tokens: 0,
-                service_tier: None,
-                cost_micros,
-                error_code: Some(error_code.to_owned()),
-                response_object: format!("gap://{request_id}/response"),
-            },
-            now,
-            reservation.enforcement_mode.enforces_prepaid_limits(),
-        )
-        .await?;
-        let updated = sqlx::query(
-            "UPDATE synchronous_image_idempotency SET status = 'failed', response_status = 502, response_object = NULL, error_code = $1, completed_at = $2 WHERE key_id = $3 AND idempotency_key = $4 AND request_id = $5 AND status = 'pending'",
-        )
-        .bind(error_code)
-        .bind(now)
-        .bind(key_id.to_string())
-        .bind(idempotency_key)
-        .bind(request_id.to_string())
-        .execute(&mut **tx)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(AppError::Conflict(
-                "expired synchronous image owner changed during recovery".into(),
-            ));
         }
-        return Ok(Some(SynchronousImageIdempotencyClaim::Failed {
-            request_id,
-            error_code: error_code.to_owned(),
-        }));
-    }
-    if reservation_status != "reserved" {
-        return Err(AppError::internal("synchronous_site_1"));
-    }
-    settle_token_usage_in_transaction(tx, &reservation, &TokenUsage::default(), now).await?;
-    record_request_finished_in_transaction(
-        tx,
-        &FinishRequest {
+    } else {
+        let cost_micros = match reservation_status.as_str() {
+            "settled" => row.try_get::<Option<i64>, _>("actual_micros")?.unwrap_or(0),
+            "reserved" => 0,
+            _ => return Err(AppError::internal("synchronous_site_1")),
+        };
+        let record = FinishRequest {
             first_output_ms: None,
             generation_duration_ms: None,
             request_id,
@@ -1226,15 +1157,32 @@ async fn recover_expired_synchronous_image_owner(
             cache_write_tokens: 0,
             output_tokens: 0,
             service_tier: None,
-            cost_micros: 0,
+            cost_micros,
             error_code: Some("idempotency_claim_expired".to_owned()),
             response_object: format!("gap://{request_id}/response"),
-        },
+        };
+        record_request_finished_in_transaction(
+            tx,
+            &record,
+            now,
+            reservation.enforcement_mode.enforces_prepaid_limits(),
+        )
+        .await?;
+        if reservation_status == "reserved" {
+            return Ok(None);
+        }
+        ImageTerminal::from(record)
+    };
+    publish_image_terminal(
+        tx,
+        &key_id.to_string(),
+        idempotency_key,
+        &reservation.id.to_string(),
+        &terminal,
         now,
-        reservation.enforcement_mode.enforces_prepaid_limits(),
     )
     .await?;
-    Ok(None)
+    terminal.into_claim().map(Some)
 }
 
 async fn insert_synchronous_generation_assets_in_transaction(
@@ -1295,7 +1243,8 @@ async fn recover_non_idempotent_synchronous_image_terminal(
     .ok_or(AppError::NotFound)?;
     let stored_error: Option<String> = row.try_get("error_code")?;
     let stored_response: Option<String> = row.try_get("response_object")?;
-    let exact = row.try_get::<i64, _>("status_code")? == input.status_code
+    let response_status: i64 = row.try_get("status_code")?;
+    let exact = response_status == input.status_code
         && row.try_get::<i64, _>("input_tokens")? == input.input_tokens
         && row.try_get::<i64, _>("output_tokens")? == input.output_tokens
         && stored_error.as_deref() == input.error_code
@@ -1313,20 +1262,13 @@ async fn recover_non_idempotent_synchronous_image_terminal(
             "non-idempotent synchronous image terminal replay does not match".into(),
         ));
     }
-    if let Some(error_code) = stored_error {
-        Ok(SynchronousImageIdempotencyClaim::Failed {
-            request_id: input.request_id,
-            error_code,
-        })
-    } else {
-        Ok(SynchronousImageIdempotencyClaim::Completed {
-            request_id: input.request_id,
-            response_status: input.status_code,
-            response_object: stored_response.ok_or(AppError::internal(
-                "synchronous_recover_non_idempotent_synchronous_image_terminal_2",
-            ))?,
-        })
+    ImageTerminal {
+        request_id: input.request_id,
+        response_status,
+        response_object: stored_response,
+        error_code: stored_error,
     }
+    .into_claim()
 }
 
 async fn synchronous_image_assets_match(

@@ -1,6 +1,7 @@
 use futures_util::TryStreamExt;
 
 use super::super::*;
+use crate::api::proxy::upstream_error::relay_http_error;
 use crate::api::proxy::upstream_response::UpstreamResponse;
 
 pub(in crate::api) use super::super::media_body::MediaBodyReadError as ImageResponseReadError;
@@ -29,38 +30,15 @@ pub(in crate::api) fn scoped_upstream_image_idempotency(
     format!("mtc-img-{}", hasher.finalize().to_hex())
 }
 
-fn replayed_image_failure(request_id: Uuid, error_code: &str) -> Response {
-    let body = crate::error::explained_failure_body(
-        "配置的上游不可用",
-        "configured upstream is unavailable",
-        error_code,
-        crate::error::ErrorFacts::new(),
-    );
-    Response::builder()
-        .status(StatusCode::BAD_GATEWAY)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, body.len())
-        .header(REQUEST_ID_HEADER, request_id.to_string())
-        .body(Body::from(body))
-        .expect("static image failure response headers are valid")
+fn image_response(request_id: Uuid, response: impl IntoResponse) -> Response {
+    ([(REQUEST_ID_HEADER, request_id.to_string())], response).into_response()
 }
 
-fn unretained_image_replay(request_id: Uuid) -> Response {
-    let body = serde_json::to_vec(&json!({
-        "error": {
-            "code": "image_result_not_retained",
-            "message": "The original image result is no longer retained and cannot be replayed. The upstream request was not resubmitted.",
-            "retryable": false
-        }
-    }))
-    .expect("static image replay response is JSON");
-    Response::builder()
-        .status(StatusCode::CONFLICT)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, body.len())
-        .header(REQUEST_ID_HEADER, request_id.to_string())
-        .body(Body::from(body))
-        .expect("static image replay response headers are valid")
+fn image_status(status: i64) -> Result<StatusCode, AppError> {
+    u16::try_from(status)
+        .ok()
+        .and_then(|status| StatusCode::from_u16(status).ok())
+        .ok_or(AppError::internal("invalid_image_response_status"))
 }
 
 pub(super) fn image_metadata_locator(metadata: Value) -> Result<String, AppError> {
@@ -75,112 +53,72 @@ pub(super) async fn image_idempotency_replay_response(
     state: &AppState,
     replay: SynchronousImageIdempotencyClaim,
 ) -> Result<Response, AppError> {
-    let mut response = image_idempotency_replay_response_inner(state, replay).await?;
-    if let Some(request_id) = response
-        .headers()
-        .get(REQUEST_ID_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| Uuid::parse_str(value).ok())
-    {
-        response
-            .extensions_mut()
-            .insert(super::super::proxy_diagnostics::ReplayRequestIdentity(
-                request_id,
-            ));
-    }
-    Ok(response)
-}
-
-async fn image_idempotency_replay_response_inner(
-    state: &AppState,
-    replay: SynchronousImageIdempotencyClaim,
-) -> Result<Response, AppError> {
-    match replay {
+    let (request_id, mut response) = match replay {
         SynchronousImageIdempotencyClaim::Completed {
             request_id,
             response_status,
             response_object,
         } => {
-            if response_object.starts_with("metadata-only-json:")
+            let response = if response_object.starts_with("metadata-only-json:")
                 || response_object.starts_with("provider-reference-json:")
             {
-                return Ok(unretained_image_replay(request_id));
-            }
-            let response = state
-                .archive
-                .get_bounded(&response_object, MAX_IMAGE_RESPONSE)
-                .await?;
-            let status = u16::try_from(response_status)
-                .ok()
-                .and_then(|status| StatusCode::from_u16(status).ok())
-                .ok_or(AppError::internal(
-                    "synchronous_image_image_idempotency_replay_response_1",
-                ))?;
-            Response::builder()
-                .status(status)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::CONTENT_LENGTH, response.len())
-                .header(REQUEST_ID_HEADER, request_id.to_string())
-                .body(Body::from(response))
-                .map_err(|_| {
-                    AppError::internal("synchronous_image_image_idempotency_replay_response_1")
-                })
+                (StatusCode::CONFLICT, Json(json!({"error": {
+                    "code": "image_result_not_retained",
+                    "message": "Image generation completed. Only the original request metadata is retained.",
+                    "retryable": false
+                }}))).into_response()
+            } else {
+                let body = state
+                    .archive
+                    .get_bounded(&response_object, MAX_IMAGE_RESPONSE)
+                    .await?;
+                (
+                    image_status(response_status)?,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+                    .into_response()
+            };
+            (request_id, image_response(request_id, response))
         }
         SynchronousImageIdempotencyClaim::Failed {
             request_id,
+            response_status,
             error_code,
-        } => Ok(replayed_image_failure(request_id, &error_code)),
-        SynchronousImageIdempotencyClaim::Pending { request_id } => Err(AppError::Conflict(
-            format!("image request {request_id} with this Idempotency-Key is still in progress"),
-        )),
-        SynchronousImageIdempotencyClaim::Uncertain { request_id } => {
-            Ok(uncertain_image_response(request_id, None))
+        } => (
+            request_id,
+            image_response(
+                request_id,
+                (
+                    image_status(response_status)?,
+                    Json(json!({"error":{"code":error_code}})),
+                ),
+            ),
+        ),
+        SynchronousImageIdempotencyClaim::Pending { request_id } => {
+            return Err(AppError::Conflict(format!(
+                "image request {request_id} with this Idempotency-Key is still in progress"
+            )));
         }
-        SynchronousImageIdempotencyClaim::Claimed => Err(AppError::internal(
-            "synchronous_image_image_idempotency_replay_response_2",
-        )),
-    }
+        SynchronousImageIdempotencyClaim::Uncertain { request_id } => {
+            (request_id, uncertain_image_response(request_id, None))
+        }
+        SynchronousImageIdempotencyClaim::Claimed => {
+            return Err(AppError::internal("image_replay_requires_existing_request"));
+        }
+    };
+    response
+        .extensions_mut()
+        .insert(super::super::proxy_diagnostics::ReplayRequestIdentity(
+            request_id,
+        ));
+    Ok(response)
 }
 
 pub(super) enum ImageResponseFormat {
     OpenAi,
     ResponsesTool,
     Projected(crate::plugin::image_wire::ImageFields),
-}
-
-pub(super) enum SynchronousImageUpstreamRequest {
-    Reqwest(reqwest::RequestBuilder),
-    Codex(reqwest::RequestBuilder),
-}
-
-enum ImageUpstreamTransport {
-    Reqwest,
-    Codex,
-}
-
-impl ImageUpstreamTransport {
-    fn is_connect(&self, error: &reqwest::Error) -> bool {
-        match self {
-            Self::Reqwest => error.is_connect(),
-            Self::Codex => crate::simple_http::classify_transport(error).pre_delivery(),
-        }
-    }
-
-    fn rejection_response(self, response: reqwest::Response) -> UpstreamResponse {
-        match self {
-            Self::Reqwest => UpstreamResponse::Reqwest(response),
-            Self::Codex => UpstreamResponse::Codex(response),
-        }
-    }
-}
-
-impl SynchronousImageUpstreamRequest {
-    fn into_parts(self) -> (reqwest::RequestBuilder, ImageUpstreamTransport) {
-        match self {
-            Self::Reqwest(request) => (request, ImageUpstreamTransport::Reqwest),
-            Self::Codex(request) => (request, ImageUpstreamTransport::Codex),
-        }
-    }
 }
 
 pub(super) struct SyncImageRequest<'a> {
@@ -202,37 +140,32 @@ impl SyncImageRequest<'_> {
 }
 
 fn uncertain_image_response(request_id: Uuid, reconciliation_available: Option<bool>) -> Response {
-    let body = serde_json::to_vec(&json!({"error": {
-        "code": "image_submission_uncertain",
-        "message": if reconciliation_available == Some(true) {
-            "Image submission may have executed; automatic retry is disabled. The request is recorded for reconciliation."
-        } else {
-            "Image submission may have executed; automatic retry is disabled. Check request status and reconcile once the request is listed."
-        },
-        "retryable": false,
-        "reconciliation_available": reconciliation_available
-    }})).expect("static uncertainty response");
-    Response::builder()
-        .status(StatusCode::CONFLICT)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(REQUEST_ID_HEADER, request_id.to_string())
-        .body(Body::from(body))
-        .expect("static uncertainty headers")
-}
-
-fn image_submission_state_unavailable(request_id: Uuid) -> Response {
-    let body = serde_json::to_vec(&json!({"error": {
-        "code": "image_submission_state_unavailable",
-        "message": "Submission state could not be confirmed or published. Do not resubmit. No refund or resubmission was initiated by this recovery attempt. Check this request after storage recovers; reconciliation availability is not confirmed.",
-        "retryable": false,
-        "reconciliation_available": false
-    }})).expect("static submission-state response");
-    Response::builder()
-        .status(StatusCode::CONFLICT)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(REQUEST_ID_HEADER, request_id.to_string())
-        .body(Body::from(body))
-        .expect("static submission-state headers")
+    let (code, message) = match reconciliation_available {
+        Some(true) => (
+            "image_submission_uncertain",
+            "Image submission is pending reconciliation.",
+        ),
+        Some(false) => (
+            "image_submission_state_unavailable",
+            "Image submission status is unknown. Check this request after storage recovers.",
+        ),
+        None => (
+            "image_submission_uncertain",
+            "Image submission status is unknown. Check the original request for updates.",
+        ),
+    };
+    image_response(
+        request_id,
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"error": {
+                "code": code,
+                "message": message,
+                "retryable": false,
+                "reconciliation_available": reconciliation_available
+            }})),
+        ),
+    )
 }
 
 pub(super) async fn recover_image_arm(
@@ -248,7 +181,10 @@ pub(super) async fn recover_image_arm(
         )
         .await
     {
-        Ok(false) => return settle_rejected_image(context, "image_submission_failed", Ok).await,
+        Ok(false) => {
+            return settle_image_error(context, AppError::upstream("image_submission_failed"))
+                .await;
+        }
         Ok(true) => {}
         Err(error @ (AppError::NotFound | AppError::Conflict(_))) => return Err(error),
         Err(error) => {
@@ -272,7 +208,7 @@ async fn image_claim_lost(context: &SyncImageRequest<'_>) -> Result<Response, Ap
     {
         return image_idempotency_replay_response(context.state, replay).await;
     }
-    Ok(image_submission_state_unavailable(context.request_id))
+    Ok(uncertain_image_response(context.request_id, Some(false)))
 }
 
 async fn quarantine_image_request(
@@ -298,21 +234,21 @@ async fn quarantine_image_request(
         if matches!(error, AppError::Conflict(_) | AppError::NotFound) {
             return image_claim_lost(context).await;
         }
-        return Ok(image_submission_state_unavailable(context.request_id));
+        return Ok(uncertain_image_response(context.request_id, Some(false)));
     }
-    let terminal = uncertain_image_response(context.request_id, Some(true));
     Ok(match upstream {
-        Some(response) => {
-            crate::api::proxy::upstream_error::relay_http_error(response, terminal, false)
-        }
-        None => terminal,
+        Some(response) => image_response(
+            context.request_id,
+            relay_http_error(response, Response::new(Body::empty()), false),
+        ),
+        None => uncertain_image_response(context.request_id, Some(true)),
     })
 }
 
 pub(super) async fn execute_synchronous_image_request(
     context: &SyncImageRequest<'_>,
     route: &crate::provider::ResolvedUpstream,
-    request: SynchronousImageUpstreamRequest,
+    request: reqwest::RequestBuilder,
     response_format: ImageResponseFormat,
 ) -> Result<Response, AppError> {
     let state = context.state;
@@ -331,7 +267,7 @@ pub(super) async fn execute_synchronous_image_request(
         Ok(attempt) => attempt,
         Err(error) => {
             // No request has been sent: ordinary terminal cleanup is safe.
-            return settle_rejected_image(context, "upstream_unavailable", |_| Err(error)).await;
+            return settle_image_error(context, error).await;
         }
     };
     // Archival/admission may have waited since preparation. Recheck expiry
@@ -339,7 +275,8 @@ pub(super) async fn execute_synchronous_image_request(
     // Preparation already attached the credential. Revalidate its lifetime,
     // without appending a second Authorization (or custom API-key) header.
     if route.credential.validate(unix_millis()).is_err() {
-        return settle_rejected_image(context, "upstream_credential_invalid", Ok).await;
+        return settle_image_error(context, AppError::upstream("upstream_credential_invalid"))
+            .await;
     }
     // Pending is not proof of dispatch. After an error/cancelled wait, resolve
     // this state through the serialized authoritative DB query before deciding
@@ -358,7 +295,6 @@ pub(super) async fn execute_synchronous_image_request(
             "image send authorization not acknowledged");
         return recover_image_arm(context).await;
     }
-    let (request, transport) = request.into_parts();
     let sent = crate::api::proxy::dispatch::HttpAttempt::new(
         state,
         route,
@@ -372,7 +308,7 @@ pub(super) async fn execute_synchronous_image_request(
     let upstream = match sent.result {
         Ok(response) => response.raw,
         Err(error) => {
-            let is_connect = transport.is_connect(&error);
+            let is_connect = crate::simple_http::classify_transport(&error).pre_delivery();
             tracing::warn!(
                 request_id = %request_id,
                 is_timeout = error.is_timeout(),
@@ -396,13 +332,9 @@ pub(super) async fn execute_synchronous_image_request(
     if !upstream_status.is_success() {
         // This route retains metadata only. The quota classifier returns its
         // prefetched bytes ahead of the unread supplier stream.
-        let (response, _, terminal) = crate::api::proxy::inspect_http_rejection(
-            transport.rejection_response(upstream),
-            state,
-            route,
-            request_id,
-        )
-        .await;
+        let (response, _, terminal) =
+            crate::api::proxy::inspect_http_rejection(upstream.into(), state, route, request_id)
+                .await;
         attempt.complete(terminal);
         // Only an explicit rejection proves non-execution. A quota decision
         // changes route health, not whether this image can be generated again.
@@ -411,12 +343,8 @@ pub(super) async fn execute_synchronous_image_request(
             return quarantine_image_request(context, Some(response)).await;
         }
         let error_code = format!("upstream_http_{}", upstream_status.as_u16());
-        return settle_rejected_image(context, &error_code, |terminal| {
-            Ok(crate::api::proxy::upstream_error::relay_http_error(
-                response, terminal, true,
-            ))
-        })
-        .await;
+        let response = relay_http_error(response, Response::new(Body::empty()), true);
+        return settle_rejected_image(context, &error_code, response).await;
     }
     let response_bytes = match read_synchronous_image_response_bounded(upstream).await {
         Ok(bytes) => bytes,
@@ -553,8 +481,13 @@ async fn commit_synchronous_image_terminal(
         }
         SynchronousImageIdempotencyClaim::Failed {
             request_id,
+            response_status,
             error_code: stored,
-        } => *request_id == context.request_id && Some(stored.as_str()) == error_code,
+        } => {
+            *request_id == context.request_id
+                && *response_status == status_code
+                && Some(stored.as_str()) == error_code
+        }
         _ => false,
     };
     Ok((!own_terminal).then_some(replay))
@@ -615,22 +548,29 @@ where
     settle().await
 }
 
+async fn settle_image_error(
+    context: &SyncImageRequest<'_>,
+    error: AppError,
+) -> Result<Response, AppError> {
+    settle_rejected_image(context, error.diagnostic_category(), error.into_response()).await
+}
+
 async fn settle_rejected_image(
     context: &SyncImageRequest<'_>,
     error_code: &str,
-    deliver: impl FnOnce(Response) -> Result<Response, AppError>,
+    response: Response,
 ) -> Result<Response, AppError> {
     let request_id = context.request_id;
     let response_object = format!("gap://{request_id}/response");
     match commit_synchronous_image_terminal(
         context,
-        StatusCode::BAD_GATEWAY,
+        response.status(),
         Some(error_code),
         &response_object,
     )
     .await?
     {
-        None => deliver(replayed_image_failure(request_id, error_code)),
+        None => Ok(image_response(request_id, response)),
         Some(winner) => image_idempotency_replay_response(context.state, winner).await,
     }
 }
@@ -906,6 +846,7 @@ mod tests {
                 Ok(FinishSynchronousImageResult::Replay(
                     SynchronousImageIdempotencyClaim::Failed {
                         request_id: winner,
+                        response_status: 502,
                         error_code: "winner_rejected".into(),
                     },
                 )),

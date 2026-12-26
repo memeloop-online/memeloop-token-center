@@ -848,12 +848,13 @@ async fn explicit_image_auth_rejection_settles_zero_and_never_replays() {
             "invalid JSON"
         );
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-        let row = sqlx::query("SELECT r.status, r.actual_micros, q.cost_micros, q.submission_uncertain_at, i.status AS idempotency_status FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id JOIN synchronous_image_idempotency i ON i.request_id = q.id WHERE q.key_id = $1")
+        let row = sqlx::query("SELECT r.status, r.actual_micros, q.cost_micros, q.status_code, q.submission_uncertain_at, i.status AS idempotency_status FROM usage_reservations r JOIN request_records q ON q.reservation_id = r.id JOIN synchronous_image_idempotency i ON i.request_id = q.id WHERE q.key_id = $1")
             .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
         assert_eq!(row.get::<String, _>("status"), "settled");
         assert_eq!(row.get::<i64, _>("actual_micros"), 0);
         assert_eq!(row.get::<i64, _>("cost_micros"), 0);
         assert_eq!(row.get::<String, _>("idempotency_status"), "failed");
+        assert_eq!(row.get::<i64, _>("status_code"), i64::from(status));
         assert!(
             row.get::<Option<i64>, _>("submission_uncertain_at")
                 .is_none()
@@ -866,7 +867,7 @@ async fn explicit_image_auth_rejection_settles_zero_and_never_replays() {
             "definite-auth-rejection",
         )
         .await;
-        assert_eq!(replay.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(replay.status().as_u16(), status);
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     }
 }
@@ -986,7 +987,7 @@ async fn verify_image_rejection_winner(status: StatusCode) {
                     // while this attempt's upstream POST is in flight.
                     let rows = sqlx::query(
                         "UPDATE synchronous_image_idempotency
-                         SET request_id = $1, status = 'failed', error_code = 'winner_rejected'
+                         SET request_id = $1, status = 'failed', response_status = 422, error_code = 'winner_rejected'
                          WHERE key_id = $2 AND idempotency_key = 'concurrent-image-failure'
                            AND status = 'pending'",
                     )
@@ -1013,7 +1014,7 @@ async fn verify_image_rejection_winner(status: StatusCode) {
         "concurrent-image-failure",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!response.headers().contains_key(header::RETRY_AFTER));
     assert_eq!(
         response.headers()[REQUEST_ID_HEADER].to_str().unwrap(),
@@ -1030,7 +1031,7 @@ async fn verify_image_rejection_winner(status: StatusCode) {
         "concurrent-image-failure",
     )
     .await;
-    assert_eq!(replay.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         replay.headers()[REQUEST_ID_HEADER].to_str().unwrap(),
         winner_id.to_string()
@@ -1571,14 +1572,10 @@ async fn non_connect_image_send_timeout_keeps_health_unchanged_and_reservation_u
             unix_millis(),
         )
         .unwrap();
-    let response = execute_synchronous_image_request(
-        &context,
-        &route,
-        SynchronousImageUpstreamRequest::Reqwest(request),
-        ImageResponseFormat::OpenAi,
-    )
-    .await
-    .unwrap();
+    let response =
+        execute_synchronous_image_request(&context, &route, request, ImageResponseFormat::OpenAi)
+            .await
+            .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
     assert_no_account_health_write(&fixture).await;

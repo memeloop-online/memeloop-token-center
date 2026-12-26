@@ -179,6 +179,61 @@ async fn durable_unknown_receipt_releases_decode_memory_without_discarding_evide
 }
 
 #[tokio::test]
+async fn upstream_429_preserves_response_bytes_and_releases_lifecycle_without_settlement() {
+    let upstream = MockServer::start().await;
+    let original = br#"{
+        "error": { "message": "Rate limit exceeded. Please retry in 3 seconds." },
+        "retry_after_ms":  3000
+    }"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429).set_body_raw(original.as_slice(), "application/json"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture = resilient_route_fixture("pending-upstream-429", &[(upstream.uri(), 0)]).await;
+    let state = &fixture.state;
+    let writer = state.pending_terminals.hold_writer_for_test().await;
+    let operational = state.pending_terminals.hold_operational_for_test().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let response = send_resilient_chat(&fixture, None, false).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), original.as_slice());
+    })
+    .await
+    .expect("the complete upstream rejection must precede both writer ACKs");
+
+    assert_eq!(state.proxy_lifecycles.active(), 1);
+    drop(operational);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        state.proxy_lifecycles.wait_for_idle(),
+    )
+    .await
+    .expect("unknown usage must release the lifecycle while settlement is blocked");
+    let requests = state.db.list_requests(fixture.key_id, 10).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let record = &requests[0];
+    assert_eq!(record.status_code, Some(429));
+    assert_eq!(record.error_code.as_deref(), Some("http_429"));
+    let terminal = record.operational_terminal.as_ref().unwrap();
+    assert_eq!(
+        terminal.financial_state,
+        crate::model::RequestFinancialState::Unknown
+    );
+    assert!(record.completed_at.is_none());
+    assert!(record.usage.tokens.is_none());
+    assert!(record.billing.cost.is_none());
+    drop(writer);
+    upstream.verify().await;
+}
+
+#[tokio::test]
 async fn second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack() {
     let mut fixture = codex_route_fixture("pending-second-candidate-claim-failure").await;
     let standby_model = "gpt-codex-standby";

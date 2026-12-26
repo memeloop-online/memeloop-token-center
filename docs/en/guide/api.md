@@ -31,7 +31,7 @@ Without `input`, `POST /v1/images/generations` returns synchronous JSON. Omit `s
 
 A synchronous image request relays the upstream HTTP rejection status and original body, which may be non-JSON. For the same key and request:
 
-- Definitive rejection (4xx except 408, 425 and 429): the original response may pass through `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. Replaying a recorded rejection returns a local 502 with the original `X-MTC-Request-Id` and recorded error code, without the original body, another upstream call or another charge.
+- Definitive rejection (4xx except 408, 425 and 429): the original response may pass through `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. The request record and same-key replay preserve the upstream status. Replay returns the original `X-MTC-Request-Id` and recorded error code (e.g. `upstream_http_400` for 400). The gateway does not retain the upstream body, resubmit the request or charge again.
 - Uncertain execution (including upstream 408, 425, 429 and 5xx): the original response omits those retry headers. Replay while unresolved returns 409 `image_submission_uncertain`. Check the original request ID instead of resubmitting automatically.
 - An active request returns 409. A completed request with no retained image body returns 409 `image_result_not_retained` without regenerating the image.
 

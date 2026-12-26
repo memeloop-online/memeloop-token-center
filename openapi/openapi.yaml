@@ -8030,9 +8030,10 @@ paths:
         non-JSON body. The body is not retained. For the same key and effective request:
 
         - Definitive rejection (4xx except 408, 425 and 429): the initial response may
-          forward `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. A recorded
-          rejection replays as a local 502 with the original `X-MTC-Request-Id` and
-          recorded error code, without the original body, another upstream call or charge.
+          forward `Retry-After`, `Retry-After-Ms` and `X-Should-Retry`. The request
+          record and replay preserve the upstream status. Replay returns the original
+          `X-MTC-Request-Id` and recorded error code (e.g. `upstream_http_400` for 400)
+          without the upstream body, another upstream call or another charge.
         - Other upstream non-success statuses, including 408, 425, 429 and 5xx, leave
           execution uncertain. The initial response omits those retry headers. Replay
           while unresolved returns 409 `image_submission_uncertain` without resubmission.
@@ -8726,7 +8727,7 @@ components:
           schema: {}
         '*/*': {}
     ImageErrorOrUpstreamRejection:
-      description: A local API error (ErrorResponse JSON) or the original synchronous upstream rejection body at this status.
+      description: A local API error (ErrorResponse JSON), an original synchronous upstream rejection, or a recorded rejection replayed at the same status without the upstream body.
       content:
         application/json:
           schema: {}
