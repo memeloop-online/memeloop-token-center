@@ -816,7 +816,9 @@ impl Database {
 
     /// One cancellable recovery attempt, never a sleeping retry loop. A
     /// conflicting canonical root leaves both exact originals untouched.
-    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+    /// True only when the inbox owner was cleared. A retained receipt is
+    /// durable work, not progress that warrants another immediate full LIST.
+    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<bool, AppError> {
         let archive = self.body_archive()?;
         let receipt = archive.read_source_recovery(key).await?;
         // Verified immutable bytes let the replay worker retire only its private scratch.
@@ -839,9 +841,10 @@ impl Database {
             // The canonical root feeds the existing relational fields;
             // discarded attempts own their exact attempt root and no SQL row.
             return if held_carrier {
-                Ok(())
+                Ok(false)
             } else {
-                archive.clear_source_recovery(&receipt).await
+                archive.clear_source_recovery(&receipt).await?;
+                Ok(true)
             };
         }
         // Source CAS integrity is already verified. Retire only the private
@@ -865,7 +868,7 @@ impl Database {
             )
             .await?;
         let Some(_permit) = self.try_request_source_completion() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut database = self.clone();
         database.pool = self.gateway_persistence.pool.clone();
@@ -896,8 +899,9 @@ impl Database {
         };
         if completed && !held_carrier {
             archive.clear_source_recovery(&receipt).await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) async fn recover_request_source(
