@@ -47,11 +47,65 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
+async fn postgres_claim_pages(fixture: &Fixture) {
+    let db = &fixture.state.db;
+    // Equal due and observation times force the request_id tie-breaker.
+    // FIFO must bound the shared index before excluding a retry prefix.
+    // Turn 1 has no recent snapshots, so only overflow can make progress.
+    for turn in [0, 2, 3, 1] {
+        sqlx::query(
+            "INSERT INTO conversation_projection_outbox
+                (request_id, tenant_id, key_id, principal_id, request_json, hints_json,
+                 observed_at, attempts, statistics_outcome, lease_owner, lease_expires_at)
+             SELECT lpad(to_hex(i), 32, '0')::uuid::text, tenant_id, key_id, principal_id,
+                    request_json, hints_json, 42,
+                    CASE WHEN $2 = 2 OR ($2 = 0 AND i <= $1) THEN 1 ELSE 0 END, $3,
+                    CASE WHEN i <= $1 THEN 'held' END,
+                    CASE WHEN i <= $1 THEN 9223372036854775807 END
+             FROM conversation_projection_outbox CROSS JOIN generate_series(1::bigint, $1 + 2) i
+             WHERE request_id = $4",
+        )
+        .bind(CLAIM_PAGE_MIN)
+        .bind(turn as i64)
+        .bind((turn == 3).then_some("session_body"))
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
+        assert!(poll().await.unwrap().is_empty(), "unbounded turn {turn}");
+        for offset in [1, 2] {
+            let batch = poll().await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                batch[0].request_id,
+                Uuid::from_u128((CLAIM_PAGE_MIN + offset) as u128)
+            );
+        }
+        assert!(poll().await.unwrap().is_empty());
+        sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1")
+            .bind(Uuid::from_u128(1).to_string()).execute(&db.pool).await.unwrap();
+        let wrapped = poll().await.unwrap();
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].request_id, Uuid::from_u128(1));
+        sqlx::query(
+            "DELETE FROM conversation_projection_outbox WHERE observed_at=42 AND request_id<>$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn fair_archive_queue_contract(database_url: String) {
     let fixture = Fixture::new(database_url, true).await;
     let db = &fixture.state.db;
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = NULL WHERE request_id = $1")
         .bind(fixture.request_id.to_string()).execute(&db.pool).await.unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        postgres_claim_pages(&fixture).await;
+    }
     let mut fresh = Vec::new();
     let mut retries = Vec::new();
     let mut rebuilds = Vec::new();
@@ -4348,8 +4402,8 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
             .unwrap();
         let owner = fixture.claim().await;
         let _busy = match session {
-            Some(id) => db.archive_writers.session(&key, id).await,
-            None => db.archive_writers.key(&key).await,
+            Some(id) => db.archive_writers.locks.session(&key, id).await,
+            None => db.archive_writers.locks.key(&key).await,
         };
         let completed = tokio::time::timeout(
             crate::worker::WRITE_INTERVAL * 10,

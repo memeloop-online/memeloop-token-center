@@ -42,8 +42,21 @@ tokio::task_local! {
 use super::super::session_rollup::{
     RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
 };
-pub(crate) use archive_retry::ArchiveWriters;
 use archive_retry::ConversationContentError;
+
+#[derive(Default)]
+pub(crate) struct ArchiveWriters {
+    locks: archive_retry::ArchiveWriters,
+    // Per-database hints only. Losing a cursor just restarts the ordered scan.
+    scans: std::sync::Mutex<[Option<ClaimCursor>; 5]>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ClaimCursor {
+    due: i64,
+    observed_at: i64,
+    request_id: String,
+}
 
 /// The reviewed current row and source bytes for one pending session archive write.
 #[derive(serde::Deserialize)]
@@ -83,6 +96,33 @@ const RECENT_WINDOW: &str = "SELECT request_id FROM conversation_projection_outb
 // sentinel is not a retry deadline. Keeping the clock in WHERE, not ORDER BY,
 // lets the pending queue use the same ordering index on every poll.
 pub(in crate::db) const SESSION_CLAIM_ORDER: &str = "( CASE WHEN lease_owner = 'session-body-rebuild'::text THEN observed_at ELSE COALESCE(terminal_lease_expires_at, NULLIF(lease_expires_at, '9223372036854775807'::bigint), observed_at) END), observed_at, request_id";
+
+const CLAIM_PAGE_MIN: i64 = 128;
+
+fn due_claim_page(index: usize, lane: &str, resume: bool, update: &str) -> String {
+    // Only retry and rebuild have matching partial indexes. In particular,
+    // filtering first attempts here could scan every pending retry/rebuild.
+    let predicate = if matches!(index, 1 | 2) { lane } else { "TRUE" };
+    let seek = if resume {
+        format!("AND ({SESSION_CLAIM_ORDER}) > ($6, $7, $8)")
+    } else {
+        String::new()
+    };
+    // The extra row is a continuation hint, never a claim. OFFSET is local
+    // to the materialized page; the next poll seeks directly by the full key.
+    format!(
+        "WITH page(due, observed_at, request_id) AS MATERIALIZED (
+            SELECT {SESSION_CLAIM_ORDER}
+            FROM conversation_projection_outbox
+            WHERE projected_at IS NULL AND ({predicate}) {seek}
+            ORDER BY {SESSION_CLAIM_ORDER} LIMIT $5
+         ), claimed AS ({update})
+         SELECT request_id, observed_at, NULL::bigint AS cursor_due FROM claimed
+         UNION ALL
+         (SELECT request_id, observed_at, due FROM page
+          ORDER BY due, observed_at, request_id OFFSET ($5 - 1))"
+    )
+}
 
 pub(in crate::db) struct ReviewedTerminalBody<'a> {
     pub tenant_id: Uuid,
@@ -1114,7 +1154,7 @@ impl Database {
         worker: bool,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
         // A worker would only roll back at terminal_pending and immediately
-        // reclaim the same body. Filter before LIMIT in every lane, including
+        // reclaim the same body. Filter before the claim LIMIT in every lane, including
         // overflow. Keep the commit-time check for concurrent terminal writes.
         let ready = if worker {
             "AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t
@@ -1147,6 +1187,7 @@ impl Database {
         ];
         let lanes = projection_lane_budgets(limit, turn);
         let mut rows = Vec::new();
+        let mut advances = Vec::new();
         for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
             let index = if !worker && index == 3 { 0 } else { index };
             let lane = predicates.get(index).map_or("1 = 1", String::as_str);
@@ -1164,11 +1205,13 @@ impl Database {
             if budget == 0 {
                 continue;
             }
+            let paged = worker && index != 3 && matches!(self.backend, DatabaseBackend::PostgreSql);
             let window = match (index, self.backend) {
                 (3, DatabaseBackend::PostgreSql) => {
                     format!("AND request_id = ANY(ARRAY({RECENT_WINDOW}))")
                 }
                 (3, DatabaseBackend::Sqlite) => format!("AND request_id IN ({RECENT_WINDOW})"),
+                _ if paged => "AND request_id = ANY(ARRAY(SELECT request_id FROM page))".to_owned(),
                 _ => String::new(),
             };
             let statement = format!(
@@ -1187,17 +1230,66 @@ impl Database {
                     ORDER BY {order} LIMIT $4{lock}
                  ) RETURNING request_id, observed_at"
             );
-            rows.extend(
-                sqlx::query(sqlx::AssertSqlSafe(statement))
-                    .bind(lease_owner.to_string())
-                    .bind(expires_at)
-                    .bind(now)
-                    .bind(budget)
-                    .fetch_all(&mut *transaction)
-                    .await?,
-            );
+            let cursor = if paged {
+                self.archive_writers
+                    .scans
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())[index]
+                    .clone()
+            } else {
+                None
+            };
+            let statement = if paged {
+                due_claim_page(index, lane, cursor.is_some(), &statement)
+            } else {
+                statement
+            };
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(lease_owner.to_string())
+                .bind(expires_at)
+                .bind(now)
+                .bind(budget);
+            if paged {
+                query = query.bind(budget.max(CLAIM_PAGE_MIN));
+                if let Some(key) = &cursor {
+                    query = query
+                        .bind(key.due)
+                        .bind(key.observed_at)
+                        .bind(&key.request_id);
+                }
+            }
+            let before = rows.len();
+            let mut next = None;
+            for row in query.fetch_all(&mut *transaction).await? {
+                if paged && let Some(due) = row.try_get::<Option<i64>, _>("cursor_due")? {
+                    next = Some(ClaimCursor {
+                        due,
+                        observed_at: row.try_get("observed_at")?,
+                        request_id: row.try_get("request_id")?,
+                    });
+                } else {
+                    rows.push(row);
+                }
+            }
+            // A full claim may leave eligible rows on this page. Only move
+            // past an exhausted page; a short page wraps back to the head.
+            if paged && ((rows.len() - before) as i64) < budget {
+                advances.push((index, cursor, next));
+            }
         }
         transaction.commit().await?;
+        if !advances.is_empty() {
+            let mut scans = self
+                .archive_writers
+                .scans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (index, previous, next) in advances {
+                if scans[index] == previous {
+                    scans[index] = next;
+                }
+            }
+        }
         rows.into_iter()
             .map(|row| {
                 Ok(ConversationArchiveTask {
@@ -2119,7 +2211,8 @@ impl Database {
                     if exact.is_none() && !key.trim().is_empty() =>
                 {
                     let Ok(guard) =
-                        tokio::time::timeout_at(deadline, self.archive_writers.key(&key)).await
+                        tokio::time::timeout_at(deadline, self.archive_writers.locks.key(&key))
+                            .await
                     else {
                         self.defer_busy_session_body_archive(lease_owner, request_id)
                             .await?;
@@ -2133,9 +2226,11 @@ impl Database {
                 (DatabaseBackend::PostgreSql, Some(id))
                     if exact.is_none() && !id.trim().is_empty() =>
                 {
-                    let Ok(guard) =
-                        tokio::time::timeout_at(deadline, self.archive_writers.session(&key, id))
-                            .await
+                    let Ok(guard) = tokio::time::timeout_at(
+                        deadline,
+                        self.archive_writers.locks.session(&key, id),
+                    )
+                    .await
                     else {
                         self.defer_busy_session_body_archive(lease_owner, request_id)
                             .await?;
@@ -2224,7 +2319,8 @@ impl Database {
                 && matches!(self.backend, DatabaseBackend::PostgreSql)
             {
                 let Ok(guard) =
-                    tokio::time::timeout_at(deadline, self.archive_writers.rebuild.lock()).await
+                    tokio::time::timeout_at(deadline, self.archive_writers.locks.rebuild.lock())
+                        .await
                 else {
                     self.defer_busy_session_body_archive(lease_owner, request_id)
                         .await?;
