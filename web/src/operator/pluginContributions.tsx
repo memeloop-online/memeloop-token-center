@@ -38,6 +38,7 @@ export interface PluginNavigationSection {
   id: string;
   label: string;
   items: PluginNavigationItem[];
+  includesGenerations?: boolean;
 }
 
 export interface OperatorPluginRegistry {
@@ -174,6 +175,17 @@ export function registerOperatorPluginContributions(manifests: PluginManifest[])
     }
   }
   return { navigation: [...navigation.values()], pages, overviewCards, modelRouteActions, upstreamAccountResetSettings, pageExtensions };
+}
+
+/** Only the host places core routes. A page extension can nominate its own validated sidebar group. */
+export function navigationWithGenerations({ navigation, pages, pageExtensions }: OperatorPluginRegistry): PluginNavigationSection[] {
+  for (const { pluginId, contribution } of pageExtensions.get('generations')?.before ?? []) {
+    const category = contribution.component_props?.navigationCategory;
+    const group = navigation.find(section => section.id === category && !coreCategories.has(section.id)
+      && section.items.some(item => pages.get(item.route)?.pluginId === pluginId));
+    if (group) return navigation.map(section => section === group ? { ...section, includesGenerations: true } : section);
+  }
+  return navigation;
 }
 
 function serviceDataPath(pluginId: string, endpointId: string, tenant: string) {
