@@ -25,7 +25,9 @@ pub(super) fn conversation_hints(
             protocol.is_anthropic()
                 || matches!(
                     protocol,
-                    Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact
+                    Protocol::OpenAiChat
+                        | Protocol::OpenAiResponses
+                        | Protocol::OpenAiResponsesCompact
                 )
         })
         .and_then(safe_conversation_hint)
@@ -331,7 +333,11 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-session-id", "fallback".parse().unwrap());
         let body = json!({"session_id": "body"});
-        for protocol in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+        for protocol in [
+            Protocol::AnthropicMessages,
+            Protocol::OpenAiChat,
+            Protocol::OpenAiResponses,
+        ] {
             let hints = conversation_hints(Some("client"), protocol, &headers, &body);
             assert_eq!(hints.session_id.as_deref(), Some("client"));
             assert_eq!(
@@ -353,7 +359,7 @@ mod tests {
             }
         }
         assert_eq!(
-            conversation_hints(Some("client"), Protocol::OpenAiChat, &headers, &body)
+            conversation_hints(Some("client"), Protocol::OpenAiEmbeddings, &headers, &body)
                 .session_id
                 .as_deref(),
             Some("fallback")

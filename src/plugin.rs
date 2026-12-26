@@ -4003,6 +4003,57 @@ mod tests {
     }
 
     #[test]
+    fn client_headers_keep_the_shared_manifest_browser_safe_and_provider_scoped() {
+        let original = include_bytes!("../tests/fixtures/claude-wire-subscription-1.1.0.json");
+        parse_plugin_manifest(original)
+            .expect("existing packages still load without client headers");
+        let mut manifest: Value = serde_json::from_slice(original).unwrap();
+        let shim = &mut manifest["contributions"]["wire_shim"];
+        shim["drivers"] = serde_json::json!(["claude-code-subscription"]);
+        shim["client_headers"] = serde_json::json!({
+            "session_id":"x-example-code-v2-session-id",
+            "forward":["x-example-code-v2-session-id","x-example-code-v2-agent-id"]
+        });
+        let schema: Value =
+            serde_json::from_str(include_str!("../schemas/plugin-manifest.schema.json")).unwrap();
+        let compiled = crate::schema::compile(&schema).unwrap();
+        compiled.validate(&manifest).unwrap();
+        parse_plugin_manifest(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        for namespace in [
+            "example",
+            "example--code",
+            "example-code-",
+            "Example-code",
+            "example-*",
+        ] {
+            let mut changed = manifest.clone();
+            let policy = &mut changed["contributions"]["wire_shim"]["client_headers"];
+            policy["session_id"] = Value::String(format!("x-{namespace}-session-id"));
+            assert!(compiled.validate(&changed).is_err());
+            let mut changed = manifest.clone();
+            changed["contributions"]["wire_shim"]["client_headers"]["forward"][1] =
+                Value::String(format!("x-{namespace}-agent-id"));
+            assert!(compiled.validate(&changed).is_err());
+        }
+        // These are syntactically valid. Only the exact business contract
+        // can reject a foreign namespace or a sensitive session source.
+        for (session, agent) in [
+            ("x-example-code-v2-session-id", "x-other-code-agent-id"),
+            (
+                "x-example-telemetry-session-id",
+                "x-example-telemetry-agent-id",
+            ),
+            ("x-example-auth-session-id", "x-example-auth-agent-id"),
+        ] {
+            let mut changed = manifest.clone();
+            changed["contributions"]["wire_shim"]["client_headers"] =
+                serde_json::json!({"session_id":session,"forward":[session,agent]});
+            compiled.validate(&changed).unwrap();
+            assert!(parse_plugin_manifest(&serde_json::to_vec(&changed).unwrap()).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "GHA supplies the signed public WASM with the exact 1.1.0 release hash"]
     fn privacy_wire_shim_release_component_subscription_package_validation() {
         use sha2::{Digest, Sha256};
@@ -4256,10 +4307,13 @@ mod tests {
         }
         assert!(
             crate::provider::ProviderCatalog::builtins()
-                .client_session(&headers)
+                .client_session("openai", &headers)
                 .is_none()
         );
-        assert_eq!(catalog.client_session(&headers), Some("session"));
+        for protocol in ["openai", "anthropic"] {
+            assert_eq!(catalog.client_session(protocol, &headers), Some("session"));
+        }
+        assert!(catalog.client_session("generation", &headers).is_none());
         let apply = |headers: &axum::http::HeaderMap| {
             policy
                 .apply(
@@ -4280,7 +4334,7 @@ mod tests {
             assert_eq!(request.headers()[name], headers[name]);
         }
         headers.append("x-claude-code-session-id", "conflict".parse().unwrap());
-        assert!(catalog.client_session(&headers).is_none());
+        assert!(catalog.client_session("openai", &headers).is_none());
         assert!(
             !apply(&headers)
                 .headers()

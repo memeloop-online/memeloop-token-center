@@ -1171,7 +1171,7 @@ async fn proxy_with_cancellation_guard(
     let official_codex_client =
         crate::api::request_normalization::is_official_codex_user_agent(&headers);
     let conversation_hints = conversation_hints(
-        state.providers.client_session(&headers),
+        state.providers.client_session(protocol.name(), &headers),
         protocol,
         &headers,
         &original_request_json,

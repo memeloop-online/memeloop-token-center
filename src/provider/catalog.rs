@@ -1194,12 +1194,20 @@ impl ProviderCatalog {
 
     // Conversation affinity is determined before routing. Never choose between
     // different client identities by provider iteration order.
-    pub(crate) fn client_session<'a>(&self, headers: &'a axum::http::HeaderMap) -> Option<&'a str> {
+    pub(crate) fn client_session<'a>(
+        &self,
+        protocol: &str,
+        headers: &'a axum::http::HeaderMap,
+    ) -> Option<&'a str> {
         let mut names = self
             .signed_client_headers
-            .values()
-            .map(|policy| policy.session_id.as_str())
-            .filter(|name| headers.contains_key(*name));
+            .iter()
+            .filter_map(|(driver, policy)| {
+                let name = policy.session_id.as_str();
+                (headers.contains_key(name)
+                    && self.get(driver)?.protocols.iter().any(|p| p == protocol))
+                .then_some(name)
+            });
         let name = names.next()?;
         if names.any(|other| other != name) {
             return None;
