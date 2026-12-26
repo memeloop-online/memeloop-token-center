@@ -199,10 +199,11 @@ async fn postgres_capability_reader_permissions_do_not_authorize_gateway_writes(
         .execute(&db.pool)
         .await
         .unwrap();
-        let mut requirements = super::permissions::requirements_at(capability_role, 172);
-        requirements.extend(super::permissions::started_duty_requirements(
-            capability_role,
-        ));
+        let (_, requirements) = super::started_duty_manifest()
+            .role_operations
+            .into_iter()
+            .find(|(role, _)| *role == capability_role)
+            .unwrap();
         for requirement in &requirements {
             let operations = requirement.operations.join(",");
             sqlx::query(sqlx::AssertSqlSafe(format!(

@@ -106,6 +106,10 @@ impl CapabilityManifest {
 }
 /// Static source authority; deployment configuration cannot replace it.
 pub fn manifest() -> CapabilityManifest {
+    let version = crate::db::migrations::POSTGRES_MIGRATIONS
+        .last()
+        .expect("PostgreSQL migration catalog")
+        .version;
     CapabilityManifest {
         format_version: 1,
         role_operations: [
@@ -116,7 +120,7 @@ pub fn manifest() -> CapabilityManifest {
             CapabilityRole::Maintenance,
         ]
         .into_iter()
-        .map(|role| (role, permissions::requirements_at(role, 172)))
+        .map(|role| (role, permissions::requirements_at(role, version)))
         .collect(),
         nodes: vec![
             CapabilityNode {
