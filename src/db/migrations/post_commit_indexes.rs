@@ -57,6 +57,16 @@ pub(super) const EDGE_SOURCE: Index = Index {
     predicate: None,
 };
 
+// Keep historical holds out of the ordered scan for every cleanup batch.
+pub(super) const ELIGIBLE_CLEANUP: Index = Index {
+    name: "archive_staging_eligible_cleanup_idx",
+    table: "archive_staging_attempts",
+    keys: "next_cleanup_at, lease_expires_at, attempt_id",
+    predicate: Some(
+        "((state = 'cleanup_pending'::text) AND ((historical_retirement IS NULL) OR (historical_retirement ~~ 'verified:%'::text)))",
+    ),
+};
+
 pub(super) const UNKNOWN_RECOVERY: Index = Index {
     name: "pending_unknown_recovery_idx",
     table: "pending_proxy_settlements",
