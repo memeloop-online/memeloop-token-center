@@ -834,14 +834,16 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             downstream_closed_observed || body_sender.is_closed(),
                             error_code,
                         ));
-                        // A dispatched create can fail before the first frame.
-                        // No sanitizer rejection occurred; execution is unknown.
-                        let failure = if ws_interrupt.is_some()
-                            && is_sse
+                        // Both native WS and HTTP feed this stream. A read error
+                        // is not a sanitizer rejection, even after delivery began.
+                        // Never append a second failure to a provider terminal.
+                        let failure = if is_sse
                             && is_codex_route
                             && matches!(protocol, Protocol::OpenAiResponses)
-                            && response_bytes == 0
                             && error_code == upstream_response::UPSTREAM_STREAM_ERROR
+                            && !responses_streaming_sanitizer
+                                .as_ref()
+                                .is_some_and(|sanitizer| sanitizer.has_failed_terminal())
                         {
                             Ok(crate::api::sse::safe_failure_event(
                                 error_code,

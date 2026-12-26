@@ -28,6 +28,15 @@ async fn gateway_client(
 
 #[tokio::test]
 async fn websocket_read_error_before_first_frame_keeps_execution_unknown_without_replay() {
+    assert_read_error_without_replay(false).await;
+}
+
+#[tokio::test]
+async fn websocket_read_error_after_created_preserves_delivery_without_replay() {
+    assert_read_error_without_replay(true).await;
+}
+
+async fn assert_read_error_without_replay(send_created: bool) {
     let fixture = codex_route_fixture("websocket-no-first-frame").await;
     let (fixture, preparations) = super::super::codex_forward::bind(fixture).await;
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -40,6 +49,13 @@ async fn websocket_read_error_before_first_frame_keeps_execution_unknown_without
             serde_json::from_str::<Value>(&create).unwrap()["type"],
             "response.create"
         );
+        if send_created {
+            let created = json!({"type":"response.created","response":{"id":"resp-partial"}});
+            socket
+                .send(Message::Text(created.to_string().into()))
+                .await
+                .unwrap();
+        }
         socket.close(None).await.unwrap();
         upstream
     });
@@ -49,6 +65,16 @@ async fn websocket_read_error_before_first_frame_keeps_execution_unknown_without
         .send(Message::Text(create.to_string().into()))
         .await
         .unwrap();
+    if send_created {
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let created: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(created["type"], "response.created");
+        assert_eq!(created["response"]["id"], "resp-partial");
+    }
     let event = next_terminal(&mut client).await;
     assert_eq!(event["type"], "response.failed");
     assert_eq!(
