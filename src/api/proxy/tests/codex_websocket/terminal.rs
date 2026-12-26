@@ -27,6 +27,52 @@ async fn gateway_client(
 }
 
 #[tokio::test]
+async fn websocket_read_error_before_first_frame_keeps_execution_unknown_without_replay() {
+    let fixture = codex_route_fixture("websocket-no-first-frame").await;
+    let (fixture, preparations) = super::super::codex_forward::bind(fixture).await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, gateway) = gateway_client(&fixture, &upstream).await;
+    let peer = tokio::spawn(async move {
+        let (stream, _) = upstream.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let create = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&create).unwrap()["type"],
+            "response.create"
+        );
+        socket.close(None).await.unwrap();
+        upstream
+    });
+    let create = json!({"type":"response.create","model":fixture.model,
+        "input":[{"role":"user","content":"first"}]});
+    client
+        .send(Message::Text(create.to_string().into()))
+        .await
+        .unwrap();
+    let event = next_terminal(&mut client).await;
+    assert_eq!(event["type"], "response.failed");
+    assert_eq!(
+        event["response"]["error"]["code"],
+        "upstream_stream_read_error"
+    );
+    assert!(event["response"].get("id").is_none());
+    let upstream = peer.await.unwrap();
+    super::super::cancellation::assert_single_unknown_receipt(
+        &fixture,
+        502,
+        Some("upstream_stream_read_error"),
+    )
+    .await;
+    assert_eq!(preparations.load(Ordering::Relaxed), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), upstream.accept())
+            .await
+            .is_err()
+    );
+    gateway.abort();
+}
+
+#[tokio::test]
 async fn websocket_interrupt_requires_matching_ack_and_terminal_and_never_commits_a_parent() {
     for (ack, reason, status, code) in [
         (

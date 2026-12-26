@@ -189,7 +189,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     let pending_terminals = state.pending_terminals.clone();
     // Carry only this turn's evidence into the detached stream owner, not
     // the downstream session or the socket. The ACK may arrive after spawn.
-    let interrupt = crate::api::responses_ws::current().map(|turn| turn.confirmed_interrupt);
+    let ws_interrupt = crate::api::responses_ws::current().map(|turn| turn.confirmed_interrupt);
     let status_code = i64::from(status.as_u16());
     let BufferedRequest {
         request_created_at,
@@ -834,14 +834,30 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             downstream_closed_observed || body_sender.is_closed(),
                             error_code,
                         ));
-                        let _ = tokio::time::timeout(
-                            MAX_DOWNSTREAM_SEND_WAIT,
-                            body_sender.send(downstream_stream_failure(
+                        // A dispatched create can fail before the first frame.
+                        // No sanitizer rejection occurred; execution is unknown.
+                        let failure = if ws_interrupt.is_some()
+                            && is_sse
+                            && is_codex_route
+                            && matches!(protocol, Protocol::OpenAiResponses)
+                            && response_bytes == 0
+                            && error_code == upstream_response::UPSTREAM_STREAM_ERROR
+                        {
+                            Ok(crate::api::sse::safe_failure_event(
+                                error_code,
+                                "upstream_response_body",
+                            ))
+                        } else {
+                            downstream_stream_failure(
                                 protocol,
                                 is_sse,
                                 responses_streaming_sanitizer.as_ref(),
                                 "upstream stream failed",
-                            )),
+                            )
+                        };
+                        let _ = tokio::time::timeout(
+                            MAX_DOWNSTREAM_SEND_WAIT,
+                            body_sender.send(failure),
                         )
                         .await;
                         break;
@@ -970,7 +986,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 is_codex_route,
                 transport_error,
                 sse_summary.as_ref(),
-                interrupt.as_ref().is_some_and(|proof| proof.get().is_some()),
+                ws_interrupt.as_ref().is_some_and(|proof| proof.get().is_some()),
             );
             // Framing and terminal-delivery buffers are gone once the stream
             // has a final classification. Return their process-wide envelope
