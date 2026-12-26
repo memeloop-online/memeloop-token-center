@@ -762,6 +762,13 @@ mod tests {
         // A short writer releases only once a single activation is actually
         // queued, proving fairness without retrying activation or timing a
         // wall-clock deadline. Both independent activators still race once.
+        let activation_epoch = || async {
+            sqlx::query_scalar::<_, i64>("SELECT epoch FROM request_history_activation WHERE id=1")
+                .fetch_one(&resumed.pool)
+                .await
+                .unwrap()
+        };
+        let before = activation_epoch().await;
         let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&resumed.pool)
             .await
@@ -782,6 +789,9 @@ mod tests {
             r#"DO $writer$
             DECLARE deadline timestamptz := clock_timestamp() + interval '3 seconds';
             BEGIN
+                -- This fixture only holds a row lock. Keep its WAL flush off
+                -- the path between observing the waiter and releasing the lock.
+                SET LOCAL synchronous_commit = off;
                 PERFORM id FROM request_history_state WHERE id=1 FOR SHARE;
                 PERFORM pg_advisory_xact_lock(pg_backend_pid(), 42);
                 WHILE NOT (pg_backend_pid() = ANY(pg_blocking_pids({first_pid}))
@@ -841,6 +851,7 @@ mod tests {
                 .err()
                 .map(HistoryError::safe_diagnostic),
         );
+        assert_eq!(activation_epoch().await, before + 1);
         assert_eq!(resumed.history_mode().await.unwrap(), "shadow");
         let after_lock_timeout: String = sqlx::query_scalar("SHOW lock_timeout")
             .fetch_one(&resumed.pool)
