@@ -42,12 +42,27 @@ pub enum OAuthTokenEncoding {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationCodeContribution {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub legacy_credentials: Vec<LegacyOAuthCredential>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_url: Option<String>,
     #[serde(default)]
     pub token_encoding: OAuthTokenEncoding,
     #[serde(default)]
     pub include_state: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_default: Option<OAuthPublicClient>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyOAuthCredential {
+    pub schema: String,
+    pub oauth_driver: String,
+    pub provider_driver: String,
+    pub identity_pointer: String,
+    pub original_client: OAuthPublicClient,
+    pub original_refresh_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -173,8 +188,6 @@ pub enum OAuthFlowKind {
     CursorPkce,
     /// OpenAI's server-owned Codex device authorization flow.
     OpenaiDevice,
-    /// Claude Code's browser PKCE flow completed by pasting code#state.
-    ClaudeManualPkce,
     /// GitHub device authorization followed by a Copilot token exchange.
     GithubDeviceCopilot,
     /// Native Kimi Code RFC 8628 device authorization.
@@ -432,6 +445,8 @@ pub struct ProviderCatalog {
     pub(super) types: Arc<Vec<ProviderType>>,
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
+    signed_adoptions: Arc<std::collections::BTreeSet<String>>,
+    signed_client_headers: Arc<std::collections::BTreeMap<String, crate::plugin::ClientHeaders>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
     responses_v2_summary: Option<Arc<str>>,
     responses_policy: Option<Arc<ResponsesPolicy>>,
@@ -943,39 +958,6 @@ impl ProviderCatalog {
             identity: None,
             authorization_code: None,
         });
-        let mut claude = builtin_interactive_oauth_provider(
-            "anthropic-claude",
-            "Anthropic Claude",
-            vec!["anthropic", "openai"],
-            "https://api.anthropic.com",
-            InteractiveOAuthDefinition {
-                flow_kind: OAuthFlowKind::ClaudeManualPkce,
-                login_url: "https://claude.com/cai/oauth/authorize",
-                poll_url: "https://platform.claude.com/v1/oauth/token",
-                refresh_url: "https://platform.claude.com/v1/oauth/token",
-            },
-        );
-        claude.request_compatibility = RequestCompatibility {
-            third_party: true,
-            responses_via_anthropic_messages_v1: true,
-            codex_multi_agent_v2: true,
-            ..Default::default()
-        };
-        claude.codex_model_capabilities = Some(CodexModelCapabilities {
-            version: CODEX_MODEL_CAPABILITIES_VERSION.to_owned(),
-            agent_instructions_template: CODEX_AGENT_INSTRUCTIONS_TEMPLATE_V1.to_owned(),
-            shell_type: "unified_exec".to_owned(),
-            apply_patch_tool_type: Some("freeform".to_owned()),
-            fallback_context_window: Some(200_000),
-            input_modalities: vec!["text".to_owned(), "image".to_owned()],
-            supports_image_detail_original: false,
-            include_skills_usage_instructions: false,
-            include_plugin_usage_instructions: false,
-            include_apps_usage_instructions: false,
-            supported_reasoning_levels: Vec::new(),
-            default_reasoning_level: None,
-        });
-        types.push(claude);
         let mut copilot = builtin_interactive_oauth_provider(
             "github-copilot",
             "GitHub Copilot",
@@ -1105,6 +1087,8 @@ impl ProviderCatalog {
         Self {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
+            signed_adoptions: Arc::default(),
+            signed_client_headers: Arc::default(),
             signed_forward: Arc::default(),
             responses_v2_summary: None,
             responses_policy: None,
@@ -1191,6 +1175,54 @@ impl ProviderCatalog {
 
     pub fn contains(&self, driver: &str) -> bool {
         self.get(driver).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn messages_fixture(driver: &str) -> ProviderType {
+        let mut manifest: crate::plugin::PluginManifest = serde_json::from_str(include_str!(
+            "../../tests/fixtures/claude-wire-subscription-1.1.0.json"
+        ))
+        .unwrap();
+        let mut provider = manifest.contributions.providers.remove(0);
+        provider.id = driver.to_owned();
+        provider
+    }
+
+    pub(crate) fn client_headers(&self, driver: &str) -> Option<&crate::plugin::ClientHeaders> {
+        self.signed_client_headers.get(driver)
+    }
+
+    // Conversation affinity is determined before routing. Never choose between
+    // different client identities by provider iteration order.
+    pub(crate) fn client_session<'a>(&self, headers: &'a axum::http::HeaderMap) -> Option<&'a str> {
+        let mut names = self
+            .signed_client_headers
+            .values()
+            .map(|policy| policy.session_id.as_str())
+            .filter(|name| headers.contains_key(*name));
+        let name = names.next()?;
+        if names.any(|other| other != name) {
+            return None;
+        }
+        crate::plugin::ClientHeaders::single(headers, name)
+    }
+
+    pub(crate) fn legacy_adapter(
+        &self,
+        driver: &str,
+        lifecycle: &str,
+    ) -> Option<&OAuthAdapterContribution> {
+        if !self.signed_adoptions.contains(driver) {
+            return None;
+        }
+        let adapter = self.get(driver)?.oauth_adapter.as_ref()?;
+        adapter
+            .authorization_code
+            .as_ref()?
+            .legacy_credentials
+            .iter()
+            .any(|old| old.provider_driver == driver && old.oauth_driver == lifecycle)
+            .then_some(adapter)
     }
 
     pub fn get(&self, driver: &str) -> Option<&ProviderType> {
@@ -1292,7 +1324,26 @@ impl ProviderCatalog {
     ) -> Result<(), AppError> {
         let identities = runtime.package_identities();
         for manifest in runtime.manifests() {
+            let client = manifest.contributions.wire_shim.as_ref().and_then(|shim| {
+                shim.client_headers
+                    .as_ref()
+                    .map(|headers| (&shim.drivers[0], headers))
+            });
+            let adoptions = manifest
+                .contributions
+                .providers
+                .iter()
+                .filter(|provider| {
+                    provider
+                        .oauth_adapter
+                        .as_ref()
+                        .and_then(|adapter| adapter.authorization_code.as_ref())
+                        .is_some_and(|code| !code.legacy_credentials.is_empty())
+                })
+                .collect::<Vec<_>>();
             if manifest.contributions.managed_oauth_refresh.is_empty()
+                && client.is_none()
+                && adoptions.is_empty()
                 && manifest.contributions.provider_forward.is_none()
                 && manifest.contributions.client_compaction.is_none()
                 && manifest.contributions.upstream_read.is_none()
@@ -1304,6 +1355,17 @@ impl ProviderCatalog {
                 .get(&manifest.id)
                 .and_then(|i| i.provenance.as_ref())
                 .ok_or(AppError::Forbidden)?;
+            for provider in adoptions {
+                Arc::make_mut(&mut self.signed_adoptions).insert(provider.id.clone());
+            }
+            if let Some((driver, headers)) = client {
+                if Arc::make_mut(&mut self.signed_client_headers)
+                    .insert(driver.clone(), headers.clone())
+                    .is_some()
+                {
+                    return Err(AppError::Conflict("Duplicate client header policy".into()));
+                }
+            }
             if let Some(crate::plugin::ClientCompaction::ResponsesV2 {
                 summary_instruction,
                 developer_as_system_models,

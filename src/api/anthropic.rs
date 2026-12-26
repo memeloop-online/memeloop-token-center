@@ -9,12 +9,10 @@
 use axum::http::{HeaderMap, HeaderValue, header};
 use reqwest::RequestBuilder;
 
-use crate::oauth::claude::OAUTH_BETA_HEADER;
-
 pub(super) const DEFAULT_VERSION: &str = "2023-06-01";
 
 pub(crate) fn owns_request_header(name: &str) -> bool {
-    name.starts_with("anthropic-") || name.starts_with("x-claude-code-")
+    name.starts_with("anthropic-")
 }
 
 /// Apply the open-ended Anthropic header surface to an outbound Messages
@@ -23,15 +21,10 @@ pub(crate) fn owns_request_header(name: &str) -> bool {
 pub(super) fn apply_request_headers(
     mut request: RequestBuilder,
     inbound: &HeaderMap,
-    requires_oauth_capability: bool,
 ) -> RequestBuilder {
     for (name, value) in inbound {
         let name = name.as_str();
-        if name.starts_with("anthropic-telemetry-")
-            || name.starts_with("anthropic-analytics-")
-            || name.starts_with("x-claude-code-telemetry-")
-            || name.starts_with("x-claude-code-analytics-")
-        {
+        if name.starts_with("anthropic-telemetry-") || name.starts_with("anthropic-analytics-") {
             continue;
         }
         let forward =
@@ -49,7 +42,7 @@ pub(super) fn apply_request_headers(
             .unwrap_or_else(|| HeaderValue::from_static(DEFAULT_VERSION)),
     );
 
-    if let Some(beta) = combined_beta(inbound, requires_oauth_capability) {
+    if let Some(beta) = combined_beta(inbound) {
         request = request.header("anthropic-beta", beta);
     }
     request
@@ -59,7 +52,6 @@ pub(super) fn apply_declared_request_headers(
     request: RequestBuilder,
     inbound: &HeaderMap,
     fixed: &crate::provider::FixedProtocolHeaders,
-    requires_oauth_capability: bool,
 ) -> Result<RequestBuilder, crate::error::AppError> {
     fixed.validate()?;
     let mut combined = inbound.clone();
@@ -79,11 +71,7 @@ pub(super) fn apply_declared_request_headers(
             })?,
         );
     }
-    Ok(apply_request_headers(
-        request,
-        &combined,
-        requires_oauth_capability,
-    ))
+    Ok(apply_request_headers(request, &combined))
 }
 
 /// Select the Messages response headers that Claude Code consumes for retry
@@ -110,7 +98,7 @@ pub(super) fn append_response_headers(response: &mut HeaderMap, selected: &Heade
     }
 }
 
-fn combined_beta(inbound: &HeaderMap, requires_oauth_capability: bool) -> Option<HeaderValue> {
+fn combined_beta(inbound: &HeaderMap) -> Option<HeaderValue> {
     let mut values = Vec::<String>::new();
     for value in inbound.get_all("anthropic-beta") {
         let Ok(value) = value.to_str() else {
@@ -125,9 +113,6 @@ fn combined_beta(inbound: &HeaderMap, requires_oauth_capability: bool) -> Option
                 values.push(capability.to_owned());
             }
         }
-    }
-    if requires_oauth_capability && !values.iter().any(|value| value == OAUTH_BETA_HEADER) {
-        values.push(OAUTH_BETA_HEADER.to_owned());
     }
     (!values.is_empty())
         .then(|| HeaderValue::from_str(&values.join(",")).ok())
@@ -160,7 +145,6 @@ mod tests {
                 .bearer_auth("host-credential"),
             &inbound,
             &fixed,
-            false,
         )
         .unwrap()
         .build()
@@ -218,10 +202,10 @@ mod tests {
             HeaderValue::from_static("optional-session"),
         );
 
-        let beta = combined_beta(&headers, true).expect("merged beta");
+        let beta = combined_beta(&headers).expect("merged beta");
         assert_eq!(
             beta,
-            "prompt-caching-2024-07-31,context-management-2025-06-27,oauth-2025-04-20"
+            "prompt-caching-2024-07-31,context-management-2025-06-27"
         );
         let selected = downstream_response_headers(&headers);
         assert!(selected.is_empty());
@@ -229,16 +213,15 @@ mod tests {
         let request = apply_request_headers(
             reqwest::Client::new().post("http://localhost/messages"),
             &headers,
-            true,
         )
         .build()
         .unwrap();
         assert_eq!(request.headers()["anthropic-version"], "2023-06-01");
         assert_eq!(
             request.headers()["anthropic-beta"],
-            "prompt-caching-2024-07-31,context-management-2025-06-27,oauth-2025-04-20"
+            "prompt-caching-2024-07-31,context-management-2025-06-27"
         );
-        assert_eq!(request.headers()["x-claude-code-agent-id"], "agent-a");
+        assert!(!request.headers().contains_key("x-claude-code-agent-id"));
         assert!(request.headers().get("x-other").is_none());
         assert!(request.headers().get("anthropic-telemetry-event").is_none());
         assert!(

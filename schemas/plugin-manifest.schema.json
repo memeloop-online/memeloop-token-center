@@ -208,6 +208,19 @@
           "additionalProperties": false,
           "required": ["drivers", "protocols"],
           "properties": {
+            "client_headers": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["session_id", "forward"],
+              "description": "Verified provider only. Exact inbound names in one client namespace; no guest header access.",
+              "properties": {
+                "session_id": { "type": "string", "maxLength": 96, "pattern": "^x-[a-z0-9]+(-[a-z0-9]+)+-session-id$" },
+                "forward": {
+                  "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
+                  "items": { "type": "string", "maxLength": 96, "pattern": "^x-[a-z0-9]+(-[a-z0-9]+)+-(session-id|agent-id|parent-agent-id|client-extension)$" }
+                }
+              }
+            },
             "drivers": {
               "type": "array",
               "minItems": 1,
@@ -504,6 +517,22 @@
                       "additionalProperties": false,
                       "properties": {
                         "token_encoding": { "enum": ["form", "json"], "default": "form" },
+                        "revocation_url": { "type": "string", "format": "uri", "pattern": "^https://" },
+                        "legacy_credentials": {
+                          "type": "array", "uniqueItems": true,
+                          "items": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["schema", "oauth_driver", "provider_driver", "identity_pointer", "original_client", "original_refresh_url"],
+                            "properties": {
+                              "schema": { "type": "string", "minLength": 1 },
+                              "oauth_driver": { "type": "string", "minLength": 1 },
+                              "provider_driver": { "type": "string", "minLength": 1 },
+                              "identity_pointer": { "type": "string", "pattern": "^/[^/]+", "maxLength": 256 },
+                              "original_client": { "$ref": "#/properties/contributions/properties/providers/items/properties/oauth_adapter/properties/authorization_code/properties/client_default" },
+                              "original_refresh_url": { "type": "string", "format": "uri" }
+                            }
+                          }
+                        },
                         "include_state": { "type": "boolean", "default": false },
                         "client_default": {
                           "type": "object", "additionalProperties": false,

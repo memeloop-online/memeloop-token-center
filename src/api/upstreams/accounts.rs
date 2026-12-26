@@ -497,7 +497,21 @@ pub(in crate::api) async fn list_upstreams(
             query.before_id,
             query.limit,
             state.config.key_pepper.as_bytes(),
-            |account, credential, flow| {
+            |account, credential, flow, refresh_url| {
+                if account.can_refresh
+                    && let (Some(lifecycle), Some(url)) = (flow, refresh_url)
+                    && let Some(adapter) =
+                        state.providers.legacy_adapter(&account.driver, lifecycle)
+                {
+                    account.can_reauthorize = crate::oauth::authorization_code::adopt_legacy(
+                        credential,
+                        adapter,
+                        &account.driver,
+                        lifecycle,
+                        url,
+                    )
+                    .is_ok();
+                }
                 if can_manage_groups
                     && crate::api::transport_proxy_groups::validate_binding_credential(
                         &state, account, credential, flow,

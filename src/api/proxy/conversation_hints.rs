@@ -3,6 +3,7 @@ use axum::http::{HeaderMap, header};
 use serde_json::Value;
 
 pub(super) fn conversation_hints(
+    client_session: Option<&str>,
     protocol: Protocol,
     headers: &HeaderMap,
     body: &Value,
@@ -19,20 +20,24 @@ pub(super) fn conversation_hints(
             ],
         )
     });
-    let session_id = first_hint_header(headers, &["x-mtc-conversation-id"])
-        .or_else(|| thread_id.clone())
+    let compatibility_session = client_session
+        .filter(|_| {
+            protocol.is_anthropic()
+                || matches!(
+                    protocol,
+                    Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact
+                )
+        })
+        .and_then(safe_conversation_hint)
         .or_else(|| {
             first_hint_header(
                 headers,
-                &[
-                    "x-mtc-conversation-id",
-                    "x-claude-code-session-id",
-                    "x-codex-session-id",
-                    "x-conversation-id",
-                    "x-session-id",
-                ],
+                &["x-codex-session-id", "x-conversation-id", "x-session-id"],
             )
-        })
+        });
+    let session_id = first_hint_header(headers, &["x-mtc-conversation-id"])
+        .or_else(|| thread_id.clone())
+        .or_else(|| compatibility_session.clone())
         .or_else(|| {
             first_hint_pointer(
                 body,
@@ -136,17 +141,7 @@ pub(super) fn conversation_hints(
         } else {
             "body:thread_id"
         }
-    } else if first_hint_header(
-        headers,
-        &[
-            "x-claude-code-session-id",
-            "x-codex-session-id",
-            "x-conversation-id",
-            "x-session-id",
-        ],
-    )
-    .is_some()
-    {
+    } else if compatibility_session.is_some() {
         "compatibility_session_header"
     } else if first_hint_pointer(
         body,
@@ -332,10 +327,56 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn declared_session_survives_a_bridge_but_never_overrides_a_thread() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "fallback".parse().unwrap());
+        let body = json!({"session_id": "body"});
+        for protocol in [Protocol::AnthropicMessages, Protocol::OpenAiResponses] {
+            let hints = conversation_hints(Some("client"), protocol, &headers, &body);
+            assert_eq!(hints.session_id.as_deref(), Some("client"));
+            assert_eq!(
+                hints.labels["mtc_session_identity_source"],
+                "compatibility_session_header"
+            );
+            for invalid in [
+                None,
+                Some(""),
+                Some("bad\tvalue"),
+                Some("a".repeat(257).as_str()),
+            ] {
+                assert_eq!(
+                    conversation_hints(invalid, protocol, &headers, &body)
+                        .session_id
+                        .as_deref(),
+                    Some("fallback")
+                );
+            }
+        }
+        assert_eq!(
+            conversation_hints(Some("client"), Protocol::OpenAiChat, &headers, &body)
+                .session_id
+                .as_deref(),
+            Some("fallback")
+        );
+        for (name, expected) in [
+            ("thread-id", "thread"),
+            ("x-mtc-conversation-id", "explicit"),
+        ] {
+            headers.insert(name, expected.parse().unwrap());
+            assert_eq!(
+                conversation_hints(Some("client"), Protocol::OpenAiResponses, &headers, &body)
+                    .session_id
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn responses_compaction_uses_the_endpoint_or_a_current_input_trigger() {
         let headers = HeaderMap::new();
         let marked =
-            |protocol, body: &Value| conversation_hints(protocol, &headers, body).compaction;
+            |protocol, body: &Value| conversation_hints(None, protocol, &headers, body).compaction;
         let history = json!({"input": [
             {"type":"compaction", "encrypted_content":"checkpoint"},
             {"role":"user", "content":"Explain compaction_trigger and /v1/responses/compact"}
@@ -359,9 +400,9 @@ mod tests {
         headers.insert("session-id", "shared-session".parse().unwrap());
         headers.insert("thread-id", "child-thread-a".parse().unwrap());
         headers.insert("x-codex-parent-thread-id", "parent-thread".parse().unwrap());
-        let first = conversation_hints(Protocol::OpenAiResponses, &headers, &body);
+        let first = conversation_hints(None, Protocol::OpenAiResponses, &headers, &body);
         headers.insert("thread-id", "child-thread-b".parse().unwrap());
-        let second = conversation_hints(Protocol::OpenAiResponses, &headers, &body);
+        let second = conversation_hints(None, Protocol::OpenAiResponses, &headers, &body);
         assert_eq!(first.session_id.as_deref(), Some("child-thread-a"));
         assert_eq!(second.session_id.as_deref(), Some("child-thread-b"));
         assert_eq!(
@@ -381,7 +422,7 @@ mod tests {
             "prompt_cache_key": "shared-cache",
             "client_metadata": {"thread_id": "child-thread", "session_id": "shared-session"}
         });
-        let hints = conversation_hints(Protocol::OpenAiResponses, &HeaderMap::new(), &body);
+        let hints = conversation_hints(None, Protocol::OpenAiResponses, &HeaderMap::new(), &body);
         assert_eq!(hints.session_id.as_deref(), Some("child-thread"));
         assert_eq!(
             hints.labels["mtc_session_identity_source"],
@@ -396,6 +437,7 @@ mod tests {
         headers.insert("x-mtc-conversation-id", "explicit-chat".parse().unwrap());
         headers.insert("thread-id", "child-thread".parse().unwrap());
         let hints = conversation_hints(
+            None,
             Protocol::OpenAiResponses,
             &headers,
             &json!({
@@ -419,7 +461,7 @@ mod tests {
     fn shared_session_header_alone_does_not_claim_a_thread_identity() {
         let mut headers = HeaderMap::new();
         headers.insert("session-id", "shared-session".parse().unwrap());
-        let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
+        let hints = conversation_hints(None, Protocol::OpenAiResponses, &headers, &json!({}));
         assert!(hints.session_id.is_none());
         assert_eq!(hints.labels["mtc_client_session_id"], "shared-session");
     }

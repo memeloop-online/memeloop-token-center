@@ -622,6 +622,24 @@ jobs:
           cargo test --locked --all-features --lib allocation_history_real_services_acceptance -- --ignored --nocapture
           curl --fail --silent --show-error "$MTC_TEST_CLICKHOUSE_URL" --data-binary 'CREATE DATABASE IF NOT EXISTS session_tasks'
           MTC_REQUEST_HISTORY_DATABASE=session_tasks cargo test --locked --all-features --lib session_tasks_history_real_services_acceptance -- --ignored --nocapture
+      - name: Check out the external Claude subscription package at its reviewed revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: memeloop-online/memeloop-token-center-example-plugins
+          ref: 5cff06b46ce3fcdcaeaa106303dd5584ee7c3fed
+          path: .claude-contract
+          sparse-checkout: plugin-sources/claude-code-wire
+          persist-credentials: false
+      - name: Verify the external Claude subscription guest and adoption contract
+        env:
+          MTC_CLAUDE_PACKAGE: ${{ github.workspace }}/.claude-contract/plugin-sources/claude-code-wire
+        run: |
+          set -eo pipefail
+          rustup target add wasm32-unknown-unknown
+          "$MTC_CLAUDE_PACKAGE/build.sh"
+          probe=plugin::tests::claude_external_provider_package
+          cargo test --locked --all-features --lib "$probe" -- --ignored --exact | tee "$RUNNER_TEMP/claude-contract.log"
+          grep -F "test $probe ... ok" "$RUNNER_TEMP/claude-contract.log"
       - name: Verify pinned Claude privacy component through the host ABI
         id: claude_component
         env:

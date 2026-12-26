@@ -4,7 +4,6 @@ use crate::{db::Database, error::AppError, plain_json::encode_handle};
 
 mod adapter;
 pub mod authorization_code;
-pub mod claude;
 pub mod codex_device;
 pub mod copilot;
 mod cursor;

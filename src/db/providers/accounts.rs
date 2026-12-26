@@ -1176,7 +1176,7 @@ impl Database {
             before_id,
             limit,
             key_material,
-            |_, _, _| {},
+            |_, _, _, _| {},
         )
         .await
     }
@@ -1190,7 +1190,12 @@ impl Database {
         before_id: Option<Uuid>,
         limit: i64,
         key_material: &[u8],
-        mut project: impl FnMut(&UpstreamAccountView, &UpstreamCredential, Option<&str>),
+        mut project: impl FnMut(
+            &mut UpstreamAccountView,
+            &UpstreamCredential,
+            Option<&str>,
+            Option<&str>,
+        ),
     ) -> Result<Vec<UpstreamAccountView>, AppError> {
         let before_created_at = before_created_at.unwrap_or(i64::MAX);
         let before_id = before_id
@@ -1257,8 +1262,9 @@ impl Database {
         rows.into_iter()
             .map(|row| {
                 let flow: Option<String> = row.try_get("oauth_driver")?;
+                let refresh_url: Option<String> = row.try_get("oauth_refresh_url")?;
                 project_account_transport(row, key_material, |account, credential| {
-                    project(account, credential, flow.as_deref());
+                    project(account, credential, flow.as_deref(), refresh_url.as_deref());
                 })
             })
             .collect()
@@ -1480,14 +1486,14 @@ pub(super) fn upstream_account_view_with_transport(
 fn project_account_transport(
     row: sqlx::any::AnyRow,
     key_material: &[u8],
-    project: impl FnOnce(&UpstreamAccountView, &UpstreamCredential),
+    project: impl FnOnce(&mut UpstreamAccountView, &UpstreamCredential),
 ) -> Result<UpstreamAccountView, AppError> {
     let ciphertext: Option<String> = row.try_get("credential_ciphertext")?;
     let mut view = upstream_account_view(row)?;
     if let Some(ciphertext) = ciphertext {
         let credential = open_credential(&ciphertext, key_material)?;
         view.attach_proxy_metadata(&credential, key_material)?;
-        project(&view, &credential);
+        project(&mut view, &credential);
     } else {
         view.can_update_transport_proxy = false;
     }

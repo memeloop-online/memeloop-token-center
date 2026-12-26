@@ -1170,7 +1170,12 @@ async fn proxy_with_cancellation_guard(
     json_parse.finish("completed", None, Some(request_body_length));
     let official_codex_client =
         crate::api::request_normalization::is_official_codex_user_agent(&headers);
-    let conversation_hints = conversation_hints(protocol, &headers, &original_request_json);
+    let conversation_hints = conversation_hints(
+        state.providers.client_session(&headers),
+        protocol,
+        &headers,
+        &original_request_json,
+    );
     tracing::info!(%request_id, phase = "request_shape", bytes = request_body_length, compaction_hint = conversation_hints.compaction, "proxy request metadata");
     let traffic_policy =
         proxy_diagnostics::Phase::new(diagnostic_context, "request_traffic_policy");

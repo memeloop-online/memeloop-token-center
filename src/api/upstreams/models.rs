@@ -908,8 +908,20 @@ async fn discover_models(
         .await?;
         return cursor_catalog(&state.plugins, binding, &body, blocking).await;
     }
-    if account.driver == crate::oauth::claude::PROVIDER_DRIVER {
-        return discover_claude_models(state, account, credential).await;
+    if let Some(provider) = state.providers.get(&account.driver)
+        && provider.component_adapter.is_none()
+        && provider
+            .protocols
+            .iter()
+            .any(|protocol| protocol == "anthropic")
+        && !provider
+            .request_compatibility
+            .anthropic_messages_headers
+            .is_empty()
+        && let Some(adapter) = &provider.oauth_adapter
+        && adapter.flow_kind == crate::provider::OAuthFlowKind::AuthorizationCodePkce
+    {
+        return discover_anthropic_models(state, account, credential, provider, adapter).await;
     }
     let plugins = state.plugins.clone();
     let driver = account.driver.clone();
@@ -1053,23 +1065,48 @@ async fn discover_models(
     parse_model_array(data).map(|models| ("openai_v1", models))
 }
 
-async fn discover_claude_models(
+async fn discover_anthropic_models(
     state: &AppState,
     account: &crate::provider::UpstreamAccountView,
     credential: &UpstreamCredential,
+    provider: &crate::provider::ProviderType,
+    adapter: &crate::provider::OAuthAdapterContribution,
 ) -> Result<(&'static str, Vec<DiscoveredUpstreamModel>), &'static str> {
     credential
         .validate(unix_millis())
         .map_err(|_| "credential_invalid")?;
-    crate::oauth::claude::claude_account_id(credential).map_err(|_| "credential_invalid")?;
-    let base_url = validate_config(&account.config).map_err(|_| "destination_invalid")?;
-    if base_url != "https://api.anthropic.com" && base_url != "https://api.anthropic.com/v1" {
-        return Err("destination_invalid");
+    if crate::oauth::authorization_code::supports_managed_transport(credential) {
+        crate::oauth::authorization_code::validate_installed_contribution(credential, adapter)
+            .map_err(|_| "credential_invalid")?;
+    } else {
+        let (flow, url) = state
+            .db
+            .upstream_oauth_lifecycle(account.id)
+            .await
+            .map_err(|_| "credential_invalid")?;
+        let legacy = state
+            .providers
+            .legacy_adapter(&account.driver, &flow)
+            .ok_or("credential_invalid")?;
+        crate::oauth::authorization_code::adopt_legacy(
+            credential,
+            legacy,
+            &account.driver,
+            &flow,
+            &url,
+        )
+        .map_err(|_| "credential_invalid")?;
     }
-    let endpoint = crate::oauth::claude::MODEL_ENDPOINT;
+    super::accounts::validate_provider_config_schema(state, &account.driver, &account.config)
+        .map_err(|_| "destination_invalid")?;
+    let base_url = validate_config(&account.config).map_err(|_| "destination_invalid")?;
+    let endpoint = format!(
+        "{}/v1/models",
+        base_url.strip_suffix("/v1").unwrap_or(&base_url)
+    );
     let client = network::client_for_oauth_url_no_retry(
         &state.http,
-        endpoint,
+        &endpoint,
         credential.proxy(),
         state.config.allow_oauth_loopback,
     )
@@ -1081,7 +1118,7 @@ async fn discover_claude_models(
         let mut cursor: Option<String> = None;
         let mut seen_cursors = std::collections::HashSet::new();
         loop {
-            let mut url = url::Url::parse(endpoint).map_err(|_| "destination_invalid")?;
+            let mut url = url::Url::parse(&endpoint).map_err(|_| "destination_invalid")?;
             {
                 let mut query = url.query_pairs_mut();
                 query.append_pair("limit", "100");
@@ -1091,12 +1128,15 @@ async fn discover_claude_models(
             }
             let request = credential
                 .apply(
-                    client
-                        .get(url)
-                        .header(header::ACCEPT, "application/json")
-                        .header("anthropic-version", "2023-06-01")
-                        .header("anthropic-beta", crate::oauth::claude::OAUTH_BETA_HEADER)
-                        .timeout(MODEL_CATALOG_TIMEOUT),
+                    crate::api::anthropic::apply_declared_request_headers(
+                        client
+                            .get(url)
+                            .header(header::ACCEPT, "application/json")
+                            .timeout(MODEL_CATALOG_TIMEOUT),
+                        &HeaderMap::new(),
+                        &provider.request_compatibility.anthropic_messages_headers,
+                    )
+                    .map_err(|_| "destination_invalid")?,
                     unix_millis(),
                 )
                 .map_err(|_| "credential_invalid")?;
@@ -1146,7 +1186,7 @@ async fn discover_claude_models(
                 body.extend_from_slice(&chunk);
             }
             let value: Value = serde_json::from_slice(&body).map_err(|_| "invalid_response")?;
-            let (page, next) = parse_claude_model_page(&value)?;
+            let (page, next) = parse_anthropic_model_page(&value)?;
             if models.len().saturating_add(page.len()) > MAX_MODEL_COUNT {
                 return Err("invalid_response");
             }
@@ -1160,14 +1200,14 @@ async fn discover_claude_models(
         if models.is_empty() {
             return Err("empty_catalog_protected");
         }
-        parse_discovered_models(models).map(|models| ("claude_models", models))
+        parse_discovered_models(models).map(|models| ("anthropic_models", models))
     };
     tokio::time::timeout(MODEL_CATALOG_TIMEOUT, discovery)
         .await
         .unwrap_or(Err("connection_failed"))
 }
 
-fn parse_claude_model_page(
+fn parse_anthropic_model_page(
     value: &Value,
 ) -> Result<(Vec<DiscoveredUpstreamModel>, Option<String>), &'static str> {
     if value.get("error").is_some() {
@@ -2894,8 +2934,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_catalog_requires_explicit_complete_pages() {
-        let (models, cursor) = parse_claude_model_page(&json!({
+    fn anthropic_catalog_requires_explicit_complete_pages() {
+        let (models, cursor) = parse_anthropic_model_page(&json!({
             "data": [{"id": "claude-a"}], "has_more": true, "last_id": "claude-a"
         }))
         .unwrap();
@@ -2903,7 +2943,7 @@ mod tests {
         assert_eq!(models[0].protocol, "anthropic");
         assert_eq!(cursor.as_deref(), Some("claude-a"));
         assert!(
-            parse_claude_model_page(&json!({
+            parse_anthropic_model_page(&json!({
                 "data": [{"id": "claude-b"}], "has_more": false, "last_id": "claude-b"
             }))
             .unwrap()
@@ -2917,7 +2957,7 @@ mod tests {
             json!({"data": [{"id": "bad\nmodel"}], "has_more": false}),
             json!({"error": {"type": "error"}, "data": [], "has_more": false}),
         ] {
-            assert!(parse_claude_model_page(&invalid).is_err());
+            assert!(parse_anthropic_model_page(&invalid).is_err());
         }
     }
 

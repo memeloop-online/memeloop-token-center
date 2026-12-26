@@ -1346,10 +1346,6 @@ pub(crate) fn public_error_sentences(code: &str) -> Option<(&'static str, &'stat
             "换取 OAuth 令牌时上游返回了失败状态",
             "the upstream returned an unsuccessful status from the OAuth token endpoint",
         ),
-        "claude_oauth_authorization_failed" => (
-            "请求失败。失败阶段 claude_oauth_authorization_failed",
-            "Claude OAuth authorization failed",
-        ),
         "openai_codex_authorization_failed" => (
             "请求失败。失败阶段 openai_codex_authorization_failed",
             "OpenAI Codex authorization failed",
