@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -590,6 +590,7 @@ pub(crate) struct ReturnDocumentAccumulator {
     blocks: BTreeMap<u64, Value>,
     tool_inputs: BTreeMap<u64, String>,
     responses: BTreeMap<u64, Value>,
+    finished_items: BTreeSet<u64>,
     response_parts: BTreeMap<(u64, bool, u64), Value>,
 }
 
@@ -604,6 +605,7 @@ impl ReturnDocumentAccumulator {
             blocks,
             tool_inputs,
             responses,
+            finished_items,
             response_parts,
         } = self;
         let event = value.get("type").and_then(Value::as_str).unwrap_or("");
@@ -624,6 +626,9 @@ impl ReturnDocumentAccumulator {
                             })
                         })
                         .unwrap_or(position as u64);
+                    if finished_items.contains(&index) {
+                        continue;
+                    }
                     let target = responses
                         .entry(index)
                         .or_insert_with(|| Value::Object(Map::new()));
@@ -663,10 +668,13 @@ impl ReturnDocumentAccumulator {
                 value.get("output_index").and_then(Value::as_u64),
                 value.get("item"),
             ) {
-                responses.insert(index, item.clone());
                 if event == "response.output_item.done" {
+                    finished_items.insert(index);
                     response_parts.retain(|(output, _, _), _| *output != index);
+                } else if finished_items.contains(&index) {
+                    return;
                 }
+                responses.insert(index, item.clone());
             }
             return;
         }
@@ -680,6 +688,9 @@ impl ReturnDocumentAccumulator {
                 .get("output_index")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            if finished_items.contains(&index) {
+                return;
+            }
             let item = responses.entry(index).or_insert_with(|| match event {
                 "response.function_call_arguments.delta" => serde_json::json!({"type":"function_call","arguments":"","status":"partial"}),
                 "response.reasoning_summary_text.delta" => serde_json::json!({"type":"reasoning","summary":[],"status":"partial"}),
@@ -885,9 +896,19 @@ impl ReturnDocumentAccumulator {
             mut blocks,
             tool_inputs,
             mut responses,
+            finished_items,
             response_parts,
         } = self;
-        if let Some(value) = completed {
+        if let Some(mut value) = completed {
+            if let Some(output) = value.get_mut("output").and_then(Value::as_array_mut)
+                && output.is_empty()
+            {
+                output.extend(
+                    finished_items
+                        .into_iter()
+                        .filter_map(|i| responses.remove(&i)),
+                );
+            }
             return Some(value);
         }
         for ((index, summary, _), part) in response_parts {
@@ -2781,6 +2802,18 @@ mod semantic_partial_stream_contracts {
         assert_eq!(parts[1].call_id.as_deref(), Some("call-kept"));
         assert_eq!(parts[1].arguments.as_ref().unwrap()["x"], 1);
         assert_eq!(response["status"], "partial");
+    }
+
+    #[test]
+    fn empty_completed_output_keeps_finished_items_but_not_drafts() {
+        let item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"final answer"}]});
+        let response = accumulate(vec![
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"draft"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":item}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","content":[]}}),
+            json!({"type":"response.completed","response":{"output":[],"status":"completed"}}),
+        ]);
+        assert_eq!(response, json!({"output":[item],"status":"completed"}));
     }
 
     #[test]
