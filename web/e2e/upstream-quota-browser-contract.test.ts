@@ -87,6 +87,24 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
     // Exercise the real UpstreamQuota, with fetch replaced by the strict local fixture.
     const quotaUrl = `${base}/e2e/fixtures/upstream-quota.html?mode=unknown`;
     await page.goto(quotaUrl);
+    const history = page.getByRole('button', { name: 'Quota cycle history', exact: true });
+    await history.waitFor();
+    assert.equal(await page.evaluate(() => window.quotaReads), 0);
+    await history.click();
+    const cycles = page.locator('.upstream-quota-window');
+    await cycles.first().getByText('Used: 0%', { exact: true }).waitFor();
+    assert.equal(await cycles.count(), 2);
+    assert.match(await cycles.first().innerText(), /Weekly usage at the same observation: .*75%/);
+    assert.match(await cycles.last().innerText(), /Used: Unknown/);
+    assert.equal(await page.getByText('alpha · 0 USD · Requests: 0', { exact: true }).count(), 2);
+    assert.equal(await page.getByText('alpha · 0.000001 EUR · Requests: 2', { exact: true }).count(), 2);
+    assert.equal(await page.getByText(/Requests: 4/).count(), 0);
+    await page.getByRole('button', { name: 'Previous 7 days' }).click();
+    await page.getByText('No completed cycles recorded for this range.').waitFor();
+    assert.equal(await cycles.count(), 0);
+    await history.click();
+    assert.equal(await page.evaluate(() => window.quotaReads), 2);
+    await page.goto(quotaUrl);
     const view = page.getByRole('button', { name: 'View quota', exact: true });
     await view.waitFor();
     assert.deepEqual(await page.evaluate(() => [window.quotaReads, window.quotaWrites]), [0, 0]);

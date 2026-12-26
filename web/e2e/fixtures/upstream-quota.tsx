@@ -48,6 +48,24 @@ let operation = { id: 'mock-operation', upstream_account_id: 'quota-account', st
 window.fetch = async (_input, init) => {
   const url = new URL(String(_input), location.origin);
   const method = init?.method ?? 'GET';
+  if (url.origin === location.origin && url.pathname === '/internal/v1/upstreams/quota/history' && method === 'POST') {
+    window.quotaReads++;
+    const body = JSON.parse(String(init?.body));
+    if (body.tenant_external_id !== 'default' || JSON.stringify(body.account_ids) !== '["quota-account"]'
+      || body.to - body.from !== 604_800_000) return Response.json({}, { status: 400 });
+    const cycle = {
+      upstream_account_id: 'quota-account', reset_at: now - 1000, observed_at: now - 60000,
+      weekly: [{ id: 'code:secondary_window', period_seconds: 604800, remaining_fraction: 0.25 }],
+      costs: [
+        { model: 'alpha', currency: 'USD', cost_micros: 0, requests: 0 },
+        { model: 'alpha', currency: 'EUR', cost_micros: 1, requests: 2 },
+      ],
+    };
+    return Response.json({ cost_basis: 'mtc_recorded', results: body.to <= cycle.reset_at ? [] : [
+      { ...cycle, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 1 },
+      { ...cycle, window_id: 'code:secondary_window', period_seconds: 604800, remaining_fraction: null, weekly: [] },
+    ] });
+  }
   const quota = '/internal/v1/upstreams/quota-account/quota';
   const reset = '/internal/v1/upstreams/quota-account/quota-reset/';
   if (url.origin !== location.origin || url.searchParams.get('tenant_external_id') !== 'default'
