@@ -234,8 +234,19 @@ impl ObjectStore for InMemory {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(InMemoryUpload {
+            create: false,
             location: location.clone(),
             attributes: opts.attributes,
+            parts: vec![],
+            storage: Arc::clone(&self.storage),
+        }))
+    }
+
+    async fn put_multipart_create(&self, path: &Path) -> Result<Box<dyn MultipartUpload>> {
+        Ok(Box::new(InMemoryUpload {
+            create: true,
+            location: path.clone(),
+            attributes: Default::default(),
             parts: vec![],
             storage: Arc::clone(&self.storage),
         }))
@@ -527,6 +538,7 @@ impl InMemory {
 
 #[derive(Debug)]
 struct InMemoryUpload {
+    create: bool,
     location: Path,
     attributes: Attributes,
     parts: Vec<PutPayload>,
@@ -545,7 +557,14 @@ impl MultipartUpload for InMemoryUpload {
         let mut buf = Vec::with_capacity(cap);
         let parts = self.parts.iter().flatten();
         parts.for_each(|x| buf.extend_from_slice(x));
-        let etag = self.storage.write().insert(
+        let mut storage = self.storage.write();
+        if self.create && storage.map.contains_key(&self.location) {
+            return Err(Error::AlreadyExists {
+                path: self.location.to_string(),
+            }
+            .into());
+        }
+        let etag = storage.insert(
             &self.location,
             buf.into(),
             std::mem::take(&mut self.attributes),

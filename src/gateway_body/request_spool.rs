@@ -80,7 +80,7 @@ pub(crate) fn source_retry_delay(id: uuid::Uuid, failures: &mut u32) -> std::tim
 
 #[derive(Clone)]
 enum DurableRequestBodies {
-    Archive(crate::archive::ArchiveStore),
+    Archive(Arc<crate::archive::ArchiveStore>),
     #[cfg(test)]
     Memory(Arc<MemoryObjectStore>),
 }
@@ -133,7 +133,7 @@ impl DurableRequestBodies {
     #[cfg(test)]
     async fn wait_failed_retry_fixture(&self) -> bool {
         let archive = match self {
-            Self::Archive(archive) => Some(archive.clone()),
+            Self::Archive(archive) => Some(archive.as_ref().clone()),
             Self::Memory(store) => store.backing.lock().unwrap().clone(),
         };
         match archive {
@@ -396,7 +396,7 @@ impl RequestSpoolAdmission {
     pub(crate) fn with_archive(mut self, archive: crate::archive::ArchiveStore) -> Self {
         let usage = Arc::get_mut(&mut self.usage)
             .expect("durable store is attached before the admission is shared");
-        usage.durable = Some(DurableRequestBodies::Archive(archive));
+        usage.durable = Some(DurableRequestBodies::Archive(Arc::new(archive)));
         self
     }
 
@@ -508,7 +508,7 @@ impl RequestSpoolAdmission {
         let mut parsed_json = None;
         let (body, carrier, digest) = if let Some(memory) = memory {
             let archive = match &durable {
-                Some(DurableRequestBodies::Archive(archive)) => Some(archive.clone()),
+                Some(DurableRequestBodies::Archive(archive)) => Some(archive.as_ref().clone()),
                 _ => None,
             };
             let staging = object_key
@@ -789,7 +789,7 @@ impl RequestSpool {
                 let _ = self
                     .shared
                     .durable
-                    .set(DurableRequestBodies::Archive(archive.clone()));
+                    .set(DurableRequestBodies::Archive(Arc::new(archive.clone())));
             }
             // There was no upload backend at capture. Do not discard the only
             // original or pretend that a failed-metadata task owns its bytes.

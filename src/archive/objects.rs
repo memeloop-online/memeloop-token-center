@@ -58,9 +58,7 @@ impl ArchiveStore {
     }
 
     pub async fn delete(&self, location: &str) -> Result<(), AppError> {
-        if location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
-            || location.starts_with(super::routing::LEGACY_STAGING_PREFIX)
-        {
+        if self.requires_typed_cleanup(location) {
             return Err(AppError::storage(
                 "archive_typed_objects_require_cleanup_capability",
             ));
