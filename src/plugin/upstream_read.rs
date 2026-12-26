@@ -29,7 +29,9 @@ mod quota {
     });
 }
 
-pub(crate) use quota::exports::memeloop::upstream_read::period_usage::{Evidence, Usage};
+#[cfg(test)]
+pub(crate) use quota::exports::memeloop::upstream_read::period_usage::Window;
+pub(crate) use quota::exports::memeloop::upstream_read::period_usage::{Evidence, Source, Usage};
 
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -67,11 +69,8 @@ pub struct ReadFields {
     pub plan_end: u32,
     pub period_end: u32,
     pub usage: u32,
-    pub included_spend: u32,
-    pub included_limit: u32,
-    pub total_percent: u32,
-    pub auto_percent: u32,
-    pub api_percent: u32,
+    pub amounts: Vec<u32>,
+    pub percentages: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -89,6 +88,19 @@ impl UpstreamReadContribution {
 
 pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
     let contributions = &manifest.contributions;
+    if contributions
+        .providers
+        .iter()
+        .any(|p| p.id == crate::oauth::LEGACY_READ_DRIVER)
+        && contributions
+            .upstream_read
+            .as_ref()
+            .is_none_or(|read| read.connect.is_none())
+    {
+        return Err(AppError::BadRequest(
+            "legacy read accounts require a verified read provider".into(),
+        ));
+    }
     if let Some(refresh) = &contributions.model_catalog_refresh {
         let driver = &refresh.provider_id;
         let native = contributions
@@ -144,10 +156,16 @@ pub(super) fn validate(manifest: &PluginManifest) -> Result<(), AppError> {
             .ok_or_else(invalid)?;
         let endpoint = reqwest::Url::parse(origin).map_err(|_| invalid())?;
         if contribution.drivers != [provider.id.as_str()]
+            || rpc
+                .fields
+                .amounts
+                .iter()
+                .any(|field| rpc.fields.percentages.contains(field))
             || provider.component_adapter.is_some()
             || provider.generation_adapter.is_some()
             || provider.oauth_adapter.as_ref().is_none_or(|oauth| {
-                !oauth.refresh_url.starts_with(&format!("{origin}/"))
+                oauth.flow_kind != crate::provider::OAuthFlowKind::CursorPkce
+                    || !oauth.refresh_url.starts_with(&format!("{origin}/"))
                     || !oauth.poll_url.starts_with(&format!("{origin}/"))
             })
             || endpoint.scheme() != "https"
@@ -274,7 +292,7 @@ impl PluginRuntime {
             .map_err(|_| "quota_plugin_unavailable")?;
         bindings
             .memeloop_upstream_read_period_usage()
-            .call_decode_period(&mut store, *fields)
+            .call_decode_period(&mut store, fields)
             .map_err(|_| "quota_plugin_unavailable")
     }
 

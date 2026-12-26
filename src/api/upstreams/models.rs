@@ -1908,11 +1908,8 @@ mod tests {
         let fields = crate::plugin::upstream_read::Evidence {
             period_end: None,
             plan_end: Some(1_800_000_123_456),
-            included_spend: Some(20),
-            included_limit: Some(80),
-            total_percent: None,
-            auto_percent: Some(0.0),
-            api_percent: None,
+            amounts: vec![(2, 20), (5, 80)],
+            percentages: vec![(12, 0.0)],
         };
         if !with_quota {
             assert!(providers.connect_reader(driver, &config).is_err());
@@ -1938,8 +1935,15 @@ mod tests {
             .decode_period_usage(package, driver, &fields)
             .unwrap();
         assert_eq!(usage.reset_at, Some(1_800_000_123_456));
-        assert_eq!(usage.included, Some(25.0));
-        assert_eq!((usage.auto, usage.api), (Some(0.0), None));
+        assert_eq!(usage.windows.len(), 2);
+        assert!(matches!(
+            usage.windows[0].basis,
+            crate::plugin::upstream_read::Source::Ratio((2, 5))
+        ));
+        assert!(matches!(
+            usage.windows[1].basis,
+            crate::plugin::upstream_read::Source::Reported(12)
+        ));
         let body = [
             10, 3, 10, 1, b'z', 10, 6, 10, 1, b'a', 66, 1, b'k', 10, 3, 10, 1, b'z',
         ];

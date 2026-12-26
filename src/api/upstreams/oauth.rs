@@ -635,6 +635,13 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
             body.provider_driver
         )));
     }
+    // The contributed provider is presented through the adapter endpoint,
+    // but existing polling accounts retain their durable identity lifecycle.
+    let lifecycle = if state.providers.has_connect_reader(&body.provider_driver) {
+        crate::oauth::LEGACY_READ_DRIVER
+    } else {
+        "provider_adapter"
+    };
     let reauthorize = reauthorization_target_from_public_config(
         &state,
         body.upstream_account_id,
@@ -642,7 +649,7 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
         &body.account_name,
         &body.provider_driver,
         &mut body.provider_config,
-        "provider_adapter",
+        lifecycle,
     )
     .await?;
     let (_, secret_patch) =
@@ -656,7 +663,7 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
                 &body.tenant_external_id,
                 target.expected_updated_at,
                 target.expected_credential_generation,
-                "provider_adapter",
+                lifecycle,
                 state.config.key_pepper.as_bytes(),
             )
             .await?
@@ -688,7 +695,7 @@ pub(in crate::api) async fn start_provider_adapter_oauth(
                     poll_url: adapter.poll_url.clone(),
                     refresh_url: adapter.refresh_url.clone(),
                 },
-                oauth_driver: "provider_adapter".to_owned(),
+                oauth_driver: lifecycle.to_owned(),
                 proxy_url: session_proxy_url,
                 reauthorize,
             },

@@ -218,8 +218,12 @@
                 "headers": { "type": "object", "additionalProperties": { "type": "string" } },
                 "fields": {
                   "type": "object",
-                  "required": ["models", "model_id", "plan", "plan_name", "plan_end", "period_end", "usage", "included_spend", "included_limit", "total_percent", "auto_percent", "api_percent"],
-                  "maxProperties": 12,
+                  "required": ["models", "model_id", "plan", "plan_name", "plan_end", "period_end", "usage", "amounts", "percentages"],
+                  "maxProperties": 9,
+                  "properties": {
+                    "amounts": {"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":536870911}},
+                    "percentages": {"type":"array","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":536870911}}
+                  },
                   "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 536870911 }
                 }
               }

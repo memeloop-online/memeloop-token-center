@@ -5,7 +5,7 @@ use crate::connect_read::{
     self, Method,
     proto::{Field, WireValue, fields},
 };
-use crate::plugin::upstream_read::{Evidence, ReadFields, Usage};
+use crate::plugin::upstream_read::{Evidence, ReadFields, Source, Usage};
 
 pub(super) async fn read(
     state: &AppState,
@@ -116,12 +116,6 @@ fn integer(fields: &[Field<'_>], number: u32) -> Result<Option<u64>, &'static st
     }
 }
 
-fn amount(fields: &[Field<'_>], number: u32) -> Result<Option<u64>, &'static str> {
-    // Signed int32 plan fields are used only for the first-party percent ratio.
-    // Their unit is unverified; never label them dollars/cents/tokens.
-    Ok(integer(fields, number)?.filter(|&value| i32::try_from(value).is_ok()))
-}
-
 fn instant(fields: &[Field<'_>], number: u32) -> Result<Option<i64>, &'static str> {
     Ok(integer(fields, number)?
         .and_then(|value| i64::try_from(value).ok())
@@ -191,48 +185,76 @@ fn project_usage(
         return Err("quota_usage_unavailable");
     };
     let plan = decode(plan)?;
+    let mut amounts = Vec::new();
+    let mut percentages = Vec::new();
+    for &key in &mapping.amounts {
+        if let Some(value) = integer(&plan, key)? {
+            amounts.push((key, value));
+        }
+    }
+    for &key in &mapping.percentages {
+        if let Some(value) = percent(&plan, key)? {
+            percentages.push((key, value));
+        }
+    }
     Ok(Evidence {
         period_end: instant(&outer, mapping.period_end)?.map(|value| value as u64),
         plan_end: fallback_reset.map(|value| value as u64),
-        included_spend: amount(&plan, mapping.included_spend)?,
-        included_limit: amount(&plan, mapping.included_limit)?,
-        total_percent: percent(&plan, mapping.total_percent)?,
-        auto_percent: percent(&plan, mapping.auto_percent)?,
-        api_percent: percent(&plan, mapping.api_percent)?,
+        amounts,
+        percentages,
     })
 }
 
-fn included_ratio(fields: &Evidence) -> Option<f64> {
-    fields
-        .included_spend
-        .zip(fields.included_limit)
-        .filter(|(_, limit)| *limit > 0)
-        .map(|(used, limit)| used as f64 / limit as f64 * 100.0)
-}
-
 fn render(fields: &Evidence, usage: Usage) -> Result<Vec<QuotaWindow>, &'static str> {
-    // A component cannot supply a reset, add windows or replace an explicit
-    // supplier percentage. The only derived value is the included ratio.
-    if usage.reset_at
-        != fields
-            .period_end
-            .or(fields.plan_end)
-            .map(|value| value as i64)
-        || usage.auto != fields.auto_percent
-        || usage.api != fields.api_percent
-        || usage.included != fields.total_percent.or_else(|| included_ratio(fields))
+    const INVALID: &str = "quota_invalid_payload";
+    if usage.windows.is_empty()
+        || usage.reset_at.is_some_and(|reset| {
+            reset <= 0 || ![fields.period_end, fields.plan_end].contains(&Some(reset as u64))
+        })
     {
-        return Err("quota_invalid_payload");
+        return Err(INVALID);
     }
-    let reset_at = usage.reset_at;
-    let mut result = vec![row("included", "Included plan", reset_at, usage.included)];
-    for (id, label, used_percent) in [
-        ("auto", "Auto usage", usage.auto),
-        ("api", "API usage", usage.api),
-    ] {
-        if used_percent.is_some() {
-            result.push(row(id, label, reset_at, used_percent));
+    let amount = |key| {
+        fields
+            .amounts
+            .iter()
+            .find(|(id, _)| *id == key)
+            .map(|(_, value)| *value)
+            .ok_or(INVALID)
+    };
+    let mut result = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for window in &usage.windows {
+        if window.id.is_empty()
+            || !window
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            || !ids.insert(&window.id)
+            || window.label.trim().is_empty()
+            || window.label.chars().any(char::is_control)
+        {
+            return Err(INVALID);
         }
+        let used = match window.basis {
+            Source::Unknown => None,
+            Source::Reported(key) => Some(
+                fields
+                    .percentages
+                    .iter()
+                    .find(|(id, _)| *id == key)
+                    .ok_or(INVALID)?
+                    .1,
+            ),
+            Source::Ratio((numerator, denominator)) => {
+                let limit = amount(denominator)?;
+                if limit == 0 || numerator == denominator {
+                    return Err(INVALID);
+                }
+                Some(amount(numerator)? as f64 / limit as f64 * 100.0)
+            }
+        };
+        result.push(row(&window.id, &window.label, usage.reset_at, used));
     }
     Ok(result)
 }
@@ -240,39 +262,62 @@ fn render(fields: &Evidence, usage: Usage) -> Result<Vec<QuotaWindow>, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::upstream_read::Window;
 
-    const SAMPLE: ReadFields = ReadFields {
-        models: 1,
-        model_id: 1,
-        plan: 1,
-        plan_name: 1,
-        plan_end: 4,
-        period_end: 2,
-        usage: 3,
-        included_spend: 2,
-        included_limit: 5,
-        total_percent: 14,
-        auto_percent: 12,
-        api_percent: 13,
-    };
+    fn sample() -> ReadFields {
+        ReadFields {
+            models: 1,
+            model_id: 1,
+            plan: 1,
+            plan_name: 1,
+            plan_end: 4,
+            period_end: 2,
+            usage: 3,
+            amounts: vec![2, 5],
+            percentages: vec![14, 12, 13],
+        }
+    }
 
     fn metadata(bytes: &[u8]) -> Result<Metadata, &'static str> {
-        project_metadata(bytes, &SAMPLE)
+        project_metadata(bytes, &sample())
     }
 
     fn project(bytes: &[u8], reset: Option<i64>) -> Result<Evidence, &'static str> {
-        project_usage(bytes, reset, &SAMPLE)
+        project_usage(bytes, reset, &sample())
+    }
+
+    fn window(basis: Source) -> Window {
+        Window {
+            id: "sample".into(),
+            label: "Sample".into(),
+            basis,
+        }
     }
 
     fn sample_usage(fields: &Evidence) -> Usage {
+        let mut windows = vec![window(Source::Unknown)];
+        if let [(2, used), (5, limit)] = fields.amounts.as_slice()
+            && i32::try_from(*used).is_ok()
+            && *limit > 0
+        {
+            windows[0].basis = Source::Ratio((2, 5));
+        }
+        for &(key, _) in &fields.percentages {
+            if key == 14 {
+                windows[0].basis = Source::Reported(key);
+            } else {
+                windows.push(Window {
+                    id: key.to_string(),
+                    ..window(Source::Reported(key))
+                });
+            }
+        }
         Usage {
             reset_at: fields
                 .period_end
                 .or(fields.plan_end)
                 .map(|value| value as i64),
-            included: fields.total_percent.or_else(|| included_ratio(fields)),
-            auto: fields.auto_percent,
-            api: fields.api_percent,
+            windows,
         }
     }
 
@@ -315,9 +360,9 @@ mod tests {
 
     #[test]
     fn projected_quota_cannot_add_unknown_windows_or_change_supplier_values() {
-        let ratio = project(&bytes(3, &[number(2, 20), number(5, 80)].concat()), None).unwrap();
+        let ratio = project(&bytes(3, &[number(2, 20), number(5, 0)].concat()), None).unwrap();
         let fabricated = Usage {
-            included: Some(90.0),
+            windows: vec![window(Source::Ratio((2, 5)))],
             ..sample_usage(&ratio)
         };
         assert!(matches!(
@@ -328,15 +373,15 @@ mod tests {
         let fields = project(&bytes(3, &plan), None).unwrap();
         for invalid in [
             Usage {
-                included: Some(1.0),
+                windows: vec![window(Source::Reported(90))],
                 ..sample_usage(&fields)
             },
             Usage {
-                included: None,
+                windows: vec![],
                 ..sample_usage(&fields)
             },
             Usage {
-                api: Some(0.0),
+                windows: vec![window(Source::Unknown), window(Source::Reported(14))],
                 ..sample_usage(&fields)
             },
             Usage {

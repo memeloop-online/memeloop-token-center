@@ -11,22 +11,30 @@ world upstream-read-plugin {
 }
 
 interface period-usage {
-    // Only allowlisted numeric DashboardService fields. Absence is not zero.
+    // Only allowlisted numeric fields. Absence is not zero.
     record evidence {
         period-end: option<u64>,
         plan-end: option<u64>,
-        included-spend: option<u64>,
-        included-limit: option<u64>,
-        total-percent: option<f64>,
-        auto-percent: option<f64>,
-        api-percent: option<f64>,
+        amounts: list<tuple<u32, u64>>,
+        percentages: list<tuple<u32, f64>>,
+    }
+
+    // Select evidence by field number; never supply a synthetic percentage.
+    variant source {
+        unknown,
+        reported(u32),
+        ratio(tuple<u32, u32>),
+    }
+
+    record window {
+        id: string,
+        label: string,
+        basis: source,
     }
 
     record usage {
         reset-at: option<s64>,
-        included: option<f64>,
-        auto: option<f64>,
-        api: option<f64>,
+        windows: list<window>,
     }
 
     decode-period: func(fields: evidence) -> usage;

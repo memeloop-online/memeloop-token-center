@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: 9ea74e42958416aee13aae630453f283d15b412d
+          ref: 1d54cf2e564d1aa093adb0705b58993fd21ee29e
           path: .cursor-reader
           sparse-checkout: plugin-sources/cursor-read
           persist-credentials: false
