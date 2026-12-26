@@ -5,6 +5,7 @@ use crate::{
 };
 use futures_util::TryStreamExt;
 use std::collections::BTreeMap;
+mod history;
 
 #[derive(Clone, Default)]
 pub(super) struct QuotaBatch {
@@ -268,9 +269,24 @@ impl Database {
             && observation.account_id == target.account_id
             && observation.generation == target.generation
             && observation.config_revision == target.config_revision
+            && self
+                .publish_accepted_quota_observation(&mut transaction, observation)
+                .await?
+            && observation.provider == "openai-codex"
+            && self
+                .schema_track
+                .get()
+                .is_some_and(|track| track.linear_generation() >= 178)
         {
-            self.publish_accepted_quota_observation(&mut transaction, observation)
-                .await?;
+            // A failed analytics write must not roll back routing recovery.
+            let mut history_tx = sqlx::Acquire::begin(&mut transaction).await?;
+            match history::record(&mut history_tx, target.tenant_id, observation).await {
+                Ok(()) => history_tx.commit().await?,
+                Err(error) => {
+                    history_tx.rollback().await?;
+                    tracing::warn!(%error, account_id = %target.account_id, "quota history write failed; retry on next observation");
+                }
+            }
         }
         transaction.commit().await?;
         Ok(())
@@ -291,14 +307,14 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
         observation: &RoutingQuotaObservation,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let now = unix_millis();
         if observation.started_at < 0
             || observation.started_at > observation.observed_at
             || observation.observed_at > now
             || observation.valid_until <= observation.observed_at
         {
-            return Ok(());
+            return Ok(false);
         }
         let json = serde_json::to_string(observation)
             .map_err(|_| AppError::internal("quota_observation_serialize"))?;
@@ -321,7 +337,7 @@ impl Database {
             self.recover_supplier_quota_from_usage(transaction, observation)
                 .await?;
         }
-        Ok(())
+        Ok(published == 1)
     }
 
     async fn recover_supplier_quota_from_usage(
