@@ -51,7 +51,8 @@ async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
     let db = &fixture.state.db;
     let prefix = 2 * CLAIM_PAGE_MIN;
     let released = CLAIM_PAGE_MIN + 1;
-    let probe_turn = 2 * i64::from(CLAIM_REVISIT_INTERVAL);
+    // The second warm-up poll already counts as the first continuation.
+    let probe_turn = 2 * i64::from(CLAIM_REVISIT_INTERVAL) - 1;
     // Single-slot FIFO, retry, rebuild, and recent-without-snapshots (overflow).
     for turn in [0, 2, 3, 1] {
         let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
