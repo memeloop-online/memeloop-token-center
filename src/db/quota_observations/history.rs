@@ -41,20 +41,6 @@ pub(super) async fn record(
 }
 
 impl Database {
-    pub(super) async fn store_quota_history(&self, tenant: Uuid, sample: &RoutingQuotaObservation) {
-        let result: Result<(), AppError> = async {
-            let mut tx = self.begin_write_transaction().await?;
-            record(&mut tx, tenant, sample).await?;
-            tx.commit().await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = result {
-            tracing::warn!(%error, account_id = %sample.account_id, observed_at = sample.observed_at,
-                "quota history write failed; observation needs replay");
-        }
-    }
-
     pub(super) fn supports_quota_history(&self) -> bool {
         self.schema_track
             .get()

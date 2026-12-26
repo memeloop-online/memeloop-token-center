@@ -586,10 +586,19 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     // Publication and both recovery fields share the caller transaction.
     // Aborting after every mutation must retain the original lease and blockers.
     let mut aborted = db.begin_write_transaction().await.unwrap();
-    let _ = db
-        .publish_accepted_quota_observation(&mut aborted, &value)
+    db.publish_accepted_quota_observation(&mut aborted, &value)
         .await
         .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM upstream_quota_history WHERE upstream_account_id=$1",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&mut *aborted)
+        .await
+        .unwrap(),
+        1
+    );
     aborted.rollback().await.unwrap();
     let unpublished: Option<String> = sqlx::query_scalar(
         "SELECT observation_json FROM upstream_quota_observations WHERE upstream_account_id=$1",
@@ -749,26 +758,17 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     sqlx::query("UPDATE upstream_quota_observations SET lease_id=$2,lease_until=$3 WHERE upstream_account_id=$1")
         .bind(account.id.to_string()).bind(old_background_lease.to_string()).bind(now+30_000).execute(&db.pool).await.unwrap();
     db.publish_manual_quota_observation(&newer).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let evidence: String = sqlx::query_scalar(
-                "SELECT observation_json FROM upstream_quota_history WHERE upstream_account_id=$1 AND reset_at=$2",
-            )
-            .bind(account.id.to_string())
-            .bind(now + 86_400_000)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            let saved: RoutingQuotaObservation = serde_json::from_str(&evidence).unwrap();
-            if saved.observed_at == now {
-                assert_eq!(saved.windows[0].remaining_fraction, Some(0.88));
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
+    let evidence: String = sqlx::query_scalar(
+        "SELECT observation_json FROM upstream_quota_history WHERE upstream_account_id=$1 AND reset_at=$2",
+    )
+    .bind(account.id.to_string())
+    .bind(now + 86_400_000)
+    .fetch_one(&db.pool)
     .await
-    .expect("manual publication updates history after commit");
+    .unwrap();
+    let saved: RoutingQuotaObservation = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(saved.observed_at, now);
+    assert_eq!(saved.windows[0].remaining_fraction, Some(0.88));
     let mut rejected = newer.clone();
     rejected.started_at += 1;
     rejected.observed_at = now;

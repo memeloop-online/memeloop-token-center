@@ -282,13 +282,9 @@ impl Database {
             && observation.account_id == target.account_id
             && observation.generation == target.generation
             && observation.config_revision == target.config_revision
-            && let Some(tenant) = self
-                .publish_accepted_quota_observation(&mut transaction, observation)
-                .await?
         {
-            transaction.commit().await?;
-            self.store_quota_history(tenant, observation).await;
-            return Ok(());
+            self.publish_accepted_quota_observation(&mut transaction, observation)
+                .await?;
         }
         transaction.commit().await?;
         Ok(())
@@ -299,16 +295,9 @@ impl Database {
         observation: &RoutingQuotaObservation,
     ) -> Result<(), AppError> {
         let mut transaction = self.begin_write_transaction().await?;
-        let accepted = self
-            .publish_accepted_quota_observation(&mut transaction, observation)
+        self.publish_accepted_quota_observation(&mut transaction, observation)
             .await?;
         transaction.commit().await?;
-        // Operator requests must not wait for history locks or another pool slot.
-        if let Some(tenant) = accepted {
-            let db = self.clone();
-            let sample = observation.clone();
-            tokio::spawn(async move { db.store_quota_history(tenant, &sample).await });
-        }
         Ok(())
     }
 
@@ -316,7 +305,7 @@ impl Database {
         &self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Any>,
         observation: &RoutingQuotaObservation,
-    ) -> Result<Option<Uuid>, AppError> {
+    ) -> Result<(), AppError> {
         let now = unix_millis();
         if observation.started_at < 0
             || observation.started_at > observation.observed_at
@@ -324,7 +313,7 @@ impl Database {
             || observation.valid_until <= now
             || !valid_windows(observation, now)
         {
-            return Ok(None);
+            return Ok(());
         }
         let json = serde_json::to_string(observation)
             .map_err(|_| AppError::internal("quota_observation_serialize"))?;
@@ -347,16 +336,18 @@ impl Database {
             .bind(observation.observed_at).bind(observation.started_at).bind(&observation.provider)
             .fetch_optional(&mut **transaction).await?;
         let Some(tenant) = published else {
-            return Ok(None);
+            return Ok(());
         };
         self.recover_supplier_quota_from_usage(transaction, observation)
             .await?;
-        if !self.supports_quota_history() || history::cycles(observation).next().is_none() {
-            return Ok(None);
+        // Retain the last reading even if the worker exits at the reset boundary.
+        // Only quota refreshes reach this transaction; cost queries run on demand.
+        if self.supports_quota_history() && history::cycles(observation).next().is_some() {
+            let tenant =
+                Uuid::parse_str(&tenant).map_err(|_| AppError::internal("quota_history_tenant"))?;
+            history::record(transaction, tenant, observation).await?;
         }
-        Uuid::parse_str(&tenant)
-            .map(Some)
-            .map_err(|_| AppError::internal("quota_history_tenant"))
+        Ok(())
     }
 
     async fn recover_supplier_quota_from_usage(
