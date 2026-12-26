@@ -72,6 +72,7 @@ mod session_response;
 mod session_response_worker;
 mod simple_http;
 pub mod supplier_error;
+mod terminal_journal;
 mod upstream_quota;
 #[cfg(windows)]
 mod windows_dir;
@@ -419,7 +420,7 @@ impl AppState {
             pending_path,
             db.independent_persistence_pool_for("pending-terminals"),
             archive.clone(),
-            background,
+            runtime_role.filter(|_| background),
         );
         // The projector consumes durable canonical receipts, not application
         // plugins. A separate process owns plugin activation and refresh.

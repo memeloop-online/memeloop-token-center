@@ -192,7 +192,7 @@ impl Journal {
     }
 
     async fn replay_directory(&self, database: &Database, directory: &std::path::Path) {
-        let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+        let Ok(mut entries) = crate::terminal_journal::read_directory(directory).await else {
             return;
         };
         let mut processed = 0;
@@ -205,17 +205,9 @@ impl Journal {
                 continue;
             }
             processed += 1;
-            if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata().await else {
-                continue;
-            };
-            if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+            let Ok(bytes) = crate::terminal_journal::read_copy(&path, MAX_RECORD_BYTES).await
+            else {
                 self.failed.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let Ok(bytes) = tokio::fs::read(&path).await else {
                 continue;
             };
             let Ok(record) = serde_json::from_slice::<EarlyRequestTerminal>(&bytes) else {
@@ -233,13 +225,9 @@ impl Journal {
                     continue;
                 }
                 let peer = other.join(entry.file_name());
-                match tokio::fs::symlink_metadata(&peer).await {
+                match crate::terminal_journal::read_copy(&peer, MAX_RECORD_BYTES).await {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Ok(meta) if meta.is_file() && meta.len() <= MAX_RECORD_BYTES => {
-                        if tokio::fs::read(peer).await.is_ok_and(|copy| copy == bytes) {
-                            continue;
-                        }
-                    }
+                    Ok(copy) if copy == bytes => continue,
                     _ => {}
                 }
                 self.failed.fetch_add(1, Ordering::Relaxed);
@@ -288,7 +276,8 @@ impl Journal {
                     && self.inflight.load(Ordering::Acquire) == 0;
                 let mut pending = false;
                 for directory in &self.directories {
-                    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+                    let Ok(mut entries) = crate::terminal_journal::read_directory(directory).await
+                    else {
                         continue;
                     };
                     while let Ok(Some(entry)) = entries.next_entry().await {
