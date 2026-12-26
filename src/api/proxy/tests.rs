@@ -659,6 +659,44 @@ async fn codex_route_fixture_with_archive_directory(
     codex_route_fixture_with_database(label, archive_directory, None).await
 }
 
+async fn proxy_sqlite_url(path: std::path::PathBuf) -> String {
+    use crate::db::Database;
+
+    let url = Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", path.display()));
+    let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) else {
+        return url;
+    };
+    // Nextest shares a run ID across processes. Actions cleans up the job directory.
+    let root = std::path::PathBuf::from(temp).join(format!("proxy-schema-{run_id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let template = root.join("schema.db");
+    if !template.exists() {
+        // Cold nextest processes can race. Publish only a closed, checkpointed
+        // database, before any AppState or test-specific data exists.
+        let scratch = tempfile::tempdir_in(&root).unwrap();
+        let seed = scratch.path().join("schema.db");
+        let seed_url =
+            Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", seed.display()));
+        let db = Database::connect_for_migration(&seed_url, 1).await.unwrap();
+        Box::pin(db.migrate()).await.unwrap();
+        db.close().await;
+        if scratch.path().join("schema.db-wal").exists() {
+            return url;
+        }
+        match std::fs::hard_link(&seed, &template) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot publish proxy test schema: {e}"),
+        }
+    }
+    // Each test still runs normal startup and migration checks on its own copy.
+    std::fs::copy(template, path).unwrap();
+    url
+}
+
 async fn codex_route_fixture_with_database(
     label: &str,
     archive_directory: &str,
@@ -666,12 +704,10 @@ async fn codex_route_fixture_with_database(
 ) -> CodexRouteFixture {
     let directory = tempfile::tempdir().unwrap();
     let archive_path = directory.path().join(archive_directory);
-    let database_url = database_url.unwrap_or_else(|| {
-        crate::db::Database::sqlite_database_url(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join(format!("codex-{label}.db")).display()
-        ))
-    });
+    let database_url = match database_url {
+        Some(url) => url,
+        None => proxy_sqlite_url(directory.path().join(format!("codex-{label}.db"))).await,
+    };
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());
@@ -940,13 +976,8 @@ async fn response_usage_fixture_with_uri_contract_driver_model_config_and_creden
 ) -> CodexRouteFixture {
     let directory = tempfile::tempdir().unwrap();
     let archive_path = directory.path().join("archive");
-    let database_url = crate::db::Database::sqlite_database_url(&format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join(format!("compatibility-{label}.db"))
-            .display()
-    ));
+    let database_url =
+        proxy_sqlite_url(directory.path().join(format!("compatibility-{label}.db"))).await;
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());
@@ -1390,13 +1421,8 @@ async fn resilient_route_fixture_with_models(
     model_for: fn(usize) -> String,
 ) -> ResilientRouteFixture {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = crate::db::Database::sqlite_database_url(&format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join(format!("resilient-{label}.db"))
-            .display()
-    ));
+    let database_url =
+        proxy_sqlite_url(directory.path().join(format!("resilient-{label}.db"))).await;
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(directory.path().join("archive").display().to_string());
