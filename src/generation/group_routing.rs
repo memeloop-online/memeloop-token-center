@@ -118,7 +118,6 @@ pub(crate) fn admit(
         route.credential_generation,
         route.transport_revision,
         UpstreamAttemptAdmission::Observed,
-        None,
     ))
 }
 

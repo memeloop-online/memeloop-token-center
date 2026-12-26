@@ -25,7 +25,6 @@ tokio::task_local! {
 pub(in crate::api::proxy) struct CodexRuntimeTransportPolicy {
     pub(in crate::api::proxy) connect_attempts: usize,
     connect_retry_delay: std::time::Duration,
-    pub(in crate::api::proxy) shared_probe_attempts: u32,
     pub(in crate::api::proxy) source: &'static str,
     pub(in crate::api::proxy) version: u32,
     pub(in crate::api::proxy) sse_framing_limits: crate::provider::SseFramingLimits,
@@ -84,18 +83,12 @@ impl CandidatePreparationFailure {
     }
 }
 
-pub(in crate::api::proxy) fn runtime_transport_policy(
-    config: &Value,
-    default_shared_probe_attempts: u32,
-) -> Result<CodexRuntimeTransportPolicy, AppError> {
+fn runtime_transport_policy(config: &Value) -> Result<CodexRuntimeTransportPolicy, AppError> {
     let policy = crate::provider::CodexTransportPolicy::parse(config.get("transport_policy"))
         .map_err(|_| AppError::BadRequest("invalid Codex transport policy".into()))?;
     Ok(CodexRuntimeTransportPolicy {
         connect_attempts: policy.connect_attempts,
         connect_retry_delay: std::time::Duration::from_millis(policy.connect_retry_delay_millis),
-        shared_probe_attempts: policy
-            .shared_probe_attempts
-            .unwrap_or(default_shared_probe_attempts),
         version: policy.version,
         source: if config.get("transport_policy").is_some() {
             "account_config"
@@ -195,11 +188,8 @@ pub(super) async fn send_proxy_route(
     // semantics.
     let mut retry = CodexRetryState::new(plan.store_disabled);
     let policy = retry::policy_for(state, &route.route);
-    let transport_policy = runtime_transport_policy(
-        &route.route.config,
-        state.config.upstream_health.shared_probe_attempts,
-    )
-    .map_err(|_| ProxySendError::CandidateUnavailable)?;
+    let transport_policy = runtime_transport_policy(&route.route.config)
+        .map_err(|_| ProxySendError::CandidateUnavailable)?;
     tracing::info!(
         %request_id,
         upstream_account_id = %route.route.account_id,
@@ -213,8 +203,7 @@ pub(super) async fn send_proxy_route(
     );
     // Compaction and ordinary generation share one rule: no gateway clock.
     // The attempt ends when the upstream answers, the client cancels, or the
-    // socket fails. `wait_for_compaction` remains part of the route record.
-    let _ = route.wait_for_compaction;
+    // socket fails.
     let deadline = CodexRequestDeadline {
         request: None,
         read_inactivity: std::time::Duration::ZERO,
@@ -1098,30 +1087,24 @@ mod timeout_tests {
 
     #[test]
     fn runtime_policy_snapshots_current_sse_limits_per_request() {
-        let defaults = runtime_transport_policy(&json!({}), 1).unwrap();
+        let defaults = runtime_transport_policy(&json!({})).unwrap();
         assert_eq!(defaults.source, "global_default");
         assert_eq!(
             defaults.sse_framing_limits,
             crate::provider::SseFramingLimits::default()
         );
-        let first = runtime_transport_policy(
-            &json!({"transport_policy": {
-                "max_sse_event_bytes": 1048576,
-                "max_sse_framed_bytes": 1114112,
-                "max_sse_terminal_hold_bytes": 1114112
-            }}),
-            1,
-        )
+        let first = runtime_transport_policy(&json!({"transport_policy": {
+            "max_sse_event_bytes": 1048576,
+            "max_sse_framed_bytes": 1114112,
+            "max_sse_terminal_hold_bytes": 1114112
+        }}))
         .unwrap();
         assert_eq!(first.source, "account_config");
-        let reloaded = runtime_transport_policy(
-            &json!({"transport_policy": {
-                "max_sse_event_bytes": 2097152,
-                "max_sse_framed_bytes": 2162688,
-                "max_sse_terminal_hold_bytes": 2162688
-            }}),
-            1,
-        )
+        let reloaded = runtime_transport_policy(&json!({"transport_policy": {
+            "max_sse_event_bytes": 2097152,
+            "max_sse_framed_bytes": 2162688,
+            "max_sse_terminal_hold_bytes": 2162688
+        }}))
         .unwrap();
         assert_eq!(first.sse_framing_limits.event_bytes, 1_048_576);
         assert_eq!(reloaded.sse_framing_limits.event_bytes, 2_097_152);

@@ -369,6 +369,83 @@ async fn header_application_expiry_skips_to_standby_without_breaker_failure() {
 }
 
 #[tokio::test]
+async fn standby_expiring_at_header_application_preserves_primary_model_rejection() {
+    let fixture = codex_route_fixture("standby-header-expiry").await;
+    add_codex_standby_route(&fixture, "codex-route-standby-header-expiry", "account-456").await;
+    let upstream = MockServer::start().await;
+    let original = br#"{ "error": { "code": "model_not_found" } }"#;
+    let primary_post = std::sync::Arc::new(tokio::sync::Notify::new());
+    let seen = primary_post.clone();
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .and(header_matcher("chatgpt-account-id", "account-123"))
+        .respond_with(move |_: &wiremock::Request| {
+            seen.notify_one();
+            ResponseTemplate::new(404)
+                .set_body_raw(original.as_slice(), "application/json")
+                .insert_header("retry-after", "37")
+        })
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    // Poll the same gateway request past its initial snapshot and primary POST.
+    // Only the selected standby's header application should see the expired clock.
+    let mut request = std::pin::pin!(send_codex_route(
+        &fixture,
+        &upstream,
+        "/v1/responses",
+        json!({"model": fixture.model, "input": "standby expiry", "stream": false}),
+    ));
+    tokio::select! {
+        biased;
+        seen = tokio::time::timeout(Duration::from_secs(5), primary_post.notified()) => {
+            seen.expect("primary must receive the POST before expiring the standby");
+        }
+        response = &mut request => panic!("gateway finished before primary POST: {}", response.status()),
+    }
+    let response = routing::with_test_credential_application_now_once(i64::MAX, async {
+        let response = request.await;
+        assert_ne!(
+            routing::credential_application_now(),
+            i64::MAX,
+            "the standby must reach credential application, not be filtered from the snapshot"
+        );
+        response
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(response.headers()[header::RETRY_AFTER], "37");
+    let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert_eq!(delivered.as_ref(), original.as_slice());
+    upstream.verify().await;
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        1,
+        "only the primary may POST; the expired standby must not send"
+    );
+
+    cancellation::assert_single_unknown_receipt(&fixture, 404, Some("http_404")).await;
+    let rows = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status_code, Some(404));
+    assert_eq!(
+        rows[0].upstream_account_id,
+        Some(fixture.upstream_account_id)
+    );
+    assert_eq!(rows[0].route_id, Some(fixture.route_id));
+    cancellation::assert_original_response(&fixture, rows[0].request_id, original).await;
+}
+
+#[tokio::test]
 async fn unavailable_snapshot_reasons_preserve_fail_closed_credential_loading() {
     let fixture = codex_route_fixture("snapshot-reasons").await;
     let key = fixture

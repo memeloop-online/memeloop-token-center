@@ -185,16 +185,7 @@ async fn send_reqwest_proxy_route_once(
     outbound_attempt: usize,
     selected: Option<crate::db::egress::SelectedEgress>,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
-    let selected = selected.or_else(|| {
-        let mut selected = crate::db::egress::SelectedEgress::capture(
-            transport_credential.proxy().map(|value| value.0),
-        )
-        .ok()?;
-        if transport_credential.proxy().is_none() {
-            selected.kind = "direct".into();
-        }
-        Some(selected)
-    });
+    let selected = selected.or_else(|| dispatch::selected_egress(transport_credential));
     send_reqwest_proxy_route_with_preparation(
         state,
         headers,
@@ -342,12 +333,16 @@ where
         )
         .map_err(|_| ProxySendError::CandidateUnavailable)?;
     }
-    let upstream_activity = state.metrics.active_upstream(&route.route.driver, "proxy");
-    let upstream_started = Instant::now();
-    let request_body = super::codex::send_diagnostics::BodyConsumption::default();
-    let mut egress_recorder = None;
-    let observe_error = |error: Option<&reqwest::Error>| {
-        let evidence = send_error_evidence(error);
+    let attempt = dispatch::HttpAttempt::new(state, &route.route, "proxy", request, None)
+        .track_proxy(request_id, outbound_attempt, selected);
+    let account_bearer = attempt.headers().is_some_and(|headers| {
+        super::oauth_rejection::uses_account_bearer(headers, &route.route.credential)
+    });
+    let outcome = attempt.execute_once().await;
+    if outcome.dispatched
+        && let Err(error) = &outcome.result
+    {
+        let evidence = send_error_evidence(Some(error));
         tracing::warn!(
             %request_id,
             upstream_account_id = %route.route.account_id,
@@ -361,67 +356,25 @@ where
             io_error_kind = evidence.io_kind,
             io_raw_os_error = evidence.io_raw_os_error,
             hyper_timeout = evidence.hyper_timeout,
-            reqwest_timeout = error.is_some_and(reqwest::Error::is_timeout),
+            reqwest_timeout = error.is_timeout(),
             response_headers_received = false,
-            elapsed_ms = upstream_started.elapsed().as_millis() as u64,
+            elapsed_ms = outcome.elapsed.as_millis() as u64,
             total_deadline_policy = "inference_completion_or_cancellation",
             wire_delivery_state = "unknown",
             "upstream send failed before response headers"
         );
-    };
-    let (client, prepared) = request.build_split();
-    let upstream_result = match prepared {
-        Err(error) => Err(error),
-        Ok(mut request) => {
-            request_body.attach(&mut request);
-            egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
-                state,
-                &route.route,
-                request_id,
-                outbound_attempt,
-                selected,
-                request_body,
-            );
-            IndependentProbeTarget::dispatched(&route.route);
-            let account_bearer = super::oauth_rejection::uses_account_bearer(
-                request.headers(),
-                &route.route.credential,
-            );
-            let send_observation = proxy_diagnostics::UpstreamSend::start(
-                proxy_diagnostics::Context::for_request(request_id),
-                outbound_attempt,
-                1,
-            );
-            match client.execute(request).await {
-                Err(error) => {
-                    observe_error(Some(&error));
-                    Err(error)
-                }
-                Ok(response) => {
-                    send_observation.headers_available(response.status().as_u16());
-                    super::oauth_rejection::observe(
-                        state,
-                        route.route.account_id,
-                        route.route.credential_generation,
-                        response.status(),
-                        account_bearer,
-                    )
-                    .await;
-                    IndependentProbeTarget::response(response.status());
-                    Ok(response)
-                }
-            }
-        }
     }
-    .map_err(classify_reqwest_send_error);
-    state.metrics.observe_upstream(
-        &route.route.driver,
-        "proxy",
-        upstream_result.as_ref().ok().map(reqwest::Response::status),
-        upstream_started.elapsed(),
-    );
-    match upstream_result {
-        Ok(response) => {
+    match outcome.result.map_err(classify_reqwest_send_error) {
+        Ok(received) => {
+            super::oauth_rejection::observe(
+                state,
+                route.route.account_id,
+                route.route.credential_generation,
+                received.raw.status(),
+                account_bearer,
+            )
+            .await;
+            let response = &received.raw;
             let sent = url::Url::parse(&network::upstream_api_url(
                 &transport_base_url(route),
                 route.upstream_path,
@@ -455,10 +408,7 @@ where
                         .then_some(super::SupplierAdmissionAuthority::HttpJsonQueue)
                 })
             });
-            let (response, egress_selection) = super::codex::egress::observe_response(
-                UpstreamResponse::Reqwest(response),
-                egress_recorder,
-            );
+            let (response, egress_selection) = received.into_observed();
             let response = if route.compact_v2_bridge {
                 translate_compact_carrier(
                     response,
@@ -518,7 +468,7 @@ where
                 preoutput_replay_proven: false,
                 egress_selection,
                 response,
-                upstream_activity,
+                upstream_activity: outcome.activity,
                 codex_retry: CodexRetryTerminalGuard::inactive(),
                 sse_framing_limits,
             })
@@ -1241,7 +1191,6 @@ mod tests {
             component_request: None,
             responses_chat: None,
             upstream_path: "/v1/chat/completions",
-            wait_for_compaction: false,
             compact_v2_bridge: false,
             wrap_compact_as_sse: false,
             responses_anthropic: None,
@@ -1948,7 +1897,6 @@ mod tests {
                 component_request: None,
                 responses_chat: None,
                 upstream_path: "/v1/chat/completions",
-                wait_for_compaction: false,
                 compact_v2_bridge: false,
                 wrap_compact_as_sse: false,
                 responses_anthropic: None,
@@ -2058,7 +2006,6 @@ mod tests {
             component_request: None,
             responses_chat: None,
             upstream_path: "/v1/chat/completions",
-            wait_for_compaction: false,
             compact_v2_bridge: false,
             wrap_compact_as_sse: false,
             responses_anthropic: None,
@@ -2097,7 +2044,6 @@ mod tests {
             7,
             42,
             admission,
-            None,
         );
         let result = send_reqwest_proxy_route_with_preparation(
             &state,

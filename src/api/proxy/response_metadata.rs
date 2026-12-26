@@ -12,21 +12,36 @@ pub(super) enum ExtractedUsage {
     Invalid,
 }
 
-/// Only Kimi's native buffered Chat uses its top-level cache spelling. Other
-/// providers and protocols retain their existing usage contracts unchanged.
+/// Chat and Responses must pass JSON validation regardless of the media type.
+/// Only protocols without that guarantee need the Content-Type hint.
 pub(super) fn extract_buffered_usage_checked(
     body: &[u8],
     driver: &str,
     protocol: Protocol,
-) -> ExtractedUsage {
-    if driver != crate::oauth::managed::kimi::PROVIDER_DRIVER
-        || !matches!(protocol, Protocol::OpenAiChat)
-    {
-        return extract_usage_checked(body);
+    capture_json_usage: bool,
+) -> Result<ExtractedUsage, &'static str> {
+    match protocol {
+        Protocol::OpenAiChat if driver == crate::oauth::managed::kimi::PROVIDER_DRIVER => {
+            let Ok(value) = crate::api::sse::parse_unique_json(body) else {
+                // Preserve envelope errors ahead of Kimi's duplicate-key rejection.
+                validate_buffered_chat_success(body)?;
+                return Ok(ExtractedUsage::Invalid);
+            };
+            validate_buffered_chat_value(&value)?;
+            Ok(kimi_chat_usage(value))
+        }
+        Protocol::OpenAiChat => validate_buffered_chat_usage(body),
+        Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact => {
+            validate_buffered_responses_success(body)?;
+            Ok(extract_usage_checked(body))
+        }
+        _ if capture_json_usage => Ok(extract_usage_checked(body)),
+        _ => Ok(ExtractedUsage::Missing),
     }
-    let Ok(mut value) = crate::api::sse::parse_unique_json(body) else {
-        return ExtractedUsage::Invalid;
-    };
+}
+
+/// Only Kimi's native buffered Chat uses its top-level cache spelling.
+fn kimi_chat_usage(mut value: Value) -> ExtractedUsage {
     let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) else {
         return ExtractedUsage::Missing;
     };
@@ -595,7 +610,9 @@ mod compatible_chat_usage_tests {
             &serde_json::to_vec(&json!({"usage": usage})).unwrap(),
             "http-json",
             Protocol::OpenAiChat,
+            true,
         )
+        .unwrap()
     }
 
     #[test]
@@ -694,12 +711,40 @@ mod compatible_chat_usage_tests {
 mod kimi_buffered_tests {
     use super::*;
 
+    #[test]
+    fn kimi_chat_without_json_hint_keeps_cache_and_envelope_checks() {
+        let extract = |body: &[u8]| {
+            extract_buffered_usage_checked(
+                body,
+                crate::oauth::managed::kimi::PROVIDER_DRIVER,
+                Protocol::OpenAiChat,
+                false,
+            )
+        };
+        let body = br#"{"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cached_tokens":6}}"#;
+        assert!(matches!(
+            extract(body),
+            Ok(ExtractedUsage::Valid(usage)) if (usage.input_tokens, usage.cached_input_tokens) == (4, 6)
+        ));
+        assert!(matches!(
+            extract(br#"{"usage":null,"usage":null}"#),
+            Ok(ExtractedUsage::Invalid)
+        ));
+        assert!(matches!(
+            extract(br#"{"error":{},"usage":null,"usage":null}"#),
+            Err("upstream_failed_response")
+        ));
+        assert!(matches!(extract(b"{"), Err("upstream_invalid_response")));
+    }
+
     fn parse(usage: Value, driver: &str, protocol: Protocol) -> ExtractedUsage {
         extract_buffered_usage_checked(
             &serde_json::to_vec(&serde_json::json!({"usage":usage})).unwrap(),
             driver,
             protocol,
+            true,
         )
+        .unwrap()
     }
 
     #[test]

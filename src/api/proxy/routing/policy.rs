@@ -1,6 +1,8 @@
 //! Request-local transport attempt policy.
 use super::*;
 
+const PREEXECUTION_RECHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[cfg(test)]
 pub(in crate::api::proxy) fn test_preexecution_wait(
     account: Uuid,
@@ -57,10 +59,10 @@ impl PreExecutionRecovery {
         within_attempt_budget: bool,
         retry_at: Option<i64>,
     ) -> bool {
-        if self.used || !within_attempt_budget {
+        if !self.can_claim(within_attempt_budget) {
             return false;
         }
-        let delay = retry_at.map_or(super::recovery_wait::RECHECK, |at| {
+        let delay = retry_at.map_or(PREEXECUTION_RECHECK, |at| {
             std::time::Duration::from_millis(at.saturating_sub(unix_millis()).max(0) as u64)
         });
         let Some(ready_at) = tokio::time::Instant::now().checked_add(delay) else {
@@ -164,13 +166,6 @@ impl RequestAttemptBudget {
         if !self.count_rejections {
             self.rejected_attempts += 1;
         }
-    }
-
-    pub(in crate::api::proxy) fn send<F>(&self, send: F, _wait_for_compaction: bool) -> F
-    where
-        F: std::future::Future<Output = Result<ProxyRouteResponse, ProxySendError>>,
-    {
-        send
     }
 }
 
@@ -329,7 +324,6 @@ mod tests {
             version: 1,
         };
         assert_eq!(budget.terminal_reason(1), None);
-        assert_eq!(budget.terminal_reason(1), None);
         assert_eq!(
             budget.terminal_reason(2),
             Some("upstream_attempts_exhausted")
@@ -338,108 +332,13 @@ mod tests {
             budget.terminal_reason(3),
             Some("upstream_attempts_exhausted")
         );
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        let result = budget
-            .send(
-                async {
-                    Err(ProxySendError::NonRetryableTransport(
-                        TransportFailureKind::Request,
-                    ))
-                },
-                false,
-            )
-            .await;
-        assert!(matches!(
-            result,
-            Err(ProxySendError::NonRetryableTransport(
-                TransportFailureKind::Request
-            ))
-        ));
-        assert_eq!(budget.terminal_reason(1), None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn ordinary_dispatched_send_outlives_selection_without_replenishing_budget() {
-        let budget = RequestAttemptBudget::from_primary(
-            &route(codex_transport::DRIVER, None),
-            Uuid::from_u128(6),
-        )
-        .unwrap();
-        let started = tokio::time::Instant::now();
-        let result = budget
-            .send(
-                async {
-                    tokio::time::sleep(std::time::Duration::from_secs(1_300)).await;
-                    Err(ProxySendError::NonRetryableTransport(
-                        TransportFailureKind::Http2Reset,
-                    ))
-                },
-                false,
-            )
-            .await;
-        assert_eq!(
-            result.err(),
-            Some(ProxySendError::NonRetryableTransport(
-                TransportFailureKind::Http2Reset
-            ))
-        );
-        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1_300));
-        assert_eq!(budget.terminal_reason(1), None);
-        let result = budget
-            .send(
-                async {
-                    Err(ProxySendError::NonRetryableTransport(
-                        TransportFailureKind::Request,
-                    ))
-                },
-                false,
-            )
-            .await;
-        assert!(matches!(
-            result,
-            Err(ProxySendError::NonRetryableTransport(
-                TransportFailureKind::Request
-            ))
-        ));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn dispatched_send_remains_cancellable_after_selection_deadline() {
-        let budget = RequestAttemptBudget::from_primary(
-            &route(codex_transport::DRIVER, None),
-            Uuid::from_u128(7),
-        )
-        .unwrap();
-        let (dropped, mut observed) = tokio::sync::oneshot::channel::<()>();
-        let send = budget.send(
-            async move {
-                let _dropped = dropped;
-                std::future::pending().await
-            },
-            false,
-        );
-        let mut send = Box::pin(send);
-        tokio::select! {
-            _ = &mut send => panic!("selection budget must not cancel dispatched send"),
-            _ = tokio::time::sleep(std::time::Duration::from_secs(310)) => {}
-        }
-        assert!(matches!(
-            observed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-        drop(send);
-        assert!(observed.await.is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quiet_time_does_not_create_a_request_deadline() {
-        let budget = RequestAttemptBudget::from_primary(
-            &route(codex_transport::DRIVER, None),
-            Uuid::from_u128(5),
-        )
-        .unwrap();
         tokio::time::advance(std::time::Duration::from_secs(1_300)).await;
         assert_eq!(budget.terminal_reason(0), None);
+        assert_eq!(budget.terminal_reason(1), None);
+        assert_eq!(
+            budget.terminal_reason(2),
+            Some("upstream_attempts_exhausted")
+        );
     }
 }
 

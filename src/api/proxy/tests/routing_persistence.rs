@@ -42,7 +42,6 @@ async fn probe_guard(fixture: &CodexRouteFixture) -> (UpstreamAttemptGuard, sqlx
             1,
             revision,
             admission,
-            None,
         ),
         pool,
     )
@@ -252,7 +251,6 @@ async fn saturated_terminal_publication_converges_by_fenced_probe_expiry() {
         1,
         revision,
         admission,
-        None,
     );
     recovery.complete(UpstreamAttemptTerminal::Succeeded).await;
     fixture.state.routing_persistence.drain_for_test().await;
@@ -361,7 +359,6 @@ async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
         UpstreamAttemptAdmission::Healthy {
             failure_epoch: Uuid::new_v4(),
         },
-        None,
     );
     guard
         .complete(UpstreamAttemptTerminal::Failed {
@@ -412,7 +409,6 @@ async fn health_publication_returns_ready_without_polling_sql() {
         UpstreamAttemptAdmission::SharedProbe {
             lease_token: Uuid::new_v4(),
         },
-        None,
     );
     assert!(guard.delivered_validated_output().now_or_never().is_some());
     assert!(

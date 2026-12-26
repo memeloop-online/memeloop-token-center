@@ -1,3 +1,4 @@
+use super::codex::quota::QuotaRejection;
 use super::*;
 use crate::{db::UpstreamFailureKind, metrics::UpstreamHealthReason};
 
@@ -49,7 +50,7 @@ impl FailoverDisposition {
 pub(in crate::api::proxy) fn failover_disposition(
     status: Option<StatusCode>,
     error: Option<&ProxySendError>,
-    quota_failure: Option<UpstreamFailureKind>,
+    rejection: Option<QuotaRejection>,
 ) -> FailoverDisposition {
     match (status, error) {
         (
@@ -60,23 +61,19 @@ pub(in crate::api::proxy) fn failover_disposition(
             FailoverDisposition::ConnectionNotDelivered
         }
         (Some(StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN), None) => {
-            quota_disposition(quota_failure)
+            quota_disposition(rejection)
         }
         _ => FailoverDisposition::Stop,
     }
 }
 
 pub(in crate::api::proxy) fn quota_disposition(
-    quota_failure: Option<UpstreamFailureKind>,
+    rejection: Option<QuotaRejection>,
 ) -> FailoverDisposition {
-    match quota_failure {
-        Some(UpstreamFailureKind::RateLimitedUntil {
-            exhausted: true, ..
-        }) => FailoverDisposition::QuotaRejected,
-        Some(UpstreamFailureKind::RateLimited | UpstreamFailureKind::RateLimitedUntil { .. }) => {
-            FailoverDisposition::RateLimitRejected
-        }
-        _ => FailoverDisposition::Stop,
+    match rejection {
+        Some(proof) if proof.is_exhausted() => FailoverDisposition::QuotaRejected,
+        Some(_) => FailoverDisposition::RateLimitRejected,
+        None => FailoverDisposition::Stop,
     }
 }
 
@@ -166,31 +163,58 @@ pub(in crate::api::proxy) fn classify_response_failure(
 mod tests {
     use super::*;
 
+    async fn inspect_http(
+        status: StatusCode,
+        body: &'static [u8],
+    ) -> codex::quota::SupplierRejection {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        codex::quota::classify_supplier_quota(UpstreamResponse::Prefetched {
+            status,
+            headers,
+            version: ::http::Version::HTTP_2,
+            content_length: Some(body.len() as u64),
+            stream: Box::pin(futures_util::stream::iter([Ok(Bytes::from_static(body))])),
+        })
+        .await
+        .quota
+    }
+
     #[test]
-    fn stream_quota_evidence_is_distinct_from_http_success_and_authentication() {
-        for (kind, expected) in [
-            (None, FailoverDisposition::Stop),
+    fn stream_quota_requires_preexecution_proof_and_is_not_an_http_rejection() {
+        for (body, kind, expected) in [
             (
-                Some(UpstreamFailureKind::Authentication),
-                FailoverDisposition::Stop,
-            ),
-            (
-                Some(UpstreamFailureKind::RateLimited),
+                None,
+                UpstreamFailureKind::RateLimited,
                 FailoverDisposition::RateLimitRejected,
             ),
             (
-                Some(UpstreamFailureKind::RateLimitedUntil {
+                Some(br#"{"error":{"code":"insufficient_quota"}}"#.as_slice()),
+                UpstreamFailureKind::RateLimitedUntil {
                     exhausted: true,
                     until: 0,
-                }),
+                },
                 FailoverDisposition::QuotaRejected,
             ),
         ] {
+            let mut quota = codex::quota::StreamQuota {
+                kind,
+                evidence: codex::quota::quota_evidence(&HeaderMap::new(), body, 0),
+                rejected_before_execution: false,
+            };
             assert_eq!(
-                failover_disposition(Some(StatusCode::OK), None, kind),
+                quota_disposition(quota.failover_proof()),
                 FailoverDisposition::Stop
             );
-            assert_eq!(quota_disposition(kind), expected);
+            quota.rejected_before_execution = true;
+            assert_eq!(
+                failover_disposition(Some(StatusCode::OK), None, quota.failover_proof()),
+                FailoverDisposition::Stop
+            );
+            assert_eq!(quota_disposition(quota.failover_proof()), expected);
         }
     }
 
@@ -225,38 +249,42 @@ mod tests {
         assert_eq!(attempt_failure_stage(&result), "continuation_context_lost");
     }
 
-    #[test]
-    fn only_classified403_capacity_rejection_grants_failover() {
+    #[tokio::test]
+    async fn exhausted_health_is_independent_of_403_and_429_replay_permission() {
         let kind = UpstreamFailureKind::RateLimitedUntil {
             exhausted: true,
             until: 0,
         };
-        let quota = Some(kind);
-        assert_eq!(
-            classify_response_failure(StatusCode::FORBIDDEN, quota),
-            Some((kind, UpstreamHealthReason::RateLimited))
-        );
-        assert_eq!(
-            failover_disposition(Some(StatusCode::FORBIDDEN), None, quota),
-            FailoverDisposition::QuotaRejected
-        );
-        for status in [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE] {
+        for status in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+            let rejected =
+                inspect_http(status, br#"{"error":{"code":"insufficient_quota"}}"#).await;
+            let executed = inspect_http(
+                status,
+                br#"{"error":{"code":"insufficient_quota"},"usage":{"total_tokens":1}}"#,
+            )
+            .await;
+            for quota in [&rejected, &executed] {
+                assert_eq!(
+                    classify_response_failure(status, Some(quota.kind)),
+                    Some((kind, UpstreamHealthReason::RateLimited))
+                );
+                assert!(!quota.can_retry_same_account());
+            }
             assert_eq!(
-                failover_disposition(Some(status), None, quota),
+                failover_disposition(Some(status), None, rejected.failover_proof()),
+                FailoverDisposition::QuotaRejected
+            );
+            assert_eq!(
+                failover_disposition(Some(status), None, executed.failover_proof()),
                 FailoverDisposition::Stop
             );
+            for other in [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE] {
+                assert_eq!(
+                    failover_disposition(Some(other), None, rejected.failover_proof()),
+                    FailoverDisposition::Stop
+                );
+            }
         }
-        assert_eq!(
-            failover_disposition(
-                Some(StatusCode::FORBIDDEN),
-                None,
-                Some(UpstreamFailureKind::RateLimitedUntil {
-                    exhausted: false,
-                    until: i64::MAX
-                }),
-            ),
-            FailoverDisposition::RateLimitRejected
-        );
         assert_eq!(
             classify_response_failure(
                 StatusCode::FORBIDDEN,
@@ -269,17 +297,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_explicit_non_delivery_or_rate_limit_rejection_permits_failover() {
+    #[tokio::test]
+    async fn only_explicit_non_delivery_or_rate_limit_rejection_permits_failover() {
         assert_eq!(
             failover_disposition(Some(StatusCode::TOO_MANY_REQUESTS), None, None),
             FailoverDisposition::Stop
         );
+        let limited = inspect_http(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"code":"rate_limit_exceeded"}}"#,
+        )
+        .await;
         assert_eq!(
             failover_disposition(
                 Some(StatusCode::TOO_MANY_REQUESTS),
                 None,
-                Some(UpstreamFailureKind::RateLimited)
+                limited.failover_proof()
             ),
             FailoverDisposition::RateLimitRejected
         );

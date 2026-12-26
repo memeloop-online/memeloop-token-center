@@ -44,16 +44,7 @@ async fn committed_customer_success_does_not_heal_the_breaker() {
         .unwrap();
     assert!(matches!(admission, UpstreamAttemptAdmission::Probe { .. }));
     let request = Uuid::now_v7();
-    let guard = MediaAttemptGuard::new(
-        &state,
-        request,
-        Uuid::now_v7(),
-        account,
-        1,
-        0,
-        admission,
-        None,
-    );
+    let guard = MediaAttemptGuard::new(&state, request, Uuid::now_v7(), account, 1, 0, admission);
     tokio::time::timeout(
         Duration::from_secs(1),
         complete_committed(guard, MediaAttemptTerminal::Succeeded),

@@ -63,10 +63,6 @@ impl ReconcileFixture {
                 .mark_generation_submitting(job, "interrupted-worker", nonce)
                 .await
                 .unwrap();
-            database
-                .arm_generation_shutdown_quarantine(job, "interrupted-worker", nonce)
-                .await
-                .unwrap();
         }
         let token = state
             .db

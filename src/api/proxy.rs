@@ -36,6 +36,7 @@ pub(in crate::api) mod codex_transport;
 
 mod buffered_carrier;
 mod buffered_upstream;
+pub(in crate::api) mod dispatch;
 mod independent_probe;
 pub(in crate::api) use independent_probe::IndependentProbeTarget;
 mod supplier_quota;
@@ -71,11 +72,11 @@ use lifecycle::{finish_unavailable, run_bounded_proxy_lifecycle};
 use routing::{
     AdmittedProxyRouteInput, CandidatePreparationSummary, CodexRetryTerminal,
     CodexRetryTerminalGuard, NextSendableProxyRouteInput, PlannedProxyRoute, PreparedProxyRoute,
-    PreparedRouteReadiness, ProxyRequestContext, ProxyRoutePlanInput, ProxySendError,
-    UpstreamAttemptGuard, UpstreamAttemptTerminal, candidate_reservation_bounds,
-    exhausted_candidate_error, load_proxy_route, next_planned_proxy_candidate, plan_proxy_route,
-    prepare_admitted_proxy_route, prepared_input_reservation_bound, refresh_route_snapshot,
-    retain_pinned_text_candidates, send_proxy_route,
+    PreparedRouteReadiness, ProxyRequestContext, ProxySendError, UpstreamAttemptGuard,
+    UpstreamAttemptTerminal, candidate_reservation_bounds, exhausted_candidate_error,
+    load_proxy_route, next_planned_proxy_candidate, prepare_admitted_proxy_route,
+    prepared_input_reservation_bound, refresh_route_snapshot, retain_pinned_text_candidates,
+    send_proxy_route,
 };
 use upstream_response::UpstreamResponse;
 
@@ -325,8 +326,6 @@ async fn next_sendable_proxy_route(
         mut failover_reason,
         candidate_rank,
         outbound_attempts,
-        recovery_wait_deadline,
-        deferred_shared_probes,
     } = input;
     let state = request.state;
     let request_id = request.request_id;
@@ -334,7 +333,6 @@ async fn next_sendable_proxy_route(
     // Admission validated Chat `n` and uses one choice for all other protocols.
     let strict_choice_count_is_incompatible = output_choice_count != 1;
     let mut summary = CandidatePreparationSummary::default();
-    let transient_candidate = None;
     // The primary route was planned before request admission and needs its
     // send-time revalidation. A fallback is loaded immediately before this
     // loop by next_planned_proxy_candidate; that diagnostic read already
@@ -430,9 +428,6 @@ async fn next_sendable_proxy_route(
             } else {
                 candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?
             };
-        // Scoped quota and legacy account quota were consumed by the existing
-        // candidate snapshot. Customer forwarding never starts a probe.
-        let admission = UpstreamAttemptAdmission::Observed;
         return prepare_admitted_proxy_route(AdmittedProxyRouteInput {
             checkout,
             request,
@@ -447,156 +442,11 @@ async fn next_sendable_proxy_route(
             assigned_route,
             failover_reason,
             planned,
-            admission,
-            existing_guard: None,
-            shared_probe_permit: None,
             candidate_rank: rank,
             outbound_attempt,
         })
         .await
         .map(Some);
-    }
-    while let Some(mut deferred) = deferred_shared_probes.pop_front() {
-        if refresh_route_snapshot(state, &mut deferred.route).await?
-            != PreparedRouteReadiness::Ready
-        {
-            tracing::warn!(
-                %request_id,
-                upstream_account_id = %deferred.route.account_id,
-                candidate_rank = deferred.candidate_rank,
-                outbound_attempt,
-                admission_reason = "deferred_route_snapshot_unavailable",
-                stage = "upstream_admission_skip",
-                "proxy skipped a stale deferred recovery route before sending"
-            );
-            continue;
-        }
-        let preparation_now = unix_millis();
-        if deferred
-            .route
-            .credential
-            .expires_at()
-            .is_some_and(|expires_at| expires_at <= preparation_now)
-        {
-            tracing::warn!(
-                %request_id,
-                upstream_account_id = %deferred.route.account_id,
-                candidate_rank = deferred.candidate_rank,
-                outbound_attempt,
-                admission_reason = "deferred_credential_expired",
-                stage = "upstream_admission_skip",
-                "proxy skipped an expired deferred recovery route before sending"
-            );
-            continue;
-        }
-        let planned = plan_proxy_route(ProxyRoutePlanInput {
-            request,
-            route: deferred.route,
-            preparation_now,
-        })?;
-        if planned.is_component() {
-            return Err(AppError::internal("proxy_site_1"));
-        }
-        let (next_input_token_ceiling, next_output_token_ceiling, next_output_token_limit) =
-            candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?;
-        let transport_policy = routing::runtime_transport_policy(
-            &planned.route.config,
-            state.config.upstream_health.shared_probe_attempts,
-        )?;
-        match routing::join_shared_probe(
-            state,
-            planned.route.account_id,
-            planned.route.credential_generation,
-            planned.route.transport_revision,
-            transport_policy.shared_probe_attempts,
-        )
-        .await?
-        {
-            Some((admission, permit)) => {
-                tracing::warn!(
-                    %request_id,
-                    upstream_account_id = %planned.route.account_id,
-                    candidate_rank = deferred.candidate_rank,
-                    outbound_attempt,
-                    probe_lease_until = deferred.probe_lease_until,
-                    shared_probe_limit = transport_policy.shared_probe_attempts,
-                    transport_policy_source = transport_policy.source,
-                    stage = "upstream_shared_probe_admission",
-                    "proxy admitted bounded recovery traffic after exhausting other candidates"
-                );
-                return prepare_admitted_proxy_route(AdmittedProxyRouteInput {
-                    checkout: None,
-                    request,
-                    price,
-                    reservation,
-                    input_token_ceiling,
-                    output_token_ceiling,
-                    output_token_limit,
-                    next_input_token_ceiling,
-                    next_output_token_ceiling,
-                    next_output_token_limit,
-                    assigned_route,
-                    failover_reason,
-                    planned,
-                    admission,
-                    existing_guard: None,
-                    shared_probe_permit: Some(permit),
-                    candidate_rank: deferred.candidate_rank,
-                    outbound_attempt,
-                })
-                .await
-                .map(Some);
-            }
-            None => {
-                tracing::warn!(
-                    %request_id,
-                    upstream_account_id = %planned.route.account_id,
-                    candidate_rank = deferred.candidate_rank,
-                    outbound_attempt,
-                    shared_probe_limit = transport_policy.shared_probe_attempts,
-                    transport_policy_source = transport_policy.source,
-                    stage = "upstream_shared_probe_rejected",
-                    "bounded shared probe capacity is unavailable"
-                );
-            }
-        }
-    }
-    if let Some((route, rank)) = transient_candidate
-        && let Some((route, admission, guard)) =
-            routing::recovery_wait::wait(state, request_id, route, recovery_wait_deadline).await?
-    {
-        let prepared = async {
-            let planned = plan_proxy_route(ProxyRoutePlanInput {
-                request,
-                route,
-                preparation_now: unix_millis(),
-            })?;
-            let (next_input, next_output, next_output_limit) =
-                candidate_reservation_bounds(&planned, original_body_length, output_choice_count)?;
-            prepare_admitted_proxy_route(AdmittedProxyRouteInput {
-                checkout: None,
-                request,
-                price,
-                reservation,
-                input_token_ceiling,
-                output_token_ceiling,
-                output_token_limit,
-                next_input_token_ceiling: next_input,
-                next_output_token_ceiling: next_output,
-                next_output_token_limit: next_output_limit,
-                assigned_route,
-                failover_reason,
-                planned,
-                admission,
-                existing_guard: Some(guard),
-                shared_probe_permit: None,
-                candidate_rank: rank,
-                outbound_attempt,
-            })
-            .await
-        }
-        .await;
-        return prepared.map(Some);
     }
     Ok(None)
 }
@@ -665,101 +515,80 @@ async fn finish_non_sse_proxy_response(
         Some(status.as_u16()),
         Some(response_body.len()),
     );
-    let mut validated_chat_usage = None;
-    let validation = match protocol {
-        Protocol::OpenAiChat if capture_json_usage && selected_driver == "http-json" => {
-            validate_buffered_chat_usage(&response_body).map(|usage| {
-                validated_chat_usage = Some(usage);
-            })
+    let usage = match response_metadata::extract_buffered_usage_checked(
+        &response_body,
+        selected_driver,
+        protocol,
+        capture_json_usage,
+    ) {
+        Ok(ExtractedUsage::Valid(usage)) => {
+            (usage, crate::model::RequestUsageBasis::ProviderReported)
         }
-        Protocol::OpenAiChat => validate_buffered_chat_success(&response_body),
-        Protocol::OpenAiResponses | Protocol::OpenAiResponsesCompact => {
-            validate_buffered_responses_success(&response_body)
-        }
-        _ => Ok(()),
-    };
-    if let Err(error_code) = validation {
-        if status == StatusCode::OK
-            && matches!(protocol, Protocol::OpenAiResponses)
-            && let Some(usage) = trusted_buffered_responses_incomplete_usage(&response_body)
-        {
-            let valid_output = buffered_responses_incomplete_output_is_valid(&response_body);
-            let (response_status, response_body, terminal_error) = if valid_output {
-                (status, response_body, "upstream_incomplete_response")
-            } else {
-                drop(response_body);
-                (
-                    StatusCode::BAD_GATEWAY,
-                    Bytes::from(crate::error::explained_failure_body(
-                        "上游请求失败",
-                        "upstream request failed",
-                        "upstream_invalid_response",
-                        crate::error::ErrorFacts::new(),
-                    )),
-                    "upstream_invalid_response",
-                )
-            };
-            let result = finish_buffered_request(
-                buffered_request,
-                response_status,
-                response_body,
-                "application/json",
-                (usage, crate::model::RequestUsageBasis::ProviderReported),
-                Some(terminal_error.to_owned()),
-            )
-            .await;
-            upstream_attempt
-                .complete(if valid_output {
-                    UpstreamAttemptTerminal::Inconclusive
-                } else {
-                    UpstreamAttemptTerminal::invalid_response()
-                })
-                .await;
-            return result;
-        }
-        drop(response_body);
-        let result = finish_proxy_failure(buffered_request, error_code).await;
-        upstream_attempt
-            .complete(UpstreamAttemptTerminal::invalid_response())
-            .await;
-        return result;
-    }
-    let usage = if capture_json_usage {
-        match validated_chat_usage.unwrap_or_else(|| {
-            response_metadata::extract_buffered_usage_checked(
+        Ok(ExtractedUsage::Missing) => (
+            TokenUsage::default(),
+            crate::model::RequestUsageBasis::NotObserved,
+        ),
+        Ok(ExtractedUsage::Invalid) => {
+            response_metadata::observe_buffered_usage_rejection(
+                buffered_request.request_id,
+                status.as_u16(),
                 &response_body,
                 selected_driver,
                 protocol,
-            )
-        }) {
-            ExtractedUsage::Valid(usage) => {
-                (usage, crate::model::RequestUsageBasis::ProviderReported)
-            }
-            ExtractedUsage::Missing => (
-                TokenUsage::default(),
-                crate::model::RequestUsageBasis::NotObserved,
-            ),
-            ExtractedUsage::Invalid => {
-                response_metadata::observe_buffered_usage_rejection(
-                    buffered_request.request_id,
-                    status.as_u16(),
-                    &response_body,
-                    selected_driver,
-                    protocol,
-                );
-                drop(response_body);
-                let result = finish_proxy_failure(buffered_request, "upstream_invalid_usage").await;
+            );
+            drop(response_body);
+            let result = finish_proxy_failure(buffered_request, "upstream_invalid_usage").await;
+            upstream_attempt
+                .complete(UpstreamAttemptTerminal::invalid_response())
+                .await;
+            return result;
+        }
+        Err(error_code) => {
+            if status == StatusCode::OK
+                && matches!(protocol, Protocol::OpenAiResponses)
+                && let Some(usage) = trusted_buffered_responses_incomplete_usage(&response_body)
+            {
+                let valid_output = buffered_responses_incomplete_output_is_valid(&response_body);
+                let (response_status, response_body, terminal_error) = if valid_output {
+                    (status, response_body, "upstream_incomplete_response")
+                } else {
+                    drop(response_body);
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Bytes::from(crate::error::explained_failure_body(
+                            "上游请求失败",
+                            "upstream request failed",
+                            "upstream_invalid_response",
+                            crate::error::ErrorFacts::new(),
+                        )),
+                        "upstream_invalid_response",
+                    )
+                };
+                let result = finish_buffered_request(
+                    buffered_request,
+                    response_status,
+                    response_body,
+                    "application/json",
+                    (usage, crate::model::RequestUsageBasis::ProviderReported),
+                    Some(terminal_error.to_owned()),
+                )
+                .await;
                 upstream_attempt
-                    .complete(UpstreamAttemptTerminal::invalid_response())
+                    .complete(if valid_output {
+                        UpstreamAttemptTerminal::Inconclusive
+                    } else {
+                        UpstreamAttemptTerminal::invalid_response()
+                    })
                     .await;
                 return result;
             }
+            drop(response_body);
+            let result = finish_proxy_failure(buffered_request, error_code).await;
+            upstream_attempt
+                .complete(UpstreamAttemptTerminal::invalid_response())
+                .await;
+            return result;
         }
-    } else {
-        (
-            TokenUsage::default(),
-            crate::model::RequestUsageBasis::NotObserved,
-        )
     };
     let mut result = finish_buffered_request(
         buffered_request,
@@ -853,7 +682,6 @@ async fn execute_component_primary(
     price: &crate::model::ModelPrice,
     mut primary: PlannedProxyRoute,
     original_body_length: usize,
-    recovery_wait_deadline: tokio::time::Instant,
 ) -> Result<Response, AppError> {
     let readiness = match refresh_route_snapshot(request.state, &mut primary.route).await {
         Ok(readiness) => readiness,
@@ -870,8 +698,6 @@ async fn execute_component_primary(
     if readiness != PreparedRouteReadiness::Ready {
         return finish_unavailable(&request, readiness.error_code(), None).await;
     }
-    // A customer request does not wait on, or become, an account health probe.
-    let _ = recovery_wait_deadline;
     let upstream_attempt = Some(UpstreamAttemptGuard::new(
         request.state,
         request.request_id,
@@ -880,7 +706,6 @@ async fn execute_component_primary(
         primary.route.credential_generation,
         primary.route.transport_revision,
         UpstreamAttemptAdmission::Observed,
-        None,
     ));
     let mut active_route = match load_proxy_route(request.state, primary).await {
         Ok(prepared) => prepared,
@@ -1794,7 +1619,6 @@ async fn route_parsed_request(
             &price,
             primary,
             request_body_length,
-            recovery_wait_deadline,
         ))
         .await;
     }
@@ -1876,12 +1700,13 @@ fn dispatch_admitted_proxy_request<'a>(
         let mut preexecution_recovery = routing::PreExecutionRecovery::new(recovery_wait_deadline);
         let mut rejected_models = std::collections::HashSet::new();
         let mut last_dispatch = None;
+        let mut held: Option<Box<upstream_error::StandbyRejection<'_>>> = None;
         let mut candidate_rank = 0_usize;
-        let mut deferred_shared_probes = std::collections::VecDeque::new();
         let mut next_failover_reason = None;
         let (
             mut active_route,
             upstream,
+            diagnostic,
             deferred_replay,
             upstream_activity,
             mut codex_retry,
@@ -1912,14 +1737,15 @@ fn dispatch_admitted_proxy_request<'a>(
                 failover_reason: next_failover_reason.take(),
                 candidate_rank: &mut candidate_rank,
                 outbound_attempts,
-                recovery_wait_deadline,
-                deferred_shared_probes: &mut deferred_shared_probes,
             })
             .await
             {
                 Ok(selected) => selected,
                 Err(error) => {
                     selection.finish(error.diagnostic_category(), None, None);
+                    if let Some(previous) = held {
+                        return previous.deliver(&mut buffered_request).await;
+                    }
                     tracing::warn!(
                         %request_id,
                         error_category = error.diagnostic_category(),
@@ -1972,6 +1798,9 @@ fn dispatch_admitted_proxy_request<'a>(
                 mut checkout,
             }) = selected
             else {
+                if let Some(previous) = held {
+                    return previous.deliver(&mut buffered_request).await;
+                }
                 return finish_unavailable(
                     &buffered_request,
                     "upstream_unavailable",
@@ -2011,6 +1840,9 @@ fn dispatch_admitted_proxy_request<'a>(
                             upstream_attempt
                                 .complete(UpstreamAttemptTerminal::Inconclusive)
                                 .await;
+                            if let Some(previous) = held {
+                                return previous.deliver(&mut buffered_request).await;
+                            }
                             return lifecycle::finish_dispatch_failure(
                                 &buffered_request,
                                 error,
@@ -2059,33 +1891,30 @@ fn dispatch_admitted_proxy_request<'a>(
             }
             prepare.finish("completed", None, None);
             IndependentProbeTarget::validate_target(&active_route.route)?;
-            active_route.inspect_stream_rejection = !route_candidates.as_slice().is_empty()
-                || !deferred_shared_probes.is_empty()
-                || independent_probe::TARGET.try_with(|_| ()).is_ok();
+            let has_standby = !route_candidates.as_slice().is_empty();
+            active_route.inspect_stream_rejection =
+                has_standby || independent_probe::TARGET.try_with(|_| ()).is_ok();
             let additional_attempts_before = preexecution_recovery.additional_attempts();
             let within_attempt_budget = attempt_budget.terminal_reason(outbound_attempt).is_none();
             let send = proxy_diagnostics::Phase::new(diagnostic_context, "send_proxy_route");
-            let result = attempt_budget
-                .send(
-                    routing::codex::RESPONSE_ARCHIVE_IDENTITY.scope(
-                        crate::db::ArchiveSpoolIdentity {
-                            request_id,
-                            tenant_id: buffered_request.tenant_id,
-                            reservation_id: buffered_request.reservation.id,
-                        },
-                        send_proxy_route(
-                            state,
-                            headers,
-                            protocol,
-                            request_id,
-                            &active_route,
-                            selected_candidate_rank,
-                            outbound_attempt,
-                            &mut preexecution_recovery,
-                            within_attempt_budget,
-                        ),
+            let result = routing::codex::RESPONSE_ARCHIVE_IDENTITY
+                .scope(
+                    crate::db::ArchiveSpoolIdentity {
+                        request_id,
+                        tenant_id: buffered_request.tenant_id,
+                        reservation_id: buffered_request.reservation.id,
+                    },
+                    send_proxy_route(
+                        state,
+                        headers,
+                        protocol,
+                        request_id,
+                        &active_route,
+                        selected_candidate_rank,
+                        outbound_attempt,
+                        &mut preexecution_recovery,
+                        within_attempt_budget,
                     ),
-                    active_route.wait_for_compaction,
                 )
                 .await;
             send.finish(
@@ -2100,43 +1929,42 @@ fn dispatch_admitted_proxy_request<'a>(
             if result.is_ok() {
                 cancellation.response_headers_received();
             }
-            let mut stream_rejected = false;
-            let rate_limit_replay = result.as_ref().ok().and_then(|result| {
-                result
-                    .rejection_quota
-                    .as_ref()
-                    .filter(|quota| quota.rejected_before_execution)
-                    .map(|quota| quota.kind)
-            });
+            let mut replay_quota = None;
+            let mut diagnostic = None;
             let (result, rate_limit) = match result {
                 Ok(mut result)
                     if result.response.status() == StatusCode::FORBIDDEN
-                        || (active_route.is_codex()
+                        || ((active_route.is_codex() || result.rejection_quota.is_some())
                             && result.response.status() == StatusCode::TOO_MANY_REQUESTS) =>
                 {
                     let observed_at = unix_millis();
-                    let (response, kind, evidence) = match result.rejection_quota.take() {
-                        Some(quota) => (result.response, quota.kind, quota.evidence),
+                    let quota = match result.rejection_quota.take() {
+                        Some(quota) => quota,
                         None => {
-                            routing::classify_account_supplier_quota(
+                            let inspected = routing::classify_account_supplier_quota(
                                 state,
                                 &active_route.route,
                                 result.response,
                             )
-                            .await
+                            .await;
+                            result.response = inspected.response;
+                            inspected.quota
                         }
                     };
-                    if response.status() == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
+                    replay_quota = quota.failover_proof();
+                    diagnostic = quota.diagnostic;
+                    if result.response.status() == StatusCode::TOO_MANY_REQUESTS
+                        || quota.evidence.exhausted
+                    {
                         publish_supplier_quota(
                             state,
                             &active_route.route,
                             request_id,
                             observed_at,
-                            evidence,
+                            quota.evidence,
                         );
                     }
-                    result.response = response;
-                    (Ok(result), Some(kind))
+                    (Ok(result), Some(quota.kind))
                 }
                 Ok(mut result) if result.response.status() == StatusCode::TOO_MANY_REQUESTS => {
                     let observed_at = unix_millis();
@@ -2161,7 +1989,7 @@ fn dispatch_admitted_proxy_request<'a>(
                 Ok(mut result) if result.response.status().is_success() => {
                     let observed_at = unix_millis();
                     let kind = result.preoutput_quota.take().map(|quota| {
-                        stream_rejected = quota.rejected_before_execution;
+                        replay_quota = quota.failover_proof();
                         publish_supplier_quota(
                             state,
                             &active_route.route,
@@ -2177,13 +2005,14 @@ fn dispatch_admitted_proxy_request<'a>(
             };
             let (result, model_rejected) = match result {
                 Ok(mut result)
-                    if !(route_candidates.as_slice().is_empty()
-                        && deferred_shared_probes.is_empty()
-                        || active_route.is_codex()
+                    if has_standby
+                        && diagnostic.is_none()
+                        && !(active_route.is_codex()
                             && result.response.status() == StatusCode::BAD_REQUEST) =>
                 {
-                    let (response, rejected) =
+                    let (response, rejected, preview) =
                         upstream_error::inspect_model_rejection(result.response).await;
+                    diagnostic = preview;
                     result.response = response;
                     (Ok(result), rejected)
                 }
@@ -2233,26 +2062,31 @@ fn dispatch_admitted_proxy_request<'a>(
                 .additional_attempts()
                 .saturating_sub(additional_attempts_before);
             if consumed_outbound_attempt {
+                drop(held.take());
                 outbound_attempts += 1;
                 last_dispatch = Some((active_route.route.account_id, active_route.route.route_id));
             }
             let failure = routing::classify_attempt_failure(&result, rate_limit);
-            // Health classification alone cannot authorize cross-account replay.
-            let replay_quota = if result
+            let disposition = if model_rejected {
+                routing::outcome::FailoverDisposition::ModelRejected
+            } else if result
                 .as_ref()
-                .is_ok_and(|response| response.response.status() == StatusCode::TOO_MANY_REQUESTS)
+                .is_ok_and(|result| result.response.status().is_success())
             {
-                rate_limit_replay
+                routing::outcome::quota_disposition(replay_quota)
             } else {
-                rate_limit
+                routing::failover_disposition(
+                    result.as_ref().ok().map(|result| result.response.status()),
+                    result.as_ref().err(),
+                    replay_quota,
+                )
             };
             routing::diagnostics::observe_send(
                 request_id,
                 selected_candidate_rank,
                 outbound_attempt,
                 &result,
-                replay_quota,
-                model_rejected,
+                &disposition,
             );
             let candidate_unavailable = matches!(
                 &result,
@@ -2300,23 +2134,10 @@ fn dispatch_admitted_proxy_request<'a>(
                     })
                     .await;
             }
-            let disposition = if model_rejected {
-                routing::outcome::FailoverDisposition::ModelRejected
-            } else if stream_rejected {
-                routing::outcome::quota_disposition(rate_limit)
-            } else {
-                routing::failover_disposition(
-                    result.as_ref().ok().map(|result| result.response.status()),
-                    result.as_ref().err(),
-                    replay_quota,
-                )
-            };
             if disposition.is_definite_rejection() {
                 attempt_budget.note_definite_rejection();
                 rejected_models.insert(candidate_model);
             }
-            let has_standby =
-                !route_candidates.as_slice().is_empty() || !deferred_shared_probes.is_empty();
             let failover_reason = disposition.reason().filter(|_| has_standby);
             if disposition.is_definite_rejection()
                 || !result
@@ -2347,34 +2168,22 @@ fn dispatch_admitted_proxy_request<'a>(
                         model_route_id: active_route.route.route_id,
                         status_code: discarded.response.status().as_u16(),
                     };
-                    // A definite supplier rejection remains original evidence even
-                    // if the next candidate fails local admission. The immutable
-                    // attempt root is independent of the final response root.
-                    let response = discarded.response.with_discarded_attempt_capture(
-                        state,
-                        crate::db::ArchiveSpoolIdentity {
-                            request_id,
-                            tenant_id: key.tenant_id,
-                            reservation_id: buffered_request.reservation.id,
-                        },
+                    let is_http_error = !discarded.response.status().is_success();
+                    let previous = upstream_error::StandbyRejection::hold(
+                        &buffered_request,
                         attempt,
+                        discarded,
+                        diagnostic,
                     );
-                    if response.status() == StatusCode::TOO_MANY_REQUESTS
-                        && !active_route.is_codex()
-                    {
-                        state.routing_persistence.submit(
-                            upstream_error::MAX_ERROR_BYTES,
-                            async move {
-                                let _ = upstream_error::read_rejection(response).await;
-                                Ok(())
-                            },
-                        );
-                    } else {
-                        drop(response);
+                    if is_http_error {
+                        held = Some(previous);
                     }
                 }
                 next_failover_reason = Some(reason);
                 continue;
+            }
+            if candidate_unavailable && let Some(previous) = held {
+                return previous.deliver(&mut buffered_request).await;
             }
             match result {
                 Ok(mut result) => {
@@ -2386,6 +2195,7 @@ fn dispatch_admitted_proxy_request<'a>(
                     break (
                         active_route,
                         result.response,
+                        diagnostic,
                         result.deferred_replay,
                         result.upstream_activity,
                         result.codex_retry,
@@ -2537,7 +2347,9 @@ fn dispatch_admitted_proxy_request<'a>(
                 request_id,
                 status,
             );
-            let result = finish_upstream_http_error(&buffered_request, upstream).await;
+            let result = finish_http_rejection(
+                &buffered_request, upstream, diagnostic, ProxyRequestUpstreamAttribution::KeepSelected,
+            ).await;
             upstream_attempt
                 .complete(if status.is_client_error() {
                     // Typed auth, rate-limit and transient statuses were handled
@@ -2693,15 +2505,25 @@ fn dispatch_admitted_proxy_request<'a>(
                 return result;
             }
             let buffered = if matches!(protocol, Protocol::OpenAiChat) {
+                // The supplier terminal was validated before local Chat translation.
+                let reported_usage = buffered.usage.clone();
                 match codex_transport::translate_buffered_chat_response(buffered, request_id, model) {
                     Ok(buffered) => buffered,
                     Err(error_code) => {
                         buffer_phase.finish(error_code, None, None);
                         tracing::warn!(%request_id, stage = error_code, "Codex Chat response translation failed");
-                        let result = finish_proxy_failure_with_cause(
+                        let result = finish_buffered_request(
                             &buffered_request,
-                            error_code,
-                            upstream_response::terminal_cause_from_stream_error(error_code),
+                            StatusCode::BAD_GATEWAY,
+                            Bytes::from(crate::error::explained_failure_body(
+                                "上游请求失败",
+                                "upstream request failed",
+                                error_code,
+                                crate::error::ErrorFacts::new(),
+                            )),
+                            "application/json",
+                            (reported_usage, crate::model::RequestUsageBasis::ProviderReported),
+                            Some(error_code.to_owned()),
                         )
                         .await;
                         upstream_attempt
@@ -3408,67 +3230,26 @@ async fn execute_component_provider(
             .await;
         }
     };
-    let upstream_activity = request
-        .state
-        .metrics
-        .active_upstream(driver, "component_provider");
-    let upstream_started = Instant::now();
     IndependentProbeTarget::validate_target(route)?;
-    let body_consumption = routing::codex::send_diagnostics::BodyConsumption::default();
-    let selected_egress =
-        crate::db::egress::SelectedEgress::capture(credential.proxy().map(|value| value.0))
-            .ok()
-            .map(|mut selected| {
-                if credential.proxy().is_none() {
-                    selected.kind = "direct".into();
-                }
-                selected
-            });
-    let mut egress_recorder = None;
-    let (client, prepared) = upstream_request.build_split();
-    let upstream_result = match prepared {
-        Err(error) => Err(error),
-        Ok(mut prepared) => {
-            body_consumption.attach(&mut prepared);
-            egress_recorder = routing::codex::egress::AttemptRecorder::begin_http(
-                request.state,
-                route,
-                request.request_id,
-                1,
-                selected_egress,
-                body_consumption,
-            );
-            IndependentProbeTarget::dispatched(route);
-            let send_observation = proxy_diagnostics::UpstreamSend::start(
-                proxy_diagnostics::Context::for_request(request.request_id),
-                1,
-                1,
-            );
-            match client.execute(prepared).await {
-                Err(error) => Err(error),
-                Ok(response) => {
-                    send_observation.headers_available(response.status().as_u16());
-                    IndependentProbeTarget::response(response.status());
-                    Ok(response)
-                }
-            }
-        }
-    };
+    let sent = dispatch::HttpAttempt::new(
+        request.state,
+        route,
+        "component_provider",
+        upstream_request,
+        None,
+    )
+    .track_proxy(request.request_id, 1, dispatch::selected_egress(credential))
+    .execute_once()
+    .await;
+    let upstream_activity = sent.activity;
     if let Some(conversation) = request.conversation.as_ref() {
         conversation.release_working_copies(&request.memory);
     } else {
         request.memory.release_unretained_json();
     }
-    request.state.metrics.observe_upstream(
-        driver,
-        "component_provider",
-        upstream_result.as_ref().ok().map(reqwest::Response::status),
-        upstream_started.elapsed(),
-    );
-    let upstream = match upstream_result {
+    let upstream = match sent.result {
         Ok(response) => {
-            let (response, selected) =
-                routing::codex::egress::observe_response(response.into(), egress_recorder);
+            let (response, selected) = response.into_observed();
             if let Some(selected) = selected {
                 selected.select();
             }
@@ -3509,26 +3290,30 @@ async fn execute_component_provider(
     note_in_flight_stage(&request, "upstream_response_body");
     let upstream = request.capture_original_response(upstream).await;
 
-    IndependentProbeTarget::response(upstream_status);
     if !upstream_status.is_success() {
+        let mut diagnostic = None;
         let (upstream, terminal) = if matches!(
             upstream_status,
             StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
         ) && upstream_attempt.is_some()
         {
             let observed_at = unix_millis();
-            let (response, kind, evidence) = routing::classify_supplier_quota(upstream).await;
-            if upstream_status == StatusCode::TOO_MANY_REQUESTS || evidence.exhausted {
+            let inspected = routing::classify_supplier_quota(upstream).await;
+            let kind = inspected.quota.kind;
+            diagnostic = inspected.quota.diagnostic;
+            if upstream_status == StatusCode::TOO_MANY_REQUESTS
+                || inspected.quota.evidence.exhausted
+            {
                 publish_supplier_quota(
                     request.state,
                     route,
                     request.request_id,
                     observed_at,
-                    evidence,
+                    inspected.quota.evidence,
                 );
             }
             (
-                response,
+                inspected.response,
                 UpstreamAttemptTerminal::Failed {
                     kind,
                     reason: if kind == crate::db::UpstreamFailureKind::Authentication {
@@ -3560,9 +3345,14 @@ async fn execute_component_provider(
         if let Some(attempt) = upstream_attempt.as_mut() {
             attempt.complete(terminal).await;
         }
-        return finish_upstream_http_error(&request, upstream)
-            .await
-            .map(|response| super::auth::hold_response_body_permit(response, upstream_activity));
+        return finish_http_rejection(
+            &request,
+            upstream,
+            diagnostic,
+            ProxyRequestUpstreamAttribution::KeepSelected,
+        )
+        .await
+        .map(|response| super::auth::hold_response_body_permit(response, upstream_activity));
     }
     let mut upstream_headers = BTreeMap::new();
     for (name, value) in upstream.headers() {
@@ -4011,10 +3801,26 @@ async fn finish_upstream_http_error(
     request: &BufferedRequest<'_>,
     upstream: UpstreamResponse,
 ) -> Result<Response, AppError> {
+    finish_http_rejection(
+        request,
+        upstream,
+        None,
+        ProxyRequestUpstreamAttribution::KeepSelected,
+    )
+    .await
+}
+
+async fn finish_http_rejection(
+    request: &BufferedRequest<'_>,
+    upstream: UpstreamResponse,
+    preview: Option<upstream_error::Rejection>,
+    upstream_attribution: ProxyRequestUpstreamAttribution,
+) -> Result<Response, AppError> {
     let status = upstream.status();
-    let headers = upstream_error::forwarded_http_error_headers(upstream.headers());
-    let (diagnostic, upstream) =
-        upstream_error::read_response_diagnostic_preserving(upstream).await;
+    let (diagnostic, upstream) = match preview {
+        Some(preview) => (preview, upstream),
+        None => upstream_error::read_response_diagnostic_preserving(upstream).await,
+    };
     let terminal = finish_buffered_request_with_upstream_attribution_and_response_object(
         request,
         status,
@@ -4026,20 +3832,12 @@ async fn finish_upstream_http_error(
         ),
         Some(format!("http_{}", status.as_u16())),
         BufferedFinishPolicy {
-            upstream_attribution: ProxyRequestUpstreamAttribution::KeepSelected,
+            upstream_attribution,
             terminal_cause: diagnostic.terminal_cause,
         },
     )
     .await?;
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
-    *response.status_mut() = status;
-    *response.headers_mut() = headers;
-    if let Some(request_id) = terminal.headers().get(REQUEST_ID_HEADER) {
-        response
-            .headers_mut()
-            .insert(REQUEST_ID_HEADER, request_id.clone());
-    }
-    Ok(response)
+    Ok(upstream_error::relay_http_error(upstream, terminal, true))
 }
 
 async fn finish_buffered_request_with_upstream_attribution_and_response_object(

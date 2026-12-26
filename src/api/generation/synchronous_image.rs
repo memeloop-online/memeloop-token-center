@@ -1,6 +1,7 @@
 use futures_util::TryStreamExt;
 
 use super::super::*;
+use crate::api::proxy::upstream_response::UpstreamResponse;
 
 pub(in crate::api) use super::super::media_body::MediaBodyReadError as ImageResponseReadError;
 use super::super::media_body::collect_bounded_with_length;
@@ -165,11 +166,7 @@ impl ImageUpstreamTransport {
         }
     }
 
-    fn rejection_response(
-        self,
-        response: reqwest::Response,
-    ) -> crate::api::proxy::upstream_response::UpstreamResponse {
-        use crate::api::proxy::upstream_response::UpstreamResponse;
+    fn rejection_response(self, response: reqwest::Response) -> UpstreamResponse {
         match self {
             Self::Reqwest => UpstreamResponse::Reqwest(response),
             Self::Codex => UpstreamResponse::Codex(response),
@@ -194,55 +191,13 @@ pub(super) struct SyncImageRequest<'a> {
     pub(super) billed_units: i64,
     pub(super) expected_image_count: i64,
     pub(super) key_id: Uuid,
-    pub(super) idempotency_key: Option<&'a str>,
+    pub(super) idempotency: Option<&'a GenerationJobIdempotency>,
     pub(super) tenant_id: Uuid,
-    pub(super) arm_state: std::sync::atomic::AtomicU8,
-    pub(super) invalid_response: std::sync::atomic::AtomicBool,
-    pub(super) confirmed_rejection: std::sync::atomic::AtomicBool,
 }
 
-pub(super) const ARM_NOT_STARTED: u8 = 0;
-pub(super) const ARM_PENDING: u8 = 1;
-pub(super) const ARM_CONFIRMED: u8 = 2;
-
-pub(super) async fn submission_may_have_started(
-    context: &SyncImageRequest<'_>,
-) -> Result<bool, AppError> {
-    use std::sync::atomic::Ordering;
-    match context.arm_state.load(Ordering::Acquire) {
-        ARM_NOT_STARTED => Ok(false),
-        ARM_CONFIRMED => Ok(true),
-        _ => match context
-            .state
-            .db
-            .confirm_synchronous_image_submission_started(
-                context.key_id,
-                context.request_id,
-                context.reservation.id,
-            )
-            .await
-        {
-            Ok(started) => {
-                context.arm_state.store(
-                    if started {
-                        ARM_CONFIRMED
-                    } else {
-                        ARM_NOT_STARTED
-                    },
-                    Ordering::Release,
-                );
-                Ok(started)
-            }
-            // Missing/changed ownership is not ours to refund or quarantine.
-            // Preserve that explicit conflict instead of inventing uncertainty
-            // for a request now owned or already settled by another worker.
-            Err(error @ (AppError::NotFound | AppError::Conflict(_))) => Err(error),
-            Err(error) => {
-                tracing::warn!(request_id=%context.request_id, error_category=error.diagnostic_category(),
-                    "image arm outcome could not be established; retaining uncertainty");
-                Ok(true)
-            }
-        },
+impl SyncImageRequest<'_> {
+    fn idempotency_key(&self) -> Option<&str> {
+        self.idempotency.map(|value| value.key.as_str())
     }
 }
 
@@ -280,13 +235,56 @@ fn image_submission_state_unavailable(request_id: Uuid) -> Response {
         .expect("static submission-state headers")
 }
 
-async fn quarantine_image_request(context: &SyncImageRequest<'_>) -> (Response, bool) {
+pub(super) async fn recover_image_arm(
+    context: &SyncImageRequest<'_>,
+) -> Result<Response, AppError> {
+    match context
+        .state
+        .db
+        .confirm_synchronous_image_submission_started(
+            context.key_id,
+            context.request_id,
+            context.reservation.id,
+        )
+        .await
+    {
+        Ok(false) => return settle_rejected_image(context, "image_submission_failed", None).await,
+        Ok(true) => {}
+        Err(error @ (AppError::NotFound | AppError::Conflict(_))) => return Err(error),
+        Err(error) => {
+            tracing::warn!(request_id=%context.request_id, error_category=error.diagnostic_category(),
+                "image arm outcome could not be established; retaining uncertainty");
+        }
+    }
+    quarantine_image_request(context, None).await
+}
+
+async fn image_claim_lost(context: &SyncImageRequest<'_>) -> Result<Response, AppError> {
+    // Quarantine and renewal fence a changed owner without returning its row.
+    // Re-read with the original hash; never claim, take over, or publish our body.
+    if let Some(idempotency) = context.idempotency
+        && let Some(replay) = context
+            .state
+            .db
+            .lookup_synchronous_image_idempotency(context.key_id, idempotency)
+            .await?
+        && !matches!(replay, SynchronousImageIdempotencyClaim::Claimed)
+    {
+        return image_idempotency_replay_response(context.state, replay).await;
+    }
+    Ok(image_submission_state_unavailable(context.request_id))
+}
+
+async fn quarantine_image_request(
+    context: &SyncImageRequest<'_>,
+    upstream: Option<UpstreamResponse>,
+) -> Result<Response, AppError> {
     if let Err(error) = context
         .state
         .db
         .quarantine_synchronous_image_submission(
             context.key_id,
-            context.idempotency_key,
+            context.idempotency_key(),
             context.request_id,
             context.reservation.id,
         )
@@ -297,15 +295,18 @@ async fn quarantine_image_request(context: &SyncImageRequest<'_>) -> (Response, 
         // reconciliation action whose durable publication was not confirmed.
         tracing::warn!(request_id=%context.request_id, error_category=error.diagnostic_category(),
             "image uncertainty publication unavailable; this recovery attempt will not release or resubmit without authoritative verification");
-        return (
-            image_submission_state_unavailable(context.request_id),
-            false,
-        );
+        if matches!(error, AppError::Conflict(_) | AppError::NotFound) {
+            return image_claim_lost(context).await;
+        }
+        return Ok(image_submission_state_unavailable(context.request_id));
     }
-    (
-        uncertain_image_response(context.request_id, Some(true)),
-        true,
-    )
+    let terminal = uncertain_image_response(context.request_id, Some(true));
+    Ok(match upstream {
+        Some(response) => {
+            crate::api::proxy::upstream_error::relay_http_error(response, terminal, false)
+        }
+        None => terminal,
+    })
 }
 
 pub(super) async fn execute_synchronous_image_request(
@@ -319,7 +320,7 @@ pub(super) async fn execute_synchronous_image_request(
     // The route lifecycle permit was acquired before the request body was read
     // and remains held by the authentication middleware through this handler.
     if !renew_image_request_claim(context).await? {
-        return Ok(replayed_image_failure(request_id, "idempotency_claim_lost"));
+        return image_claim_lost(context).await;
     }
     let mut attempt = match crate::generation::group_routing::admit(
         state,
@@ -330,7 +331,7 @@ pub(super) async fn execute_synchronous_image_request(
         Ok(attempt) => attempt,
         Err(error) => {
             // No request has been sent: ordinary terminal cleanup is safe.
-            let _ = fail_image_request(context, "upstream_unavailable").await?;
+            let _ = settle_rejected_image(context, "upstream_unavailable", None).await?;
             return Err(error);
         }
     };
@@ -339,40 +340,38 @@ pub(super) async fn execute_synchronous_image_request(
     // Preparation already attached the credential. Revalidate its lifetime,
     // without appending a second Authorization (or custom API-key) header.
     if route.credential.validate(unix_millis()).is_err() {
-        return fail_image_request(context, "upstream_credential_invalid").await;
+        return settle_rejected_image(context, "upstream_credential_invalid", None).await;
     }
     // Pending is not proof of dispatch. After an error/cancelled wait, resolve
     // this state through the serialized authoritative DB query before deciding
     // whether zero-cost cleanup is safe. Only an acknowledged arm permits send.
-    context
-        .arm_state
-        .store(ARM_PENDING, std::sync::atomic::Ordering::Release);
-    state
+    if let Err(error) = state
         .db
         .arm_synchronous_image_submission(
             context.key_id,
-            context.idempotency_key,
+            context.idempotency_key(),
             request_id,
             context.reservation.id,
         )
-        .await?;
-    context
-        .arm_state
-        .store(ARM_CONFIRMED, std::sync::atomic::Ordering::Release);
-    let _upstream_activity = state.metrics.active_upstream(&route.driver, "image");
+        .await
+    {
+        tracing::warn!(%request_id, error_category=error.diagnostic_category(),
+            "image send authorization not acknowledged");
+        return recover_image_arm(context).await;
+    }
     let (request, transport) = request.into_parts();
-    let upstream_result = request.send().await;
-    state.metrics.observe_upstream(
-        &route.driver,
+    let sent = crate::api::proxy::dispatch::HttpAttempt::new(
+        state,
+        route,
         "image",
-        upstream_result
-            .as_ref()
-            .ok()
-            .map(|response| response.status()),
-        context.started.elapsed(),
-    );
-    let upstream = match upstream_result {
-        Ok(response) => response,
+        request,
+        Some(context.started),
+    )
+    .execute_once()
+    .await;
+    let _upstream_activity = sent.activity;
+    let upstream = match sent.result {
+        Ok(response) => response.raw,
         Err(error) => {
             let is_connect = transport.is_connect(&error);
             tracing::warn!(
@@ -391,22 +390,11 @@ pub(super) async fn execute_synchronous_image_request(
                 crate::api::MediaAttemptTerminal::Inconclusive
             };
             attempt.complete(terminal).await;
-            return fail_image_request(context, "upstream_connection").await;
+            return quarantine_image_request(context, None).await;
         }
     };
     let upstream_status = upstream.status();
-    // A complete explicit client rejection is non-execution evidence, except
-    // timeout/too-early/rate-limit responses whose semantics remain uncertain.
-    // Record it immediately from headers, before awaiting hooks/body/settlement.
-    // This only permits zero-cost settlement; it never permits another POST.
-    if upstream_status.is_client_error() && !matches!(upstream_status.as_u16(), 408 | 425 | 429) {
-        context
-            .confirmed_rejection
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
     if !upstream_status.is_success() {
-        let headers =
-            crate::api::proxy::upstream_error::forwarded_http_error_headers(upstream.headers());
         // This route retains metadata only. The quota classifier returns its
         // prefetched bytes ahead of the unread supplier stream.
         let mut response = transport.rejection_response(upstream);
@@ -423,20 +411,14 @@ pub(super) async fn execute_synchronous_image_request(
         {
             attempt.complete(terminal).await;
         }
+        // Only an explicit rejection proves non-execution. A quota decision
+        // changes route health, not whether this image can be generated again.
+        if !upstream_status.is_client_error() || matches!(upstream_status.as_u16(), 408 | 425 | 429)
+        {
+            return quarantine_image_request(context, Some(response)).await;
+        }
         let error_code = format!("upstream_http_{}", upstream_status.as_u16());
-        let (terminal, owns_delivery) = finish_image_failure(context, &error_code).await?;
-        if !owns_delivery {
-            return Ok(terminal);
-        }
-        let mut downstream = Response::new(Body::from_stream(response.bytes_stream()));
-        *downstream.status_mut() = upstream_status;
-        *downstream.headers_mut() = headers;
-        if let Some(request_id) = terminal.headers().get(REQUEST_ID_HEADER) {
-            downstream
-                .headers_mut()
-                .insert(REQUEST_ID_HEADER, request_id.clone());
-        }
-        return Ok(downstream);
+        return settle_rejected_image(context, &error_code, Some(response)).await;
     }
     let response_bytes = match read_synchronous_image_response_bounded(upstream).await {
         Ok(bytes) => bytes,
@@ -444,50 +426,63 @@ pub(super) async fn execute_synchronous_image_request(
             attempt
                 .complete(crate::api::MediaAttemptTerminal::invalid_response())
                 .await;
-            return fail_image_request(context, "upstream_stream").await;
+            return quarantine_image_request(context, None).await;
         }
         Err(ImageResponseReadError::TooLarge) => {
             attempt
                 .complete(crate::api::MediaAttemptTerminal::Inconclusive)
                 .await;
-            // No archive writer is created before the cumulative limit has
-            // been checked, so an oversized body can never become a partial
-            // or apparently successful archive.
-            return fail_image_request(context, "upstream_image_too_large").await;
+            return quarantine_image_request(context, None).await;
         }
     };
-    if !renew_image_request_claim(context).await? {
-        return Ok(replayed_image_failure(request_id, "idempotency_claim_lost"));
+    match renew_image_request_claim(context).await {
+        Ok(true) => {}
+        Ok(false) => return image_claim_lost(context).await,
+        Err(_) => return quarantine_image_request(context, None).await,
     }
-    let result = match response_format {
-        ImageResponseFormat::ResponsesTool | ImageResponseFormat::Projected(_) => {
-            finish_responses_tool_image(context, upstream_status, response_bytes, response_format)
-                .await
-        }
-        ImageResponseFormat::OpenAi => {
-            finish_openai_image_response(context, route, upstream_status, response_bytes).await
+    let image = match prepare_image_response(
+        context,
+        route,
+        upstream_status,
+        response_bytes,
+        response_format,
+    )
+    .await
+    {
+        Ok(image) => image,
+        Err(error) => {
+            tracing::warn!(%request_id, error_category=error.diagnostic_category(),
+                "synchronous image response could not be delivered");
+            if matches!(error, AppError::Upstream { .. }) {
+                attempt
+                    .complete(crate::api::MediaAttemptTerminal::invalid_response())
+                    .await;
+            }
+            return quarantine_image_request(context, None).await;
         }
     };
-    if result
-        .as_ref()
-        .is_ok_and(|response| response.status().is_success())
+    match commit_synchronous_image_terminal(context, image.status, None, &image.response_object)
+        .await
     {
-        attempt
-            .complete_committed(crate::api::MediaAttemptTerminal::Succeeded)
-            .await;
-    } else if context
-        .invalid_response
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        attempt
-            .complete(crate::api::MediaAttemptTerminal::invalid_response())
-            .await;
+        Ok(FinishSynchronousImageResult::Finished { .. }) => {
+            attempt
+                .complete_committed(crate::api::MediaAttemptTerminal::Succeeded)
+                .await;
+            image.deliver(request_id)
+        }
+        Ok(FinishSynchronousImageResult::Replay(replay)) => {
+            image_idempotency_replay_response(state, replay).await
+        }
+        Err(error) => {
+            tracing::warn!(%request_id, error_category=error.diagnostic_category(),
+                "synchronous image settlement not confirmed");
+            quarantine_image_request(context, None).await
+        }
     }
-    result
 }
 
 async fn renew_image_request_claim(context: &SyncImageRequest<'_>) -> Result<bool, AppError> {
-    let Some(idempotency_key) = context.idempotency_key else {
+    let Some(idempotency_key) = context.idempotency_key() else {
         return Ok(true);
     };
     match context
@@ -547,142 +542,160 @@ pub(in crate::api) async fn read_synchronous_image_response_bounded(
     collect_bounded_with_length(stream, MAX_IMAGE_RESPONSE, declared_length).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_synchronous_image_terminal(
     context: &SyncImageRequest<'_>,
-    status_code: i64,
-    input_tokens: i64,
-    output_tokens: i64,
+    status: StatusCode,
     error_code: Option<&str>,
     response_object: &str,
-    assets: &[crate::model::ArchivedGenerationAsset],
-    result_lease: Option<&crate::archive_staging::ArchiveStagingWriteLease>,
 ) -> Result<FinishSynchronousImageResult, AppError> {
-    for attempt in 0..3 {
-        let result = context
+    let duration_ms = context.started.elapsed().as_millis() as i64;
+    settle_image_once_or_recover(|| {
+        context
             .state
             .db
-            .finish_synchronous_image_request_staged(
-                FinishSynchronousImageRequest {
-                    key_id: context.key_id,
-                    idempotency_key: context.idempotency_key,
-                    request_id: context.request_id,
-                    reservation: context.reservation,
-                    status_code,
-                    duration_ms: context.started.elapsed().as_millis() as i64,
-                    input_tokens,
-                    output_tokens,
-                    error_code,
-                    response_object,
-                    assets,
+            .finish_synchronous_image_request(FinishSynchronousImageRequest {
+                key_id: context.key_id,
+                idempotency_key: context.idempotency_key(),
+                request_id: context.request_id,
+                reservation: context.reservation,
+                status_code: i64::from(status.as_u16()),
+                duration_ms,
+                input_tokens: 0,
+                output_tokens: if error_code.is_none() {
+                    context.billed_units
+                } else {
+                    0
                 },
-                result_lease,
+                error_code,
+                response_object,
+                assets: &[],
+            })
+    })
+    .await
+}
+
+// Repeat only the fenced terminal transaction. A lost acknowledgement can
+// produce Replay; it is authoritative, just like a first-attempt winner.
+async fn settle_image_once_or_recover<Fut>(
+    mut settle: impl FnMut() -> Fut,
+) -> Result<FinishSynchronousImageResult, AppError>
+where
+    Fut: Future<Output = Result<FinishSynchronousImageResult, AppError>>,
+{
+    let result = settle().await;
+    let transient = match &result {
+        Err(
+            AppError::DatabaseUnavailable(crate::error::DatabaseFailure::Unavailable)
+            | AppError::Capacity {
+                code: "database_pool_exhausted",
+                ..
+            },
+        ) => true,
+        Err(AppError::Internal {
+            code: "database_operation_failed",
+            facts,
+        }) => matches!(
+            facts.kind,
+            Some(
+                "database_busy"
+                    | "lock_unavailable"
+                    | "serialization_failure"
+                    | "deadlock"
+                    | "database_memory"
             )
-            .await;
-        match result {
-            Ok(result) => return Ok(result),
-            Err(AppError::Internal { code, .. })
-                if code == "synchronous_image_commit_synchronous_image_terminal_1"
-                    && attempt < 2 =>
-            {
-                tokio::time::sleep(Duration::from_millis(25 * (attempt + 1))).await;
-            }
-            Err(error) => return Err(error),
-        }
+        ),
+        _ => false,
+    };
+    if !transient {
+        return result;
     }
-    Err(AppError::internal(
-        "synchronous_image_commit_synchronous_image_terminal_2",
-    ))
+    tokio::task::yield_now().await;
+    settle().await
 }
 
-pub(super) async fn fail_image_request(
+async fn settle_rejected_image(
     context: &SyncImageRequest<'_>,
     error_code: &str,
+    upstream: Option<UpstreamResponse>,
 ) -> Result<Response, AppError> {
-    finish_image_failure(context, error_code)
-        .await
-        .map(|(response, _)| response)
-}
-
-// The boolean grants delivery only when this attempt recorded the failure or
-// confirmed its own quarantine. A replay must keep its full response.
-async fn finish_image_failure(
-    context: &SyncImageRequest<'_>,
-    error_code: &str,
-) -> Result<(Response, bool), AppError> {
-    if submission_may_have_started(context).await?
-        && !context
-            .confirmed_rejection
-            .load(std::sync::atomic::Ordering::Acquire)
-    {
-        if matches!(
-            error_code,
-            "upstream_image_invalid_json"
-                | "upstream_image_invalid_payload"
-                | "upstream_image_response_too_large"
-                | "upstream_image_too_large"
-        ) {
-            context
-                .invalid_response
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-        return Ok(quarantine_image_request(context).await);
-    }
-    let state = context.state;
     let request_id = context.request_id;
     let response_object = format!("gap://{request_id}/response");
     match commit_synchronous_image_terminal(
         context,
-        502,
-        0,
-        0,
+        StatusCode::BAD_GATEWAY,
         Some(error_code),
         &response_object,
-        &[],
-        None,
     )
     .await?
     {
         FinishSynchronousImageResult::Finished { .. } => {
-            Ok((replayed_image_failure(request_id, error_code), true))
+            let terminal = replayed_image_failure(request_id, error_code);
+            Ok(match upstream {
+                Some(response) => {
+                    crate::api::proxy::upstream_error::relay_http_error(response, terminal, true)
+                }
+                None => terminal,
+            })
         }
-        FinishSynchronousImageResult::Replay(replay) => Ok((
-            image_idempotency_replay_response(state, replay).await?,
-            false,
-        )),
+        FinishSynchronousImageResult::Replay(replay) => {
+            image_idempotency_replay_response(context.state, replay).await
+        }
     }
 }
 
-async fn finish_openai_image_response(
+struct PreparedImage {
+    status: StatusCode,
+    response_object: String,
+    segments: Vec<Bytes>,
+    response_len: usize,
+}
+
+fn image_parse_error(error: super::image_payload::ImageParseError) -> AppError {
+    AppError::upstream(match error {
+        super::image_payload::ImageParseError::InvalidJson => "upstream_image_invalid_json",
+        super::image_payload::ImageParseError::InvalidPayload => "upstream_image_invalid_payload",
+    })
+}
+
+async fn prepare_image_response(
     context: &SyncImageRequest<'_>,
     route: &crate::provider::ResolvedUpstream,
     upstream_status: StatusCode,
     response_bytes: Bytes,
-) -> Result<Response, AppError> {
+    response_format: ImageResponseFormat,
+) -> Result<PreparedImage, AppError> {
     let state = context.state;
     let request_id = context.request_id;
-    let billed_units = context.billed_units;
-    if !upstream_status.is_success() {
-        let error_code = format!("upstream_http_{}", upstream_status.as_u16());
-        return fail_image_request(context, &error_code).await;
+    let single = match response_format {
+        ImageResponseFormat::Projected(fields) => {
+            Some(super::projected_image::parse(&response_bytes, &fields))
+        }
+        ImageResponseFormat::ResponsesTool => Some(
+            super::responses_tool_image::parse_responses_tool_image(&response_bytes),
+        ),
+        ImageResponseFormat::OpenAi => None,
+    };
+    if let Some(parsed) = single {
+        let (segments, response_len) = build_responses_tool_image_segments(
+            response_bytes,
+            parsed.map_err(image_parse_error)?,
+            unix_millis() / 1_000,
+        )?;
+        return Ok(PreparedImage {
+            status: StatusCode::OK,
+            response_object: image_result_metadata(context, 1)?,
+            segments: segments.into(),
+            response_len,
+        });
     }
-    let parsed = match super::openai_image_response::parse_openai_image_response(
+    let parsed = super::openai_image_response::parse_openai_image_response(
         &response_bytes,
         context.expected_image_count,
-    ) {
-        Ok(parsed) => parsed,
-        Err(super::image_payload::ImageParseError::InvalidJson) => {
-            return fail_image_request(context, "upstream_image_invalid_json").await;
-        }
-        Err(super::image_payload::ImageParseError::InvalidPayload) => {
-            return fail_image_request(context, "upstream_image_invalid_payload").await;
-        }
-    };
+    )
+    .map_err(image_parse_error)?;
     let mut provider_assets = Vec::new();
     for (index, url) in parsed.url_assets() {
-        if crate::generation::ensure_asset_origin(route, url).is_err() {
-            return fail_image_request(context, "upstream_image_asset").await;
-        }
+        crate::generation::ensure_asset_origin(route, url)?;
         provider_assets.push(crate::generation::provider_generation_asset(
             request_id,
             index,
@@ -692,229 +705,40 @@ async fn finish_openai_image_response(
         )?);
     }
     for asset in &provider_assets {
-        match crate::generation::provider_asset_is_obtainable(state, route, asset).await {
-            Ok(true) => {}
-            Ok(false) => {
-                context
-                    .invalid_response
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return fail_image_request(context, "upstream_image_asset_unavailable").await;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    request_id = %request_id,
-                    error_category = error.diagnostic_category(),
-                    "synchronous image provider asset could not be validated"
-                );
-                context
-                    .invalid_response
-                    .store(true, std::sync::atomic::Ordering::Release);
-                return fail_image_request(context, "upstream_image_asset_unavailable").await;
-            }
+        if !crate::generation::provider_asset_is_obtainable(state, route, asset).await? {
+            return Err(AppError::upstream("upstream_image_asset_unavailable"));
         }
     }
-    let (response_segments, response_len) =
-        match super::openai_image_response::build_provider_referenced_openai_image_segments(
+    let (segments, response_len) =
+        super::openai_image_response::build_provider_referenced_openai_image_segments(
             response_bytes,
             parsed,
             request_id,
             &provider_assets,
             unix_millis() / 1_000,
-        ) {
-            Ok(response) => response,
-            Err(super::openai_image_response::OpenAiImageBuildError::TooLarge) => {
-                return fail_image_request(context, "upstream_image_response_too_large").await;
+        )
+        .map_err(|error| match error {
+            super::openai_image_response::OpenAiImageBuildError::TooLarge => {
+                AppError::upstream("upstream_image_response_too_large")
             }
-            Err(super::openai_image_response::OpenAiImageBuildError::InvalidAssets) => {
-                return fail_image_request(context, "upstream_image_invalid_payload").await;
+            super::openai_image_response::OpenAiImageBuildError::InvalidAssets => {
+                AppError::upstream("upstream_image_invalid_payload")
             }
-            Err(super::openai_image_response::OpenAiImageBuildError::Internal) => {
-                return Err(AppError::internal(
-                    "synchronous_image_finish_openai_image_response_1",
-                ));
+            super::openai_image_response::OpenAiImageBuildError::Internal => {
+                AppError::internal("synchronous_image_finish_openai_image_response_1")
             }
-        };
+        })?;
     let response_object = if provider_assets.is_empty() {
-        image_metadata_locator(json!({
-            "kind": "synchronous_image",
-            "media_archived": false,
-            "replay_available": false,
-            "result_count": context.expected_image_count,
-            "billed_units": billed_units
-        }))?
+        image_result_metadata(context, context.expected_image_count)?
     } else {
         crate::generation::seal_provider_asset_reference(&provider_assets)?
     };
-    settle_and_deliver_image(
-        context,
-        upstream_status,
-        &response_object,
-        response_segments,
+    Ok(PreparedImage {
+        status: upstream_status,
+        response_object,
+        segments,
         response_len,
-        "synchronous_image_finish_openai_image_response_1",
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(in crate::api) fn openai_image_urls(
-    value: &Value,
-    expected_count: i64,
-) -> Result<Vec<&str>, AppError> {
-    let data = value
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| AppError::upstream("image_upstream_response_has_no_data_array"))?;
-    if usize::try_from(expected_count).ok() != Some(data.len()) {
-        return Err(AppError::upstream_with(
-            "upstream_unavailable",
-            crate::error::ErrorFacts::new().stage("synchronous_image_openai_image_urls"),
-        ));
-    }
-    let mut urls = Vec::new();
-    for item in data {
-        let url = item
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty());
-        let b64 = item.get("b64_json").and_then(Value::as_str);
-        match (url, b64) {
-            (Some(url), None) => urls.push(url),
-            (None, Some(encoded)) if is_valid_bounded_base64(encoded, MAX_IMAGE_RESPONSE) => {}
-            _ => {
-                return Err(AppError::upstream_with(
-                    "upstream_unavailable",
-                    crate::error::ErrorFacts::new().stage("synchronous_image_openai_image_urls"),
-                ));
-            }
-        }
-    }
-    Ok(urls)
-}
-
-#[cfg(test)]
-pub(in crate::api) fn sanitize_openai_image_response(
-    mut value: Value,
-    request_id: Uuid,
-    assets: &[crate::model::ArchivedGenerationAsset],
-) -> Result<Value, AppError> {
-    let created = value
-        .get("created")
-        .and_then(Value::as_i64)
-        .filter(|created| *created >= 0)
-        .unwrap_or_else(|| unix_millis() / 1_000);
-    let usage = value.get("usage").and_then(sanitize_image_usage);
-    let data = value
-        .as_object_mut()
-        .and_then(|object| object.remove("data"))
-        .and_then(|data| match data {
-            Value::Array(data) => Some(data),
-            _ => None,
-        })
-        .ok_or_else(|| AppError::upstream("image_upstream_response_has_no_data_array"))?;
-    let mut assets = assets.iter();
-    let mut sanitized_data = Vec::with_capacity(data.len());
-    for item in data {
-        let mut object = match item {
-            Value::Object(object) => object,
-            _ => {
-                return Err(AppError::upstream_with(
-                    "upstream_unavailable",
-                    crate::error::ErrorFacts::new()
-                        .stage("synchronous_image_sanitize_openai_image_response"),
-                ));
-            }
-        };
-        let mut sanitized = serde_json::Map::new();
-        if object.get("url").and_then(Value::as_str).is_some() {
-            let asset = assets
-                .next()
-                .ok_or_else(|| AppError::upstream("image_upstream_asset_metadata_is_incomplete"))?;
-            sanitized.insert(
-                "url".to_owned(),
-                Value::String(format!(
-                    "/self/v1/requests/{request_id}/assets/{}",
-                    asset.asset_id
-                )),
-            );
-            sanitized.insert(
-                "archived_asset".to_owned(),
-                json!({
-                    "asset_id": asset.asset_id,
-                    "index": asset.index,
-                    "mime_type": asset.mime_type,
-                    "size_bytes": asset.size_bytes,
-                    "filename": asset.filename
-                }),
-            );
-        } else if let Some(Value::String(encoded)) = object.remove("b64_json") {
-            sanitized.insert("b64_json".to_owned(), Value::String(encoded));
-        } else {
-            return Err(AppError::upstream_with(
-                "upstream_unavailable",
-                crate::error::ErrorFacts::new()
-                    .stage("synchronous_image_sanitize_openai_image_response"),
-            ));
-        }
-        if let Some(Value::String(revised_prompt)) =
-            object.remove("revised_prompt").filter(|prompt| {
-                prompt
-                    .as_str()
-                    .is_some_and(|prompt| prompt.len() <= 32_000 && !prompt.contains('\0'))
-            })
-        {
-            sanitized.insert("revised_prompt".to_owned(), Value::String(revised_prompt));
-        }
-        sanitized_data.push(Value::Object(sanitized));
-    }
-    if assets.next().is_some() {
-        return Err(AppError::upstream_with(
-            "upstream_unavailable",
-            crate::error::ErrorFacts::new()
-                .stage("synchronous_image_sanitize_openai_image_response"),
-        ));
-    }
-    let mut response = serde_json::Map::new();
-    response.insert("created".to_owned(), json!(created));
-    response.insert("data".to_owned(), Value::Array(sanitized_data));
-    if let Some(usage) = usage {
-        response.insert("usage".to_owned(), usage);
-    }
-    Ok(Value::Object(response))
-}
-
-#[cfg(test)]
-fn sanitize_image_usage(value: &Value) -> Option<Value> {
-    let object = value.as_object()?;
-    let mut sanitized = serde_json::Map::new();
-    for field in ["total_tokens", "input_tokens", "output_tokens"] {
-        if let Some(tokens) = object
-            .get(field)
-            .and_then(Value::as_i64)
-            .filter(|tokens| (0..=MAX_REPORTED_TOKENS).contains(tokens))
-        {
-            sanitized.insert(field.to_owned(), json!(tokens));
-        }
-    }
-    for details_field in ["input_tokens_details", "output_tokens_details"] {
-        let Some(details) = object.get(details_field).and_then(Value::as_object) else {
-            continue;
-        };
-        let mut sanitized_details = serde_json::Map::new();
-        for field in ["image_tokens", "text_tokens"] {
-            if let Some(tokens) = details
-                .get(field)
-                .and_then(Value::as_i64)
-                .filter(|tokens| (0..=MAX_REPORTED_TOKENS).contains(tokens))
-            {
-                sanitized_details.insert(field.to_owned(), json!(tokens));
-            }
-        }
-        if !sanitized_details.is_empty() {
-            sanitized.insert(details_field.to_owned(), Value::Object(sanitized_details));
-        }
-    }
-    (!sanitized.is_empty()).then_some(Value::Object(sanitized))
+    })
 }
 
 pub(super) fn responses_tool_image_request(
@@ -969,90 +793,30 @@ pub(super) fn responses_tool_image_request(
     }))
 }
 
-async fn finish_responses_tool_image(
-    context: &SyncImageRequest<'_>,
-    upstream_status: StatusCode,
-    bytes: Bytes,
-    response_format: ImageResponseFormat,
-) -> Result<Response, AppError> {
-    let billed_units = context.billed_units;
-    if !upstream_status.is_success() {
-        let error_code = format!("upstream_http_{}", upstream_status.as_u16());
-        return fail_image_request(context, &error_code).await;
-    }
-    let parsed = match match response_format {
-        ImageResponseFormat::Projected(field_map) => {
-            super::projected_image::parse(&bytes, &field_map)
-        }
-        _ => super::responses_tool_image::parse_responses_tool_image(&bytes),
-    } {
-        Ok(parsed) => parsed,
-        Err(super::image_payload::ImageParseError::InvalidJson) => {
-            return fail_image_request(context, "upstream_image_invalid_json").await;
-        }
-        Err(super::image_payload::ImageParseError::InvalidPayload) => {
-            return fail_image_request(context, "upstream_image_invalid_payload").await;
-        }
-    };
-    let (response_segments, response_len) =
-        match build_responses_tool_image_segments(bytes, parsed, unix_millis() / 1_000) {
-            Ok(response) => response,
-            Err(_) => {
-                return fail_image_request(context, "upstream_image_response_too_large").await;
-            }
-        };
-    let response_object = image_metadata_locator(json!({
+fn image_result_metadata(context: &SyncImageRequest<'_>, count: i64) -> Result<String, AppError> {
+    image_metadata_locator(json!({
         "kind": "synchronous_image",
         "media_archived": false,
         "replay_available": false,
-        "result_count": 1,
-        "billed_units": billed_units
-    }))?;
-    settle_and_deliver_image(
-        context,
-        StatusCode::OK,
-        &response_object,
-        response_segments,
-        response_len,
-        "synchronous_image_finish_responses_tool_image_1",
-    )
-    .await
+        "result_count": count,
+        "billed_units": context.billed_units
+    }))
 }
 
-async fn settle_and_deliver_image(
-    context: &SyncImageRequest<'_>,
-    status: StatusCode,
-    response_object: &str,
-    segments: impl IntoIterator<Item = Bytes, IntoIter: Send + 'static> + Send,
-    response_len: usize,
-    response_error: &'static str,
-) -> Result<Response, AppError> {
-    match commit_synchronous_image_terminal(
-        context,
-        i64::from(status.as_u16()),
-        0,
-        context.billed_units,
-        None,
-        response_object,
-        &[],
-        None,
-    )
-    .await?
-    {
-        FinishSynchronousImageResult::Finished { .. } => {}
-        FinishSynchronousImageResult::Replay(replay) => {
-            return image_idempotency_replay_response(context.state, replay).await;
-        }
+impl PreparedImage {
+    fn deliver(self, request_id: Uuid) -> Result<Response, AppError> {
+        Response::builder()
+            .status(self.status)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, self.response_len)
+            .header(REQUEST_ID_HEADER, request_id.to_string())
+            .body(Body::from_stream(futures_util::stream::iter(
+                self.segments
+                    .into_iter()
+                    .map(Ok::<_, std::convert::Infallible>),
+            )))
+            .map_err(|_| AppError::internal("synchronous_image_delivery_failed"))
     }
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, response_len)
-        .header(REQUEST_ID_HEADER, context.request_id.to_string())
-        .body(Body::from_stream(futures_util::stream::iter(
-            segments.into_iter().map(Ok::<_, std::convert::Infallible>),
-        )))
-        .map_err(|_| AppError::internal(response_error))
 }
 
 fn build_responses_tool_image_segments(
@@ -1091,56 +855,6 @@ fn build_responses_tool_image_segments(
     Ok(([prefix, image, suffix], response_len))
 }
 
-#[cfg(test)]
-fn take_image_results(value: &mut Value, images: &mut Vec<String>) {
-    match value {
-        Value::Array(values) => {
-            for value in values {
-                take_image_results(value, images);
-            }
-        }
-        Value::Object(object) => {
-            if object
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|value| value == "image_generation_call")
-                && object.get("result").is_some_and(Value::is_string)
-                && let Some(Value::String(result)) = object.remove("result")
-            {
-                images.push(result);
-            }
-            for value in object.values_mut() {
-                take_image_results(value, images);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[cfg(test)]
-pub(in crate::api) fn extract_responses_tool_image(
-    mut response: Value,
-) -> Result<(String, Option<Value>), AppError> {
-    let usage = response.get("usage").and_then(sanitize_image_usage);
-    let mut images = Vec::with_capacity(1);
-    take_image_results(&mut response, &mut images);
-    if !has_one_valid_bounded_image(&images) {
-        return Err(AppError::upstream_with(
-            "upstream_unavailable",
-            crate::error::ErrorFacts::new().stage("synchronous_image_extract_responses_tool_image"),
-        ));
-    }
-    Ok((images.pop().expect("one image was validated"), usage))
-}
-
-#[cfg(test)]
-pub(in crate::api) fn has_one_valid_bounded_image<T: AsRef<str>>(images: &[T]) -> bool {
-    let Some(image) = images.first().filter(|_| images.len() == 1) else {
-        return false;
-    };
-    is_valid_bounded_base64(image.as_ref(), MAX_IMAGE_RESPONSE)
-}
-
 pub(in crate::api) fn is_valid_bounded_base64(encoded: &str, max_decoded_len: usize) -> bool {
     let encoded = encoded.as_bytes();
     if encoded.is_empty() || !encoded.len().is_multiple_of(4) {
@@ -1177,10 +891,65 @@ pub(in crate::api) fn is_valid_bounded_base64(encoded: &str, max_decoded_len: us
 }
 
 #[cfg(test)]
-mod segmented_response_tests {
+mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+
+    #[tokio::test]
+    async fn image_settlement_recovers_only_transient_db_errors_and_honors_replay() {
+        use std::future::ready;
+
+        let winner = Uuid::now_v7();
+        for transient in [
+            AppError::from(sqlx::Error::PoolTimedOut),
+            AppError::DatabaseUnavailable(crate::error::DatabaseFailure::Unavailable),
+            AppError::internal_kind("database_operation_failed", "database_busy"),
+            AppError::internal_kind("database_operation_failed", "serialization_failure"),
+            AppError::internal_kind("database_operation_failed", "deadlock"),
+            AppError::internal_kind("database_operation_failed", "lock_unavailable"),
+        ] {
+            let mut results = [
+                Err(transient),
+                Ok(FinishSynchronousImageResult::Replay(
+                    SynchronousImageIdempotencyClaim::Failed {
+                        request_id: winner,
+                        error_code: "winner_rejected".into(),
+                    },
+                )),
+            ]
+            .into_iter();
+            let result = settle_image_once_or_recover(|| ready(results.next().unwrap())).await;
+            assert!(matches!(
+                result,
+                Ok(FinishSynchronousImageResult::Replay(
+                    SynchronousImageIdempotencyClaim::Failed { request_id, .. }
+                )) if request_id == winner
+            ));
+        }
+        for permanent in [
+            AppError::NotFound,
+            AppError::Conflict("owner changed".into()),
+            AppError::DatabaseUnavailable(crate::error::DatabaseFailure::StorageFull),
+            AppError::internal_kind("database_operation_failed", "decode"),
+            AppError::internal("invalid_metadata"),
+        ] {
+            let mut error = Some(permanent);
+            assert!(
+                settle_image_once_or_recover(|| ready(Err(error.take().unwrap())))
+                    .await
+                    .is_err()
+            );
+        }
+        let mut calls = 0;
+        let result = settle_image_once_or_recover(|| {
+            calls += 1;
+            ready(Err(AppError::from(sqlx::Error::PoolTimedOut)))
+        })
+        .await;
+        assert!(matches!(result, Err(AppError::Capacity { .. })));
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn benchmark_sized_response_is_exact_and_keeps_the_image_segment_shared() {
@@ -1215,9 +984,7 @@ mod segmented_response_tests {
             segments.iter().map(Bytes::len).sum::<usize>(),
             content_length
         );
-        let archived_response = segments.clone().concat();
         let response = segments.concat();
-        assert_eq!(archived_response, response);
         let value: Value = serde_json::from_slice(&response).expect("response is valid JSON");
         let decoded = STANDARD
             .decode(value["data"][0]["b64_json"].as_str().expect("image string"))

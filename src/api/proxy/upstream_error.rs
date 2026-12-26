@@ -1,11 +1,13 @@
 use std::time::Duration;
 
+use axum::{body::Body, response::Response};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{HeaderMap, StatusCode, header};
 use serde_json::{Value, json};
 
 use super::upstream_response::UpstreamResponse;
+use super::{AppError, AppState, BufferedRequest, ProxyRequestUpstreamAttribution, routing};
 use crate::{model::RequestTerminalCause, supplier_error::SafeReason};
 
 pub(super) const MAX_ERROR_BYTES: usize = 16 * 1024;
@@ -16,35 +18,114 @@ pub(in crate::api) struct Rejection {
     pub(super) terminal_cause: Option<RequestTerminalCause>,
 }
 
-pub(in crate::api) fn forwarded_http_error_headers(upstream: &HeaderMap) -> HeaderMap {
-    let mut selected = HeaderMap::new();
-    for (name, value) in upstream {
-        let name_text = name.as_str();
-        if !matches!(
-            name_text,
-            "content-type"
-                | "content-encoding"
-                | "content-length"
-                | "content-language"
-                | "retry-after"
-                | "retry-after-ms"
-                | "x-should-retry"
-        ) && !name_text.starts_with("anthropic-ratelimit-")
-        {
-            continue;
+/// Keep the last HTTP rejection until the standby actually sends. A candidate
+/// disappearing during admission must not replace a real reply with a local 503.
+pub(super) struct StandbyRejection<'a> {
+    state: &'a AppState,
+    identity: crate::db::ArchiveSpoolIdentity,
+    attempt: crate::archive::RawResponseAttempt,
+    result: Option<routing::ProxyRouteResponse>,
+    diagnostic: Option<Rejection>,
+}
+
+impl<'a> StandbyRejection<'a> {
+    pub(super) fn hold(
+        request: &BufferedRequest<'a>,
+        attempt: crate::archive::RawResponseAttempt,
+        result: routing::ProxyRouteResponse,
+        diagnostic: Option<Rejection>,
+    ) -> Box<Self> {
+        Box::new(Self {
+            state: request.state,
+            identity: crate::db::ArchiveSpoolIdentity {
+                request_id: request.request_id,
+                tenant_id: request.tenant_id,
+                reservation_id: request.reservation.id,
+            },
+            attempt,
+            result: Some(result),
+            diagnostic,
+        })
+    }
+
+    pub(super) async fn deliver(
+        mut self: Box<Self>,
+        request: &mut BufferedRequest<'_>,
+    ) -> Result<Response, AppError> {
+        let result = self.result.take().expect("standby owns the last response");
+        if let Some(selection) = result.egress_selection {
+            selection.select();
         }
-        let connection_scoped = upstream.get_all(header::CONNECTION).iter().any(|value| {
-            value.as_bytes().split(|byte| *byte == b',').any(|token| {
-                token
-                    .trim_ascii()
-                    .eq_ignore_ascii_case(name_text.as_bytes())
-            })
-        });
-        if !connection_scoped {
-            selected.append(name.clone(), value.clone());
+        let response = request.capture_original_response(result.response).await;
+        let source = (
+            self.attempt.upstream_account_id,
+            self.attempt.model_route_id,
+        );
+        super::finish_http_rejection(
+            request,
+            response,
+            self.diagnostic.take(),
+            ProxyRequestUpstreamAttribution::LastDispatched(Some(source)),
+        )
+        .await
+        .map(|reply| super::super::auth::hold_response_body_permit(reply, result.upstream_activity))
+    }
+}
+
+impl Drop for StandbyRejection<'_> {
+    fn drop(&mut self) {
+        if let Some(result) = self.result.take() {
+            drop(result.response.with_discarded_attempt_capture(
+                self.state,
+                self.identity,
+                self.attempt,
+            ));
         }
     }
-    selected
+}
+
+/// The local terminal owns the request identity. The selected supplier owns
+/// the HTTP status, representation and, for replayable operations, retry hints.
+pub(in crate::api) fn relay_http_error(
+    upstream: UpstreamResponse,
+    mut terminal: Response,
+    retry: bool,
+) -> Response {
+    *terminal.status_mut() = upstream.status();
+    let headers = terminal.headers_mut();
+    let request_id = headers.remove(super::REQUEST_ID_HEADER);
+    headers.clear();
+    if let Some(id) = request_id {
+        headers.insert(super::REQUEST_ID_HEADER, id);
+    }
+    for (name, value) in upstream.headers() {
+        let name_text = name.as_str();
+        let forward = match name_text {
+            "content-type" | "content-encoding" | "content-length" | "content-language" => true,
+            "retry-after" | "retry-after-ms" | "x-should-retry" => retry,
+            _ => name_text.starts_with("anthropic-ratelimit-"),
+        };
+        if !forward {
+            continue;
+        }
+        let connection_scoped =
+            upstream
+                .headers()
+                .get_all(header::CONNECTION)
+                .iter()
+                .any(|value| {
+                    value.as_bytes().split(|byte| *byte == b',').any(|token| {
+                        token
+                            .trim_ascii()
+                            .eq_ignore_ascii_case(name_text.as_bytes())
+                    })
+                });
+        if !connection_scoped {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    *terminal.body_mut() = Body::from_stream(upstream.bytes_stream());
+    terminal
 }
 
 pub(super) fn rejection_content_class(headers: &HeaderMap) -> &'static str {
@@ -87,7 +168,11 @@ pub(in crate::api) fn safe_error_body(raw: &[u8]) -> Bytes {
     }
     let value = crate::api::sse::parse_unique_json(raw)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(raw).into_owned()));
-    let envelope = json!({"error": crate::supplier_error::upstream_error_value(&value)});
+    diagnostic_body(&value)
+}
+
+fn diagnostic_body(value: &Value) -> Bytes {
+    let envelope = json!({"error": crate::supplier_error::upstream_error_value(value)});
     serde_json::to_vec(&envelope)
         .map(Bytes::from)
         .unwrap_or_else(|_| fallback_body())
@@ -96,10 +181,7 @@ pub(in crate::api) fn safe_error_body(raw: &[u8]) -> Bytes {
 // A model lookup rejection is execution evidence only when its complete,
 // unique JSON envelope contains an explicit provider code and no result/usage.
 // Human messages and our sanitized display text never authorize replay.
-fn model_rejected_before_execution(raw: &[u8]) -> bool {
-    let Ok(value) = crate::api::sse::parse_unique_json(raw) else {
-        return false;
-    };
+fn model_rejected_before_execution(value: &Value) -> bool {
     let Some(root) = value.as_object() else {
         return false;
     };
@@ -138,7 +220,7 @@ fn model_rejected_before_execution(raw: &[u8]) -> bool {
 /// their original stream and remain non-replayable.
 pub(super) async fn inspect_model_rejection(
     response: UpstreamResponse,
-) -> (UpstreamResponse, bool) {
+) -> (UpstreamResponse, bool, Option<Rejection>) {
     if !matches!(
         response.status(),
         StatusCode::BAD_REQUEST
@@ -155,44 +237,25 @@ pub(super) async fn inspect_model_rejection(
             .content_length()
             .is_some_and(|length| length == 0 || length > MAX_ERROR_BYTES as u64)
     {
-        return (response, false);
+        return (response, false, None);
     }
-    // A prefetched EOF must remain safe for the later archive/delivery reader.
+    let (diagnostic, original, rejected) = inspect_rejection(response).await;
+    (original, rejected, Some(diagnostic))
+}
+
+async fn inspect_rejection(response: UpstreamResponse) -> (Rejection, UpstreamResponse, bool) {
     let mut parts = response.into_parts();
     parts.stream = Box::pin(parts.stream.fuse());
-    let mut prefix = Vec::new();
-    let mut body = Vec::new();
-    let read = async {
-        for _ in 0..64 {
-            match parts.stream.next().await {
-                Some(Ok(chunk)) => {
-                    let fits = chunk.len() <= MAX_ERROR_BYTES.saturating_sub(body.len());
-                    if fits {
-                        body.extend_from_slice(&chunk);
-                    }
-                    prefix.push(Ok(chunk));
-                    if !fits {
-                        return false;
-                    }
-                }
-                Some(Err(error)) => {
-                    prefix.push(Err(error));
-                    return false;
-                }
-                None => return true,
-            }
-        }
-        false
-    };
-    let complete = tokio::time::timeout(MAX_ERROR_WAIT, read)
-        .await
-        .unwrap_or(false);
-    let rejected = complete
-        && parts
-            .content_length
-            .is_none_or(|length| length == body.len() as u64)
-        && model_rejected_before_execution(&body);
+    let (body, end, prefix) = read_preview(&mut parts, MAX_ERROR_BYTES, 64).await;
+    let value = matches!(end, InspectionEnd::Complete)
+        .then(|| crate::api::sse::parse_unique_json(&body).ok())
+        .flatten();
+    let rejected = parts
+        .content_length
+        .is_none_or(|length| length == body.len() as u64)
+        && value.as_ref().is_some_and(model_rejected_before_execution);
     (
+        inspected_rejection(body, value.as_ref(), end),
         UpstreamResponse::Prefetched {
             status: parts.status,
             headers: parts.headers,
@@ -207,11 +270,9 @@ pub(super) async fn inspect_model_rejection(
 pub(in crate::api) async fn read_rejection(response: UpstreamResponse) -> Rejection {
     let status = response.status();
     if status.is_success() {
-        drop(response);
         return Rejection {
             body: fallback_body(),
-            terminal_cause: (!status.is_success())
-                .then_some(RequestTerminalCause::UpstreamHttpStatus),
+            terminal_cause: None,
         };
     }
     read_response_diagnostic_preserving(response).await.0
@@ -222,59 +283,95 @@ pub(in crate::api) async fn read_rejection(response: UpstreamResponse) -> Reject
 pub(super) async fn read_response_diagnostic_preserving(
     response: UpstreamResponse,
 ) -> (Rejection, UpstreamResponse) {
-    let mut parts = response.into_parts();
-    parts.stream = Box::pin(parts.stream.fuse());
-    let mut prefetched = Vec::new();
+    let (diagnostic, original, _) = inspect_rejection(response).await;
+    (diagnostic, original)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum InspectionEnd {
+    Complete,
+    Truncated,
+    TimedOut,
+    StreamError(&'static str),
+}
+
+/// The stream is owned by the caller. Even a failed or partial preview hands
+/// back the exact sequence of consumed chunks, followed by the unread tail.
+pub(super) async fn read_preview(
+    parts: &mut super::upstream_response::UpstreamResponseParts,
+    max_bytes: usize,
+    max_chunks: usize,
+) -> (Vec<u8>, InspectionEnd, Vec<Result<Bytes, &'static str>>) {
+    let mut prefix = Vec::new();
     let mut body = Vec::new();
-    let read = async {
-        loop {
-            match parts.stream.next().await {
-                Some(Ok(chunk)) if chunk.len() <= MAX_ERROR_BYTES.saturating_sub(body.len()) => {
-                    prefetched.push(Ok(chunk.clone()));
-                    body.extend_from_slice(&chunk);
-                    if chunk.is_empty() {
-                        tokio::task::yield_now().await;
-                    }
+    let deadline = tokio::time::Instant::now() + MAX_ERROR_WAIT;
+    let end = loop {
+        if prefix.len() >= max_chunks {
+            break InspectionEnd::Truncated;
+        }
+        if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
+            tokio::task::yield_now().await;
+        }
+        match tokio::time::timeout_at(deadline, parts.stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                let take = chunk.len().min(max_bytes - body.len());
+                let fits = take == chunk.len();
+                body.extend_from_slice(&chunk[..take]);
+                prefix.push(Ok(chunk));
+                if !fits {
+                    break InspectionEnd::Truncated;
                 }
-                Some(Ok(chunk)) => {
-                    prefetched.push(Ok(chunk.clone()));
-                    body.extend_from_slice(&chunk[..MAX_ERROR_BYTES.saturating_sub(body.len())]);
-                    body.extend_from_slice(
-                        b"\n[MTC: upstream error body truncated at 16384 bytes]",
-                    );
-                    return (safe_error_body(&body), None);
+            }
+            Ok(Some(Err(error))) => {
+                prefix.push(Err(error));
+                break InspectionEnd::StreamError(error);
+            }
+            Ok(None) => break InspectionEnd::Complete,
+            Err(_) => break InspectionEnd::TimedOut,
+        }
+    };
+    (body, end, prefix)
+}
+
+pub(super) fn inspected_rejection(
+    mut raw: Vec<u8>,
+    parsed: Option<&Value>,
+    end: InspectionEnd,
+) -> Rejection {
+    let mut cause = None;
+    let too_large = raw.len() > MAX_ERROR_BYTES;
+    raw.truncate(MAX_ERROR_BYTES);
+    let body = match (end, parsed) {
+        (InspectionEnd::Complete, Some(value)) if !too_large => diagnostic_body(value),
+        _ => {
+            match end {
+                InspectionEnd::StreamError(error) => {
+                    cause = super::upstream_response::terminal_cause_from_stream_error(error);
                 }
-                Some(Err(error)) => {
-                    prefetched.push(Err(error));
-                    return (
-                        safe_error_body(&body),
-                        super::upstream_response::terminal_cause_from_stream_error(error),
-                    );
+                InspectionEnd::TimedOut => raw.extend_from_slice(
+                    b"\n[MTC: timed out reading upstream error body after 5 seconds]",
+                ),
+                InspectionEnd::Truncated | InspectionEnd::Complete
+                    if too_large || raw.len() == MAX_ERROR_BYTES =>
+                {
+                    raw.extend_from_slice(b"\n[MTC: upstream error body truncated at 16384 bytes]")
                 }
-                None => return (safe_error_body(&body), None),
+                InspectionEnd::Truncated => {
+                    raw.extend_from_slice(b"\n[MTC: upstream error preview truncated]")
+                }
+                InspectionEnd::Complete => {}
+            }
+            if raw.is_empty() {
+                fallback_body()
+            } else {
+                diagnostic_body(&Value::String(String::from_utf8_lossy(&raw).into_owned()))
             }
         }
     };
-    let (body, terminal_cause) = tokio::time::timeout(MAX_ERROR_WAIT, read)
-        .await
-        .unwrap_or_else(|_| {
-            body.extend_from_slice(
-                b"\n[MTC: timed out reading upstream error body after 5 seconds]",
-            );
-            (safe_error_body(&body), None)
-        });
-    let rejection = Rejection {
+    Rejection {
         body,
-        terminal_cause: terminal_cause.or(Some(RequestTerminalCause::UpstreamHttpStatus)),
-    };
-    let original = UpstreamResponse::Prefetched {
-        status: parts.status,
-        headers: parts.headers,
-        version: parts.version,
-        content_length: parts.content_length,
-        stream: Box::pin(futures_util::stream::iter(prefetched).chain(parts.stream)),
-    };
-    (rejection, original)
+        terminal_cause: Some(cause.unwrap_or(RequestTerminalCause::UpstreamHttpStatus)),
+    }
 }
 
 impl Rejection {
@@ -338,7 +435,11 @@ mod tests {
             r#"{"error":{"code":"unsupported_model"}}"#,
             r#"{"error":{"code":"model_unavailable"}}"#,
         ] {
-            assert!(model_rejected_before_execution(raw.as_bytes()), "{raw}");
+            assert!(
+                crate::api::sse::parse_unique_json(raw.as_bytes())
+                    .is_ok_and(|value| model_rejected_before_execution(&value)),
+                "{raw}"
+            );
         }
         for raw in [
             r#"{"error":{"message":"The requested upstream model is unavailable"}}"#,
@@ -351,7 +452,11 @@ mod tests {
             r#"{"error":{"code":"model_not_found","code":"service_unavailable"}}"#,
             r#"{"error":{"code":"model_not_found"}"#,
         ] {
-            assert!(!model_rejected_before_execution(raw.as_bytes()), "{raw}");
+            assert!(
+                !crate::api::sse::parse_unique_json(raw.as_bytes())
+                    .is_ok_and(|value| model_rejected_before_execution(&value)),
+                "{raw}"
+            );
         }
     }
 
@@ -420,7 +525,7 @@ mod tests {
             ),
         ] {
             let expected_chunks = chunks.clone();
-            let (inspected, rejected) = inspect_model_rejection(response(
+            let (inspected, rejected, _) = inspect_model_rejection(response(
                 status,
                 content_type,
                 length,
@@ -452,7 +557,7 @@ mod tests {
             let upstream = stream::unfold(Some(body.clone()), |body| async move {
                 body.map(|bytes| (Ok(bytes), None))
             });
-            let (inspected, rejected) = inspect_model_rejection(response(
+            let (inspected, rejected, _) = inspect_model_rejection(response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "application/json",
                 Some(body.len() as u64),
@@ -472,7 +577,7 @@ mod tests {
         let prefix = Bytes::from_static(br#"{"error":{"code":"model_not_found"}}"#);
         let upstream = stream::iter([Ok(prefix.clone())]).chain(stream::pending());
         let started = tokio::time::Instant::now();
-        let (inspected, rejected) = inspect_model_rejection(response(
+        let (inspected, rejected, preview) = inspect_model_rejection(response(
             StatusCode::SERVICE_UNAVAILABLE,
             "application/json",
             None,
@@ -480,6 +585,7 @@ mod tests {
         ))
         .await;
         assert!(!rejected);
+        assert!(String::from_utf8_lossy(&preview.unwrap().body).contains("timed out"));
         assert_eq!(tokio::time::Instant::now() - started, MAX_ERROR_WAIT);
         let mut retained = inspected.bytes_stream();
         assert_eq!(retained.next().await, Some(Ok(prefix)));

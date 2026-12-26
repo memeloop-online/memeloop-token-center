@@ -50,7 +50,6 @@ impl DeferredReplay {
                 component_request: None,
                 responses_chat: None,
                 upstream_path: route.upstream_path,
-                wait_for_compaction: route.wait_for_compaction,
                 compact_v2_bridge: false,
                 wrap_compact_as_sse: false,
                 responses_anthropic: None,

@@ -25,7 +25,6 @@ fn route(base_url: String, streaming: bool) -> PreparedProxyRoute {
         component_request: None,
         responses_chat: None,
         upstream_path: "/v1/chat/completions",
-        wait_for_compaction: false,
         compact_v2_bridge: false,
         wrap_compact_as_sse: false,
         responses_anthropic: None,

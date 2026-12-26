@@ -796,8 +796,8 @@ async fn upstream_rate_limit_status_is_preserved_but_its_body_is_sanitized() {
 async fn generation_archive_is_written_only_by_the_admitted_idempotency_owner() {
     let fixture = generation_api_fixture(
         "archive-owner",
-        "comfyui",
-        "job",
+        "volcengine-seedance",
+        "second",
         KeyPolicy {
             allowed_models: vec!["generation-api-model-archive-owner".to_owned()],
             max_concurrency: Some(1),
@@ -809,37 +809,51 @@ async fn generation_archive_is_written_only_by_the_admitted_idempotency_owner() 
     let first = post_generation(
         &fixture,
         Some("archive-owner-key"),
-        json!({"parameters": {"prompt": "cat"}}),
+        json!({"content": [{"type": "text", "text": "cat --dur 7"}]}),
     )
     .await;
     assert_eq!(first.status(), StatusCode::ACCEPTED);
+    let first = axum::body::to_bytes(first.into_body(), 64 * 1024)
+        .await
+        .unwrap();
     assert_eq!(file_count(&fixture.archive_path), 1);
+    let balance = generation_fixture_balance(&fixture).await;
+    let input = json!({"duration": 7, "content": [{"type": "text", "text": "cat"}]});
+    let concurrency_rejected =
+        post_generation(&fixture, Some("archive-concurrency-key"), input.clone()).await;
+    assert_eq!(concurrency_rejected.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    let replay = post_generation(
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query("UPDATE model_routes SET enabled = 0, archived_at = 1 WHERE public_model = $1")
+        .bind(&fixture.model)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new_request = post_generation(&fixture, Some("new-key"), input.clone()).await;
+    assert_eq!(new_request.status(), StatusCode::FORBIDDEN);
+    let replay = post_generation_path(
         &fixture,
+        "/v1/videos/generations",
         Some("archive-owner-key"),
-        json!({"parameters": {"prompt": "cat"}}),
+        input,
     )
     .await;
     assert_eq!(replay.status(), StatusCode::OK);
-    assert_eq!(file_count(&fixture.archive_path), 1);
+    assert_eq!(
+        axum::body::to_bytes(replay.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+        first
+    );
 
     let mismatch = post_generation(
         &fixture,
         Some("archive-owner-key"),
-        json!({"parameters": {"prompt": "dog"}}),
+        json!({"duration": 7, "content": [{"type": "text", "text": "dog"}]}),
     )
     .await;
     assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(file_count(&fixture.archive_path), 1);
-
-    let concurrency_rejected = post_generation(
-        &fixture,
-        Some("archive-concurrency-key"),
-        json!({"parameters": {"prompt": "owl"}}),
-    )
-    .await;
-    assert_eq!(concurrency_rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(generation_fixture_balance(&fixture).await, balance);
     assert_eq!(file_count(&fixture.archive_path), 1);
     assert_eq!(
         fixture

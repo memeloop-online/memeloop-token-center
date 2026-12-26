@@ -212,14 +212,84 @@ fn quota_evidence_from_value(
 pub(in crate::api::proxy) async fn classify_rate_limit(
     response: UpstreamResponse,
 ) -> (UpstreamResponse, UpstreamFailureKind) {
-    let (response, kind, _) = classify_supplier_quota(response).await;
-    (response, kind)
+    let SupplierInspection { response, quota } = classify_supplier_quota(response).await;
+    (response, quota.kind)
+}
+
+/// Only the body inspector can establish this proof. Account health alone
+/// (including an exact quota reset) cannot authorize a second dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::api::proxy) struct QuotaRejection {
+    exhausted: bool,
+}
+
+impl QuotaRejection {
+    pub(in crate::api::proxy) fn is_exhausted(self) -> bool {
+        self.exhausted
+    }
+}
+
+pub(in crate::api::proxy) struct SupplierInspection {
+    pub(in crate::api::proxy) response: UpstreamResponse,
+    pub(in crate::api::proxy) quota: SupplierRejection,
+}
+
+impl SupplierInspection {
+    fn health_only(
+        response: UpstreamResponse,
+        kind: UpstreamFailureKind,
+        evidence: SupplierQuotaEvidence,
+    ) -> Self {
+        Self {
+            response,
+            quota: SupplierRejection {
+                kind,
+                evidence,
+                diagnostic: None,
+                same_account: false,
+                failover: None,
+            },
+        }
+    }
+}
+
+pub(in crate::api::proxy) struct SupplierRejection {
+    pub(in crate::api::proxy) kind: UpstreamFailureKind,
+    pub(in crate::api::proxy) evidence: SupplierQuotaEvidence,
+    /// None only if inspection left the response body untouched.
+    pub(in crate::api::proxy) diagnostic: Option<upstream_error::Rejection>,
+    same_account: bool,
+    failover: Option<QuotaRejection>,
+}
+
+impl SupplierRejection {
+    pub(in crate::api::proxy) fn can_retry_same_account(&self) -> bool {
+        self.same_account
+    }
+
+    pub(in crate::api::proxy) fn failover_proof(&self) -> Option<QuotaRejection> {
+        self.failover
+    }
+
+    pub(in crate::api::proxy) fn invalidate_signed_rejection(&mut self) {
+        self.kind = UpstreamFailureKind::Authentication;
+        self.same_account = false;
+        self.failover = None;
+    }
 }
 
 pub(in crate::api::proxy) struct StreamQuota {
     pub(in crate::api::proxy) kind: UpstreamFailureKind,
     pub(in crate::api::proxy) evidence: SupplierQuotaEvidence,
     pub(in crate::api::proxy) rejected_before_execution: bool,
+}
+
+impl StreamQuota {
+    pub(in crate::api::proxy) fn failover_proof(&self) -> Option<QuotaRejection> {
+        self.rejected_before_execution.then_some(QuotaRejection {
+            exhausted: self.evidence.exhausted,
+        })
+    }
 }
 
 pub(in crate::api::proxy) async fn classify_stream_quota(
@@ -614,32 +684,48 @@ fn strict_capacity_metadata(
     })
 }
 
-fn quota_only_event(event: Option<&str>, value: &Value, error: Option<&Value>) -> bool {
-    let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
-        return false;
-    };
-    let flat = event == Some("error") && !root.contains_key("error");
+fn quota_error_fields(error: &serde_json::Map<String, Value>) -> bool {
     error.iter().all(|(key, field)| match key.as_str() {
         "code" | "type" | "message" | "msg" => field.is_null() || field.is_string(),
         "param" => field.is_null(),
         "resets_at" | "resets_in_seconds" => field.is_i64(),
         "metered_feature" | "limit_name" | "model" => field.is_null() || field.is_string(),
         _ => false,
-    }) && (flat
-        || root.iter().all(|(key, field)| match key.as_str() {
-            "type" => field.as_str() == event,
-            "error" => matches!(event, None | Some("error")),
-            "response" if matches!(event, Some("response.failed" | "response.error")) => {
-                field.as_object().is_some_and(|response| {
-                    response.iter().all(|(key, field)| match key.as_str() {
-                        "id" | "error" => true,
-                        "status" => field.as_str() == Some("failed"),
-                        _ => false,
+    })
+}
+
+fn quota_only_http_error(value: &Value) -> bool {
+    let Some(root) = value.as_object() else {
+        return false;
+    };
+    match root.get("error") {
+        Some(Value::Object(error)) => root.len() == 1 && quota_error_fields(error),
+        None => quota_error_fields(root),
+        _ => false,
+    }
+}
+
+fn quota_only_event(event: Option<&str>, value: &Value, error: Option<&Value>) -> bool {
+    let (Some(root), Some(error)) = (value.as_object(), error.and_then(Value::as_object)) else {
+        return false;
+    };
+    let flat = event == Some("error") && !root.contains_key("error");
+    quota_error_fields(error)
+        && (flat
+            || root.iter().all(|(key, field)| match key.as_str() {
+                "type" => field.as_str() == event,
+                "error" => matches!(event, None | Some("error")),
+                "response" if matches!(event, Some("response.failed" | "response.error")) => {
+                    field.as_object().is_some_and(|response| {
+                        response.iter().all(|(key, field)| match key.as_str() {
+                            "id" | "error" => true,
+                            "status" => field.as_str() == Some("failed"),
+                            _ => false,
+                        })
                     })
-                })
-            }
-            _ => false,
-        }))
+                }
+                _ => false,
+            }))
 }
 
 fn strict_preexecution_stream_error(
@@ -771,39 +857,22 @@ fn stream_quota_evidence(
 
 pub(in crate::api::proxy) async fn classify_supplier_quota(
     response: UpstreamResponse,
-) -> (UpstreamResponse, UpstreamFailureKind, SupplierQuotaEvidence) {
-    let (response, kind, evidence, _) =
-        inspect_supplier_quota(response, ConcurrencyPolicy::Legacy).await;
-    (response, kind, evidence)
+) -> SupplierInspection {
+    inspect_supplier_quota(response, ConcurrencyPolicy::Legacy).await
 }
 
-// The proof is independent from health/quota classification. Only the existing
-// complete Kimi concurrency envelope establishes rejection before execution.
 pub(in crate::api::proxy) async fn inspect_supplier_quota(
     response: UpstreamResponse,
     concurrency: ConcurrencyPolicy<'_>,
-) -> (
-    UpstreamResponse,
-    UpstreamFailureKind,
-    SupplierQuotaEvidence,
-    bool,
-) {
-    let (response, kind, evidence, local, _) =
-        inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await;
-    (response, kind, evidence, local)
+) -> SupplierInspection {
+    inspect_supplier_rejection(response, None, concurrency, RetryPolicy::Legacy).await
 }
 
 pub(in crate::api::proxy) async fn inspect_direct_admission(
     response: UpstreamResponse,
     authority: Option<SupplierAdmissionAuthority>,
     policy: RetryPolicy<'_>,
-) -> (
-    UpstreamResponse,
-    UpstreamFailureKind,
-    SupplierQuotaEvidence,
-    bool,
-    bool,
-) {
+) -> SupplierInspection {
     inspect_supplier_rejection(response, authority, ConcurrencyPolicy::Legacy, policy).await
 }
 
@@ -932,13 +1001,9 @@ async fn inspect_supplier_rejection(
     direct: Option<SupplierAdmissionAuthority>,
     concurrency: ConcurrencyPolicy<'_>,
     policy: RetryPolicy<'_>,
-) -> (
-    UpstreamResponse,
-    UpstreamFailureKind,
-    SupplierQuotaEvidence,
-    bool,
-    bool,
-) {
+) -> SupplierInspection {
+    use upstream_error::InspectionEnd;
+
     let codex = direct == Some(SupplierAdmissionAuthority::ReplayableCodex);
     let queue = direct == Some(SupplierAdmissionAuthority::HttpJsonQueue);
     let codex_capacity = codex && capacity_status(response.status());
@@ -949,36 +1014,25 @@ async fn inspect_supplier_rejection(
         )
     {
         let evidence = quota_evidence(response.headers(), None, unix_millis());
-        return (
+        return SupplierInspection::health_only(
             response,
             UpstreamFailureKind::RateLimited,
             evidence,
-            false,
-            false,
         );
     }
-    let mut parts = response.into_parts();
-    parts.stream = Box::pin(parts.stream.fuse());
-    let forbidden = parts.status == StatusCode::FORBIDDEN;
+    let forbidden = response.status() == StatusCode::FORBIDDEN;
     let status_only = direct == Some(SupplierAdmissionAuthority::CodexStatusOnly);
     let direct_429 =
-        direct.is_some() && !status_only && parts.status == StatusCode::TOO_MANY_REQUESTS;
-    if (forbidden || codex_capacity)
-        && (upstream_error::rejection_content_class(&parts.headers) != "json"
-            || parts
-                .headers
-                .get_all(header::CONTENT_ENCODING)
-                .iter()
-                .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")))
-    {
-        return (
-            UpstreamResponse::Prefetched {
-                status: parts.status,
-                headers: parts.headers,
-                version: parts.version,
-                content_length: parts.content_length,
-                stream: parts.stream,
-            },
+        direct.is_some() && !status_only && response.status() == StatusCode::TOO_MANY_REQUESTS;
+    let content_class = upstream_error::rejection_content_class(response.headers());
+    let identity = response
+        .headers()
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"));
+    if (forbidden || codex_capacity) && (content_class != "json" || !identity) {
+        return SupplierInspection::health_only(
+            response,
             UpstreamFailureKind::Authentication,
             SupplierQuotaEvidence {
                 capacity_scope: crate::db::SupplierQuotaScope::Unknown,
@@ -986,75 +1040,41 @@ async fn inspect_supplier_rejection(
                 reset_at: None,
                 reset_source: "unknown",
             },
-            false,
-            false,
         );
     }
-    let mut prefix = Vec::new();
-    let mut body = Vec::new();
+    let mut parts = response.into_parts();
+    parts.stream = Box::pin(parts.stream.fuse());
     let max_body = if forbidden || codex_capacity {
         upstream_error::MAX_ERROR_BYTES
     } else {
         MAX_BODY
     };
-    let deadline = tokio::time::Instant::now() + upstream_error::MAX_ERROR_WAIT;
-    let complete = loop {
-        if prefix.len() >= MAX_CHUNKS {
-            break false;
-        }
-        if !prefix.is_empty() && prefix.len().is_multiple_of(16) {
-            tokio::task::yield_now().await;
-        }
-        let next = if codex_capacity || parts.status == StatusCode::TOO_MANY_REQUESTS {
-            let Ok(next) = tokio::time::timeout_at(deadline, parts.stream.next()).await else {
-                break false;
-            };
-            next
-        } else {
-            parts.stream.next().await
-        };
-        match next {
-            Some(Ok(chunk)) => {
-                let fits = body.len().saturating_add(chunk.len()) <= max_body;
-                if fits {
-                    body.extend_from_slice(&chunk);
-                }
-                prefix.push(Ok(chunk));
-                if !fits {
-                    break false;
-                }
-            }
-            Some(Err(error)) => {
-                prefix.push(Err(error));
-                break false;
-            }
-            None => break true,
-        }
-    };
+    let (body, end, prefix) = upstream_error::read_preview(&mut parts, max_body, MAX_CHUNKS).await;
+    let complete = matches!(end, InspectionEnd::Complete);
     let now = unix_millis();
     let value = complete
         .then(|| crate::api::sse::parse_unique_json(&body).ok())
         .flatten();
     let evidence = quota_evidence_from_value(&parts.headers, value.as_ref(), now);
+    let intact = complete
+        && identity
+        && parts
+            .content_length
+            .is_none_or(|length| length == body.len() as u64);
+    // Both destinations must pass the same execution-risk check, including
+    // nested fields and empty/null output markers. Keep health evidence even
+    // when the envelope is unsafe to replay.
+    let preexecution = value
+        .as_ref()
+        .filter(|value| intact && value.is_object() && !contains_execution_evidence(value));
     // A supplier package can identify concurrency refusal, but definitive
     // exhaustion from the host must never enter the same-account retry.
     let concurrency_rejected = forbidden
         && !evidence.exhausted
-        && parts
-            .content_length
-            .is_none_or(|length| length == body.len() as u64)
-        && value
-            .as_ref()
+        && preexecution
             .is_some_and(|value| concurrency_rejected_before_execution(value, concurrency));
-    let intact = complete
-        && parts
-            .headers
-            .get_all(header::CONTENT_ENCODING)
-            .iter()
-            .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity"))
-        && parts
-            .content_length
-            .is_none_or(|length| length == body.len() as u64);
+    let quota_rejected =
+        forbidden && evidence.exhausted && preexecution.is_some_and(quota_only_http_error);
     // Even after the local retry budget is spent, a 429 with output is not
     // permission to dispatch another POST. Preserve empty HTTP rate limits.
     // Native Codex also rejects at the HTTP boundary with an HTML diagnostic
@@ -1064,22 +1084,16 @@ async fn inspect_supplier_rejection(
             prefix.as_slice(),
             [Err(upstream_response::UPSTREAM_HTTP2_RESET)]
         ) || (intact
-            && upstream_error::rejection_content_class(&parts.headers) == "html"
+            && content_class == "html"
             && !body.contains(&b'{')
             && !body.contains(&b'[')));
-    let can_switch = parts.status == StatusCode::TOO_MANY_REQUESTS
+    let rate_limit_rejected = parts.status == StatusCode::TOO_MANY_REQUESTS
         && direct != Some(SupplierAdmissionAuthority::DirectDeepSeek)
-        && (native_rejection
-            || (intact
-                && (body.is_empty()
-                    || value.as_ref().is_some_and(|value| {
-                        value.is_object() && !contains_execution_evidence(value)
-                    }))));
+        && (native_rejection || (intact && body.is_empty()) || preexecution.is_some());
     let direct_rejected = (direct_429 || codex_capacity)
-        && intact
         && !evidence.exhausted
-        && upstream_error::rejection_content_class(&parts.headers) == "json"
-        && value.as_ref().is_some_and(|value| {
+        && content_class == "json"
+        && preexecution.is_some_and(|value| {
             if queue {
                 return direct_429 && queue_rejected(value);
             }
@@ -1103,13 +1117,21 @@ async fn inspect_supplier_rejection(
         content_length: parts.content_length,
         stream: Box::pin(stream::iter(prefix).chain(parts.stream)),
     };
-    (
+    let failover =
+        (concurrency_rejected || quota_rejected || rate_limit_rejected).then_some(QuotaRejection {
+            exhausted: evidence.exhausted,
+        });
+    let diagnostic = upstream_error::inspected_rejection(body, value.as_ref(), end);
+    SupplierInspection {
         response,
-        kind,
-        evidence,
-        concurrency_rejected || direct_rejected,
-        can_switch,
-    )
+        quota: SupplierRejection {
+            kind,
+            evidence,
+            diagnostic: Some(diagnostic),
+            same_account: concurrency_rejected || direct_rejected,
+            failover,
+        },
+    }
 }
 
 pub(in crate::api::proxy::routing) fn capacity_status(status: StatusCode) -> bool {
@@ -1158,13 +1180,13 @@ mod tests {
                 content_length: None,
                 stream: Box::pin(stream::iter([Ok(Bytes::from(body.clone()))])),
             };
-            let (response, _, _, rejected, _) = inspect_direct_admission(
+            let SupplierInspection { response, quota } = inspect_direct_admission(
                 response,
                 Some(SupplierAdmissionAuthority::HttpJsonQueue),
                 RetryPolicy::Legacy,
             )
             .await;
-            assert_eq!(rejected, expected, "{body}");
+            assert_eq!(quota.can_retry_same_account(), expected, "{body}");
             let mut stream = response.into_parts().stream;
             assert_eq!(stream.next().await.unwrap().unwrap(), Bytes::from(body));
             assert!(stream.next().await.is_none());
@@ -1224,22 +1246,23 @@ mod tests {
                         content_length,
                         stream: Box::pin(stream::iter(chunks.clone())),
                     };
-                    let (response, kind, evidence, can_replay) =
+                    let SupplierInspection { response, quota } =
                         inspect_supplier_quota(response, policy).await;
                     let matched = *expected
                         && content_length.is_none_or(|length| length == body.len() as u64);
-                    assert!(!evidence.exhausted);
-                    assert_eq!(can_replay, matched);
+                    assert!(!quota.evidence.exhausted);
+                    assert_eq!(quota.can_retry_same_account(), matched);
+                    assert_eq!(quota.failover_proof().is_some(), matched);
                     if matched {
                         assert!(matches!(
-                            kind,
+                            quota.kind,
                             UpstreamFailureKind::RateLimitedUntil {
                                 exhausted: false,
                                 ..
                             }
                         ));
                     } else {
-                        assert_eq!(kind, UpstreamFailureKind::Authentication);
+                        assert_eq!(quota.kind, UpstreamFailureKind::Authentication);
                     }
                     assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
                 }
@@ -1295,13 +1318,15 @@ mod tests {
                     observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 })),
             };
-            let (response, kind, _, can_replay) = inspect_supplier_quota(
+            let SupplierInspection { response, quota } = inspect_supplier_quota(
                 response,
                 ConcurrencyPolicy::Signed(plan.concurrency_refusal()),
             )
             .await;
-            assert!(!can_replay);
-            assert_eq!(kind, UpstreamFailureKind::Authentication);
+            assert!(!quota.can_retry_same_account());
+            assert!(quota.failover_proof().is_none());
+            assert_eq!(quota.diagnostic.is_some(), want_read > 0);
+            assert_eq!(quota.kind, UpstreamFailureKind::Authentication);
             assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), want_read);
             assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
         }
@@ -1372,7 +1397,8 @@ mod tests {
                     policy
                 )
                 .await
-                .3,
+                .quota
+                .can_retry_same_account(),
                 expected,
                 "{code}"
             );
@@ -2005,10 +2031,16 @@ mod tests {
                 content_length: None,
                 stream: Box::pin(stream::iter(chunks.clone())),
             };
-            let (response, kind, evidence) = classify_supplier_quota(response).await;
-            assert_eq!(evidence.exhausted, exhausted);
+            let SupplierInspection { response, quota } = classify_supplier_quota(response).await;
+            assert_eq!(quota.evidence.exhausted, exhausted);
+            assert!(!quota.can_retry_same_account());
+            assert_eq!(quota.failover_proof().is_some(), exhausted);
             assert_eq!(
-                kind.as_str(),
+                quota.diagnostic.is_some(),
+                content_type == "application/json"
+            );
+            assert_eq!(
+                quota.kind.as_str(),
                 if exhausted {
                     "quota_exhausted"
                 } else {
@@ -2016,6 +2048,51 @@ mod tests {
                 }
             );
             assert_eq!(response.bytes_stream().collect::<Vec<_>>().await, chunks);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_http_preview_keeps_one_diagnostic_and_the_unread_tail_without_replay() {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            let prefix = Bytes::from_static(br#"{"error":{"code":"insufficient_quota"}}"#);
+            let tail = Bytes::from_static(b" trailing data");
+            let (release, released) = tokio::sync::oneshot::channel();
+            let response = UpstreamResponse::Prefetched {
+                status,
+                headers,
+                version: http::Version::HTTP_2,
+                content_length: None,
+                stream: Box::pin(
+                    stream::iter([Ok(prefix.clone())])
+                        .chain(stream::once(async move { Ok(released.await.unwrap()) })),
+                ),
+            };
+            let started = tokio::time::Instant::now();
+            let SupplierInspection { response, quota } = inspect_direct_admission(
+                response,
+                Some(SupplierAdmissionAuthority::ReplayableCodex),
+                RetryPolicy::Legacy,
+            )
+            .await;
+            assert_eq!(started.elapsed(), upstream_error::MAX_ERROR_WAIT);
+            assert!(!quota.evidence.exhausted);
+            assert!(!quota.can_retry_same_account());
+            assert!(quota.failover_proof().is_none());
+            assert!(String::from_utf8_lossy(&quota.diagnostic.unwrap().body).contains("timed out"));
+            release.send(tail.clone()).unwrap();
+            assert_eq!(
+                response.bytes_stream().collect::<Vec<_>>().await,
+                [Ok(prefix), Ok(tail)]
+            );
         }
     }
 
@@ -2051,10 +2128,17 @@ mod tests {
                     tokio::time::Instant::now() + std::time::Duration::from_secs(request_seconds),
                     std::time::Duration::from_secs(read_seconds),
                 );
-                let (response, kind, evidence) = classify_supplier_quota(response).await;
-                assert!(!evidence.exhausted);
+                let SupplierInspection { response, quota } =
+                    classify_supplier_quota(response).await;
+                assert!(!quota.evidence.exhausted);
+                assert!(!quota.can_retry_same_account());
+                assert!(quota.failover_proof().is_none());
                 assert_eq!(
-                    kind,
+                    quota.diagnostic.unwrap().terminal_cause,
+                    upstream_response::terminal_cause_from_stream_error(error)
+                );
+                assert_eq!(
+                    quota.kind,
                     if status == StatusCode::FORBIDDEN {
                         UpstreamFailureKind::Authentication
                     } else {

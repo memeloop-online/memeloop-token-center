@@ -55,16 +55,8 @@ async fn customer_success_does_not_wait_on_observe_or_heal_the_breaker() {
         .unwrap();
     assert!(matches!(admission, UpstreamAttemptAdmission::Probe { .. }));
     let request_id = Uuid::now_v7();
-    let mut guard = UpstreamAttemptGuard::new(
-        &state,
-        request_id,
-        Uuid::now_v7(),
-        account,
-        1,
-        0,
-        admission,
-        None,
-    );
+    let mut guard =
+        UpstreamAttemptGuard::new(&state, request_id, Uuid::now_v7(), account, 1, 0, admission);
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
         guard.complete(UpstreamAttemptTerminal::Succeeded),
@@ -99,7 +91,6 @@ async fn customer_success_does_not_wait_on_observe_or_heal_the_breaker() {
         1,
         0,
         UpstreamAttemptAdmission::Observed,
-        None,
     );
     observed.complete(UpstreamAttemptTerminal::Succeeded).await;
     state.routing_persistence.drain_for_test().await;
