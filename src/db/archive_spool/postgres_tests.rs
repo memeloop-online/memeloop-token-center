@@ -999,13 +999,8 @@ impl PgFixture {
 
     async fn finish(self) {
         self.db.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        // The database is fixture-local. Cascading through every partition
+        // before dropping it needlessly exhausts the shared lock table.
         self.admin.close().await;
         self.database.cleanup().await;
     }
