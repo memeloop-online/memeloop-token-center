@@ -361,7 +361,6 @@ async fn postgres_slow_event_preparation_preserves_cursor_progress_originals_and
 }
 
 #[tokio::test]
-#[ignore = "requires CI PostgreSQL"]
 async fn postgres_frozen_operational_events_preserve_identity_and_order_on_replay() {
     async fn publish(
         tx: &mut Transaction<'_, Any>,
@@ -378,7 +377,10 @@ async fn postgres_frozen_operational_events_preserve_identity_and_order_on_repla
         .try_publish(tx)
         .await
     }
-    let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("CI PostgreSQL required");
+    let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
+        assert!(std::env::var_os("CI").is_none(), "PostgreSQL required");
+        return;
+    };
     let isolated = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let db = Database::connect(isolated.url()).await.unwrap();
     db.migrate().await.unwrap();
