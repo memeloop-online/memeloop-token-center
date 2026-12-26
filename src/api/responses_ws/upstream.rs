@@ -10,7 +10,10 @@ use tokio_tungstenite::{
     },
 };
 
-pub(in crate::api) type Socket = WebSocketStream<reqwest::Upgraded>;
+mod observed;
+use observed::Observed;
+
+pub(in crate::api) type Socket<S = reqwest::Upgraded> = WebSocketStream<Observed<S>>;
 pub(in crate::api) enum Handshake {
     Connected(Box<Socket>),
     Rejected(reqwest::Response),
@@ -83,7 +86,7 @@ pub(in crate::api) async fn connect(
     };
     Ok(Handshake::Connected(Box::new(
         WebSocketStream::from_raw_socket(
-            upgraded,
+            Observed::new(upgraded),
             Role::Client,
             Some(
                 WebSocketConfig::default()
@@ -120,6 +123,7 @@ fn validate_upgrade(response: &reqwest::Response, expected: &str) -> Result<(), 
 pub(in crate::api) enum IdleFailure {
     Closed,
     ResidualFrame,
+    PartialMessage,
     ReadError,
     FlushError,
     TaskStopped,
@@ -129,7 +133,7 @@ pub(in crate::api) enum IdleFailure {
 // The task owns both halves. Cancellation must also stop a blocked Pong flush.
 pub(in crate::api) struct Idle<S = reqwest::Upgraded> {
     claim: Option<tokio::sync::oneshot::Sender<()>>,
-    owner: tokio::task::JoinHandle<Result<WebSocketStream<S>, IdleFailure>>,
+    owner: tokio::task::JoinHandle<Result<Socket<S>, IdleFailure>>,
 }
 
 impl<S> Drop for Idle<S> {
@@ -139,7 +143,7 @@ impl<S> Drop for Idle<S> {
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Idle<S> {
-    pub(in crate::api) fn start(mut socket: WebSocketStream<S>) -> Self {
+    pub(in crate::api) fn start(mut socket: Socket<S>) -> Self {
         let (claim, mut claimed) = tokio::sync::oneshot::channel();
         let owner = tokio::spawn(async move {
             loop {
@@ -161,7 +165,7 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> I
         }
     }
 
-    pub(in crate::api) async fn resume(mut self) -> Result<WebSocketStream<S>, IdleFailure> {
+    pub(in crate::api) async fn resume(mut self) -> Result<Socket<S>, IdleFailure> {
         // The owner may already have exited with the actual failure reason.
         if let Some(claim) = self.claim.take() {
             let _ = claim.send(());
@@ -193,13 +197,16 @@ where
 
 // Drain frames queued across handoff. A quiet socket is not proof of liveness:
 // once send starts, even a write error must remain delivery-unknown.
-async fn reusable<S>(socket: &mut WebSocketStream<S>) -> Result<(), IdleFailure>
+async fn reusable<S>(socket: &mut Socket<S>) -> Result<(), IdleFailure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     while let Some(frame) = socket.next().now_or_never() {
         handle_idle(socket, frame).await?;
         tokio::task::yield_now().await;
+    }
+    if !socket.get_ref().between_messages() {
+        return Err(IdleFailure::PartialMessage);
     }
     socket.flush().await.map_err(|_| IdleFailure::FlushError)
 }
@@ -233,12 +240,12 @@ pub(in crate::api) async fn read<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{DuplexStream, duplex};
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
 
-    async fn pair() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
+    async fn pair() -> (Socket<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (client, server) = duplex(1024);
         (
-            WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            WebSocketStream::from_raw_socket(Observed::new(client), Role::Client, None).await,
             WebSocketStream::from_raw_socket(server, Role::Server, None).await,
         )
     }
@@ -263,6 +270,66 @@ mod tests {
             Message::Text("{}".into())
         );
         assert!(server.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_rejects_partial_text_read_ahead_with_terminal() {
+        for prefix in [
+            &b"\x81"[..],
+            b"\x81\x04la",
+            b"\x81\x7e\x01",
+            b"\x81\x7f\x00\x00",
+        ] {
+            let (mut client, mut server) = pair().await;
+            let bytes = [&b"\x81\x02{}"[..], prefix].concat();
+            server.get_mut().write_all(&bytes).await.unwrap();
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                Message::Text("{}".into())
+            );
+            assert!(client.next().now_or_never().is_none());
+            assert!(matches!(
+                Idle::start(client).resume().await,
+                Err(IdleFailure::PartialMessage)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_ping_does_not_clear_unfinished_text_fragment() {
+        let (client, mut server) = pair().await;
+        let idle = Idle::start(client);
+        server
+            .get_mut()
+            .write_all(b"\x01\x02la\x89\x01p")
+            .await
+            .unwrap();
+        let pong = tokio::time::timeout(std::time::Duration::from_secs(2), server.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pong, Message::Pong("p".into()));
+        assert!(matches!(
+            idle.resume().await,
+            Err(IdleFailure::PartialMessage)
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_idle_accepts_completed_fragmented_turn_with_ping() {
+        let (mut client, mut server) = pair().await;
+        server
+            .get_mut()
+            .write_all(b"\x01\x01{\x89\x01p\x80\x01}")
+            .await
+            .unwrap();
+        assert_eq!(read(&mut client).await.unwrap(), serde_json::json!({}));
+        let _client = Idle::start(client).resume().await.unwrap();
+        assert_eq!(
+            server.next().await.unwrap().unwrap(),
+            Message::Pong("p".into())
+        );
     }
 
     #[tokio::test]
