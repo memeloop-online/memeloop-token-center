@@ -614,7 +614,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: memeloop-online/memeloop-token-center-example-plugins
-          ref: ed3e364f42f6f0bce11c6ce565c4f43e5db3cd54
+          ref: 5cff06b46ce3fcdcaeaa106303dd5584ee7c3fed
           path: .claude-contract
           sparse-checkout: plugin-sources/claude-code-wire
           persist-credentials: false

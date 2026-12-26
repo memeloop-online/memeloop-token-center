@@ -22,6 +22,8 @@ use crate::{
 
 pub const FLOW: &str = "generic_authorization_code";
 mod adoption;
+#[cfg(test)]
+pub(crate) mod contract_tests;
 pub(crate) use adoption::{adopt_for_reauthorization, adopt_legacy, revoke};
 pub(crate) fn supports_managed_transport(credential: &UpstreamCredential) -> bool {
     credential.auth_kind() == "oauth" && installed_state(credential).is_ok()
@@ -354,9 +356,12 @@ async fn bind_declared_identity_with_transport(
     allow_test_loopback: bool,
 ) -> Result<(), AppError> {
     contribution.headers.validate()?;
+    let endpoint = &contribution.url;
+    #[cfg(test)]
+    let (endpoint, allow_test_loopback) = contract_tests::transport(endpoint, allow_test_loopback);
     let http = network::client_for_config_url_no_retry(
         &crate::http_settings::scoped(http, crate::http_settings::HttpPurpose::Oauth),
-        &contribution.url,
+        endpoint.as_str(),
         provider_config,
         credential.proxy(),
         allow_test_loopback,
@@ -364,7 +369,7 @@ async fn bind_declared_identity_with_transport(
     .await?;
     let response = credential
         .apply(
-            contribution.headers.apply(http.get(&contribution.url))?,
+            contribution.headers.apply(http.get(endpoint.as_str()))?,
             crate::db::unix_millis(),
         )?
         .send()
@@ -1123,6 +1128,11 @@ async fn prepare_token_request(
     encoding: OAuthTokenEncoding,
     allow_test_loopback: bool,
 ) -> Result<(reqwest::Client, reqwest::Request), AppError> {
+    #[cfg(test)]
+    let (test_endpoint, allow_test_loopback) =
+        contract_tests::transport(endpoint, allow_test_loopback);
+    #[cfg(test)]
+    let endpoint = test_endpoint.as_str();
     let http = network::client_for_config_url_no_retry(
         &crate::http_settings::scoped(http, crate::http_settings::HttpPurpose::Oauth),
         endpoint,

@@ -81,7 +81,7 @@ test('Antigravity reauthorization preserves the account and consumes identity-mi
   } finally { await browser.close(); await server.close(); }
 });
 
-test('fragment-manual reauthorization restores the paste after an exact pre-exchange rejection and preserves the original account', { timeout: 60_000 }, async () => {
+test('Claude plugin login, original-account reauthorization and terminal identity mismatch use only the shared fragment flow', { timeout: 60_000 }, async () => {
   const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
   const origin = `http://127.0.0.1:${address.port}`;
@@ -99,11 +99,27 @@ test('fragment-manual reauthorization restores the paste after an exact pre-exch
       const body = route.request().postDataJSON();
       if (url.pathname.endsWith('/authorization-code/start')) {
         starts++;
-        assert.deepEqual(body, { tenant_external_id: 'fixture-a', account_name: 'Original account', provider_driver: 'fixture-plugin', upstream_account_id: 'original-account' });
-        return route.fulfill({ json: { driver: 'fixture-plugin', login_url: 'https://login.example.invalid/authorize', session_token: 'fixture-session', expires_at: Date.now() + 600_000, recovery_expires_at: Date.now() + 86_400_000 } });
+        if (starts === 3) {
+          assert.equal(body.provider_driver, 'anthropic-claude');
+          assert.equal(body.account_name, 'Claude Code subscription');
+          assert.equal(body.tenant_external_id, 'fixture-a');
+          assert.equal(body.upstream_account_id, undefined);
+          assert.ok(body.provider_config);
+        } else {
+          assert.deepEqual(body, { tenant_external_id: 'fixture-a', account_name: 'Original account', provider_driver: 'anthropic-claude', upstream_account_id: 'original-account' });
+        }
+        return route.fulfill({ json: { driver: 'anthropic-claude', login_url: 'https://login.example.invalid/authorize', session_token: `fixture-session-${starts}`, expires_at: Date.now() + 600_000, recovery_expires_at: Date.now() + 86_400_000 } });
       }
       assert.equal(url.pathname, '/internal/v1/oauth/authorization-code/complete'); completes++;
-      assert.equal(body.session_token, 'fixture-session');
+      assert.equal(body.session_token, `fixture-session-${starts}`);
+      if (starts === 2) {
+        assert.equal(body.callback_url, 'other-code#other-state');
+        return route.fulfill({ status: 409, json: { error: { code: 'oauth_identity_mismatch', message: 'Identity mismatch' } } });
+      }
+      if (starts === 3) {
+        assert.equal(body.callback_url, 'new-code#new-state');
+        return route.fulfill({ json: { id: 'new-account', name: 'Claude Code subscription', credential_generation: 1 } });
+      }
       if (body.callback_url === 'stale-code#stale-state') {
         return route.fulfill({ status: 400, json: { error: { code: 'invalid_request', message: 'invalid request: OAuth completion must be code#state' } } });
       }
@@ -114,7 +130,8 @@ test('fragment-manual reauthorization restores the paste after an exact pre-exch
       assert.equal(body.callback_url, '', 'continue the issued session without replaying the pasted code');
       return route.fulfill({ status: 200, json: { id: 'original-account', name: 'Original account', credential_generation: 5 } });
     });
-    await page.goto(`${origin}/e2e/fixtures/authorization-code.html?reauthorize=other&fragment=1`);
+    const path = `${origin}/e2e/fixtures/authorization-code.html?fragment=1&subscription=1`;
+    await page.goto(`${path}&reauthorize=other`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
     await start.waitFor();
     assert.doesNotMatch(await page.locator('body').innerText(), /Google/);
@@ -131,6 +148,24 @@ test('fragment-manual reauthorization restores the paste after an exact pre-exch
     await page.getByRole('status').filter({ hasText: '原账号已重新授权' }).waitFor();
     assert.equal(starts, 1); assert.equal(completes, 3); assert.equal(reads, 1);
     assert.doesNotMatch(await page.locator('body').innerText(), /stale-code|fixture-code|fixture-session/);
+    await page.reload();
+    await start.click();
+    await paste.fill('other-code#other-state');
+    const finish = page.getByRole('button', { name: '完成授权', exact: true });
+    await finish.click();
+    await page.getByRole('alert').filter({ hasText: '登录身份与原账号不同' }).waitFor();
+    assert.equal(await paste.count(), 0);
+    assert.equal(await finish.count(), 0);
+    assert.equal(await page.getByRole('button', { name: '继续完成重新授权' }).count(), 0);
+    assert.equal(completes, 4); assert.equal(reads, 1);
+    await page.goto(path);
+    await start.click();
+    await paste.fill('new-code#new-state');
+    await finish.click();
+    await page.getByRole('status').filter({ hasText: '账号已创建' }).waitFor();
+    await page.getByTestId('account-reads').filter({ hasText: '1' }).waitFor();
+    assert.equal(starts, 3); assert.equal(completes, 5); assert.equal(reads, 2);
+    assert.doesNotMatch(await page.locator('body').innerText(), /other-code|new-code|fixture-session/);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }
 });

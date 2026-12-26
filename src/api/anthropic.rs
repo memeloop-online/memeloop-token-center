@@ -12,7 +12,7 @@ use reqwest::RequestBuilder;
 pub(super) const DEFAULT_VERSION: &str = "2023-06-01";
 
 pub(crate) fn owns_request_header(name: &str) -> bool {
-    name.starts_with("anthropic-") || name.starts_with("x-claude-code-")
+    name.starts_with("anthropic-")
 }
 
 /// Apply the open-ended Anthropic header surface to an outbound Messages
@@ -24,11 +24,7 @@ pub(super) fn apply_request_headers(
 ) -> RequestBuilder {
     for (name, value) in inbound {
         let name = name.as_str();
-        if name.starts_with("anthropic-telemetry-")
-            || name.starts_with("anthropic-analytics-")
-            || name.starts_with("x-claude-code-telemetry-")
-            || name.starts_with("x-claude-code-analytics-")
-        {
+        if name.starts_with("anthropic-telemetry-") || name.starts_with("anthropic-analytics-") {
             continue;
         }
         let forward =
@@ -225,7 +221,7 @@ mod tests {
             request.headers()["anthropic-beta"],
             "prompt-caching-2024-07-31,context-management-2025-06-27"
         );
-        assert_eq!(request.headers()["x-claude-code-agent-id"], "agent-a");
+        assert!(!request.headers().contains_key("x-claude-code-agent-id"));
         assert!(request.headers().get("x-other").is_none());
         assert!(request.headers().get("anthropic-telemetry-event").is_none());
         assert!(

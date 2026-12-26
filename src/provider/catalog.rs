@@ -446,6 +446,7 @@ pub struct ProviderCatalog {
     pub(super) builtin_managed_oauth: Arc<Vec<BuiltinManagedOAuthRegistration>>,
     signed_refresh: Arc<std::collections::BTreeMap<(String, String), SignedRefreshRecipe>>,
     signed_adoptions: Arc<std::collections::BTreeSet<String>>,
+    signed_client_headers: Arc<std::collections::BTreeMap<String, crate::plugin::ClientHeaders>>,
     signed_forward: Arc<std::collections::BTreeMap<String, SignedForwardPlan>>,
     responses_v2_summary: Option<Arc<str>>,
     responses_policy: Option<Arc<ResponsesPolicy>>,
@@ -1087,6 +1088,7 @@ impl ProviderCatalog {
             types: Arc::new(types),
             signed_refresh: Arc::default(),
             signed_adoptions: Arc::default(),
+            signed_client_headers: Arc::default(),
             signed_forward: Arc::default(),
             responses_v2_summary: None,
             responses_policy: None,
@@ -1184,6 +1186,25 @@ impl ProviderCatalog {
         let mut provider = manifest.contributions.providers.remove(0);
         provider.id = driver.to_owned();
         provider
+    }
+
+    pub(crate) fn client_headers(&self, driver: &str) -> Option<&crate::plugin::ClientHeaders> {
+        self.signed_client_headers.get(driver)
+    }
+
+    // Conversation affinity is determined before routing. Never choose between
+    // different client identities by provider iteration order.
+    pub(crate) fn client_session<'a>(&self, headers: &'a axum::http::HeaderMap) -> Option<&'a str> {
+        let mut names = self
+            .signed_client_headers
+            .values()
+            .map(|policy| policy.session_id.as_str())
+            .filter(|name| headers.contains_key(*name));
+        let name = names.next()?;
+        if names.any(|other| other != name) {
+            return None;
+        }
+        crate::plugin::ClientHeaders::single(headers, name)
     }
 
     pub(crate) fn legacy_adapter(
@@ -1303,6 +1324,11 @@ impl ProviderCatalog {
     ) -> Result<(), AppError> {
         let identities = runtime.package_identities();
         for manifest in runtime.manifests() {
+            let client = manifest.contributions.wire_shim.as_ref().and_then(|shim| {
+                shim.client_headers
+                    .as_ref()
+                    .map(|headers| (&shim.drivers[0], headers))
+            });
             let adoptions = manifest
                 .contributions
                 .providers
@@ -1316,6 +1342,7 @@ impl ProviderCatalog {
                 })
                 .collect::<Vec<_>>();
             if manifest.contributions.managed_oauth_refresh.is_empty()
+                && client.is_none()
                 && adoptions.is_empty()
                 && manifest.contributions.provider_forward.is_none()
                 && manifest.contributions.client_compaction.is_none()
@@ -1330,6 +1357,14 @@ impl ProviderCatalog {
                 .ok_or(AppError::Forbidden)?;
             for provider in adoptions {
                 Arc::make_mut(&mut self.signed_adoptions).insert(provider.id.clone());
+            }
+            if let Some((driver, headers)) = client {
+                if Arc::make_mut(&mut self.signed_client_headers)
+                    .insert(driver.clone(), headers.clone())
+                    .is_some()
+                {
+                    return Err(AppError::Conflict("Duplicate client header policy".into()));
+                }
             }
             if let Some(crate::plugin::ClientCompaction::ResponsesV2 {
                 summary_instruction,

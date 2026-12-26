@@ -208,6 +208,19 @@
           "additionalProperties": false,
           "required": ["drivers", "protocols"],
           "properties": {
+            "client_headers": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["session_id", "forward"],
+              "description": "Verified provider only. Exact inbound names in one client namespace; no guest header access.",
+              "properties": {
+                "session_id": { "type": "string", "maxLength": 96, "pattern": "^x-[a-z0-9]+(-[a-z0-9]+)+-session-id$" },
+                "forward": {
+                  "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": true,
+                  "items": { "type": "string", "maxLength": 96, "pattern": "^x-[a-z0-9]+(-[a-z0-9]+)+-(session-id|agent-id|parent-agent-id|client-extension)$" }
+                }
+              }
+            },
             "drivers": {
               "type": "array",
               "minItems": 1,

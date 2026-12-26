@@ -148,12 +148,18 @@ pub(crate) async fn revoke(
     else {
         return None;
     };
-    let client =
-        network::client_for_oauth_url_no_retry(http, endpoint, credential.proxy(), allow_loopback)
-            .await
-            .ok()?;
+    #[cfg(test)]
+    let (endpoint, allow_loopback) = super::contract_tests::transport(endpoint, allow_loopback);
+    let client = network::client_for_oauth_url_no_retry(
+        http,
+        endpoint.as_str(),
+        credential.proxy(),
+        allow_loopback,
+    )
+    .await
+    .ok()?;
     let response = client
-        .post(endpoint)
+        .post(endpoint.as_str())
         .json(&json!({
             "client_id": state.client_id, "token": token, "token_type_hint": "refresh_token"
         }))
