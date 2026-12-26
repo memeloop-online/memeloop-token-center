@@ -1,9 +1,6 @@
 name: Rust cache
 description: Restore the shared Cargo cache and only write it when explicitly enabled.
 inputs:
-  registry-only:
-    description: Skip compiled outputs for metadata-only consumers.
-    default: 'false'
   save-if:
     description: Whether this job may populate master caches.
     required: false
@@ -22,7 +19,7 @@ runs:
   using: composite
   steps:
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      if: runner.environment != 'self-hosted' && inputs.registry-only != 'true'
+      if: runner.environment != 'self-hosted'
       with:
         shared-key: rust
         save-if: ${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}
@@ -76,7 +73,7 @@ runs:
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });
     - id: target
-      if: runner.environment == 'self-hosted' && inputs.registry-only != 'true'
+      if: runner.environment == 'self-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ steps.arc.outputs.paths }}
