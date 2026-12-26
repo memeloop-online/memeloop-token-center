@@ -195,7 +195,7 @@ impl PluginRuntime {
             .map_err(|_| "quota_plugin_unavailable")?;
         bindings
             .memeloop_upstream_read_cursor_quota()
-            .call_decode_period(&mut store, fields)
+            .call_decode_period(&mut store, *fields)
             .map_err(|_| "quota_plugin_unavailable")
     }
 

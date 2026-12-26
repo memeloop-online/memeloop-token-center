@@ -71,7 +71,9 @@ jobs:
           grep -F 'cursor_catalog_external_component_fields ... ok' "$RUNNER_TEMP/cursor-contract.log"
           MTC_CURSOR_READ_PACKAGE="$RUNNER_TEMP/cursor-quota" cargo test --locked --all-features --lib cursor_read_external_component_and_quota -- --ignored | tee "$RUNNER_TEMP/cursor-quota.log"
           grep -F 'cursor_read_external_component_and_quota ... ok' "$RUNNER_TEMP/cursor-quota.log"
+          grep -F 'cursor_read_external_component_and_quota_windows ... ok' "$RUNNER_TEMP/cursor-quota.log"
           cargo test --locked --all-features --lib upstream_quota::cursor::tests
+          cargo test --locked --all-features --lib cursor_default_catalog_requires_official_source_and_driver
           cargo test --locked --all-features --lib cursor_login_cannot_inject_or_replace_a_catalog_binding | tee "$RUNNER_TEMP/cursor-oauth.log"
           grep -F 'cursor_login_cannot_inject_or_replace_a_catalog_binding ... ok' "$RUNNER_TEMP/cursor-oauth.log"
           cargo test --locked --all-features --lib cursor_native::models::tests

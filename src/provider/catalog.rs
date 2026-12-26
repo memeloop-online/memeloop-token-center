@@ -458,6 +458,28 @@ struct SignedCatalog {
     drivers: Vec<String>,
 }
 
+#[cfg(test)]
+#[test]
+fn cursor_default_catalog_requires_official_source_and_driver() {
+    let mut providers = ProviderCatalog::builtins();
+    let config = json!({});
+    for (source, driver) in [
+        ("ghcr.io/example/mtc-cursor-read", "cursor"),
+        ("ghcr.io/memeloop-online/mtc-cursor-read", "other"),
+    ] {
+        Arc::make_mut(&mut providers.signed_catalogs).insert(
+            "mtc-cursor-read".into(),
+            SignedCatalog {
+                package_digest: format!("sha256:{}", "a".repeat(64)),
+                source: source.into(),
+                cursor_quota: false,
+                drivers: vec![driver.into()],
+            },
+        );
+        assert_eq!(providers.cursor_catalog_reader(&config).unwrap(), None);
+    }
+}
+
 #[derive(Clone)]
 struct SignedForwardPlan {
     provider_id: String,
@@ -1431,7 +1453,11 @@ impl ProviderCatalog {
     ) -> Result<Option<&'a str>, AppError> {
         Ok(self
             .bound_model_catalog(crate::cursor_native::DRIVER, config)?
-            .filter(|package| self.signed_catalogs[*package].cursor_quota))
+            .filter(|package| {
+                self.signed_catalogs
+                    .get(*package)
+                    .is_some_and(|read| read.cursor_quota)
+            }))
     }
 
     pub(crate) fn bound_model_catalog<'a>(

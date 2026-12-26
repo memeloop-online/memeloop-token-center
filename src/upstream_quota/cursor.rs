@@ -35,17 +35,7 @@ pub(super) async fn read(
         .and_then(Result::ok)
         .and_then(|bytes| metadata(&bytes).ok())
         .unwrap_or_default();
-    let evidence = project(&usage, metadata.reset_at)?;
-    let decoded = if let Some(package) = reader {
-        let plugins = state.plugins.clone();
-        let package = package.to_owned();
-        tokio::task::spawn_blocking(move || plugins.decode_cursor_quota(&package, &evidence))
-            .await
-            .map_err(|_| "quota_plugin_unavailable")??
-    } else {
-        legacy_usage(&evidence)
-    };
-    snapshot.windows = render(&evidence, decoded)?;
+    snapshot.windows = decode_windows(&state.plugins, reader, &usage, metadata.reset_at).await?;
     snapshot.plan_type = metadata.name;
     let now = unix_millis();
     snapshot.status = "ready";
@@ -53,6 +43,26 @@ pub(super) async fn read(
     snapshot.observed_at = Some(now);
     snapshot.stale_after = Some(now + FRESH_MS);
     Ok(snapshot)
+}
+
+async fn decode_windows(
+    plugins: &crate::plugin::PluginRuntime,
+    reader: Option<&str>,
+    usage: &[u8],
+    fallback_reset: Option<i64>,
+) -> Result<Vec<QuotaWindow>, &'static str> {
+    let evidence = project(usage, fallback_reset)?;
+    let Some(package) = reader else {
+        return render(&evidence, legacy_usage(&evidence));
+    };
+    let plugins = plugins.clone();
+    let package = package.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let decoded = plugins.decode_cursor_quota(&package, &evidence)?;
+        render(&evidence, decoded)
+    })
+    .await
+    .map_err(|_| "quota_plugin_unavailable")?
 }
 
 fn error_code(error: &str) -> &'static str {
@@ -181,6 +191,14 @@ fn project(bytes: &[u8], fallback_reset: Option<i64>) -> Result<Evidence, &'stat
     })
 }
 
+fn included_ratio(fields: &Evidence) -> Option<f64> {
+    fields
+        .included_spend
+        .zip(fields.included_limit)
+        .filter(|(_, limit)| *limit > 0)
+        .map(|(used, limit)| used as f64 / limit as f64 * 100.0)
+}
+
 // Unbound and v0.1 catalog-only accounts do not authorize personal quota exports.
 fn legacy_usage(fields: &Evidence) -> Usage {
     Usage {
@@ -188,13 +206,7 @@ fn legacy_usage(fields: &Evidence) -> Usage {
             .period_end
             .or(fields.plan_end)
             .map(|value| value as i64),
-        included: fields.total_percent.or_else(|| {
-            fields
-                .included_spend
-                .zip(fields.included_limit)
-                .filter(|(_, limit)| *limit > 0)
-                .map(|(used, limit)| used as f64 / limit as f64 * 100.0)
-        }),
+        included: fields.total_percent.or_else(|| included_ratio(fields)),
         auto: fields.auto_percent,
         api: fields.api_percent,
     }
@@ -203,8 +215,6 @@ fn legacy_usage(fields: &Evidence) -> Usage {
 fn render(fields: &Evidence, usage: Usage) -> Result<Vec<QuotaWindow>, &'static str> {
     // A component cannot supply a reset, add windows or replace an explicit
     // supplier percentage. The only derived value is the included ratio.
-    let ratio_available =
-        fields.included_spend.is_some() && fields.included_limit.is_some_and(|limit| limit > 0);
     if usage.reset_at
         != fields
             .period_end
@@ -212,11 +222,7 @@ fn render(fields: &Evidence, usage: Usage) -> Result<Vec<QuotaWindow>, &'static 
             .map(|value| value as i64)
         || usage.auto != fields.auto_percent
         || usage.api != fields.api_percent
-        || usage.included.is_some() != (fields.total_percent.is_some() || ratio_available)
-        || usage
-            .included
-            .is_some_and(|value| !value.is_finite() || value < 0.0)
-        || (fields.total_percent.is_some() && usage.included != fields.total_percent)
+        || usage.included != fields.total_percent.or_else(|| included_ratio(fields))
     {
         return Err("quota_invalid_payload");
     }
@@ -276,6 +282,15 @@ mod tests {
 
     #[test]
     fn projected_quota_cannot_add_unknown_windows_or_change_supplier_values() {
+        let ratio = project(&bytes(3, &[number(2, 20), number(5, 80)].concat()), None).unwrap();
+        let fabricated = Usage {
+            included: Some(90.0),
+            ..legacy_usage(&ratio)
+        };
+        assert!(matches!(
+            render(&ratio, fabricated),
+            Err("quota_invalid_payload")
+        ));
         let plan = [double(14, 0.0), bytes(90, b"discarded")].concat();
         let fields = project(&bytes(3, &plan), None).unwrap();
         for invalid in [
@@ -301,6 +316,45 @@ mod tests {
                 Err("quota_invalid_payload")
             ));
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the external Cursor quota component built by CI"]
+    async fn cursor_read_external_component_and_quota_windows() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::initialize(crate::config::Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("cursor-quota.db").display()
+        )))
+        .await
+        .unwrap();
+        let path = std::env::var("MTC_CURSOR_READ_PACKAGE").unwrap();
+        let plugins = crate::plugin::PluginRuntime::load(Some(&path), state.db.clone()).unwrap();
+        let pin = Some("mtc-cursor-read");
+        let plan = [
+            number(1, 999),
+            number(2, 15),
+            number(5, 60),
+            double(12, 0.0),
+        ]
+        .concat();
+        let body = [bytes(3, &plan), bytes(99, b"discarded")].concat();
+        let rows = decode_windows(&plugins, pin, &body, Some(123))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].used_percent, Some(25.0));
+        assert_eq!(rows[1].used_percent, Some(0.0));
+        assert!(rows.iter().all(|row| row.reset_at == Some(123)));
+        let rows = decode_windows(&plugins, pin, &bytes(3, &[]), None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].used_percent.is_none() && rows[0].reset_at.is_none());
+        assert!(matches!(
+            decode_windows(&plugins, Some("missing"), &body, None).await,
+            Err("quota_plugin_unavailable")
+        ));
     }
 
     #[test]
