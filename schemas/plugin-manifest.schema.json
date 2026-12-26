@@ -504,6 +504,22 @@
                       "additionalProperties": false,
                       "properties": {
                         "token_encoding": { "enum": ["form", "json"], "default": "form" },
+                        "revocation_url": { "type": "string", "format": "uri", "pattern": "^https://" },
+                        "legacy_credentials": {
+                          "type": "array", "uniqueItems": true,
+                          "items": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["schema", "oauth_driver", "provider_driver", "identity_pointer", "original_client", "original_refresh_url"],
+                            "properties": {
+                              "schema": { "type": "string", "minLength": 1 },
+                              "oauth_driver": { "type": "string", "minLength": 1 },
+                              "provider_driver": { "type": "string", "minLength": 1 },
+                              "identity_pointer": { "type": "string", "pattern": "^/[^/]+", "maxLength": 256 },
+                              "original_client": { "$ref": "#/properties/contributions/properties/providers/items/properties/oauth_adapter/properties/authorization_code/properties/client_default" },
+                              "original_refresh_url": { "type": "string", "format": "uri" }
+                            }
+                          }
+                        },
                         "include_state": { "type": "boolean", "default": false },
                         "client_default": {
                           "type": "object", "additionalProperties": false,

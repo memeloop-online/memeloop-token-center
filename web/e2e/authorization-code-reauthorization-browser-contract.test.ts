@@ -107,7 +107,11 @@ test('fragment-manual reauthorization restores the paste after an exact pre-exch
       if (body.callback_url === 'stale-code#stale-state') {
         return route.fulfill({ status: 400, json: { error: { code: 'invalid_request', message: 'invalid request: OAuth completion must be code#state' } } });
       }
-      assert.equal(body.callback_url, 'fixture-code#fixture-state');
+      if (completes === 2) {
+        assert.equal(body.callback_url, 'fixture-code#fixture-state');
+        return route.fulfill({ status: 202, json: { status: 'pending', retry_after_seconds: 5 } });
+      }
+      assert.equal(body.callback_url, '', 'continue the issued session without replaying the pasted code');
       return route.fulfill({ status: 200, json: { id: 'original-account', name: 'Original account', credential_generation: 5 } });
     });
     await page.goto(`${origin}/e2e/fixtures/authorization-code.html?reauthorize=other&fragment=1`);
@@ -123,8 +127,9 @@ test('fragment-manual reauthorization restores the paste after an exact pre-exch
     assert.equal(await paste.inputValue(), '');
     await paste.fill('fixture-code#fixture-state');
     await page.getByRole('button', { name: '完成授权', exact: true }).click();
+    await page.getByRole('button', { name: '继续完成重新授权', exact: true }).click();
     await page.getByRole('status').filter({ hasText: '原账号已重新授权' }).waitFor();
-    assert.equal(starts, 1); assert.equal(completes, 2); assert.equal(reads, 1);
+    assert.equal(starts, 1); assert.equal(completes, 3); assert.equal(reads, 1);
     assert.doesNotMatch(await page.locator('body').innerText(), /stale-code|fixture-code|fixture-session/);
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await server.close(); }

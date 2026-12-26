@@ -18,7 +18,6 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
   type Profile = { id: string; display_name: string; flow_kind: string; endpoint: string; source: 'builtin' | 'plugin'; config_schema?: Record<string, unknown> };
   const profiles: Profile[] = [
     { id: 'openai-codex', display_name: 'Codex', flow_kind: 'openai_device', endpoint: 'codex', source: 'builtin' },
-    { id: 'anthropic-claude', display_name: 'Claude', flow_kind: 'claude_manual_pkce', endpoint: 'claude', source: 'builtin' },
     { id: 'cursor', display_name: 'Cursor', flow_kind: 'cursor_pkce', endpoint: 'cursor', source: 'builtin' },
     { id: 'github-copilot', display_name: 'Copilot', flow_kind: 'github_device_copilot', endpoint: 'copilot', source: 'builtin' },
     { id: 'cloud-subscription', display_name: 'Cloud subscription', flow_kind: 'cursor_pkce', endpoint: 'provider-adapter', source: 'plugin', config_schema: { type: 'object', required: ['workspace'], properties: { workspace: { type: 'string', title: 'Cloud workspace' } } } },
@@ -109,7 +108,7 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
       assert.equal(await proxy.isChecked(), false);
       await proxy.check();
       await page.getByLabel(/^代理地址/).fill('socks5h://10.0.0.8:1080');
-      await choose(page, profile.display_name === 'Codex' ? 'Claude' : 'Codex');
+      await choose(page, profile.display_name === 'Codex' ? 'Copilot' : 'Codex');
       await choose(page, profile.display_name);
       if (profile.source === 'plugin') await page.getByLabel(/Cloud workspace/).fill('workspace-direct');
       const resetProxy = await proxyCheckbox(page);

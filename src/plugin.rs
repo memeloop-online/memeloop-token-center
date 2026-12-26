@@ -3463,6 +3463,15 @@ fn validate_provider_contribution(
     }
     if let Some(adapter) = &provider.oauth_adapter {
         crate::oauth::authorization_code::validate_contribution(adapter)?;
+        if adapter.authorization_code.as_ref().is_some_and(|code| {
+            code.legacy_credentials
+                .iter()
+                .any(|old| old.provider_driver != provider.id)
+        }) {
+            return Err(AppError::BadRequest(
+                "Legacy credentials must belong to the declaring provider".into(),
+            ));
+        }
         if adapter.api_version != "oauth-adapter-v1"
             || !matches!(
                 adapter.flow_kind,
@@ -3919,9 +3928,72 @@ mod tests {
     #[tokio::test]
     #[ignore = "CI builds the pinned claude-code-wire v1.0.1 component"]
     async fn privacy_wire_shim_release_component() {
-        let fixture = std::path::PathBuf::from(
-            std::env::var("MTC_CLAUDE_WIRE_FIXTURE").expect("CI fixture directory"),
+        check_privacy_component("MTC_CLAUDE_WIRE_FIXTURE", "1.0.1").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "GHA supplies the exact external Claude provider package"]
+    async fn claude_external_provider_package() {
+        use crate::oauth::authorization_code::{adopt_legacy, supports_reauthorization};
+        use crate::provider::{ProviderCatalog, UpstreamCredential};
+        let runtime = check_privacy_component("MTC_CLAUDE_PACKAGE", "1.2.0").await;
+        let mut catalog = ProviderCatalog::builtins();
+        let driver = "anthropic-claude";
+        assert!(!catalog.contains(driver));
+        catalog.extend(runtime.provider_types()).unwrap();
+        assert!(catalog.supports_responses_via_anthropic_messages_v1(driver));
+        assert!(catalog.supports_codex_multi_agent_v2(driver, &serde_json::json!({})));
+        let lifecycle = "anthropic_claude_manual_pkce";
+        // A directory fixture is not a verified inventory and cannot claim accounts.
+        assert!(catalog.legacy_adapter(driver, lifecycle).is_none());
+        let provider = catalog.get(driver).unwrap();
+        let adapter = provider.oauth_adapter.as_ref().unwrap();
+        let url = "https://platform.claude.com/v1/oauth/token";
+        assert_eq!(adapter.refresh_url, url);
+        let id = Uuid::now_v7();
+        let credential = UpstreamCredential::OAuth {
+            access_token: "fixture".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(i64::MAX),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            proxy_url: None,
+            proxy_network_scope: None,
+            adapter_state: Some(
+                serde_json::json!({"schema":"anthropic-claude-oauth-v1","account_id":id}),
+            ),
+        };
+        let adopted = adopt_legacy(&credential, adapter, driver, lifecycle, url).unwrap();
+        assert!(supports_reauthorization(&adopted));
+        assert_eq!(
+            adopted.adapter_state().unwrap()["authorization_code"]["provider_identity"]["id"],
+            id.to_string()
         );
+        assert!(adopt_legacy(&credential, adapter, "other", lifecycle, url).is_err());
+        assert!(adopt_legacy(&credential, adapter, driver, "other", url).is_err());
+        assert!(
+            adopt_legacy(
+                &credential,
+                adapter,
+                driver,
+                lifecycle,
+                "https://other.example/token"
+            )
+            .is_err()
+        );
+        let mut changed = adapter.clone();
+        changed.authorization_code.as_mut().unwrap().revocation_url =
+            Some("https://other.example/revoke".into());
+        assert!(adopt_legacy(&credential, &changed, driver, lifecycle, url).is_err());
+        changed = adapter.clone();
+        changed.authorization_code.as_mut().unwrap().include_state = false;
+        assert!(adopt_legacy(&adopted, &changed, driver, lifecycle, url).is_err());
+    }
+
+    async fn check_privacy_component(variable: &str, version: &str) -> PluginRuntime {
+        let fixture =
+            std::path::PathBuf::from(std::env::var(variable).expect("CI fixture directory"));
+        super::validate_plugin_package(&fixture).unwrap();
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("plugins");
         let package = root.join("claude-code-wire");
@@ -3935,7 +4007,7 @@ mod tests {
         .await
         .unwrap();
         let runtime = PluginRuntime::load(root.to_str(), database).unwrap();
-        assert_eq!(runtime.manifests()[0].version, "1.0.1");
+        assert_eq!(runtime.manifests()[0].version, version);
         assert_eq!(runtime.manifests()[0].wit_version, "0.3.0");
         let context = types::RequestContext {
             tenant_id: Uuid::nil().to_string(),
@@ -4006,6 +4078,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        runtime
     }
     #[test]
     fn configurable_responses_transport_requires_a_closed_provider_schema() {

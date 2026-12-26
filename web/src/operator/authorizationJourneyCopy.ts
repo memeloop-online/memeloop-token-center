@@ -5,7 +5,6 @@ export function authorizationJourneyCopy(locale: string, providerId?: string) {
     purpose: providerId === 'kimi-oauth' ? '新登录会替换当前授权。' : '重新登录提供商以更新此连接的授权。连接名称和中转模型保持不变；原授权将被新授权替换。',
     identityHelp: providerId === 'kimi-oauth'
       ? providerConnectionCopy(locale).kimiIdentityUnavailable
-      : providerId === 'anthropic-claude' ? '请使用原 Anthropic 账号登录；系统要求重新授权的身份与原账号一致。'
       : providerId === 'google-antigravity' ? '请使用原 Google 身份登录；系统要求重新授权的身份与原账号一致。' : '',
     setup: '选择提供商并登录，允许系统代表此账号调用模型。成功后会保存账号授权，供中转模型使用。',
     network: '这里保存的网络出口会立即用于此账号后续请求及登录流程。已保存的代理修改在关闭表单后仍然生效。请先保存或取消代理编辑，再开始登录。',
@@ -40,7 +39,6 @@ export function authorizationJourneyCopy(locale: string, providerId?: string) {
     purpose: providerId === 'kimi-oauth' ? 'Signing in replaces the current authorization.' : 'Sign in to the provider again to update this connection’s authorization. Its connection name and relay models are retained; the new authorization replaces the old one.',
     identityHelp: providerId === 'kimi-oauth'
       ? providerConnectionCopy(locale).kimiIdentityUnavailable
-      : providerId === 'anthropic-claude' ? 'Sign in with the original Anthropic account. Reauthorization requires the same provider identity.'
       : providerId === 'google-antigravity' ? 'Sign in with the original Google identity. Reauthorization requires the same provider identity.' : '',
     setup: 'Choose a provider and sign in to allow the system to call models on behalf of this account. The authorization will be saved for use by relay models.',
     network: 'Saving the network connection takes effect immediately for subsequent account requests and login. A saved proxy change stays in effect after you close this form. Save or cancel proxy editing before starting login.',

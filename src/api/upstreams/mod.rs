@@ -11,7 +11,6 @@ mod native_cursor_import;
 mod native_oauth_import;
 mod oauth;
 mod oauth_authorization_code;
-mod oauth_claude;
 mod oauth_copilot;
 mod oauth_device;
 #[cfg(test)]
@@ -68,7 +67,6 @@ pub(crate) use oauth::{poll_codex_oauth_for_worker, refresh_managed_upstream_oau
 pub(in crate::api) use oauth_authorization_code::{
     complete_authorization_code_oauth, start_authorization_code_oauth,
 };
-pub(in crate::api) use oauth_claude::{complete_claude_oauth, start_claude_oauth};
 pub(crate) use oauth_copilot::trigger_copilot_remint_on_auth_failure;
 pub(in crate::api) use oauth_copilot::{poll_copilot_oauth, start_copilot_oauth};
 pub(in crate::api) use oauth_kimi::{poll_kimi_oauth, start_kimi_oauth};

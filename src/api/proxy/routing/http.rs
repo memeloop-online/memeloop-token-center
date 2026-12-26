@@ -334,13 +334,9 @@ where
                     .clone()
             })
             .unwrap_or_default();
-        request = crate::api::anthropic::apply_declared_request_headers(
-            request,
-            headers,
-            &declared,
-            route.route.driver == crate::oauth::claude::PROVIDER_DRIVER,
-        )
-        .map_err(|_| ProxySendError::CandidateUnavailable)?;
+        request =
+            crate::api::anthropic::apply_declared_request_headers(request, headers, &declared)
+                .map_err(|_| ProxySendError::CandidateUnavailable)?;
     }
     let upstream_activity = state.metrics.active_upstream(&route.route.driver, "proxy");
     let upstream_started = Instant::now();

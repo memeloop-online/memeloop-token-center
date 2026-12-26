@@ -4,6 +4,29 @@ use super::accounts::{
 };
 use crate::oauth::authorization_code::{self, ClientConfig, CompleteResult, StartInput};
 
+async fn current_authorization(
+    state: &AppState,
+    account: &crate::provider::UpstreamAccountView,
+    credential: UpstreamCredential,
+    flow: Option<&str>,
+) -> Result<UpstreamCredential, AppError> {
+    if flow == Some(authorization_code::FLOW) {
+        return Ok(credential);
+    }
+    let mismatch =
+        || AppError::Conflict("OAuth lifecycle does not match the installed provider".into());
+    let lifecycle = flow.ok_or_else(mismatch)?;
+    let adapter = state
+        .providers
+        .legacy_adapter(&account.driver, lifecycle)
+        .ok_or_else(mismatch)?;
+    let (stored, url) = state.db.upstream_oauth_lifecycle(account.id).await?;
+    if stored != lifecycle {
+        return Err(mismatch());
+    }
+    authorization_code::adopt_legacy(&credential, adapter, &account.driver, lifecycle, &url)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::api) struct StartRequest {
@@ -61,9 +84,10 @@ pub(in crate::api) async fn start_authorization_code_oauth(
         if account.tenant_external_id.as_deref() != Some(body.tenant_external_id.as_str()) {
             return Err(AppError::Forbidden);
         }
+        let credential =
+            current_authorization(&state, &account, credential, flow.as_deref()).await?;
         if account.driver != body.provider_driver
             || account.name != body.account_name.trim()
-            || flow.as_deref() != Some(authorization_code::FLOW)
             || !authorization_code::supports_reauthorization(&credential)
             || (!body.provider_config.is_null() && account.config != body.provider_config)
         {
@@ -334,13 +358,15 @@ pub(in crate::api) async fn complete_authorization_code_oauth(
                 .await?;
             }
             if let Some(target) = &ready.reauthorize {
-                let (account, current, _, _) = state
+                let (account, current, _, flow) = state
                     .db
                     .upstream_account_with_current_credential(
                         target.account_id,
                         state.config.key_pepper.as_bytes(),
                     )
                     .await?;
+                let current =
+                    current_authorization(&state, &account, current, flow.as_deref()).await?;
                 if account.tenant_external_id.as_deref() != Some(ready.tenant_external_id.as_str())
                     || !identity_supported
                     || !authorization_code::same_reauthorization_identity(

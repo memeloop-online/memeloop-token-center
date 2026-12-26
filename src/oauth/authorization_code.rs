@@ -21,6 +21,8 @@ use crate::{
 };
 
 pub const FLOW: &str = "generic_authorization_code";
+mod adoption;
+pub(crate) use adoption::{adopt_for_reauthorization, adopt_legacy, revoke};
 pub(crate) fn supports_managed_transport(credential: &UpstreamCredential) -> bool {
     credential.auth_kind() == "oauth" && installed_state(credential).is_ok()
 }
@@ -40,6 +42,7 @@ pub(crate) fn validate_contribution(adapter: &OAuthAdapterContribution) -> Resul
     if let Some(identity) = &adapter.identity {
         validate_identity_contribution(identity)?;
     }
+    adoption::validate(adapter)?;
     if let Some(client) = adapter
         .authorization_code
         .as_ref()
@@ -2267,6 +2270,7 @@ mod tests {
             token_encoding: OAuthTokenEncoding::Json,
             include_state: true,
             client_default: None,
+            ..Default::default()
         });
         let started = start(&db, input, key, 1000).await.unwrap();
         let session: Session = decode_handle(&started.session_token).unwrap();
