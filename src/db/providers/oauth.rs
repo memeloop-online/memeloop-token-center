@@ -737,15 +737,16 @@ impl Database {
         let current_driver: String = row.try_get("driver")?;
         let current_auth_kind: String = row.try_get("auth_kind")?;
         let current_oauth_driver = row.try_get::<Option<String>, _>("oauth_driver")?;
-        let adopting = input.oauth_driver == crate::oauth::authorization_code::FLOW
-            && current_oauth_driver.as_deref() != Some(input.oauth_driver.as_str());
+        let adopting = current_oauth_driver.as_deref() != Some(input.oauth_driver.as_str());
         if current_driver != input.driver
-            || (!adopting && current_oauth_driver.as_deref() != Some(input.oauth_driver.as_str()))
+            || (adopting
+                && (input.oauth_driver != crate::oauth::authorization_code::FLOW
+                    || current_oauth_driver.is_none()))
             || !upstream_can_reauthorize(
                 &current_driver,
                 &current_auth_kind,
                 current_session.as_deref(),
-                current_oauth_driver.as_deref(),
+                Some(&input.oauth_driver),
             )
         {
             return Err(AppError::BadRequest(
