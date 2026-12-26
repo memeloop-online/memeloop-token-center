@@ -256,7 +256,15 @@ impl Database {
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        let before = self.inspect_terminal_recovery(identity).await?;
+        let mut before = self.inspect_terminal_recovery(identity).await?;
+        // Historical stats can already be durable while finished still fences
+        // the notification. Never replay the stats-only stage to unblock it.
+        while apply
+            && matches!(before.state, "eligible" | "event_pending")
+            && self.publish_exact_finished_event(identity).await?
+        {
+            before = self.inspect_terminal_recovery(identity).await?;
+        }
         match self
             .recover_terminal_task(identity, apply, TerminalWriteMode::Exact(identity), before)
             .await?

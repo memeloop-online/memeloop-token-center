@@ -1,6 +1,8 @@
 use super::*;
 use crate::db::{TerminalRecoveryIdentity, test_support::PostgresTestDatabase};
 
+mod finished;
+
 async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let (key, reservation, request_id) = admitted(db, true).await;
     let owner = ProxyRequestOwner {
