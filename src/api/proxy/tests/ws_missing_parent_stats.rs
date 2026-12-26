@@ -111,13 +111,15 @@ async fn unavailable_idle_websocket_records_local_missing_parent() {
     assert_eq!(reply["error"]["code"], "previous_response_not_found");
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-    wait_for_request_settlement(&fixture, 2).await;
-    let rows = fixture
-        .state
-        .db
-        .list_requests(fixture.key_id, 10)
-        .await
-        .unwrap();
+    // Accounting can commit before the independent operational receipt.
+    // The successful first turn's receipt cannot satisfy the local error check.
+    let rows = wait_for_settled_rows(&fixture, 2, |rows| {
+        rows.iter().any(|row| {
+            row.error_code.as_deref() == Some("previous_response_not_found")
+                && row.operational_terminal.is_some()
+        })
+    })
+    .await;
     assert_eq!(rows.len(), 2);
     let missing = rows
         .iter()

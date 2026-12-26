@@ -3070,8 +3070,17 @@ async fn gated_completed_sse_upstream_endpoint(
 }
 
 async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usize) {
+    wait_for_settled_rows(fixture, expected, |_| true).await;
+}
+
+async fn wait_for_settled_rows(
+    fixture: &CodexRouteFixture,
+    expected: usize,
+    ready: impl Fn(&[crate::model::RequestView]) -> bool,
+) -> Vec<crate::model::RequestView> {
     let lifecycles = &fixture.state.proxy_lifecycles;
     let mut observed = (0, 0);
+    let mut operational = 0;
     tokio::time::timeout(Duration::from_secs(15), async {
         // Wake on finalization, but don't require unrelated streams to go idle
         // or archive writers to drain before checking the actual request rows.
@@ -3089,18 +3098,19 @@ async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usiz
                 .await
                 .unwrap();
             observed = (rows.len(), rows.iter().filter(|row| row.completed_at.is_some()).count());
-            if observed == (expected, expected) {
-                break;
+            operational = rows.iter().filter(|row| row.operational_terminal.is_some()).count();
+            if observed == (expected, expected) && ready(&rows) {
+                break rows;
             }
         }
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "expected {expected} settled requests; last (total, completed) = {observed:?}, active lifecycles = {}",
+            "expected {expected} settled requests matching readiness; last (total, completed) = {observed:?}, operational = {operational}, active lifecycles = {}",
             lifecycles.active()
         )
-    });
+    })
 }
 
 async fn assert_only_early_request_failures(fixture: &CodexRouteFixture) {
