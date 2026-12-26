@@ -587,6 +587,8 @@ jobs:
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Verify exact terminal receipt recovery and settlement fences
+        run: cargo test --locked --all-features --lib -- proxy_lifecycle::pending_terminal::recovery_tests archive::terminal_receipts::tests
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |
           # Path dependencies do not resolve their own dev dependencies in the

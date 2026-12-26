@@ -12,6 +12,11 @@ type TerminalReceipt = (String, Option<[u8; 32]>);
 const TERMINAL_RECEIPT_ROOT: &str = "terminal-receipts/v1";
 const TERMINAL_RECEIPT_READ_LIMIT: usize = 16 * 1024 * 1024;
 
+#[cfg(test)]
+tokio::task_local! {
+    static BLOCK_RECEIPT_LISTS: ();
+}
+
 fn terminal_receipt_location(namespace: &str, receipt_id: Uuid) -> String {
     format!("{TERMINAL_RECEIPT_ROOT}/{namespace}/{receipt_id}.json")
 }
@@ -26,12 +31,22 @@ fn valid_receipt_namespace(namespace: &str) -> bool {
 }
 
 impl ArchiveStore {
+    #[cfg(test)]
+    pub(crate) async fn with_stalled_receipt_lists<F: std::future::Future>(future: F) -> F::Output {
+        BLOCK_RECEIPT_LISTS.scope((), future).await
+    }
+
     /// Stream only the internal receipt namespace; never enumerate request bodies.
     pub(crate) fn terminal_receipts(
         &self,
         namespace: &str,
     ) -> Result<impl Stream<Item = Result<TerminalReceipt, AppError>> + Send + '_, AppError> {
         let prefix = archive_path(&format!("terminal-receipts/v1/{namespace}"))?;
+        #[cfg(test)]
+        assert!(
+            BLOCK_RECEIPT_LISTS.try_with(|_| ()).is_err(),
+            "unexpected receipt scan"
+        );
         Ok(self.inner.list(Some(&prefix)).filter_map(move |entry| {
             let prefix = prefix.clone();
             async move {
@@ -46,14 +61,16 @@ impl ArchiveStore {
         }))
     }
 
-    /// Configured database strings have changed historically, so receipt
-    /// recovery must discover namespace roots once without enumerating every
-    /// receipt. Individual identities are then fetched with exact GETs.
+    /// Background discovery only. Never put a delimiter LIST on the DB page path.
     pub(crate) async fn terminal_receipt_namespaces(
         &self,
         current_namespace: &str,
     ) -> Result<Vec<String>, AppError> {
         let root = archive_path(TERMINAL_RECEIPT_ROOT)?;
+        #[cfg(test)]
+        if BLOCK_RECEIPT_LISTS.try_with(|_| ()).is_ok() {
+            std::future::pending::<()>().await;
+        }
         let listed = self.inner.list_with_delimiter(Some(&root)).await?;
         let root_prefix = format!("{TERMINAL_RECEIPT_ROOT}/");
         let mut namespaces = BTreeSet::new();
@@ -70,6 +87,28 @@ impl ArchiveStore {
             }
         }
         Ok(namespaces.into_iter().collect())
+    }
+
+    /// Read the active key first, but do not short-circuit on a hit: a second
+    /// matching identity can carry conflicting financial evidence.
+    pub(crate) async fn terminal_receipt_sources(
+        &self,
+        current: &str,
+        namespaces: &[String],
+        receipt_id: Uuid,
+    ) -> Result<Vec<(String, Bytes)>, AppError> {
+        let mut sources = Vec::new();
+        for namespace in std::iter::once(current).chain(
+            namespaces
+                .iter()
+                .map(String::as_str)
+                .filter(|ns| *ns != current),
+        ) {
+            if let Some(source) = self.terminal_receipt_at(namespace, receipt_id).await? {
+                sources.push(source);
+            }
+        }
+        Ok(sources)
     }
 
     pub(crate) async fn terminal_receipt_at(
