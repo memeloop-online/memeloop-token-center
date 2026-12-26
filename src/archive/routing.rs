@@ -190,10 +190,10 @@ impl ArchiveStore {
         key: crate::archive_staging::ArchiveStagingKey,
     ) -> Result<crate::archive_staging::ArchiveStagingKey, AppError> {
         if let Some(identity) = key.backend_identity_text()
-            && !self
+            && self
                 .staging_objects
                 .as_ref()
-                .is_some_and(|cache| cache.identity == identity)
+                .is_none_or(|cache| cache.identity != identity)
         {
             self.staging_backend(&identity)?;
         }
