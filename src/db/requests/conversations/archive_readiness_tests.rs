@@ -121,6 +121,22 @@ async fn fair_archive_queue_contract(database_url: String) {
         sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_owner END, lease_expires_at=CASE WHEN statistics_outcome='session_body' THEN 9223372036854775807 WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_expires_at END, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
             .bind(claimed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     }
+    // A blocked newest row must lend the slot to due-order overflow, not
+    // walk backwards through the entire recent lane looking for fresh[28].
+    let blocker = Uuid::now_v7();
+    sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=$1, terminal_lease_expires_at=$2 WHERE request_id=$3")
+        .bind(blocker.to_string()).bind(i64::MAX).bind(fresh[30].to_string())
+        .execute(&db.pool).await.unwrap();
+    let borrowed = db
+        .claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(borrowed.len(), 1);
+    assert!([retries[0], rebuilds[0]].contains(&borrowed[0].request_id));
+    sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE terminal_lease_owner=$1")
+        .bind(blocker.to_string()).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' ELSE lease_owner END, lease_expires_at=9223372036854775807, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
+        .bind(borrowed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     let owner = Uuid::now_v7();
     let first = db
         .claim_conversation_archive_tasks(owner, 32)

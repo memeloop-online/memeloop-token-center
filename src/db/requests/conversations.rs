@@ -70,6 +70,15 @@ pub struct ExactSecondaryBodyClaim {
 // The legacy terminal owner is intentionally left in place by both claim lanes.
 const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
 
+// Match conversation_pending_recent_idx exactly. This is a speculative lane,
+// not an exhaustive search: terminal statistics can lag the entire newest
+// prefix. Probe a lane-sized window before checking readiness, then lend
+// unused slots to the normal due-order pass. Only the outer query takes locks.
+const RECENT_WINDOW: &str = "SELECT request_id FROM conversation_projection_outbox
+    WHERE projected_at IS NULL AND attempts = 0
+      AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807
+    ORDER BY observed_at DESC, request_id DESC LIMIT $4";
+
 // The only eligible non-primary rows have a permanent legacy lease. Its
 // sentinel is not a retry deadline. Keeping the clock in WHERE, not ORDER BY,
 // lets the pending queue use the same ordering index on every poll.
@@ -1155,6 +1164,13 @@ impl Database {
             if budget == 0 {
                 continue;
             }
+            let window = match (index, self.backend) {
+                (3, DatabaseBackend::PostgreSql) => {
+                    format!("AND request_id = ANY(ARRAY({RECENT_WINDOW}))")
+                }
+                (3, DatabaseBackend::Sqlite) => format!("AND request_id IN ({RECENT_WINDOW})"),
+                _ => String::new(),
+            };
             let statement = format!(
                 "UPDATE conversation_projection_outbox SET
                     lease_owner = CASE WHEN {primary} THEN $1 ELSE lease_owner END,
@@ -1164,7 +1180,7 @@ impl Database {
                     attempts = attempts + 1
                  WHERE request_id IN (
                     SELECT request_id FROM conversation_projection_outbox
-                    WHERE projected_at IS NULL AND ({lane}) {ready}
+                    WHERE projected_at IS NULL AND ({lane}) {window} {ready}
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
                       AND ({primary} OR ({LEGACY_TERMINAL_BODY}))
