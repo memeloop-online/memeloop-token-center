@@ -408,25 +408,11 @@ impl AppState {
         let early_db = db.independent_persistence_pool_for("early-terminals");
         let proxy_lifecycles =
             proxy_lifecycle::ProxyLifecycleCounter::with_renewals(early_db.clone());
-        let early_requests = early_request::Journal::with_background(
-            std::path::Path::new(&config.responses_request_spool_path)
-                .join("early-terminals")
-                .join(
-                    blake3::hash(config.database_url.as_bytes())
-                        .to_hex()
-                        .as_str(),
-                ),
-            early_db,
-            background,
-        );
+        let (early_path, pending_path) = config.terminal_journal_paths();
+        let early_requests =
+            early_request::Journal::with_background(early_path, early_db, background);
         let pending_terminals = proxy_lifecycle::pending_terminal::Journal::with_background(
-            std::path::Path::new(&config.responses_request_spool_path)
-                .join("pending-terminals-v1")
-                .join(
-                    blake3::hash(config.database_url.as_bytes())
-                        .to_hex()
-                        .as_str(),
-                ),
+            pending_path,
             db.independent_persistence_pool_for("pending-terminals"),
             archive.clone(),
             background,

@@ -16,10 +16,9 @@ fn terminal_receipt_location(namespace: &str, receipt_id: Uuid) -> String {
     format!("{TERMINAL_RECEIPT_ROOT}/{namespace}/{receipt_id}.json")
 }
 
-fn valid_receipt_namespace(namespace: &str) -> bool {
-    !namespace.is_empty()
+pub(crate) fn valid_receipt_namespace(namespace: &str) -> bool {
+    !matches!(namespace, "" | "." | "..")
         && namespace.len() <= 128
-        && !namespace.contains('/')
         && namespace
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))

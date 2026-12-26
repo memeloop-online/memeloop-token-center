@@ -166,6 +166,9 @@ config:
   # Example: {session: 8640000, membership: 600, flow: 240}
   operatorOidcSeconds: {}
   terminalProjectionEnabled: false
+  # Optional: pin the existing journal directory name before changing the database URL.
+  # Use the same value across roles, unique per database. Omit for the legacy URL hash.
+  # terminalNamespace: "example-ledger"
   deferredRequestEvents: "off"
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
   databaseMaxConnections: 4

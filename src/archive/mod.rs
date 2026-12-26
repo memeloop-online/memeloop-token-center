@@ -78,6 +78,7 @@ pub(crate) use session_body_archive::same_raw_bytes;
 mod staging;
 mod supplier_summary;
 mod terminal_receipts;
+pub(crate) use terminal_receipts::valid_receipt_namespace;
 mod text;
 
 pub(crate) use carrier_ownership::CarrierObjectOwner;

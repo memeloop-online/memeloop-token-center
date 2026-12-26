@@ -220,6 +220,11 @@
         "projectionBatchLimit": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "conversationProjectionConcurrency": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "terminalProjectionEnabled": { "type": "boolean" },
+        "terminalNamespace": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": { "enum": [".", ".."] }
+        },
         "deferredRequestEvents": { "type": "string", "enum": ["off", "terminal", "terminal_and_archive"] },
         "maxTcpConnections": { "type": "integer", "minimum": 1 },
         "maxTcpConnectionsPerIp": { "type": "integer", "minimum": 1 },

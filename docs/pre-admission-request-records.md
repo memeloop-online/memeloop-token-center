@@ -18,7 +18,14 @@ columns suffice; no migration is required.
 
 Before returning an early error, the gateway atomically journals only the
 bounded terminal metadata under
-`responses_request_spool_path/early-terminals/<database fingerprint>`.
+`responses_request_spool_path/early-terminals/<namespace>`.
+The pending journal (`pending-terminals-v1`) and archived terminal receipts
+use the same namespace. By default it is the BLAKE3 hex digest of the exact
+database URL, including connection options. Before changing that URL, set
+`MTC_TERMINAL_NAMESPACE` (Helm `config.terminalNamespace`) to the existing
+directory name on every role sharing the database. The value is used verbatim;
+it does not move or merge receipts. Use a distinct namespace per database.
+
 Successful/admitted forwarding does not write or wait for this journal.
 Rejected pre-admission requests release their ingress-memory owner before
 journal admission; their error response bodies do not retain that owner.
