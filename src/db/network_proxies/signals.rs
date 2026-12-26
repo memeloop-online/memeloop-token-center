@@ -10,9 +10,13 @@ pub(crate) async fn stage_attempt(
     else {
         return Ok(());
     };
-    sqlx::query("INSERT INTO network_proxy_attempt_signals (request_id, attempt_id, proxy_id, proxy_version, observed_at, request_payload_bytes, response_payload_bytes, next_refresh_at) SELECT $1,$2,p.id,$3,$4,$5,$6,0 FROM network_proxies p JOIN upstream_accounts a ON a.tenant_id = p.tenant_id WHERE p.id = $7 AND a.id = $8 AND p.version >= $3 ON CONFLICT (request_id, attempt_id) DO UPDATE SET request_payload_bytes = CASE WHEN network_proxy_attempt_signals.request_payload_bytes IS NULL OR excluded.request_payload_bytes > network_proxy_attempt_signals.request_payload_bytes THEN excluded.request_payload_bytes ELSE network_proxy_attempt_signals.request_payload_bytes END, response_payload_bytes = CASE WHEN network_proxy_attempt_signals.response_payload_bytes IS NULL OR excluded.response_payload_bytes > network_proxy_attempt_signals.response_payload_bytes THEN excluded.response_payload_bytes ELSE network_proxy_attempt_signals.response_payload_bytes END WHERE network_proxy_attempt_signals.proxy_id = excluded.proxy_id AND network_proxy_attempt_signals.proxy_version = excluded.proxy_version")
+    // Queue by arrival, not observation time: late deliveries must not jump
+    // ahead of due retries. Replays preserve the existing deadline (including
+    // legacy zeroes, which drain first through the same refresh index).
+    sqlx::query("INSERT INTO network_proxy_attempt_signals (request_id, attempt_id, proxy_id, proxy_version, observed_at, request_payload_bytes, response_payload_bytes, next_refresh_at) SELECT $1,$2,p.id,$3,$4,$5,$6,$9 FROM network_proxies p JOIN upstream_accounts a ON a.tenant_id = p.tenant_id WHERE p.id = $7 AND a.id = $8 AND p.version >= $3 ON CONFLICT (request_id, attempt_id) DO UPDATE SET request_payload_bytes = CASE WHEN network_proxy_attempt_signals.request_payload_bytes IS NULL OR excluded.request_payload_bytes > network_proxy_attempt_signals.request_payload_bytes THEN excluded.request_payload_bytes ELSE network_proxy_attempt_signals.request_payload_bytes END, response_payload_bytes = CASE WHEN network_proxy_attempt_signals.response_payload_bytes IS NULL OR excluded.response_payload_bytes > network_proxy_attempt_signals.response_payload_bytes THEN excluded.response_payload_bytes ELSE network_proxy_attempt_signals.response_payload_bytes END WHERE network_proxy_attempt_signals.proxy_id = excluded.proxy_id AND network_proxy_attempt_signals.proxy_version = excluded.proxy_version")
         .bind(attempt.request_id.to_string()).bind(attempt.attempt_id.to_string()).bind(version).bind(attempt.observed_at)
         .bind(attempt.request_payload_bytes).bind(attempt.response_payload_bytes).bind(proxy.to_string()).bind(attempt.upstream_account_id.to_string())
+        .bind(unix_millis())
         .execute(pool).await?;
     Ok(())
 }
