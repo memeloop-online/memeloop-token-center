@@ -655,6 +655,21 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         period_seconds: Some(172_800),
         ..past.windows[1].clone()
     });
+    // A valid short window does not validate its sibling weekly readings.
+    for (id, at, estimated, remaining) in [
+        ("estimated", Some(reset), true, Some(0.5)),
+        ("unknown-reset", None, false, Some(0.5)),
+        ("next-week", Some(reset + 604_800_000), false, Some(0.5)),
+        ("unknown-balance", Some(reset), false, None),
+    ] {
+        past.windows.push(RoutingQuotaWindow {
+            id: id.into(),
+            reset_at: at,
+            reset_is_estimated: estimated,
+            remaining_fraction: remaining,
+            ..past.windows[0].clone()
+        });
+    }
     let mut tx = db.begin_write_transaction().await.unwrap();
     history::record(&mut tx, tenant_id, &past).await.unwrap();
     past.observed_at += 50;
@@ -692,6 +707,9 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row["weekly"].as_array().unwrap().len(), 1);
+    }
     assert_eq!(rows[1]["window_id"], "two-day");
     assert_eq!(rows[1]["weekly"][0]["remaining_fraction"], 0.77);
     assert_eq!(

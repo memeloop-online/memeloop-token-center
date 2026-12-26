@@ -1,20 +1,20 @@
 use super::*;
+use crate::upstream_quota::observations::RoutingQuotaWindow;
 use serde_json::{Value, json};
 
 // One winning observation per supplier reset, including all simultaneous windows.
 // Relative countdowns jitter between samples and cannot identify a cycle.
-pub(super) fn cycles(sample: &RoutingQuotaObservation) -> impl Iterator<Item = (&str, i64, i64)> {
+pub(super) fn cycles(
+    sample: &RoutingQuotaObservation,
+) -> impl Iterator<Item = (&RoutingQuotaWindow, i64, i64)> {
     sample.windows.iter().filter_map(|window| {
         if !(0.0..=1.0).contains(&window.remaining_fraction?) {
             return None;
         }
         let reset = window.reset_at?;
         let start = reset.checked_sub(window.period_seconds?.checked_mul(1000)?)?;
-        (!window.reset_is_estimated && (start..reset).contains(&sample.observed_at)).then_some((
-            window.id.as_str(),
-            start,
-            reset,
-        ))
+        (!window.reset_is_estimated && (start..reset).contains(&sample.observed_at))
+            .then_some((window, start, reset))
     })
 }
 
@@ -25,7 +25,7 @@ pub(super) async fn record(
 ) -> Result<(), AppError> {
     let evidence =
         serde_json::to_string(sample).map_err(|_| AppError::internal("quota_history_serialize"))?;
-    for (id, start, reset) in cycles(sample) {
+    for (window, start, reset) in cycles(sample) {
         sqlx::query("INSERT INTO upstream_quota_history
             (tenant_id,upstream_account_id,reset_at,window_id,window_start,observed_at,observation_json)
             VALUES ($1,$2,$3,$4,$5,$6,$7)
@@ -34,7 +34,7 @@ pub(super) async fn record(
               observation_json=excluded.observation_json
             WHERE upstream_quota_history.observed_at < excluded.observed_at")
             .bind(tenant.to_string()).bind(sample.account_id.to_string()).bind(reset)
-            .bind(id).bind(start).bind(sample.observed_at).bind(&evidence)
+            .bind(&window.id).bind(start).bind(sample.observed_at).bind(&evidence)
             .execute(&mut **tx).await?;
     }
     Ok(())
@@ -133,14 +133,11 @@ impl Database {
                 let sample: RoutingQuotaObservation =
                     serde_json::from_str(&row.try_get::<String, _>("observation_json")?)
                         .map_err(|_| AppError::internal("quota_history_evidence"))?;
-                let window = sample
-                    .windows
-                    .iter()
-                    .find(|w| w.id == key.2 && w.reset_at == Some(key.1))
+                let (window, _, _) = cycles(&sample)
+                    .find(|(w, _, reset)| w.id == key.2 && *reset == key.1)
                     .ok_or_else(|| AppError::internal("quota_history_window"))?;
-                let weekly: Vec<_> = sample
-                    .windows
-                    .iter()
+                let weekly: Vec<_> = cycles(&sample)
+                    .map(|(window, _, _)| window)
                     .filter(|w| w.period_seconds == Some(604_800))
                     .collect();
                 results.push(json!({"upstream_account_id":key.0,"window_id":key.2,
