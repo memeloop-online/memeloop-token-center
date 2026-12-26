@@ -95,12 +95,23 @@ jobs:
           grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/fair-claims.log"
       - name: Verify admission cursor isolation and durable lifecycle publication
         run: |
-          cargo test --locked --all-features --lib postgres_event_partition_locks_ -- --include-ignored --nocapture --test-threads=1
-          cargo test --locked --all-features --lib request_history_real_services_acceptance_terminal_claim_ignores_export_lock -- --ignored --nocapture
-          cargo test --locked --all-features --lib db::requests::owner::tests::postgres_terminal_ -- --nocapture --test-threads=1
-          cargo test --locked --all-features --lib db::tests::terminal_stats_write::exact_recovery:: -- --nocapture --test-threads=1
-          cargo test --locked --all-features --lib db::requests::operational_terminal::tests -- --nocapture --test-threads=1
-          cargo test --locked --all-features --lib forwarding_admission_snapshot_commits_and_failures_roll_back_for_both_modes -- --nocapture
-          cargo test --locked --all-features --lib postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_settles_once -- --nocapture
-          cargo test --locked --all-features --lib db::requests::owner::tests::postgres_owner_batch_ -- --nocapture --test-threads=1
-          cargo test --locked --all-features --lib proxy_lifecycle::owner::tests -- --nocapture
+          # On PRs ci.yml runs non-ignored tests in rust-suite with PostgreSQL
+          # and the ignored export-lock case in rust's request history acceptance.
+          filters=(postgres_event_partition_locks_)
+          mode=(--ignored)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            # Standalone dispatch has no companion ci.yml run.
+            # The operational_terminal filter previously ran without ignored tests.
+            mode=(--include-ignored --skip postgres_rich_event_parent_preparation_does_not_hold_global_cursor)
+            filters+=(
+              request_history_real_services_acceptance_terminal_claim_ignores_export_lock
+              db::requests::owner::tests::postgres_terminal_
+              db::tests::terminal_stats_write::exact_recovery::
+              db::requests::operational_terminal::tests
+              forwarding_admission_snapshot_commits_and_failures_roll_back_for_both_modes
+              postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_settles_once
+              db::requests::owner::tests::postgres_owner_batch_
+              proxy_lifecycle::owner::tests
+            )
+          fi
+          cargo test --locked --all-features --lib -- "${mode[@]}" --nocapture --test-threads=1 "${filters[@]}"
