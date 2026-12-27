@@ -499,19 +499,35 @@ export async function requestJson<T>(path: string, options: JsonRequest = {}): P
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
-// Back off only repeated seed reads. Never replay a chat request while its
-// reservation is still being settled by the same SQLite-backed service.
+const seedTimeout = 30_000;
+
+// Back off seed checks without replaying chat requests during settlement.
 function waitForSeed(check: () => Promise<void>, message: string) {
-  return eventually(check, 30_000, message, 1_000);
+  return eventually(check, seedTimeout, message, 1_000);
 }
 
 function waitForCatalog(id: string, message: string) {
-  // Creating the upstream already schedules catalog and price synchronization.
+  const path = `/internal/v1/upstreams/${id}/models`;
+  const query = `tenant_external_id=${encodeURIComponent(tenant)}`;
+  const deadline = AbortSignal.timeout(seedTimeout);
+  const grace = AbortSignal.timeout(10_000);
+  let status = 'unknown';
+  let attempted = false;
   return waitForSeed(async () => {
+    // Creation schedules one best-effort sync. Don't spend the single fallback
+    // on an active lease, or replay it if its HTTP outcome is unknown.
+    const sync = !attempted && (status === 'error' || status === 'stale'
+      || (grace.aborted && status !== 'syncing'));
+    if (sync) attempted = true;
     const catalog = await requestJson<{ status: string; models: Array<{ id: string }> }>(
-      `/internal/v1/upstreams/${id}/models?tenant_external_id=${encodeURIComponent(tenant)}&limit=1`,
-      { credential: bootstrapToken },
+      sync ? `${path}/sync?${query}` : `${path}?${query}&limit=1`,
+      {
+        method: sync ? 'POST' : 'GET',
+        credential: bootstrapToken,
+        signal: attempted || grace.aborted ? deadline : grace,
+      },
     );
+    status = catalog.status;
     assert.equal(catalog.status, 'ready');
     assert.ok(catalog.models.length > 0);
   }, message);
