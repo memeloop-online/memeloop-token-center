@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { client, decode, object, keyPolicy, segment, verifyStream } from '../image-e2e/image-contract.ts';
@@ -57,13 +58,38 @@ for (const messages of turns) {
   assert.match(id, /^[0-9a-f-]{36}$/); ids.push(id);
 }
 // Both complete responses returned while the archive worker was absent.
+assert.equal(new Set(ids).size, 2);
+const scope = `request_id IN ('${ids.join("','")}')`;
+async function waitForBoth(query: string, label: string) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (sql(query) === '2') return;
+    await delay(250);
+  }
+  assert.equal(sql(query), '2', label);
+}
+// SSE EOF can precede the asynchronous settlement commit.
+await waitForBoth(`SELECT count(DISTINCT request_id) FROM terminal_projection_outbox
+  WHERE ${scope} AND completed_at IS NOT NULL`, 'both terminal receipts must commit');
 assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '0');
 const pendingTerminals = () => sql(`SELECT count(*) FROM (
   SELECT request_id FROM proxy_operational_terminals WHERE finished_event_pending=1
   UNION SELECT id FROM request_record_locators WHERE finished_event_envelope_json IS NOT NULL
 ) pending WHERE request_id IN ('${ids.join("','")}')`);
-if (process.env.MTC_DEFERRED_REQUEST_EVENTS === 'terminal') {
+const deferred = process.env.MTC_DEFERRED_REQUEST_EVENTS === 'terminal';
+if (deferred) {
   assert.equal(pendingTerminals(), '2', 'both requests should start with deferred completion events');
+}
+function eventSnapshot() {
+  return ids.map(id => {
+    const events: [string, string][] = JSON.parse(sql(`SELECT json_agg(
+      json_build_array(event_kind,event_id) ORDER BY event_at,event_id)
+      FROM request_events WHERE request_id='${id}'
+      AND event_kind IN ('started','finished','projected')`));
+    // Finance and semantic archive each publish one projected notification.
+    assert.deepEqual(events.map(([kind]) => kind), ['started','finished','projected','projected'], id);
+    assert.equal(new Set(events.map(([, eventId]) => eventId)).size, 4, id);
+    return events;
+  });
 }
 const laneSnapshot = () => sql("SELECT 'metered',count(*),coalesce(sum(attempts),0) FROM metered_usage_projection_outbox UNION ALL SELECT 'plugin',count(*),coalesce(sum(consecutive_failures),0) FROM plugin_service_data_snapshots");
 sql("INSERT INTO plugin_service_data_snapshots (runtime_revision,plugin_id,endpoint_id,endpoint_revision,next_attempt_at) VALUES (0,'unrelated-fixture','pending','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0)");
@@ -92,21 +118,75 @@ for (let attempt = 0; attempt < 60; attempt++) {
   await delay(500);
 }
 assert(slowObject && slowObject.startsWith(`tenants/${tenantId}/cas/`));
-await fetch(`http://127.0.0.1:19001/__slow__/arm/${encodeURIComponent(`/image-e2e/${slowObject}`)}`);
-start();
+assert.equal((await fetch(`http://127.0.0.1:19001/__slow__/arm/${encodeURIComponent(`/image-e2e/${slowObject}`)}`)).status, 204);
+const slowStatus = async () => (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
+async function startBehindEventFence() {
+  assert(combined, 'cursor fence needs the isolated PostgreSQL service');
+  assert.equal(sql(`SELECT count(*) FROM request_stats_facts WHERE ${scope}`), '0');
+  // Same two-int transaction lock as db/requests/lifecycle.rs. Keep stdin
+  // open until both facts commit; a dead test cannot retain the lock.
+  const cursor = spawn('psql', ['-XqAt', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1',
+    '-U', 'token_center', '-d', 'token_center_test'], {
+    env: {...process.env, PGPASSWORD:process.env.E2E_PG_PASSWORD, PGAPPNAME:tenant},
+    stdio:['pipe','ignore','inherit'],
+  });
+  const exited = once(cursor, 'exit');
+  const namespace = 0x4d54_4345;
+  const held = () => sql(`SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+    WHERE a.application_name='${tenant}' AND l.locktype='advisory' AND l.granted
+      AND l.classid=${namespace} AND l.objid=1 AND l.objsubid=2`);
+  try {
+    cursor.stdin.write(`BEGIN; SET LOCAL lock_timeout='5s';
+      SET LOCAL idle_in_transaction_session_timeout='60s';
+      SELECT pg_advisory_xact_lock(${namespace},1);\n`);
+    for (let n=0; n<60 && held() !== '1' && cursor.exitCode === null; n++) await delay(100);
+    assert.equal(held(), '1', 'failed to acquire the event cursor');
+    start();
+    await waitForBoth(`SELECT count(DISTINCT t.request_id) FROM terminal_projection_outbox t
+      JOIN request_stats_facts f USING(request_id,tenant_id,key_id,created_at)
+      WHERE ${scope} AND t.statistics_outcome='applied' AND t.projected_at IS NULL
+        AND f.cost_micros=t.cost_micros AND f.input_tokens=t.input_tokens AND f.output_tokens=t.output_tokens`,
+      'both usage facts must commit independently of the blocked event cursor');
+    assert.equal(pendingTerminals(), '2');
+    assert.equal(sql(`SELECT count(*) FROM request_events WHERE ${scope} AND event_kind IN ('finished','projected')`), '0');
+    assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE ${scope} AND projected_at IS NOT NULL`), '0');
+    assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE ${scope}`), '0');
+    assert.equal((await slowStatus()).entered, 0, 'body GET crossed the event fence');
+    assert.equal(held(), '1');
+  } finally {
+    cursor.stdin.end('ROLLBACK;\n');
+    assert.equal((await exited)[0], 0, 'cursor holder failed');
+  }
+}
 try {
+  if (deferred) await startBehindEventFence();
+  else start();
   let slowEntered = false, smallCompletedWhileSlow = false;
   for (let attempt = 0; attempt < 55; attempt++) {
     assert.equal(projector?.exitCode, null, 'dedicated role bootstrap or process failed');
-    const status = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
+    const status = await slowStatus();
     slowEntered ||= status.entered === 1;
-    if (status.entered === 1 && status.completed === 0 && sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id='${ids[1]}' AND projected_at IS NOT NULL`) === '1') smallCompletedWhileSlow = true;
+    if (!smallCompletedWhileSlow && status.entered === 1 && status.completed === 0
+        && sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id='${ids[1]}' AND projected_at IS NOT NULL`) === '1') {
+      // The slow request has committed finance but cannot yet publish its body.
+      const prefix = sql(`SELECT event_id FROM request_events WHERE request_id='${ids[0]}' AND event_kind='projected'`);
+      if ((await slowStatus()).completed === 0) {
+        assert.match(prefix, /^[0-9a-f-]{36}$/, 'exactly one financial event before body completion');
+        smallCompletedWhileSlow = true;
+      }
+    }
     if (status.completed === 1) break;
     await delay(1000);
   }
-  const slowStatus = await (await fetch('http://127.0.0.1:19001/__slow__/status')).json();
-  assert(slowEntered && smallCompletedWhileSlow, `small object must progress while selected slow object remains in flight: ${JSON.stringify({slowEntered,smallCompletedWhileSlow,slowStatus})}`);
-  assert.equal(slowStatus.completed,1, 'slow real-object GET must finish exactly once');
+  const finalStatus = await slowStatus();
+  assert(slowEntered && smallCompletedWhileSlow, `small object must progress while selected slow object remains in flight: ${JSON.stringify({slowEntered,smallCompletedWhileSlow,finalStatus})}`);
+  assert.equal(finalStatus.completed,1, 'slow real-object GET must finish exactly once');
+  // The proxy observes HTTP finish before the consumer commits its transaction.
+  await waitForBoth(`SELECT count(DISTINCT request_id) FROM conversation_projection_outbox
+    WHERE ${scope} AND projected_at IS NOT NULL AND statistics_outcome='session_body'`,
+    'both semantic projections must commit before history delivery');
+  assert.equal(pendingTerminals(), '0', 'projector must drain completion events without a broad Worker');
+  const eventsBefore = eventSnapshot();
   if (combined) {
     assert.equal(sql('SELECT mode FROM request_history_state WHERE id=1'),'clickhouse');
     assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`),'2');
@@ -134,7 +214,6 @@ try {
     await delay(1000);
   }
   assert(cluster, 'both turns must belong to one session');
-  assert.equal(pendingTerminals(), '0', 'projector must drain completion events without a broad Worker');
   assert.equal(sql(`SELECT count(*) FROM terminal_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`), '2', 'terminal receipts remain unprojected');
   assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL AND attempts=1`), '2', 'body must complete exactly once without cancellation retries');
   const dialoguePath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[1]}/dialogue`;
@@ -225,6 +304,7 @@ try {
   if (combined) assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage' AND source IN (SELECT reservation_id FROM request_records WHERE id IN ('${ids.join("','")}'))`),'2');
 
   await stop(); start(); await delay(6000); await stop();
+  assert.deepEqual(eventSnapshot(), eventsBefore, 'projector restart changed ordered event IDs');
   if (combined) {
     await stopDelivery(); startDelivery(); await delay(6000);
     const listing=object((await gateway.request('/self/v1/sessions?limit=100','GET',undefined,issued.key)).raw);
@@ -236,6 +316,7 @@ try {
       assert.equal(current.response.text,expectedAnswers[index]);
     }
     await stopDelivery();
+    assert.deepEqual(eventSnapshot(), eventsBefore, 'delivery restart changed ordered event IDs');
     assert.equal(await clickHouseNativeCount(),'2','delivery restart duplicated native identities');
     assert.equal(financialSnapshot(),financialBefore,'delivery/restart changed financial receipts');
   }
