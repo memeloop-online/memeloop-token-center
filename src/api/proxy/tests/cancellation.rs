@@ -1,6 +1,7 @@
 use super::*;
 
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) async fn assert_original_response(
     fixture: &CodexRouteFixture,
@@ -78,7 +79,7 @@ pub(super) async fn assert_unknown_request_state(
 ) {
     let mut phase = "owner";
     tokio::time::timeout(
-        Duration::from_secs(3),
+        CANCELLATION_TIMEOUT,
         check_unknown_state(
             state,
             database_url,
@@ -111,7 +112,6 @@ async fn check_unknown_state(
     if active_owners == 0 {
         state.proxy_lifecycles.wait_for_idle().await;
     }
-    let single = request_id.is_none();
     let request_id = match request_id {
         Some(id) => id,
         None => {
@@ -123,28 +123,6 @@ async fn check_unknown_state(
     };
     *phase = "connect";
     let pool = sqlx::AnyPool::connect(database_url).await.unwrap();
-    if single {
-        // Owner release does not await the independent operational writer.
-        // Avoid repeating the full accounting query while it is still queued.
-        *phase = "operational terminal";
-        loop {
-            let row = sqlx::query(
-                "SELECT q.completed_at, o.completed_at AS operational_completed
-                 FROM request_records q LEFT JOIN proxy_operational_terminals o ON o.request_id=q.id
-                 WHERE q.id=$1 AND q.key_id=$2",
-            )
-            .bind(request_id.to_string())
-            .bind(key_id.to_string())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert_eq!(row.get::<Option<i64>, _>("completed_at"), None);
-            if row.get::<Option<i64>, _>("operational_completed").is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
     *phase = "terminal query";
     loop {
         let row = sqlx::query(
@@ -267,14 +245,26 @@ pub(super) async fn assert_unknown_receipt(
     error_code: &str,
     active_owners: usize,
 ) -> Value {
-    let receipt = read_unknown_receipt(fixture, Some(request_id), active_owners).await;
+    let receipt = read_unknown_receipt(
+        fixture,
+        Some(request_id),
+        active_owners,
+        CANCELLATION_TIMEOUT,
+    )
+    .await;
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], error_code);
     receipt
 }
 
 pub(super) async fn single_unknown_receipt(fixture: &CodexRouteFixture) -> Value {
-    read_unknown_receipt(fixture, None, 0).await
+    read_unknown_receipt(fixture, None, 0, CANCELLATION_TIMEOUT).await
+}
+
+// Opt in only after consuming the entire response. A dropped body can also
+// belong to a single-request fixture and must keep the cancellation deadline.
+pub(super) async fn unknown_receipt_after_eof(fixture: &CodexRouteFixture) -> Value {
+    read_unknown_receipt(fixture, None, 0, TERMINAL_OBSERVATION_TIMEOUT).await
 }
 
 pub(super) async fn assert_single_unknown_receipt(
@@ -292,15 +282,9 @@ async fn read_unknown_receipt(
     fixture: &CodexRouteFixture,
     request_id: Option<Uuid>,
     active_owners: usize,
+    timeout: Duration,
 ) -> Value {
     let mut phase = "owner";
-    // Single-request probes observe asynchronous publication just like
-    // settled rows. Keep the tighter explicit cancellation deadline intact.
-    let timeout = if request_id.is_none() {
-        TERMINAL_OBSERVATION_TIMEOUT
-    } else {
-        Duration::from_secs(3)
-    };
     let (receipt, detail) = tokio::time::timeout(timeout, async {
         let request_id = check_unknown_state(
             &fixture.state,
