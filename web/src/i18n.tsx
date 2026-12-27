@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { readPreference, writePreference } from './preferences';
+import { readPreference, writePreference } from './preferences.js';
 
 export type Locale = 'zh-CN' | 'en';
 type Variables = Record<string, string | number>;

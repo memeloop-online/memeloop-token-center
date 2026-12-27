@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useI18n, type Locale } from '../i18n';
-import { readPreference, writePreference } from '../preferences';
+import { readPreference, writePreference } from '../preferences.js';
 import { appHref, type AppRouteKey, type AppSurface } from './routes';
 import { RouteErrorBoundary, type RouteErrorCopy } from './RouteErrorBoundary';
 import type { PluginNavigationSection } from '../operator/pluginContributions';
