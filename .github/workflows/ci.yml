@@ -94,6 +94,7 @@ jobs:
     outputs:
       isolated: ${{ job.status == 'success' && runner.environment == 'self-hosted' && 'true' || 'false' }}
       rust: ${{ steps.scope.outputs.rust }}
+      unit_only: ${{ steps.scope.outputs.unit_only }}
       web: ${{ steps.scope.outputs.web }}
       browser_contracts: ${{ steps.scope.outputs.browser_contracts }}
       migration: ${{ steps.scope.outputs.migration }}
@@ -678,9 +679,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: suite
-          - name: cucumber
+        name: ${{ fromJSON(needs.changes.outputs.unit_only == 'true' && '["suite"]' || '["suite","cucumber"]') }}
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
@@ -856,11 +855,6 @@ jobs:
           if [ "${{ matrix.name }}" = "cucumber" ]; then
             cargo test --locked --all-features --test archive_s3
             # cucumber's harness rejects nextest's --list probe.
-            # Isolate fixture syncs from runner disk traffic without moving Cargo's TMPDIR.
-            # Leave small container mounts for the runtime and other test processes.
-            if [[ -w /dev/shm ]] && df -Pk /dev/shm | awk -v min="${MTC_CUCUMBER_MIN_SHM_MIB:-256}" 'NR == 2 { ok = $4 >= min * 1024 } END { exit !ok }'; then
-              export MTC_CUCUMBER_SQLITE_DIR=/dev/shm
-            fi
             cargo test --locked --all-features --test cucumber
           else
             # Keep a single filter: nextest 0.9.87 drops skip-only exact names.

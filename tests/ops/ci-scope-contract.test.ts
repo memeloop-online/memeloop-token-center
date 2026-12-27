@@ -88,10 +88,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, unit_only, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, unit_only, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
     assert.equal(verified.archive, 'false');
@@ -102,6 +102,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     assert.equal(verified.evidence.force_full, false);
     for (const [checkout, head] of [[merge, actualBase], [merge, 'not-a-sha'], [prHead, prHead]]) {
       const fallback = resolve(checkout!, head!);
+      assert.equal(fallback.unit_only, 'false');
       assert.equal(fallback.archive, 'true');
       assert.equal(fallback.backup, 'true');
       assert.deepEqual(fallback.scopes, fullPlugin);
@@ -211,6 +212,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      assert.equal(result.unit_only, String(expected.rust === 'true' && expected.web === 'false'
+        && paths.every(path => path.startsWith('src/'))), paths.join(', '));
       if (paths.some(path => path.startsWith('src/db/') || path === 'src/api/proxy.rs' || path === archiveTest)) {
         assert.equal(result.archive, 'true', paths.join(', '));
       }

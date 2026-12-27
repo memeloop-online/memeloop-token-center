@@ -177,6 +177,10 @@ const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) 
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
 if (eventName === 'pull_request' && verifiedMergeMode) {
+  // Integration binaries cannot import #[cfg(test)] modules of the library.
+  // Mixed changes that touch Cucumber steps still need the integration job.
+  const unitOnly = rustTestsOnly || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
+  appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
   const archiveFiles = new Set([
     'src/worker.rs', 'src/gateway_body.rs', 'src/api/audio.rs', 'src/api/auth.rs',
     'src/api/traffic.rs', 'src/api/sse/unique_json.rs', 'src/api/session_reading.rs',

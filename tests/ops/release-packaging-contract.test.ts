@@ -272,7 +272,9 @@ test('the signed host and release HTTP checks share the verified installer and g
 test('real object storage runs once and the combined nextest suite keeps its full proxy coverage', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const suite = jobs['rust-suite']!;
-  assert.deepEqual(suite.strategy!.matrix!.include, [{ name: 'suite' }, { name: 'cucumber' }]);
+  assert.deepEqual(suite.strategy!.matrix, {
+    name: `\${{ fromJSON(needs.changes.outputs.unit_only == 'true' && '["suite"]' || '["suite","cucumber"]') }}`,
+  });
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
   const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
