@@ -69,6 +69,11 @@ impl Database {
             let generation: i64 = row.try_get("credential_generation")?;
             let updated_at: i64 = row.try_get("updated_at")?;
             let document: String = row.try_get("import_source_document_sha256")?;
+            let config: serde_json::Value =
+                serde_json::from_str(&row.try_get::<String, _>("config_json")?).map_err(|_| {
+                    AppError::Conflict("invalid polling account configuration".into())
+                })?;
+            source.validate_existing(&config)?;
             if row.try_get::<String, _>("driver")? != driver
                 || row.try_get::<String, _>("auth_kind")? != "oauth"
                 || row.try_get::<Option<String>, _>("oauth_driver")?.as_deref() != Some(lifecycle)
@@ -76,12 +81,7 @@ impl Database {
                     .try_get::<Option<String>, _>("oauth_refresh_url")?
                     .as_deref()
                     != Some(source.refresh_url.as_str())
-                || serde_json::from_str::<serde_json::Value>(
-                    &row.try_get::<String, _>("config_json")?,
-                )
-                .ok()
-                .and_then(|config| config.get("base_url").cloned())
-                    != source.mapping.config.get("base_url").cloned()
+                || config.get("base_url") != source.mapping.config.get("base_url")
                 || row.try_get::<String, _>("provider_subject_hash")? != input.provider_subject_hash
             {
                 return Err(AppError::Conflict(
@@ -146,7 +146,10 @@ impl Database {
                 }
                 // Transport settings are independently managed. Omitting a
                 // source proxy must not erase an already installed account proxy.
-                let credential = input.credential.clone().preserve_proxy_from(&current);
+                let mut credential = input.credential.clone().preserve_proxy_from(&current);
+                if let Some(patch) = current.provider_adapter_secret_patch()? {
+                    credential = credential.with_provider_adapter_secret_patch(&patch)?;
+                }
                 let next = generation.checked_add(1).ok_or(AppError::internal(
                     "native_oauth_sources_import_polling_source_1",
                 ))?;
@@ -299,6 +302,26 @@ mod tests {
         changed.expected_account_id = Some(id);
         changed.expected_document_sha256 = Some(original.source_document_sha256.clone());
         changed.expected_credential_generation = Some(1);
+        let mut pinned = created.account.config.clone();
+        pinned[crate::plugin::upstream_read::CONFIG_KEY] = serde_json::json!({
+            "package_id":"mtc-cursor-read","package_digest":format!("sha256:{}", "a".repeat(64))
+        });
+        let set_config = async |config: &serde_json::Value| {
+            sqlx::query("UPDATE upstream_accounts SET config_json = $1 WHERE id = $2")
+                .bind(config.to_string())
+                .bind(id.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        };
+        set_config(&pinned).await;
+        for request in [original.clone(), changed.clone()] {
+            assert!(matches!(
+                db.import_native_cursor_source(request, key).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
+        set_config(&created.account.config).await;
         sqlx::query("INSERT INTO upstream_oauth_refresh_leases (account_id, credential_generation, idempotency_key, lease_expires_at, created_at, request_started_at) VALUES ($1, 1, $2, 1, 0, 0)")
             .bind(id.to_string()).bind(Uuid::now_v7().to_string()).execute(&db.pool).await.unwrap();
         assert!(

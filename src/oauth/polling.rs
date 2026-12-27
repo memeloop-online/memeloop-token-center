@@ -62,6 +62,7 @@ impl SourceImport {
 }
 
 pub(crate) struct PollingSource {
+    providers: ProviderCatalog,
     pub driver: String,
     pub mapping: SourceImport,
     pub refresh_url: String,
@@ -71,6 +72,7 @@ impl PollingSource {
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
         Self {
+            providers: ProviderCatalog::builtins(),
             driver: super::LEGACY_READ_DRIVER.into(),
             mapping: SourceImport {
                 contract: "test-source".into(),
@@ -80,6 +82,16 @@ impl PollingSource {
             },
             refresh_url: "https://example.test/refresh".into(),
         }
+    }
+
+    pub(crate) fn validate_existing(&self, config: &Value) -> Result<(), AppError> {
+        if config
+            .get(crate::plugin::upstream_read::CONFIG_KEY)
+            .is_some()
+        {
+            self.providers.connect_reader(&self.driver, config)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve(providers: &ProviderCatalog, driver: &str) -> Result<Self, AppError> {
@@ -100,6 +112,7 @@ impl PollingSource {
             .ok_or(AppError::Forbidden)?;
         let (_, rpc) = providers.connect_reader(driver, &json!({"base_url":origin}))?;
         Ok(Self {
+            providers: providers.clone(),
             driver: provider.id.clone(),
             mapping: rpc.source_import.clone(),
             refresh_url: adapter.refresh_url.clone(),
@@ -939,7 +952,8 @@ pub(crate) async fn refresh_polling_credential(
             "OAuth refresh changed account identity".into(),
         ));
     }
-    let adapter_state = match current_account_id.or(refreshed_account_id) {
+    let adapter_state = match refreshed_account_id {
+        _ if current_account_id.is_some() => credential.adapter_state().cloned(),
         Some(account_id) => Some(
             serde_json::to_value(PollingIdentity {
                 schema: LEGACY_IDENTITY_SCHEMA.to_owned(),
@@ -971,15 +985,11 @@ pub(crate) async fn refresh_polling_credential(
 }
 
 pub fn polling_account_id(credential: &UpstreamCredential) -> Result<String, AppError> {
-    let UpstreamCredential::OAuth {
-        adapter_state: Some(value),
-        ..
-    } = credential
-    else {
-        return Err(polling_identity_error());
-    };
+    let value = credential
+        .provider_identity_state()?
+        .ok_or_else(polling_identity_error)?;
     let state: PollingIdentity =
-        serde_json::from_value(value.clone()).map_err(|_| polling_identity_error())?;
+        serde_json::from_value(value).map_err(|_| polling_identity_error())?;
     if state.schema != LEGACY_IDENTITY_SCHEMA || !valid_stable_identity(&state.account_id) {
         return Err(polling_identity_error());
     }
@@ -1197,7 +1207,9 @@ mod tests {
             matchers::{header, method, path},
         };
         let server = MockServer::start().await;
-        let mut current = credential("original", "before");
+        let mut current = credential("original", "before")
+            .with_provider_adapter_secret_patch(&json!([{"path":["secret"],"value":"synthetic"}]))
+            .unwrap();
         if let UpstreamCredential::OAuth {
             proxy_url,
             proxy_network_scope,
@@ -1242,6 +1254,10 @@ mod tests {
             }
             let refreshed = refreshed.unwrap();
             assert_eq!(polling_account_id(&refreshed).unwrap(), "original");
+            assert_eq!(
+                refreshed.provider_adapter_secret_patch().unwrap(),
+                current.provider_adapter_secret_patch().unwrap()
+            );
             assert_eq!(refreshed.proxy(), current.proxy());
             assert_eq!(refreshed.expires_at(), Some(30_010));
             let UpstreamCredential::OAuth { refresh_token, .. } = refreshed else {

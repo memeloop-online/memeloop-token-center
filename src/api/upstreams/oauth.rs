@@ -665,22 +665,17 @@ pub(in crate::api) async fn poll_provider_adapter_oauth(
                 &state,
             )
             .await?;
-            if ready.oauth_driver == "provider_adapter" {
-                let provider = state.providers.get(&ready.provider_driver).ok_or_else(|| {
-                    AppError::BadRequest(format!(
-                        "unknown provider driver: {}",
-                        ready.provider_driver
-                    ))
-                })?;
-                let (public_config, secret_patch) = super::config_secrets::split_for_storage(
-                    &provider.config_schema,
-                    &ready.provider_config,
-                )?;
-                ready.credential = ready
-                    .credential
-                    .with_provider_adapter_secret_patch(&secret_patch)?;
-                ready.provider_config = public_config;
-            }
+            let provider = state.providers.get(&ready.provider_driver).ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "unknown provider driver: {}",
+                    ready.provider_driver
+                ))
+            })?;
+            (ready.provider_config, ready.credential) = polling_storage(
+                &provider.config_schema,
+                &ready.provider_config,
+                ready.credential,
+            )?;
             let reauthorizing = ready.reauthorize.is_some();
             let account = match ready.reauthorize {
                 Some(target) => {
@@ -1273,9 +1268,50 @@ fn supports_oauth_refresh_proxy(driver: &str) -> bool {
     )
 }
 
+fn polling_storage(
+    schema: &serde_json::Value,
+    config: &serde_json::Value,
+    credential: crate::provider::UpstreamCredential,
+) -> Result<(serde_json::Value, crate::provider::UpstreamCredential), AppError> {
+    let (public, patch) = super::config_secrets::split_for_storage(schema, config)?;
+    Ok((
+        public,
+        credential.with_provider_adapter_secret_patch(&patch)?,
+    ))
+}
+
 #[cfg(test)]
 mod oauth_proxy_tests {
     use super::supports_oauth_refresh_proxy;
+
+    #[test]
+    fn polling_storage_keeps_cursor_identity_and_separates_secrets() {
+        use serde_json::json;
+        let credential = crate::provider::UpstreamCredential::OAuth {
+            access_token: "synthetic".into(),
+            refresh_token: None,
+            expires_at: Some(i64::MAX),
+            header: "authorization".into(),
+            prefix: "Bearer ".into(),
+            adapter_state: Some(json!({"schema":"cursor-oauth-v1","account_id":"original"})),
+            proxy_url: None,
+            proxy_network_scope: None,
+        };
+        let schema = json!({"type":"object","properties":{
+            "secret":{"type":"string","writeOnly":true},"label":{"type":"string"}
+        }});
+        let config = json!({"secret":"synthetic","label":"public"});
+        let (public, stored) = super::polling_storage(&schema, &config, credential).unwrap();
+        assert_eq!(public, json!({"label":"public"}));
+        assert_eq!(
+            crate::oauth::polling_account_id(&stored).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            stored.hydrate_provider_adapter_config(public).unwrap(),
+            config
+        );
+    }
 
     #[tokio::test]
     #[ignore = "requires the external read-provider manifest built by CI"]
