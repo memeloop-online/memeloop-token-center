@@ -3150,7 +3150,7 @@ pub(super) async fn publish_pending_started_in_transaction(
     Ok(())
 }
 
-pub(super) async fn try_request_event_cursor(
+pub(crate) async fn try_request_event_cursor(
     transaction: &mut Transaction<'_, Any>,
 ) -> Result<bool, AppError> {
     if transaction.as_mut().backend_name() != "PostgreSQL" {

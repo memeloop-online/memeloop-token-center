@@ -1238,13 +1238,19 @@ async fn postgres_terminal_financial_commit_does_not_wait_for_stats_or_cursor_lo
                 .into_iter()
                 .find(|c| c.request_id == request_id)
                 .unwrap();
-            assert!(
-                database
-                    .write_claimed_terminal_stats_with_timings(owner, claim)
-                    .await
-                    .0
-                    .unwrap()
-            );
+            let queries = &crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST;
+            queries
+                .scope(std::cell::Cell::new(0), async {
+                    assert!(
+                        database
+                            .write_claimed_terminal_stats_with_timings(owner, claim)
+                            .await
+                            .0
+                            .unwrap()
+                    );
+                    queries.with(|count| assert_eq!(count.get(), 1, "one gate per stats write"));
+                })
+                .await;
             assert_counts(&database, request_id, reservation.id, 1).await;
             database
                 .publish_proxy_started_event(ArchiveSpoolIdentity {

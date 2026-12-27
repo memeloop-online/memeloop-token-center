@@ -498,13 +498,33 @@ impl Database {
         let now = self.request_owner_now(&mut connection).await?;
         connection.finish();
         let upper = *scan.upper.get_or_insert(now);
-        // Bound work before looking up any partition or applying eligibility.
-        let rows = match &scan.after {
-            Some((updated, id)) => sqlx::query("SELECT p.*, o.request_id AS terminal_id FROM (SELECT * FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id ORDER BY p.updated_at, p.request_id")
-                .bind(upper).bind(updated).bind(id).bind(limit).fetch_all(&self.pool).await?,
-            None => sqlx::query("SELECT p.*, o.request_id AS terminal_id FROM (SELECT * FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id ORDER BY p.updated_at, p.request_id")
-                .bind(upper).bind(limit).fetch_all(&self.pool).await?,
+        // Keep both cursor shapes indexable. Fetch the contract and locator
+        // only for keys with no terminal, in the same statement snapshot.
+        let bounds = if scan.after.is_some() {
+            "AND (updated_at, request_id) > ($3, $4)"
+        } else {
+            ""
         };
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT page.updated_at, page.request_id, l.created_at AS located_at,
+                    p.tenant_id, p.key_id, p.account_id, p.reservation_id,
+                    p.owner_token, p.fence, p.contract_digest, p.contract_json
+             FROM (SELECT updated_at, request_id FROM pending_proxy_settlements
+                   WHERE state = 'pending' AND updated_at <= $1 {bounds}
+                   ORDER BY updated_at, request_id LIMIT $2) page
+             LEFT JOIN proxy_operational_terminals o ON o.request_id = page.request_id
+             LEFT JOIN pending_proxy_settlements p
+               ON p.request_id = CASE WHEN o.request_id IS NULL THEN page.request_id END
+             LEFT JOIN request_record_locators l
+               ON l.id = p.request_id AND l.tenant_id = p.tenant_id AND l.key_id = p.key_id
+             ORDER BY page.updated_at, page.request_id"
+        )))
+        .bind(upper)
+        .bind(limit);
+        if let Some((updated, id)) = &scan.after {
+            query = query.bind(updated).bind(id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         if rows.is_empty() {
             scan.after = None;
             scan.upper = None;
@@ -513,17 +533,12 @@ impl Database {
         for row in rows {
             let request_id_text: String = row.try_get("request_id")?;
             scan.after = Some((row.try_get("updated_at")?, request_id_text.clone()));
-            if row.try_get::<Option<String>, _>("terminal_id")?.is_some() {
+            let Some(created_at) = row.try_get::<Option<i64>, _>("located_at")? else {
                 continue;
-            }
+            };
             let request_id = parse_uuid(request_id_text)?;
             let tenant: String = row.try_get("tenant_id")?;
             let key: String = row.try_get("key_id")?;
-            let created_at: Option<i64> = sqlx::query_scalar("SELECT created_at FROM request_record_locators WHERE id = $1 AND tenant_id = $2 AND key_id = $3")
-                .bind(request_id.to_string()).bind(&tenant).bind(&key).fetch_optional(&self.pool).await?;
-            let Some(created_at) = created_at else {
-                continue;
-            };
             let eligible = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM request_records q WHERE q.id = $1 AND q.created_at = $2 AND q.created_at = {created_at} AND q.tenant_id = $3 AND q.key_id = $4 AND q.reservation_id = $5 AND q.completed_at IS NULL AND q.proxy_owner_expires_at IS NOT NULL AND q.proxy_owner_expires_at <= $6 AND NOT EXISTS (SELECT 1 FROM proxy_operational_terminals o WHERE o.request_id = q.id)")))
                 .persistent(false)
                 .bind(request_id.to_string()).bind(created_at).bind(&tenant).bind(&key).bind(row.try_get::<String,_>("reservation_id")?).bind(now).fetch_optional(&self.pool).await?;
