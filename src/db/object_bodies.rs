@@ -566,15 +566,48 @@ impl Database {
             }
             _ => return Err(AppError::BadRequest("invalid raw archive side".into())),
         };
+        let column = if side == "request" {
+            "request_object"
+        } else {
+            "response_object"
+        };
         let mut transaction = self.begin_write_transaction().await?;
         if let Some(owner) = owner {
-            let now = unix_millis();
-            let fenced = sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts WHERE request_id=$1 AND tenant_id=$2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner,lease_owner)=$3 AND COALESCE(terminal_lease_expires_at,lease_expires_at)>$4 AND (CAST($5 AS TEXT) IS NULL OR key_id=$5)")
-                .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(owner.to_string()).bind(now)
-                .bind(legacy.as_ref().map(|proof| proof.key_id.as_str()))
-                .execute(&mut *transaction).await?;
-            if fenced.rows_affected() != 1 {
+            // Gateway settlement can hold the request before waking the outbox.
+            // Yield both locks to the existing retry path instead of waiting in
+            // reverse order. SQLite already serializes writers at BEGIN IMMEDIATE.
+            let lock = match self.backend {
+                DatabaseBackend::PostgreSql => " FOR UPDATE OF r, o SKIP LOCKED",
+                DatabaseBackend::Sqlite => "",
+            };
+            let fenced = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT r.{column} AS locator FROM request_records r
+                 JOIN conversation_projection_outbox o ON o.request_id=r.id AND o.tenant_id=r.tenant_id
+                 WHERE r.id=$1 AND r.tenant_id=$2 AND o.projected_at IS NULL
+                   AND COALESCE(o.terminal_lease_owner,o.lease_owner)=$3
+                   AND COALESCE(o.terminal_lease_expires_at,o.lease_expires_at)>$4
+                   AND (CAST($5 AS TEXT) IS NULL OR o.key_id=$5){}{lock}",
+                partition.qualified()
+            )))
+            .persistent(matches!(self.backend, DatabaseBackend::Sqlite))
+            .bind(request_id.to_string())
+            .bind(tenant_id.to_string())
+            .bind(owner.to_string())
+            .bind(unix_millis())
+            .bind(legacy.as_ref().map(|proof| proof.key_id.as_str()))
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(row) = fenced else {
                 return Ok(false);
+            };
+            // A live worker lease excludes this row from the wake-up UPDATE.
+            // Recheck the pointer under lock even on the second publication pass.
+            if legacy.is_none()
+                && row.try_get::<Option<String>, _>("locator")?.as_ref()
+                    == Some(&effective.object_locator)
+            {
+                transaction.commit().await?;
+                return Ok(true);
             }
         }
         let partition = partition.predicate();
@@ -629,11 +662,6 @@ impl Database {
             // A retry waiting for the other side must not fire the native and
             // event history triggers again. Preserve the old row lock through
             // commit (SQLite already holds BEGIN IMMEDIATE) and the owner fence.
-            let column = if side == "request" {
-                "request_object"
-            } else {
-                "response_object"
-            };
             let lock = if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 " FOR UPDATE"
             } else {
