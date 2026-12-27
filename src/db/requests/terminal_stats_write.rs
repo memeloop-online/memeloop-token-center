@@ -170,6 +170,12 @@ pub(super) async fn statistics_pruned_in_transaction(
 }
 
 impl Database {
+    pub(in crate::db) fn supports_request_bound_receipt(&self) -> bool {
+        self.schema_track
+            .get()
+            .is_some_and(|track| track.linear_generation() >= 179)
+    }
+
     pub(crate) fn can_drain_archive_events(&self) -> bool {
         self.can_drain_deferred_terminal_events()
             && self
@@ -229,17 +235,40 @@ impl Database {
         prepared: Option<crate::db::history_immutable_outbox::PreparedEventCapture>,
         now: i64,
     ) -> Result<u64, AppError> {
-        use crate::db::history_immutable_outbox::PreparedEventCapture;
         let Some(prepared) = prepared else {
             return Ok(0);
         };
+        self.accept_archive_event(
+            tx,
+            (purpose, transition),
+            previous_state,
+            prepared,
+            now,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::db) async fn accept_archive_event(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        (purpose, transition): (
+            crate::response_archive_spool::BufferedArchivePurpose,
+            crate::db::history_immutable_outbox::ArchiveEventTransition,
+        ),
+        previous_state: &str,
+        prepared: crate::db::history_immutable_outbox::PreparedEventCapture,
+        now: i64,
+        pending_source_created_at: Option<i64>,
+    ) -> Result<u64, AppError> {
+        use crate::db::history_immutable_outbox::PreparedEventCapture;
         let mut deferred = self.should_defer_archive_events();
         if !deferred && self.can_drain_archive_events() {
             let (_, _, request) = prepared.request_identity();
             deferred = self.has_pending_request_events(tx, request).await?;
         }
         if !deferred {
-            let (_, _, request) = prepared.request_identity();
+            let (tenant, key, request) = prepared.request_identity();
             // A 174 consumer may drain historical terminal receipts, but has no
             // archive carrier to preserve their order. Never overtake them.
             if self.can_drain_deferred_terminal_events()
@@ -253,12 +282,27 @@ impl Database {
             } else {
                 None
             };
+            // Claim before allocating a cursor. Rollback also releases the receipt.
+            if let Some(created_at) = pending_source_created_at {
+                let claimed = sqlx::query("UPDATE request_record_locators SET request_bound_receipt='accepted' WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND request_bound_receipt='pending'")
+                    .bind(request).bind(created_at).bind(tenant).bind(key).execute(&mut **tx).await?;
+                if claimed.rows_affected() != 1 {
+                    return Err(AppError::storage("request_bound_receipt_changed"));
+                }
+            }
             let (_, inserted) =
                 PreparedEventCapture::publish_pair(tx, started, Some(prepared), now, now).await?;
             return Ok(inserted);
         }
-        self.defer_archive_event_in_transaction(tx, purpose, previous_state, transition, prepared)
-            .await?;
+        self.defer_archive_event_in_transaction(
+            tx,
+            purpose,
+            previous_state,
+            transition,
+            prepared,
+            pending_source_created_at,
+        )
+        .await?;
         Ok(1)
     }
 
@@ -269,6 +313,7 @@ impl Database {
         previous_state: &str,
         transition: crate::db::history_immutable_outbox::ArchiveEventTransition,
         prepared: crate::db::history_immutable_outbox::PreparedEventCapture,
+        pending_source_created_at: Option<i64>,
     ) -> Result<(), AppError> {
         use crate::db::history_immutable_outbox::{ArchiveEventAcceptance, FrozenArchiveEvents};
         let (tenant, key, request) = prepared.request_identity();
@@ -309,8 +354,22 @@ impl Database {
             prepared,
         )
         .await?;
-        let written = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5")
-            .bind(envelope).bind(&request).bind(created_at).bind(&tenant).bind(&key).execute(&mut **tx).await?;
+        let update = if let Some(expected) = pending_source_created_at {
+            if expected != created_at {
+                return Err(AppError::storage("request_bound_receipt_changed"));
+            }
+            "UPDATE request_record_locators SET archive_event_envelope_json=$1, request_bound_receipt='accepted' WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5 AND request_bound_receipt='pending'"
+        } else {
+            "UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND created_at=$3 AND tenant_id=$4 AND key_id=$5"
+        };
+        let written = sqlx::query(sqlx::AssertSqlSafe(update))
+            .bind(envelope)
+            .bind(&request)
+            .bind(created_at)
+            .bind(&tenant)
+            .bind(&key)
+            .execute(&mut **tx)
+            .await?;
         if written.rows_affected() != 1 {
             return Err(AppError::storage("history_archive_event_enqueue"));
         }

@@ -29,8 +29,22 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(modern.track, SchemaTrack::StartedDuty { generation: 178 });
+    assert_eq!(modern.track, SchemaTrack::StartedDuty { generation: 179 });
+    let mut previous = db.pool.begin().await.unwrap();
+    sqlx::raw_sql("ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt; DELETE FROM schema_migrations WHERE version=179")
+        .execute(&mut *previous).await.unwrap();
+    assert_eq!(
+        super::catalog::inspect(&mut previous, CapabilityRole::Gateway)
+            .await
+            .unwrap()
+            .unwrap()
+            .track,
+        SchemaTrack::StartedDuty { generation: 178 }
+    );
+    previous.rollback().await.unwrap();
     for mutation in [
+        "ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt",
+        "ALTER TABLE request_record_locators ALTER COLUMN request_bound_receipt SET DEFAULT 'pending'",
         "ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement",
         "ALTER TABLE existing_session_archive_anchors DROP COLUMN publication_json",
         "ALTER TABLE request_started_event_duties DROP COLUMN event_envelope_json",
@@ -52,7 +66,8 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
         tx.rollback().await.unwrap();
     }
 
-    sqlx::raw_sql("DROP INDEX request_record_locators_created_tenant_id_idx; ALTER TABLE model_routes DROP COLUMN context_window; ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement; DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178); DROP TABLE operator_human_grants; DROP TABLE operator_browser_sessions; DROP TABLE operator_identity_links; DELETE FROM schema_migrations WHERE version IN (170,171,172); DROP TABLE existing_session_archive_anchors; DELETE FROM schema_migrations WHERE version=169; DROP TRIGGER request_locator_exact_import_guard ON request_record_locators; DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests; DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests; DROP FUNCTION guard_native_exact_import_identity(); DROP FUNCTION guard_unlinked_exact_import_identity(); DROP TABLE exact_import_receipts; DROP TABLE request_identity_claims; DELETE FROM schema_migrations WHERE version=168; DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model,DROP COLUMN key_endpoint; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
+    crate::db::migrations::remove_post172_fixture_schema(&db).await;
+    sqlx::raw_sql("DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178,179); DROP TABLE operator_human_grants; DROP TABLE operator_browser_sessions; DROP TABLE operator_identity_links; DELETE FROM schema_migrations WHERE version IN (170,171,172); DROP TABLE existing_session_archive_anchors; DELETE FROM schema_migrations WHERE version=169; DROP TRIGGER request_locator_exact_import_guard ON request_record_locators; DROP TRIGGER unlinked_exact_import_insert_guard ON session_archive_unlinked_requests; DROP TRIGGER unlinked_exact_import_update_guard ON session_archive_unlinked_requests; DROP FUNCTION guard_native_exact_import_identity(); DROP FUNCTION guard_unlinked_exact_import_identity(); DROP TABLE exact_import_receipts; DROP TABLE request_identity_claims; DELETE FROM schema_migrations WHERE version=168; DROP INDEX session_routing_terminals_key_pair_idx; ALTER TABLE session_routing_terminals DROP COLUMN has_explicit_session,DROP COLUMN key_pair_signal,DROP COLUMN key_credential_generation,DROP COLUMN upstream_credential_generation,DROP COLUMN upstream_transport_revision,DROP COLUMN upstream_model,DROP COLUMN key_endpoint; DELETE FROM schema_migrations WHERE version=167; DROP TABLE upstream_oauth_rejected_generations; DELETE FROM schema_migrations WHERE version=166; ALTER TABLE request_history_baseline_runs DROP COLUMN read_model_version,DROP COLUMN activation_epoch,DROP COLUMN chunk_count,DROP COLUMN manifest_hash,DROP COLUMN sources_complete,DROP COLUMN parity_json,DROP COLUMN target_identity; DELETE FROM schema_migrations WHERE version=165;")
         .execute(&db.pool).await.unwrap();
     sqlx::raw_sql("DROP TABLE request_started_event_duties; DROP TABLE request_started_duty_receipt; DROP TABLE request_started_duty_scan;")
         .execute(&db.pool).await.unwrap();
@@ -143,7 +158,7 @@ async fn postgres_capability_163_skips_hot_ddl_and_preserves_true_ledger() {
             .unwrap()
             .unwrap()
             .track,
-        SchemaTrack::StartedDuty { generation: 178 }
+        SchemaTrack::StartedDuty { generation: 179 }
     );
 }
 
@@ -277,8 +292,9 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
     let isolated = PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(isolated.url(), 4).await.unwrap();
     db.migrate().await.unwrap();
+    crate::db::migrations::remove_post172_fixture_schema(&db).await;
     sqlx::raw_sql(
-        "DROP INDEX request_record_locators_created_tenant_id_idx; ALTER TABLE model_routes DROP COLUMN context_window; ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement; DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178); DROP TABLE operator_human_grants; DELETE FROM schema_migrations WHERE version = 172",
+        "DELETE FROM schema_migrations WHERE version IN (173,174,175,176,177,178,179); DROP TABLE operator_human_grants; DELETE FROM schema_migrations WHERE version = 172",
     )
     .execute(&db.pool)
     .await
@@ -327,7 +343,7 @@ async fn postgres_operator_grant_upgrade_preserves_worker_171_compatibility() {
     );
     for role in [CapabilityRole::Control, CapabilityRole::Worker] {
         let report = db.verify_startup_capabilities(role).await.unwrap().unwrap();
-        assert_eq!(report.track, SchemaTrack::StartedDuty { generation: 178 });
+        assert_eq!(report.track, SchemaTrack::StartedDuty { generation: 179 });
         assert!(
             report
                 .available_capabilities

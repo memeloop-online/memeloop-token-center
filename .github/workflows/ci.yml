@@ -1008,6 +1008,12 @@ jobs:
                 <(printf '%s\n' "$expected_versions") \
                 <(printf '%s\n' "$covered_versions")
               test "$(sql 'SELECT name FROM schema_migrations WHERE version = 142')" = 'plaintext state instead of sealed envelopes'
+              test "$(sql 'SELECT name FROM schema_migrations WHERE version = 179')" = 'request_bound_receipt'
+              if [ "$backend" = postgres ]; then
+                test "$(sql "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='request_record_locators' AND column_name='request_bound_receipt' AND data_type='text' AND is_nullable='YES' AND column_default IS NULL")" = 1
+              else
+                test "$(sql "SELECT count(*) FROM pragma_table_info('request_record_locators') WHERE name='request_bound_receipt' AND upper(type)='TEXT' AND [notnull]=0 AND dflt_value IS NULL")" = 1
+              fi
             }
             if ! "$MTC_RELEASE_GATEWAY_BINARY" migrate; then
               if [ "$backend" = sqlite ]; then
@@ -1047,6 +1053,8 @@ jobs:
                 DROP TABLE request_identity_claims;'
             fi
             sql "BEGIN; $deferred174_guard_undo
+              ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt;
+              DROP TABLE upstream_quota_history;
               ALTER TABLE model_routes DROP COLUMN context_window;
               ALTER TABLE archive_staging_attempts DROP COLUMN historical_retirement;
               DROP INDEX request_record_locators_archive_event_pending_idx;

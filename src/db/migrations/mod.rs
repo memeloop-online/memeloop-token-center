@@ -957,7 +957,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
     UPSTREAM_QUOTA_HISTORY,
+    REQUEST_BOUND_RECEIPT,
 ];
+
+const REQUEST_BOUND_RECEIPT: Migration = Migration {
+    version: 179,
+    name: "request_bound_receipt",
+    sql: include_str!("../../../migrations/common/0179_request_bound_receipt.sql"),
+};
 
 const UPSTREAM_QUOTA_HISTORY: Migration = Migration {
     version: 178,
@@ -1884,6 +1891,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
     UPSTREAM_QUOTA_HISTORY,
+    REQUEST_BOUND_RECEIPT,
 ];
 
 pub(super) use online174::{
@@ -2255,7 +2263,7 @@ impl Database {
                 index.ensure(&mut connection).await?;
             }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
-                generation: 178,
+                generation: REQUEST_BOUND_RECEIPT.version,
             })?;
         }
         Ok(())
@@ -2577,7 +2585,11 @@ fn is_default_partition_overlap(error: &sqlx::Error) -> bool {
 }
 
 #[cfg(test)]
-async fn remove_post172_fixture_schema(database: &Database) {
+pub(super) async fn remove_post172_fixture_schema(database: &Database) {
+    sqlx::raw_sql("ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt; DROP TABLE upstream_quota_history;")
+        .execute(&database.pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE model_routes DROP COLUMN context_window")
         .execute(&database.pool)
         .await

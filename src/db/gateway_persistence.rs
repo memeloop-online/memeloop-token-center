@@ -1041,40 +1041,84 @@ impl Database {
                 identity.request_id,
             )
             .await?;
-            let tenant_id = identity.tenant_id.to_string();
-            let request_id = identity.request_id.to_string();
             let key_id: String = owned.try_get("key_id")?;
-            let draft_cursor = crate::db::RequestEventCursor {
-                event_id: uuid::Uuid::nil().to_string(),
-                event_at: now,
-            };
-            let draft_row = sqlx::query(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST($3 AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code FROM request_records WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND created_at = $7"#)
-                .bind(&draft_cursor.event_id).bind(draft_cursor.event_at).bind(if success { "archive_bound" } else { "archive_gap" })
-                .bind(request_id).bind(tenant_id).bind(key_id).bind(created_at).fetch_optional(&mut *transaction).await?;
-            let prepared = match draft_row.as_ref() {
-                Some(row) => Some(
-                    crate::db::history_immutable_outbox::EventDraft::from_row(row)?
-                        .prepare(&mut transaction)
-                        .await?,
-                ),
-                None => None,
-            };
-            self.publish_or_defer_archive_event_in_transaction(
+            self.publish_request_source_event(
                 &mut transaction,
-                crate::response_archive_spool::BufferedArchivePurpose::Request,
-                existing.as_deref().unwrap_or("absent"),
+                (identity.tenant_id, &key_id, identity.request_id),
+                created_at,
+                Some(existing.as_deref().unwrap_or("absent")),
                 if success {
                     crate::db::history_immutable_outbox::ArchiveEventTransition::Bound
                 } else {
                     crate::db::history_immutable_outbox::ArchiveEventTransition::Gap
                 },
-                prepared,
                 now,
             )
             .await?;
         }
         transaction.commit().await?;
         Ok(true)
+    }
+
+    pub(super) async fn publish_request_source_event(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        (tenant_id, key_id, request_id): (uuid::Uuid, &str, uuid::Uuid),
+        created_at: i64,
+        gateway_transition_from: Option<&str>,
+        transition: super::history_immutable_outbox::ArchiveEventTransition,
+        now: i64,
+    ) -> Result<(), AppError> {
+        use super::history_immutable_outbox::{ArchiveEventTransition, EventDraft};
+        let kind = match transition {
+            ArchiveEventTransition::Bound => "archive_bound",
+            ArchiveEventTransition::Gap => "archive_gap",
+        };
+        // The request row is already fenced. Read the receipt after that fence,
+        // not from a pre-lock locator snapshot or a possibly retired spool.
+        let receipt = if self.supports_request_bound_receipt()
+            && matches!(transition, ArchiveEventTransition::Bound)
+        {
+            ", (SELECT request_bound_receipt FROM request_record_locators WHERE id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7) AS source_receipt"
+        } else {
+            ""
+        };
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(r#"SELECT CAST($1 AS TEXT) AS event_id, CAST(tenant_id AS TEXT) AS tenant_id, CAST(key_id AS TEXT) AS key_id, CAST(id AS TEXT) AS request_id, CAST($2 AS BIGINT) AS event_at, CAST($3 AS TEXT) AS event_kind, CAST(protocol AS TEXT) AS protocol, CAST(model AS TEXT) AS model, CAST(status_code AS BIGINT) AS status_code, CAST(duration_ms AS BIGINT) AS duration_ms, CAST(input_tokens AS BIGINT) AS input_tokens, CAST(output_tokens AS BIGINT) AS output_tokens, CAST(cost_micros AS BIGINT) AS cost_micros, CAST(error_code AS TEXT) AS error_code{receipt} FROM request_records WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND created_at = $7"#)))
+            .bind(uuid::Uuid::nil().to_string()).bind(now).bind(kind)
+            .bind(request_id.to_string()).bind(tenant_id.to_string()).bind(key_id).bind(created_at)
+            .fetch_one(&mut **tx).await?;
+        let state = if receipt.is_empty() {
+            None
+        } else {
+            row.try_get::<Option<String>, _>("source_receipt")?
+        };
+        let pending_source = match state.as_deref() {
+            Some("accepted") => return Ok(()),
+            Some("pending") => Some(created_at),
+            // A real gateway transition still owns its legacy publication.
+            // A worker recovering missing metadata has no such evidence.
+            None if gateway_transition_from.is_none() => return Ok(()),
+            None => None,
+            Some(_) => return Err(AppError::storage("invalid_request_bound_receipt")),
+        };
+        let prepared = EventDraft::from_row(&row)?.prepare(tx).await?;
+        let inserted = self
+            .accept_archive_event(
+                tx,
+                (
+                    crate::response_archive_spool::BufferedArchivePurpose::Request,
+                    transition,
+                ),
+                gateway_transition_from.unwrap_or("absent"),
+                prepared,
+                now,
+                pending_source,
+            )
+            .await?;
+        if inserted != 1 {
+            return Err(AppError::internal("request_source_event_not_recorded"));
+        }
+        Ok(())
     }
 
     pub(super) fn gateway_archive_retry_deadline(&self) -> Option<tokio::time::Instant> {

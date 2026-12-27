@@ -100,7 +100,7 @@ struct VerifiedLegacyBinding {
     staging: VerifiedLegacyStaging,
 }
 
-fn is_bare_legacy_request(request_id: Uuid, side: &str, old: &str) -> bool {
+pub(super) fn is_bare_legacy_request(request_id: Uuid, side: &str, old: &str) -> bool {
     side == "request" && old == format!("staging/proxy/{request_id}/request/{request_id}/body.json")
 }
 
@@ -700,6 +700,25 @@ impl Database {
             request_id,
         )
         .await?;
+        // Missing spool metadata alone does not prove first publication.
+        // Only take over an explicitly pending request-side obligation.
+        if self.supports_request_bound_receipt()
+            && let Some(proof) = legacy.as_ref()
+            && matches!(
+                proof.staging.origin,
+                StagingOrigin::PublishedBareRequest { .. }
+            )
+        {
+            self.publish_request_source_event(
+                &mut transaction,
+                (tenant_id, &proof.key_id, request_id),
+                proof.created_at,
+                None,
+                super::history_immutable_outbox::ArchiveEventTransition::Bound,
+                unix_millis(),
+            )
+            .await?;
+        }
         transaction.commit().await?;
         Ok(true)
     }

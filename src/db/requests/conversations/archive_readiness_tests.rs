@@ -1000,6 +1000,7 @@ async fn postgres_identity_scheduler_bounds_pages_and_revisits_delayed_evidence(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArchiveBeforeTerminal {
     Pending,
+    SourcePutOnly,
     SourceRegistered,
     Bound,
     UnownedResponse,
@@ -1199,7 +1200,8 @@ impl Fixture {
             .and_then(|source| source.object_locator())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("gap://{request_id}/request"));
-        let response_locator = if source.is_some() {
+        let put_only = archive_before_terminal == ArchiveBeforeTerminal::SourcePutOnly;
+        let response_locator = if source.is_some() && !put_only {
             let object = state.archive.put_tenant_content(
                 key.tenant_id,
                 Bytes::from_static(br#"{"choices":[{"message":{"role":"assistant","content":"archive assistant answer"},"finish_reason":"stop"}]}"#),
@@ -1225,7 +1227,21 @@ impl Fixture {
             upstream_account_id: None,
             model_route_id: None,
         };
-        let reservation = if let Some(source) = source.as_ref() {
+        let reservation = if put_only {
+            // Real gateway admission owns the locator, but no SQL completion
+            // task is attached to the independently uploaded source.
+            state
+                .db
+                .start_proxy_forwarding_admission(
+                    input,
+                    None,
+                    Some(10),
+                    crate::db::AdmissionOwner::Initialize(None),
+                )
+                .await
+                .unwrap()
+                .reservation
+        } else if let Some(source) = source.as_ref() {
             if archive_before_terminal == ArchiveBeforeTerminal::SourceRegistered {
                 // Open the lazy archive connection before the writer's first attempt.
                 drop(state.db.hold_gateway_archive_connection_for_test().await);
@@ -2178,45 +2194,183 @@ async fn postgres_session_body_waits_for_capture_and_both_uploads() {
     run_postgres(None, readiness_contract).await;
 }
 
-async fn source_contract(database_url: String) {
-    for protocol in ["openai", "anthropic", "openai-responses"] {
-        let mut fixture =
-            Fixture::new_with_protocol(database_url.clone(), true, Some(protocol)).await;
-        let source = fixture.source.take().unwrap();
+impl Fixture {
+    async fn publish_unregistered_source(&self) {
+        let source = self.source.as_ref().unwrap();
         assert!(source.upload_outcome().await);
-        let locator = source.object_locator().unwrap().to_owned();
-        let original = fixture.state.archive.get(&locator).await.unwrap();
-        source.release_retained();
-        drop(source);
-        fixture.state.responses_request_spool.drain_uploads().await;
-        fixture.state.db.drain_gateway_persistence_for_test().await;
-        assert!(String::from_utf8_lossy(&original).contains("provider_secret_field"));
-        // Upload EOF precedes the independent metadata handoff. Drain the real
-        // writer before simulating deletion/restart, so it cannot recreate the
-        // metadata after the fixture removes it.
-        fixture.state.responses_request_spool.drain_uploads().await;
+        let (_, settlement) = self
+            .state
+            .db
+            .publish_request_source(
+                self.identity,
+                source.object_locator().unwrap(),
+                source.len(),
+                source.digest(),
+            )
+            .await;
+        assert!(matches!(
+            settlement,
+            Some(crate::archive::RawPublicationSettlement::Published)
+        ));
+    }
+
+    async fn bound_ids(&self) -> Vec<String> {
+        let db = &self.state.db;
+        db.publish_pending_proxy_started_events().await.unwrap();
+        sqlx::query_scalar(
+            "SELECT event_id FROM request_events WHERE request_id=$1 AND event_kind='archive_bound' ORDER BY event_id",
+        )
+        .bind(self.request_id.to_string())
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn source_receipt(&self) -> Option<String> {
+        sqlx::query_scalar("SELECT request_bound_receipt FROM request_record_locators WHERE id=$1")
+            .bind(self.request_id.to_string())
+            .fetch_one(&self.state.db.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn sqlite_worker_never_infers_pending_from_missing_legacy_metadata() {
+    let (_directory, url) = sqlite_database();
+    let db = Database::connect(&url).await.unwrap();
+    db.migrate().await.unwrap();
+    // Recreate the pre-179 boundary in this private, empty database.
+    sqlx::query("ALTER TABLE request_record_locators DROP COLUMN request_bound_receipt")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM schema_migrations WHERE version=179")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let legacy_source = async || {
+        let mut config = Config::for_test(url.clone());
+        config.run_migrations_on_start = false;
+        let fixture = Fixture::new_with_config(
+            config,
+            true,
+            Some("openai"),
+            None,
+            ArchiveBeforeTerminal::SourcePutOnly,
+            true,
+        )
+        .await;
+        assert!(!fixture.state.db.supports_request_bound_receipt());
+        fixture.publish_unregistered_source().await;
+        assert!(fixture.bound_ids().await.is_empty());
         fixture
+    };
+    let mut gateway = legacy_source().await;
+    for upgrade in [false, true] {
+        let mut fixture = legacy_source().await;
+        if upgrade {
+            db.migrate().await.unwrap();
+        }
+        fixture.reconnect_worker(&url).await;
+        assert_eq!(fixture.state.db.supports_request_bound_receipt(), upgrade);
+        if upgrade {
+            assert_eq!(fixture.source_receipt().await, None);
+        }
+        let tenant = fixture.identity.tenant_id;
+        let id = fixture.request_id;
+        let root = fixture
+            .state
+            .archive
+            .raw_capture_reference(tenant, id, "request")
+            .await
+            .unwrap()
+            .unwrap();
+        let owner = fixture.claim().await;
+        for _ in 0..2 {
+            assert!(
+                fixture
+                    .state
+                    .db
+                    .bind_raw_capture_for_archive(tenant, id, "request", &root, owner)
+                    .await
+                    .unwrap()
+            );
+            assert!(fixture.bound_ids().await.is_empty());
+        }
+        if upgrade {
+            assert_eq!(fixture.source_receipt().await, None);
+        }
+    }
+
+    // Unlike a worker guessing from missing metadata, the actual gateway
+    // transition still publishes once for an admission that predates v179.
+    gateway.reconnect_worker(&url).await;
+    assert_eq!(gateway.source_receipt().await, None);
+    let source = gateway.source.as_ref().unwrap();
+    for _ in 0..2 {
+        gateway
             .state
             .db
             .record_request_source(
-                fixture.identity,
-                &locator,
-                original.len(),
-                *blake3::hash(&original).as_bytes(),
+                gateway.identity,
+                source.object_locator().unwrap(),
+                source.len(),
+                source.digest(),
                 true,
             )
             .await
             .unwrap();
-        sqlx::query("DELETE FROM request_archive_spools WHERE request_id = $1")
+        assert_eq!(gateway.bound_ids().await.len(), 1);
+        assert_eq!(gateway.source_receipt().await, None);
+    }
+}
+
+async fn source_contract(database_url: String) {
+    use ArchiveBeforeTerminal::{Pending, SourcePutOnly};
+    for (protocol, order) in [
+        ("openai", SourcePutOnly),
+        ("openai", Pending),
+        ("anthropic", Pending),
+        ("openai-responses", Pending),
+    ] {
+        let mut fixture = Fixture::new_with_source_order(
+            database_url.clone(),
+            true,
+            Some(protocol),
+            None,
+            order,
+            true,
+        )
+        .await;
+        let source = fixture.source.take().unwrap();
+        assert!(source.upload_outcome().await);
+        let locator = source.object_locator().unwrap().to_owned();
+        let original = fixture.state.archive.get(&locator).await.unwrap();
+        assert!(String::from_utf8_lossy(&original).contains("provider_secret_field"));
+        if order == SourcePutOnly {
+            fixture.source = Some(source);
+            fixture.publish_unregistered_source().await;
+        } else {
+            source.release_retained();
+            drop(source);
+            fixture.state.responses_request_spool.drain_uploads().await;
+            fixture.state.db.drain_gateway_persistence_for_test().await;
+            let removed = sqlx::query(
+                "DELETE FROM request_archive_spools WHERE request_id=$1 AND state='bound' AND bound_locator=$2",
+            )
             .bind(fixture.request_id.to_string())
+            .bind(&locator)
             .execute(&fixture.state.db.pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM archive_staging_attempts WHERE attempt_id = $1")
-            .bind(fixture.request_id.to_string())
-            .execute(&fixture.state.db.pool)
-            .await
-            .unwrap();
+            assert_eq!(removed.rows_affected(), 1, "gateway registered the original");
+            sqlx::query("DELETE FROM archive_staging_attempts WHERE attempt_id = $1")
+                .bind(fixture.request_id.to_string())
+                .execute(&fixture.state.db.pool)
+                .await
+                .unwrap();
+        }
         let remaining: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM request_archive_spools WHERE request_id = $1)
                   + (SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id = $1)",
@@ -2249,29 +2403,37 @@ async fn source_contract(database_url: String) {
             let object = fixture
                 .state
                 .archive
-                .put_tenant_content(fixture.identity.tenant_id, original.clone())
+                .raw_capture_reference(fixture.identity.tenant_id, fixture.request_id, "request")
                 .await
-                .unwrap();
+                .unwrap()
+                .expect("gateway published the request original");
             let set_pointer = |locator: String| {
                 sqlx::query("UPDATE request_records SET request_object=$2 WHERE id=$1")
                     .bind(fixture.request_id.to_string())
                     .bind(locator)
                     .execute(&fixture.state.db.pool)
             };
+            let bind = || {
+                fixture.state.db.bind_raw_capture_for_archive(
+                    fixture.identity.tenant_id,
+                    fixture.request_id,
+                    "request",
+                    &object,
+                    owner,
+                )
+            };
+            let before = fixture.bound_ids().await;
+            assert_eq!(before.len(), usize::from(order == Pending));
+            let receipt = fixture.source_receipt().await;
+            let expected = if order == SourcePutOnly {
+                "pending"
+            } else {
+                "accepted"
+            };
+            assert_eq!(receipt.as_deref(), Some(expected));
             set_pointer(qualified.clone()).await.unwrap();
             assert!(
-                !fixture
-                    .state
-                    .db
-                    .bind_raw_capture_for_archive(
-                        fixture.identity.tenant_id,
-                        fixture.request_id,
-                        "request",
-                        &object,
-                        owner,
-                    )
-                    .await
-                    .unwrap(),
+                !bind().await.unwrap(),
                 "a qualified source without an attempt is rejected before resolving its backend",
             );
             let retained: String =
@@ -2289,19 +2451,10 @@ async fn source_contract(database_url: String) {
                     .fetch_one(&mut *writer)
                     .await
                     .unwrap();
-                let bound = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    fixture.state.db.bind_raw_capture_for_archive(
-                        fixture.identity.tenant_id,
-                        fixture.request_id,
-                        "request",
-                        &object,
-                        owner,
-                    ),
-                )
-                .await
-                .expect("archive worker must yield while gateway owns request")
-                .unwrap();
+                let bound = tokio::time::timeout(std::time::Duration::from_secs(5), bind())
+                    .await
+                    .expect("archive worker must yield while gateway owns request")
+                    .unwrap();
                 assert!(!bound);
                 let attempts: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM archive_staging_attempts WHERE attempt_id=$1",
@@ -2319,18 +2472,7 @@ async fn source_contract(database_url: String) {
                 .bind(fixture.identity.reservation_id.to_string())
                 .execute(&fixture.state.db.pool).await.unwrap();
             assert!(
-                !fixture
-                    .state
-                    .db
-                    .bind_raw_capture_for_archive(
-                        fixture.identity.tenant_id,
-                        fixture.request_id,
-                        "request",
-                        &object,
-                        owner
-                    )
-                    .await
-                    .unwrap(),
+                !bind().await.unwrap(),
                 "an active spool is not a missing registration"
             );
             sqlx::query("DELETE FROM request_archive_spools WHERE request_id=$1")
@@ -2338,6 +2480,35 @@ async fn source_contract(database_url: String) {
                 .execute(&fixture.state.db.pool)
                 .await
                 .unwrap();
+            assert_eq!(fixture.bound_ids().await, before, "rejected swaps");
+            assert_eq!(fixture.source_receipt().await, receipt);
+            assert!(bind().await.unwrap());
+            assert_eq!(fixture.source_receipt().await.as_deref(), Some("accepted"));
+            let taken = fixture.bound_ids().await;
+            if order == SourcePutOnly {
+                assert_eq!(taken.len(), 1, "worker must publish the first binding");
+            } else {
+                assert_eq!(taken, before, "metadata loss must not republish");
+            }
+            assert!(bind().await.unwrap(), "same CAS remains bound");
+            assert_eq!(fixture.bound_ids().await, taken, "retry must not republish");
+            if order == SourcePutOnly {
+                let [_, (purpose, body)] = archive_bodies();
+                assert!(
+                    response_archive_spool::capture_buffered(
+                        &fixture.state,
+                        fixture.identity,
+                        purpose,
+                        body,
+                    )
+                    .await
+                );
+                assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+                let both = fixture.bound_ids().await;
+                assert_eq!(both.len(), 2, "response has its own bound event");
+                assert!(both.contains(&taken[0]));
+                assert_eq!(fixture.source_receipt().await.as_deref(), Some("accepted"));
+            }
         }
         fixture.assert_completed_by(owner, true).await;
         let retained: String =
