@@ -293,7 +293,26 @@ pub(super) async fn assert_single_unknown_receipt(
     status_code: i64,
     error_code: Option<&str>,
 ) -> Value {
-    let receipt = single_unknown_receipt(fixture).await;
+    assert_receipt_status(
+        single_unknown_receipt(fixture).await,
+        status_code,
+        error_code,
+    )
+}
+
+pub(super) async fn assert_unknown_receipt_after_eof(
+    fixture: &CodexRouteFixture,
+    status_code: i64,
+    error_code: &str,
+) -> Value {
+    assert_receipt_status(
+        unknown_receipt_after_eof(fixture).await,
+        status_code,
+        Some(error_code),
+    )
+}
+
+fn assert_receipt_status(receipt: Value, status_code: i64, error_code: Option<&str>) -> Value {
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], json!(error_code));
     receipt

@@ -10,10 +10,22 @@ use std::future::Future;
 
 fn sqlite_database() -> (tempfile::TempDir, String) {
     let directory = tempfile::tempdir().unwrap();
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("test.db").display()
-    );
+    let path = directory.path().join("test.db");
+    // proxy_sqlite_url publishes a closed, migrated, data-free DB atomically.
+    // Never open that file for writing or share a fixture's WAL. A filtered
+    // archive-only run can still start from scratch without a proxy producer.
+    if let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) {
+        let template = std::path::PathBuf::from(temp)
+            .join(format!("proxy-schema-{run_id}"))
+            .join("schema.db");
+        if template.try_exists().unwrap() {
+            std::fs::copy(template, &path).unwrap();
+        }
+    }
+    let url = format!("sqlite://{}?mode=rwc", path.display());
     (directory, url)
 }
 
@@ -1352,7 +1364,8 @@ impl Fixture {
                     .await
                     .unwrap();
                     assert_eq!(released, 1, "deferred archive must release its lease");
-                    tokio::task::yield_now().await;
+                    // Give the source writer a turn before another publish/claim cycle.
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -2607,7 +2620,7 @@ async fn fenced_source_upload_contract(database_url: String) {
             if state == "bound" {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
