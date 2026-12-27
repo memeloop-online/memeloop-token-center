@@ -1,11 +1,11 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
-use bytes::{Bytes, BytesMut};
-use futures_util::{Stream, StreamExt};
-use object_store::{ObjectStore, ObjectStoreExt};
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt, TryStreamExt, future::try_join_all};
+use object_store::{GetOptions, ObjectStoreExt, PutMode, PutOptions, UpdateVersion, path::Path};
 use uuid::Uuid;
 
-use super::{ArchiveStore, path::archive_path};
+use super::{ArchiveStore, durable_roots::RootBackend, path::archive_path};
 use crate::error::AppError;
 
 type TerminalReceipt = (String, Option<[u8; 32]>);
@@ -23,10 +23,23 @@ fn terminal_receipt_location(namespace: &str, receipt_id: Uuid) -> String {
 
 // The tag belongs to the in-memory recovery proof, never to the wire receipt
 // or the object key. Do not use the overlay GET: it hides same-key conflicts.
-struct ReceiptStore {
-    tag: String,
-    store: Arc<dyn ObjectStore>,
-    frozen: bool,
+struct ObservedReceipt {
+    label: String,
+    source: RootBackend,
+    sidecar: bool,
+    meta: object_store::ObjectMeta,
+    bytes: Bytes,
+}
+
+fn retirement_ack(label: &str, meta: &object_store::ObjectMeta) -> Result<Path, AppError> {
+    let version = receipt_version(meta)
+        .ok_or_else(|| AppError::storage("terminal_receipt_version_missing"))?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&version).update(label.as_bytes());
+    archive_path(&format!(
+        "terminal-receipt-retirements/v1/{}",
+        hash.finalize()
+    ))
 }
 
 pub(crate) fn valid_receipt_namespace(namespace: &str) -> bool {
@@ -42,24 +55,13 @@ impl ArchiveStore {
         self.bound_objects.is_some() || self.historical_objects.is_some()
     }
 
-    fn receipt_stores(&self) -> Vec<ReceiptStore> {
-        let mut stores = Vec::new();
-        for backend in self.bound_objects.iter().chain(&self.historical_objects) {
-            stores.push(ReceiptStore {
-                tag: format!("{}:", backend.identity),
-                store: super::cutover::primary(backend.store.clone()),
-                frozen: self
-                    .historical_objects
-                    .as_ref()
-                    .is_some_and(|old| old.identity == backend.identity),
-            });
-        }
-        stores.push(ReceiptStore {
-            tag: String::new(),
-            store: self.legacy_staging.as_ref().unwrap_or(&self.inner).clone(),
-            frozen: self.legacy_staging.is_some(),
-        });
-        stores
+    fn receipt_stores(&self) -> impl Iterator<Item = (String, RootBackend)> + '_ {
+        self.bound_objects
+            .iter()
+            .chain(&self.historical_objects)
+            .map(|backend| format!("{}:", backend.identity))
+            .chain([String::new()])
+            .zip(self.root_sources())
     }
 
     pub(crate) async fn put_terminal_receipt(
@@ -70,34 +72,86 @@ impl ArchiveStore {
     ) -> Result<String, AppError> {
         self.check_terminal_namespace(namespace)?;
         let key = terminal_receipt_location(namespace, id);
-        if let Some(identity) = self.cas_backend_identity()? {
-            if !valid_receipt_namespace(namespace) {
-                return Err(AppError::storage("terminal_receipt_key_invalid"));
+        if !valid_receipt_namespace(namespace) || bytes.is_empty() {
+            return Err(AppError::storage("terminal_receipt_key_invalid"));
+        }
+        self.root_writer()?
+            .put(&archive_path(&key)?, bytes.into())
+            .await?;
+        Ok(match self.cas_backend_identity()? {
+            Some(identity) => format!("{identity}:{key}"),
+            None => key,
+        })
+    }
+
+    async fn observe_receipts(&self, key: &str) -> Result<Vec<ObservedReceipt>, AppError> {
+        let path = archive_path(key)?;
+        let reads = self.receipt_stores().map(|(tag, source)| {
+            let path = &path;
+            async move {
+                let result = match source.store.get(path).await {
+                    Ok(result) if result.meta.size == 0 => return Ok(None),
+                    Ok(result) => result,
+                    Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                    Err(error) => return Err(AppError::from(error)),
+                };
+                let label = format!("{tag}{key}");
+                let meta = result.meta.clone();
+                // The filesystem implementation has no conditional PUT.
+                let sidecar = !source.writer
+                    || matches!(&result.payload, object_store::GetResultPayload::File(..));
+                // Reader-only instances may still consider bare keys writable
+                // while another instance already retires them in durable storage.
+                if (sidecar || (tag.is_empty() && self.split_terminal_receipts()))
+                    && self.has_retirement_ack(&label, &meta).await?
+                {
+                    return Ok(None);
+                }
+                let bytes = Self::bounded_result(result, TERMINAL_RECEIPT_READ_LIMIT).await?;
+                if bytes.len() as u64 != meta.size {
+                    return Err(AppError::storage("terminal_receipt_incomplete"));
+                }
+                Ok(Some(ObservedReceipt {
+                    label,
+                    source,
+                    meta,
+                    bytes,
+                    sidecar,
+                }))
             }
-            let store = super::cutover::primary(self.bound_backend(identity)?.store.clone());
-            store.put(&archive_path(&key)?, bytes.into()).await?;
-            Ok(format!("{identity}:{key}"))
-        } else {
-            self.put(&key, bytes).await?;
-            Ok(key)
+        });
+        Ok(try_join_all(reads).await?.into_iter().flatten().collect())
+    }
+
+    async fn has_retirement_ack(
+        &self,
+        label: &str,
+        meta: &object_store::ObjectMeta,
+    ) -> Result<bool, AppError> {
+        let path = retirement_ack(label, meta)?;
+        let head = GetOptions {
+            head: true,
+            ..Default::default()
+        };
+        match self.find_root(&path, head).await {
+            Ok(_) => Ok(true),
+            Err(AppError::NotFound) => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
-    // Only retire exact, previously verified versions. A failed check leaves
-    // every copy intact. Frozen sources are evidence, never deletion targets.
     pub(crate) async fn retire_terminal_receipts(
         &self,
         id: Uuid,
         copies: &[(String, blake3::Hash)],
     ) -> Result<(), AppError> {
-        let stores = self.receipt_stores();
-        let mut deletes = Vec::new();
+        let mut verified = Vec::new();
         let mut checked = BTreeSet::new();
         for (source, _) in copies {
             let key = source.rsplit(':').next().unwrap_or_default();
-            if !stores
-                .iter()
-                .any(|store| source.strip_prefix(store.tag.as_str()) == Some(key))
+            if !self
+                .receipt_stores()
+                .any(|(tag, _)| source.strip_prefix(tag.as_str()) == Some(key))
             {
                 return Err(AppError::storage("terminal_receipt_source_changed"));
             }
@@ -113,28 +167,57 @@ impl ArchiveStore {
                 })
                 .ok_or_else(|| AppError::storage("terminal_receipt_key_invalid"))?;
             self.check_terminal_namespace(ns)?;
-            let path = archive_path(key)?;
-            // A sibling that appeared since discovery must not be left as
-            // the sole authority after we delete the acknowledged copy.
-            for target in &stores {
-                let Some(bytes) = read_receipt(&target.store, &path).await? else {
-                    continue;
+            for mut observed in self.observe_receipts(key).await? {
+                let digest = blake3::hash(&observed.bytes);
+                // A newly discovered sibling needs byte-identical evidence for
+                // this key. A known source must still match its own proof.
+                let authorized = match copies.iter().find(|(name, _)| *name == observed.label) {
+                    Some((_, expected)) => *expected == digest,
+                    None => copies.iter().any(|(name, hash)| {
+                        name.rsplit(':').next() == Some(key) && *hash == digest
+                    }),
                 };
-                let label = format!("{}{key}", target.tag);
-                if !copies.contains(&(label, blake3::hash(&bytes))) {
+                if !authorized {
                     return Err(AppError::storage("terminal_receipt_source_changed"));
                 }
-                if !target.frozen {
-                    deletes.push((&target.store, path.clone()));
-                }
+                observed.bytes = Bytes::new();
+                verified.push(observed);
             }
         }
-        for (store, path) in deletes {
-            match store.delete(&path).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(error) => return Err(error.into()),
-            }
+        for observed in verified {
+            self.retire_observed(observed).await?;
         }
+        Ok(())
+    }
+
+    async fn retire_observed(&self, observed: ObservedReceipt) -> Result<(), AppError> {
+        let meta = observed.meta;
+        if observed.sidecar {
+            let ack = retirement_ack(&observed.label, &meta)?;
+            self.root_writer()?.put(&ack, Bytes::new().into()).await?;
+            return Ok(());
+        }
+        // DELETE has no version precondition. Reserve a zero-length object for
+        // retirement and never unlink it: a concurrent PUT may already own it.
+        if receipt_version(&meta).is_none() {
+            return Err(AppError::storage("terminal_receipt_version_missing"));
+        }
+        let mode = PutMode::Update(UpdateVersion {
+            e_tag: meta.e_tag,
+            version: meta.version,
+        });
+        observed
+            .source
+            .store
+            .put_opts(
+                &meta.location,
+                Bytes::new().into(),
+                PutOptions {
+                    mode,
+                    ..Default::default()
+                },
+            )
+            .await?;
         Ok(())
     }
 
@@ -155,28 +238,41 @@ impl ArchiveStore {
             BLOCK_RECEIPT_LISTS.try_with(|_| ()).is_err(),
             "unexpected receipt scan"
         );
+        let split = self.split_terminal_receipts();
         let streams = self
             .receipt_stores()
-            .into_iter()
-            .map(|source| source.store.list(Some(&prefix)))
-            .collect::<Vec<_>>();
-        let split = streams.len() > 1;
-        Ok(
-            futures_util::stream::select_all(streams).filter_map(move |entry| {
+            .map(|(tag, source)| {
                 let prefix = prefix.clone();
-                async move {
-                    match entry {
-                        Ok(entry) if entry.location.prefix_matches(&prefix) => {
+                let check_ack = !source.writer || (split && tag.is_empty());
+                source
+                    .store
+                    .list(Some(&prefix))
+                    .map_err(AppError::from)
+                    .try_filter_map(move |entry| {
+                        let eligible = entry.size != 0 && entry.location.prefix_matches(&prefix);
+                        let label = check_ack.then(|| format!("{tag}{}", entry.location));
+                        async move {
+                            if !eligible {
+                                return Ok(None);
+                            }
+                            let version = receipt_version(&entry);
+                            if let Some(label) = label
+                                && version.is_some()
+                                && self.has_retirement_ack(&label, &entry).await?
+                            {
+                                return Ok(None);
+                            }
                             // No single ETag can prove that a sibling is unchanged.
-                            let version = if split { None } else { receipt_version(&entry) };
-                            Some(Ok((entry.location.to_string(), version)))
+                            Ok(Some((
+                                entry.location.to_string(),
+                                if split { None } else { version },
+                            )))
                         }
-                        Ok(_) => None,
-                        Err(error) => Some(Err(error.into())),
-                    }
-                }
-            }),
-        )
+                    })
+                    .boxed()
+            })
+            .collect::<Vec<_>>();
+        Ok(futures_util::stream::select_all(streams))
     }
 
     /// Background discovery only. Never put a delimiter LIST on the DB page path.
@@ -198,13 +294,12 @@ impl ArchiveStore {
         if valid_receipt_namespace(current_namespace) {
             namespaces.insert(current_namespace.to_owned());
         }
-        for source in self.receipt_stores() {
-            for common in source
-                .store
-                .list_with_delimiter(Some(&root))
-                .await?
-                .common_prefixes
-            {
+        let lists = self.root_sources().map(|source| {
+            let root = &root;
+            async move { source.store.list_with_delimiter(Some(root)).await }
+        });
+        for list in try_join_all(lists).await? {
+            for common in list.common_prefixes {
                 let common = common.to_string();
                 let Some(namespace) = common.strip_prefix(&root_prefix) else {
                     continue;
@@ -226,7 +321,6 @@ impl ArchiveStore {
         receipt_id: Uuid,
     ) -> Result<Vec<(String, Bytes)>, AppError> {
         let mut sources = Vec::new();
-        let stores = self.receipt_stores();
         for namespace in std::iter::once(current).chain(
             namespaces
                 .iter()
@@ -238,12 +332,12 @@ impl ArchiveStore {
                 continue;
             }
             let location = terminal_receipt_location(namespace, receipt_id);
-            let path = archive_path(&location)?;
-            for source in &stores {
-                if let Some(bytes) = read_receipt(&source.store, &path).await? {
-                    sources.push((format!("{}{location}", source.tag), bytes));
-                }
-            }
+            sources.extend(
+                self.observe_receipts(&location)
+                    .await?
+                    .into_iter()
+                    .map(|receipt| (receipt.label, receipt.bytes)),
+            );
         }
         Ok(sources)
     }
@@ -276,36 +370,12 @@ impl ArchiveStore {
     }
 }
 
-async fn read_receipt(
-    store: &Arc<dyn ObjectStore>,
-    path: &object_store::path::Path,
-) -> Result<Option<Bytes>, AppError> {
-    let result = match store.get(path).await {
-        Ok(result) => result,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if result.meta.size > TERMINAL_RECEIPT_READ_LIMIT as u64 {
-        return Err(AppError::storage("terminal_receipt_exceeds_read_limit"));
-    }
-    let mut bytes = BytesMut::with_capacity(result.meta.size as usize);
-    let mut stream = result.into_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len().saturating_add(chunk.len()) > TERMINAL_RECEIPT_READ_LIMIT {
-            return Err(AppError::storage("terminal_receipt_exceeds_read_limit"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(Some(bytes.freeze()))
-}
-
 fn receipt_version(entry: &object_store::ObjectMeta) -> Option<[u8; 32]> {
     (entry.e_tag.as_ref().is_some_and(|value| !value.is_empty())
         || entry
             .version
             .as_ref()
-            .is_some_and(|value| !value.is_empty()))
+            .is_some_and(|value| !value.is_empty() && value != "null"))
     .then(|| {
         *blake3::hash(
             format!(
@@ -363,7 +433,6 @@ mod tests {
 
     #[tokio::test]
     async fn receipt_cutover_reads_both_physical_sources_and_keeps_frozen_evidence() {
-        use futures_util::TryStreamExt;
         let old = ArchiveStore::memory_for_test();
         let id = Uuid::now_v7();
         let key = terminal_receipt_location("current", id);
@@ -427,12 +496,86 @@ mod tests {
             .unwrap();
         split.retire_terminal_receipts(id, &copies).await.unwrap();
         split.retire_terminal_receipts(id, &copies).await.unwrap();
+        assert_eq!(old.get(&key).await.unwrap(), bytes);
+        assert!(
+            split
+                .terminal_receipt_at("current", id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            split
+                .terminal_receipts("current")
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let replacement = Bytes::from_static(b"replacement");
+        old.put_terminal_receipt("current", id, replacement.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            split.terminal_receipt_at("current", id).await.unwrap(),
+            Some((key, replacement))
+        );
+        assert!(split.retire_terminal_receipts(id, &copies).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn retirement_cannot_replace_a_concurrent_publication() {
+        let archive = ArchiveStore::memory_for_test();
+        let id = Uuid::now_v7();
+        let key = archive
+            .put_terminal_receipt("current", id, Bytes::from_static(b"original"))
+            .await
+            .unwrap();
+        let stale = archive.observe_receipts(&key).await.unwrap().pop().unwrap();
+        let new = Bytes::from_static(b"new financial evidence");
+        archive
+            .put_terminal_receipt("current", id, new.clone())
+            .await
+            .unwrap();
+        assert!(archive.retire_observed(stale).await.is_err());
+        assert_eq!(archive.get(&key).await.unwrap(), new);
+    }
+
+    #[tokio::test]
+    async fn identical_late_sibling_is_reverified_and_retired_by_source() {
+        let old = ArchiveStore::memory_for_test();
+        let split = super::super::cutover::split_memory(&old);
+        let id = Uuid::now_v7();
+        let bytes = Bytes::from_static(b"matching");
+        let active = split
+            .put_terminal_receipt("current", id, bytes.clone())
+            .await
+            .unwrap();
+        let copies = [(active, blake3::hash(&bytes))];
+        let legacy = old
+            .put_terminal_receipt("current", id, bytes.clone())
+            .await
+            .unwrap();
+        split.retire_terminal_receipts(id, &copies).await.unwrap();
+        assert_eq!(old.get(&legacy).await.unwrap(), bytes);
+        assert!(
+            split
+                .terminal_receipt_at("current", id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        split
+            .put_terminal_receipt("current", id, bytes.clone())
+            .await
+            .unwrap();
         assert_eq!(
             split
                 .terminal_receipt_sources("current", &[], id)
                 .await
                 .unwrap(),
-            vec![(key, bytes)]
+            vec![(copies[0].0.clone(), bytes)]
         );
     }
 
@@ -469,7 +612,17 @@ mod tests {
             .retire_terminal_receipts(id, &[(old.clone(), blake3::hash(&data))])
             .await
             .unwrap();
-        assert!(!reader.source_object_exists(&old).await.unwrap());
+        let legacy = writer.root_sources().last().unwrap();
+        assert!(!legacy.writer && !legacy.frozen);
+        assert_eq!(reader.get(&old).await.unwrap(), data);
+        assert_eq!(legacy.store.list(None).count().await, 1);
+        assert!(
+            writer
+                .terminal_receipt_at("old", id)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             reader
                 .terminal_receipt_sources("current", &names, id)

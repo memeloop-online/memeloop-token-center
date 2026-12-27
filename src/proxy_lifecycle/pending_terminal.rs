@@ -528,14 +528,6 @@ impl Drop for RecoveryEntry<'_> {
 
 type ReceiptCopies = Vec<(String, blake3::Hash)>;
 
-fn receipt_copies(sources: &[(String, bytes::Bytes)]) -> ReceiptCopies {
-    sources
-        .iter()
-        .filter(|(name, _)| !name.starts_with("local:"))
-        .map(|(name, bytes)| (name.clone(), blake3::hash(bytes)))
-        .collect()
-}
-
 struct Pending {
     copies: ReceiptCopies,
     snapshot: Arc<Snapshot>,
@@ -858,25 +850,28 @@ fn verified_recovery_snapshot(
     sources: Vec<bytes::Bytes>,
     candidate: &crate::db::PendingProxySettlementRecovery,
     pinned: bool,
+    copies: &mut ReceiptCopies,
 ) -> RecoveryReceipt {
     if sources.is_empty() {
         return RecoveryReceipt::Missing;
     }
     let mut selected: Option<Snapshot> = None;
     let mut selected_value = None;
-    for bytes in sources {
-        let Ok(mut snapshot) = serde_json::from_slice::<Snapshot>(&bytes) else {
+    for (index, bytes) in sources.into_iter().enumerate() {
+        let Some(mut snapshot) = serde_json::from_slice::<Snapshot>(&bytes)
+            .ok()
+            .filter(|snapshot| recovery_snapshot_matches(snapshot, candidate))
+        else {
             if pinned {
                 return RecoveryReceipt::Incompatible;
+            }
+            // Unpinned legacy recovery only owns the first (current) key.
+            // A historical match cannot authorize retiring a rejected current copy.
+            if index == 0 {
+                copies.clear();
             }
             continue;
         };
-        if !recovery_snapshot_matches(&snapshot, candidate) {
-            if pinned {
-                return RecoveryReceipt::Incompatible;
-            }
-            continue;
-        }
         // The database says this settlement is still pending. A receipt-local
         // ACK is historical bookkeeping and must never suppress the guarded
         // financial transaction.
@@ -2419,9 +2414,7 @@ impl Journal {
                         bytes.clone().into(),
                     )
                     .await?;
-                if archive.split_terminal_receipts() {
-                    copies.push((source, blake3::hash(&bytes)));
-                }
+                copies.push((source, blake3::hash(&bytes)));
                 self.acknowledge_publication(snapshot, revision, &copies);
                 // A compact local cache preserves existing process-restart
                 // recovery. Remote publication, not this cache, is the ACK.
@@ -2625,11 +2618,7 @@ impl Journal {
                 return Ok(None);
             }
         }
-        let copies = if archive.split_terminal_receipts() {
-            receipt_copies(&sources)
-        } else {
-            Vec::new()
-        };
+        let copies = self.retirement_proofs(archive, receipt_id, &sources);
         let digest = digest.or_else(|| {
             archive
                 .split_terminal_receipts()
@@ -2793,6 +2782,21 @@ impl Journal {
         completed && financial_applied
     }
 
+    fn retirement_proofs(
+        &self,
+        archive: &crate::archive::ArchiveStore,
+        id: Uuid,
+        sources: &[(String, bytes::Bytes)],
+    ) -> ReceiptCopies {
+        let current = self.receipt_location(id);
+        let split = archive.split_terminal_receipts();
+        sources
+            .iter()
+            .filter(|(name, _)| !name.starts_with("local:") && (split || *name == current))
+            .map(|(name, bytes)| (name.clone(), blake3::hash(bytes)))
+            .collect()
+    }
+
     async fn recovery_receipt_sources(
         &self,
         receipt_id: Uuid,
@@ -2803,6 +2807,7 @@ impl Journal {
             let remote = self
                 .verified_archive_sources(archive, receipt_id, &names, ReceiptPath::Database)
                 .await?;
+            let copies = self.retirement_proofs(archive, receipt_id, &remote);
             if archive.terminal_scope().is_some() || archive.split_terminal_receipts() {
                 if remote.is_empty() {
                     self.forget_missing_source(receipt_id, names.generation, ReceiptPath::Database);
@@ -2814,27 +2819,19 @@ impl Journal {
                         ReceiptPath::Database,
                     )?;
                 }
-                let copies = if archive.split_terminal_receipts() {
-                    receipt_copies(&remote)
-                } else {
-                    Vec::new()
-                };
                 return Ok((remote.into_iter().map(|(_, bytes)| bytes).collect(), copies));
             }
-            let current = remote
-                .first()
-                .is_some_and(|(path, _)| *path == self.receipt_location(receipt_id));
             sources.extend(remote.into_iter().map(|(_, bytes)| bytes));
             // The current remote key supersedes its own local cache. Without
             // it, compare local evidence with any historical copies instead.
-            if current {
+            if let Some((_, digest)) = copies.first() {
                 self.require_post_observation_discovery(
                     receipt_id,
-                    blake3::hash(&sources[0]),
+                    *digest,
                     &names,
                     ReceiptPath::Database,
                 )?;
-                return Ok((sources, Vec::new()));
+                return Ok((sources, copies));
             }
             Some(names)
         } else {
@@ -2917,19 +2914,19 @@ impl Journal {
             ..Default::default()
         };
         for candidate in page.candidates {
-            let (sources, copies) = match self.recovery_receipt_sources(candidate.receipt_id).await
-            {
-                Ok(sources) => sources,
-                Err(_) => {
-                    report.deferred += 1;
-                    continue;
-                }
-            };
+            let (sources, mut copies) =
+                match self.recovery_receipt_sources(candidate.receipt_id).await {
+                    Ok(sources) => sources,
+                    Err(_) => {
+                        report.deferred += 1;
+                        continue;
+                    }
+                };
             let pinned = self
                 .archive
                 .as_ref()
                 .is_some_and(|a| a.terminal_scope().is_some() || a.split_terminal_receipts());
-            match verified_recovery_snapshot(sources, &candidate, pinned) {
+            match verified_recovery_snapshot(sources, &candidate, pinned, &mut copies) {
                 RecoveryReceipt::Missing => {
                     report.missing_receipt += 1;
                     self.annotate_recovery_unknown(database, &candidate).await;
@@ -2961,6 +2958,28 @@ impl Journal {
             self.finish_receipt_pass(ReceiptPath::Database);
         }
         Ok(report)
+    }
+
+    async fn retire_acknowledged(&self, receipt_id: Uuid, copies: &ReceiptCopies) -> bool {
+        if let Some(archive) = &self.archive
+            && let Err(error) = archive.retire_terminal_receipts(receipt_id, copies).await
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if error.diagnostic_category() == "terminal_receipt_source_changed" {
+                // Release the stale owner, not the evidence. Re-enabling its
+                // publisher here could overwrite the conflicting receipt.
+                tracing::warn!(%receipt_id, "terminal receipt changed; retaining evidence for rediscovery");
+                pending.remove(&receipt_id);
+            } else if let Some(entry) = pending.get_mut(&receipt_id) {
+                // Retry with a fresh exact observation, without repeating finance.
+                entry.running = false;
+                entry.applied = true;
+                entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
+            }
+            return false;
+        }
+        let _ = tokio::fs::remove_file(self.directory.join(format!("{receipt_id}.json"))).await;
+        true
     }
 
     async fn attempt(
@@ -3239,40 +3258,10 @@ impl Journal {
                 None
             };
         let removed = retirement.is_some();
-        if let Some(copies) = retirement {
-            if let Some(archive) = &self.archive {
-                let location = self.receipt_location(receipt_id);
-                // Recovery may have found this exact receipt in an older
-                // database-URL namespace. Its absence from the current one is
-                // already retired and must not pin acknowledged work forever.
-                let removed_or_absent = if archive.split_terminal_receipts() {
-                    archive
-                        .retire_terminal_receipts(receipt_id, &copies)
-                        .await
-                        .is_ok()
-                } else {
-                    match archive.source_object_exists(&location).await {
-                        Ok(true) => archive.delete(&location).await.is_ok(),
-                        Ok(false) => true,
-                        Err(_) => false,
-                    }
-                };
-                if !removed_or_absent {
-                    // Keep the already acknowledged receipt for safe idempotent retry.
-                    if let Some(entry) = self
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get_mut(&receipt_id)
-                    {
-                        entry.running = false;
-                        entry.applied = true;
-                        entry.retry_after = tokio::time::Instant::now() + RETRY_INTERVAL;
-                    }
-                    return applied;
-                }
-            }
-            let _ = tokio::fs::remove_file(self.directory.join(format!("{receipt_id}.json"))).await;
+        if let Some(copies) = retirement
+            && !self.retire_acknowledged(receipt_id, &copies).await
+        {
+            return false;
         }
         let mut pending = self
             .pending
@@ -3525,6 +3514,43 @@ mod tests {
             false,
             "buffered_response_ready",
         )
+    }
+
+    #[tokio::test]
+    async fn changed_receipt_releases_stale_owner_without_republishing_or_removing_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::connect("sqlite::memory:").await.unwrap();
+        let archive = crate::archive::ArchiveStore::memory_for_test();
+        let journal = Journal::create(
+            directory.path().join("current"),
+            database,
+            Some(archive.clone()),
+            None,
+        );
+        let snapshot = retry_snapshot();
+        let id = journal.submit_with_preparation(snapshot.clone(), (), None, async { None });
+        let copies = journal.publish_receipt(&snapshot, None).await.unwrap();
+        journal
+            .pending
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .unwrap()
+            .retiring = true;
+        let local = journal.directory.join(format!("{id}.json"));
+        let original = tokio::fs::read(&local).await.unwrap();
+        let changed = bytes::Bytes::from_static(b"conflicting evidence");
+        archive
+            .put_terminal_receipt("current", id, changed.clone())
+            .await
+            .unwrap();
+        assert!(!journal.retire_acknowledged(id, &copies).await);
+        assert!(!journal.contains_receipt_for_test(id));
+        assert_eq!(
+            archive.get(&journal.receipt_location(id)).await.unwrap(),
+            changed
+        );
+        assert_eq!(tokio::fs::read(local).await.unwrap(), original);
     }
 
     #[tokio::test]
