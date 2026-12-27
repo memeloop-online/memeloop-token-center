@@ -1643,6 +1643,58 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
     );
 }
 
+enum ArchiveRefill {
+    Available,
+    One,
+}
+
+impl ArchiveRefill {
+    fn limit(self, available: i64) -> i64 {
+        match self {
+            Self::Available => available,
+            Self::One => available.min(1),
+        }
+    }
+}
+
+async fn next_archive_refill(
+    running: &mut JoinSet<Result<bool, AppError>>,
+    ticks: &mut tokio::time::Interval,
+    archive_ready: Option<&tokio::sync::Notify>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Option<ArchiveRefill> {
+    loop {
+        let result = if let Some(ready) = archive_ready {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown) => return None,
+                Some(result) = running.join_next(), if !running.is_empty() => result,
+                _ = ready.notified() => return Some(ArchiveRefill::Available),
+                _ = ticks.tick() => return Some(ArchiveRefill::Available),
+            }
+        } else {
+            // A stream of successes must not starve slots waiting for backoff.
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown) => return None,
+                _ = ticks.tick() => return Some(ArchiveRefill::Available),
+                Some(result) = running.join_next(), if !running.is_empty() => result,
+            }
+        };
+        if let Err(error) = &result {
+            tracing::error!(%error, "conversation archive task stopped");
+        }
+        if archive_ready.is_some() {
+            return Some(ArchiveRefill::Available);
+        }
+        // Only a committed body earns its own replacement. A skipped, deferred
+        // or failed sibling must not create extra claims before the next tick.
+        if matches!(result, Ok(Ok(true))) {
+            return Some(ArchiveRefill::One);
+        }
+    }
+}
+
 async fn run_conversation_archive_with_limits(
     state: &AppState,
     mut shutdown: watch::Receiver<bool>,
@@ -1653,53 +1705,47 @@ async fn run_conversation_archive_with_limits(
     let mut claim_turn = 0usize;
     let mut ticks = tokio::time::interval(WRITE_INTERVAL);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown) => {
-                running.abort_all();
-                while running.join_next().await.is_some() {}
-                return;
-            }
-            Some(result) = running.join_next(), if !running.is_empty() => {
-                if let Err(error) = result { tracing::error!(%error, "conversation archive task stopped"); }
-                // Dedicated consumers refill only on a clock tick. Broad Worker
-                // keeps its existing completion-driven throughput.
-                if dedicated { continue; }
-            }
-            _ = async { archive_ready.unwrap().notified().await }, if !dedicated => {}
-            _ = ticks.tick() => {}
-        }
+    while let Some(refill) =
+        next_archive_refill(&mut running, &mut ticks, archive_ready, &mut shutdown).await
+    {
         let available = conversation_projection_capacity(state, dedicated, running.len());
-        if available == 0 {
+        let limit = refill.limit(available);
+        if limit == 0 {
             continue;
         }
         let owner = Uuid::now_v7();
         match state
             .db
-            .claim_conversation_archive_tasks_from_turn(owner, available, claim_turn)
+            .claim_conversation_archive_tasks_from_turn(owner, limit, claim_turn)
             .await
         {
             Ok(tasks) => {
-                claim_turn = claim_turn.wrapping_add(available as usize);
+                claim_turn = claim_turn.wrapping_add(limit as usize);
                 for task in tasks {
                     let state = state.clone();
                     running.spawn(async move {
-                    let result = archive_session_body(&state, owner, task.request_id).await;
-                    match result {
-                        Ok(true) => state.metrics.observe_background_write(BackgroundWriteKind::Conversation, true),
-                        Ok(false) => {},
-                        Err(error) => {
-                            state.metrics.observe_background_write(BackgroundWriteKind::Conversation, false);
-                            tracing::error!(%error, request_id = %task.request_id, "conversation archive remains pending");
+                        let result = archive_session_body(&state, owner, task.request_id).await;
+                        match &result {
+                            Ok(true) => state
+                                .metrics
+                                .observe_background_write(BackgroundWriteKind::Conversation, true),
+                            Ok(false) => {}
+                            Err(error) => {
+                                state
+                                    .metrics
+                                    .observe_background_write(BackgroundWriteKind::Conversation, false);
+                                tracing::error!(%error, request_id = %task.request_id, "conversation archive remains pending");
+                            }
                         }
-                    }
-                });
+                        result
+                    });
                 }
             }
             Err(error) => tracing::error!(%error, "worker could not claim conversation archives"),
         }
     }
+    running.abort_all();
+    while running.join_next().await.is_some() {}
 }
 
 /// 读取原始请求/返回，正文写对象存储，CNPG 仅记录引用和归档元数据。
@@ -2251,6 +2297,85 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn dedicated_archive_replaces_only_the_committed_slot_without_waiting_for_a_tick() {
+        let (stop, mut shutdown) = watch::channel(false);
+        let mut running = JoinSet::new();
+        let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+        let first = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
+            .await
+            .unwrap();
+        assert_eq!(first.limit(2), 2);
+        let start = tokio::time::Instant::now();
+        // A slow sibling must not prevent more than one batch of fast bodies.
+        running.spawn(std::future::pending());
+        for _ in 0..3 {
+            running.spawn(async { Ok(true) });
+            let refill = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
+                .await
+                .unwrap();
+            assert_eq!(running.len(), 1);
+            assert_eq!(
+                refill.limit(2),
+                1,
+                "do not refill a sibling's backed-off slot"
+            );
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        // A due tick still restores all slots, and a reduced budget can
+        // suppress the replacement even when a successful result is waiting.
+        running.spawn(async { Ok(true) });
+        tokio::time::sleep(WRITE_INTERVAL).await;
+        let tick = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
+            .await
+            .unwrap();
+        assert_eq!(tick.limit(2), 2);
+        let refill = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
+            .await
+            .unwrap();
+        assert_eq!(refill.limit(0), 0);
+        running.spawn(async { Ok(true) });
+        stop.send(true).unwrap();
+        tokio::time::advance(WRITE_INTERVAL).await;
+        assert!(
+            next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
+                .await
+                .is_none()
+        );
+        assert_eq!(running.len(), 2, "shutdown wins over completion and tick");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dedicated_archive_waits_for_tick_after_no_progress_but_broad_worker_refills() {
+        let (_stop, mut shutdown) = watch::channel(false);
+        let mut running = JoinSet::new();
+        let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+        let start = ticks.tick().await;
+        running.spawn(async { Ok(false) });
+        running.spawn(async { Err(AppError::NotFound) });
+        running.spawn(std::future::pending()).abort();
+        let refill = next_archive_refill(&mut running, &mut ticks, None, &mut shutdown)
+            .await
+            .unwrap();
+        assert!(running.is_empty());
+        assert_eq!(start.elapsed(), WRITE_INTERVAL);
+        assert_eq!(refill.limit(3), 3);
+
+        let ready = tokio::sync::Notify::new();
+        let now = tokio::time::Instant::now();
+        running.spawn(async { Ok(false) });
+        let refill = next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown)
+            .await
+            .unwrap();
+        assert_eq!(refill.limit(3), 3);
+        ready.notify_one();
+        let notified = next_archive_refill(&mut running, &mut ticks, Some(&ready), &mut shutdown)
+            .await
+            .unwrap();
+        assert_eq!(notified.limit(3), 3);
+        assert_eq!(now.elapsed(), Duration::ZERO);
+    }
 
     #[tokio::test]
     async fn both_projectors_schedule_one_ordered_writer_without_the_identity_loop() {
