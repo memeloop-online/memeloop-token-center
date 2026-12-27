@@ -98,6 +98,7 @@ pub(in crate::db) async fn inspect(
         175 => SchemaTrack::Linear175,
         176 => SchemaTrack::Linear176,
         177 => SchemaTrack::Linear177,
+        178 => SchemaTrack::Linear178,
         _ => return Err(drift("unsupported runtime schema track")),
     };
     let track = if started_duty {

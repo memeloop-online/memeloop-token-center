@@ -729,6 +729,14 @@ jobs:
         id: rust-cache
         with:
           save-if: ${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}
+      - name: Save ARC sparse index before tests
+        if: steps.rust-cache.outputs.index-key != ''
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          path: ~/.cargo/registry/index
+          key: ${{ steps.rust-cache.outputs.index-key }}
       - name: Save locked ARC registry before tests
         if: steps.rust-cache.outputs.registry-key != ''
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -848,6 +856,11 @@ jobs:
           if [ "${{ matrix.name }}" = "cucumber" ]; then
             cargo test --locked --all-features --test archive_s3
             # cucumber's harness rejects nextest's --list probe.
+            # Isolate fixture syncs from runner disk traffic without moving Cargo's TMPDIR.
+            # Leave small container mounts for the runtime and other test processes.
+            if [[ -w /dev/shm ]] && df -Pk /dev/shm | awk -v min="${MTC_CUCUMBER_MIN_SHM_MIB:-256}" 'NR == 2 { ok = $4 >= min * 1024 } END { exit !ok }'; then
+              export MTC_CUCUMBER_SQLITE_DIR=/dev/shm
+            fi
             cargo test --locked --all-features --test cucumber
           else
             # Keep a single filter: nextest 0.9.87 drops skip-only exact names.

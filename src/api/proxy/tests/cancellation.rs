@@ -1,6 +1,7 @@
 use super::*;
 
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) async fn assert_original_response(
     fixture: &CodexRouteFixture,
@@ -78,7 +79,7 @@ pub(super) async fn assert_unknown_request_state(
 ) {
     let mut phase = "owner";
     tokio::time::timeout(
-        Duration::from_secs(3),
+        CANCELLATION_TIMEOUT,
         check_unknown_state(
             state,
             database_url,
@@ -244,14 +245,26 @@ pub(super) async fn assert_unknown_receipt(
     error_code: &str,
     active_owners: usize,
 ) -> Value {
-    let receipt = read_unknown_receipt(fixture, Some(request_id), active_owners).await;
+    let receipt = read_unknown_receipt(
+        fixture,
+        Some(request_id),
+        active_owners,
+        CANCELLATION_TIMEOUT,
+    )
+    .await;
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], error_code);
     receipt
 }
 
 pub(super) async fn single_unknown_receipt(fixture: &CodexRouteFixture) -> Value {
-    read_unknown_receipt(fixture, None, 0).await
+    read_unknown_receipt(fixture, None, 0, CANCELLATION_TIMEOUT).await
+}
+
+// Opt in only after consuming the entire response. A dropped body can also
+// belong to a single-request fixture and must keep the cancellation deadline.
+pub(super) async fn unknown_receipt_after_eof(fixture: &CodexRouteFixture) -> Value {
+    read_unknown_receipt(fixture, None, 0, TERMINAL_OBSERVATION_TIMEOUT).await
 }
 
 pub(super) async fn assert_single_unknown_receipt(
@@ -269,9 +282,10 @@ async fn read_unknown_receipt(
     fixture: &CodexRouteFixture,
     request_id: Option<Uuid>,
     active_owners: usize,
+    timeout: Duration,
 ) -> Value {
     let mut phase = "owner";
-    let (receipt, detail) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (receipt, detail) = tokio::time::timeout(timeout, async {
         let request_id = check_unknown_state(
             &fixture.state,
             &fixture.database_url,
