@@ -109,8 +109,15 @@ fn invalid() -> AppError {
     AppError::storage("carrier_ownership_invalid")
 }
 
-async fn read_metadata(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<Bytes, AppError> {
-    let result = store.get(path).await?;
+async fn read_metadata(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+) -> Result<Option<Bytes>, AppError> {
+    let result = match store.get(path).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     if result.meta.size > MAX_METADATA_BYTES as u64 {
         return Err(invalid());
     }
@@ -123,7 +130,14 @@ async fn read_metadata(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<Byte
         }
         output.extend_from_slice(&chunk);
     }
-    Ok(output.freeze())
+    Ok(Some(output.freeze()))
+}
+
+async fn remove_marker(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<(), AppError> {
+    match store.delete(path).await {
+        Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn immutable_metadata(
@@ -148,7 +162,7 @@ async fn immutable_metadata(
     if read_metadata(store, path)
         .await
         .map_err(|error| error.storage_phase("owner_receipt_get"))?
-        != bytes
+        != Some(bytes)
     {
         return Err(invalid());
     }
@@ -175,7 +189,11 @@ impl ArchiveStore {
         owner: &CarrierObjectOwner,
     ) -> Result<(), AppError> {
         let key = owner.key()?;
-        let (store, _) = self.resolve(&key.canonical_prefix())?;
+        let store = if owner.backend_identity.is_none() {
+            &self.inner
+        } else {
+            self.resolve(&key.canonical_prefix())?.0
+        };
         immutable_metadata(
             store,
             &owner.path(RELEASES)?,
@@ -187,14 +205,14 @@ impl ArchiveStore {
 
     async fn finish_carrier_release(
         &self,
-        store: &Arc<dyn ObjectStore>,
+        release_store: &Arc<dyn ObjectStore>,
         owner: &CarrierObjectOwner,
     ) -> Result<(), AppError> {
         let key = owner.key()?;
         let deletion = self
             .delete_archive_staging_object(key, &owner.object_locator)
             .await;
-        let (_, object_path) = self.resolve(&owner.object_locator)?;
+        let (store, object_path) = self.resolve_staging_cleanup(&owner.object_locator)?;
         match store.head(&object_path).await {
             Err(object_store::Error::NotFound { .. }) => {}
             Ok(_) => {
@@ -206,22 +224,14 @@ impl ArchiveStore {
         }
         // A missing owner is valid after an interrupted previous cleanup. The
         // release itself contains the complete immutable identity for recovery.
-        match read_metadata(store, &owner.path(OWNERS)?).await {
-            Ok(bytes)
-                if bytes.as_ref()
-                    != serde_json::to_vec(owner).map_err(|_| invalid())?.as_slice() =>
-            {
+        let owner_path = owner.path(OWNERS)?;
+        if let Some(bytes) = read_metadata(store, &owner_path).await? {
+            if bytes.as_ref() != serde_json::to_vec(owner).map_err(|_| invalid())?.as_slice() {
                 return Err(invalid());
             }
-            Ok(_) => store.delete(&owner.path(OWNERS)?).await.map(|_| ())?,
-            Err(AppError::Storage { .. }) => match store.head(&owner.path(OWNERS)?).await {
-                Err(object_store::Error::NotFound { .. }) => {}
-                _ => return Err(AppError::storage("carrier_owner_cleanup_deferred")),
-            },
-            Err(error) => return Err(error),
+            remove_marker(store, &owner_path).await?;
         }
-        store.delete(&owner.path(RELEASES)?).await?;
-        Ok(())
+        remove_marker(release_store, &owner.path(RELEASES)?).await
     }
 
     /// The existing reaper resumes released objects without depending on RAM
@@ -231,8 +241,17 @@ impl ArchiveStore {
         database: Option<&crate::db::Database>,
     ) -> Result<u64, AppError> {
         let prefix = archive_path(RELEASES)?;
-        let mut stores = vec![(self.inner.clone(), None)];
-        if let Some(backend) = &self.bound_objects {
+        let mut stores = vec![(
+            self.legacy_staging
+                .clone()
+                .unwrap_or_else(|| self.inner.clone()),
+            None,
+        )];
+        if self.legacy_staging.is_some() {
+            let durable = self.bound_objects.as_ref().ok_or_else(invalid)?;
+            stores.push((super::cutover::primary(durable.store.clone()), None));
+        }
+        for backend in self.bound_objects.iter().chain(self.staging_writer()) {
             stores.push((backend.store.clone(), Some(backend.identity.clone())));
         }
         let mut cleaned = 0;
@@ -241,7 +260,10 @@ impl ArchiveStore {
             while let Some(item) = listed.next().await {
                 let release = async {
                     let meta = item?;
-                    let bytes = read_metadata(&store, &meta.location).await?;
+                    // The original releaser may finish between LIST and GET.
+                    let Some(bytes) = read_metadata(&store, &meta.location).await? else {
+                        return Ok(false);
+                    };
                     let owner: CarrierObjectOwner =
                         serde_json::from_slice(&bytes).map_err(|_| invalid())?;
                     let key = owner.key()?;
@@ -275,6 +297,23 @@ impl ArchiveStore {
 mod tests {
     use super::*;
     use crate::archive_staging::{ArchiveStagingOwner, ArchiveStagingPurpose};
+
+    #[tokio::test]
+    async fn cleanup_tolerates_a_marker_removed_after_listing() {
+        let archive = super::super::tests::memory_store();
+        let path = archive_path(&format!("{RELEASES}/listed")).unwrap();
+        let bytes = Bytes::from_static(b"marker");
+        immutable_metadata(&archive.inner, &path, bytes.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            read_metadata(&archive.inner, &path).await.unwrap(),
+            Some(bytes)
+        );
+        remove_marker(&archive.inner, &path).await.unwrap();
+        assert_eq!(read_metadata(&archive.inner, &path).await.unwrap(), None);
+        remove_marker(&archive.inner, &path).await.unwrap();
+    }
 
     #[tokio::test]
     async fn active_owner_is_retained_and_durable_release_resumes_exact_cleanup() {

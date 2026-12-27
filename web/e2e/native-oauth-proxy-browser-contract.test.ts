@@ -9,11 +9,12 @@ import { chromium, type Page } from 'playwright';
 import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
 import { quotaBatchFixtureResponse } from './support/quota-batch.js';
 
-test('native OAuth creates with the chosen proxy, preserves direct choice, and reauthorizes with stored transport', { timeout: 60_000 }, async () => {
+test('native OAuth creates with the chosen proxy, preserves direct choice, and reauthorizes with stored transport', { timeout: 60_000 }, async (context) => {
   const root = fileURLToPath(new URL('..', import.meta.url));
   const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
   await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
   const fixtureUrl = `http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?full-page`;
+  const loginUrl = new URL('/provider-login#provider-login', fixtureUrl).href;
   const browser = await chromium.launch({ headless: true });
   type Profile = { id: string; display_name: string; flow_kind: string; endpoint: string; source: 'builtin' | 'plugin'; config_schema?: Record<string, unknown> };
   const profiles: Profile[] = [
@@ -36,7 +37,7 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
       if (request.method() !== 'GET') {
         assert.equal(request.method(), 'POST'); assert.equal(path, `/internal/v1/oauth/${profile.endpoint}/start`);
         posts.push({ path, body: request.postDataJSON() });
-        return route.fulfill({ json: { session_token: 'mock-session', login_url: `${fixtureUrl}#provider-login`, verification_url: `${fixtureUrl}#provider-login`, user_code: 'MOCK-CODE' } });
+        return route.fulfill({ json: { session_token: 'mock-session', login_url: loginUrl, verification_url: loginUrl, user_code: 'MOCK-CODE' } });
       }
       if (path === '/internal/v1/provider-types') return route.fulfill({ json: profiles.map(value => ({ ...value, protocols: ['openai'], modalities: ['text'], config_schema: value.config_schema ?? { type: 'object', properties: { base_url: { type: 'string' } } }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { api_version: 'oauth-adapter-v1', flow_kind: value.flow_kind, login_url: 'https://login.example.invalid', poll_url: 'https://poll.example.invalid', refresh_url: 'https://refresh.example.invalid' } })) });
       if (path === '/internal/v1/upstreams') return route.fulfill({ json: reauthorize ? [account] : [] });
@@ -67,6 +68,7 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
   }
   try {
     for (const profile of profiles) {
+      context.diagnostic(`Proxy login: ${profile.id}`);
       const { page, posts } = await open(profile);
       const start = page.getByRole('button', { name: '开始登录', exact: true });
       if (profile.source === 'plugin') await page.getByLabel(/Cloud workspace/).fill('workspace-a');
@@ -90,18 +92,24 @@ test('native OAuth creates with the chosen proxy, preserves direct choice, and r
       const openLogin = page.getByRole('link', { name: '打开授权页', exact: true });
       assert.equal(await copyLogin.count(), 1, 'each flow exposes a login URL for a browser with the selected egress');
       assert.equal(await openLogin.getAttribute('target'), '_blank');
-      assert.equal(await openLogin.getAttribute('href'), `${fixtureUrl}#provider-login`);
+      assert.equal(await openLogin.getAttribute('href'), loginUrl);
       await copyLogin.click();
-      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), `${fixtureUrl}#provider-login`);
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()), loginUrl);
+      // The provider popup is a separate document, not another copy of the operator app.
+      await page.context().route(url => url.pathname === '/provider-login', route => route.fulfill({
+        contentType: 'text/html', body: '<title>Provider sign-in</title>',
+      }));
       const popupPromise = page.context().waitForEvent('page');
       await openLogin.click();
       const popup = await popupPromise;
-      await popup.waitForURL(/#provider-login$/);
+      await popup.waitForURL(loginUrl);
+      assert.equal(await popup.title(), 'Provider sign-in');
       await popup.close();
       assert.equal(await page.locator('input').evaluateAll(inputs => inputs.some(input => input instanceof HTMLInputElement && input.value.includes('10.0.0.8'))), false, 'successful start clears the proxy draft');
       await page.close();
     }
     for (const profile of profiles) {
+      context.diagnostic(`Direct login and reauthorization: ${profile.id}`);
       const { page, posts } = await open(profile);
       const proxy = await proxyCheckbox(page);
       assert.equal(await proxy.isChecked(), false);

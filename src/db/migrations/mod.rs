@@ -2232,12 +2232,17 @@ impl Database {
                 .await?;
             for index in [
                 post_commit_indexes::TERMINAL_ORDER,
+                post_commit_indexes::TERMINAL_FACT_ORDER,
+                post_commit_indexes::TERMINAL_SESSION,
                 post_commit_indexes::EDGE_SOURCE,
                 post_commit_indexes::UNKNOWN_RECOVERY,
+                post_commit_indexes::ELIGIBLE_CLEANUP,
                 post_commit_indexes::SESSION_DUE,
                 post_commit_indexes::SESSION_RECENT,
                 post_commit_indexes::SESSION_RETRY,
                 post_commit_indexes::SESSION_REBUILD,
+                post_commit_indexes::SEMANTIC_RETIREMENT,
+                post_commit_indexes::STAGING_WRITER,
             ] {
                 index.ensure(&mut connection).await?;
             }

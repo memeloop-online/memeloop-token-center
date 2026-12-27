@@ -251,8 +251,7 @@ pub(crate) struct Snapshot {
     routing_session_id: Option<String>,
     routing_terminal_observed_at: Option<i64>,
     conversation: Option<OwnedConversation>,
-    keep_selected: bool,
-    last_dispatched: Option<(Uuid, Uuid)>,
+    attribution: ProxyRequestUpstreamAttribution,
     pub(crate) response_id: Option<String>,
     pub(crate) queued_billable: bool,
     claim: Option<crate::db::PendingProxySettlementClaim>,
@@ -278,10 +277,6 @@ impl Snapshot {
         queued_billable: bool,
         stage: &'static str,
     ) -> Self {
-        let (keep_selected, last_dispatched) = match attribution {
-            ProxyRequestUpstreamAttribution::KeepSelected => (true, None),
-            ProxyRequestUpstreamAttribution::LastDispatched(pair) => (false, pair),
-        };
         let operational_terminal = crate::db::PendingProxyOperationalTerminal {
             status_code: input.status_code,
             error_code: input.error_code.map(str::to_owned),
@@ -315,8 +310,7 @@ impl Snapshot {
             routing_session_id: input.routing_session_id.map(str::to_owned),
             routing_terminal_observed_at: input.routing_terminal_observed_at,
             conversation: input.conversation.map(OwnedConversation::capture),
-            keep_selected,
-            last_dispatched,
+            attribution,
             response_id,
             queued_billable,
             claim: None,
@@ -326,14 +320,6 @@ impl Snapshot {
             separate_conversation: true,
             conversation_state: ConversationState::NotRequested,
             reconciliation_required: false,
-        }
-    }
-
-    fn attribution(&self) -> ProxyRequestUpstreamAttribution {
-        if self.keep_selected {
-            ProxyRequestUpstreamAttribution::KeepSelected
-        } else {
-            ProxyRequestUpstreamAttribution::LastDispatched(self.last_dispatched)
         }
     }
 
@@ -376,14 +362,9 @@ impl Snapshot {
     }
 
     fn operational_digest(&self) -> Result<String, crate::error::AppError> {
-        let attribution = if self.keep_selected {
-            serde_json::json!({"kind": "keep_selected"})
-        } else {
-            serde_json::json!({"kind": "last_dispatched", "ids": self.last_dispatched})
-        };
         let bytes = serde_json::to_vec(&serde_json::json!({
             "version": 1, "claim": self.claim, "receipt_id": self.receipt_id,
-            "terminal": self.operational_terminal, "attribution": attribution,
+            "terminal": self.operational_terminal, "attribution": self.attribution,
         }))
         .map_err(|_| crate::error::AppError::internal("pending_terminal_operational_digest_1"))?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
@@ -942,15 +923,10 @@ impl Journal {
         };
         let request_id = snapshot.request_id;
         let receipt_id = snapshot.receipt_id;
-        snapshot.claim = self
-            .claims
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&request_id)
-            .map(|entry| {
-                snapshot.transport_not_delivered = entry.transport_not_delivered;
-                entry.claim
-            });
+        snapshot.claim = self.take_claim(request_id).map(|(claim, not_delivered)| {
+            snapshot.transport_not_delivered = not_delivered;
+            claim
+        });
         let mut pending = self
             .pending
             .lock()
@@ -1051,7 +1027,7 @@ impl Journal {
             crate::error::AppError::Conflict("operational observation unavailable".into())
         })?;
         let expected_digest = snapshot.operational_digest()?;
-        let attribution = snapshot.attribution();
+        let attribution = snapshot.attribution.clone();
         let ack = if snapshot.client_disconnected() {
             database
                 .observe_disconnect_write(claim, receipt_id, terminal, attribution, || {
@@ -1079,7 +1055,11 @@ impl Journal {
         Ok(())
     }
 
-    pub(crate) fn register_claim(&self, claim: crate::db::PendingProxySettlementClaim) {
+    pub(crate) fn register_claim(
+        &self,
+        claim: crate::db::PendingProxySettlementClaim,
+        body_backup: bool,
+    ) {
         self.claims
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1087,7 +1067,7 @@ impl Journal {
                 claim.request_id,
                 ClaimState {
                     claim,
-                    body_backup: crate::request_body_backup_allowed(),
+                    body_backup,
                     transport_not_delivered: false,
                     unknown: false,
                     running: false,
@@ -1100,6 +1080,17 @@ impl Journal {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .contains_key(&request_id)
+    }
+
+    pub(crate) fn take_claim(
+        &self,
+        request_id: Uuid,
+    ) -> Option<(crate::db::PendingProxySettlementClaim, bool)> {
+        self.claims
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&request_id)
+            .map(|entry| (entry.claim, entry.transport_not_delivered))
     }
 
     pub(crate) fn record_transport_non_delivery(
@@ -1117,58 +1108,12 @@ impl Journal {
         }
     }
 
-    pub(crate) async fn recover_cancelled_first_claim(
-        self: &Arc<Self>,
-        database: &Database,
-        owner: &crate::db::ProxyRequestOwner,
-        fence: Uuid,
-        reservation: &UsageReservation,
-        duration_ms: i64,
-    ) -> Result<bool, crate::error::AppError> {
-        let Some(claim) = database.cancelled_first_claim(owner, fence).await? else {
-            return Ok(false);
-        };
-        if claim.account_id != reservation.account_id
-            || claim.key_id != reservation.key_id
-            || claim.reservation_id != reservation.id
-        {
-            return Ok(false);
-        }
-        self.register_claim(claim);
-        self.record_transport_non_delivery(owner.request_id, true);
-        self.submit_cancelled(
-            owner.request_id,
-            reservation,
-            duration_ms,
-            "upstream_response_headers",
-        );
-        Ok(true)
-    }
-
-    pub(crate) fn submit_cancelled(
-        self: &Arc<Self>,
-        request_id: Uuid,
-        reservation: &UsageReservation,
-        duration_ms: i64,
-        stage: &'static str,
-    ) {
-        self.submit_unobserved(
-            request_id,
-            reservation,
-            duration_ms,
-            (499, "client_cancelled"),
-            Some(crate::model::RequestTerminalCause::ClientDisconnected),
-            stage,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_unobserved(
         self: &Arc<Self>,
         request_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
-        terminal: (i64, &'static str),
+        terminal: (i64, &str, ProxyRequestUpstreamAttribution),
         cause: Option<crate::model::RequestTerminalCause>,
         stage: &'static str,
     ) {
@@ -1207,7 +1152,7 @@ impl Journal {
                 routing_terminal_observed_at: None,
                 conversation: None,
             },
-            ProxyRequestUpstreamAttribution::KeepSelected,
+            terminal.2,
             None,
             false,
             stage,
@@ -2197,7 +2142,7 @@ impl Journal {
         let mut financial_ack = snapshot.financial_ack.clone();
         let mut reconcile = false;
         if !applied {
-            let attribution = snapshot.attribution();
+            let attribution = snapshot.attribution.clone();
             let result = match snapshot.terminal() {
                 Ok(input) => {
                     if let Some(claim) = snapshot.claim.as_ref() {

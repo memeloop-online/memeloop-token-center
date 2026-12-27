@@ -2,6 +2,14 @@
 //! from object upload. Reviewed pointer repair is separate from retirement.
 use super::*;
 
+// Same expression tree as the PostgreSQL retirement index; SQLite also
+// treats a missing retry clock exactly like the original COALESCE(..., 0).
+pub(super) const SEMANTIC_RETIREMENT_PAGE: &str =
+    "SELECT request_id, tenant_id, semantic_snapshot_json FROM conversation_projection_outbox
+     WHERE projected_at IS NOT NULL AND lease_owner='semantic-raw-retire-v1'
+     ORDER BY CASE WHEN lease_expires_at IS NULL THEN CAST('0' AS BIGINT) ELSE lease_expires_at END,
+              observed_at, request_id LIMIT 4";
+
 #[cfg(test)]
 tokio::task_local! {
     static COVERAGE_FAULT: std::cell::Cell<Option<&'static str>>;
@@ -1199,8 +1207,9 @@ impl Database {
     /// reference-free marker; failures and commit-unknown retain retry duty.
     pub(crate) async fn recover_semantic_raw_retirement(&self) -> Result<(), AppError> {
         let archive = self.body_archive()?;
-        let rows = sqlx::query("SELECT request_id,tenant_id,semantic_snapshot_json FROM conversation_projection_outbox WHERE projected_at IS NOT NULL AND lease_owner='semantic-raw-retire-v1' ORDER BY COALESCE(lease_expires_at,0),observed_at,request_id LIMIT 4")
-            .fetch_all(&self.pool).await?;
+        let rows = sqlx::query(SEMANTIC_RETIREMENT_PAGE)
+            .fetch_all(&self.pool)
+            .await?;
         for row in rows {
             let request: String = row.try_get("request_id")?;
             let tenant: String = row.try_get("tenant_id")?;

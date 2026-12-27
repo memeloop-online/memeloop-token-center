@@ -1,6 +1,57 @@
 use super::*;
 use tracing::instrument::WithSubscriber;
 
+/// The v1 component ABI requires both exports. Request tests exercise only the plan.
+pub(crate) fn routing_component(directive: &serde_json::Value) -> Vec<u8> {
+    use wit_component::{ComponentEncoder, StringEncoding, embed_component_metadata};
+    use wit_parser::Resolve;
+
+    let plan = serde_json::json!({"candidates":[directive]}).to_string();
+    let observe = directive.to_string();
+    let escape = |text: &str| {
+        text.bytes()
+            .map(|byte| format!("\\{byte:02x}"))
+            .collect::<String>()
+    };
+    let body = |offset, length| {
+        format!(
+            "i32.const 32 i32.const 0 i32.store i32.const 36 i32.const {offset} i32.store i32.const 40 i32.const {length} i32.store i32.const 32"
+        )
+    };
+    let source = format!(
+        r#"(module
+      (memory (export "memory") 2)
+      (global $heap (mut i32) (i32.const 8192))
+      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
+        (local $result i32) global.get $heap local.set $result
+        global.get $heap local.get 3 i32.add global.set $heap local.get $result)
+      (data (i32.const 1024) "{}")
+      (data (i32.const 4096) "{}")
+      (func (export "memeloop:token-center/group-routing-v1@0.2.0#plan")
+        (param i32 i32) (result i32) {})
+      (func (export "memeloop:token-center/group-routing-v1@0.2.0#observe")
+        (param i32 i32) (result i32) {})
+    )"#,
+        escape(&plan),
+        escape(&observe),
+        body(1024, plan.len()),
+        body(4096, observe.len())
+    );
+    let mut module = wat::parse_str(source).unwrap();
+    let mut resolve = Resolve::default();
+    let (package, _) = resolve.push_path("wit/token-center.wit").unwrap();
+    let world = resolve
+        .select_world(&[package], Some("group-routing-plugin"))
+        .unwrap();
+    embed_component_metadata(&mut module, &resolve, world, StringEncoding::UTF8).unwrap();
+    ComponentEncoder::default()
+        .module(&module)
+        .unwrap()
+        .validate(true)
+        .encode()
+        .unwrap()
+}
+
 #[derive(Clone, Default)]
 struct SnapshotLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -279,49 +330,41 @@ fn seeded_sticky_order_is_repeatable_and_nonsticky_order_is_preserved() {
             let mut directive =
                 policy(tenant, Uuid::from_u128(id), Uuid::from_u128(id + 100)).directive;
             directive.stickiness = id % 2 == 0;
-            directive
+            crate::plugin::routing::GroupRoutingExecutionDirective {
+                directive,
+                transient_policy: None,
+            }
         })
         .collect();
     let native_tail: Vec<_> = directives
         .iter()
-        .filter(|d| !d.stickiness)
+        .filter(|d| !d.directive.stickiness)
         .cloned()
         .collect();
     let seed = Uuid::from_u128(123);
     let mut repeat = directives.clone();
-    sort_plan_candidates(seed, &mut directives);
-    sort_plan_candidates(seed, &mut repeat);
+    sort_execution_candidates(seed, &mut directives);
+    sort_execution_candidates(seed, &mut repeat);
     assert_eq!(directives, repeat);
-    assert!(directives[..8].iter().all(|d| d.stickiness));
+    assert!(directives[..8].iter().all(|d| d.directive.stickiness));
     assert_eq!(directives[8..], native_tail);
     // Sticky ordering depends on identity + request seed, not guest ordering.
     repeat[..8].reverse();
-    sort_plan_candidates(seed, &mut repeat);
+    sort_execution_candidates(seed, &mut repeat);
     assert_eq!(directives, repeat);
     assert!((124..140).all(|seed| {
         let mut other = directives.clone();
-        sort_plan_candidates(Uuid::from_u128(seed), &mut other);
+        sort_execution_candidates(Uuid::from_u128(seed), &mut other);
         other[8..] == native_tail
     }));
     assert!(
         (124..140).any(|seed| {
             let mut other = directives.clone();
-            sort_plan_candidates(Uuid::from_u128(seed), &mut other);
+            sort_execution_candidates(Uuid::from_u128(seed), &mut other);
             other[..8] != directives[..8]
         }),
         "different session seeds must not all select one fixed sticky ranking"
     );
-}
-
-fn snapshot() -> RequestGroupRouting {
-    let started = tokio::time::Instant::now();
-    RequestGroupRouting {
-        tenant_id: Uuid::now_v7(),
-        seed: 7,
-        started,
-        deadline: started + Duration::from_secs(30),
-        policies: BTreeMap::new(),
-    }
 }
 
 fn policy(tenant: Uuid, route: Uuid, account: Uuid) -> CandidatePolicy {
@@ -348,10 +391,6 @@ fn policy(tenant: Uuid, route: Uuid, account: Uuid) -> CandidatePolicy {
             recheck_ms: 100,
             stickiness: false,
         },
-        transient_policy: None,
-        transient_signal_enabled: false,
-        transient_signal: None,
-        transient_health_scope: None,
     }
 }
 
@@ -450,154 +489,4 @@ fn v2_health_scope_is_stable_and_isolates_route_group_plugin_revision_and_config
     ] {
         assert_ne!(scope.id, changed.id);
     }
-}
-
-#[test]
-fn durable_v1_never_serializes_runtime_scope_or_captures_v2_health_policy() {
-    let mut v2 = policy(Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
-    v2.transient_signal_enabled = true;
-    v2.transient_health_scope = Some(TransientHealthScope {
-        id: "a".repeat(64),
-        window_ms: 1_000,
-    });
-    assert!(!v2.durable_v1_compatible());
-    let encoded = serde_json::to_value(&v2).unwrap();
-    assert!(encoded.get("transient_health_scope").is_none());
-    assert!(encoded.get("transient_health_window_ms").is_none());
-    assert!(policy(Uuid::nil(), Uuid::nil(), Uuid::nil()).durable_v1_compatible());
-}
-
-#[tokio::test]
-async fn native_fallback_has_no_implicit_controls_and_policy_identity_is_exact() {
-    let mut snapshot = snapshot();
-    let route = Uuid::now_v7();
-    let account = Uuid::now_v7();
-    assert!(snapshot.policy(route, account, 3).is_none());
-    snapshot.policies.insert(
-        (route, account, 3),
-        policy(snapshot.tenant_id, route, account),
-    );
-    let selected = snapshot.policy(route, account, 3).unwrap();
-    assert_eq!(selected.transient_probe_controls(), Some((false, 42)));
-    assert_eq!(snapshot.transient_health_scope(route, account, 3), None);
-    assert!(snapshot.policy(route, account, 4).is_none());
-
-    let mut hard = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    hard.candidate.health = GroupRoutingHealth::HardQuota;
-    hard.transient_policy = Some(GroupRoutingTransientPolicy {
-        mode: crate::plugin::routing::GroupRoutingTransientPolicyMode::Active,
-        min_samples: 1,
-        open_micros: 1,
-        recover_micros: 0,
-        min_probe_successes: 1,
-    });
-    assert!(
-        hard.active_transient_policy().is_none(),
-        "hard quota recovery remains core-owned"
-    );
-    let mut expired = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    expired.transient_policy = hard.transient_policy;
-    expired.transient_signal_enabled = true;
-    expired.transient_health_scope = Some(TransientHealthScope {
-        id: "a".repeat(64),
-        window_ms: crate::plugin::routing::DEFAULT_TRANSIENT_HEALTH_WINDOW_MS,
-    });
-    expired.transient_signal = Some(GroupRoutingTransientSignal {
-        sample_count: 1,
-        ewma_micros: 1,
-        last_observed_at: 1,
-        recovery_successes: 0,
-        revision: 1,
-    });
-    assert!(
-        expired.active_transient_policy().is_none(),
-        "expired history cannot keep an active breaker half-open"
-    );
-    assert!(snapshot.policy(Uuid::now_v7(), account, 3).is_none());
-    assert!(snapshot.policy(route, Uuid::now_v7(), 3).is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn strategy_wait_never_replenishes_elapsed_time_or_extends_core_deadline() {
-    let snapshot = snapshot();
-    let mut policy = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    let expected = snapshot.started + Duration::from_millis(500);
-    assert_eq!(
-        policy.recovery_timing(&snapshot, snapshot.deadline, Duration::from_secs(2)),
-        (expected, Duration::from_millis(100))
-    );
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(
-        policy.recovery_timing(&snapshot, snapshot.deadline, Duration::from_secs(2)),
-        (expected, Duration::from_millis(100))
-    );
-    assert!(
-        policy
-            .recovery_timing(&snapshot, snapshot.deadline, Duration::from_secs(2))
-            .0
-            < tokio::time::Instant::now()
-    );
-    let core = snapshot.started + Duration::from_millis(250);
-    assert_eq!(
-        policy
-            .recovery_timing(&snapshot, core, Duration::from_secs(2))
-            .0,
-        core
-    );
-    policy.directive.recovery_wait_ms = 0;
-    assert_eq!(
-        policy
-            .recovery_timing(&snapshot, core, Duration::from_secs(2))
-            .0,
-        snapshot.started
-    );
-}
-
-#[tokio::test]
-async fn recheck_is_bounded_independently_of_guest_values() {
-    let snapshot = snapshot();
-    let mut policy = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    let core = snapshot.started + Duration::from_millis(250);
-    // Guest recheck values are preserved; none may replenish the core deadline.
-    for recheck_ms in [0, 1, u64::MAX] {
-        policy.directive.recheck_ms = recheck_ms;
-        assert_eq!(
-            policy.recovery_timing(&snapshot, core, Duration::from_secs(2)),
-            (core, Duration::from_millis(recheck_ms))
-        );
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn shadow_v2_health_directives_do_not_change_native_wait_recheck_or_probe_admission() {
-    let snapshot = snapshot();
-    let mut shadow = policy(snapshot.tenant_id, Uuid::now_v7(), Uuid::now_v7());
-    shadow.transient_policy = Some(GroupRoutingTransientPolicy {
-        mode: crate::plugin::routing::GroupRoutingTransientPolicyMode::Shadow,
-        min_samples: 1,
-        open_micros: 1,
-        recover_micros: 1,
-        min_probe_successes: 1,
-    });
-    shadow.directive.allow_transient_probe = true;
-    shadow.directive.cooldown_ms = 1;
-    shadow.directive.recovery_wait_ms = 1;
-    shadow.directive.recheck_ms = 1;
-    let native_recheck = Duration::from_millis(777);
-    assert_eq!(
-        shadow.recovery_timing(&snapshot, snapshot.deadline, native_recheck),
-        (snapshot.deadline, native_recheck)
-    );
-    assert_eq!(shadow.transient_probe_controls(), None);
-
-    shadow.transient_policy.as_mut().unwrap().mode =
-        crate::plugin::routing::GroupRoutingTransientPolicyMode::Active;
-    assert_eq!(
-        shadow.recovery_timing(&snapshot, snapshot.deadline, native_recheck),
-        (
-            snapshot.started + Duration::from_millis(1),
-            Duration::from_millis(1)
-        )
-    );
-    assert_eq!(shadow.transient_probe_controls(), Some((true, 1)));
 }

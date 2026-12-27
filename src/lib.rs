@@ -499,6 +499,11 @@ impl AppState {
                     application_plugins.clone(),
                 )
                 .map_err(|_| InitializationError::TransportProxyGroups)?;
+            if runtime_role.is_some_and(config::RuntimeRole::runs_worker) {
+                transport_proxy_groups
+                    .start_signal_merge(&config.database_url)
+                    .map_err(|_| InitializationError::TransportProxyGroups)?;
+            }
         }
         Ok(Self {
             config: Arc::new(config),

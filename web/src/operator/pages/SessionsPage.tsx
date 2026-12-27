@@ -28,7 +28,7 @@ export function SessionsPage({ token, tenant, focus, sessionEvents, streamState,
   streamState: SessionStreamState;
   streamError: string;
   onOpenRequests: () => void;
-  onOpenGenerations: () => void;
+  onOpenGenerations?: () => void;
   onOpenUnlinkedRequests?: (sessionId: string, keyId?: string) => void;
   onReturnOrigin: (origin: SessionRequestOrigin) => void;
   requestRefresh?: { intervalMs: number; paused: boolean; onIntervalChange: (value: number) => void };

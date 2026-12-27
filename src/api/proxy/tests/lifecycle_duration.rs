@@ -106,10 +106,6 @@ async fn stream_fixture(
             fixture.upstream_account_id,
             1,
             1,
-            UpstreamAttemptAdmission::Healthy {
-                failure_epoch: Uuid::nil(),
-            },
-            None,
         ),
         strict_openai_chat_usage: false,
         upstream_activity: fixture.state.metrics.active_upstream("http-json", "proxy"),

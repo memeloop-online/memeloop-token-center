@@ -98,11 +98,10 @@ mod requests;
 mod stats_lock;
 mod usage_rollup_sql;
 pub(crate) use requests::EarlyRequestTerminal;
-#[allow(unused_imports)] // Consumed by the separately owned API receipt integration.
 pub(crate) use requests::pending_settlement::{
-    FirstDispatch, PendingProxySettlementAck, PendingProxySettlementClaim,
+    DispatchPlan, FirstDispatch, PendingProxySettlementAck, PendingProxySettlementClaim,
     PendingProxySettlementEvidence, PendingProxySettlementRecovery,
-    PendingProxySettlementRecoveryPage, PendingProxySettlementRecoveryScan,
+    PendingProxySettlementRecoveryScan,
 };
 #[allow(unused_imports)] // Separately owned API journal integration.
 pub(crate) use requests::{PendingProxyOperationalTerminal, PendingProxyOperationalTerminalAck};
@@ -151,9 +150,11 @@ pub(crate) use requests::owner::{
 use rotation::*;
 use rows::generation_asset_download;
 pub use session_analytics::{LogicalSessionListFilter, MAX_SESSION_SUMMARY_IDENTITIES};
+#[cfg(test)]
+pub(crate) use session_rollup::add_request_fact_to_session_rollup_in_transaction;
 pub(crate) use session_rollup::{
-    add_request_fact_to_session_rollup_in_transaction, merge_request_session_rollup_in_transaction,
-    rebuild_request_session_rollup_in_transaction, reclassify_request_session_in_transaction,
+    merge_request_session_rollup_in_transaction, rebuild_request_session_rollup_in_transaction,
+    reclassify_request_session_in_transaction,
 };
 pub(crate) use stats_lock::{
     lock_generation_jobs_stats_source_in_transaction,
@@ -176,6 +177,8 @@ async fn initialize_postgres_connection(
 ) -> Result<(), sqlx::Error> {
     let (statement, lock, idle) = match profile {
         ConnectionProfile::Serve => (Some("0"), "0", "30000"),
+        // Analytics must respect the deployment's statement_timeout.
+        ConnectionProfile::Observation => (None, "0", "30000"),
         // Deep prefix reads and inserts use the database's statement budget.
         ConnectionProfile::ConversationProjector => (None, "1000", "15000"),
         ConnectionProfile::Migration => (Some("900000"), "60000", "300000"),
@@ -208,6 +211,7 @@ async fn wait_for_initial_postgres_connection(pool: &AnyPool) -> Result<(), sqlx
 #[derive(Clone, Copy)]
 enum ConnectionProfile {
     Serve,
+    Observation,
     Migration,
     ConversationProjector,
 }
@@ -301,8 +305,7 @@ pub use routing::{
     UpdateRoutedModelRouteInput,
 };
 pub(crate) use routing::{
-    GrantedModelCapabilitySource, UpstreamAttemptAdmission, UpstreamFailureKind,
-    UpstreamTransportDiagnostic, upstream_probe_heartbeat_interval,
+    GrantedModelCapabilitySource, UpstreamFailureKind, UpstreamTransportDiagnostic,
 };
 pub use upstream_account_availability::{
     UpstreamAccountAvailability, UpstreamAccountAvailabilityFilter,
@@ -323,6 +326,12 @@ fn postgres_application_name(role: &str) -> String {
     format!("{role}/{suffix}")
 }
 
+#[derive(Default)]
+struct TerminalFifoTurns {
+    ordered: std::sync::atomic::AtomicBool,
+    facts: std::sync::atomic::AtomicBool,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pub(crate) http_clients: std::sync::Arc<crate::http_settings::HttpClientFactory>,
@@ -337,7 +346,7 @@ pub struct Database {
     schema_track: std::sync::Arc<std::sync::OnceLock<capability::SchemaTrack>>,
     price_reads: std::sync::Arc<queued_reads::PriceReads>,
     grant_reads: std::sync::Arc<queued_reads::GrantReads>,
-    terminal_fifo_turn: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    terminal_fifo_turn: std::sync::Arc<TerminalFifoTurns>,
     archive_writers: std::sync::Arc<requests::conversations::ArchiveWriters>,
     gateway_persistence: std::sync::Arc<gateway_persistence::GatewayPersistence>,
     #[cfg(test)]
@@ -770,6 +779,7 @@ impl Database {
         };
         let diagnostics = request_pool::PoolDiagnostics::new(match profile {
             ConnectionProfile::Serve => "serve",
+            ConnectionProfile::Observation => "observation",
             ConnectionProfile::Migration => "migration",
             ConnectionProfile::ConversationProjector => "conversation_projector",
         });
@@ -855,6 +865,7 @@ impl Database {
             pool,
             pool_role: match profile {
                 ConnectionProfile::Serve => "serve",
+                ConnectionProfile::Observation => "observation",
                 ConnectionProfile::Migration => "migration",
                 ConnectionProfile::ConversationProjector => "conversation_projector",
             },
@@ -1037,7 +1048,7 @@ impl Database {
     pub(crate) fn observation_reader(&self) -> Self {
         match self.backend {
             DatabaseBackend::PostgreSql => {
-                self.independent_persistence_pool_for("observation-reads")
+                self.auxiliary_pool("observation-reads", ConnectionProfile::Observation)
             }
             // A second pool would not share an in-memory SQLite database.
             DatabaseBackend::Sqlite => self.clone(),
@@ -1049,6 +1060,10 @@ impl Database {
     }
 
     pub(crate) fn independent_persistence_pool_for(&self, label: &'static str) -> Self {
+        self.auxiliary_pool(label, self.connection_profile)
+    }
+
+    fn auxiliary_pool(&self, label: &'static str, profile: ConnectionProfile) -> Self {
         Self {
             archive: self.archive.clone(),
             http_clients: self.http_clients.clone(),
@@ -1056,7 +1071,6 @@ impl Database {
             pool_role: "independent_persistence",
             pool: {
                 let backend = self.backend;
-                let profile = self.connection_profile;
                 let application_name = postgres_application_name(&format!("mtc-{label}"));
                 let diagnostics = request_pool::PoolDiagnostics::new(label);
                 let initialization_diagnostics = diagnostics.clone();
@@ -1111,7 +1125,7 @@ impl Database {
             terminal_fifo_turn: self.terminal_fifo_turn.clone(),
             archive_writers: self.archive_writers.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
-            connection_profile: self.connection_profile,
+            connection_profile: profile,
             #[cfg(test)]
             deferred_operational_events_test: self.deferred_operational_events_test,
             #[cfg(test)]

@@ -1,11 +1,8 @@
 use super::*;
 use crate::api::{MediaAttemptGuard, MediaAttemptTerminal};
 use crate::{db::UpstreamFailureKind, metrics::UpstreamHealthReason};
-#[cfg(test)]
-mod committed_tests;
 
-/// Owns one HTTP attempt, with the generation job's durable ownership fence
-/// in addition to the existing account health lease.
+/// Observations for one HTTP attempt are fenced by durable job ownership.
 pub(super) struct Attempt<'a> {
     state: &'a AppState,
     worker: &'a str,
@@ -73,66 +70,44 @@ impl<'a> Attempt<'a> {
     }
 
     /// A multi-HTTP poll may advance only after valid intermediate evidence
-    /// and a fresh durable job ownership CAS, never by sharing a probe lease.
+    /// and a fresh durable job ownership CAS.
     pub(super) async fn next_http(&mut self) -> Result<(), AppError> {
-        if let Err(error) = self
-            .state
+        self.guard = None;
+        self.state
             .db
             .renew_generation_lease(self.job.job_id, self.worker)
-            .await
-        {
-            if let Some(mut guard) = self.guard.take() {
-                guard.abandon_without_observe().await;
-            }
-            return Err(error);
-        }
-        if let Some(mut guard) = self.guard.take() {
-            guard.complete(MediaAttemptTerminal::Succeeded).await;
-        }
+            .await?;
         self.valid = false;
         self.terminal = MediaAttemptTerminal::Inconclusive;
         self.admit()
     }
 
-    pub(super) async fn finish(mut self, result: Result<(), AppError>) -> Result<(), AppError> {
-        // Keep the guard in self across the ownership check so cancellation
-        // uses our no-observation Drop, not the proxy guard's normal Drop.
-        let lost = self.guard.is_some()
-            && result.is_err()
+    pub(super) async fn finish(self, result: Result<(), AppError>) -> Result<(), AppError> {
+        let Some(mut guard) = self.guard else {
+            return result;
+        };
+        // A committed result already passed the job CAS. Failed work still
+        // needs a current owner before it can publish a diagnostic.
+        if result.is_err()
             && self
                 .state
                 .db
                 .renew_generation_lease(self.job.job_id, self.worker)
                 .await
-                .is_err();
-        if let Some(mut guard) = self.guard.take() {
-            if lost {
-                guard.abandon_without_observe().await;
-            } else {
-                let terminal = if result.is_ok() && self.valid {
-                    MediaAttemptTerminal::Succeeded
-                } else if self.valid {
-                    MediaAttemptTerminal::Inconclusive
-                } else {
-                    self.terminal
-                };
-                if result.is_ok() {
-                    complete_committed(guard, terminal).await;
-                } else {
-                    guard.complete(terminal).await;
-                }
-            }
+                .is_err()
+        {
+            return result;
         }
+        let terminal = if result.is_ok() && self.valid {
+            MediaAttemptTerminal::Succeeded
+        } else if self.valid {
+            MediaAttemptTerminal::Inconclusive
+        } else {
+            self.terminal
+        };
+        guard.complete(terminal);
         result
     }
-}
-
-/// A successful durable job CAS already ended the job lease. Its account
-/// observation owns its own heartbeat and must finish even if the outer job
-/// worker is cancelled during the bounded observation hook. This task cannot
-/// submit or poll: it only finalizes the already-completed HTTP attempt.
-async fn complete_committed(guard: MediaAttemptGuard, terminal: MediaAttemptTerminal) {
-    guard.complete_committed(terminal).await;
 }
 
 async fn classified_json(response: Response) -> (Result<Value, AppError>, MediaAttemptTerminal) {
@@ -149,18 +124,6 @@ async fn classified_json(response: Response) -> (Result<Value, AppError>, MediaA
         terminal = MediaAttemptTerminal::invalid_response();
     }
     (parsed, terminal)
-}
-
-impl Drop for Attempt<'_> {
-    fn drop(&mut self) {
-        // Outer job-lease loss cancels the HTTP future. The account lease must
-        // be released, but a stale worker cannot publish a cancelled hook.
-        if let Some(mut guard) = self.guard.take() {
-            tokio::spawn(async move {
-                guard.abandon_without_observe().await;
-            });
-        }
-    }
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ pub(crate) struct Fixture {
     isolated: PostgresTestDatabase,
     pub(crate) database: Database,
     key: AuthenticatedKey,
+    price: ModelPrice,
     pub(crate) owner: ProxyRequestOwner,
     pub(crate) reservation: UsageReservation,
 }
@@ -78,6 +79,7 @@ impl Fixture {
             isolated,
             database,
             key,
+            price,
             owner,
             reservation,
         })
@@ -91,28 +93,23 @@ impl Fixture {
         (created, assignment)
     }
 
-    pub(crate) async fn resize_component(&self, assignment: (Uuid, Uuid)) -> UsageReservation {
-        let price = self
-            .database
-            .upsert_model_price("receipt-model", "USD", Decimal::ONE, Decimal::ONE)
-            .await
-            .unwrap();
-        self.database
-            .switch_pending_proxy_candidate(SwitchProxyCandidateInput {
-                request_id: self.owner.request_id,
-                tenant_id: self.owner.tenant_id,
-                key: &self.key,
-                price: &price,
-                reservation: &self.reservation,
-                input_token_ceiling: 40,
-                output_token_ceiling: 20,
-                output_token_limit: None,
-                upstream_model: "receipt-model",
-                expected_assignment: assignment,
-                next_assignment: assignment,
-            })
-            .await
-            .unwrap()
+    pub(crate) fn component_switch(
+        &self,
+        assignment: (Uuid, Uuid),
+    ) -> SwitchProxyCandidateInput<'_> {
+        SwitchProxyCandidateInput {
+            request_id: self.owner.request_id,
+            tenant_id: self.owner.tenant_id,
+            key: &self.key,
+            price: &self.price,
+            reservation: &self.reservation,
+            input_token_ceiling: 40,
+            output_token_ceiling: 20,
+            output_token_limit: None,
+            upstream_model: "receipt-model",
+            expected_assignment: assignment,
+            next_assignment: assignment,
+        }
     }
 
     async fn claim(&self) -> PendingProxySettlementClaim {
@@ -392,68 +389,165 @@ async fn assert_synchronous_terminal_has_one_stats_gate(mode: EnforcementMode) {
 }
 
 #[tokio::test]
-async fn cancelled_first_registration_recovers_only_its_committed_fence_once() {
-    let Some(f) = Fixture::postgres(EnforcementMode::MeteredUnlimited).await else {
+async fn interrupted_dispatch_waits_for_the_switch_before_reading_its_fence() {
+    use std::time::Duration;
+
+    let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
         return;
     };
-    let directory = tempfile::tempdir().unwrap();
-    let journal = crate::proxy_lifecycle::pending_terminal::Journal::new(
-        directory.path().to_owned(),
-        f.database.clone(),
-    );
-    let fence = Uuid::now_v7();
-    // Model losing the registration result after COMMIT but before any send.
-    f.database
-        .claim_dispatch_with_fence(&f.owner, 10, 20, None, None, None, None, fence)
-        .await
-        .unwrap();
-    let created: i64 = sqlx::query_scalar("SELECT created_at FROM request_records WHERE id=$1")
+    let original = f.claim().await;
+    for commit in [false, true] {
+        let mut writer = f.database.begin_write_transaction().await.unwrap();
+        let blocker: i32 = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM request_records WHERE id=$1 FOR NO KEY UPDATE",
+        )
         .bind(f.owner.request_id.to_string())
-        .fetch_one(&f.database.pool)
+        .fetch_one(&mut *writer)
         .await
         .unwrap();
+        let fence = Uuid::now_v7();
+        let mut lookup = Box::pin(f.database.interrupted_dispatch(&f.owner, fence));
+        // Only the request is locked. A lookup which takes a claim snapshot
+        // before that lock is released would miss the committed fence.
+        tokio::select! {
+            early = &mut lookup => panic!("lookup bypassed the request lock: {early:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let blocked: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid))",
+                    )
+                    .bind(blocker)
+                    .fetch_one(&f.database.pool)
+                    .await
+                    .unwrap();
+                    if blocked > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.expect("lookup never waited for the switching request"),
+        }
+        sqlx::query("UPDATE pending_proxy_settlements SET fence=$1 WHERE request_id=$2")
+            .bind(fence.to_string())
+            .bind(f.owner.request_id.to_string())
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        if commit {
+            writer.commit().await.unwrap();
+        } else {
+            writer.rollback().await.unwrap();
+        }
+        let found = lookup.await.unwrap();
+        assert_eq!(found.map(|(claim, _)| claim.fence), commit.then_some(fence));
+        let previous = f
+            .database
+            .interrupted_dispatch(&f.owner, original.fence)
+            .await
+            .unwrap();
+        assert_eq!(previous.is_some(), !commit);
+    }
+    f.assert_pending().await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn first_switch_rolls_back_a_stale_owner_and_recovers_the_committed_price_and_hold() {
+    let Some(f) = Fixture::postgres(EnforcementMode::Prepaid).await else {
+        return;
+    };
+    let (created, original) = f.assign_component().await;
+    let next = (Uuid::now_v7(), Uuid::now_v7());
+    let price = f
+        .database
+        .upsert_model_price("standby", "USD", Decimal::from(2), Decimal::from(3))
+        .await
+        .unwrap();
+    let switch = || {
+        DispatchPlan::Switch(SwitchProxyCandidateInput {
+            price: &price,
+            upstream_model: "standby",
+            next_assignment: next,
+            ..f.component_switch(original)
+        })
+    };
+    let stale = ProxyRequestOwner {
+        token: Uuid::now_v7(),
+        ..f.owner.clone()
+    };
     assert!(matches!(
         f.database
-            .finish_cancelled_proxy_request(
-                f.owner.request_id,
-                f.key.tenant_id,
-                &f.reservation,
-                10,
-                created
+            .claim_dispatch_with_fence(
+                &stale,
+                40,
+                20,
+                None,
+                Some(created),
+                None,
+                switch(),
+                Uuid::now_v7()
             )
             .await,
         Err(AppError::Conflict(_))
     ));
-    assert!(
-        !journal
-            .recover_cancelled_first_claim(
-                &f.database,
-                &f.owner,
-                Uuid::now_v7(),
-                &f.reservation,
-                10
-            )
-            .await
-            .unwrap()
-    );
-    f.assert_pending().await;
-    assert!(
-        journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, fence, &f.reservation, 10)
-            .await
-            .unwrap()
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(10), journal.drain())
+    // The same assignment CAS and original hold must still be usable.
+    let fence = Uuid::now_v7();
+    let (claim, resized) = f
+        .database
+        .claim_dispatch_with_fence(&f.owner, 40, 20, None, Some(created), None, switch(), fence)
         .await
-        .expect("pre-send cancellation must settle");
+        .unwrap();
     assert!(
-        !journal
-            .recover_cancelled_first_claim(&f.database, &f.owner, fence, &f.reservation, 10)
+        f.database
+            .interrupted_dispatch(&stale, fence)
             .await
             .unwrap()
+            .is_none()
     );
-    f.assert_applied_once(0).await;
-    journal.stop_for_test().await;
+    // Cancellation cannot release a hold once dispatch registration has committed.
+    assert!(matches!(
+        f.database
+            .finish_unobserved_proxy_request(
+                f.owner.request_id,
+                f.key.tenant_id,
+                resized.as_ref().unwrap(),
+                10,
+                (499, "request_cancelled"),
+                Some(created),
+            )
+            .await,
+        Err(AppError::Conflict(_))
+    ));
+    let (recovered, reservation) = f
+        .database
+        .confirm_dispatch_commit(
+            &f.owner,
+            fence,
+            &claim.contract_digest,
+            true,
+            sqlx::Error::PoolTimedOut,
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim, recovered);
+    assert_eq!(
+        (claim.input_token_ceiling, claim.output_token_ceiling),
+        (40, 20)
+    );
+    for hold in [resized.unwrap(), reservation.unwrap()] {
+        assert_eq!(hold.id, f.reservation.id);
+        assert_eq!(hold.reserved_tokens, 60);
+        assert_eq!(hold.reserved_micros, 140);
+        assert_eq!(
+            hold.input_micros_per_million,
+            price.input_micros_per_million
+        );
+        assert_eq!(
+            hold.output_micros_per_million,
+            price.output_micros_per_million
+        );
+    }
+    f.assert_pending().await;
     f.close().await;
 }
 
@@ -493,7 +587,7 @@ async fn pending_claim_survives_owner_expiry_and_rejects_zero_orphan_and_split_w
         .unwrap();
     assert!(
         f.database
-            .cancelled_first_claim(&f.owner, claim.fence)
+            .interrupted_dispatch(&f.owner, claim.fence)
             .await
             .unwrap()
             .is_none()

@@ -42,8 +42,33 @@ tokio::task_local! {
 use super::super::session_rollup::{
     RequestSessionDelta, SessionProjection, apply_session_delta_in_transaction,
 };
-pub(crate) use archive_retry::ArchiveWriters;
 use archive_retry::ConversationContentError;
+
+#[derive(Default)]
+pub(crate) struct ArchiveWriters {
+    locks: archive_retry::ArchiveWriters,
+    // Per-database hints only. Losing a cursor just restarts the ordered scan.
+    scans: std::sync::Mutex<[ClaimScan; 5]>,
+}
+
+// Count actual visits to each lane, not global turns: the weighted schedule
+// can otherwise keep a lane permanently out of phase with its probe.
+const CLAIM_REVISIT_INTERVAL: u8 = 4;
+
+#[derive(Clone, Default, PartialEq)]
+struct ClaimScan {
+    forward: Option<ClaimCursor>,
+    prefix_end: Option<ClaimCursor>,
+    prefix_after: Option<ClaimCursor>,
+    visits: u8,
+}
+
+#[derive(Clone, PartialEq)]
+struct ClaimCursor {
+    due: i64,
+    observed_at: i64,
+    request_id: String,
+}
 
 /// The reviewed current row and source bytes for one pending session archive write.
 #[derive(serde::Deserialize)]
@@ -70,10 +95,50 @@ pub struct ExactSecondaryBodyClaim {
 // The legacy terminal owner is intentionally left in place by both claim lanes.
 const LEGACY_TERMINAL_BODY: &str = "lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807 AND (semantic_snapshot_json IS NOT NULL OR semantic_payload_snapshot_json IS NOT NULL)";
 
+// Match conversation_pending_recent_idx exactly. This is a speculative lane,
+// not an exhaustive search: terminal statistics can lag the entire newest
+// prefix. Probe a lane-sized window before checking readiness, then lend
+// unused slots to the normal due-order pass. Only the outer query takes locks.
+const RECENT_WINDOW: &str = "SELECT request_id FROM conversation_projection_outbox
+    WHERE projected_at IS NULL AND attempts = 0
+      AND lease_owner = 'terminal-v118' AND lease_expires_at = 9223372036854775807
+    ORDER BY observed_at DESC, request_id DESC LIMIT $4";
+
 // The only eligible non-primary rows have a permanent legacy lease. Its
 // sentinel is not a retry deadline. Keeping the clock in WHERE, not ORDER BY,
 // lets the pending queue use the same ordering index on every poll.
 pub(in crate::db) const SESSION_CLAIM_ORDER: &str = "( CASE WHEN lease_owner = 'session-body-rebuild'::text THEN observed_at ELSE COALESCE(terminal_lease_expires_at, NULLIF(lease_expires_at, '9223372036854775807'::bigint), observed_at) END), observed_at, request_id";
+
+const CLAIM_PAGE_MIN: i64 = 128;
+
+fn due_claim_page(index: usize, lane: &str, resume: bool, revisit: bool, update: &str) -> String {
+    // Only retry and rebuild have matching partial indexes. In particular,
+    // filtering first attempts here could scan every pending retry/rebuild.
+    let predicate = if matches!(index, 1 | 2) { lane } else { "TRUE" };
+    let seek = match (resume, revisit) {
+        (false, false) => String::new(),
+        (true, false) => format!("AND ({SESSION_CLAIM_ORDER}) > ($6, $7, $8)"),
+        (false, true) => format!("AND ({SESSION_CLAIM_ORDER}) <= ($6, $7, $8)"),
+        (true, true) => format!(
+            "AND ({SESSION_CLAIM_ORDER}) > ($6, $7, $8)
+             AND ({SESSION_CLAIM_ORDER}) <= ($9, $10, $11)"
+        ),
+    };
+    // The extra row is a continuation hint, never a claim. OFFSET is local
+    // to the materialized page; the next poll seeks directly by the full key.
+    format!(
+        "WITH page(due, observed_at, request_id) AS MATERIALIZED (
+            SELECT {SESSION_CLAIM_ORDER}
+            FROM conversation_projection_outbox
+            WHERE projected_at IS NULL AND ({predicate}) {seek}
+            ORDER BY {SESSION_CLAIM_ORDER} LIMIT $5
+         ), claimed AS ({update})
+         SELECT request_id, observed_at, NULL::bigint AS cursor_due FROM claimed
+         UNION ALL
+         (SELECT request_id, observed_at, due FROM page
+          ORDER BY due, observed_at, request_id OFFSET ($5 - 1))"
+    )
+}
 
 pub(in crate::db) struct ReviewedTerminalBody<'a> {
     pub tenant_id: Uuid,
@@ -1105,7 +1170,7 @@ impl Database {
         worker: bool,
     ) -> Result<Vec<ConversationArchiveTask>, AppError> {
         // A worker would only roll back at terminal_pending and immediately
-        // reclaim the same body. Filter before LIMIT in every lane, including
+        // reclaim the same body. Filter before the claim LIMIT in every lane, including
         // overflow. Keep the commit-time check for concurrent terminal writes.
         let ready = if worker {
             "AND NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t
@@ -1138,6 +1203,7 @@ impl Database {
         ];
         let lanes = projection_lane_budgets(limit, turn);
         let mut rows = Vec::new();
+        let mut advances = Vec::new();
         for (index, lane_budget) in lanes.into_iter().chain([(predicates.len(), limit)]) {
             let index = if !worker && index == 3 { 0 } else { index };
             let lane = predicates.get(index).map_or("1 = 1", String::as_str);
@@ -1155,6 +1221,15 @@ impl Database {
             if budget == 0 {
                 continue;
             }
+            let paged = worker && index != 3 && matches!(self.backend, DatabaseBackend::PostgreSql);
+            let window = match (index, self.backend) {
+                (3, DatabaseBackend::PostgreSql) => {
+                    format!("AND request_id = ANY(ARRAY({RECENT_WINDOW}))")
+                }
+                (3, DatabaseBackend::Sqlite) => format!("AND request_id IN ({RECENT_WINDOW})"),
+                _ if paged => "AND request_id = ANY(ARRAY(SELECT request_id FROM page))".to_owned(),
+                _ => String::new(),
+            };
             let statement = format!(
                 "UPDATE conversation_projection_outbox SET
                     lease_owner = CASE WHEN {primary} THEN $1 ELSE lease_owner END,
@@ -1164,24 +1239,114 @@ impl Database {
                     attempts = attempts + 1
                  WHERE request_id IN (
                     SELECT request_id FROM conversation_projection_outbox
-                    WHERE projected_at IS NULL AND ({lane}) {ready}
+                    WHERE projected_at IS NULL AND ({lane}) {window} {ready}
                       AND (lease_owner IS NULL OR lease_owner <> $1 OR lease_expires_at <= $3)
                       AND (terminal_lease_expires_at IS NULL OR terminal_lease_expires_at <= $3)
                       AND ({primary} OR ({LEGACY_TERMINAL_BODY}))
                     ORDER BY {order} LIMIT $4{lock}
                  ) RETURNING request_id, observed_at"
             );
-            rows.extend(
-                sqlx::query(sqlx::AssertSqlSafe(statement))
+            let previous = if paged {
+                self.archive_writers
+                    .scans
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())[index]
+                    .clone()
+            } else {
+                ClaimScan::default()
+            };
+            let mut scan = previous.clone();
+            if scan.forward.is_some() {
+                scan.visits += 1;
+            }
+            let probe = scan.visits == CLAIM_REVISIT_INTERVAL;
+            if probe {
+                scan.visits = 0;
+                // Freeze the skipped range for this sweep, even if the
+                // forward cursor keeps moving under continuous arrivals.
+                if scan.prefix_end.is_none() {
+                    scan.prefix_end.clone_from(&scan.forward);
+                }
+            }
+            let mut remaining = budget;
+            for revisit in [true, false] {
+                if revisit && !probe {
+                    continue;
+                }
+                let cursor = if revisit {
+                    &scan.prefix_after
+                } else {
+                    &scan.forward
+                };
+                let statement = if paged {
+                    due_claim_page(index, lane, cursor.is_some(), revisit, &statement)
+                } else {
+                    statement.clone()
+                };
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                     .bind(lease_owner.to_string())
                     .bind(expires_at)
                     .bind(now)
-                    .bind(budget)
-                    .fetch_all(&mut *transaction)
-                    .await?,
-            );
+                    .bind(remaining);
+                if paged {
+                    query = query.bind(budget.max(CLAIM_PAGE_MIN));
+                    for key in cursor
+                        .iter()
+                        .chain(scan.prefix_end.iter().filter(|_| revisit))
+                    {
+                        query = query
+                            .bind(key.due)
+                            .bind(key.observed_at)
+                            .bind(&key.request_id);
+                    }
+                }
+                let before = rows.len();
+                let mut next = None;
+                for row in query.fetch_all(&mut *transaction).await? {
+                    if paged && let Some(due) = row.try_get::<Option<i64>, _>("cursor_due")? {
+                        next = Some(ClaimCursor {
+                            due,
+                            observed_at: row.try_get("observed_at")?,
+                            request_id: row.try_get("request_id")?,
+                        });
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                // A full claim may leave eligible rows on this page. Only move
+                // past an exhausted page; a short page wraps back to the head.
+                remaining -= (rows.len() - before) as i64;
+                if !paged || remaining == 0 {
+                    break;
+                }
+                if revisit {
+                    scan.prefix_after = next;
+                    if scan.prefix_after.is_none() {
+                        scan.prefix_end = None;
+                    }
+                } else if next.is_some() {
+                    scan.forward = next;
+                } else {
+                    scan = ClaimScan::default();
+                }
+            }
+            if scan != previous {
+                advances.push((index, previous, scan));
+            }
         }
         transaction.commit().await?;
+        if !advances.is_empty() {
+            let mut scans = self
+                .archive_writers
+                .scans
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (index, previous, next) in advances {
+                if scans[index] == previous {
+                    scans[index] = next;
+                }
+            }
+        }
         rows.into_iter()
             .map(|row| {
                 Ok(ConversationArchiveTask {
@@ -2103,7 +2268,8 @@ impl Database {
                     if exact.is_none() && !key.trim().is_empty() =>
                 {
                     let Ok(guard) =
-                        tokio::time::timeout_at(deadline, self.archive_writers.key(&key)).await
+                        tokio::time::timeout_at(deadline, self.archive_writers.locks.key(&key))
+                            .await
                     else {
                         self.defer_busy_session_body_archive(lease_owner, request_id)
                             .await?;
@@ -2117,9 +2283,11 @@ impl Database {
                 (DatabaseBackend::PostgreSql, Some(id))
                     if exact.is_none() && !id.trim().is_empty() =>
                 {
-                    let Ok(guard) =
-                        tokio::time::timeout_at(deadline, self.archive_writers.session(&key, id))
-                            .await
+                    let Ok(guard) = tokio::time::timeout_at(
+                        deadline,
+                        self.archive_writers.locks.session(&key, id),
+                    )
+                    .await
                     else {
                         self.defer_busy_session_body_archive(lease_owner, request_id)
                             .await?;
@@ -2208,7 +2376,8 @@ impl Database {
                 && matches!(self.backend, DatabaseBackend::PostgreSql)
             {
                 let Ok(guard) =
-                    tokio::time::timeout_at(deadline, self.archive_writers.rebuild.lock()).await
+                    tokio::time::timeout_at(deadline, self.archive_writers.locks.rebuild.lock())
+                        .await
                 else {
                     self.defer_busy_session_body_archive(lease_owner, request_id)
                         .await?;
@@ -2432,13 +2601,12 @@ impl Database {
             delta
         };
         if independent {
-            // No unresolved child can appear while we hold the shared stats
-            // gate: inserting parent references requires the exclusive gate.
+            // The scoped reference lock fences new children until commit.
             if let Some(response) = upstream_response_id.as_deref() {
                 set_observation_response(&mut transaction, request_id, response.trim()).await?;
             }
         } else if let Some(upstream_response_id) = upstream_response_id.as_deref() {
-            attach_conversation_upstream_response_in_transaction(
+            attach_response_under_stats_gate(
                 &mut transaction,
                 self.backend,
                 request_id,
@@ -2664,6 +2832,7 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         input: ConversationObservationInput<'_>,
     ) -> Result<Uuid, AppError> {
+        lock_request_stats_writer_in_transaction(transaction).await?;
         self.record_conversation_observation_with_prepared_paths_in_transaction(
             transaction,
             input,
@@ -2682,6 +2851,7 @@ impl Database {
         input: ConversationObservationInput<'_>,
         snapshot: Option<&ConversationSemanticSnapshot>,
     ) -> Result<Uuid, ConversationContentError> {
+        lock_request_stats_writer_in_transaction(transaction).await?;
         self.record_conversation_observation_with_prepared_paths_in_transaction(
             transaction,
             input,
@@ -2740,9 +2910,8 @@ impl Database {
             attach_request_record,
             content_stored,
         } = input;
-        // The owner already holds the gate. Independent archives can apply
-        // deltas but must restart under exclusive mode for any replacement.
-        lock_request_stats_writer_in_transaction(transaction).await?;
+        // Archive and identity workers already acquired the shared or exclusive
+        // gate before their row locks. Direct callers acquire it at entry.
         let atoms = extract_atoms(request_json);
         let nodes = build_prefix(&atoms);
         let atom_hashes = snapshot
@@ -2754,7 +2923,9 @@ impl Database {
         let now = observed_at;
         let request_id = request_id.to_string();
         let existing_identity = sqlx::query(
-            "SELECT id, cluster_id FROM conversation_observations WHERE request_id = $1 AND key_id = $2 AND leaf_node_hash IS NULL",
+            "SELECT o.id, o.cluster_id, u.parent_reference FROM conversation_observations o
+             LEFT JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+             WHERE o.request_id = $1 AND o.key_id = $2 AND o.leaf_node_hash IS NULL",
         )
         .bind(&request_id)
         .bind(key.key_id.to_string())
@@ -3089,15 +3260,47 @@ impl Database {
             }
         }
 
-        let unresolved_parent_reference = hints.parent_turn_id.as_deref().filter(|_| {
+        let mut unresolved_parent_reference = hints.parent_turn_id.as_deref().filter(|_| {
             !selected
                 .as_ref()
                 .is_some_and(|selection| selection.direct_parent)
         });
-        if independent && unresolved_parent_reference.is_some() {
-            // Only an exclusive transaction may create a reconciliation duty.
-            // This also fences shared writers from racing a late parent.
-            return Err(ConversationContentError::RequiresRebuild);
+        if independent
+            && let Some(existing) = &existing_identity
+            && let Some(queued) = existing.try_get::<Option<String>, _>("parent_reference")?
+        {
+            // The membership guard verified the exact scoped duty, session and
+            // fact, and locked both references before candidate selection.
+            // Only enrich in place: never resolve, replace or reinsert the duty.
+            if unresolved_parent_reference != Some(queued.as_str())
+                || queued.trim().is_empty()
+                || upstream_response_id.map(str::trim) == Some(queued.as_str())
+                || leaf.is_none()
+                || !request_fact_exists
+            {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
+            unresolved_parent_reference = None;
+        }
+        if independent && let Some(parent) = unresolved_parent_reference {
+            // A new declared identity without a turn or body cannot resolve a
+            // child or merge clusters. try_lock_membership locked this parent
+            // before candidate selection and fenced the single unlinked fact.
+            // A late publisher rechecks the duty under the same reference lock.
+            let isolated_identity = leaf.is_none()
+                && snapshot.is_none()
+                && !enriching_identity
+                && selected.is_none()
+                && hints.turn_id.is_none()
+                && hints
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|id| !id.trim().is_empty())
+                && !parent.trim().is_empty()
+                && upstream_response_id.map(str::trim) != Some(parent);
+            if !isolated_identity {
+                return Err(ConversationContentError::RequiresRebuild);
+            }
         }
         let cluster_id = if let Some(existing) = &existing_identity {
             parse_uuid(existing.try_get("cluster_id")?)?
@@ -3271,7 +3474,7 @@ impl Database {
                 // clusters. Freeze the updated fact in history before taking
                 // any hot session aggregate locks.
                 pending_delta =
-                    super::super::session_rollup::move_request_membership_in_transaction(
+                    super::super::session_rollup::move_request_membership_with_stats_gate_held(
                         transaction,
                         parse_uuid(request_id.clone())?,
                     )
@@ -4146,6 +4349,15 @@ pub(crate) async fn attach_conversation_upstream_response_in_transaction(
     // The owning transaction already holds the exclusive statistics gate before source locks.
     // This helper can reconcile and replace session archives; it must never upgrade shared mode.
     lock_request_stats_writer_in_transaction(transaction).await?;
+    attach_response_under_stats_gate(transaction, backend, request_id, upstream_response_id).await
+}
+
+async fn attach_response_under_stats_gate(
+    transaction: &mut Transaction<'_, Any>,
+    backend: DatabaseBackend,
+    request_id: Uuid,
+    upstream_response_id: &str,
+) -> Result<(), AppError> {
     let upstream_response_id = validated_response_id(upstream_response_id)?;
     let parent = sqlx::query(
         "SELECT o.id, o.key_id, c.tenant_id, c.principal_id FROM conversation_observations o JOIN conversation_clusters c ON c.id = o.cluster_id WHERE o.request_id = $1",

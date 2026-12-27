@@ -1,16 +1,4 @@
-//! Built-in asynchronous generation protocol selection and admission contract.
-//!
-//! Provider-specific HTTP execution still lives beside the worker lifecycle,
-//! but route recognition, downstream modality, request normalization and
-//! reservation units must agree before a job is persisted.  Keeping those
-//! decisions behind this adapter boundary prevents a new image/video provider
-//! from being wired into several unrelated match statements with subtly
-//! different eligibility rules.
-//!
-//! This module deliberately contains only protocols whose wire contracts are
-//! implemented and covered by the worker.  A future MiniMax adapter belongs
-//! here after its submit, poll, cancellation and asset contracts are known; an
-//! account URL or model name alone must never select an unimplemented dialect.
+//! Shared generation protocol selection for the catalog, admission and replay.
 
 use serde_json::Value;
 
@@ -31,42 +19,55 @@ impl GenerationProtocolAdapter {
             .ok_or_else(|| AppError::upstream("generation_driver_cannot_execute_asynchronous_jobs"))
     }
 
-    pub(crate) fn detect(driver: &str, config: &Value, upstream_model: &str) -> Option<Self> {
+    /// These protocols are determined by the job's driver alone.
+    pub(super) fn native(driver: &str) -> Option<Self> {
         match driver {
             "volcengine-seedance" => Some(Self::SeedanceV3),
             "comfyui" => Some(Self::ComfyUi),
-            "http-json"
-                if config.get("video_api").and_then(Value::as_str) == Some("wasu-wan-v1")
-                    && upstream_model == "wan3.0-video"
-                    && config
-                        .get("video_models")
-                        .and_then(Value::as_array)
-                        .is_some_and(|models| {
-                            models
-                                .iter()
-                                .any(|model| model.as_str() == Some(upstream_model))
-                        }) =>
-            {
-                Some(Self::WasuWanV1)
+            _ => None,
+        }
+    }
+
+    /// Resolve saved input without reopening a live route. HTTP JSON video
+    /// profiles validate on submission but leave the hashed input unchanged.
+    pub(crate) fn normalize_replay(
+        driver: &str,
+        input: &mut Value,
+        modality: Option<&str>,
+    ) -> Result<(), AppError> {
+        match Self::native(driver) {
+            Some(adapter) if modality.is_none_or(|m| adapter.supports_modality(m)) => {
+                if adapter == Self::SeedanceV3 {
+                    normalize_seedance_duration(input)?;
+                }
+                Ok(())
             }
-            "http-json"
-                if config.get("video_api").and_then(Value::as_str)
-                    == Some(super::tkmarket_seedance::PROFILE)
-                    && super::tkmarket_seedance::MODELS.contains(&upstream_model)
-                    && config
-                        .get("video_models")
-                        .and_then(Value::as_array)
-                        .is_some_and(|models| {
-                            models
-                                .iter()
-                                .any(|model| model.as_str() == Some(upstream_model))
-                        }) =>
+            None if driver == "http-json" && matches!(modality, None | Some("video")) => Ok(()),
+            _ => Err(AppError::upstream(
+                "generation_route_for_does_not_support_generation",
+            )),
+        }
+    }
+
+    pub(crate) fn detect(driver: &str, config: &Value, upstream_model: &str) -> Option<Self> {
+        if driver != "http-json" {
+            return Self::native(driver);
+        }
+        let models = config.get("video_models")?.as_array()?;
+        if !models
+            .iter()
+            .any(|model| model.as_str() == Some(upstream_model))
+        {
+            return None;
+        }
+        match config.get("video_api")?.as_str()? {
+            "wasu-wan-v1" if upstream_model == "wan3.0-video" => Some(Self::WasuWanV1),
+            super::tkmarket_seedance::PROFILE
+                if super::tkmarket_seedance::MODELS.contains(&upstream_model) =>
             {
                 Some(Self::TkmarketSeedanceV1)
             }
-            "http-json" if is_siliconflow_video_profile(config, upstream_model) => {
-                Some(Self::SiliconFlowVideoV1)
-            }
+            "siliconflow-v1" => Some(Self::SiliconFlowVideoV1),
             _ => None,
         }
     }
@@ -88,35 +89,16 @@ impl GenerationProtocolAdapter {
     /// OpenAI Images contract alongside its asynchronous video adapter.
     pub(crate) const fn catalog_modalities(self) -> &'static [&'static str] {
         match self {
-            Self::SeedanceV3 => &["video"],
-            Self::WasuWanV1 | Self::TkmarketSeedanceV1 => &["video"],
-            Self::ComfyUi => &["image", "video"],
-            Self::SiliconFlowVideoV1 => &["image", "video"],
+            Self::SeedanceV3 | Self::WasuWanV1 | Self::TkmarketSeedanceV1 => &["video"],
+            Self::ComfyUi | Self::SiliconFlowVideoV1 => &["image", "video"],
         }
     }
 
-    pub(crate) fn normalize_input(self, input: &mut Value) -> Result<(), AppError> {
-        match self {
-            Self::WasuWanV1 => super::wasu_wan::validate_input(input),
-            Self::TkmarketSeedanceV1 => super::tkmarket_seedance::validate_input(input),
-            Self::SeedanceV3 => {
-                normalize_seedance_duration(input)?;
-                Ok(())
-            }
-            Self::SiliconFlowVideoV1 => {
-                super::validate_siliconflow_video_parameters(input)?;
-                Ok(())
-            }
-            // ComfyUI validates its versioned workflow parameters again at
-            // dispatch, against the frozen account snapshot.
-            Self::ComfyUi => Ok(()),
-        }
-    }
-
-    pub(crate) fn estimated_units(
+    /// Reserve against the same input that will be hashed, archived and submitted.
+    pub(crate) fn prepare_input(
         self,
         billing_unit: &str,
-        input: &Value,
+        input: &mut Value,
     ) -> Result<i64, AppError> {
         match (self, billing_unit) {
             // Zero means no supplier-guaranteed token ceiling. Admission requires
@@ -135,17 +117,12 @@ impl GenerationProtocolAdapter {
             (Self::WasuWanV1, _) => Err(AppError::BadRequest(
                 "Wasu Wan generation price must use second billing".into(),
             )),
-            (Self::SeedanceV3, "second") => {
-                let units = input
-                    .get("duration")
-                    .and_then(Value::as_i64)
-                    .ok_or(AppError::internal("protocol_estimated_units_1"))?;
-                if !(1..=60).contains(&units) {
-                    return Err(AppError::internal("protocol_estimated_units_2"));
-                }
-                Ok(units)
+            (Self::SeedanceV3, "second") => normalize_seedance_duration(input),
+            (Self::SiliconFlowVideoV1, "job") => {
+                super::validate_siliconflow_video_parameters(input)?;
+                Ok(1)
             }
-            (Self::ComfyUi, "job") | (Self::SiliconFlowVideoV1, "job") => Ok(1),
+            (Self::ComfyUi, "job") => Ok(1),
             (Self::ComfyUi, "megapixel") => super::comfyui_requested_pixels(input),
             (Self::SeedanceV3, _) => Err(AppError::BadRequest(
                 "Seedance generation price must use second billing".into(),
@@ -168,18 +145,6 @@ impl GenerationProtocolAdapter {
             Self::SeedanceV3 => None,
         }
     }
-}
-
-fn is_siliconflow_video_profile(config: &Value, upstream_model: &str) -> bool {
-    config.get("video_api").and_then(Value::as_str) == Some("siliconflow-v1")
-        && config
-            .get("video_models")
-            .and_then(Value::as_array)
-            .is_some_and(|models| {
-                models
-                    .iter()
-                    .any(|model| model.as_str() == Some(upstream_model))
-            })
 }
 
 pub(crate) fn normalize_seedance_duration(input: &mut Value) -> Result<i64, AppError> {
@@ -322,21 +287,18 @@ mod tests {
     #[test]
     fn adapter_owns_modality_normalization_and_billing_contracts() {
         let mut seedance = json!({"content": [{"type": "text", "text": "fox --dur 7"}]});
-        GenerationProtocolAdapter::SeedanceV3
-            .normalize_input(&mut seedance)
-            .unwrap();
-        assert_eq!(seedance["duration"], 7);
         assert!(GenerationProtocolAdapter::SeedanceV3.supports_modality("video"));
         assert!(!GenerationProtocolAdapter::SeedanceV3.supports_modality("image"));
         assert_eq!(
             GenerationProtocolAdapter::SeedanceV3
-                .estimated_units("second", &seedance)
+                .prepare_input("second", &mut seedance)
                 .unwrap(),
             7
         );
+        assert_eq!(seedance["duration"], 7);
         assert!(
             GenerationProtocolAdapter::SeedanceV3
-                .estimated_units("job", &seedance)
+                .prepare_input("job", &mut seedance)
                 .is_err()
         );
     }

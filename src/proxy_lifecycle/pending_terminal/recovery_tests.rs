@@ -132,7 +132,7 @@ impl Fixture {
                 &self.claim,
                 snapshot.receipt_id,
                 snapshot.operational_terminal.as_ref().unwrap(),
-                snapshot.attribution(),
+                snapshot.attribution.clone(),
             )
             .await
             .unwrap();

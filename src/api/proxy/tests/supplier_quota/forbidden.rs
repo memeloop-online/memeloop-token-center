@@ -161,6 +161,78 @@ async fn delayed_complete403_body_fails_over_only_for_definite_quota() {
 }
 
 #[tokio::test]
+async fn explicit_quota_with_execution_evidence_keeps_health_and_original_reply_without_replay() {
+    for (status, native_kimi, wire) in [
+        (
+            StatusCode::FORBIDDEN,
+            false,
+            r#"{"error":{"code":"insufficient_user_quota"}, "usage":{"total_tokens":7}}"#,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            true,
+            r#"{"error":{"type":"usage_limit_reached","details":[{"tool_calls":[{"id":"started"}]}]}}"#,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+            r#"{"error":{"code":"insufficient_quota"}, "response":{"output_text":"already produced"}}"#,
+        ),
+    ] {
+        let primary = MockServer::start().await;
+        let standby = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status.as_u16())
+                    .insert_header("retry-after", "0")
+                    .set_body_raw(wire, "application/json"),
+            )
+            .expect(1)
+            .mount(&primary)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(0)
+            .mount(&standby)
+            .await;
+        let fixture = resilient_route_fixture(
+            "quota-with-execution",
+            &[(primary.uri(), 0), (standby.uri(), 10)],
+        )
+        .await;
+        let pool = if native_kimi {
+            install_native_kimi_primary(&fixture).await
+        } else {
+            sqlx::AnyPool::connect(&fixture.database_url).await.unwrap()
+        };
+        let request = send_resilient_chat(&fixture, None, false);
+        let response = if native_kimi {
+            routing::with_native_kimi_mock_target(primary.uri(), request).await
+        } else {
+            request.await
+        };
+        assert_eq!(response.status(), status);
+        let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), wire.as_bytes());
+        primary.verify().await;
+        standby.verify().await;
+
+        fixture.state.routing_persistence.drain_for_test().await;
+        let health: String = sqlx::query_scalar(
+            "SELECT failure_kind FROM upstream_supplier_availability WHERE upstream_account_id=$1",
+        )
+        .bind(fixture.accounts[0].to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(health, "quota_exhausted");
+        pool.close().await;
+    }
+}
+
+#[tokio::test]
 async fn explicit403_quota_fails_over_avoids_failed_model_and_recovers_only_from_real_probe() {
     eprintln!("quota403 phase=entry");
     assert_quota_failover_and_real_probe_recovery(
