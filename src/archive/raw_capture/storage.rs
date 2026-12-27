@@ -1,15 +1,7 @@
-use std::sync::Arc;
-
-use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
-use object_store::{
-    Error, GetOptions, GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
-    path::Path,
-};
+use bytes::Bytes;
+use object_store::{Error, GetResult, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 
 use super::{AppError, ArchiveStore, archive_path};
-
-type Store = Arc<dyn ObjectStore>;
 
 // Keep public root names unchanged. In particular supplier-summary.json and
 // semantic coverage receipts have independent publication protocols.
@@ -51,91 +43,22 @@ pub(in crate::archive) fn is_capture_key(key: &str) -> bool {
 
 pub(super) async fn bounded(result: GetResult, limit: usize) -> Result<Bytes, AppError> {
     let size = result.meta.size;
-    if size > limit as u64 {
-        return Err(AppError::storage("archive_object_exceeds_byte_read_limit"));
-    }
-    let mut bytes = BytesMut::with_capacity(size as usize);
-    let mut stream = result.into_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if bytes.len().saturating_add(chunk.len()) > size as usize {
-            return Err(AppError::storage("raw_capture_reference_invalid"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.len() != size as usize {
+    let bytes = ArchiveStore::bounded_result(result, limit).await?;
+    if bytes.len() as u64 != size {
         return Err(AppError::storage("raw_capture_reference_invalid"));
     }
-    Ok(bytes.freeze())
+    Ok(bytes)
 }
 
 impl ArchiveStore {
-    pub(super) fn raw_writer(&self) -> Result<&Store, AppError> {
-        match self.cas_backend_identity()? {
-            Some(id) => Ok(&self.bound_backend(id)?.store),
-            None => Ok(&self.inner),
-        }
-    }
-
-    pub(in crate::archive) fn raw_archives(&self) -> impl Iterator<Item = &Store> {
-        self.bound_objects
-            .iter()
-            .chain(self.historical_objects.iter())
-            .map(|b| &b.store)
-            .filter(|s| !Arc::ptr_eq(s, &self.inner))
-    }
-
-    // A missing *key*, not an unreadable object or a stream error, permits
-    // fallback. Return the exact origin and its GET version for retirement.
-    pub(in crate::archive) async fn raw_get(
-        &self,
-        path: &Path,
-        opts: GetOptions,
-    ) -> object_store::Result<(&Store, GetResult)> {
-        for store in self.raw_archives() {
-            match store.get_opts(path, opts.clone()).await {
-                Err(Error::NotFound { .. }) => continue,
-                result => return result.map(|r| (store, r)),
-            }
-        }
-        self.inner
-            .get_opts(path, opts)
-            .await
-            .map(|r| (&self.inner, r))
-    }
-
-    pub(in crate::archive) async fn raw_bytes(
-        &self,
-        key: &str,
-        limit: usize,
-    ) -> Result<Bytes, AppError> {
-        let (_, result) = self
-            .raw_get(&archive_path(key)?, GetOptions::default())
-            .await?;
-        bounded(result, limit).await
-    }
-
-    pub(in crate::archive) async fn raw_head(&self, path: &Path) -> object_store::Result<u64> {
-        let (_, result) = self
-            .raw_get(
-                path,
-                GetOptions {
-                    head: true,
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(result.meta.size)
-    }
-
     pub(super) async fn raw_optional(&self, key: &str) -> Result<Option<Bytes>, AppError> {
         match self
-            .raw_get(&archive_path(key)?, GetOptions::default())
+            .find_root(&archive_path(key)?, Default::default())
             .await
         {
             Ok((_, result)) => Ok(Some(bounded(result, 4096).await?)),
-            Err(Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(AppError::NotFound) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 
@@ -148,14 +71,14 @@ impl ArchiveStore {
         bytes: Bytes,
     ) -> Result<Option<Bytes>, AppError> {
         let path = archive_path(key)?;
-        let writer = self.raw_writer()?;
+        let writer = self.root_writer()?;
         let mut skipped_writer = false;
-        for previous in self.raw_archives().chain(std::iter::once(&self.inner)) {
-            if Arc::ptr_eq(previous, writer) {
+        for previous in self.root_sources() {
+            if previous.writer {
                 skipped_writer = true;
                 continue;
             }
-            match previous.get(&path).await {
+            match previous.store.get(&path).await {
                 Ok(result) => {
                     // A retired historical root can be shadowed by an active
                     // marker. Replay against the same version readers see.

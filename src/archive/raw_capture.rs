@@ -77,6 +77,21 @@ fn retirement_root(tenant: Uuid, request: Uuid, side: &str) -> Result<String, Ap
     ))
 }
 
+pub(super) fn is_retirement_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    matches!(parts.next(), Some("tenants"))
+        && parts.next().is_some()
+        && parts.next() == Some("semantic")
+        && parts.next() == Some("v2")
+        && parts.next() == Some("requests")
+        && parts.next().is_some()
+        && matches!(
+            parts.next(),
+            Some("retired-request.json" | "retired-response.json")
+        )
+        && parts.next().is_none()
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum RawPublicationSettlement {
     Published,
@@ -133,7 +148,7 @@ impl ArchiveStore {
             };
             let root_key = root(fence.tenant_id, fence.request_id, side)?;
             let path = archive_path(&root_key)?;
-            let (origin, result) = self.raw_get(&path, Default::default()).await?;
+            let (origin, result) = self.find_root(&path, Default::default()).await?;
             let metadata = result.meta.clone();
             let original = storage::bounded(result, 4096).await?;
             let marker = Bytes::from(
@@ -155,6 +170,9 @@ impl ArchiveStore {
                     "raw_retirement_conditional_update_unavailable",
                 ));
             }
+            if !origin.writer && self.cas_backend_identity()?.is_none() {
+                return Err(AppError::Conflict("raw retirement root changed".into()));
+            }
             self.restore_durable_root(
                 &retirement_root(fence.tenant_id, fence.request_id, side)?,
                 Bytes::from(
@@ -165,30 +183,20 @@ impl ArchiveStore {
             .await?;
             // This comparison is performed by the backend. GET followed by an
             // unconditional DELETE would allow a concurrent relocation to lose.
-            let historical = self
-                .historical_objects
-                .as_ref()
-                .is_some_and(|b| std::sync::Arc::ptr_eq(&b.store, origin));
-            let (target, mode) = if historical {
+            let target = self.root_writer()?;
+            let mode = if !origin.writer {
                 // The historical backend is read-only. Fence the frozen version
                 // and create a shadow on the active backend, never transfer ETags.
-                let active = self.raw_writer()?;
-                let latest = origin.head(&path).await?;
-                if std::sync::Arc::ptr_eq(active, &self.inner)
-                    || latest.e_tag != metadata.e_tag
-                    || latest.version != metadata.version
-                {
+                let latest = origin.store.head(&path).await?;
+                if latest.e_tag != metadata.e_tag || latest.version != metadata.version {
                     return Err(AppError::Conflict("raw retirement root changed".into()));
                 }
-                (active, PutMode::Create)
+                PutMode::Create
             } else {
-                (
-                    origin,
-                    PutMode::Update(object_store::UpdateVersion {
-                        e_tag: metadata.e_tag,
-                        version: metadata.version,
-                    }),
-                )
+                PutMode::Update(object_store::UpdateVersion {
+                    e_tag: metadata.e_tag,
+                    version: metadata.version,
+                })
             };
             let result = target
                 .put_opts(
@@ -274,10 +282,8 @@ impl ArchiveStore {
         side: &str,
     ) -> Result<Option<RawRetirement>, AppError> {
         let key = retirement_root(tenant, request, side)?;
-        let bytes = match self.inner.get(&archive_path(&key)?).await {
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(error.into()),
-            Ok(result) => storage::bounded(result, 4096).await?,
+        let Some(bytes) = self.raw_optional(&key).await? else {
+            return Ok(None);
         };
         let fence: RawRetirement = serde_json::from_slice(&bytes)
             .map_err(|_| AppError::storage("raw_retirement_invalid"))?;
@@ -615,12 +621,17 @@ pub(super) mod retirement_contracts {
         };
         let path = archive_path(&root(tenant, request, "request").unwrap()).unwrap();
         let frozen = archive.clone();
-        let archive = if cutover {
+        let archive = if cutover && archive.bound_objects.is_some() {
+            let mut writer = archive;
+            writer.set_write_defaults_for_test(Some(true), None);
+            writer
+        } else if cutover {
             super::super::cutover::split_memory(&archive)
         } else {
             archive
         };
-        let (physical, original) = archive.raw_get(&path, Default::default()).await.unwrap();
+        let (origin, original) = archive.find_root(&path, Default::default()).await.unwrap();
+        let physical = origin.store;
         let original_meta = original.meta;
         let other = archive
             .put_tenant_content(
@@ -702,20 +713,21 @@ pub(super) mod retirement_contracts {
             .unwrap()
             .unwrap();
         if cutover {
-            assert_eq!(
-                frozen
-                    .raw_capture_reference(tenant, request, "request")
-                    .await
-                    .unwrap(),
-                Some(input.clone())
-            );
-            assert_eq!(
-                frozen
-                    .raw_capture_reference(tenant, request, "response")
-                    .await
-                    .unwrap(),
-                Some(response.clone())
-            );
+            for (side, expected) in [("request", &input), ("response", &response)] {
+                let fence = archive_path(&retirement_root(tenant, request, side).unwrap()).unwrap();
+                let raw = archive_path(&root(tenant, request, side).unwrap()).unwrap();
+                let writer = archive.root_writer().unwrap();
+                writer.head(&fence).await.unwrap();
+                writer.head(&raw).await.unwrap();
+                assert!(matches!(
+                    frozen.inner.head(&fence).await,
+                    Err(object_store::Error::NotFound { .. })
+                ));
+                assert_eq!(
+                    frozen.inner.get(&raw).await.unwrap().bytes().await.unwrap(),
+                    Bytes::from(serde_json::to_vec(expected).unwrap())
+                );
+            }
         }
         for (side, object) in [("request", input.clone()), ("response", response.clone())] {
             let classified = archive
@@ -855,6 +867,13 @@ pub(super) mod retirement_contracts {
     #[tokio::test]
     async fn configured_raw_roots_retire_with_their_own_versions() {
         retire_complete_sources_contract(ArchiveStore::bound_object_memory_for_test(), false).await;
+    }
+
+    #[tokio::test]
+    async fn writer_before_overlay_shadows_legacy_roots_without_mutating_them() {
+        let mut reader = ArchiveStore::bound_object_memory_for_test();
+        reader.set_write_defaults_for_test(Some(false), None);
+        retire_complete_sources_contract(reader, true).await;
     }
 
     #[tokio::test]

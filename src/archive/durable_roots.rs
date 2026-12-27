@@ -16,10 +16,13 @@ use crate::error::AppError;
 pub(super) struct RootBackend {
     pub store: Arc<dyn ObjectStore>,
     pub frozen: bool,
+    pub writer: bool,
 }
 
 pub(super) fn routed_root(key: &str) -> bool {
     super::path::is_history_root_location(key)
+        || super::raw_capture::is_capture_key(key)
+        || super::raw_capture::is_retirement_key(key)
         || (key.starts_with("request-source-recovery/")
             && super::request_source_recovery::is_receipt_location(key))
 }
@@ -38,17 +41,21 @@ impl ArchiveStore {
     }
 
     pub(super) fn root_sources(&self) -> impl Iterator<Item = RootBackend> + use<> {
+        let configured = matches!(self.cas_backend_identity(), Ok(Some(_)));
         let active = self.bound_objects.as_ref().map(|b| RootBackend {
             store: super::cutover::primary(b.store.clone()),
             frozen: false,
+            writer: configured,
         });
         let historical = self.historical_objects.as_ref().map(|b| RootBackend {
             store: super::cutover::primary(b.store.clone()),
             frozen: true,
+            writer: false,
         });
         let legacy = RootBackend {
             store: self.legacy_staging.as_ref().unwrap_or(&self.inner).clone(),
             frozen: self.legacy_staging.is_some(),
+            writer: !configured && self.legacy_staging.is_none(),
         };
         active.into_iter().chain(historical).chain([legacy])
     }
@@ -80,28 +87,17 @@ impl ArchiveStore {
             .filter(|_| self.legacy_staging.is_none())
             .chain(&self.historical_objects)
             .map(|b| super::cutover::primary(b.store.clone()));
-        let history = stream::iter(extra)
+        let routed = stream::iter(extra)
             .flat_map(|store| store.list(Some(&Path::from("tenants"))))
             .filter(|entry| {
                 std::future::ready(match entry {
-                    Ok(meta) => super::path::is_history_root_location(meta.location.as_ref()),
+                    Ok(meta) => routed_root(meta.location.as_ref()),
                     Err(_) => true,
                 })
             });
-        let captures = stream::iter(self.raw_archives())
-            .flat_map(|store| store.list(Some(&Path::from("tenants"))))
-            .filter_map(|entry| async move {
-                match entry {
-                    Ok(entry) if super::raw_capture::is_capture_key(entry.location.as_ref()) => {
-                        Some(Ok(entry.location.to_string()))
-                    }
-                    Ok(_) => None,
-                    Err(error) => Some(Err(AppError::from(error))),
-                }
-            });
         self.inner
             .list(Some(&Path::from("tenants")))
-            .chain(history)
+            .chain(routed)
             .filter_map(|entry| async move {
                 match entry {
                     Ok(entry) if is_durable_root_location(entry.location.as_ref()) => {
@@ -115,7 +111,6 @@ impl ArchiveStore {
                 self.source_recovery_scan()
                     .map(|entry| entry.map(|item| item.location)),
             )
-            .chain(captures)
     }
 
     /// Restore an independently verified durable root without replacing any

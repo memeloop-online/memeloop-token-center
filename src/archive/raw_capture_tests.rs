@@ -89,6 +89,8 @@ async fn raw_roots_attempts_and_failures_follow_durable_not_staging() {
         .unwrap();
     assert_eq!(roots.len(), 6);
     let restored = super::ArchiveStore::bound_object_memory_for_test();
+    let mut reader = restored.clone();
+    reader.set_write_defaults_for_test(Some(false), None);
     for suffix in [
         "request.json",
         "response.json",
@@ -98,8 +100,9 @@ async fn raw_roots_attempts_and_failures_follow_durable_not_staging() {
             let key = format!("{prefix}/{suffix}{tail}");
             let path = Path::from(key.as_str());
             assert!(roots.contains(&key));
-            let bytes = durable.get(&path).await.unwrap().bytes().await.unwrap();
-            for other in [&old.inner, cache, &archive.inner] {
+            let physical = Path::from(format!("archive-primary/v1/{key}"));
+            let bytes = durable.get(&physical).await.unwrap().bytes().await.unwrap();
+            for other in [&old.inner, cache, durable] {
                 assert!(matches!(
                     other.head(&path).await,
                     Err(object_store::Error::NotFound { .. })
@@ -117,9 +120,19 @@ async fn raw_roots_attempts_and_failures_follow_durable_not_staging() {
                 .await
                 .unwrap();
             assert_eq!(restored.get(&key).await.unwrap(), bytes);
+            assert_eq!(reader.get(&key).await.unwrap(), bytes);
             assert!(restored.inner.head(&path).await.is_err());
         }
     }
+    let mut listed = reader
+        .durable_roots()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut expected = roots;
+    listed.sort();
+    expected.sort();
+    assert_eq!(listed, expected);
 }
 
 #[tokio::test]
@@ -154,7 +167,7 @@ async fn pre_cutover_raw_replay_keeps_legacy_ownership_and_corruption_is_not_a_m
         .await
         .unwrap();
     archive.set_write_defaults_for_test(Some(true), None);
-    let durable = &archive.bound_objects.as_ref().unwrap().store;
+    let durable = archive.root_writer().unwrap();
     let moved = archive
         .put_tenant_content(tenant, Bytes::from_static(b"before"))
         .await

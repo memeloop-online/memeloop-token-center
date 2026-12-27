@@ -19,13 +19,6 @@ impl ArchiveStore {
                 Err(error) => Err(error),
             };
         }
-        if super::raw_capture::is_capture_key(location) {
-            return match self.raw_head(&archive_path(location)?).await {
-                Ok(_) => Ok(true),
-                Err(object_store::Error::NotFound { .. }) => Ok(false),
-                Err(error) => Err(error.into()),
-            };
-        }
         let (store, path) = self.resolve_read(location)?;
         match store.head(&path).await {
             Ok(_) => Ok(true),
@@ -91,9 +84,6 @@ impl ArchiveStore {
             let path = archive_path(location)?;
             let (_, result) = self.find_root(&path, Default::default()).await?;
             return Self::bounded_result(result, maximum).await;
-        }
-        if super::raw_capture::is_capture_key(location) {
-            return self.raw_bytes(location, maximum).await;
         }
         if location.ends_with(super::compressed::SUFFIX) {
             let download = self.open_stream(location, None).await?;
@@ -165,9 +155,6 @@ impl ArchiveStore {
                 .1
                 .meta
                 .size);
-        }
-        if super::raw_capture::is_capture_key(location) {
-            return Ok(self.raw_head(&archive_path(location)?).await?);
         }
         if location.ends_with(super::compressed::SUFFIX) {
             return self.compressed_size(location).await;
