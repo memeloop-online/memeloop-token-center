@@ -64,13 +64,18 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.deepEqual(index?.with, {
     path: '~/.cargo/registry/index',
     key: `sparse-${registry?.with?.key}`,
-    'restore-keys': `sparse-${registry?.with?.['restore-keys']}`,
+    'restore-keys': `sparse-${registry?.with?.key}-\nsparse-${registry?.with?.['restore-keys']}`,
     'lookup-only': "${{ steps.registry.outputs.cache-matched-key != '' }}",
   });
   assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
-  assert.equal(outputs['index-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.index.outputs.cache-hit != 'true' && (steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') && steps.index.outputs.cache-primary-key || '' }}");
+  assert.equal(outputs['index-key']?.value.replace(/\s+/g, ' '), [
+    "${{ steps.arc.outputs.writer == 'true' &&",
+    '!startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key) &&',
+    "(steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') &&",
+    "format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}",
+  ].join(' '));
   assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
