@@ -219,6 +219,20 @@ pub(super) async fn verify_source_upgrade(uninstalled: &AppState, pinned: &AppSt
     body["expected_current_account_id"] = created["account"]["id"].clone();
     body["expected_current_document_sha256"] = body["source_document_sha256"].clone();
     body["expected_current_credential_generation"] = json!(1);
+    body["document"]["refreshToken"] = json!("fixture-refresh-secret-next");
+    body["source_document_sha256"] = json!(digest(&body["document"]));
+    let (status, rotated) = send(pinned, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rotated["disposition"], "rotated");
+    assert_eq!(rotated["account"]["id"], created["account"]["id"]);
+    assert_eq!(rotated["account"]["credential_generation"], 2);
+    // A retry of the old CAS after rotation returns the current generation.
+    let (status, retry) = send(pinned, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retry["disposition"], "replayed");
+    assert_eq!(retry["account"]["credential_generation"], 2);
+    body["expected_current_document_sha256"] = body["source_document_sha256"].clone();
+    body["expected_current_credential_generation"] = json!(2);
     body["document"]["accessToken"] = json!(format!(
         "{}.{}.fixture",
         URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#),
@@ -226,4 +240,8 @@ pub(super) async fn verify_source_upgrade(uninstalled: &AppState, pinned: &AppSt
     ));
     body["source_document_sha256"] = json!(digest(&body["document"]));
     assert_eq!(send(pinned, &body).await.0, StatusCode::CONFLICT);
+    let rows = uninstalled.db.list_upstream_accounts(tenant).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(json!(rows[0].id), created["account"]["id"]);
+    assert_eq!(rows[0].credential_generation, 2);
 }

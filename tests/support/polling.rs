@@ -1,4 +1,4 @@
-use memeloop_token_center::AppState;
+use super::AppState;
 use serde_json::json;
 
 pub fn register(state: &mut AppState, origin: &str) {

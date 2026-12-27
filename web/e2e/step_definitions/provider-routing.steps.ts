@@ -12,7 +12,7 @@ import { withCredentialListRead } from './dogfood.support.js';
 import { directoryPath, waitForOverview } from './operator-directory.support.js';
 
 import { addTypedFilterCondition, assertAttribute, assertContains, assertCount, assertExactText, assertNoCount, assertNoHorizontalOverflow, assertNotContains, assertUsageTotalTokens, assertValue, assertVisible, catalogModelSearch, connectOperator, credentialGroupObservations, groupedModel, metric, openCatalogModelPicker, openTypedFilterDialog, operatorTrafficPanel, uuidPattern } from './dogfood.support.js';
-When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示产品接入方式', async function (this: DogfoodWorld) {
+When('上游授权方式包含内建和插件提供的可用接入方式', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   await connectOperator(this, 'dark');
   // Let Chromium send the original request so its own Fetch Metadata reaches
@@ -34,6 +34,8 @@ When('上游授权方式包含 Codex、Claude、Copilot 和 Cursor 且仅显示�
   assert.equal(response.status(), 200, 'native authenticated provider-types response must succeed');
   const providerTypes: unknown = await response.json();
   assert.ok(Array.isArray(providerTypes), 'provider-types success DTO must be an array');
+  assert.ok(!providerTypes.some(provider => provider.id === 'cursor'), 'uninstalled providers must not be advertised');
+  assert.ok(providerTypes.some(provider => provider.id === 'browser-polling' && provider.oauth_adapter?.flow_kind === 'polling_pkce'));
   providerTypes.push({
     id: 'browser-dual-method',
     display_name: 'Browser dual method',
@@ -465,13 +467,14 @@ Then('中英文新增上游使用面向操作的产品文案', async function (t
   await onboarding.getByRole('button', { name: '账户授权', exact: true }).click();
   await assertVisible(onboarding.getByLabel('服务提供商'));
   await onboarding.getByLabel('服务提供商').click();
-  for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
+  const availableProviders = ['Browser dual method', 'Synthetic polling', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex'];
+  for (const provider of availableProviders) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await onboarding.getByRole('option', { name: /^OpenAI Codex/ }).click();
   await setAppPreference(page, 'en');
   await onboarding.getByLabel('Service provider').click();
-  for (const provider of ['Browser dual method', 'Cursor', 'Anthropic Claude', 'GitHub Copilot', 'OpenAI Codex']) {
+  for (const provider of availableProviders) {
     await assertVisible(onboarding.getByRole('option', { name: new RegExp(`^${provider}`) }));
   }
   await page.keyboard.press('Escape');
