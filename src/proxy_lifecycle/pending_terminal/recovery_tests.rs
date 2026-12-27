@@ -1236,6 +1236,21 @@ async fn conflicting_exact_copies_cannot_race_the_orphan_scan_or_local_cache() {
 
 #[tokio::test]
 async fn split_receipts_require_matching_evidence_before_exactly_once_settlement() {
+    async fn projection(fixture: &Fixture) -> (String, i64, i64, i64) {
+        let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+        let row = sqlx::query_as(
+            "SELECT usage_basis, input_tokens, output_tokens, cost_micros
+             FROM terminal_projection_outbox WHERE request_id=$1 AND reservation_id=$2",
+        )
+        .bind(fixture.claim.request_id.to_string())
+        .bind(fixture.claim.reservation_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        row
+    }
+
     let mut fixture = Fixture::new().await;
     fixture.archive = crate::archive::ArchiveStore::bound_object_memory_for_test();
     let snapshot = fixture.snapshot(
@@ -1248,6 +1263,8 @@ async fn split_receipts_require_matching_evidence_before_exactly_once_settlement
     );
     let id = snapshot.receipt_id;
     fixture.record_operational(&snapshot).await;
+    let baseline = fixture.financial().await;
+    assert_eq!((baseline.3, baseline.4), (None, 0));
     let journal = fixture.journal();
     assert!(journal.publish_receipt(&snapshot, None).await.is_some());
     assert!(
@@ -1269,8 +1286,10 @@ async fn split_receipts_require_matching_evidence_before_exactly_once_settlement
     assert!(!journal.recover_local(&fixture.database).await);
     let (blocked, _) = fixture.recover_page().await;
     assert_eq!((blocked.incompatible_receipt, blocked.settled), (1, 0));
+    // Unknown usage has a projection, not a charge.
     let before = fixture.financial().await;
-    assert_eq!((before.3, before.4, before.5), (None, 0, 0));
+    assert_eq!((before.3, before.4, before.5), (None, 0, 1));
+    assert_eq!(projection(&fixture).await, ("not_observed".into(), 0, 0, 0));
     assert_eq!(
         fixture
             .archive
@@ -1295,6 +1314,10 @@ async fn split_receipts_require_matching_evidence_before_exactly_once_settlement
     assert_eq!(fixture.recover_page().await.0.settled, 0);
     let after = fixture.financial().await;
     assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+    assert_eq!(
+        projection(&fixture).await,
+        ("provider_reported".into(), 5, 7, 12)
+    );
 }
 
 #[tokio::test]
