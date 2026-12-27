@@ -626,7 +626,8 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
             if rows.len() == 1 && rows[0].operational_terminal.is_some() {
                 return rows.remove(0);
             }
-            tokio::task::yield_now().await;
+            // Leave the writer a turn without continuously reloading the full view.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
