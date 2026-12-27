@@ -5219,8 +5219,9 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     assert_eq!(rendered.matches("upstream request failed").count(), 1);
 
     accepted.await.unwrap();
-    cancellation::assert_single_unknown_receipt(&fixture, 502, Some("upstream_stream_read_error"))
-        .await;
+    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    assert_eq!(receipt["status_code"], 502);
+    assert_eq!(receipt["error_code"], "upstream_stream_read_error");
     let rows = fixture
         .state
         .db
@@ -5779,8 +5780,9 @@ async fn codex_streaming_output_then_failure_keeps_unobserved_usage_out_of_actua
     assert!(rendered.contains("billable output"));
     assert!(rendered.contains("provider explanation"));
     assert!(!rendered.contains("credential-fixture"));
-    cancellation::assert_single_unknown_receipt(&fixture, 502, Some("upstream_failed_response"))
-        .await;
+    let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
+    assert_eq!(receipt["status_code"], 502);
+    assert_eq!(receipt["error_code"], "upstream_failed_response");
     let rows = fixture
         .state
         .db
