@@ -4,7 +4,8 @@ use super::{ArchiveStore, CasArchiveObject};
 use crate::error::AppError;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use object_store::{ObjectMeta, ObjectStoreExt, PutMode, path::Path};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, path::Path};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub(super) const INBOX: &str = "request-source-recovery/v1";
@@ -12,31 +13,38 @@ pub(super) const INBOX: &str = "request-source-recovery/v1";
 pub(crate) struct InboxEntry {
     pub(super) location: String,
     source: super::durable_roots::RootBackend,
+    writer: Arc<dyn ObjectStore>,
+    origin: String,
+    version: Option<String>,
     retirement: Path,
 }
 
 impl InboxEntry {
-    // ObjectStore has no conditional DELETE. Keep the immutable owner and
-    // retire only this generation, in the same store but outside the inbox.
-    fn marker(location: &str, meta: &ObjectMeta) -> Result<Path, AppError> {
-        let version = meta
-            .version
+    fn version(meta: &ObjectMeta) -> Option<&str> {
+        meta.version
             .as_deref()
-            .filter(|v| !v.is_empty() && *v != "null");
+            .filter(|v| !v.is_empty() && *v != "null")
+    }
+
+    // LIST may omit the version ID. Index by the observable fingerprint,
+    // and store the exact version separately. Without versioning, identical
+    // same-second S3 rewrites can be indistinguishable. Never delete the owner.
+    fn marker(origin: &str, location: &str, meta: &ObjectMeta) -> Result<Path, AppError> {
         let etag = meta.e_tag.as_deref().filter(|v| !v.is_empty());
-        if version.is_none() && etag.is_none() {
+        if Self::version(meta).is_none() && etag.is_none() {
             return Err(AppError::storage("request_source_recovery_unversioned"));
         }
         let identity = serde_json::to_vec(&(
+            origin,
             location,
-            version,
             etag,
             meta.size,
-            meta.last_modified.unix_timestamp_nanos(),
+            // HTTP Last-Modified can be coarser than LIST timestamps.
+            meta.last_modified.unix_timestamp(),
         ))
         .map_err(|_| AppError::storage("request_source_recovery_identity"))?;
         Ok(Path::from(format!(
-            "request-source-retired/v1/{}",
+            "request-source-retired/v2/{}",
             blake3::hash(&identity)
         )))
     }
@@ -59,7 +67,9 @@ impl InboxEntry {
     async fn read_version(&self) -> Result<SourceReceipt, AppError> {
         let path = super::path::archive_path(&self.location)?;
         let result = self.source.store.get(&path).await?;
-        if Self::marker(&self.location, &result.meta)? != self.retirement {
+        if Self::marker(&self.origin, &self.location, &result.meta)? != self.retirement
+            || Self::version(&result.meta) != self.version.as_deref()
+        {
             return Err(AppError::storage("request_source_recovery_replaced"));
         }
         SourceReceipt::decode(
@@ -80,11 +90,6 @@ impl InboxEntry {
         if self.location != receipt.location()? {
             return Err(AppError::storage("request_source_recovery_identity"));
         }
-        // Rotation and full cutover make these sources read-only. Never
-        // redirect retirement to an active copy with the same logical key.
-        if self.source.frozen {
-            return Ok(());
-        }
         if self.read_version().await? != *receipt {
             return Err(AppError::storage("request_source_recovery_identity"));
         }
@@ -92,19 +97,14 @@ impl InboxEntry {
     }
 
     async fn commit_retirement(self) -> Result<(), AppError> {
-        match self
-            .source
-            .store
-            .put_opts(
+        // A late write can only cause another replay, never remove a replacement.
+        self.writer
+            .put(
                 &self.retirement,
-                Bytes::new().into(),
-                PutMode::Create.into(),
+                Bytes::from(self.version.unwrap_or_default()).into(),
             )
-            .await
-        {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+            .await?;
+        Ok(())
     }
 }
 
@@ -237,6 +237,25 @@ impl SourceReceipt {
 }
 
 impl ArchiveStore {
+    fn receipt_origin(&self, source: &super::durable_roots::RootBackend) -> String {
+        if Arc::ptr_eq(
+            &source.store,
+            self.legacy_staging.as_ref().unwrap_or(&self.inner),
+        ) {
+            return "legacy".into();
+        }
+        let backend = if source.frozen {
+            &self.historical_objects
+        } else {
+            &self.bound_objects
+        };
+        backend
+            .as_ref()
+            .expect("bound root source")
+            .identity
+            .clone()
+    }
+
     pub(crate) async fn acknowledge_source_receipt(
         &self,
         receipt: &SourceReceipt,
@@ -254,32 +273,55 @@ impl ArchiveStore {
     pub(crate) fn source_recovery_scan(
         &self,
     ) -> futures_util::stream::BoxStream<'static, Result<InboxEntry, AppError>> {
+        let writer = match self.root_writer() {
+            Ok(writer) => writer,
+            Err(error) => return stream::once(async move { Err(error) }).boxed(),
+        };
         stream::select_all(self.root_sources().map(|source| {
+            let origin = self.receipt_origin(&source);
+            let writer = writer.clone();
             source
                 .store
                 .list(Some(&Path::from(INBOX)))
                 .map(move |entry| {
                     let source = source.clone();
+                    let origin = origin.clone();
+                    let writer = writer.clone();
                     async move {
                         let meta = entry?;
                         let location = meta.location.to_string();
-                        // S3 LIST omits version IDs. Pin the same generation
-                        // that GET will verify, even for identical replacements.
+                        let retirement = InboxEntry::marker(&origin, &location, &meta)?;
+                        let retired = match writer.get(&retirement).await {
+                            Ok(result)
+                                if result.meta.size == 0
+                                    && InboxEntry::version(&meta).is_none() =>
+                            {
+                                return Ok(None);
+                            }
+                            Ok(result) => Some(ArchiveStore::bounded_result(result, 4096).await?),
+                            Err(object_store::Error::NotFound { .. }) => None,
+                            Err(error) => return Err(AppError::from(error)),
+                        };
                         let meta = if meta.version.is_none() {
                             source.store.head(&meta.location).await?
                         } else {
                             meta
                         };
-                        let retirement = InboxEntry::marker(&location, &meta)?;
-                        match source.store.head(&retirement).await {
-                            Ok(_) => Ok(None),
-                            Err(object_store::Error::NotFound { .. }) => Ok(Some(InboxEntry {
-                                location,
-                                source,
-                                retirement,
-                            })),
-                            Err(error) => Err(AppError::from(error)),
+                        let version = InboxEntry::version(&meta);
+                        if retired
+                            .as_deref()
+                            .is_some_and(|id| Some(id) == version.map(str::as_bytes))
+                        {
+                            return Ok(None);
                         }
+                        Ok(Some(InboxEntry {
+                            location,
+                            source,
+                            retirement,
+                            writer,
+                            origin,
+                            version: version.map(str::to_owned),
+                        }))
                     }
                 })
                 .buffer_unordered(4)
@@ -314,8 +356,12 @@ impl ArchiveStore {
                 },
             )
             .await?;
+        let origin = self.receipt_origin(&source);
         Ok(InboxEntry {
-            retirement: InboxEntry::marker(key, &result.meta)?,
+            retirement: InboxEntry::marker(&origin, key, &result.meta)?,
+            origin,
+            writer: self.root_writer()?,
+            version: InboxEntry::version(&result.meta).map(str::to_owned),
             source,
             location: key.into(),
         })
@@ -328,7 +374,7 @@ mod tests {
     use futures_util::TryStreamExt;
 
     #[tokio::test]
-    async fn recovery_retires_only_the_listed_writable_copy() {
+    async fn recovery_retires_each_origin_on_the_configured_writer() {
         let old = ArchiveStore::memory_for_test();
         let tenant_id = Uuid::now_v7();
         let request_id = Uuid::now_v7();
@@ -386,16 +432,37 @@ mod tests {
         assert!(live.carrier_held(&rotated, historical));
         assert!(!live.carrier_held(&active, bare));
         assert_eq!(frozen.read(&split).await.unwrap(), receipt);
-        frozen.retire(&receipt).await.unwrap();
-        assert_eq!(active.source_recovery_keys().await.unwrap().len(), 2);
-        let entries: Vec<_> = active.source_recovery_scan().try_collect().await.unwrap();
-        let legacy = entries
-            .into_iter()
-            .find(|e| std::sync::Arc::ptr_eq(&e.source.store, &old.inner))
+        let marker = frozen.retirement.clone();
+        let meta = old
+            .inner
+            .head(&Path::from(frozen.location.as_str()))
+            .await
             .unwrap();
+        assert_ne!(
+            marker,
+            InboxEntry::marker(&live.origin, &frozen.location, &meta).unwrap()
+        );
+        let legacy = active
+            .source_recovery_scan()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|e| Arc::ptr_eq(&e.source.store, &old.inner))
+            .unwrap();
+        assert!(!legacy.source.frozen);
+        assert_eq!(legacy.retirement, marker);
+        frozen.retire(&receipt).await.unwrap();
+        assert_eq!(split.source_recovery_keys().await.unwrap().len(), 1);
+        assert!(split.root_writer().unwrap().head(&marker).await.is_ok());
         assert_eq!(legacy.read(&active).await.unwrap(), receipt);
         legacy.retire(&receipt).await.unwrap();
-        assert!(old.source_recovery_keys().await.unwrap().is_empty());
+        assert!(matches!(
+            old.inner.head(&marker).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert_eq!(old.source_recovery_keys().await.unwrap().len(), 1);
+        assert_eq!(active.source_recovery_keys().await.unwrap().len(), 1);
         let entry = active
             .source_recovery_scan()
             .try_next()
@@ -416,8 +483,8 @@ mod tests {
         assert!(active.source_recovery_keys().await.unwrap().is_empty());
 
         // Simulate replacement between the last verified GET and committing
-        // retirement. A late marker for the previous generation cannot hide
-        // (or delete) even a byte-identical republication.
+        // retirement. This memory store assigns a new ETag to identical bytes;
+        // an unversioned S3 store need not do so.
         let key = current.location().unwrap();
         let writer = active.root_writer().unwrap();
         let bytes = Bytes::from(serde_json::to_vec(&current).unwrap());
