@@ -46,7 +46,7 @@ test('ARC shares only locked registry data across compilers and publishes it onc
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
   const [hosted, arc, registry, retry, fetch, reader] = steps;
-  assert.equal(hosted?.if, "runner.environment != 'self-hosted' && inputs.registry-only != 'true'");
+  assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
@@ -66,10 +66,8 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
   assert.equal(reader?.id, 'target');
-  assert.equal(reader?.if, "runner.environment == 'self-hosted' && inputs.registry-only != 'true'");
+  assert.equal(reader?.if, "runner.environment == 'self-hosted'");
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  const metadata = jobs?.['dependency-security']?.steps?.find(step => step.uses === './.github/actions/rust-cache');
-  assert.deepEqual(metadata?.with, { 'registry-only': 'true' });
   assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
   assert.deepEqual(reader?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
   assert.ok(arc.run?.includes('target/debug/deps/*.*'));
@@ -96,7 +94,7 @@ test('ARC shares only locked registry data across compilers and publishes it onc
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const selector = jobs.changes?.['runs-on'] ?? '';
-  const downstreamChecks = ['api-contract', 'archive-contract', 'dependency-security', 'migration-smoke', 'repository-security', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
+  const downstreamChecks = ['api-contract', 'archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
   assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
   for (const key of downstreamChecks) {
     const selector = jobs['api-contract']!['runs-on']!;
@@ -302,9 +300,27 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
     '/package.json', '/package-lock.json', '/web/package-lock.json', '/.github/actions/restore-npm/',
     '/openapi/', '/src/', '/tests/ops/',
   ]);
-  for (const name of ['repository-security', 'dependency-security', 'packaging']) {
-    assert.equal(checkout(name)['sparse-checkout'], undefined, name);
-  }
+  assert.equal(checkout('packaging')['sparse-checkout'], undefined);
+});
+
+test('changes checks out only scope and release inputs without waiting for artifacts', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+  const steps = jobs.changes!.steps!;
+  assert.equal(jobs.changes!.needs, undefined);
+  assert.equal(steps[0]?.run, '${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}');
+  assert.doesNotMatch(JSON.stringify(steps), /artifact|ci-source|RESTORE_CI_SOURCE|sleep /);
+  const checkouts = steps.filter(step => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(checkouts.length, 1);
+  const checkout = checkouts[0]!;
+  assert.equal(checkout.if, undefined);
+  assert.equal(checkout.with?.['fetch-depth'], 2);
+  assert.equal(checkout.with?.['persist-credentials'], false);
+  assert.equal(checkout.with?.['sparse-checkout-cone-mode'], false);
+  assert.ok(checkout.with?.['sparse-checkout']);
+  const fetchBase = steps.find(step => step.env?.BEFORE === '${{ github.event.before }}')!;
+  assert.equal(fetchBase.if, "github.event_name == 'push'");
+  assert.ok(steps.indexOf(checkout) < steps.indexOf(fetchBase));
+  assert.ok(steps.indexOf(fetchBase) < steps.findIndex(step => step.id === 'scope'));
 });
 
 test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
@@ -314,9 +330,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     assert.equal(step['continue-on-error'], true);
     assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
   };
-  const [checkout, pack, upload, advisories, shareAdvisories] = jobs['memory-binary']!.steps!;
-  assert.equal(advisories?.id, 'rustsec');
-  assert.equal(shareAdvisories?.with?.name, 'rustsec-${{ github.sha }}');
+  const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
   assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
   assert.equal(checkout?.with?.['fetch-depth'], 0);
   assert.equal(checkout?.with?.['persist-credentials'], false);
@@ -343,14 +357,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
   assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
   assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const scopeSteps = jobs.changes!.steps!;
-  const hosted = scopeSteps.find(step => step.uses?.startsWith('actions/checkout@') && step.if === "runner.environment != 'self-hosted'");
-  assert.equal(hosted?.with?.['fetch-depth'], 0);
-  const fetchBase = scopeSteps.find(step => step.env?.BEFORE === '${{ github.event.before }}');
-  assert.equal(fetchBase?.if, "runner.environment == 'self-hosted' && github.event_name == 'push'");
-  assert.equal(fetchBase?.env?.BASE_REMOTE, "${{ steps.source-restore.outcome == 'success' && format('{0}/{1}.git', github.server_url, github.repository) || 'origin' }}");
-  assert.ok(fetchBase?.run?.includes('--depth=1 "$BASE_REMOTE" "$BEFORE"'));
-  const consumers = ['changes', 'repository-security', 'dependency-security', 'web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
+  const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
   assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
@@ -366,13 +373,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
     assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
     assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
-    if (name === 'changes') {
-      assert.equal(fallback?.if, "runner.environment == 'self-hosted' && steps.source-restore.outcome != 'success'");
-      assert.equal(fallback?.with?.['fetch-depth'], 2);
-      assert.ok(fallback?.with?.['sparse-checkout']);
-    } else {
-      assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
-    }
+    assert.equal(fallback?.if, "steps.source-restore.outcome != 'success'");
     assert.equal(fallback?.['continue-on-error'], undefined);
     assert.equal(fallback?.with?.['persist-credentials'], false);
   }
@@ -387,6 +388,32 @@ function inOrder(script: string, commands: string[]) {
   }
 }
 
+test('repository and dependency scans run independently on GitHub hosted runners', () => {
+  const ci = read('.github/workflows/ci.yml');
+  assert.doesNotMatch(ci, /repository-security|dependency-security|rustsec|cargo-(audit|deny)|scan-type: fs/i);
+  const { jobs } = parse(ci) as Workflow;
+  assert.ok(jobs?.packaging?.steps?.some(step => step.run === 'npm run typecheck'));
+  const security = parse(read('.github/workflows/security.yml')) as Workflow;
+  assert.deepEqual(Object.keys(security.on ?? {}).sort(), ['schedule', 'workflow_dispatch']);
+  assert.deepEqual(security.on?.schedule, [{ cron: '23 3 * * *' }]);
+  const scans = security.jobs ?? {};
+  assert.deepEqual(Object.keys(scans).sort(), ['dependency-security', 'repository-security']);
+  for (const job of Object.values(scans)) {
+    assert.equal(job['runs-on'], 'ubuntu-latest');
+    assert.equal(job.if, undefined);
+    assert.equal(job.steps?.[0]?.with?.['persist-credentials'], false);
+    assert.ok(!job.steps?.some(step => step['continue-on-error']));
+  }
+  const fs = scans['repository-security']?.steps?.find(step => step.uses?.startsWith('aquasecurity/trivy-action@'))?.with;
+  assert.equal(fs?.['scan-type'], 'fs');
+  assert.equal(fs?.scanners, 'vuln,secret,misconfig');
+  assert.equal(fs?.severity, 'HIGH,CRITICAL');
+  assert.equal(fs?.['exit-code'], 1);
+  const scripts = scans['dependency-security']!.steps!.map(step => step.run).join('\n');
+  inOrder(scripts, ['https://github.com/RustSec/advisory-db db.git', 'db.git.insteadOf',
+    'cargo-deny" --all-features check', 'cargo-audit" audit --deny warnings', 'cargo tree --locked']);
+});
+
 test('runner tools verify cached and downloaded archives before extraction', () => {
   inOrder(read('.github/actions/runner-tool.ts'), [
     "createHash('sha256').update(bytes).digest('hex') === sha",
@@ -394,7 +421,8 @@ test('runner tools verify cached and downloaded archives before extraction', () 
     'process.exit(0)', "execFileSync('curl'", "'--output', destination", 'if (!matches(readFileSync(destination)))',
   ]);
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  const deny = jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
+  const security = parse(read('.github/workflows/security.yml')) as Workflow;
+  const deny = security.jobs?.['dependency-security']?.steps?.find(step => step.run?.includes('cargo-deny-0.20.2-'))?.run ?? '';
   inOrder(deny, [
     'node .github/actions/runner-tool.ts cargo-deny',
     '9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$dir/deny.tar.gz"',
@@ -681,10 +709,8 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
   assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
-  for (const jobName of ['repository-security', 'dependency-security', 'api-contract']) {
-    assert.equal(parsed.jobs?.[jobName]?.needs, 'changes');
-    assert.equal(parsed.jobs?.[jobName]?.if, '${{ !cancelled() }}', `${jobName} must run even if scope detection fails`);
-  }
+  assert.equal(parsed.jobs?.['api-contract']?.needs, 'changes');
+  assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}');
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(parsed.jobs?.changes?.outputs?.backup, '${{ steps.scope.outputs.backup }}');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
@@ -751,7 +777,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   assert.equal(workflow.on?.workflow_dispatch, null, 'dispatch must offer no gate-bypass inputs');
   const jobs = workflow.jobs ?? {};
   const outputs = { rust: 'true', web: 'true', browser_contracts: 'true', migration: 'true', memory: 'true', backup: 'true', plugin_installer: 'true', notes_tag: 'v1.0.0', is_version_tag: 'false', is_prerelease: 'false' };
-  const prerequisites = ['changes', 'repository-security', 'dependency-security', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
+  const prerequisites = ['changes', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
   const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
@@ -763,14 +789,12 @@ test('normal CI dispatch runs all validation and publishes only protected offici
       github, needs, steps, always: () => true, cancelled: () => cancelled, startsWith: (value: string, prefix: string) => value.startsWith(prefix),
     }) === true;
   };
-  for (const name of ['publish-ghcr', 'api-contract', 'repository-security', 'dependency-security']) {
+  for (const name of ['publish-ghcr', 'api-contract']) {
     assert.equal(admits(jobs[name]?.if, true), false, `${name}: a cancelled dispatch does not schedule new work`);
     assert.equal(admits(jobs[name]?.if), true);
   }
   needs.changes!.result = 'failure';
-  for (const name of ['api-contract', 'repository-security', 'dependency-security']) {
-    assert.equal(admits(jobs[name]?.if), true);
-  }
+  assert.equal(admits(jobs['api-contract']?.if), true);
   needs.changes!.result = 'success';
   for (const name of ['publish-ghcr', 'verify-ghcr-release']) {
     assert.equal(admits(jobs[name]?.if), true, `${name}: protected official master`);

@@ -100,6 +100,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(fallback.scopes, fullPlugin);
       assert.equal(fallback.evidence.force_full, true);
     }
+    const rustWithoutBrowser = { ...fullPlugin, browser_contracts: 'false' };
     for (const path of ['src/runtime.rs', 'tests/load/memory.ts']) {
       git('read-tree', actualBase);
       mkdirSync(join(temporary, 'tests/load'), { recursive: true });
@@ -109,7 +110,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const verifiedMerge = commit('merge candidate', actualBase, candidate);
       git('update-ref', 'HEAD', verifiedMerge);
       const resolved = resolve(verifiedMerge, candidate);
-      assert.deepEqual(resolved.scopes, (path.startsWith('src/') ? fullPlugin : full), path);
+      assert.deepEqual(resolved.scopes, (path.startsWith('src/') ? rustWithoutBrowser : full), path);
       assert.equal(resolved.backup, 'false', path);
     }
     const leaf = 'src/api/proxy/lifecycle/cancellation.rs';
@@ -133,7 +134,8 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [['tests/cucumber.rs', 'tests/steps/request_steps.rs'], { ...staticContractsOnly, rust: 'true' },
         { ...full, memory: 'false' }],
       [['src/api/proxy/tests/soonest_reset.rs', 'src/api/proxy/routing.rs'], requestOnly],
-      [['src/worker/oauth_refresh_cas_tests.rs', 'src/worker.rs'], fullPlugin],
+      [['src/worker/oauth_refresh_cas_tests.rs', 'src/worker.rs'], rustWithoutBrowser],
+      [['src/archive/objects.rs', 'src/worker.rs'], rustWithoutBrowser],
       [requestPaths, requestOnly],
       [['src/db/migrations/mod.rs', 'src/db/migrations/online173_tests.rs', 'src/db/migrations/terminal_order.rs',
         terminal, 'src/db/tests/terminal_stats_write/recovery.rs', 'src/worker.rs'], requestOnly],
@@ -148,8 +150,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
         'src/plugin/provider_forward.rs', 'src/plugin/provider_forward/retry.rs'], { ...runtimeOnly, plugin_installer: 'true' }],
       [[conversation, 'src/db/requests/conversations/archive_readiness_tests.rs', terminal, 'src/worker.rs'], full],
       [['src/db/allocation.rs', 'src/db/allocation_history.rs'], runtimeOnly],
-      ...['src/api/web.rs', 'src/provider/catalog.rs', 'src/config.rs', 'web/src/operator/RuntimeSettings.tsx',
-        'tests/load/postgres_explain.ts', 'tests/load/seed_postgres_observability.sql', 'src/db/stats_lock_extra.rs',
+      ...['src/config.rs', 'src/db/stats_lock_extra.rs']
+        .map((other): [string[], typeof full] => [[statsLock, other], rustWithoutBrowser]),
+      ...['src/api/web.rs', 'src/provider/catalog.rs', 'web/src/operator/RuntimeSettings.tsx',
+        'tests/load/postgres_explain.ts', 'tests/load/seed_postgres_observability.sql',
         'schemas/key-create.schema.json', 'migrations/common/0174_change.sql']
         .map((other): [string[], typeof full] => [[statsLock, other], fullPlugin]),
       [[docs], staticContractsOnly],
@@ -167,10 +171,11 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[sql, 'migrations/postgres/0001_init.sql'], fullPlugin],
     ];
     for (const other of [
-      'src/bin/install-plugin-oci.rs', 'web/App.tsx', 'src/api/routes/control.rs', 'openapi/openapi.yaml',
-      'src/db/credentials/service_tokens.rs', 'src/db/session_analytics.rs', 'src/db/plugin_installer_network.rs',
-      'src/db/requests/data.sql', 'src/db/requests_extra.rs', 'unknown.txt', sql,
+      'web/App.tsx', 'openapi/openapi.yaml', 'src/db/credentials/service_tokens.rs', 'src/db/session_analytics.rs',
+      'src/db/requests/data.sql', 'unknown.txt', sql,
     ]) matrix.push([[leaf, other], fullPlugin]);
+    for (const other of ['src/bin/install-plugin-oci.rs', 'src/api/routes/control.rs',
+      'src/db/plugin_installer_network.rs', 'src/db/requests_extra.rs']) matrix.push([[leaf, other], rustWithoutBrowser]);
     for (const [paths, expected, fileListScope] of matrix) {
       git('read-tree', actualBase);
       for (const path of paths) {
@@ -227,7 +232,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const checkout = commit('verified rename', base, candidate); git('update-ref', 'HEAD', checkout);
       assert.match(git('diff', '--name-status', '--find-renames=100%', base, checkout), /^R100\t/m);
       const renamed = resolve(checkout, candidate);
-      assert.deepEqual(renamed.scopes, fullPlugin, `${from} -> ${to}`);
+      assert.deepEqual(renamed.scopes, from === statsLock || to === statsLock ? rustWithoutBrowser : fullPlugin, `${from} -> ${to}`);
       assert.equal(renamed.archive, String(from === statsLock || to === statsLock));
     }
     git('update-ref', 'HEAD', prHead);
