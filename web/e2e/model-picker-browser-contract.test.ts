@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -17,7 +18,7 @@ test('filters are non-modal themed popovers and model selection is searchable by
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
-    page.setDefaultTimeout(5_000);
+    setFixtureTimeouts(page, 5_000);
     const pageErrors: string[] = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));
     const writes: string[] = [];
