@@ -1399,7 +1399,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
         .await
         .unwrap();
     fixture.state.pending_terminals =
-        crate::proxy_lifecycle::pending_terminal::Journal::with_archive(
+        crate::proxy_lifecycle::pending_terminal::Journal::replacement_for_test(
             directory.clone(),
             fixture.state.db.independent_persistence_pool(),
             fixture.state.archive.clone(),
