@@ -98,11 +98,10 @@ mod requests;
 mod stats_lock;
 mod usage_rollup_sql;
 pub(crate) use requests::EarlyRequestTerminal;
-#[allow(unused_imports)] // Consumed by the separately owned API receipt integration.
 pub(crate) use requests::pending_settlement::{
-    FirstDispatch, PendingProxySettlementAck, PendingProxySettlementClaim,
+    DispatchPlan, FirstDispatch, PendingProxySettlementAck, PendingProxySettlementClaim,
     PendingProxySettlementEvidence, PendingProxySettlementRecovery,
-    PendingProxySettlementRecoveryPage, PendingProxySettlementRecoveryScan,
+    PendingProxySettlementRecoveryScan,
 };
 #[allow(unused_imports)] // Separately owned API journal integration.
 pub(crate) use requests::{PendingProxyOperationalTerminal, PendingProxyOperationalTerminalAck};
@@ -306,8 +305,7 @@ pub use routing::{
     UpdateRoutedModelRouteInput,
 };
 pub(crate) use routing::{
-    GrantedModelCapabilitySource, UpstreamAttemptAdmission, UpstreamFailureKind,
-    UpstreamTransportDiagnostic, upstream_probe_heartbeat_interval,
+    GrantedModelCapabilitySource, UpstreamFailureKind, UpstreamTransportDiagnostic,
 };
 pub use upstream_account_availability::{
     UpstreamAccountAvailability, UpstreamAccountAvailabilityFilter,

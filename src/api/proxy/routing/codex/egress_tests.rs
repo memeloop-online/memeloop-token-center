@@ -132,7 +132,6 @@ impl Fixture {
             component_request: None,
             responses_chat: None,
             upstream_path: codex_transport::RESPONSES_PATH,
-            wait_for_compaction: false,
             compact_v2_bridge: false,
             wrap_compact_as_sse: false,
             responses_anthropic: None,
@@ -166,7 +165,7 @@ impl Fixture {
             request_id: Uuid::new_v4(),
             candidate_rank: 1,
             outbound_attempt: 1,
-            transport_policy: runtime_transport_policy(&Value::Null, 1).unwrap(),
+            transport_policy: runtime_transport_policy(&Value::Null).unwrap(),
             deadline: CodexRequestDeadline {
                 request: None,
                 read_inactivity: std::time::Duration::from_secs(30),

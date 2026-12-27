@@ -40,9 +40,9 @@ const required = (name: string): string => {
 const command = ['test', '--locked', '--lib', 'antigravity_mixed_process_adapter', '--', '--ignored', '--nocapture'];
 const proofs: object[] = [];
 const baseState = required('MTC_MIXED_STATE');
-for (const [direction, firstHost, secondHost, database] of [
-  ['old-submit-new-observe', 'MTC_OLD_HOST', 'MTC_NEW_HOST', 'mixed_old_submit'],
-  ['new-submit-old-observe', 'MTC_NEW_HOST', 'MTC_OLD_HOST', 'mixed_new_submit'],
+for (const [direction, submitterHost, database] of [
+  ['old-submit-new-observe', 'MTC_OLD_HOST', 'mixed_old_submit'],
+  ['new-submit-old-observe', 'MTC_NEW_HOST', 'mixed_new_submit'],
 ] as const) {
   const entered = event(), release = event(), done = event(), bootstrap = event();
   let posts = 0;
@@ -62,7 +62,7 @@ for (const [direction, firstHost, secondHost, database] of [
           case '/bootstrap': bootstrap.signal(); break;
           case '/release': release.signal(); break;
           case '/submitter-done': done.signal(); break;
-          case '/wait-upstream': await bounded(entered.promise, 110000, 'upstream timeout'); break;
+          case '/wait-upstream': bootstrap.signal(); await bounded(entered.promise, 110000, 'upstream timeout'); break;
           case '/wait-submitter-done': await bounded(done.promise, 110000, 'submitter timeout'); break;
           default: reply(404); return;
         }
@@ -83,11 +83,17 @@ for (const [direction, firstHost, secondHost, database] of [
   const env = { ...process.env, MTC_MIXED_CONTROL: `http://127.0.0.1:${address.port}`,
     MTC_MIXED_STATE: state,
     MTC_DUAL_HOST_DATABASE_URL: `postgres://contract:local-contract@localhost:5432/${database}` };
-  const submitter = start('cargo', command, required(firstHost), { ...env, MTC_MIXED_ROLE: 'submitter' });
-  let observer: ReturnType<typeof start> | undefined;
+  // Roll forward in schema order. Either live process can own the POST, but
+  // starting an older binary against an already upgraded DB tests a downgrade.
+  const launch = (host: string) => start('cargo', command, required(host), {
+    ...env, MTC_MIXED_ROLE: host === submitterHost ? 'submitter' : 'observer',
+  });
+  const older = launch('MTC_OLD_HOST');
+  let newer: ReturnType<typeof start> | undefined;
   try {
-    await bounded(bootstrap.promise, 110000, `${direction}: submitter bootstrap failed`);
-    observer = start('cargo', command, required(secondHost), { ...env, MTC_MIXED_ROLE: 'observer' });
+    await bounded(bootstrap.promise, 110000, `${direction}: old host bootstrap failed`);
+    newer = launch('MTC_NEW_HOST');
+    const [submitter, observer] = submitterHost === 'MTC_OLD_HOST' ? [older, newer] : [newer, older];
     assert.equal(await bounded(observer.exited, 180000, `${direction}: observer timeout`), 0, `${direction}: observer failed`);
     assert.equal(await bounded(submitter.exited, 30000, `${direction}: submitter timeout`), 0, `${direction}: submitter failed`);
     assert.equal(posts, 1, `${direction}: upstream dispatch count`);
@@ -95,7 +101,7 @@ for (const [direction, firstHost, secondHost, database] of [
       balance_micros: 700000, replay: 'image_result_not_retained' });
   } finally {
     release.signal();
-    await Promise.all([terminate(submitter), terminate(observer)]);
+    await Promise.all([terminate(older), terminate(newer)]);
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }

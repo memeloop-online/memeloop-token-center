@@ -31,17 +31,15 @@ fn record_preparation_failure(
     error: Option<&AppError>,
 ) {
     let failure_category = log_preparation_failure(request_id, route.account_id, error);
-    super::probe::record_preparation_failure(
+    UpstreamAttemptGuard::new(
         state,
-        super::probe::PreparationFailure {
-            request_id,
-            route_id: route.route_id,
-            upstream_account_id: route.account_id,
-            credential_generation: route.credential_generation,
-            transport_revision: route.transport_revision,
-            failure_stage: failure_category,
-        },
-    );
+        request_id,
+        route.route_id,
+        route.account_id,
+        route.credential_generation,
+        route.transport_revision,
+    )
+    .record_preparation_failure(failure_category);
 }
 
 pub(super) async fn send_reqwest_proxy_route(
@@ -185,16 +183,7 @@ async fn send_reqwest_proxy_route_once(
     outbound_attempt: usize,
     selected: Option<crate::db::egress::SelectedEgress>,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
-    let selected = selected.or_else(|| {
-        let mut selected = crate::db::egress::SelectedEgress::capture(
-            transport_credential.proxy().map(|value| value.0),
-        )
-        .ok()?;
-        if transport_credential.proxy().is_none() {
-            selected.kind = "direct".into();
-        }
-        Some(selected)
-    });
+    let selected = selected.or_else(|| dispatch::selected_egress(transport_credential));
     send_reqwest_proxy_route_with_preparation(
         state,
         headers,
@@ -342,12 +331,17 @@ where
         )
         .map_err(|_| ProxySendError::CandidateUnavailable)?;
     }
-    let upstream_activity = state.metrics.active_upstream(&route.route.driver, "proxy");
-    let upstream_started = Instant::now();
-    let request_body = super::codex::send_diagnostics::BodyConsumption::default();
-    let mut egress_recorder = None;
-    let observe_error = |error: Option<&reqwest::Error>| {
-        let evidence = send_error_evidence(error);
+    let attempt = dispatch::HttpAttempt::new(state, &route.route, "proxy", request, None)
+        .track_proxy(request_id, outbound_attempt, selected);
+    let account_bearer = attempt.headers().is_some_and(|headers| {
+        super::oauth_rejection::uses_account_bearer(headers, &route.route.credential)
+    });
+    let outcome = attempt.execute_once().await;
+    if !outcome.dispatched {
+        return Err(ProxySendError::CandidateUnavailable);
+    }
+    if let Err(error) = &outcome.result {
+        let evidence = send_error_evidence(Some(error));
         tracing::warn!(
             %request_id,
             upstream_account_id = %route.route.account_id,
@@ -361,67 +355,25 @@ where
             io_error_kind = evidence.io_kind,
             io_raw_os_error = evidence.io_raw_os_error,
             hyper_timeout = evidence.hyper_timeout,
-            reqwest_timeout = error.is_some_and(reqwest::Error::is_timeout),
+            reqwest_timeout = error.is_timeout(),
             response_headers_received = false,
-            elapsed_ms = upstream_started.elapsed().as_millis() as u64,
+            elapsed_ms = outcome.elapsed.as_millis() as u64,
             total_deadline_policy = "inference_completion_or_cancellation",
             wire_delivery_state = "unknown",
             "upstream send failed before response headers"
         );
-    };
-    let (client, prepared) = request.build_split();
-    let upstream_result = match prepared {
-        Err(error) => Err(error),
-        Ok(mut request) => {
-            request_body.attach(&mut request);
-            egress_recorder = super::codex::egress::AttemptRecorder::begin_http(
-                state,
-                &route.route,
-                request_id,
-                outbound_attempt,
-                selected,
-                request_body,
-            );
-            IndependentProbeTarget::dispatched(&route.route);
-            let account_bearer = super::oauth_rejection::uses_account_bearer(
-                request.headers(),
-                &route.route.credential,
-            );
-            let send_observation = proxy_diagnostics::UpstreamSend::start(
-                proxy_diagnostics::Context::for_request(request_id),
-                outbound_attempt,
-                1,
-            );
-            match client.execute(request).await {
-                Err(error) => {
-                    observe_error(Some(&error));
-                    Err(error)
-                }
-                Ok(response) => {
-                    send_observation.headers_available(response.status().as_u16());
-                    super::oauth_rejection::observe(
-                        state,
-                        route.route.account_id,
-                        route.route.credential_generation,
-                        response.status(),
-                        account_bearer,
-                    )
-                    .await;
-                    IndependentProbeTarget::response(response.status());
-                    Ok(response)
-                }
-            }
-        }
     }
-    .map_err(classify_reqwest_send_error);
-    state.metrics.observe_upstream(
-        &route.route.driver,
-        "proxy",
-        upstream_result.as_ref().ok().map(reqwest::Response::status),
-        upstream_started.elapsed(),
-    );
-    match upstream_result {
-        Ok(response) => {
+    match outcome.result.map_err(classify_reqwest_send_error) {
+        Ok(received) => {
+            super::oauth_rejection::observe(
+                state,
+                route.route.account_id,
+                route.route.credential_generation,
+                received.raw.status(),
+                account_bearer,
+            )
+            .await;
+            let response = &received.raw;
             let sent = url::Url::parse(&network::upstream_api_url(
                 &transport_base_url(route),
                 route.upstream_path,
@@ -455,10 +407,7 @@ where
                         .then_some(super::SupplierAdmissionAuthority::HttpJsonQueue)
                 })
             });
-            let (response, egress_selection) = super::codex::egress::observe_response(
-                UpstreamResponse::Reqwest(response),
-                egress_recorder,
-            );
+            let (response, egress_selection) = received.into_observed();
             let response = if route.compact_v2_bridge {
                 translate_compact_carrier(
                     response,
@@ -518,7 +467,7 @@ where
                 preoutput_replay_proven: false,
                 egress_selection,
                 response,
-                upstream_activity,
+                upstream_activity: outcome.activity,
                 codex_retry: CodexRetryTerminalGuard::inactive(),
                 sse_framing_limits,
             })
@@ -1241,7 +1190,6 @@ mod tests {
             component_request: None,
             responses_chat: None,
             upstream_path: "/v1/chat/completions",
-            wait_for_compaction: false,
             compact_v2_bridge: false,
             wrap_compact_as_sse: false,
             responses_anthropic: None,
@@ -1948,7 +1896,6 @@ mod tests {
                 component_request: None,
                 responses_chat: None,
                 upstream_path: "/v1/chat/completions",
-                wait_for_compaction: false,
                 compact_v2_bridge: false,
                 wrap_compact_as_sse: false,
                 responses_anthropic: None,
@@ -2058,47 +2005,12 @@ mod tests {
             component_request: None,
             responses_chat: None,
             upstream_path: "/v1/chat/completions",
-            wait_for_compaction: false,
             compact_v2_bridge: false,
             wrap_compact_as_sse: false,
             responses_anthropic: None,
         };
-        let pool = sqlx::AnyPool::connect(&state.config.database_url)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO upstream_accounts (
-                 id, tenant_id, name, driver, auth_kind, config_json, status,
-                 credential_generation, created_at, updated_at
-             ) VALUES ($1, $2, 'preparation-test', 'http-json', 'none', '{}', 'active', 7, 0, 42)",
-        )
-        .bind(account_id.to_string())
-        .bind(Uuid::now_v7().to_string())
-        .execute(&pool)
-        .await
-        .unwrap();
-        let admission = state
-            .db
-            .claim_upstream_account_attempt_at_revision_with_health_config(
-                account_id,
-                7,
-                42,
-                state.config.upstream_health,
-                Some(current_gateway_failure_domain()),
-            )
-            .await
-            .unwrap();
-        assert!(admission.is_healthy());
-        let mut guard = UpstreamAttemptGuard::new(
-            &state,
-            request_id,
-            route.route.route_id,
-            account_id,
-            7,
-            42,
-            admission,
-            None,
-        );
+        let mut guard =
+            UpstreamAttemptGuard::new(&state, request_id, route.route.route_id, account_id, 7, 42);
         let result = send_reqwest_proxy_route_with_preparation(
             &state,
             &HeaderMap::new(),
@@ -2140,7 +2052,7 @@ mod tests {
             );
         }
         assert!(classify_attempt_failure(&result, None).is_none());
-        guard.complete(UpstreamAttemptTerminal::Inconclusive).await;
+        guard.complete(UpstreamAttemptTerminal::Inconclusive);
         state.routing_persistence.drain_for_test().await;
         let diagnostics = state
             .db
@@ -2157,14 +2069,13 @@ mod tests {
         assert_eq!(diagnostic.transport_revision, 42);
         assert_eq!(diagnostic.failure_kind, "preparation");
         assert_eq!(diagnostic.failure_stage, "destination_rejected");
-        // The queue accepts both the diagnostic and the terminal probe completion.
+        // An undispatched attempt has only the preparation diagnostic.
         assert!(
             queue.contains(
-                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 2\n"
+                "memeloop_token_center_routing_persistence_total{outcome=\"accepted\"} 1\n"
             ),
             "{queue}"
         );
-        pool.close().await;
     }
 
     #[tokio::test]

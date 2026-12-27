@@ -22,15 +22,16 @@ fn exact_models_require_an_explicit_profile_and_keep_text_protocols() {
         assert_eq!(adapter.catalog_modalities(), &["video"]);
         assert!(adapter.supports_modality("video"));
         assert!(!adapter.supports_modality("image"));
-        adapter.normalize_input(&mut input()).unwrap();
         // A configured seconds/job price must not turn provider tokens into
         // seconds/jobs. Even a token price is insufficient without a native
         // reservation bound and durable supplier receipt in the lifecycle.
         for unit in ["second", "job", "token", "megapixel"] {
-            assert!(adapter.estimated_units(unit, &input()).is_err());
+            assert!(adapter.prepare_input(unit, &mut input()).is_err());
         }
         assert_eq!(
-            adapter.estimated_units("million_tokens", &input()).unwrap(),
+            adapter
+                .prepare_input("million_tokens", &mut input())
+                .unwrap(),
             0
         );
         let body = submit_body(model, &input()).unwrap();

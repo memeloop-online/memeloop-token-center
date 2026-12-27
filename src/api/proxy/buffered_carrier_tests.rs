@@ -363,19 +363,72 @@ fn object_store_failure_is_local_health_evidence_with_distinct_code() {
     );
 }
 
-#[tokio::test]
-async fn ram_credit_delivers_small_response_with_unreachable_object_backend() {
+async fn s3_archive(endpoint: String) -> crate::archive::ArchiveStore {
     let mut config = crate::config::Config::for_test("sqlite::memory:".into());
     config.archive_backend = crate::config::ArchiveBackend::S3;
-    config.s3_endpoint = Some("http://127.0.0.1:9".into());
+    config.s3_endpoint = Some(endpoint);
     config.s3_bucket = Some("unavailable-fixture".into());
     config.s3_access_key = Some("synthetic-fixture".into());
     config.s3_secret_key = Some("synthetic-fixture".into());
     config.s3_region = "us-east-1".into();
     config.s3_allow_http = true;
-    let archive = crate::archive::ArchiveStore::from_config(&config)
+    crate::archive::ArchiveStore::from_config(&config)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn failed_or_stalled_spill_returns_once_and_releases_capture_credit() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    let budget = Arc::new(crate::gateway_body::memory::ProxyMemoryBudget::new(
+        256 * 1024,
+    ));
+    // Leave one page for capture, but none for conversion alongside it.
+    let blocker = budget.temporary(192 * 1024).unwrap();
+    let baseline = budget.snapshot();
+    let memory = budget.reservation();
+    for (delay, wait) in [
+        (Duration::ZERO, Duration::from_secs(10)),
+        (Duration::from_secs(10), Duration::from_millis(500)),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(403).set_delay(delay))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let polls = Arc::new(AtomicUsize::new(0));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_captured(
+                response(Bytes::from_static(b"{}"), polls.clone()),
+                1024,
+                ResponseCaptureContext {
+                    memory: &memory,
+                    budget: budget.clone(),
+                    archive: s3_archive(server.uri()).await,
+                    request_id: Uuid::now_v7(),
+                    conversation: None,
+                    wait,
+                    conversion_ready: None,
+                    adapter_envelope: 0,
+                },
+            ),
+        )
+        .await
+        .expect("neither failed nor pending PUTs may strand conversion");
+        assert!(matches!(result, Err(BoundedUpstreamError::ObjectStore)));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.snapshot(), baseline);
+    }
+    drop(blocker);
+    assert_eq!(budget.snapshot().0, 0);
+}
+
+#[tokio::test]
+async fn ram_credit_delivers_small_response_with_unreachable_object_backend() {
+    let archive = s3_archive("http://127.0.0.1:9".into()).await;
     let budget = Arc::new(crate::gateway_body::memory::ProxyMemoryBudget::new(
         2 * 1024 * 1024,
     ));

@@ -836,21 +836,15 @@ pub(super) async fn cancel_internal_generation(
     let tenant = management_tenant(&service, query.tenant_external_id)?.ok_or_else(|| {
         AppError::BadRequest("tenant_external_id is required when cancelling a generation".into())
     })?;
-    let scoped = state
+    let mut scoped = state
         .db
         .operator_generation_job(Some(&tenant), job_id)
         .await?;
-    let job = state
+    scoped.job = state
         .db
         .cancel_generation_job(scoped.key_id, job_id)
         .await?;
-    Ok(Json(crate::model::OperatorGenerationJobView {
-        job,
-        tenant_external_id: scoped.tenant_external_id,
-        key_id: scoped.key_id,
-        key_alias: scoped.key_alias,
-        currency: scoped.currency,
-    }))
+    Ok(Json(scoped))
 }
 
 pub(super) async fn internal_request_asset(

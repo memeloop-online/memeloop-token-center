@@ -4664,7 +4664,7 @@ async fn openai_image_rejection_is_forwarded_without_retention(world: &mut Token
         .synchronous_request_id
         .expect("rejected synchronous image request id");
     let replay = replay_openai_compatible_image(world).await;
-    assert_eq!(replay.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
     let expected_request_id = request_id.to_string();
     assert_eq!(
         replay
@@ -4700,7 +4700,7 @@ async fn openai_image_rejection_is_forwarded_without_retention(world: &mut Token
         .json::<Value>()
         .await
         .expect("rejected image detail JSON");
-    assert_eq!(detail["status_code"], 502);
+    assert_eq!(detail["status_code"], 400);
     assert_eq!(detail["error_code"], "upstream_http_400");
     assert_eq!(detail["cost"], "0");
     assert!(detail["response_body"].is_null());

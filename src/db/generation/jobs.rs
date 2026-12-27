@@ -10,6 +10,53 @@ use finish::{generation_assets_match, insert_generation_assets_in_transaction};
 
 const GENERATION_REQUEST_METADATA: &str =
     "metadata-only-json:{\"kind\":\"generation\",\"media_archived\":false}";
+pub(super) const JOB_COLUMNS: &str = "j.id, j.created_at, j.updated_at, j.completed_at,
+    j.public_model, j.driver, j.billing_unit_snapshot, j.status, j.upstream_job_id,
+    j.estimated_units, j.billed_units, j.cost_micros, j.error_code, j.result_json,
+    j.lease_owner, j.lease_expires_at,
+    CAST(CASE WHEN j.staged_assets_json IS NULL THEN 0 ELSE 1 END AS BIGINT) AS finalizing";
+
+fn generation_replay_query() -> String {
+    format!(
+        "SELECT {JOB_COLUMNS}, j.request_hash FROM generation_jobs j
+             WHERE j.key_id = $1 AND j.client_idempotency_key = $2"
+    )
+}
+
+/// The stored driver determines how the effective input was normalized.
+/// Never expose the saved job before checking that same effective hash.
+pub(crate) struct GenerationReplay {
+    job: GenerationJobView,
+    request_hash: Option<String>,
+    lease_expires_at: Option<i64>,
+}
+
+impl GenerationReplay {
+    fn from_row(row: AnyRow) -> Result<Self, AppError> {
+        Ok(Self {
+            request_hash: row.try_get("request_hash")?,
+            lease_expires_at: row.try_get("lease_expires_at")?,
+            job: generation_job_view(row)?,
+        })
+    }
+
+    fn expired_preparation(&self, now: i64) -> bool {
+        self.job.status == "preparing" && self.lease_expires_at.is_some_and(|at| at <= now)
+    }
+
+    pub(crate) fn driver(&self) -> &str {
+        &self.job.driver
+    }
+
+    pub(crate) fn checked_job(self, hash: &str) -> Result<GenerationJobView, AppError> {
+        if self.request_hash.as_deref() != Some(hash) {
+            return Err(AppError::BadRequest(
+                "Idempotency-Key was already used for a different generation request".into(),
+            ));
+        }
+        Ok(self.job)
+    }
+}
 
 pub struct CreateGenerationJobInput {
     pub job_id: Uuid,
@@ -115,51 +162,22 @@ impl Database {
 }
 
 impl Database {
-    pub async fn create_generation_job(
-        &self,
-        input: CreateGenerationJobInput,
-    ) -> Result<GenerationJobView, AppError> {
-        match self.create_generation_job_idempotent(input, None).await? {
-            CreateGenerationJobResult::Created(job) => Ok(job),
-            CreateGenerationJobResult::Replayed(_) => {
-                Err(AppError::internal("jobs_create_generation_job_1"))
-            }
-        }
-    }
-
-    pub async fn generation_job_by_idempotency(
+    pub(crate) async fn generation_job_by_idempotency(
         &self,
         key_id: Uuid,
-        idempotency: &GenerationJobIdempotency,
-    ) -> Result<Option<GenerationJobView>, AppError> {
-        validate_generation_job_idempotency(idempotency)?;
-        let row = sqlx::query(
-            "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json, request_hash, lease_expires_at FROM generation_jobs WHERE key_id = $1 AND client_idempotency_key = $2",
-        )
-        .bind(key_id.to_string())
-        .bind(&idempotency.key)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let existing_hash: Option<String> = row.try_get("request_hash")?;
-        if existing_hash.as_deref() != Some(idempotency.request_hash.as_str()) {
-            return Err(AppError::BadRequest(
-                "Idempotency-Key was already used for a different generation request".into(),
-            ));
-        }
-        let status: String = row.try_get("status")?;
-        let lease_expires_at: Option<i64> = row.try_get("lease_expires_at")?;
-        if status == "preparing"
-            && lease_expires_at.is_some_and(|expires_at| expires_at <= unix_millis())
-        {
-            // The request owner died after admission but before CAS attach.
-            // Let start_generation_job acquire the idempotency lock and take
-            // over the expired preparation without reserving again.
-            return Ok(None);
-        }
-        Ok(Some(generation_job_view(row)?))
+        client_key: &str,
+    ) -> Result<Option<GenerationReplay>, AppError> {
+        validate_idempotency_key(client_key, "Idempotency-Key")?;
+        let replay = sqlx::query(sqlx::AssertSqlSafe(generation_replay_query()))
+            .bind(key_id.to_string())
+            .bind(client_key)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(GenerationReplay::from_row)
+            .transpose()?;
+        // Taking over a dead preparation is a write: require normal route
+        // authorization and the idempotency lock in start_generation_job.
+        Ok(replay.filter(|row| !row.expired_preparation(unix_millis())))
     }
 
     /// Atomically admits an asynchronous generation request.
@@ -232,28 +250,16 @@ impl Database {
                 }
             }
 
-            if let Some(row) = sqlx::query(
-                "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json, request_hash, lease_expires_at FROM generation_jobs WHERE key_id = $1 AND client_idempotency_key = $2",
-            )
-            .bind(input.key.key_id.to_string())
-            .bind(&idempotency.key)
-            .fetch_optional(&mut *transaction)
-            .await?
+            if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(generation_replay_query()))
+                .bind(input.key.key_id.to_string())
+                .bind(&idempotency.key)
+                .fetch_optional(&mut *transaction)
+                .await?
             {
-                let existing_hash: Option<String> = row.try_get("request_hash")?;
-                if existing_hash.as_deref() != Some(idempotency.request_hash.as_str()) {
-                    transaction.rollback().await?;
-                    return Err(AppError::BadRequest(
-                        "Idempotency-Key was already used for a different generation request"
-                            .into(),
-                    ));
-                }
-                let status: String = row.try_get("status")?;
-                let lease_expires_at: Option<i64> = row.try_get("lease_expires_at")?;
-                let replayed = generation_job_view(row)?;
-                if status == "preparing"
-                    && lease_expires_at.is_some_and(|expires_at| expires_at <= now)
-                {
+                let replay = GenerationReplay::from_row(row)?;
+                let expired = replay.expired_preparation(now);
+                let replayed = replay.checked_job(&input.request_hash)?;
+                if expired {
                     let claimed = sqlx::query(
                         "UPDATE generation_jobs SET lease_expires_at = $1, updated_at = $2 WHERE id = $3 AND key_id = $4 AND status = 'preparing' AND lease_expires_at <= $5",
                     )
@@ -320,11 +326,12 @@ impl Database {
             return self
                 .generation_job_by_idempotency(
                     input.key.key_id,
-                    idempotency.ok_or(AppError::internal("jobs_site_1"))?,
+                    &idempotency.ok_or(AppError::internal("jobs_site_1"))?.key,
                 )
                 .await?
-                .map(CreateGenerationJobResult::Replayed)
-                .ok_or(AppError::internal("jobs_site_2"));
+                .ok_or(AppError::internal("jobs_site_2"))?
+                .checked_job(&input.request_hash)
+                .map(CreateGenerationJobResult::Replayed);
         }
 
         let tenant_id = input.key.tenant_id.to_string();
@@ -371,6 +378,7 @@ impl Database {
             driver: input.driver,
             billing_unit: input.billing_unit,
             status: "preparing".to_owned(),
+            can_cancel: false,
             upstream_job_id: None,
             estimated_units: input.estimated_units,
             billed_units: None,
@@ -714,18 +722,14 @@ impl Database {
         Ok(expired)
     }
 
-    pub async fn create_generation_job_idempotent(
+    pub async fn create_generation_job(
         &self,
         input: CreateGenerationJobInput,
-        idempotency: Option<&GenerationJobIdempotency>,
-    ) -> Result<CreateGenerationJobResult, AppError> {
-        if let Some(idempotency) = idempotency {
-            validate_generation_job_idempotency(idempotency)?;
-        }
+    ) -> Result<GenerationJobView, AppError> {
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
-        let inserted = sqlx::query(
-            "INSERT INTO generation_jobs (id, tenant_id, key_id, upstream_account_id, reservation_id, public_model, upstream_model, driver, status, request_object, estimated_units, billing_unit_snapshot, micros_per_unit_snapshot, client_idempotency_key, request_hash, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT(key_id, client_idempotency_key) DO NOTHING",
+        sqlx::query(
+            "INSERT INTO generation_jobs (id, tenant_id, key_id, upstream_account_id, reservation_id, public_model, upstream_model, driver, status, request_object, estimated_units, billing_unit_snapshot, micros_per_unit_snapshot, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11, $12, $13, $13, $13)",
         )
         .bind(input.job_id.to_string())
         .bind(input.key.tenant_id.to_string())
@@ -739,36 +743,9 @@ impl Database {
         .bind(input.estimated_units)
         .bind(&input.billing_unit)
         .bind(input.micros_per_unit)
-        .bind(idempotency.map(|value| value.key.as_str()))
-        .bind(idempotency.map(|value| value.request_hash.as_str()))
-        .bind(now)
-        .bind(now)
         .bind(now)
         .execute(&mut *transaction)
         .await?;
-        if inserted.rows_affected() == 0 {
-            let row = sqlx::query(
-                "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json, request_hash, reservation_id FROM generation_jobs WHERE key_id = $1 AND client_idempotency_key = $2",
-            )
-            .bind(input.key.key_id.to_string())
-            .bind(idempotency.map(|value| value.key.as_str()))
-            .fetch_one(&mut *transaction)
-            .await?;
-            let existing_hash: Option<String> = row.try_get("request_hash")?;
-            let existing_reservation_id = parse_uuid(row.try_get("reservation_id")?)?;
-            let replayed = generation_job_view(row)?;
-            transaction.commit().await?;
-
-            if existing_reservation_id != input.reservation.id {
-                self.settle_usage(&input.reservation, 0, 0).await?;
-            }
-            if existing_hash.as_deref() != idempotency.map(|value| value.request_hash.as_str()) {
-                return Err(AppError::BadRequest(
-                    "Idempotency-Key was already used for a different generation request".into(),
-                ));
-            }
-            return Ok(CreateGenerationJobResult::Replayed(replayed));
-        }
         let tenant_id = input.key.tenant_id.to_string();
         let key_id = input.key.key_id.to_string();
         let request_id = input.job_id.to_string();
@@ -804,7 +781,7 @@ impl Database {
             .await?;
 
         transaction.commit().await?;
-        Ok(CreateGenerationJobResult::Created(GenerationJobView {
+        Ok(GenerationJobView {
             job_id: input.job_id,
             created_at: now,
             updated_at: now,
@@ -813,6 +790,7 @@ impl Database {
             driver: input.driver,
             billing_unit: input.billing_unit,
             status: "queued".to_owned(),
+            can_cancel: true,
             upstream_job_id: None,
             estimated_units: input.estimated_units,
             billed_units: None,
@@ -820,7 +798,7 @@ impl Database {
             error_code: None,
             result: None,
             assets: Vec::new(),
-        }))
+        })
     }
 
     pub async fn list_generation_jobs(
@@ -828,9 +806,9 @@ impl Database {
         key_id: Uuid,
         limit: i64,
     ) -> Result<Vec<GenerationJobView>, AppError> {
-        let rows = sqlx::query(
-            "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json FROM generation_jobs WHERE key_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
-        )
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS} FROM generation_jobs j WHERE j.key_id = $1 ORDER BY j.created_at DESC, j.id DESC LIMIT $2",
+        )))
         .bind(key_id.to_string())
         .bind(limit)
         .fetch_all(&self.pool)
@@ -843,9 +821,9 @@ impl Database {
         key_id: Uuid,
         job_id: Uuid,
     ) -> Result<GenerationJobView, AppError> {
-        let row = sqlx::query(
-            "SELECT id, created_at, updated_at, completed_at, public_model, driver, billing_unit_snapshot, status, upstream_job_id, estimated_units, billed_units, cost_micros, error_code, result_json FROM generation_jobs WHERE id = $1 AND key_id = $2",
-        )
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {JOB_COLUMNS} FROM generation_jobs j WHERE j.id = $1 AND j.key_id = $2",
+        )))
         .bind(job_id.to_string())
         .bind(key_id.to_string())
         .fetch_optional(&self.pool)
@@ -946,15 +924,19 @@ impl Database {
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
         lock_request_stats_writer_in_transaction(&mut transaction).await?;
-        let select = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT j.status, j.lease_owner, j.lease_expires_at, j.staged_assets_json, j.created_at, j.tenant_id, j.public_model, r.id AS reservation_id, r.account_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start, r.status AS reservation_status, r.actual_micros FROM generation_jobs j JOIN usage_reservations r ON r.id = j.reservation_id WHERE j.id = $1 AND j.key_id = $2 FOR UPDATE"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT j.status, j.lease_owner, j.lease_expires_at, j.staged_assets_json, j.created_at, j.tenant_id, j.public_model, r.id AS reservation_id, r.account_id, r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start, r.status AS reservation_status, r.actual_micros FROM generation_jobs j JOIN usage_reservations r ON r.id = j.reservation_id WHERE j.id = $1 AND j.key_id = $2"
-            }
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => "FOR UPDATE",
+            DatabaseBackend::Sqlite => "",
         };
-        let row = sqlx::query(select)
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT j.status, j.driver, j.lease_owner, j.lease_expires_at,
+                    CAST(CASE WHEN j.staged_assets_json IS NULL THEN 0 ELSE 1 END AS BIGINT) AS finalizing,
+                    j.created_at, j.tenant_id, j.public_model, r.id AS reservation_id, r.account_id,
+                    r.enforcement_mode, r.reserved_micros, r.reserved_tokens, r.rate_window_start,
+                    r.status AS reservation_status, r.actual_micros
+               FROM generation_jobs j JOIN usage_reservations r ON r.id = j.reservation_id
+              WHERE j.id = $1 AND j.key_id = $2 {lock}"
+        )))
             .bind(job_id.to_string())
             .bind(key_id.to_string())
             .fetch_optional(&mut *transaction)
@@ -975,13 +957,11 @@ impl Database {
             transaction.commit().await?;
             return self.generation_job(key_id, job_id).await;
         }
+        let driver: String = row.try_get("driver")?;
+        if let Some(reason) = cancellation_blocker(&row, &status, &driver, now)? {
+            return Err(AppError::BadRequest(reason.into()));
+        }
         if status == "running" {
-            let staged_assets: Option<String> = row.try_get("staged_assets_json")?;
-            if staged_assets.is_some() {
-                return Err(AppError::BadRequest(
-                    "generation result is already being finalized".into(),
-                ));
-            }
             let requested = sqlx::query(
                 "UPDATE generation_jobs SET status = 'cancelling', next_attempt_at = $1, lease_owner = NULL, lease_expires_at = NULL, error_code = NULL, updated_at = $2 WHERE id = $3 AND key_id = $4 AND status = 'running' AND staged_assets_json IS NULL",
             )
@@ -999,19 +979,6 @@ impl Database {
             transaction.commit().await?;
             return self.generation_job(key_id, job_id).await;
         }
-        if status != "queued" {
-            return Err(AppError::BadRequest(
-                "generation job cannot be cancelled in its current state".into(),
-            ));
-        }
-        let lease_owner: Option<String> = row.try_get("lease_owner")?;
-        let lease_expires_at: Option<i64> = row.try_get("lease_expires_at")?;
-        if lease_owner.is_some() && lease_expires_at.is_some_and(|expires_at| expires_at >= now) {
-            return Err(AppError::BadRequest(
-                "generation job is currently being submitted upstream".into(),
-            ));
-        }
-
         let reservation = UsageReservation {
             id: parse_uuid(row.try_get("reservation_id")?)?,
             account_id: parse_uuid(row.try_get("account_id")?)?,
@@ -1117,10 +1084,10 @@ impl Database {
         let mut transaction = self.begin_write_transaction().await?;
         let select = match self.backend {
             DatabaseBackend::PostgreSql => {
-                "SELECT id FROM generation_jobs WHERE status IN ('queued', 'running', 'submitting', 'cancelling') AND (error_code IS NULL OR error_code <> 'shutdown_delivery_unknown') AND next_attempt_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at < $2) ORDER BY next_attempt_at, created_at, id FOR UPDATE SKIP LOCKED LIMIT 1"
+                "SELECT id FROM generation_jobs WHERE status IN ('queued', 'running', 'cancelling') AND next_attempt_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at < $2) ORDER BY next_attempt_at, created_at, id FOR UPDATE SKIP LOCKED LIMIT 1"
             }
             DatabaseBackend::Sqlite => {
-                "SELECT id FROM generation_jobs WHERE status IN ('queued', 'running', 'submitting', 'cancelling') AND (error_code IS NULL OR error_code <> 'shutdown_delivery_unknown') AND next_attempt_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at < $2) ORDER BY next_attempt_at, created_at, id LIMIT 1"
+                "SELECT id FROM generation_jobs WHERE status IN ('queued', 'running', 'cancelling') AND next_attempt_at <= $1 AND (lease_expires_at IS NULL OR lease_expires_at < $2) ORDER BY next_attempt_at, created_at, id LIMIT 1"
             }
         };
         let candidate = sqlx::query(select)
@@ -1134,7 +1101,7 @@ impl Database {
         };
         let job_id: String = candidate.try_get("id")?;
         let claimed = sqlx::query(
-            "UPDATE generation_jobs SET lease_owner = $1, lease_expires_at = $2, attempt_count = attempt_count + 1, updated_at = $3 WHERE id = $4 AND status IN ('queued', 'running', 'submitting', 'cancelling') AND (error_code IS NULL OR error_code <> 'shutdown_delivery_unknown') AND (lease_expires_at IS NULL OR lease_expires_at < $5)",
+            "UPDATE generation_jobs SET lease_owner = $1, lease_expires_at = $2, attempt_count = attempt_count + 1, updated_at = $3 WHERE id = $4 AND status IN ('queued', 'running', 'cancelling') AND (lease_expires_at IS NULL OR lease_expires_at < $5)",
         )
         .bind(worker_id)
         .bind(now.saturating_add(60_000))
@@ -1340,6 +1307,9 @@ impl Database {
         }))
     }
 
+    /// Fence a fully prepared POST and its unknown delivery in one commit.
+    /// After this transition only a provider ACK, a definitive rejection or
+    /// evidence-based reconciliation may resolve the attempt.
     pub async fn mark_generation_submitting(
         &self,
         job_id: Uuid,
@@ -1348,7 +1318,7 @@ impl Database {
     ) -> Result<(), AppError> {
         generation_update_claimed(
             sqlx::query(
-                "UPDATE generation_jobs SET status = 'submitting', submission_nonce = $1, updated_at = $2 WHERE id = $3 AND lease_owner = $4 AND status = 'queued' AND upstream_job_id IS NULL",
+                "UPDATE generation_jobs SET status = 'submitting', submission_nonce = $1, error_code = 'shutdown_delivery_unknown', updated_at = $2 WHERE id = $3 AND lease_owner = $4 AND status = 'queued' AND upstream_job_id IS NULL AND lease_expires_at >= $2",
             )
             .bind(submission_nonce.to_string())
             .bind(unix_millis())
@@ -1356,28 +1326,6 @@ impl Database {
             .bind(worker_id)
             .execute(&self.pool)
             .await?,
-        )
-    }
-
-    /// Arm before a provider POST, not while shutting down. The
-    /// existing submission_nonce, attempt_count, updated_at, and submitting
-    /// status identify the fenced attempt without retaining provider secrets.
-    /// An abandoned guard is never automatically reclaimed, even after expiry;
-    /// only explicit operator/provider reconciliation may resolve it.
-    pub async fn arm_generation_shutdown_quarantine(
-        &self,
-        job_id: Uuid,
-        worker_id: &str,
-        submission_nonce: Uuid,
-    ) -> Result<(), AppError> {
-        generation_update_claimed(
-            sqlx::query("UPDATE generation_jobs SET error_code = 'shutdown_delivery_unknown', updated_at = $1 WHERE id = $2 AND lease_owner = $3 AND status = 'submitting' AND submission_nonce = $4 AND upstream_job_id IS NULL AND lease_expires_at >= $1")
-                .bind(unix_millis())
-                .bind(job_id.to_string())
-                .bind(worker_id)
-                .bind(submission_nonce.to_string())
-                .execute(&self.pool)
-                .await?,
         )
     }
 
@@ -1408,13 +1356,31 @@ impl Database {
         job_id: Uuid,
         worker_id: &str,
     ) -> Result<bool, AppError> {
-        let updated = sqlx::query("UPDATE generation_jobs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 WHERE id = $2 AND lease_owner = $3 AND status = 'submitting' AND upstream_job_id IS NULL AND error_code = 'shutdown_delivery_unknown'")
+        let updated = sqlx::query("UPDATE generation_jobs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = $1 WHERE id = $2 AND lease_owner = $3 AND status = 'submitting' AND upstream_job_id IS NULL")
             .bind(unix_millis())
             .bind(job_id.to_string())
             .bind(worker_id)
             .execute(&self.pool)
             .await?;
         Ok(updated.rows_affected() == 1)
+    }
+
+    /// Submission ACK cleared the nonce. Within `cancelling`, a new nonce
+    /// means the one cancellation attempt is spent; only polling remains.
+    pub(crate) async fn mark_generation_cancel_dispatched(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+    ) -> Result<(), AppError> {
+        generation_update_claimed(
+            sqlx::query("UPDATE generation_jobs SET submission_nonce = $1, updated_at = $2 WHERE id = $3 AND lease_owner = $4 AND lease_expires_at >= $2 AND status = 'cancelling' AND upstream_job_id IS NOT NULL AND submission_nonce IS NULL")
+                .bind(Uuid::now_v7().to_string())
+                .bind(unix_millis())
+                .bind(job_id.to_string())
+                .bind(worker_id)
+                .execute(&self.pool)
+                .await?,
+        )
     }
 
     pub async fn save_generation_staged_assets(
@@ -1524,9 +1490,10 @@ impl Database {
     ) -> Result<(), AppError> {
         let now = unix_millis();
         generation_update_claimed(
-            sqlx::query("UPDATE generation_jobs SET next_attempt_at = $1, error_code = $2, failure_count = CASE WHEN $3 IS NULL THEN 0 ELSE failure_count + 1 END, lease_owner = NULL, lease_expires_at = NULL, updated_at = $4 WHERE id = $5 AND lease_owner = $6 AND (error_code IS NULL OR error_code <> 'shutdown_delivery_unknown')")
+            // Only a poll-only provider can return a pending result without
+            // dispatching cancellation. Preserve all in-flight cancel intent.
+            sqlx::query("UPDATE generation_jobs SET next_attempt_at = $1, error_code = $2, status = CASE WHEN status = 'cancelling' AND submission_nonce IS NULL AND $2 IS NULL THEN 'running' ELSE status END, failure_count = CASE WHEN $2 IS NULL THEN 0 ELSE failure_count + 1 END, lease_owner = NULL, lease_expires_at = NULL, updated_at = $3 WHERE id = $4 AND lease_owner = $5 AND status IN ('queued', 'running', 'cancelling')")
                 .bind(now.saturating_add(delay_ms.max(500)))
-                .bind(error_code)
                 .bind(error_code)
                 .bind(now)
                 .bind(job_id.to_string())
@@ -1685,7 +1652,33 @@ async fn fail_preparing_generation_in_transaction(
     Ok(prepared)
 }
 
+// Evaluate the same rule on a read snapshot and under the cancellation lock.
+fn cancellation_blocker(
+    row: &AnyRow,
+    status: &str,
+    driver: &str,
+    now: i64,
+) -> Result<Option<&'static str>, AppError> {
+    Ok(match status {
+        "queued" => {
+            let owner: Option<String> = row.try_get("lease_owner")?;
+            let expires: Option<i64> = row.try_get("lease_expires_at")?;
+            (owner.is_some() && expires.is_some_and(|at| at >= now))
+                .then_some("generation job is currently being submitted upstream")
+        }
+        "running" if crate::generation::CancellationProtocol::for_driver(driver).is_none() => {
+            Some("this provider does not support cancellation after submission")
+        }
+        "running" => (row.try_get::<i64, _>("finalizing")? != 0)
+            .then_some("generation result is already being finalized"),
+        _ => Some("generation job cannot be cancelled in its current state"),
+    })
+}
+
 pub(super) fn generation_job_view(row: AnyRow) -> Result<GenerationJobView, AppError> {
+    let driver: String = row.try_get("driver")?;
+    let status: String = row.try_get("status")?;
+    let can_cancel = cancellation_blocker(&row, &status, &driver, unix_millis())?.is_none();
     let result_json: Option<String> = row.try_get("result_json")?;
     let mut result = result_json
         .map(|value| {
@@ -1710,9 +1703,10 @@ pub(super) fn generation_job_view(row: AnyRow) -> Result<GenerationJobView, AppE
         updated_at: row.try_get("updated_at")?,
         completed_at: row.try_get("completed_at")?,
         model: row.try_get("public_model")?,
-        driver: row.try_get("driver")?,
+        driver,
         billing_unit: row.try_get("billing_unit_snapshot")?,
-        status: row.try_get("status")?,
+        status,
+        can_cancel,
         upstream_job_id: row.try_get("upstream_job_id")?,
         estimated_units: row.try_get("estimated_units")?,
         billed_units: row.try_get("billed_units")?,
