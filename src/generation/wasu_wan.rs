@@ -353,12 +353,16 @@ mod tests {
         );
         assert_eq!(
             adapter
-                .estimated_units("second", &verified_input())
+                .prepare_input("second", &mut verified_input())
                 .unwrap(),
             5
         );
-        assert!(adapter.estimated_units("job", &verified_input()).is_err());
-        assert!(adapter.estimated_units("image", &verified_input()).is_err());
+        assert!(adapter.prepare_input("job", &mut verified_input()).is_err());
+        assert!(
+            adapter
+                .prepare_input("image", &mut verified_input())
+                .is_err()
+        );
     }
 
     #[test]

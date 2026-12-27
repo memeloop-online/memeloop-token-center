@@ -21,8 +21,7 @@ pub(in crate::api::proxy) fn observe_send(
     candidate_rank: usize,
     outbound_attempt: usize,
     result: &Result<ProxyRouteResponse, ProxySendError>,
-    quota_failure: Option<crate::db::UpstreamFailureKind>,
-    model_rejected: bool,
+    disposition: &outcome::FailoverDisposition,
 ) {
     let status = result
         .as_ref()
@@ -35,8 +34,7 @@ pub(in crate::api::proxy) fn observe_send(
         outbound_attempt,
         status,
         error,
-        quota_failure,
-        model_rejected,
+        disposition,
     );
 }
 
@@ -46,15 +44,14 @@ fn emit(
     outbound_attempt: usize,
     status: Option<StatusCode>,
     error: Option<&ProxySendError>,
-    quota_failure: Option<crate::db::UpstreamFailureKind>,
-    model_rejected: bool,
+    disposition: &outcome::FailoverDisposition,
 ) {
     tracing::info!(
         %request_id, candidate_rank, outbound_attempt,
         stage = "upstream_attempt_observed",
         outcome = classification(status, error),
         status = status.map(|value| value.as_u16()),
-        disposition = if model_rejected { "model_rejected_before_execution" } else { super::failover_disposition(status, error, quota_failure).as_str() },
+        disposition = disposition.as_str(),
         "proxy observed attempt delivery evidence"
     );
 }
@@ -92,8 +89,7 @@ mod tests {
                 1,
                 None,
                 Some(&ProxySendError::AmbiguousResponse("SECRET_CANARY")),
-                None,
-                false,
+                &outcome::FailoverDisposition::Stop,
             );
             emit(
                 Uuid::nil(),
@@ -101,8 +97,7 @@ mod tests {
                 1,
                 Some(StatusCode::SERVICE_UNAVAILABLE),
                 None,
-                None,
-                false,
+                &outcome::FailoverDisposition::Stop,
             );
             emit(
                 Uuid::nil(),
@@ -112,8 +107,7 @@ mod tests {
                 Some(&ProxySendError::NonRetryableTransport(
                     TransportFailureKind::Http2Reset,
                 )),
-                None,
-                false,
+                &outcome::FailoverDisposition::Stop,
             );
             emit(
                 Uuid::nil(),
@@ -123,8 +117,7 @@ mod tests {
                 Some(&ProxySendError::NonRetryableTransport(
                     TransportFailureKind::Http2GoAway,
                 )),
-                None,
-                false,
+                &outcome::FailoverDisposition::Stop,
             );
         });
         let bytes = writer.0.lock().unwrap();

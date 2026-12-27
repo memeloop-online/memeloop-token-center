@@ -1,5 +1,19 @@
 use super::super::*;
-use super::jobs::generation_job_view;
+use super::jobs::{JOB_COLUMNS, generation_job_view};
+
+fn operator_job_query(filter: &'static str) -> String {
+    format!(
+        "SELECT {JOB_COLUMNS}, j.key_id, t.external_id AS tenant_external_id,
+                COALESCE(k.alias, '__retired_credential__') AS key_alias,
+                COALESCE(k.currency, facts.currency, '') AS currency
+           FROM generation_jobs j
+           JOIN tenants t ON t.id = j.tenant_id
+      LEFT JOIN key_records k ON k.id = j.key_id AND k.tenant_id = j.tenant_id
+      LEFT JOIN generation_stats_facts facts ON facts.job_id = j.id
+            AND facts.tenant_id = j.tenant_id AND facts.key_id = j.key_id
+          {filter}"
+    )
+}
 
 impl Database {
     pub async fn operator_generation_jobs(
@@ -7,54 +21,16 @@ impl Database {
         tenant_external_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<OperatorGenerationJobView>, AppError> {
-        let rows = match tenant_external_id {
-            Some(tenant) => {
-                sqlx::query(
-                    r#"SELECT j.id, j.created_at, j.updated_at, j.completed_at,
-                              j.public_model, j.driver, j.billing_unit_snapshot, j.status,
-                              j.upstream_job_id, j.estimated_units, j.billed_units,
-                              j.cost_micros, j.error_code, j.result_json, j.key_id,
-                              t.external_id AS tenant_external_id,
-                              COALESCE(k.alias, '__retired_credential__') AS key_alias,
-                              COALESCE(k.currency, facts.currency, '') AS currency
-                         FROM generation_jobs j
-                         JOIN tenants t ON t.id = j.tenant_id
-                    LEFT JOIN key_records k
-                           ON k.id = j.key_id AND k.tenant_id = j.tenant_id
-                    LEFT JOIN generation_stats_facts facts
-                           ON facts.job_id = j.id AND facts.tenant_id = j.tenant_id
-                          AND facts.key_id = j.key_id
-                        WHERE t.external_id = $1
-                     ORDER BY j.created_at DESC, j.id DESC LIMIT $2"#,
-                )
-                .bind(tenant)
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    r#"SELECT j.id, j.created_at, j.updated_at, j.completed_at,
-                              j.public_model, j.driver, j.billing_unit_snapshot, j.status,
-                              j.upstream_job_id, j.estimated_units, j.billed_units,
-                              j.cost_micros, j.error_code, j.result_json, j.key_id,
-                              t.external_id AS tenant_external_id,
-                              COALESCE(k.alias, '__retired_credential__') AS key_alias,
-                              COALESCE(k.currency, facts.currency, '') AS currency
-                         FROM generation_jobs j
-                         JOIN tenants t ON t.id = j.tenant_id
-                    LEFT JOIN key_records k
-                           ON k.id = j.key_id AND k.tenant_id = j.tenant_id
-                    LEFT JOIN generation_stats_facts facts
-                           ON facts.job_id = j.id AND facts.tenant_id = j.tenant_id
-                          AND facts.key_id = j.key_id
-                     ORDER BY j.created_at DESC, j.id DESC LIMIT $1"#,
-                )
-                .bind(limit)
-                .fetch_all(&self.pool)
-                .await?
-            }
-        };
+        let sql = operator_job_query(if tenant_external_id.is_some() {
+            "WHERE t.external_id = $1 ORDER BY j.created_at DESC, j.id DESC LIMIT $2"
+        } else {
+            "ORDER BY j.created_at DESC, j.id DESC LIMIT $1"
+        });
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(tenant) = tenant_external_id {
+            query = query.bind(tenant);
+        }
+        let rows = query.bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter().map(operator_generation_job_view).collect()
     }
 
@@ -63,54 +39,19 @@ impl Database {
         tenant_external_id: Option<&str>,
         job_id: Uuid,
     ) -> Result<OperatorGenerationJobView, AppError> {
-        let row = match tenant_external_id {
-            Some(tenant) => {
-                sqlx::query(
-                    r#"SELECT j.id, j.created_at, j.updated_at, j.completed_at,
-                              j.public_model, j.driver, j.billing_unit_snapshot, j.status,
-                              j.upstream_job_id, j.estimated_units, j.billed_units,
-                              j.cost_micros, j.error_code, j.result_json, j.key_id,
-                              t.external_id AS tenant_external_id,
-                              COALESCE(k.alias, '__retired_credential__') AS key_alias,
-                              COALESCE(k.currency, facts.currency, '') AS currency
-                         FROM generation_jobs j
-                         JOIN tenants t ON t.id = j.tenant_id
-                    LEFT JOIN key_records k
-                           ON k.id = j.key_id AND k.tenant_id = j.tenant_id
-                    LEFT JOIN generation_stats_facts facts
-                           ON facts.job_id = j.id AND facts.tenant_id = j.tenant_id
-                          AND facts.key_id = j.key_id
-                        WHERE j.id = $1 AND t.external_id = $2"#,
-                )
-                .bind(job_id.to_string())
-                .bind(tenant)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    r#"SELECT j.id, j.created_at, j.updated_at, j.completed_at,
-                              j.public_model, j.driver, j.billing_unit_snapshot, j.status,
-                              j.upstream_job_id, j.estimated_units, j.billed_units,
-                              j.cost_micros, j.error_code, j.result_json, j.key_id,
-                              t.external_id AS tenant_external_id,
-                              COALESCE(k.alias, '__retired_credential__') AS key_alias,
-                              COALESCE(k.currency, facts.currency, '') AS currency
-                         FROM generation_jobs j
-                         JOIN tenants t ON t.id = j.tenant_id
-                    LEFT JOIN key_records k
-                           ON k.id = j.key_id AND k.tenant_id = j.tenant_id
-                    LEFT JOIN generation_stats_facts facts
-                           ON facts.job_id = j.id AND facts.tenant_id = j.tenant_id
-                          AND facts.key_id = j.key_id
-                        WHERE j.id = $1"#,
-                )
-                .bind(job_id.to_string())
-                .fetch_optional(&self.pool)
-                .await?
-            }
+        let sql = operator_job_query(if tenant_external_id.is_some() {
+            "WHERE j.id = $1 AND t.external_id = $2"
+        } else {
+            "WHERE j.id = $1"
+        });
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(job_id.to_string());
+        if let Some(tenant) = tenant_external_id {
+            query = query.bind(tenant);
         }
-        .ok_or(AppError::NotFound)?;
+        let row = query
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(AppError::NotFound)?;
         operator_generation_job_view(row)
     }
 }

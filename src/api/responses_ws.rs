@@ -175,7 +175,20 @@ pub(super) async fn serve(socket: WebSocket, state: AppState, headers: HeaderMap
             if let Some(create) = inbox.pending.pop_front() {
                 break create;
             }
-            let Some(Ok(frame)) = inbox.reader.next().await else {
+            // Only between turns. Already admitted creates above retain their
+            // normal pre-delivery checks, even when the idle peer has gone.
+            let frame = tokio::select! {
+                biased;
+                _ = session.idle_disconnected() => {
+                    let _ = writer.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: axum::extract::ws::close_code::AWAY,
+                        reason: "Upstream disconnected; reconnect".into(),
+                    }))).await;
+                    return;
+                }
+                frame = inbox.reader.next() => frame,
+            };
+            let Some(Ok(frame)) = frame else {
                 return;
             };
             if handle_frame(&state, &mut writer, &mut inbox, frame, false)

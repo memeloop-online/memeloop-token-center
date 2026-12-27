@@ -27,8 +27,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+      - uses: ./.github/actions/restore-npm
+        timeout-minutes: 2
+        continue-on-error: true
       - run: npm ci --no-audit
       - run: npm run typecheck
       - run: npx playwright install --with-deps chromium

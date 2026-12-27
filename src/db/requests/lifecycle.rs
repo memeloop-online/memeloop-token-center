@@ -31,15 +31,19 @@ const SQLITE_IN_FLIGHT_STAGE_UPDATE: &str = "UPDATE request_records SET in_fligh
 // either relation scan, including under a generic plan, while the CTE skips
 // rows already held by settlement or another writer.
 fn postgres_in_flight_stage_update_sql(partition: &str) -> String {
+    stage_update_sql(
+        partition,
+        "r.id = $2 AND r.tenant_id = $3 AND r.key_id = $4 AND r.reservation_id = $5",
+    )
+}
+
+fn stage_update_sql(partition: &str, identity: &str) -> String {
     format!(
         r#"
 WITH stage_target AS MATERIALIZED (
-    SELECT r.id, r.created_at
+    SELECT r.id, r.created_at, r.tenant_id, r.key_id, r.reservation_id
     FROM request_records AS r
-    WHERE r.id = $2
-      AND r.tenant_id = $3
-      AND r.key_id = $4
-      AND r.reservation_id = $5
+    WHERE {identity}
       AND r.completed_at IS NULL
       AND (r.in_flight_stage IS NULL OR r.in_flight_stage <> $1)
       AND ($1 <> 'upstream_response_body' OR COALESCE(r.in_flight_stage, '') <> 'response_delivery'){partition}
@@ -50,9 +54,9 @@ SET in_flight_stage = $1
 FROM stage_target
 WHERE r.id = stage_target.id
   AND r.created_at = stage_target.created_at
-  AND r.tenant_id = $3
-  AND r.key_id = $4
-  AND r.reservation_id = $5{partition}
+  AND r.tenant_id = stage_target.tenant_id
+  AND r.key_id = stage_target.key_id
+  AND r.reservation_id = stage_target.reservation_id{partition}
 "#
     )
 }
@@ -588,10 +592,56 @@ pub struct FinishMeteredSynchronousRequest<'a> {
     pub response_object: &'a str,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "ids", rename_all = "snake_case")]
 pub(crate) enum ProxyRequestUpstreamAttribution {
     KeepSelected,
-    LastDispatched(Option<(Uuid, Uuid)>),
+    /// Account, route and model from the same send, never a later candidate.
+    LastDispatched(Option<(Uuid, Uuid, String)>),
+}
+
+impl ProxyRequestUpstreamAttribution {
+    // Both terminal writers already hold the request owner lock.
+    pub(super) async fn restore_dispatched(
+        &self,
+        tx: &mut Transaction<'_, Any>,
+        request_id: Uuid,
+        tenant_id: Uuid,
+        key_id: Uuid,
+        reservation_id: Uuid,
+        created_at: i64,
+    ) -> Result<(), AppError> {
+        let Self::LastDispatched(dispatch) = self else {
+            return Ok(());
+        };
+        let partition = if tx.as_mut().backend_name() == "PostgreSQL" {
+            format!(" AND created_at={created_at}")
+        } else {
+            String::new()
+        };
+        let attributed = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE request_records SET upstream_account_id=$1, model_route_id=$2, upstream_model=$3
+             WHERE id=$4 AND created_at=$5 AND tenant_id=$6 AND key_id=$7
+               AND reservation_id=$8 AND completed_at IS NULL{partition}",
+        )))
+        .persistent(partition.is_empty())
+        .bind(dispatch.as_ref().map(|(account, _, _)| account.to_string()))
+        .bind(dispatch.as_ref().map(|(_, route, _)| route.to_string()))
+        .bind(dispatch.as_ref().map(|(_, _, model)| model.as_str()))
+        .bind(request_id.to_string())
+        .bind(created_at)
+        .bind(tenant_id.to_string())
+        .bind(key_id.to_string())
+        .bind(reservation_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+        if attributed.rows_affected() != 1 {
+            return Err(AppError::Conflict(
+                "request terminal upstream attribution changed".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1300,10 +1350,7 @@ impl Database {
         ))
     }
 
-    /// Atomically moves one pending downstream request to a newly selected
-    /// candidate and resizes its existing reservation to that candidate's
-    /// contract. The reservation identity and RPM/concurrency admission are
-    /// retained; only token/balance capacity changes.
+    #[cfg(test)]
     pub(crate) async fn switch_pending_proxy_candidate(
         &self,
         input: SwitchProxyCandidateInput<'_>,
@@ -1312,42 +1359,57 @@ impl Database {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn switch_pending_proxy_candidate_with_checkout(
         &self,
         input: SwitchProxyCandidateInput<'_>,
         checkout: Option<crate::db::AdmissionConnection>,
     ) -> Result<UsageReservation, AppError> {
         let mut transaction = Box::pin(self.begin_write_transaction_with(checkout)).await?;
-        let (expected_upstream_account_id, expected_model_route_id) = input.expected_assignment;
-        let (next_upstream_account_id, next_model_route_id) = input.next_assignment;
         let partition = super::request_partition(
             &mut *transaction,
             self.backend,
             &input.request_id.to_string(),
         )
-        .await?
-        .predicate();
+        .await?;
+        let resized = self
+            .switch_proxy_candidate_in_transaction(&mut transaction, input, &partition)
+            .await?;
+        transaction.commit().await?;
+        Ok(resized)
+    }
+
+    /// Lock the request before changing its financial hold. Dispatch commits
+    /// the candidate and its claim together, retaining the original admission.
+    pub(super) async fn switch_proxy_candidate_in_transaction(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        input: SwitchProxyCandidateInput<'_>,
+        location: &super::partition::RequestPartition,
+    ) -> Result<UsageReservation, AppError> {
+        let (expected_upstream_account_id, expected_model_route_id) = input.expected_assignment;
+        let (next_upstream_account_id, next_model_route_id) = input.next_assignment;
+        let partition = location.predicate();
         let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE request_records
-             SET upstream_account_id = $1, model_route_id = $2, upstream_model = $9
-             WHERE id = $3 AND tenant_id = $4 AND key_id = $5 AND reservation_id = $6
-               AND upstream_account_id = $7 AND model_route_id = $8
-               AND (upstream_account_id <> $1 OR model_route_id <> $2 OR upstream_model IS NULL OR upstream_model = $9)
+             SET upstream_account_id = $1, model_route_id = $2, upstream_model = $3
+             WHERE id = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7
+               AND upstream_account_id = $8 AND model_route_id = $9
+               AND (upstream_account_id <> $1 OR model_route_id <> $2 OR upstream_model IS NULL OR upstream_model = $3)
                AND completed_at IS NULL AND error_code IS NULL{partition}",
         ))).persistent(matches!(self.backend, DatabaseBackend::Sqlite))
         .bind(next_upstream_account_id.to_string())
         .bind(next_model_route_id.to_string())
+        .bind(input.upstream_model)
         .bind(input.request_id.to_string())
         .bind(input.tenant_id.to_string())
         .bind(input.key.key_id.to_string())
         .bind(input.reservation.id.to_string())
         .bind(expected_upstream_account_id.to_string())
         .bind(expected_model_route_id.to_string())
-        .bind(input.upstream_model)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
         if updated.rows_affected() != 1 {
-            transaction.rollback().await?;
             return Err(AppError::Conflict(
                 "proxy candidate changed after downstream delivery preparation".into(),
             ));
@@ -1356,7 +1418,7 @@ impl Database {
         let price = if input.expected_assignment == input.next_assignment {
             let snapshot: String = sqlx::query_scalar("SELECT price_snapshot_json FROM usage_reservations WHERE id = $1 AND status = 'reserved'")
                 .bind(input.reservation.id.to_string())
-                .fetch_one(&mut *transaction)
+                .fetch_one(&mut **transaction)
                 .await?;
             retained_price = serde_json::from_str(&snapshot)
                 .map_err(|_| AppError::internal("lifecycle_switch_pending_proxy_candidate_1"))?;
@@ -1365,7 +1427,7 @@ impl Database {
             input.price
         };
         let resized = resize_usage_reservation_in_transaction(
-            &mut transaction,
+            transaction,
             input.key,
             price,
             input.reservation,
@@ -1374,14 +1436,8 @@ impl Database {
             unix_millis(),
         )
         .await?;
-        persist_output_token_limit(
-            &mut transaction,
-            resized.id,
-            price,
-            input.output_token_limit,
-        )
-        .await?;
-        transaction.commit().await?;
+        persist_output_token_limit(transaction, resized.id, price, input.output_token_limit)
+            .await?;
         Ok(resized)
     }
 
@@ -1626,6 +1682,49 @@ impl Database {
         gate
     }
 
+    pub(crate) fn batches_delivery_stages(&self) -> bool {
+        matches!(self.backend, DatabaseBackend::PostgreSql)
+    }
+
+    pub(crate) async fn record_delivery_stages(
+        &self,
+        rows: &[(Uuid, Uuid, Uuid, Uuid, i64)],
+    ) -> Result<(), AppError> {
+        // Only integer timestamps enter the pruning predicate. Match each
+        // timestamp to its own request and reservation, not just the batch.
+        let mut timestamps = Vec::with_capacity(rows.len());
+        let mut identities = Vec::with_capacity(rows.len());
+        for (index, (_, _, _, _, at)) in rows.iter().enumerate() {
+            timestamps.push(at.to_string());
+            let n = 2 + index * 4;
+            identities.push(format!(
+                "(${n},${},${},${},{at}::bigint)",
+                n + 1,
+                n + 2,
+                n + 3
+            ));
+        }
+        let sql = stage_update_sql(
+            &format!(" AND r.created_at IN ({})", timestamps.join(",")),
+            &format!(
+                "(r.id,r.tenant_id,r.key_id,r.reservation_id,r.created_at) IN ({})",
+                identities.join(",")
+            ),
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .persistent(false)
+            .bind("response_delivery");
+        for (request, tenant, key, reservation, _) in rows {
+            query = query
+                .bind(request.to_string())
+                .bind(tenant.to_string())
+                .bind(key.to_string())
+                .bind(reservation.to_string());
+        }
+        query.execute(&self.pool).await?;
+        Ok(())
+    }
+
     /// Stores the stage a still-open proxy request has actually reached.
     /// This is operator evidence for the request list. It is not delivery
     /// preparation, not a settlement claim, and not a terminal cause.
@@ -1713,32 +1812,13 @@ impl Database {
         .await
     }
 
-    pub(crate) async fn finish_cancelled_proxy_request(
+    pub(crate) async fn finish_unobserved_proxy_request(
         &self,
         request_id: Uuid,
         tenant_id: Uuid,
         reservation: &UsageReservation,
         duration_ms: i64,
-        request_created_at: i64,
-    ) -> Result<FinishProxyRequestResult, AppError> {
-        self.finish_unobserved_proxy_request(
-            request_id,
-            tenant_id,
-            reservation,
-            duration_ms,
-            (499, "request_cancelled"),
-            Some(request_created_at),
-        )
-        .await
-    }
-
-    async fn finish_unobserved_proxy_request(
-        &self,
-        request_id: Uuid,
-        tenant_id: Uuid,
-        reservation: &UsageReservation,
-        duration_ms: i64,
-        terminal: (i64, &'static str),
+        terminal: (i64, &str),
         request_created_at: Option<i64>,
     ) -> Result<FinishProxyRequestResult, AppError> {
         let partition = super::partition::request_partition_with_created_at(
@@ -2070,6 +2150,7 @@ impl Database {
                 &input,
                 pending_receipt,
                 locked_created_at,
+                &upstream_attribution,
             )
             .await?
             {
@@ -2371,32 +2452,16 @@ impl Database {
             None
         };
 
-        if let ProxyRequestUpstreamAttribution::LastDispatched(assignment) = upstream_attribution {
-            let upstream_account_id = assignment.map(|(account_id, _)| account_id.to_string());
-            let model_route_id = assignment.map(|(_, route_id)| route_id.to_string());
-            let owner_partition = match self.backend {
-                DatabaseBackend::PostgreSql => format!(" AND created_at={created_at}"),
-                DatabaseBackend::Sqlite => String::new(),
-            };
-            let attributed = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE request_records SET upstream_account_id = $1, model_route_id = $2 WHERE id = $3 AND created_at = $4 AND tenant_id = $5 AND key_id = $6 AND reservation_id = $7 AND completed_at IS NULL{owner_partition}",
-            )))
-            .persistent(owner_partition.is_empty())
-            .bind(upstream_account_id)
-            .bind(model_route_id)
-            .bind(&request_id)
-            .bind(created_at)
-            .bind(&tenant_id)
-            .bind(&key_id)
-            .bind(&reservation_id)
-            .execute(&mut *transaction)
+        upstream_attribution
+            .restore_dispatched(
+                &mut transaction,
+                input.request_id,
+                input.tenant_id,
+                input.reservation.key_id,
+                input.reservation.id,
+                created_at,
+            )
             .await?;
-            if attributed.rows_affected() != 1 {
-                return Err(AppError::Conflict(
-                    "request terminal upstream attribution changed".into(),
-                ));
-            }
-        }
 
         if let Some(archive) = buffered_archive.filter(|_| budget_reservation.is_some()) {
             BudgetHold::set_phase(&mut hold, "archive_capture");
@@ -3150,7 +3215,7 @@ pub(super) async fn publish_pending_started_in_transaction(
     Ok(())
 }
 
-pub(super) async fn try_request_event_cursor(
+pub(crate) async fn try_request_event_cursor(
     transaction: &mut Transaction<'_, Any>,
 ) -> Result<bool, AppError> {
     if transaction.as_mut().backend_name() != "PostgreSQL" {

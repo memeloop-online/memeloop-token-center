@@ -7,7 +7,7 @@ use serde::{
 };
 use serde_json::value::RawValue;
 
-use crate::model::{ArchivedGenerationAsset, ProviderGenerationAsset};
+use crate::model::ProviderGenerationAsset;
 
 use super::super::MAX_IMAGE_RESPONSE;
 use super::{
@@ -284,18 +284,8 @@ impl<'input> Visitor<'input> for ItemVisitor {
 }
 
 #[derive(Serialize)]
-struct ArchivedAssetMetadata<'asset> {
-    asset_id: uuid::Uuid,
-    index: i64,
-    mime_type: &'asset str,
-    size_bytes: i64,
-    filename: &'asset str,
-}
-
-#[derive(Serialize)]
 struct SanitizedUrlItem<'asset> {
     url: String,
-    archived_asset: ArchivedAssetMetadata<'asset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revised_prompt: Option<&'asset str>,
 }
@@ -314,12 +304,11 @@ fn push_segment(
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn build_openai_image_segments(
+pub(super) fn build_provider_referenced_openai_image_segments(
     bytes: Bytes,
     parsed: ParsedOpenAiImageResponse,
     request_id: uuid::Uuid,
-    assets: &[ArchivedGenerationAsset],
+    assets: &[ProviderGenerationAsset],
     default_created: i64,
 ) -> Result<(Vec<Bytes>, usize), OpenAiImageBuildError> {
     build_openai_image_segments_with_limit(
@@ -332,70 +321,17 @@ pub(super) fn build_openai_image_segments(
     )
 }
 
-pub(super) fn build_provider_referenced_openai_image_segments(
+fn build_openai_image_segments_with_limit(
     bytes: Bytes,
     parsed: ParsedOpenAiImageResponse,
     request_id: uuid::Uuid,
     assets: &[ProviderGenerationAsset],
     default_created: i64,
-) -> Result<(Vec<Bytes>, usize), OpenAiImageBuildError> {
-    build_openai_image_segments_with_policy(
-        bytes,
-        parsed,
-        None,
-        Some((request_id, assets)),
-        default_created,
-        MAX_IMAGE_RESPONSE,
-    )
-}
-
-#[cfg(test)]
-fn build_openai_image_segments_with_limit(
-    bytes: Bytes,
-    parsed: ParsedOpenAiImageResponse,
-    request_id: uuid::Uuid,
-    assets: &[ArchivedGenerationAsset],
-    default_created: i64,
     limit: usize,
 ) -> Result<(Vec<Bytes>, usize), OpenAiImageBuildError> {
-    build_openai_image_segments_with_policy(
-        bytes,
-        parsed,
-        Some((request_id, assets)),
-        None,
-        default_created,
-        limit,
-    )
-}
-
-fn build_openai_image_segments_with_policy(
-    bytes: Bytes,
-    parsed: ParsedOpenAiImageResponse,
-    archive: Option<(uuid::Uuid, &[ArchivedGenerationAsset])>,
-    provider: Option<(uuid::Uuid, &[ProviderGenerationAsset])>,
-    default_created: i64,
-    limit: usize,
-) -> Result<(Vec<Bytes>, usize), OpenAiImageBuildError> {
-    let mut expected_asset_indexes = parsed
-        .url_assets()
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let mut actual_asset_indexes = match (archive, provider) {
-        (Some((_, assets)), None) => assets
-            .iter()
-            .map(|asset| usize::try_from(asset.index).ok())
-            .collect::<Option<Vec<_>>>(),
-        (None, Some((_, assets))) => assets
-            .iter()
-            .map(|asset| usize::try_from(asset.index).ok())
-            .collect::<Option<Vec<_>>>(),
-        (None, None) => Some(Vec::new()),
-        (Some(_), Some(_)) => None,
-    }
-    .ok_or(OpenAiImageBuildError::InvalidAssets)?;
-    expected_asset_indexes.sort_unstable();
-    actual_asset_indexes.sort_unstable();
-    if (archive.is_some() || provider.is_some()) && actual_asset_indexes != expected_asset_indexes {
+    // With equal counts, finding each distinct URL position below also rules
+    // out duplicate, missing, and unrelated asset indexes.
+    if parsed.url_assets().count() != assets.len() {
         return Err(OpenAiImageBuildError::InvalidAssets);
     }
     let mut segments = Vec::with_capacity(parsed.items.len().saturating_mul(3).saturating_add(2));
@@ -436,47 +372,16 @@ fn build_openai_image_segments_with_policy(
                 suffix.push(b'}');
                 push_segment(&mut segments, &mut total, Bytes::from(suffix), limit)?;
             }
-            OpenAiImageItem::Url {
-                url,
-                revised_prompt,
-            } => {
-                let rendered = if let Some((request_id, assets)) = archive {
-                    let asset = assets
-                        .iter()
-                        .find(|asset| usize::try_from(asset.index).ok() == Some(index))
-                        .ok_or(OpenAiImageBuildError::InvalidAssets)?;
-                    serde_json::to_vec(&SanitizedUrlItem {
-                        url: format!("/self/v1/requests/{request_id}/assets/{}", asset.asset_id),
-                        archived_asset: ArchivedAssetMetadata {
-                            asset_id: asset.asset_id,
-                            index: asset.index,
-                            mime_type: &asset.mime_type,
-                            size_bytes: asset.size_bytes,
-                            filename: &asset.filename,
-                        },
-                        revised_prompt: revised_prompt.as_deref(),
-                    })
-                    .map_err(|_| OpenAiImageBuildError::Internal)?
-                } else if let Some((request_id, assets)) = provider {
-                    let asset = assets
-                        .iter()
-                        .find(|asset| usize::try_from(asset.index).ok() == Some(index))
-                        .ok_or(OpenAiImageBuildError::InvalidAssets)?;
-                    #[derive(Serialize)]
-                    struct ProviderReferenceItem<'a> {
-                        url: String,
-                        #[serde(skip_serializing_if = "Option::is_none")]
-                        revised_prompt: Option<&'a str>,
-                    }
-                    serde_json::to_vec(&ProviderReferenceItem {
-                        url: format!("/self/v1/requests/{request_id}/assets/{}", asset.asset_id),
-                        revised_prompt: revised_prompt.as_deref(),
-                    })
-                    .map_err(|_| OpenAiImageBuildError::Internal)?
-                } else {
-                    let _ = url;
-                    return Err(OpenAiImageBuildError::InvalidAssets);
-                };
+            OpenAiImageItem::Url { revised_prompt, .. } => {
+                let asset = assets
+                    .iter()
+                    .find(|asset| usize::try_from(asset.index).ok() == Some(index))
+                    .ok_or(OpenAiImageBuildError::InvalidAssets)?;
+                let rendered = serde_json::to_vec(&SanitizedUrlItem {
+                    url: format!("/self/v1/requests/{request_id}/assets/{}", asset.asset_id),
+                    revised_prompt: revised_prompt.as_deref(),
+                })
+                .map_err(|_| OpenAiImageBuildError::Internal)?;
                 push_segment(&mut segments, &mut total, Bytes::from(rendered), limit)?;
             }
         }
@@ -503,17 +408,19 @@ mod tests {
         Bytes::from(serde_json::to_vec(&value).expect("test JSON serializes"))
     }
 
-    fn render(
-        bytes: Bytes,
-        count: i64,
-        assets: &[ArchivedGenerationAsset],
-    ) -> (Vec<Bytes>, Vec<u8>) {
-        let parsed = parse_openai_image_response(&bytes, count).expect("payload parses");
-        let (segments, _) =
-            build_openai_image_segments(bytes, parsed, uuid::Uuid::nil(), assets, 99)
-                .expect("segments build");
-        let rendered = segments.clone().concat();
-        (segments, rendered)
+    fn render(bytes: Bytes) -> Vec<u8> {
+        let parsed = parse_openai_image_response(&bytes, 1).expect("payload parses");
+        let (segments, len) = build_provider_referenced_openai_image_segments(
+            bytes,
+            parsed,
+            uuid::Uuid::nil(),
+            &[],
+            99,
+        )
+        .expect("segments build");
+        let rendered = segments.concat();
+        assert_eq!(rendered.len(), len);
+        rendered
     }
 
     #[test]
@@ -533,8 +440,14 @@ mod tests {
                 bytes[range.start..].as_ptr()
             })
             .collect::<Vec<_>>();
-        let (segments, _) = build_openai_image_segments(bytes, parsed, uuid::Uuid::nil(), &[], 99)
-            .expect("segments build");
+        let (segments, _) = build_provider_referenced_openai_image_segments(
+            bytes,
+            parsed,
+            uuid::Uuid::nil(),
+            &[],
+            99,
+        )
+        .expect("segments build");
         for pointer in expected_pointers {
             assert!(segments.iter().any(|segment| segment.as_ptr() == pointer));
         }
@@ -549,44 +462,20 @@ mod tests {
     }
 
     #[test]
-    fn mixed_results_keep_the_original_url_asset_index() {
+    fn mixed_results_keep_the_original_index_and_only_expose_the_private_reference() {
         let bytes = body(json!({"data": [
             {"b64_json": "b25l"},
-            {"url": "https://provider.invalid/secret", "revised_prompt": "quoted \"prompt\""},
+            {"url": "https://provider.invalid/signed-image?expires=4102444800",
+             "revised_prompt": "quoted \"prompt\"", "provider_trace": "SECRET"},
             {"b64_json": "dHdv"}
         ]}));
-        let asset = ArchivedGenerationAsset {
-            asset_id: uuid::Uuid::now_v7(),
-            index: 1,
-            object_locator: "staging/object".into(),
-            mime_type: "image/png".into(),
-            size_bytes: 3,
-            filename: "asset-1.png".into(),
-        };
-        let (_, rendered) = render(bytes, 3, std::slice::from_ref(&asset));
-        let value: Value = serde_json::from_slice(&rendered).unwrap();
-        assert_eq!(value["data"][1]["archived_asset"]["index"], 1);
-        assert_eq!(value["data"][1]["revised_prompt"], "quoted \"prompt\"");
-        let text = String::from_utf8(rendered).unwrap();
-        assert!(!text.contains("provider.invalid"));
-    }
-
-    #[test]
-    fn provider_url_results_use_private_references_without_archive_metadata() {
-        let bytes = body(json!({"data": [{
-            "url": "https://provider.invalid/signed-image?expires=4102444800",
-            "revised_prompt": "bounded"
-        }]}));
-        let parsed = parse_openai_image_response(&bytes, 1).expect("payload parses");
+        let parsed = parse_openai_image_response(&bytes, 3).expect("payload parses");
         let request_id = uuid::Uuid::now_v7();
-        let asset = ProviderGenerationAsset {
-            asset_id: uuid::Uuid::now_v7(),
-            index: 0,
-            url: "https://provider.invalid/signed-image?expires=4102444800".into(),
-            expires_at: Some(4_102_444_800_000),
-            mime_type: "image/png".into(),
-            filename: "asset-0.png".into(),
-        };
+        let (index, url) = parsed.url_assets().next().unwrap();
+        assert_eq!(index, 1);
+        let asset =
+            crate::generation::provider_generation_asset(request_id, index, url, None, None)
+                .unwrap();
         let (segments, _) = build_provider_referenced_openai_image_segments(
             bytes,
             parsed,
@@ -596,16 +485,14 @@ mod tests {
         )
         .expect("provider-referenced response builds");
         let rendered = segments.concat();
-        let value: Value = serde_json::from_slice(&rendered).unwrap();
         assert_eq!(
-            value["data"][0]["url"],
-            format!("/self/v1/requests/{request_id}/assets/{}", asset.asset_id)
-        );
-        assert!(value["data"][0].get("archived_asset").is_none());
-        assert!(
-            !String::from_utf8(rendered)
-                .unwrap()
-                .contains("provider.invalid")
+            serde_json::from_slice::<Value>(&rendered).unwrap(),
+            json!({"created": 99, "data": [
+                {"b64_json": "b25l"},
+                {"url": format!("/self/v1/requests/{request_id}/assets/{}", asset.asset_id),
+                 "revised_prompt": "quoted \"prompt\""},
+                {"b64_json": "dHdv"}
+            ]})
         );
     }
 
@@ -613,6 +500,8 @@ mod tests {
     fn rejects_xor_null_wrong_types_bad_padding_and_escaped_base64() {
         for invalid in [
             br#"{"data":[{}]}"#.as_slice(),
+            br#"{"data":[{"url":""}]}"#,
+            br#"{"data":[{"b64_json":""}]}"#,
             br#"{"data":[{"url":null}]}"#,
             br#"{"data":[{"b64_json":7}]}"#,
             br#"{"data":[{"url":"https://example.test/a","b64_json":"cG5n"}]}"#,
@@ -624,6 +513,11 @@ mod tests {
                 Some(ImageParseError::InvalidPayload)
             );
         }
+        let one = body(json!({"data": [{"b64_json": "cG5n"}]}));
+        assert_eq!(
+            parse_openai_image_response(&one, 2).err(),
+            Some(ImageParseError::InvalidPayload)
+        );
     }
 
     #[test]
@@ -686,22 +580,22 @@ mod tests {
                 "secret": "SECRET"
             }
         }));
-        let (_, rendered) = render(bytes, 1, &[]);
-        let value: Value = serde_json::from_slice(&rendered).unwrap();
-        assert_eq!(value["created"], 42);
+        let rendered = render(bytes);
         assert_eq!(
-            value["usage"],
-            json!({"total_tokens": 7, "input_tokens_details": {"image_tokens": 3}})
+            serde_json::from_slice::<Value>(&rendered).unwrap(),
+            json!({
+                "created": 42,
+                "data": [{"b64_json": "cG5n", "revised_prompt": "line\n\"quoted\""}],
+                "usage": {"total_tokens": 7, "input_tokens_details": {"image_tokens": 3}}
+            })
         );
-        assert_eq!(value["data"][0]["revised_prompt"], "line\n\"quoted\"");
-        assert!(!String::from_utf8(rendered).unwrap().contains("SECRET"));
     }
 
     #[test]
     fn invalid_revised_prompts_are_omitted() {
         for prompt in ["x\0y".to_owned(), "x".repeat(MAX_REVISED_PROMPT_BYTES + 1)] {
             let bytes = body(json!({"data": [{"b64_json": "cG5n", "revised_prompt": prompt}]}));
-            let (_, rendered) = render(bytes, 1, &[]);
+            let rendered = render(bytes);
             assert!(
                 serde_json::from_slice::<Value>(&rendered).unwrap()["data"][0]
                     .get("revised_prompt")
@@ -750,31 +644,24 @@ mod tests {
     }
 
     #[test]
-    fn archive_and_first_response_segments_are_byte_identical() {
-        let bytes = body(json!({"data": [{"b64_json": "cG5n"}], "usage": {"output_tokens": 1}}));
-        let (segments, first_response) = render(bytes, 1, &[]);
-        let archived = segments.concat();
-        assert_eq!(archived, first_response);
-        serde_json::from_slice::<Value>(&archived).expect("segments are valid JSON");
-    }
-
-    #[test]
     fn rejects_duplicate_or_wrong_asset_indexes() {
         let bytes = body(json!({"data": [
             {"url": "https://example.test/one"},
             {"url": "https://example.test/two"}
         ]}));
         let parsed = parse_openai_image_response(&bytes, 2).unwrap();
-        let asset = |index| ArchivedGenerationAsset {
-            asset_id: uuid::Uuid::now_v7(),
-            index,
-            object_locator: format!("staging/{index}"),
-            mime_type: "image/png".into(),
-            size_bytes: 3,
-            filename: format!("asset-{index}.png"),
+        let asset = |index| {
+            crate::generation::provider_generation_asset(
+                uuid::Uuid::nil(),
+                index,
+                "https://example.test/one",
+                None,
+                None,
+            )
+            .unwrap()
         };
         assert_eq!(
-            build_openai_image_segments(
+            build_provider_referenced_openai_image_segments(
                 bytes,
                 parsed,
                 uuid::Uuid::nil(),

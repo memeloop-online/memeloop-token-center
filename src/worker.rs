@@ -669,6 +669,27 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     );
     let archive_ready = Arc::new(tokio::sync::Notify::new());
     let stats_ready = archive_ready.clone();
+    // The event cursor and archive outbox can both lag under load. Publish
+    // durable facts without waiting for either. The regular writer remains
+    // responsible for ordered notifications and wakes the archive consumer.
+    periodic!(
+        "terminal_facts",
+        WRITE_INTERVAL,
+        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
+            while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+                let capacity = state
+                    .db
+                    .terminal_fact_capacity(projection_batch_limit(state, false));
+                if capacity == 0
+                    || process_terminal_batch(state, Uuid::now_v7(), capacity, true).await
+                        != capacity
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    );
     periodic!(
         "terminal_stats_write",
         WRITE_INTERVAL,
@@ -1485,13 +1506,22 @@ async fn process_terminal_stats_write_batch_with_limit(
     lease_owner: Uuid,
     limit: i64,
 ) -> i64 {
+    process_terminal_batch(state, lease_owner, limit, false).await
+}
+
+async fn process_terminal_batch(
+    state: &AppState,
+    lease_owner: Uuid,
+    limit: i64,
+    facts_only: bool,
+) -> i64 {
     let batch_started = std::time::Instant::now();
     let mut batch = crate::db::TerminalStatsWriteBatchTimings::default();
     let started = std::time::Instant::now();
     tracing::debug!(%lease_owner, stage = "claim_start", "terminal statistics write stage");
     let tasks = match state
         .db
-        .claim_terminal_stats_batch(lease_owner, limit)
+        .claim_terminal_batch(lease_owner, limit, facts_only)
         .await
     {
         Ok(tasks) => tasks,
@@ -1506,7 +1536,8 @@ async fn process_terminal_stats_write_batch_with_limit(
     tracing::debug!(%lease_owner, stage = "claim_done", count = tasks.len(),
         elapsed_ms = started.elapsed().as_millis() as u64, "terminal statistics write stage");
     let claim_ms = started.elapsed().as_millis() as u64;
-    for claim in tasks {
+    let concurrency = if facts_only { tasks.len().max(1) } else { 1 };
+    let writes = stream::iter(tasks).map(|claim| async move {
         let request_id = claim.request_id;
         let started = std::time::Instant::now();
         tracing::debug!(%lease_owner, %request_id, stage = "apply_start", "terminal statistics write stage");
@@ -1514,6 +1545,10 @@ async fn process_terminal_stats_write_batch_with_limit(
             .db
             .write_claimed_terminal_stats_with_timings(lease_owner, claim)
             .await;
+        (request_id, started, result, timings)
+    }).buffer_unordered(concurrency);
+    tokio::pin!(writes);
+    while let Some((request_id, started, result, timings)) = writes.next().await {
         batch.observe(result.as_ref().ok().copied(), &timings);
         match result {
             Ok(projected) => tracing::debug!(%lease_owner, %request_id, stage = "apply_done",
@@ -1527,8 +1562,9 @@ async fn process_terminal_stats_write_batch_with_limit(
     }
     // Nonempty batches emit one bounded diagnostic; idle passes stay silent.
     if batch.attempted > 0 {
-        tracing::info!(claim_ms, claimed = batch.attempted, projected = batch.projected,
+        tracing::info!(facts_only, concurrency, claim_ms, claimed = batch.attempted, projected = batch.projected,
             deferred = batch.deferred, failed = batch.failed,
+            cursor_busy = batch.cursor_busy, events_pending = batch.events_pending,
             batch_wall_ms = batch_started.elapsed().as_millis() as u64,
             stage_names = ?crate::db::TERMINAL_STATS_STAGE_NAMES,
             stage_sum_us = ?batch.stage_sum_us, stage_max_us = ?batch.stage_max_us,
@@ -1645,7 +1681,7 @@ async fn run_conversation_archive_with_limits(
                         Ok(false) => {},
                         Err(error) => {
                             state.metrics.observe_background_write(BackgroundWriteKind::Conversation, false);
-                            tracing::error!(%error, request_id = %task.request_id, "conversation archive remains pending");
+                            tracing::error!(error_category = error.diagnostic_category(), request_id = %task.request_id, "conversation archive remains pending");
                         }
                     }
                 });
@@ -1769,6 +1805,7 @@ pub async fn connect_reviewed_session_archive(
     .await?;
     db.refresh_http_settings().await?;
     let archive = crate::archive::ArchiveStore::from_config(config).await?;
+    let db = db.with_terminal_stats_write_enabled(config.terminal_stats_write_enabled);
     Ok((db.with_archive(archive.clone()), archive))
 }
 
@@ -1902,6 +1939,7 @@ async fn archive_session_body_with_result(
             .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
             .await?;
         if !bound {
+            tracing::warn!(%request_id, side, stage = "raw_binding_defer", "conversation archive binding deferred");
             db.defer_session_body_archive(lease_owner, request_id)
                 .await?;
         }
@@ -1979,7 +2017,7 @@ async fn archive_session_body_with_result(
         return Err(AppError::storage("exact_session_body_source_changed"));
     }
     if locators.pending || request_capture_pending {
-        tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
+        tracing::info!(%request_id, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
         db.update_claimed_conversation_identity(lease_owner, request_id)
             .await?;
         db.defer_pending_session_body_archive(lease_owner, request_id)
@@ -2011,6 +2049,18 @@ async fn archive_session_body_with_result(
             exact.map(|exact| [exact.request.clone(), exact.response.clone()]),
         )
         .await;
+    #[cfg(test)]
+    let prepared = prepared.and_then(|value| {
+        crate::db::Database::semantic_coverage_test_boundary("source_prepare_transport").map_err(
+            |_| {
+                AppError::from(object_store::Error::Generic {
+                    store: "test",
+                    source: Box::new(std::io::Error::other("transient body preparation")),
+                })
+            },
+        )?;
+        Ok(value)
+    });
     tracing::debug!(%request_id, %lease_owner, succeeded = prepared.is_ok(), stage = "source_stream_done", "conversation archive stage");
     let prepared = match prepared {
         Ok(Some(prepared)) => prepared,
@@ -2028,6 +2078,18 @@ async fn archive_session_body_with_result(
         }
         Err(error) => {
             if exact.is_some() {
+                return Err(error);
+            }
+            let transient = db.is_transient_archive_failure(&error);
+            tracing::warn!(
+                %request_id, stage = "source_prepare_failed", transient,
+                error_category = error.diagnostic_category(),
+                "conversation body preparation failed"
+            );
+            // The normal worker has an independent, owner-fenced handoff.
+            // Do not mistake a transport failure for proof of missing source,
+            // or consume its lease with the long missing-body backoff first.
+            if transient && !report_deferred_error {
                 return Err(error);
             }
             let retry = if let Some(identity) = locators.source_identity {

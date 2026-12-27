@@ -72,6 +72,7 @@ mod session_response;
 mod session_response_worker;
 mod simple_http;
 pub mod supplier_error;
+mod terminal_journal;
 mod upstream_quota;
 #[cfg(windows)]
 mod windows_dir;
@@ -408,28 +409,18 @@ impl AppState {
         let early_db = db.independent_persistence_pool_for("early-terminals");
         let proxy_lifecycles =
             proxy_lifecycle::ProxyLifecycleCounter::with_renewals(early_db.clone());
+        let (early_path, pending_path) = config.terminal_journal_paths();
         let early_requests = early_request::Journal::with_background(
-            std::path::Path::new(&config.responses_request_spool_path)
-                .join("early-terminals")
-                .join(
-                    blake3::hash(config.database_url.as_bytes())
-                        .to_hex()
-                        .as_str(),
-                ),
+            early_path,
+            archive.terminal_scope(),
             early_db,
             background,
         );
         let pending_terminals = proxy_lifecycle::pending_terminal::Journal::with_background(
-            std::path::Path::new(&config.responses_request_spool_path)
-                .join("pending-terminals-v1")
-                .join(
-                    blake3::hash(config.database_url.as_bytes())
-                        .to_hex()
-                        .as_str(),
-                ),
+            pending_path,
             db.independent_persistence_pool_for("pending-terminals"),
             archive.clone(),
-            background,
+            runtime_role.filter(|_| background),
         );
         // The projector consumes durable canonical receipts, not application
         // plugins. A separate process owns plugin activation and refresh.
@@ -499,6 +490,11 @@ impl AppState {
                     application_plugins.clone(),
                 )
                 .map_err(|_| InitializationError::TransportProxyGroups)?;
+            if runtime_role.is_some_and(config::RuntimeRole::runs_worker) {
+                transport_proxy_groups
+                    .start_signal_merge(&config.database_url)
+                    .map_err(|_| InitializationError::TransportProxyGroups)?;
+            }
         }
         Ok(Self {
             config: Arc::new(config),

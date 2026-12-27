@@ -30,6 +30,7 @@ mod cas;
 pub(crate) mod compressed;
 mod conversation;
 mod conversation_stream;
+mod cutover;
 mod download;
 mod durable_roots;
 mod history_roots;
@@ -77,6 +78,7 @@ pub(crate) use session_body_archive::same_raw_bytes;
 mod staging;
 mod supplier_summary;
 mod terminal_receipts;
+pub(crate) use terminal_receipts::{TERMINAL_RECEIPT_READ_LIMIT, valid_receipt_namespace};
 mod text;
 
 pub(crate) use carrier_ownership::CarrierObjectOwner;
@@ -105,8 +107,11 @@ pub use staging::ArchiveStagingObjectStore;
 
 #[derive(Clone)]
 pub struct ArchiveStore {
+    terminal_scope: Option<Arc<[String]>>,
     inner: Arc<dyn ObjectStore>,
     bound_objects: Option<routing::BoundObjectBackend>,
+    staging_objects: Option<routing::BoundObjectBackend>,
+    legacy_staging: Option<std::sync::Arc<dyn object_store::ObjectStore>>,
     historical_objects: Option<routing::BoundObjectBackend>,
     write_rules: Arc<routing::ArchiveWriteRules>,
     readiness: Arc<tokio::sync::Mutex<ReadinessCache>>,

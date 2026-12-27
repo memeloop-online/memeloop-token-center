@@ -58,9 +58,7 @@ impl ArchiveStore {
     }
 
     pub async fn delete(&self, location: &str) -> Result<(), AppError> {
-        if location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
-            || location.starts_with(super::routing::LEGACY_STAGING_PREFIX)
-        {
+        if self.requires_typed_cleanup(location) {
             return Err(AppError::storage(
                 "archive_typed_objects_require_cleanup_capability",
             ));
@@ -93,15 +91,15 @@ impl ArchiveStore {
             return Ok(body.freeze());
         }
         let (store, path) = self.resolve_read(location)?;
-        let metadata = store.head(&path).await?;
-        if metadata.size > maximum as u64 {
+        let result = store.get(&path).await?;
+        if result.meta.size > maximum as u64 {
             return Err(AppError::storage("archive_object_exceeds_byte_read_limit"));
         }
 
-        let initial_capacity = usize::try_from(metadata.size)
+        let initial_capacity = usize::try_from(result.meta.size)
             .map_err(|_| AppError::storage("archive_object_size_exceeds_this_platform"))?;
         let mut body = BytesMut::with_capacity(initial_capacity);
-        let mut stream = store.get(&path).await?.into_stream();
+        let mut stream = result.into_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             if body.len().saturating_add(chunk.len()) > maximum {

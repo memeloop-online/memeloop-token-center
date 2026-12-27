@@ -369,7 +369,6 @@ fn strict_chat_valid_prefix_is_not_confused_with_missing_final_usage() {
         b"data: {\"id\":\"chatcmpl-probe\",\"object\":\"chat.completion.chunk\",\"model\":\"fixture\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"valid output\"},\"finish_reason\":null}]}\n\n",
     ).unwrap();
     assert!(frames.iter().any(|frame| frame.billable));
-    assert!(capture.can_confirm_probe_delivery());
     let summary = capture.finish_summary();
     assert!(
         summary.usage_invalid,

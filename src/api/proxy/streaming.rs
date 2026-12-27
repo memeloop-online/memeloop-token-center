@@ -187,6 +187,9 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
     note_in_flight_stage(&buffered_request, "response_delivery");
     let background_state = state.clone();
     let pending_terminals = state.pending_terminals.clone();
+    // Carry only this turn's evidence into the detached stream owner, not
+    // the downstream session or the socket. The ACK may arrive after spawn.
+    let ws_interrupt = crate::api::responses_ws::current().map(|turn| turn.confirmed_interrupt);
     let status_code = i64::from(status.as_u16());
     let BufferedRequest {
         request_created_at,
@@ -239,7 +242,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     kind, reason, failure_stage: "upstream_response",
                 },
             );
-            upstream_attempt.complete(terminal).await;
+            upstream_attempt.complete(terminal);
             let request = BufferedRequest {
                 request_created_at,
                 archive_write_scope,
@@ -760,13 +763,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                                     waits,
                                     sender: &body_sender,
                                     queued: &mut billable_queued,
-                                    probe: ((matches!(protocol, Protocol::OpenAiResponses)
-                                        || strict_openai_chat_usage
-                                        || is_codex_route)
-                                        && sse_capture.as_ref().is_some_and(
-                                            ResponsesSseCapture::can_confirm_probe_delivery,
-                                        ))
-                                    .then_some(&mut upstream_attempt),
                                 },
                                 frame,
                             )
@@ -831,14 +827,32 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             downstream_closed_observed || body_sender.is_closed(),
                             error_code,
                         ));
-                        let _ = tokio::time::timeout(
-                            MAX_DOWNSTREAM_SEND_WAIT,
-                            body_sender.send(downstream_stream_failure(
+                        // Both native WS and HTTP feed this stream. A read error
+                        // is not a sanitizer rejection, even after delivery began.
+                        // Never append a second failure to a provider terminal.
+                        let failure = if is_sse
+                            && is_codex_route
+                            && matches!(protocol, Protocol::OpenAiResponses)
+                            && error_code == upstream_response::UPSTREAM_STREAM_ERROR
+                            && !responses_streaming_sanitizer
+                                .as_ref()
+                                .is_some_and(|sanitizer| sanitizer.has_failed_terminal())
+                        {
+                            Ok(crate::api::sse::safe_failure_event(
+                                error_code,
+                                "upstream_response_body",
+                            ))
+                        } else {
+                            downstream_stream_failure(
                                 protocol,
                                 is_sse,
                                 responses_streaming_sanitizer.as_ref(),
                                 "upstream stream failed",
-                            )),
+                            )
+                        };
+                        let _ = tokio::time::timeout(
+                            MAX_DOWNSTREAM_SEND_WAIT,
+                            body_sender.send(failure),
                         )
                         .await;
                         break;
@@ -937,13 +951,6 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                             waits,
                             sender: &body_sender,
                             queued: &mut billable_queued,
-                            probe: ((matches!(protocol, Protocol::OpenAiResponses)
-                                || strict_openai_chat_usage
-                                || is_codex_route)
-                                && sse_summary
-                                    .as_ref()
-                                    .is_some_and(|summary| !summary.usage_invalid))
-                            .then_some(&mut upstream_attempt),
                         },
                         frame,
                     )
@@ -967,6 +974,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                 is_codex_route,
                 transport_error,
                 sse_summary.as_ref(),
+                ws_interrupt.as_ref().is_some_and(|proof| proof.get().is_some()),
             );
             // Framing and terminal-delivery buffers are gone once the stream
             // has a final classification. Return their process-wide envelope
@@ -1083,6 +1091,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     output_timing,
                     state: &background_state,
                     status_code,
+                    classification,
                     protocol,
                     is_codex_route,
                     codex_retry,
@@ -1134,7 +1143,7 @@ pub(super) async fn stream_response(input: StreamingResponse<'_>) -> Result<Resp
                     request_id,
                     &deadline_reservation,
                     diagnostic_context.elapsed_millis_at(Instant::now()),
-                    (504, "request_lifecycle_timeout"),
+                    (504, "request_lifecycle_timeout", crate::db::ProxyRequestUpstreamAttribution::KeepSelected),
                     None,
                     "response_delivery",
                 );

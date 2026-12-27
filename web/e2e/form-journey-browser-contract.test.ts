@@ -4,14 +4,13 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['form-journey', 'operator-credential-workspace']);
 
 test('real form composition keeps OAuth proxy optional and route drafts across workspace changes', { timeout: 60_000 }, async () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -161,5 +160,5 @@ test('real form composition keeps OAuth proxy optional and route drafts across w
       } else assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);
     }
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

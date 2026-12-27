@@ -555,21 +555,24 @@ async fn workbuddy_unmappable_native_chat_output_fails_without_replay_or_account
         if stream {
             assert_eq!(response.status(), StatusCode::OK);
             assert_failed_chat_stream(response.into_body()).await;
+            // The unsupported item stops translation before the usage terminal.
+            cancellation::assert_single_unknown_receipt(
+                &fixture,
+                502,
+                Some("upstream_unsupported_chat_output"),
+            )
+            .await;
         } else {
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
                 .await
                 .unwrap();
             let body: Value = serde_json::from_slice(&body).unwrap();
-            assert!(body.get("error").is_some());
+            assert_eq!(body["error"]["type"], "upstream_error");
             assert!(body.get("choices").is_none());
+            assert!(body.get("usage").is_none());
+            wait_for_request_settlement(&fixture, 1).await;
         }
-        cancellation::assert_single_unknown_receipt(
-            &fixture,
-            502,
-            Some("upstream_unsupported_chat_output"),
-        )
-        .await;
         drain_archive_capture(&fixture).await;
         let rows = fixture
             .state
@@ -584,6 +587,15 @@ async fn workbuddy_unmappable_native_chat_output_fails_without_replay_or_account
             rows[0].error_code.as_deref(),
             Some("upstream_unsupported_chat_output")
         );
+        if !stream {
+            assert_eq!(
+                rows[0].usage_basis,
+                Some(crate::model::RequestUsageBasis::ProviderReported)
+            );
+            assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (3, 2));
+            assert!(rows[0].billing.cost.is_some());
+            assert_exactly_once_side_effects(&fixture, request_id, None).await;
+        }
         assert_chat_failure_account_health(&fixture, false).await;
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
         upstream.verify().await;

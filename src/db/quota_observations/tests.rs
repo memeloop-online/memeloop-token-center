@@ -94,7 +94,7 @@ async fn verify(config: Config) {
         .execute(&db.pool)
         .await
         .unwrap();
-    db.record_upstream_account_failure(
+    db.seed_upstream_account_health(
         recovering.id,
         recovering.credential_generation,
         UpstreamFailureKind::RateLimitedUntil {
@@ -264,6 +264,7 @@ async fn verify(config: Config) {
             .await
             .unwrap()
     );
+    let reset_at = unix_millis() + 60_000;
     let value = RoutingQuotaObservation {
         account_id: account.id,
         generation: target.generation,
@@ -272,11 +273,11 @@ async fn verify(config: Config) {
         ordinary_code_allowance: None,
         started_at: 90,
         observed_at: 100,
-        valid_until: 200,
+        valid_until: reset_at + 10,
         windows: vec![RoutingQuotaWindow {
             id: "summary".into(),
             period_seconds: Some(604800),
-            reset_at: Some(190),
+            reset_at: Some(reset_at),
             reset_is_estimated: false,
             remaining_fraction: Some(0.5),
             exhausted: Some(false),
@@ -307,7 +308,7 @@ async fn verify(config: Config) {
     let mut wrong_provider = candidates.clone();
     wrong_provider[0].driver = "other".into();
     let mut valid = Box::pin(db.routing_quota_observations(auth.tenant_id, &candidates, 105));
-    let mut reset = Box::pin(db.routing_quota_observations(auth.tenant_id, &candidates, 190));
+    let mut reset = Box::pin(db.routing_quota_observations(auth.tenant_id, &candidates, reset_at));
     let mut mismatch =
         Box::pin(db.routing_quota_observations(auth.tenant_id, &wrong_provider, 105));
     assert!(futures_util::poll!(&mut valid).is_pending());
@@ -335,7 +336,7 @@ async fn verify(config: Config) {
             .is_empty()
     );
     assert!(
-        db.routing_quota_observations(auth.tenant_id, &candidates, 190)
+        db.routing_quota_observations(auth.tenant_id, &candidates, reset_at)
             .await
             .unwrap()
             .is_empty()
@@ -372,7 +373,7 @@ async fn verify(config: Config) {
         "a failed background attempt cannot erase an accepted success"
     );
     assert!(
-        db.routing_quota_observations(auth.tenant_id, &candidates, 201)
+        db.routing_quota_observations(auth.tenant_id, &candidates, value.valid_until)
             .await
             .unwrap()
             .is_empty(),
@@ -560,6 +561,28 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         .is_empty(),
         "same-source legacy and scoped exhaustion blocks actual dispatch"
     );
+    let fence = db
+        .upstream_quota_recovery_fence(
+            account.id,
+            account.credential_generation,
+            account.updated_at,
+        )
+        .await
+        .unwrap()
+        .expect("current exhausted quota has a recovery fence");
+    assert_eq!(fence.consecutive_failures, 1);
+    assert_eq!(fence.updated_at, started_at - 1);
+    for (generation, revision) in [
+        (account.credential_generation + 1, account.updated_at),
+        (account.credential_generation, account.updated_at + 1),
+    ] {
+        assert!(
+            db.upstream_quota_recovery_fence(account.id, generation, revision)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
     let value = RoutingQuotaObservation {
         account_id: account.id,
         generation: account.credential_generation,
@@ -579,15 +602,52 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         ordinary_code_allowance: Some(OrdinaryCodeAllowance {
             started_at,
             window_ids: vec!["code:primary_window".into()],
-            legacy_fence: Some((1, started_at - 1)),
+            legacy_fence: Some((fence.consecutive_failures, fence.updated_at)),
         }),
     };
+    // A concurrent rejection in the same millisecond or a new probe lease
+    // invalidates the observation's permission to clear the legacy row.
+    for (failures, lease_until) in [(2_i64, 0_i64), (1, i64::MAX)] {
+        let mut raced = db.begin_write_transaction().await.unwrap();
+        sqlx::query(
+            "UPDATE upstream_account_health SET consecutive_failures=$2, probe_lease_until=$3
+             WHERE upstream_account_id=$1",
+        )
+        .bind(account.id.to_string())
+        .bind(failures)
+        .bind(lease_until)
+        .execute(&mut *raced)
+        .await
+        .unwrap();
+        db.publish_accepted_quota_observation(&mut raced, &value)
+            .await
+            .unwrap();
+        let retained: i64 = sqlx::query_scalar(
+            "SELECT consecutive_failures FROM upstream_account_health WHERE upstream_account_id=$1",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&mut *raced)
+        .await
+        .unwrap();
+        assert_eq!(retained, failures);
+        raced.rollback().await.unwrap();
+    }
     // Publication and both recovery fields share the caller transaction.
     // Aborting after every mutation must retain the original lease and blockers.
     let mut aborted = db.begin_write_transaction().await.unwrap();
     db.publish_accepted_quota_observation(&mut aborted, &value)
         .await
         .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM upstream_quota_history WHERE upstream_account_id=$1",
+        )
+        .bind(account.id.to_string())
+        .fetch_one(&mut *aborted)
+        .await
+        .unwrap(),
+        1
+    );
     aborted.rollback().await.unwrap();
     let unpublished: Option<String> = sqlx::query_scalar(
         "SELECT observation_json FROM upstream_quota_observations WHERE upstream_account_id=$1",
@@ -616,6 +676,119 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     db.finish_quota_observation(&target, lease, Some(&value), now + 10_000)
         .await
         .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM upstream_quota_history WHERE upstream_account_id=$1",
+    )
+    .bind(account.id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+    // Yesterday at 12:30 UTC: two partial hours surround complete hours.
+    // Each fact also contributes to both rollups, so double counts are visible.
+    let reset = now / 86_400_000 * 86_400_000 - 41_400_000;
+    let mut past = value.clone();
+    past.started_at = reset - 500;
+    past.observed_at = reset - 100;
+    past.valid_until = reset;
+    past.windows.push(RoutingQuotaWindow {
+        id: "code:secondary_window".into(),
+        period_seconds: Some(18_000),
+        reset_at: Some(reset),
+        reset_is_estimated: false,
+        remaining_fraction: Some(0.32),
+        exhausted: None,
+    });
+    past.windows.push(RoutingQuotaWindow {
+        id: "two-day".into(),
+        period_seconds: Some(172_800),
+        ..past.windows[1].clone()
+    });
+    // A valid short window does not validate its sibling weekly readings.
+    for (id, at, estimated, remaining) in [
+        ("estimated", Some(reset), true, Some(0.5)),
+        ("unknown-reset", None, false, Some(0.5)),
+        ("next-week", Some(reset + 604_800_000), false, Some(0.5)),
+        ("unknown-balance", Some(reset), false, None),
+    ] {
+        past.windows.push(RoutingQuotaWindow {
+            id: id.into(),
+            reset_at: at,
+            reset_is_estimated: estimated,
+            remaining_fraction: remaining,
+            ..past.windows[0].clone()
+        });
+    }
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    history::record(&mut tx, tenant_id, &past).await.unwrap();
+    past.observed_at += 50;
+    past.windows[1].remaining_fraction = None;
+    past.windows[0].remaining_fraction = Some(0.77);
+    history::record(&mut tx, tenant_id, &past).await.unwrap();
+    past.observed_at -= 150;
+    past.windows[1].remaining_fraction = Some(0.12);
+    history::record(&mut tx, tenant_id, &past).await.unwrap();
+    for (offset, currency, amount) in [
+        (-172_800_000_i64, "USD", 11_i64),
+        (-86_400_000, "USD", 13),
+        (-18_000_000_i64, "USD", 3_i64),
+        (-16_200_000, "USD", 7), // 08:00: first complete hour
+        (-1_800_000, "USD", 9),  // 12:00: start of the final partial hour
+        (-1, "USD", 4),
+        (-2, "EUR", 5),
+        (0, "USD", 8),
+    ] {
+        let request_id = Uuid::now_v7().to_string();
+        sqlx::query("INSERT INTO request_stats_facts
+            (request_id,tenant_id,key_id,created_at,model,protocol,status_class,error_code,
+             upstream_account_id,model_route_id,duration_ms,input_tokens,output_tokens,currency,cost_micros)
+            VALUES ($1,$2,$3,$4,'example','openai','success','',$5,$6,1,1,1,$7,$8)")
+            .bind(&request_id).bind(tenant_id.to_string()).bind(key.key_id.to_string())
+            .bind(reset+offset).bind(account.id.to_string()).bind(route.id.to_string())
+            .bind(currency).bind(amount).execute(&mut *tx).await.unwrap();
+        crate::db::requests::project_request_usage_fixture(&mut tx, &request_id)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let rows = db
+        .quota_history(tenant, &[account.id], reset, now + 86_400_001)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in &rows {
+        assert_eq!(row["weekly"].as_array().unwrap().len(), 1);
+    }
+    assert_eq!(rows[1]["window_id"], "two-day");
+    assert_eq!(rows[1]["weekly"][0]["remaining_fraction"], 0.77);
+    assert_eq!(
+        rows[1]["costs"],
+        json!([
+            {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
+            {"model":"example","currency":"USD","requests":6,"cost_micros":47}
+        ])
+    );
+    assert_eq!(rows[0]["remaining_fraction"], 0.32);
+    assert_eq!(rows[0]["weekly"][0]["remaining_fraction"], 0.98);
+    assert_eq!(
+        rows[0]["costs"],
+        json!([
+            {"model":"example","currency":"EUR","requests":1,"cost_micros":5},
+            {"model":"example","currency":"USD","requests":4,"cost_micros":23}
+        ])
+    );
+    assert!(
+        db.quota_history("other", &[account.id], reset, now)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.quota_history(tenant, &[account.id], reset - 1, reset)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let legacy: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM upstream_account_health WHERE upstream_account_id=$1",
     )
@@ -647,10 +820,34 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     newer.started_at = started_at + 10;
     newer.observed_at = now;
     newer.valid_until = now + 40_000;
+    newer.windows[0].remaining_fraction = Some(0.88);
     let old_background_lease = Uuid::now_v7();
     sqlx::query("UPDATE upstream_quota_observations SET lease_id=$2,lease_until=$3 WHERE upstream_account_id=$1")
         .bind(account.id.to_string()).bind(old_background_lease.to_string()).bind(now+30_000).execute(&db.pool).await.unwrap();
     db.publish_manual_quota_observation(&newer).await.unwrap();
+    let evidence: String = sqlx::query_scalar(
+        "SELECT observation_json FROM upstream_quota_history WHERE upstream_account_id=$1 AND reset_at=$2",
+    )
+    .bind(account.id.to_string())
+    .bind(now + 86_400_000)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let saved: RoutingQuotaObservation = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(saved.observed_at, now);
+    assert_eq!(saved.windows[0].remaining_fraction, Some(0.88));
+    let mut rejected = newer.clone();
+    rejected.started_at += 1;
+    rejected.observed_at = now;
+    rejected.valid_until = now;
+    db.publish_manual_quota_observation(&rejected)
+        .await
+        .unwrap();
+    rejected.valid_until = newer.valid_until;
+    rejected.provider = "kimi-oauth".into();
+    db.publish_manual_quota_observation(&rejected)
+        .await
+        .unwrap();
     let retained_lease: Option<String> = sqlx::query_scalar(
         "SELECT lease_id FROM upstream_quota_observations WHERE upstream_account_id=$1",
     )
@@ -691,7 +888,7 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     assert_eq!(accepted_value.started_at, newer.started_at);
     assert_eq!(
         accepted_value.windows[0].remaining_fraction,
-        Some(0.98),
+        Some(0.88),
         "late older supplier read cannot overwrite newer manual windows"
     );
     let rows = sqlx::query("SELECT upstream_model,failure_kind,capacity_scope,request_id FROM upstream_supplier_availability WHERE upstream_account_id=$1")

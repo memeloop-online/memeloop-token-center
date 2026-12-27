@@ -312,6 +312,7 @@ When('管理员通过可见生成任务页查看排队任务详情并取消', as
     driver: 'comfyui',
     billing_unit: 'job',
     status: 'queued',
+    can_cancel: true,
     upstream_job_id: null,
     estimated_units: 1,
     billed_units: null,
@@ -332,7 +333,7 @@ When('管理员通过可见生成任务页查看排队任务详情并取消', as
     const url = new URL(route.request().url());
     assert.equal(url.searchParams.get('tenant_external_id'), tenant);
     if (route.request().method() === 'DELETE') {
-      const body = { ...job, status: 'cancelled', completed_at: Date.now() };
+      const body = { ...job, status: 'cancelled', can_cancel: false, completed_at: Date.now() };
       operatorGenerationCancellations.set(this, { status: 200, body });
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
       return;
@@ -377,11 +378,10 @@ Then('生成任务取消请求包含明确租户且页面显示已取消', async
   const cancellation = operatorGenerationCancellations.get(this);
   assert.equal(cancellation?.status, 200);
   assert.equal(cancellation?.body.status, 'cancelled');
-  await assertContains(page.locator('.drawer').getByRole('status'), '已提交取消请求');
+  await assertContains(page.locator('.drawer').getByRole('status'), '已取消');
   await page.locator('.drawer').getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('.drawer').waitFor({ state: 'detached' });
-  const cancellationStatus = page.getByRole('status').filter({ hasText: '已提交取消请求' });
-  await assertContains(cancellationStatus, '已提交取消请求');
+  const cancellationStatus = page.getByRole('status').filter({ hasText: '已取消' });
   await assertCount(cancellationStatus, 1);
   const panel = page.locator('.operator-generations');
   assert.equal(await panel.evaluate(element => !!element.closest('[inert], [aria-hidden="true"]')), false, 'closing restores the generation page after the confirmed action');
@@ -618,16 +618,21 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   await credentialForm.locator('#root_currency').selectOption('USD');
   await credentialForm.locator('#root_initial_balance').fill('10');
   await assertNoCount(credentialForm.locator('#root_policy_allowed_models'));
-  const newCredentialRoutes = credentialPanel.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
   await waitForIndividualAuthorization(credentialPanel, 'model');
-  await newCredentialRoutes.fill(imageModel);
-  await newCredentialRoutes.press('Enter');
-  await newCredentialRoutes.fill(videoModel);
-  await newCredentialRoutes.press('Enter');
+  // The picker can open before its directory arrives, and a key with no grants is valid.
+  const routePicker = credentialPanel.locator('.multi-combobox').filter({
+    has: page.getByRole('combobox', { name: '单独授权的中转模型', exact: true }),
+  });
+  for (const model of [imageModel, videoModel]) {
+    await routePicker.getByRole('combobox').fill(model);
+    await routePicker.getByRole('option').filter({ hasText: model }).click();
+    await assertVisible(routePicker.locator('.selection-chip').filter({ hasText: model }));
+  }
   const keyResponsePromise = page.waitForResponse((response) => response.url().endsWith('/internal/v1/keys') && response.request().method() === 'POST');
   await credentialForm.getByRole('button', { name: '创建凭据', exact: true }).click();
   const keyResponse = await keyResponsePromise;
   assert.equal(keyResponse.status(), 201);
+  assert.deepEqual(keyResponse.request().postDataJSON().route_ids, [imageRoute.id, videoRoute.id]);
   const created = await keyResponse.json() as { key: string; key_id: string };
   assert.match(created.key_id, uuidPattern);
   const oneTimeSecret = page.locator('.one-time code');

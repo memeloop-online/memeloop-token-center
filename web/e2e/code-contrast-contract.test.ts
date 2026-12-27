@@ -47,6 +47,7 @@ const job = {
   driver: 'http-json',
   billing_unit: 'job',
   status: 'succeeded',
+  can_cancel: false,
   upstream_job_id: null,
   estimated_units: 1,
   billed_units: 1,

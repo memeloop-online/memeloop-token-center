@@ -10,9 +10,13 @@ pub(crate) async fn stage_attempt(
     else {
         return Ok(());
     };
-    sqlx::query("INSERT INTO network_proxy_attempt_signals (request_id, attempt_id, proxy_id, proxy_version, observed_at, request_payload_bytes, response_payload_bytes, next_refresh_at) SELECT $1,$2,p.id,$3,$4,$5,$6,0 FROM network_proxies p JOIN upstream_accounts a ON a.tenant_id = p.tenant_id WHERE p.id = $7 AND a.id = $8 AND p.version >= $3 ON CONFLICT (request_id, attempt_id) DO UPDATE SET request_payload_bytes = CASE WHEN network_proxy_attempt_signals.request_payload_bytes IS NULL OR excluded.request_payload_bytes > network_proxy_attempt_signals.request_payload_bytes THEN excluded.request_payload_bytes ELSE network_proxy_attempt_signals.request_payload_bytes END, response_payload_bytes = CASE WHEN network_proxy_attempt_signals.response_payload_bytes IS NULL OR excluded.response_payload_bytes > network_proxy_attempt_signals.response_payload_bytes THEN excluded.response_payload_bytes ELSE network_proxy_attempt_signals.response_payload_bytes END WHERE network_proxy_attempt_signals.proxy_id = excluded.proxy_id AND network_proxy_attempt_signals.proxy_version = excluded.proxy_version")
+    // Queue by arrival, not observation time: late deliveries must not jump
+    // ahead of due retries. Replays preserve the existing deadline (including
+    // legacy zeroes, which drain first through the same refresh index).
+    sqlx::query("INSERT INTO network_proxy_attempt_signals (request_id, attempt_id, proxy_id, proxy_version, observed_at, request_payload_bytes, response_payload_bytes, next_refresh_at) SELECT $1,$2,p.id,$3,$4,$5,$6,$9 FROM network_proxies p JOIN upstream_accounts a ON a.tenant_id = p.tenant_id WHERE p.id = $7 AND a.id = $8 AND p.version >= $3 ON CONFLICT (request_id, attempt_id) DO UPDATE SET request_payload_bytes = CASE WHEN network_proxy_attempt_signals.request_payload_bytes IS NULL OR excluded.request_payload_bytes > network_proxy_attempt_signals.request_payload_bytes THEN excluded.request_payload_bytes ELSE network_proxy_attempt_signals.request_payload_bytes END, response_payload_bytes = CASE WHEN network_proxy_attempt_signals.response_payload_bytes IS NULL OR excluded.response_payload_bytes > network_proxy_attempt_signals.response_payload_bytes THEN excluded.response_payload_bytes ELSE network_proxy_attempt_signals.response_payload_bytes END WHERE network_proxy_attempt_signals.proxy_id = excluded.proxy_id AND network_proxy_attempt_signals.proxy_version = excluded.proxy_version")
         .bind(attempt.request_id.to_string()).bind(attempt.attempt_id.to_string()).bind(version).bind(attempt.observed_at)
         .bind(attempt.request_payload_bytes).bind(attempt.response_payload_bytes).bind(proxy.to_string()).bind(attempt.upstream_account_id.to_string())
+        .bind(unix_millis())
         .execute(pool).await?;
     Ok(())
 }
@@ -76,8 +80,44 @@ fn outcome(row: &AnyRow, now: i64) -> Result<&'static str, AppError> {
 
 pub(crate) async fn merge_pending(pool: &AnyPool) -> Result<(), AppError> {
     let now = unix_millis();
-    let rows = sqlx::query("SELECT s.request_id, s.attempt_id, s.observed_at, e.completed, e.final_response, e.response_body_complete, e.upstream_account_id, e.route_id, t.status_code, t.error_code, t.terminal_cause_code, t.upstream_account_id AS final_account, t.model_route_id AS final_route, d.failure_kind, d.failure_stage, (SELECT COUNT(*) FROM request_egress_attempts same_attempt WHERE same_attempt.request_id = e.request_id AND same_attempt.route_id = e.route_id AND same_attempt.upstream_account_id = e.upstream_account_id AND same_attempt.credential_generation = e.credential_generation AND same_attempt.transport_revision = e.transport_revision) AS matching_attempts FROM network_proxy_attempt_signals s JOIN request_egress_attempts e ON e.request_id = s.request_id AND e.attempt_id = s.attempt_id LEFT JOIN proxy_operational_terminals t ON t.request_id = e.request_id LEFT JOIN request_upstream_transport_diagnostics d ON d.request_id = e.request_id AND d.route_id = e.route_id AND d.upstream_account_id = e.upstream_account_id AND d.credential_generation = e.credential_generation AND d.transport_revision = e.transport_revision WHERE s.next_refresh_at <= $1 ORDER BY s.next_refresh_at, s.request_id, s.attempt_id LIMIT 128")
-        .bind(now).fetch_all(pool).await?;
+    // A missing attempt must not consume a batch slot. Use a scalar primary-key
+    // lookup so the planner cannot turn eligibility into a full-table hash join.
+    let rows = sqlx::query(
+        "WITH due AS MATERIALIZED (
+            SELECT s.request_id, s.attempt_id, s.observed_at
+            FROM network_proxy_attempt_signals s
+            WHERE s.next_refresh_at <= $1
+              AND (SELECT 1 FROM request_egress_attempts a
+                   WHERE a.request_id = s.request_id AND a.attempt_id = s.attempt_id) = 1
+            ORDER BY s.next_refresh_at, s.request_id, s.attempt_id LIMIT 128
+         )
+         SELECT s.request_id, s.attempt_id, s.observed_at, e.completed, e.final_response,
+                e.response_body_complete, e.upstream_account_id, e.route_id,
+                t.status_code, t.error_code, t.terminal_cause_code,
+                t.upstream_account_id AS final_account, t.model_route_id AS final_route,
+                d.failure_kind, d.failure_stage,
+                CASE WHEN t.status_code IS NOT NULL AND e.completed <> 0
+                          AND d.failure_kind = 'connection'
+                          AND d.failure_stage IN ('connect', 'proxy_connect', 'dns', 'tls')
+                     THEN (SELECT COUNT(*) FROM request_egress_attempts a
+                           WHERE a.request_id = e.request_id AND a.route_id = e.route_id
+                             AND a.upstream_account_id = e.upstream_account_id
+                             AND a.credential_generation = e.credential_generation
+                             AND a.transport_revision = e.transport_revision)
+                     ELSE 0 END AS matching_attempts
+         FROM due s
+         JOIN request_egress_attempts e
+           ON e.request_id = s.request_id AND e.attempt_id = s.attempt_id
+         LEFT JOIN proxy_operational_terminals t ON t.request_id = e.request_id
+         LEFT JOIN request_upstream_transport_diagnostics d
+           ON d.request_id = e.request_id AND d.route_id = e.route_id
+          AND d.upstream_account_id = e.upstream_account_id
+          AND d.credential_generation = e.credential_generation
+          AND d.transport_revision = e.transport_revision",
+    )
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
     for row in rows {
         let outcome = outcome(&row, now)?;
         let next = if outcome == "pending"

@@ -956,7 +956,14 @@ pub(crate) const SQLITE_MIGRATIONS: &[Migration] = &[
     },
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
+    UPSTREAM_QUOTA_HISTORY,
 ];
+
+const UPSTREAM_QUOTA_HISTORY: Migration = Migration {
+    version: 178,
+    name: "upstream_quota_history",
+    sql: include_str!("../../../migrations/common/0178_upstream_quota_history.sql"),
+};
 
 const EXISTING_SESSION_ANCHOR: Migration = Migration {
     version: 169,
@@ -1876,6 +1883,7 @@ pub(crate) const POSTGRES_MIGRATIONS: &[Migration] = &[
     },
     HISTORICAL_STAGING_RETIREMENT,
     MODEL_ROUTE_CONTEXT_WINDOW,
+    UPSTREAM_QUOTA_HISTORY,
 ];
 
 pub(super) use online174::{
@@ -2232,17 +2240,22 @@ impl Database {
                 .await?;
             for index in [
                 post_commit_indexes::TERMINAL_ORDER,
+                post_commit_indexes::TERMINAL_FACT_ORDER,
+                post_commit_indexes::TERMINAL_SESSION,
                 post_commit_indexes::EDGE_SOURCE,
                 post_commit_indexes::UNKNOWN_RECOVERY,
+                post_commit_indexes::ELIGIBLE_CLEANUP,
                 post_commit_indexes::SESSION_DUE,
                 post_commit_indexes::SESSION_RECENT,
                 post_commit_indexes::SESSION_RETRY,
                 post_commit_indexes::SESSION_REBUILD,
+                post_commit_indexes::SEMANTIC_RETIREMENT,
+                post_commit_indexes::STAGING_WRITER,
             ] {
                 index.ensure(&mut connection).await?;
             }
             self.install_schema_track(super::capability::SchemaTrack::StartedDuty {
-                generation: 177,
+                generation: 178,
             })?;
         }
         Ok(())

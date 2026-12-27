@@ -86,7 +86,7 @@ fn pinned_request_envelope_changed(
 }
 
 #[test]
-fn buffered_usage_capture_only_accepts_plausible_json_content_types() {
+fn buffered_usage_hint_only_accepts_plausible_json_content_types() {
     assert!(should_capture_buffered_usage(false, None));
     assert!(should_capture_buffered_usage(
         false,
@@ -104,6 +104,54 @@ fn buffered_usage_capture_only_accepts_plausible_json_content_types() {
         true,
         Some(&HeaderValue::from_static("text/event-stream"))
     ));
+}
+
+#[test]
+fn buffered_usage_without_json_hint_preserves_evidence_and_protocol_boundaries() {
+    let parse =
+        |protocol, body: &[u8]| extract_buffered_usage_checked(body, "http-json", protocol, false);
+    let zero = br#"{"usage":{"input_tokens":0,"output_tokens":0}}"#;
+    for protocol in [
+        Protocol::OpenAiChat,
+        Protocol::OpenAiResponses,
+        Protocol::OpenAiResponsesCompact,
+    ] {
+        assert!(matches!(
+            parse(protocol, zero),
+            Ok(ExtractedUsage::Valid(usage)) if usage == TokenUsage::default()
+        ));
+        for body in [
+            b"{}".as_slice(),
+            br#"{"usage":null}"#,
+            br#"{"usage":{"total_tokens":3}}"#,
+        ] {
+            assert!(matches!(parse(protocol, body), Ok(ExtractedUsage::Missing)));
+        }
+        assert!(matches!(
+            parse(protocol, br#"{"usage":{"input_tokens":-1}}"#),
+            Ok(ExtractedUsage::Invalid)
+        ));
+        assert!(matches!(
+            parse(protocol, br#"{"error":{},"usage":{"input_tokens":-1}}"#),
+            Err("upstream_failed_response")
+        ));
+        assert!(matches!(
+            parse(protocol, b"data: {\"usage\":{\"input_tokens\":3}}\n\n"),
+            Err("upstream_invalid_response")
+        ));
+    }
+    for protocol in [
+        Protocol::OpenAiEmbeddings,
+        Protocol::OpenAiAlphaSearch,
+        Protocol::AnthropicMessages,
+        Protocol::AnthropicCountTokens,
+    ] {
+        assert!(matches!(parse(protocol, zero), Ok(ExtractedUsage::Missing)));
+        assert!(matches!(
+            extract_buffered_usage_checked(zero, "http-json", protocol, true),
+            Ok(ExtractedUsage::Valid(_))
+        ));
+    }
 }
 
 #[test]
@@ -131,14 +179,9 @@ fn buffered_chat_success_requires_a_complete_json_object() {
     ].into_iter().map(<[u8]>::to_vec).collect();
     cases.push(format!("{{\"unknown\":{}0{}}}", "[".repeat(129), "]".repeat(129)).into_bytes());
     for body in cases {
-        let previous = validate_buffered_chat_success(&body).map(|()| {
-            response_metadata::extract_buffered_usage_checked(
-                &body,
-                "http-json",
-                Protocol::OpenAiChat,
-            )
-        });
-        match (previous, validate_buffered_chat_usage(&body)) {
+        let previous = validate_buffered_chat_success(&body).map(|()| extract_usage_checked(&body));
+        let next = extract_buffered_usage_checked(&body, "http-json", Protocol::OpenAiChat, false);
+        match (previous, next) {
             (Err(previous), Err(next)) => assert_eq!(previous, next),
             (Ok(ExtractedUsage::Valid(previous)), Ok(ExtractedUsage::Valid(next))) => {
                 assert_eq!(previous, next)
@@ -659,6 +702,44 @@ async fn codex_route_fixture_with_archive_directory(
     codex_route_fixture_with_database(label, archive_directory, None).await
 }
 
+async fn proxy_sqlite_url(path: std::path::PathBuf) -> String {
+    use crate::db::Database;
+
+    let url = Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", path.display()));
+    let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) else {
+        return url;
+    };
+    // Nextest shares a run ID across processes. Actions cleans up the job directory.
+    let root = std::path::PathBuf::from(temp).join(format!("proxy-schema-{run_id}"));
+    std::fs::create_dir_all(&root).unwrap();
+    let template = root.join("schema.db");
+    if !template.exists() {
+        // Cold nextest processes can race. Publish only a closed, checkpointed
+        // database, before any AppState or test-specific data exists.
+        let scratch = tempfile::tempdir_in(&root).unwrap();
+        let seed = scratch.path().join("schema.db");
+        let seed_url =
+            Database::sqlite_database_url(&format!("sqlite://{}?mode=rwc", seed.display()));
+        let db = Database::connect_for_migration(&seed_url, 1).await.unwrap();
+        Box::pin(db.migrate()).await.unwrap();
+        db.close().await;
+        if scratch.path().join("schema.db-wal").exists() {
+            return url;
+        }
+        match std::fs::hard_link(&seed, &template) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => panic!("cannot publish proxy test schema: {e}"),
+        }
+    }
+    // Each test still runs normal startup and migration checks on its own copy.
+    std::fs::copy(template, path).unwrap();
+    url
+}
+
 async fn codex_route_fixture_with_database(
     label: &str,
     archive_directory: &str,
@@ -666,12 +747,10 @@ async fn codex_route_fixture_with_database(
 ) -> CodexRouteFixture {
     let directory = tempfile::tempdir().unwrap();
     let archive_path = directory.path().join(archive_directory);
-    let database_url = database_url.unwrap_or_else(|| {
-        crate::db::Database::sqlite_database_url(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join(format!("codex-{label}.db")).display()
-        ))
-    });
+    let database_url = match database_url {
+        Some(url) => url,
+        None => proxy_sqlite_url(directory.path().join(format!("codex-{label}.db"))).await,
+    };
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());
@@ -940,13 +1019,8 @@ async fn response_usage_fixture_with_uri_contract_driver_model_config_and_creden
 ) -> CodexRouteFixture {
     let directory = tempfile::tempdir().unwrap();
     let archive_path = directory.path().join("archive");
-    let database_url = crate::db::Database::sqlite_database_url(&format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join(format!("compatibility-{label}.db"))
-            .display()
-    ));
+    let database_url =
+        proxy_sqlite_url(directory.path().join(format!("compatibility-{label}.db"))).await;
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(archive_path.display().to_string());
@@ -1390,13 +1464,8 @@ async fn resilient_route_fixture_with_models(
     model_for: fn(usize) -> String,
 ) -> ResilientRouteFixture {
     let directory = tempfile::tempdir().unwrap();
-    let database_url = crate::db::Database::sqlite_database_url(&format!(
-        "sqlite://{}?mode=rwc",
-        directory
-            .path()
-            .join(format!("resilient-{label}.db"))
-            .display()
-    ));
+    let database_url =
+        proxy_sqlite_url(directory.path().join(format!("resilient-{label}.db"))).await;
     let mut config = Config::for_test(database_url.clone());
     config.archive_backend = ArchiveBackend::Filesystem;
     config.archive_path = Some(directory.path().join("archive").display().to_string());
@@ -3070,8 +3139,17 @@ async fn gated_completed_sse_upstream_endpoint(
 }
 
 async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usize) {
+    wait_for_settled_rows(fixture, expected, |_| true).await;
+}
+
+async fn wait_for_settled_rows(
+    fixture: &CodexRouteFixture,
+    expected: usize,
+    ready: impl Fn(&[crate::model::RequestView]) -> bool,
+) -> Vec<crate::model::RequestView> {
     let lifecycles = &fixture.state.proxy_lifecycles;
     let mut observed = (0, 0);
+    let mut operational = 0;
     tokio::time::timeout(Duration::from_secs(15), async {
         // Wake on finalization, but don't require unrelated streams to go idle
         // or archive writers to drain before checking the actual request rows.
@@ -3089,18 +3167,19 @@ async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usiz
                 .await
                 .unwrap();
             observed = (rows.len(), rows.iter().filter(|row| row.completed_at.is_some()).count());
-            if observed == (expected, expected) {
-                break;
+            operational = rows.iter().filter(|row| row.operational_terminal.is_some()).count();
+            if observed == (expected, expected) && ready(&rows) {
+                break rows;
             }
         }
     })
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "expected {expected} settled requests; last (total, completed) = {observed:?}, active lifecycles = {}",
+            "expected {expected} settled requests matching readiness; last (total, completed) = {observed:?}, operational = {operational}, active lifecycles = {}",
             lifecycles.active()
         )
-    });
+    })
 }
 
 async fn assert_only_early_request_failures(fixture: &CodexRouteFixture) {
@@ -5103,6 +5182,8 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     let rendered = String::from_utf8(body.to_vec()).unwrap();
     assert!(rendered.contains("resp-truncated"));
     assert_eq!(rendered.matches("event: response.failed").count(), 1);
+    assert!(rendered.contains("\"code\":\"upstream_stream_read_error\""));
+    assert!(!rendered.contains("upstream_rejected"));
     assert_eq!(rendered.matches("upstream request failed").count(), 1);
 
     accepted.await.unwrap();
@@ -6112,6 +6193,71 @@ async fn disabled_body_backup_preserves_buffered_and_streaming_usage_without_arc
 }
 
 #[tokio::test]
+async fn buffered_text_usage_survives_mislabeled_json_without_rewriting_delivery() {
+    for (protocol, content_type, payload) in [
+        (
+            Protocol::OpenAiChat,
+            "text/plain; charset=utf-8",
+            json!({
+                "choices": [{"message": {"role": "assistant", "content": "OK"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+            }),
+        ),
+        (
+            Protocol::OpenAiResponses,
+            "application/octet-stream",
+            completed_response_with_usage(3, 2),
+        ),
+    ] {
+        let upstream = MockServer::start().await;
+        let body = format!(" {payload}\n");
+        Mock::given(method("POST"))
+            .and(path(protocol.path()))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body.clone(), content_type))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let fixture = response_usage_fixture("mislabeled-json", &upstream, 0).await;
+        let response = if matches!(protocol, Protocol::OpenAiChat) {
+            send_chat_usage_request(
+                &fixture,
+                &json!({"model": fixture.model, "messages": [{"role": "user", "content": "OK"}], "max_tokens": 16, "stream": false}),
+            )
+            .await
+        } else {
+            send_response_usage_request(
+                &fixture,
+                &json!({"model": fixture.model, "input": "OK", "max_output_tokens": 16, "stream": false}),
+            )
+            .await
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+        let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(delivered.as_ref(), body.as_bytes());
+        wait_for_request_settlement(&fixture, 1).await;
+        let rows = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].usage_basis,
+            Some(crate::model::RequestUsageBasis::ProviderReported)
+        );
+        assert_eq!((rows[0].input_tokens, rows[0].output_tokens), (3, 2));
+        assert_eq!(rows[0].billing.cost.as_deref(), Some("0.000005"));
+        assert_exactly_once_side_effects(&fixture, rows[0].request_id, payload["id"].as_str())
+            .await;
+        upstream.verify().await;
+    }
+}
+
+#[tokio::test]
 async fn buffered_response_usage_uses_trusted_overhead_and_settles_http_200() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
@@ -6594,7 +6740,7 @@ fn optional_service_tier_preserves_usage_and_field_precedence() {
         let body = serde_json::to_vec(&value).unwrap();
         let sse = format!("data: {value}\n\ndata: [DONE]\n\n");
         for extracted in [
-            extract_buffered_usage_checked(&body, "http-json", Protocol::OpenAiChat),
+            extract_buffered_usage_checked(&body, "http-json", Protocol::OpenAiChat, true).unwrap(),
             extract_usage_checked(sse.as_bytes()),
         ] {
             match extracted {

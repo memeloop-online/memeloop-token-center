@@ -13,7 +13,7 @@ async fn make_account_half_open_probe_with_kind(
     fixture
         .state
         .db
-        .record_upstream_account_failure(fixture.upstream_account_id, 1, kind)
+        .seed_upstream_account_health(fixture.upstream_account_id, 1, kind)
         .await
         .unwrap();
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();

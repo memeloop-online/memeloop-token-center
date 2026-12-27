@@ -54,6 +54,17 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ printf "%d" (int64 .Values.config.databaseMaxConnections) | quote }}
 - name: MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS
   value: {{ printf "%d" (int64 .Values.config.databaseAuxPoolMaxConnections) | quote }}
+{{- if hasKey .Values.config "terminalNamespace" }}
+- name: MTC_TERMINAL_NAMESPACE
+  value: {{ .Values.config.terminalNamespace | quote }}
+{{- end }}
+{{- with .Values.config.terminalHistoryNamespaces }}
+{{- if has $.root.Values.config.terminalNamespace . }}
+{{- fail "terminalHistoryNamespaces must not include terminalNamespace" }}
+{{- end }}
+- name: MTC_TERMINAL_HISTORY_NAMESPACES
+  value: {{ join "," . | quote }}
+{{- end }}
 {{- if hasKey .Values.config "projectionBatchLimit" }}
 - name: MTC_PROJECTION_BATCH_LIMIT
   value: {{ printf "%d" (int64 .Values.config.projectionBatchLimit) | quote }}

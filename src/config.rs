@@ -202,6 +202,22 @@ pub struct ArchiveObjectS3Config {
     pub allow_http: bool,
 }
 
+/// A single directory and object-key component, shared by all roles for one database.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct TerminalNamespace(String);
+
+impl TryFrom<String> for TerminalNamespace {
+    type Error = ConfigError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !crate::archive::valid_receipt_namespace(&value) {
+            return Err(ConfigError::InvalidTerminalNamespace);
+        }
+        Ok(Self(value))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default, skip_serializing)]
@@ -233,6 +249,10 @@ pub struct Config {
     /// Absolute writable directory mounted only into gateway-capable roles.
     #[serde(default = "default_responses_request_spool_path")]
     pub responses_request_spool_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_namespace: Option<TerminalNamespace>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_history_namespaces: Vec<TerminalNamespace>,
     /// Maximum `/v1/audio/transcriptions` multipart body size. This is kept
     /// independent from Responses so audio uploads cannot widen text ingress.
     #[serde(default = "default_audio_body_max_bytes")]
@@ -278,6 +298,10 @@ pub struct Config {
     /// Optional object backend. Primary S3 settings retain their meaning.
     #[serde(default)]
     pub archive_object_s3: Option<ArchiveObjectS3Config>,
+    /// Opt into split storage: S3 is the frozen legacy reader, object S3
+    /// owns permanent data, and staging S3 owns new temporary segments.
+    #[serde(default, skip_serializing)]
+    pub archive_staging_s3: Option<ArchiveObjectS3Config>,
     /// Optional read-only binding for existing qualified archive objects.
     #[serde(default)]
     pub archive_historical_object_s3: Option<ArchiveObjectS3Config>,
@@ -515,6 +539,41 @@ impl OperatorOidcTiming {
 }
 
 impl Config {
+    pub(crate) fn terminal_scope(&self) -> Result<Option<Vec<String>>, ConfigError> {
+        let Some(current) = &self.terminal_namespace else {
+            return if self.terminal_history_namespaces.is_empty() {
+                Ok(None)
+            } else {
+                Err(ConfigError::InvalidTerminalHistory)
+            };
+        };
+        let mut names = vec![current.0.clone()];
+        for name in &self.terminal_history_namespaces {
+            if names.contains(&name.0) {
+                return Err(ConfigError::InvalidTerminalHistory);
+            }
+            names.push(name.0.clone());
+        }
+        Ok(Some(names))
+    }
+
+    pub(crate) fn terminal_journal_paths(&self) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::path::Path::new(&self.responses_request_spool_path);
+        // Keep the original URL fingerprint byte-for-byte unless explicitly pinned.
+        let namespace = self.terminal_namespace.as_ref().map_or_else(
+            || {
+                blake3::hash(self.database_url.as_bytes())
+                    .to_hex()
+                    .to_string()
+            },
+            |pin| pin.0.clone(),
+        );
+        (
+            root.join("early-terminals").join(&namespace),
+            root.join("pending-terminals-v1").join(namespace),
+        )
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         OperatorOidcTiming::from_env()?;
         let archive_backend = production_archive_backend(&env_string("MTC_ARCHIVE_BACKEND", "s3"))?;
@@ -591,6 +650,23 @@ impl Config {
                 "MTC_RESPONSES_REQUEST_SPOOL_PATH",
                 DEFAULT_RESPONSES_REQUEST_SPOOL_PATH,
             ),
+            terminal_namespace: match env::var("MTC_TERMINAL_NAMESPACE") {
+                Ok(value) => Some(value.try_into()?),
+                Err(env::VarError::NotPresent) => None,
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::InvalidTerminalNamespace);
+                }
+            },
+            terminal_history_namespaces: match env::var("MTC_TERMINAL_HISTORY_NAMESPACES") {
+                Ok(value) => value
+                    .split(',')
+                    .map(|s| s.to_owned().try_into())
+                    .collect::<Result<_, ConfigError>>()?,
+                Err(env::VarError::NotPresent) => Vec::new(),
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::InvalidTerminalHistory);
+                }
+            },
             audio_body_max_bytes: env_u32(
                 "MTC_AUDIO_BODY_MAX_BYTES",
                 DEFAULT_AUDIO_BODY_MAX_BYTES,
@@ -673,6 +749,17 @@ impl Config {
                 }),
                 None => None,
             },
+            archive_staging_s3: match env::var("MTC_ARCHIVE_STAGING_S3_ENDPOINT").ok() {
+                Some(endpoint) => Some(ArchiveObjectS3Config {
+                    endpoint,
+                    bucket: required("MTC_ARCHIVE_STAGING_S3_BUCKET")?,
+                    region: env_string("MTC_ARCHIVE_STAGING_S3_REGION", "us-east-1"),
+                    access_key: required("MTC_ARCHIVE_STAGING_S3_ACCESS_KEY")?,
+                    secret_key: required("MTC_ARCHIVE_STAGING_S3_SECRET_KEY")?,
+                    allow_http: env_bool("MTC_ARCHIVE_STAGING_S3_ALLOW_HTTP", false),
+                }),
+                None => None,
+            },
             archive_response_write_rules: env::var("MTC_ARCHIVE_RESPONSE_WRITE_RULES").ok(),
             upstream_openai_url: env::var("MTC_UPSTREAM_OPENAI_URL").ok(),
             upstream_openai_key: env::var("MTC_UPSTREAM_OPENAI_KEY").ok(),
@@ -703,6 +790,7 @@ impl Config {
             runtime_profiling_enabled: env_bool("MTC_RUNTIME_PROFILING_ENABLED", false),
         };
         config.validate_proxy_memory_budget()?;
+        config.terminal_scope()?;
         Ok(config)
     }
 
@@ -750,6 +838,8 @@ impl Config {
                 .join("memeloop-token-center-request-spool")
                 .to_string_lossy()
                 .into_owned(),
+            terminal_namespace: None,
+            terminal_history_namespaces: Vec::new(),
             audio_body_max_bytes: DEFAULT_AUDIO_BODY_MAX_BYTES,
             responses_body_read_concurrency: DEFAULT_RESPONSES_BODY_READ_CONCURRENCY,
             upstream_health: UpstreamHealthConfig::DEFAULT,
@@ -777,6 +867,7 @@ impl Config {
             s3_allow_http: true,
             s3_timeouts: S3Timeouts::default(),
             archive_object_s3: None,
+            archive_staging_s3: None,
             archive_historical_object_s3: None,
             archive_response_write_rules: None,
             upstream_openai_url: None,
@@ -967,6 +1058,14 @@ pub enum ConfigError {
     )]
     InvalidResponsesRequestSpool,
     #[error(
+        "MTC_TERMINAL_NAMESPACE must be a single component of 1–128 ASCII letters, digits, dots, underscores or hyphens, excluding . and .."
+    )]
+    InvalidTerminalNamespace,
+    #[error(
+        "MTC_TERMINAL_HISTORY_NAMESPACES requires a pinned MTC_TERMINAL_NAMESPACE and distinct historical names"
+    )]
+    InvalidTerminalHistory,
+    #[error(
         "S3 timeouts must be bounded: connect/readiness 100..30000 ms, request 100..120000 ms, connect <= request"
     )]
     InvalidS3Timeouts,
@@ -1001,6 +1100,76 @@ fn default_database_aux_pool_max_connections() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_namespace_preserves_both_legacy_paths_across_pool_changes() {
+        let mut config = Config::for_test(
+            "postgres://example.invalid/ledger?statement-cache-capacity=3".to_owned(),
+        );
+        let fingerprint = blake3::hash(config.database_url.as_bytes())
+            .to_hex()
+            .to_string();
+        let root = std::path::Path::new(&config.responses_request_spool_path);
+        let legacy = (
+            root.join("early-terminals").join(&fingerprint),
+            root.join("pending-terminals-v1").join(&fingerprint),
+        );
+        let mut document = serde_json::to_value(&config).unwrap();
+        assert!(document.get("terminal_namespace").is_none());
+        let loaded: Config = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(loaded.terminal_journal_paths(), legacy);
+
+        config.database_url =
+            "postgres://example.invalid/ledger?statement-cache-capacity=17".to_owned();
+        assert_ne!(config.terminal_journal_paths(), legacy);
+        document["database_url"] = config.database_url.into();
+        document["terminal_namespace"] = fingerprint.into();
+        let pinned: Config = serde_json::from_value(document).unwrap();
+        assert_eq!(pinned.terminal_journal_paths(), legacy);
+    }
+
+    #[test]
+    fn terminal_history_requires_a_pin_and_distinct_names() {
+        let mut config = Config::for_test("sqlite::memory:".into());
+        assert!(config.terminal_scope().unwrap().is_none());
+        config.terminal_history_namespaces = vec!["older".to_owned().try_into().unwrap()];
+        assert!(config.terminal_scope().is_err());
+        config.terminal_namespace = Some("active".to_owned().try_into().unwrap());
+        config
+            .terminal_history_namespaces
+            .push("old".to_owned().try_into().unwrap());
+        assert_eq!(
+            config.terminal_scope().unwrap().unwrap(),
+            ["active", "older", "old"]
+        );
+        for invalid in ["active", "older"] {
+            config.terminal_history_namespaces[1] = invalid.to_owned().try_into().unwrap();
+            assert!(config.terminal_scope().is_err());
+        }
+    }
+
+    #[test]
+    fn terminal_namespace_rejects_unsafe_or_empty_components() {
+        for value in [
+            "",
+            ".",
+            "..",
+            "/root",
+            "../escape",
+            "a/b",
+            "a\\b",
+            " a",
+            "a\n",
+            "a%2Fb",
+        ] {
+            assert!(TerminalNamespace::try_from(value.to_owned()).is_err());
+            assert!(serde_json::from_value::<TerminalNamespace>(serde_json::json!(value)).is_err());
+        }
+        assert!(TerminalNamespace::try_from("a".repeat(129)).is_err());
+        let name = "Ledger-1.v2_".repeat(10) + "12345678";
+        let namespace = TerminalNamespace::try_from(name.clone()).unwrap();
+        assert_eq!(serde_json::to_value(namespace).unwrap(), name);
+    }
 
     #[test]
     fn retired_spool_budget_deserializes_and_is_removed_on_configuration_rewrite() {

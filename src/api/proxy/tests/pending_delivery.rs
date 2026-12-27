@@ -179,20 +179,98 @@ async fn durable_unknown_receipt_releases_decode_memory_without_discarding_evide
 }
 
 #[tokio::test]
+async fn upstream_429_preserves_response_bytes_and_releases_lifecycle_without_settlement() {
+    let upstream = MockServer::start().await;
+    let original = br#"{
+        "error": { "message": "Rate limit exceeded. Please retry in 3 seconds." },
+        "retry_after_ms":  3000
+    }"#;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429).set_body_raw(original.as_slice(), "application/json"),
+        )
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let fixture = resilient_route_fixture("pending-upstream-429", &[(upstream.uri(), 0)]).await;
+    let state = &fixture.state;
+    let writer = state.pending_terminals.hold_writer_for_test().await;
+    let operational = state.pending_terminals.hold_operational_for_test().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let response = send_resilient_chat(&fixture, None, false).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), original.as_slice());
+    })
+    .await
+    .expect("the complete upstream rejection must precede both writer ACKs");
+
+    assert_eq!(state.proxy_lifecycles.active(), 1);
+    drop(operational);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        state.proxy_lifecycles.wait_for_idle(),
+    )
+    .await
+    .expect("unknown usage must release the lifecycle while settlement is blocked");
+    let requests = state.db.list_requests(fixture.key_id, 10).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let record = &requests[0];
+    assert_eq!(record.status_code, Some(429));
+    assert_eq!(record.error_code.as_deref(), Some("http_429"));
+    let terminal = record.operational_terminal.as_ref().unwrap();
+    assert_eq!(
+        terminal.financial_state,
+        crate::model::RequestFinancialState::Unknown
+    );
+    assert!(record.completed_at.is_none());
+    assert!(record.usage.tokens.is_none());
+    assert!(record.billing.cost.is_none());
+    drop(writer);
+    upstream.verify().await;
+}
+
+#[tokio::test]
 async fn second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack() {
-    let fixture = codex_route_fixture("pending-second-candidate-claim-failure").await;
+    let mut fixture = codex_route_fixture("pending-second-candidate-claim-failure").await;
+    let standby_model = "gpt-codex-standby";
+    let primary_model = std::mem::replace(&mut fixture.upstream_model, standby_model.to_owned());
     let standby = add_codex_standby_route(
         &fixture,
         "codex-route-pending-second-candidate-claim-failure",
         "account-456",
     )
     .await;
+    fixture.upstream_model = primary_model;
+    fixture
+        .state
+        .db
+        .upsert_model_price(standby_model, "USD", Decimal::from(2), Decimal::from(3))
+        .await
+        .unwrap();
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    sqlx::query(
+        "UPDATE upstream_accounts SET config_json=json_set(config_json,'$.reservation_token_bounds',json($1)) WHERE id=$2",
+    )
+    .bind(json!({(standby_model): 128}).to_string())
+    .bind(standby.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
     let upstream = MockServer::start().await;
+    let original = br#"{"error": { "type": "rate_limit_exceeded" }}"#;
     Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
         .and(header_matcher("chatgpt-account-id", "account-123"))
-        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
-            "error": {"type": "rate_limit_exceeded"}
-        })))
+        .and(body_partial_json(json!({"model": fixture.upstream_model})))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .set_body_raw(original.as_slice(), "application/json")
+                .insert_header("retry-after", "37"),
+        )
         .expect(1)
         .mount(&upstream)
         .await;
@@ -205,10 +283,13 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
         .expect(0)
         .mount(&upstream)
         .await;
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    // Only reject a claim that actually repriced and resized the standby.
     sqlx::query(
         "CREATE TRIGGER fail_second_candidate_claim BEFORE UPDATE OF fence ON pending_proxy_settlements \
          WHEN NEW.contract_digest <> OLD.contract_digest \
+           AND json_extract(NEW.contract_json, '$.output_ceiling') = 128 \
+           AND json_extract(NEW.contract_json, '$.reserved_micros') > json_extract(OLD.contract_json, '$.reserved_micros') \
+           AND json_extract(NEW.contract_json, '$.price_snapshot') <> json_extract(OLD.contract_json, '$.price_snapshot') \
          BEGIN SELECT RAISE(ABORT, 'CLAIM_FAILURE_PRIVATE_CANARY'); END",
     )
     .execute(&pool)
@@ -222,40 +303,37 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     .await
     .unwrap();
     let held = fixture.state.pending_terminals.hold_writer_for_test().await;
-    let response = tokio::time::timeout(
-        Duration::from_secs(2),
-        send_codex_route(
+    let (request_id, delivered) = tokio::time::timeout(Duration::from_secs(2), async {
+        let response = send_codex_route(
             &fixture,
             &upstream,
             "/v1/responses",
             json!({"model": fixture.model, "input": "second candidate claim", "stream": false}),
-        ),
-    )
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "37");
+        let request_id =
+            Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
+        let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        (request_id, delivered)
+    })
     .await
-    .expect("claim failure response must precede journal and operational ACK");
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let request_id =
-        Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
-    let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&delivered).unwrap();
-    assert_eq!(body["error"]["code"], "database_operation_failed");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("数据库")
-            || body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("内部错误")
-    );
+    .expect("primary response headers and body must precede journal and operational ACK");
+    assert_eq!(delivered.as_ref(), original.as_slice());
     assert!(!String::from_utf8_lossy(&delivered).contains("PRIVATE_CANARY"));
     let authority = sqlx::query(
-        "SELECT p.fence, p.contract_digest, p.contract_json, q.upstream_account_id, q.completed_at, \
-         (SELECT COUNT(*) FROM proxy_operational_terminals o WHERE o.request_id = q.id) AS operational_count \
-         FROM pending_proxy_settlements p JOIN request_records q ON q.id = p.request_id WHERE p.request_id = $1",
+        "SELECT p.fence, p.contract_digest, p.contract_json, q.upstream_account_id, q.model_route_id, q.upstream_model, q.completed_at,
+                r.reserved_tokens, r.reserved_micros, r.price_snapshot_json,
+                a.reserved_micros AS account_hold, k.reserved_micros AS key_hold,
+                (SELECT COUNT(*) FROM proxy_operational_terminals o WHERE o.request_id = q.id) AS operational_count
+         FROM pending_proxy_settlements p JOIN request_records q ON q.id = p.request_id
+         JOIN usage_reservations r ON r.id = p.reservation_id AND r.id = q.reservation_id AND r.status = 'reserved'
+         JOIN credit_accounts a ON a.id = r.account_id JOIN key_budget_state k ON k.key_id = r.key_id
+         WHERE p.request_id = $1",
     )
     .bind(request_id.to_string())
     .fetch_one(&pool)
@@ -268,10 +346,33 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
         fixture.upstream_account_id.to_string()
     );
     assert_eq!(contract["model_route_id"], fixture.route_id.to_string());
+    assert_eq!(contract["upstream_model"], fixture.upstream_model);
     assert_eq!(
         authority.get::<String, _>("upstream_account_id"),
-        standby.to_string()
+        fixture.upstream_account_id.to_string()
     );
+    assert_eq!(
+        authority.get::<String, _>("model_route_id"),
+        fixture.route_id.to_string()
+    );
+    assert_eq!(
+        authority.get::<String, _>("upstream_model"),
+        fixture.upstream_model
+    );
+    assert_eq!(contract["output_ceiling"], 64);
+    let reserved_tokens = contract["input_ceiling"].as_i64().unwrap() + 64;
+    assert_eq!(authority.get::<i64, _>("reserved_tokens"), reserved_tokens);
+    // Both primary rates are one micro per token. All three holds must
+    // still agree before the operational terminal can touch the request.
+    assert_eq!(contract["reserved_micros"], reserved_tokens);
+    for field in ["reserved_micros", "account_hold", "key_hold"] {
+        assert_eq!(authority.get::<i64, _>(field), reserved_tokens, "{field}");
+    }
+    let price_snapshot = authority.get::<String, _>("price_snapshot_json");
+    assert_eq!(contract["price_snapshot"], price_snapshot);
+    let price: Value = serde_json::from_str(&price_snapshot).unwrap();
+    assert_eq!(price["input_micros_per_million"], 1_000_000);
+    assert_eq!(price["output_micros_per_million"], 1_000_000);
     assert_eq!(authority.get::<Option<i64>, _>("completed_at"), None);
     assert_eq!(authority.get::<i64, _>("operational_count"), 0);
     sqlx::query("DROP TRIGGER fail_claim_failure_operational")
@@ -280,17 +381,22 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
         .unwrap();
     cancellation::assert_unknown_request(&fixture, request_id, 0).await;
     let record = wait_for_operational(&fixture).await;
-    assert_eq!(record.status_code, Some(500));
+    assert_eq!(record.request_id, request_id);
+    assert_eq!(record.status_code, Some(429));
+    assert_eq!(record.error_code.as_deref(), Some("http_429"));
     assert_eq!(
-        record.error_code.as_deref(),
-        Some("database_operation_failed")
+        record.terminal_cause_code.as_deref(),
+        Some("upstream_http_status")
     );
-    assert_eq!(record.terminal_cause_code, None);
     assert_eq!(
         record.upstream_account_id,
         Some(fixture.upstream_account_id)
     );
     assert_eq!(record.route_id, Some(fixture.route_id));
+    assert_eq!(
+        record.upstream_model.as_deref(),
+        Some(fixture.upstream_model.as_str())
+    );
     assert_eq!(
         record
             .operational_terminal
@@ -298,7 +404,7 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
             .unwrap()
             .stage
             .as_deref(),
-        Some("upstream_response_headers")
+        Some("buffered_response_ready")
     );
     let operational_receipt: String = sqlx::query_scalar(
         "SELECT receipt_id FROM proxy_operational_terminals WHERE request_id = $1",
@@ -315,15 +421,17 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
             .contains_receipt_for_test(operational_receipt_id)
     );
     drop(held);
-    let receipt = cancellation::assert_unknown_receipt(
-        &fixture,
-        request_id,
-        500,
-        "database_operation_failed",
-        0,
-    )
-    .await;
+    let receipt =
+        cancellation::assert_unknown_receipt(&fixture, request_id, 429, "http_429", 0).await;
     assert_eq!(receipt["receipt_id"], operational_receipt);
+    assert_eq!(
+        receipt["attribution"],
+        json!(ProxyRequestUpstreamAttribution::LastDispatched(Some((
+            fixture.upstream_account_id,
+            fixture.route_id,
+            fixture.upstream_model.clone(),
+        ))))
+    );
     assert_eq!(
         receipt["claim"]["fence"],
         authority.get::<String, _>("fence")
@@ -335,13 +443,25 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     assert_eq!(receipt["input_token_ceiling"], contract["input_ceiling"]);
     assert_eq!(receipt["output_token_ceiling"], contract["output_ceiling"]);
     assert_eq!(
+        receipt["claim"]["input_token_ceiling"],
+        contract["input_ceiling"]
+    );
+    assert_eq!(
+        receipt["claim"]["output_token_ceiling"],
+        contract["output_ceiling"]
+    );
+    assert_eq!(receipt["reservation"]["reserved_tokens"], reserved_tokens);
+    for field in ["input_micros_per_million", "output_micros_per_million"] {
+        assert_eq!(receipt["reservation"][field], price[field], "{field}");
+    }
+    assert_eq!(
         receipt["reservation"]["reserved_micros"],
         contract["reserved_micros"]
     );
-    assert_eq!(receipt["terminal_cause"], Value::Null);
+    assert_eq!(receipt["terminal_cause"], "upstream_http_status");
     assert_eq!(
         receipt["operational_terminal"]["stage"],
-        "upstream_response_headers"
+        "buffered_response_ready"
     );
     // The helper above observes the in-memory snapshot, not completion of the
     // journal attempt released by `held`. Close the fixture's terminal work
@@ -374,6 +494,14 @@ async fn second_candidate_claim_failure_records_original_responsibility_without_
     .unwrap();
     assert_eq!(retained["receipt_id"], receipt["receipt_id"]);
     assert_eq!(retained["claim"], receipt["claim"]);
+    assert_eq!(retained["reservation"], receipt["reservation"]);
+    assert_eq!(retained["input_token_ceiling"], contract["input_ceiling"]);
+    assert_eq!(retained["output_token_ceiling"], contract["output_ceiling"]);
+    assert_eq!(retained["attribution"], receipt["attribution"]);
+    assert_eq!(
+        retained["operational_terminal"],
+        receipt["operational_terminal"]
+    );
     assert_eq!(retained["usage_basis"], "not_observed");
     assert!(retained["financial_ack"].is_null());
     assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
@@ -1399,7 +1527,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
         .await
         .unwrap();
     fixture.state.pending_terminals =
-        crate::proxy_lifecycle::pending_terminal::Journal::with_archive(
+        crate::proxy_lifecycle::pending_terminal::Journal::replacement_for_test(
             directory.clone(),
             fixture.state.db.independent_persistence_pool(),
             fixture.state.archive.clone(),

@@ -40,10 +40,18 @@ pub trait ArchiveStagingObjectStore: Send + Sync {
 }
 
 impl ArchiveStore {
+    // Generic deletes use the primary view, which cannot identify the owner
+    // of bare staging after cutover. Protect segment roots as well as leaves.
+    pub(super) fn requires_typed_cleanup(&self, location: &str) -> bool {
+        location.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
+            || location.starts_with(super::routing::LEGACY_STAGING_PREFIX)
+            || matches!(location, "stores" | "stores/staging" | "stores/training")
+            || (self.legacy_staging.is_some()
+                && (location == "staging" || location.starts_with("staging/")))
+    }
+
     pub async fn delete_prefix(&self, prefix: &str) -> Result<(), AppError> {
-        if prefix.starts_with(super::routing::LEGACY_QUALIFIED_CAS_PREFIX)
-            || prefix.starts_with(super::routing::LEGACY_STAGING_PREFIX)
-        {
+        if self.requires_typed_cleanup(prefix) {
             return Err(AppError::storage("archive_cas_objects_are_immutable"));
         }
         if super::path::may_include_v1_cas_location(prefix) {

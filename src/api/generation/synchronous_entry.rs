@@ -1,8 +1,8 @@
 use super::super::*;
 use super::synchronous_image::{
-    ImageResponseFormat, SyncImageRequest, SynchronousImageUpstreamRequest,
-    execute_synchronous_image_request, fail_image_request, image_idempotency_replay_response,
-    responses_tool_image_request, scoped_upstream_image_idempotency,
+    ImageResponseFormat, SyncImageRequest, execute_synchronous_image_request,
+    image_idempotency_replay_response, responses_tool_image_request,
+    scoped_upstream_image_idempotency,
 };
 
 #[cfg(test)]
@@ -203,12 +203,10 @@ async fn proxy_openai_image_generation(
             .reservation_price()
             .ok_or_else(|| AppError::BadRequest("generation price is too large".into()))?;
         let request = if native_codex {
-            SynchronousImageUpstreamRequest::Codex(
-                crate::api::proxy::codex_transport::prepare_image_request(
-                    &state, &route, &forwarded, request_id,
-                )
-                .await?,
+            crate::api::proxy::codex_transport::prepare_image_request(
+                &state, &route, &forwarded, request_id,
             )
+            .await?
         } else {
             let upstream_idempotency = image_idempotency.as_ref().map(|idempotency| {
                 scoped_upstream_image_idempotency(
@@ -237,7 +235,7 @@ async fn proxy_openai_image_generation(
             if let Some(upstream_idempotency) = upstream_idempotency.as_deref() {
                 request = request.header("idempotency-key", upstream_idempotency);
             }
-            request = if let Some(config) = legacy_config {
+            if let Some(config) = legacy_config {
                 config.authorize_request(&route.credential, request)?
             } else {
                 let request = route.credential.apply(request, unix_millis())?;
@@ -246,8 +244,7 @@ async fn proxy_openai_image_generation(
                 } else {
                     request
                 }
-            };
-            SynchronousImageUpstreamRequest::Reqwest(request)
+            }
         };
         Ok::<_, AppError>((
             route,
@@ -332,21 +329,10 @@ async fn proxy_openai_image_generation(
         billed_units,
         expected_image_count: image_count,
         key_id: key.key_id,
-        idempotency_key: image_idempotency.as_ref().map(|value| value.key.as_str()),
+        idempotency: image_idempotency.as_ref(),
         tenant_id: key.tenant_id,
-        arm_state: std::sync::atomic::AtomicU8::new(super::synchronous_image::ARM_NOT_STARTED),
-        invalid_response: std::sync::atomic::AtomicBool::new(false),
-        confirmed_rejection: std::sync::atomic::AtomicBool::new(false),
     };
-    match execute_synchronous_image_request(&context, &route, request, response_format).await {
-        Err(_)
-            if context.arm_state.load(std::sync::atomic::Ordering::Acquire)
-                != super::synchronous_image::ARM_NOT_STARTED =>
-        {
-            fail_image_request(&context, "image_submission_failed").await
-        }
-        result => result,
-    }
+    execute_synchronous_image_request(&context, &route, request, response_format).await
 }
 
 async fn apply_openai_image_traffic_policy(
@@ -379,6 +365,11 @@ fn image_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError
 }
 
 fn normalize_openai_image_request(request_json: &mut Value) -> Result<i64, AppError> {
+    if !matches!(request_json.get("stream"), None | Some(Value::Bool(false))) {
+        return Err(AppError::BadRequest(
+            "Image generation returns synchronous JSON. Omit stream or set it to false.".into(),
+        ));
+    }
     let prompt = request_json
         .get("prompt")
         .and_then(Value::as_str)
@@ -440,7 +431,7 @@ mod tests {
         .await
     }
 
-    async fn post_openai_image_json(
+    pub(super) async fn post_openai_image_json(
         state: &AppState,
         credential: &str,
         idempotency_key: &str,
