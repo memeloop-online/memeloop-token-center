@@ -4,6 +4,31 @@ use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
 use std::sync::Arc;
 use uuid::Uuid;
 
+impl super::ArchiveStore {
+    pub(crate) fn writer_memory_for_test() -> Self {
+        let mut store = Self::bound_object_memory_for_test();
+        let cache = BoundObjectBackend {
+            store: Arc::new(InMemory::new()),
+            identity: "c".repeat(64),
+        };
+        let durable = &store.bound_objects.as_ref().unwrap().identity;
+        let rules = serde_json::json!({
+            "version":1, "rules":[], "staging_rollout":"writer",
+            "defaults":{"cas_backend_identity":durable, "staging_backend_identity":cache.identity}
+        });
+        store.write_rules = Arc::new(
+            super::routing::ArchiveWriteRules::parse_backends(
+                Some(&rules.to_string()),
+                Some(durable),
+                Some(&cache.identity),
+            )
+            .unwrap(),
+        );
+        store.staging_objects = Some(cache);
+        store
+    }
+}
+
 #[tokio::test]
 async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
