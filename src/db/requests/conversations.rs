@@ -1913,6 +1913,18 @@ impl Database {
             retries += 1;
             tokio::time::sleep_until((now + delay.unwrap()).min(deadline)).await;
         };
+        // Only the verified pair may resume its own completion. Publish outside
+        // the body transaction; its terminal_pending and binding checks still
+        // decide whether this lease can commit the body.
+        if let ReviewedSource::Pair { claim, .. } = &source {
+            Box::pin(self.resume_reviewed_body_completion(
+                claim.request_id,
+                claim.tenant_id,
+                claim.key_id,
+                claim.created_at,
+            ))
+            .await?;
+        }
         self.archive_claimed_conversation(
             owner,
             request_id,
