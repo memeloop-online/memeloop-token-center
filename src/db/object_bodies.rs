@@ -34,6 +34,24 @@ pub struct ExactRequestArchiveCopy {
 }
 
 impl ExactRequestArchiveCopy {
+    fn valid_locations(&self) -> bool {
+        is_bare_legacy_request(self.request_id, "request", &self.old_locator)
+            && self
+                .response_gap
+                .as_ref()
+                .is_none_or(|gap| gap == &format!("gap://{}/response", self.request_id))
+            && crate::archive::is_tenant_cas_location(self.tenant_id, &self.request.object_locator)
+    }
+
+    /// Static manifest check only; live archive and history proofs remain mandatory.
+    pub fn has_valid_archive_identity(&self) -> bool {
+        self.valid_locations() && self.request.validate_tenant(self.tenant_id).is_ok()
+    }
+
+    pub fn has_expected_history_target(&self) -> bool {
+        self.expected_history_target.is_some()
+    }
+
     pub(super) fn receipt(
         &self,
         ack: Option<(
@@ -70,14 +88,7 @@ impl ExactRequestArchiveCopy {
         &'a self,
         locator: &'a str,
     ) -> Option<super::requests::conversations::ReviewedTerminalBody<'a>> {
-        if self.lease_owner.is_some()
-            || !is_bare_legacy_request(self.request_id, "request", &self.old_locator)
-            || self
-                .response_gap
-                .as_ref()
-                .is_some_and(|gap| gap != &format!("gap://{}/response", self.request_id))
-            || !crate::archive::is_tenant_cas_location(self.tenant_id, &self.request.object_locator)
-        {
+        if self.lease_owner.is_some() || !self.valid_locations() {
             return None;
         }
         Some(super::requests::conversations::ReviewedTerminalBody {
@@ -682,15 +693,7 @@ impl Database {
         &self,
         exact: &ExactRequestArchiveCopy,
     ) -> Result<bool, AppError> {
-        use crate::archive::is_tenant_cas_location;
-
-        if !is_bare_legacy_request(exact.request_id, "request", &exact.old_locator)
-            || exact
-                .response_gap
-                .as_ref()
-                .is_some_and(|gap| gap != &format!("gap://{}/response", exact.request_id))
-            || !is_tenant_cas_location(exact.tenant_id, &exact.request.object_locator)
-        {
+        if !exact.valid_locations() {
             return Ok(false);
         }
 

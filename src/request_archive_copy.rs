@@ -67,30 +67,7 @@ fn lower_hex(s: &str) -> bool {
 // Only check static identity here. The original operations still establish
 // live ownership, readable bytes, history authority and cleanup eligibility.
 fn validate_identity(copy: &ExactRequestArchiveCopy, stage: Stage, attempt: Option<Uuid>) -> bool {
-    let id = copy.request_id;
-    let hash = &copy.request.blake3_digest;
-    let mut key = copy.request.object_locator.as_str();
-    if let Some(rest) = key.strip_prefix("stores/training/") {
-        let Some((backend, path)) = rest.split_once('/') else {
-            return false;
-        };
-        if !lower_hex(backend) {
-            return false;
-        }
-        key = path;
-    }
-    if !lower_hex(hash)
-        || key.strip_suffix(".mtcz1").unwrap_or(key)
-            != format!(
-                "tenants/{}/cas/v1/blake3/{}/{hash}",
-                copy.tenant_id,
-                &hash[..2]
-            )
-        || copy.old_locator != format!("staging/proxy/{id}/request/{id}/body.json")
-        || copy
-            .response_gap
-            .as_ref()
-            .is_some_and(|gap| gap != &format!("gap://{id}/response"))
+    if !copy.has_valid_archive_identity()
         || copy
             .semantic_snapshot_sha256
             .as_deref()
@@ -105,14 +82,11 @@ fn validate_identity(copy: &ExactRequestArchiveCopy, stage: Stage, attempt: Opti
                 && copy.semantic_snapshot_sha256.is_some()
                 && copy.response_gap.is_some()
         }
-        Stage::DeliverHistory => attempt.is_none(),
-        // The target is deliberately private to the library. Check presence
-        // without reconstructing it or substituting a target from the environment.
+        Stage::DeliverHistory => attempt.is_none() && copy.has_expected_history_target(),
         Stage::RetireStagingAttempt => {
-            attempt == Some(id)
+            attempt == Some(copy.request_id)
                 && copy.lease_owner.is_none()
-                && serde_json::to_value(copy)
-                    .is_ok_and(|v| v["expected_history_target"].is_object())
+                && copy.has_expected_history_target()
         }
     }
 }
@@ -244,6 +218,10 @@ mod tests {
         })
         .to_string();
         manifest.push('\n');
+        reviewed_entry(manifest)
+    }
+
+    fn reviewed_entry(manifest: String) -> Value {
         json!({"manifest":manifest, "manifest_sha256":format!("{:x}", Sha256::digest(manifest.as_bytes()))})
     }
 
@@ -298,18 +276,62 @@ mod tests {
     }
 
     #[test]
-    fn a_valid_digest_cannot_substitute_another_requests_staging_identity() {
+    fn a_valid_digest_cannot_substitute_staging_gap_or_cas_identity() {
         let first = entry(Uuid::from_u128(1));
-        let mut last = entry(Uuid::from_u128(2));
-        let mut exact: Value = serde_json::from_str(last["manifest"].as_str().unwrap()).unwrap();
-        exact["old_locator"] = json!("staging/proxy/other/request/other/body.json");
-        let bytes = exact.to_string();
-        last["manifest_sha256"] = json!(format!("{:x}", Sha256::digest(bytes.as_bytes())));
-        last["manifest"] = json!(bytes);
-        assert_eq!(
-            check(vec![first, last], Stage::ProjectSession).err(),
-            Some("request_copy_batch_identity_invalid")
-        );
+        let last = entry(Uuid::from_u128(2));
+        for (path, value) in [
+            (
+                "/old_locator",
+                json!("staging/proxy/other/request/other/body.json"),
+            ),
+            ("/response_gap", json!("gap://other/response")),
+            ("/request/blake3_digest", json!("b".repeat(64))),
+            ("/tenant_id", json!(Uuid::from_u128(103))),
+        ] {
+            let mut exact: Value =
+                serde_json::from_str(last["manifest"].as_str().unwrap()).unwrap();
+            *exact.pointer_mut(path).unwrap() = value;
+            assert_eq!(
+                check(
+                    vec![first.clone(), reviewed_entry(exact.to_string())],
+                    Stage::ProjectSession
+                )
+                .err(),
+                Some("request_copy_batch_identity_invalid"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_and_retirement_require_a_target_but_projection_and_single_decode_do_not() {
+        let id = Uuid::from_u128(2);
+        let row = entry(id);
+        let mut exact: Value = serde_json::from_str(row["manifest"].as_str().unwrap()).unwrap();
+        exact
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_history_target");
+        for target in [None, Some(Value::Null)] {
+            if let Some(value) = target {
+                exact["expected_history_target"] = value;
+            }
+            let mut last = reviewed_entry(exact.to_string());
+            assert!(check(vec![last.clone()], Stage::ProjectSession).is_ok());
+            assert_eq!(
+                check(
+                    vec![entry(Uuid::from_u128(1)), last.clone()],
+                    Stage::DeliverHistory
+                )
+                .err(),
+                Some("request_copy_batch_identity_invalid")
+            );
+            last["retire_staging_attempt"] = json!(id);
+            assert_eq!(
+                check(vec![last], Stage::RetireStagingAttempt).err(),
+                Some("request_copy_batch_identity_invalid")
+            );
+        }
     }
 
     #[test]
