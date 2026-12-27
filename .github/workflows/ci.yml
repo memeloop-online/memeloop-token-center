@@ -743,6 +743,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
+      - name: Compile storage tests before starting MinIO and RustFS
+        if: matrix.name == 'cucumber'
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: cargo test --locked --all-features --no-run --test archive_s3 --test cucumber
       - name: Start MinIO and create integration-test bucket
         if: matrix.name == 'cucumber'
         run: |
@@ -794,6 +799,7 @@ jobs:
       - name: Start isolated RustFS for recovery acceptance
         if: matrix.name == 'cucumber'
         env:
+          RUSTFS_SCANNER_ENABLED: "false"
           RUSTFS_ACCESS_KEY: rustfs-test-fixture
           RUSTFS_SECRET_KEY: synthetic-test-only-secret-707
         run: |
@@ -807,7 +813,7 @@ jobs:
               "$dir/rustfs" "$dir/data" >"$dir/server.log" 2>&1 &
           else
             docker run --detach --name mtc-cucumber-rustfs --publish 127.0.0.1:19000:9000 \
-              --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
+              --memory 1g --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY --env RUSTFS_SCANNER_ENABLED \
               --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
               --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
               --entrypoint /usr/bin/rustfs \
