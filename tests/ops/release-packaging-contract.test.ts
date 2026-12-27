@@ -750,6 +750,8 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
   assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
+  assert.equal(parsed.jobs?.['archive-contract']?.needs, 'changes');
+  assert.equal(parsed.jobs?.['archive-contract']?.if, "github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'");
   assert.equal(parsed.jobs?.['api-contract']?.needs, 'changes');
   assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}');
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');

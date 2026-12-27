@@ -171,7 +171,7 @@ jobs:
 
   archive-contract:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false' }}
+    if: github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'
     # local-postgres uses the bundled PostgreSQL 16.
     runs-on: ${{ needs.changes.outputs.isolated == 'true' && github.triggering_actor == github.actor && 'k3s-staging-runner' || 'ubuntu-24.04' }}
     timeout-minutes: 60
