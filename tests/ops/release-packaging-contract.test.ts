@@ -668,12 +668,29 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   }
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [downloadGateway, verifyGateway] = restoreGateway.steps;
+  assert.equal(restoreGateway.steps.length, 3);
+  const [downloadGateway, fallbackGateway, verifyGateway] = restoreGateway.steps;
+  assert.equal(downloadGateway?.id, 'gateway');
+  assert.match(downloadGateway?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
+  assert.equal(downloadGateway?.['continue-on-error'], true);
   assert.equal(downloadGateway?.with?.name, gateway?.with?.name);
   assert.equal(downloadGateway?.with?.path, '${{ runner.temp }}/http-gateway');
+  assert.equal(fallbackGateway?.if, "steps.gateway.outcome == 'failure'");
+  assert.equal(fallbackGateway?.uses, downloadGateway?.uses);
+  assert.deepEqual(fallbackGateway?.with, {
+    name: 'memory-binary-${{ github.sha }}',
+    path: '${{ runner.temp }}/gateway-fallback',
+  });
+  assert.equal(fallbackGateway?.['continue-on-error'], undefined);
+  assert.equal(verifyGateway?.if, undefined);
+  assert.equal(verifyGateway?.['continue-on-error'], undefined);
+  assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, '${{ steps.gateway.outcome }}');
   assert.equal(verifyGateway?.env?.GATEWAY_SHA256, '${{ inputs.sha256 }}');
-  assert.match(verifyGateway?.run ?? '', /xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
-  assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
+  const restoreScript = verifyGateway?.run ?? '';
+  assert.match(restoreScript, /success\) xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz" > memeloop-token-center/);
+  assert.match(restoreScript, /failure\) cp "\$RUNNER_TEMP\/gateway-fallback\/memeloop-token-center" memeloop-token-center/);
+  assert.match(restoreScript, /esac\s+printf .*"\$GATEWAY_SHA256" \| sha256sum --check --strict\s+chmod 0755 memeloop-token-center\s+echo "MTC_RELEASE_GATEWAY_BINARY=/);
+  assert.doesNotMatch(restoreScript, /\bcargo\b/);
   assert.match(verifyGateway?.run ?? '', /MTC_RELEASE_GATEWAY_BINARY=.*memeloop-token-center.*GITHUB_ENV/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
