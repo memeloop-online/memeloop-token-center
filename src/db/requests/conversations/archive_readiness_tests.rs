@@ -3535,13 +3535,15 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     assert!(response_archive_spool::process_one_for_test(&historical.state).await);
     assert!(response_archive_spool::process_one_for_test(&historical.state).await);
     let owner = historical.claim().await;
-    assert!(
-        Database::with_semantic_coverage_fault(
-            "archive_commit_ack",
-            crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
-        )
-        .await
-        .is_err()
+    let fault = Database::with_semantic_coverage_fault(
+        "archive_commit_ack",
+        crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
+    )
+    .await
+    .expect_err("the historical archive must lose its ACK after commit");
+    assert_eq!(
+        fault.diagnostic_category(),
+        "injected_semantic_coverage_boundary"
     );
     let mut fresh = Fixture::new(database_url, true).await;
     // Both tasks use exactly the same backing objects.
@@ -3554,15 +3556,34 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     fresh.capture().await;
     assert!(response_archive_spool::process_one_for_test(&fresh.state).await);
     assert!(response_archive_spool::process_one_for_test(&fresh.state).await);
-    sqlx::query(
-        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=0 WHERE request_id=$1",
-    )
-    .bind(fresh.request_id.to_string())
-    .execute(&fresh.state.db.pool)
-    .await
-    .unwrap();
     let financial_events = fresh.projected_event_ids().await;
     assert_eq!(financial_events.len(), 1);
+    // The full worker starts all its periodic roles on the first tick. Finish
+    // opening and returning its PostgreSQL connections before timing recovery.
+    for mut connection in fresh.state.db.hold_group_snapshot_pool_for_tests().await {
+        connection.return_to_pool().await;
+    }
+    // Hold only the fresh row, on the other pool. The real claim uses SKIP
+    // LOCKED, so it cannot reach the raw read before the historical GET stalls.
+    let mut admission = historical.state.db.pool.begin().await.unwrap();
+    let held = sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=0
+         WHERE request_id=$1 AND projected_at IS NULL AND attempts=0
+           AND terminal_lease_owner IS NULL
+           AND EXISTS (SELECT 1 FROM conversation_projection_outbox h
+                       WHERE h.request_id=$2 AND h.projected_at IS NOT NULL
+                         AND h.lease_owner='semantic-coverage-v2')",
+    )
+    .bind(fresh.request_id.to_string())
+    .bind(historical.request_id.to_string())
+    .execute(&mut *admission)
+    .await
+    .unwrap();
+    assert_eq!(
+        held.rows_affected(),
+        1,
+        "historical coverage must be pending and the fresh body unclaimed before worker startup"
+    );
     let gate = Database::gate_coverage_read_for_test(historical.request_id);
     let fresh_gate = Database::gate_coverage_read_for_test(fresh.request_id);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -3583,6 +3604,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
         .await
         .expect("the real worker must enter historical manifest recovery");
+    admission.commit().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), fresh_gate.0.notified())
         .await
         .expect("a fresh archive must start during historical recovery");

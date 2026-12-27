@@ -15,6 +15,12 @@ threads-required = 4
 filter = 'binary(=proxy_atomic_postgres) and test(=postgres_proxy_terminal_owner_is_exactly_once)'
 threads-required = 4
 
+# This fixture starts the full worker against PostgreSQL. Keep concurrent
+# database setup in other tests out of its real ten-second progress checks.
+[[profile.default.overrides]]
+filter = 'test(=db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker)'
+threads-required = 4
+
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.
