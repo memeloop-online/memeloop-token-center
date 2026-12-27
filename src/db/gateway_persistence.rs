@@ -814,19 +814,29 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+        let entry = self.body_archive()?.source_entry(key).await?;
+        self.replay_listed_source_receipt(entry).await
+    }
+
     /// One cancellable recovery attempt, never a sleeping retry loop. A
     /// conflicting canonical root leaves both exact originals untouched.
-    pub(crate) async fn replay_source_receipt(&self, key: &str) -> Result<(), AppError> {
+    pub(crate) async fn replay_listed_source_receipt(
+        &self,
+        entry: crate::archive::request_source_recovery::InboxEntry,
+    ) -> Result<(), AppError> {
         let archive = self.body_archive()?;
-        let receipt = archive.read_source_recovery(key).await?;
+        let receipt = entry.read(archive).await?;
         // Verified immutable bytes let the replay worker retire only its private scratch.
         let mut held_carrier = false;
         if let Some(owner) = receipt.cleanup_owner()? {
-            held_carrier = self
-                .historical_staging_retirement_held(owner.key()?)
-                .await?;
-            if !held_carrier {
-                archive.release_carrier_object(&owner).await?;
+            let key = owner.key()?;
+            if !entry.carrier_held(archive, key) {
+                held_carrier = self.historical_staging_retirement_held(key).await?;
+                if !held_carrier {
+                    archive.release_carrier_object(&owner).await?;
+                }
             }
         }
         if let Some(target) = receipt.response {
@@ -841,7 +851,7 @@ impl Database {
             return if held_carrier {
                 Ok(())
             } else {
-                archive.clear_source_recovery(&receipt).await
+                entry.retire(&receipt).await
             };
         }
         // Source CAS integrity is already verified. Retire only the private
@@ -895,7 +905,7 @@ impl Database {
             }
         };
         if completed && !held_carrier {
-            archive.clear_source_recovery(&receipt).await?;
+            entry.retire(&receipt).await?;
         }
         Ok(())
     }
