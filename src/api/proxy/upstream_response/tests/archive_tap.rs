@@ -16,8 +16,8 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
             for sse in [false, true] {
                 let (_dir, mut state, _pool, identity) =
                     crate::response_archive_spool::tests::fixture().await;
-                let failure_path = format!(
-                    "/tap-contract/tenants/{}/raw/v1/{}/response.json.failed",
+                let failure_key = format!(
+                    "tenants/{}/raw/v1/{}/response.json.failed",
                     identity.tenant_id, identity.request_id
                 );
                 let failure_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -28,7 +28,7 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 let primary_uri = format!("http://{}", listener.local_addr().unwrap());
                 let primary_app = axum::Router::new().fallback({
                     let requests = primary_requests.clone();
-                    let failure_path = failure_path.clone();
+                    let failure_path = format!("/tap-contract/{failure_key}");
                     let failure_acked = failure_acked.clone();
                     move |request: axum::extract::Request| {
                         let requests = requests.clone();
@@ -45,6 +45,10 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                                 let _ = released.changed().await;
                             }
                             if request.uri().path() == failure_path {
+                                if training {
+                                    assert_ne!(request.method(), axum::http::Method::PUT);
+                                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                                }
                                 if request.method() == axum::http::Method::PUT {
                                     assert_eq!(request.headers().get(axum::http::header::IF_NONE_MATCH).unwrap(), "*");
                                     let bytes = axum::body::to_bytes(request.into_body(), 4096)
@@ -81,8 +85,32 @@ async fn slow_or_failed_dual_object_stores_do_not_own_customer_eof() {
                 let primary_server = tokio::spawn(async move {
                     axum::serve(listener, primary_app).await.unwrap();
                 });
+                let marker_ack = failure_acked.clone();
+                // The bound store uses the durable primary namespace even when
+                // it is only checked for an existing marker before a legacy PUT.
+                let failure_path = format!("/tap-contract/archive-primary/v1/{failure_key}");
                 Mock::given(any())
-                    .respond_with(ResponseTemplate::new(503))
+                    .respond_with(move |r: &wiremock::Request| {
+                        if r.url.path() != failure_path {
+                            return ResponseTemplate::new(503);
+                        }
+                        if !training {
+                            assert_ne!(r.method.as_str(), "PUT");
+                            return ResponseTemplate::new(404);
+                        }
+                        let marker = br#"{"format_version":1,"reason":"capture_failed"}"#;
+                        if r.method.as_str() == "PUT" {
+                            assert_eq!(r.headers.get("if-none-match").unwrap(), "*");
+                            assert_eq!(r.body.as_slice(), marker);
+                            marker_ack.store(true, std::sync::atomic::Ordering::SeqCst);
+                        } else if !marker_ack.load(std::sync::atomic::Ordering::SeqCst) {
+                            return ResponseTemplate::new(404);
+                        }
+                        ResponseTemplate::new(200)
+                            .insert_header("etag", "\"fixture-capture-failure\"")
+                            .insert_header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+                            .set_body_bytes(marker.to_vec())
+                    })
                     .mount(&secondary)
                     .await;
                 let mut config = (*state.config).clone();

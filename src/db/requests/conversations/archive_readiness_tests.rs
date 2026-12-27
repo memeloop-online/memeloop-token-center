@@ -2121,6 +2121,59 @@ async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
 }
 
 #[tokio::test]
+async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rewriting() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new(url, true).await;
+        let owner = fixture.claim().await;
+        let db = &fixture.state.db;
+        let request = fixture.request_id;
+        let tenant = fixture.key.tenant_id;
+        let object = fixture
+            .state
+            .archive
+            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        fixture
+            .state
+            .archive
+            .publish_raw_capture(tenant, request, "response", &object)
+            .await
+            .unwrap();
+        let bind =
+            |lease| db.bind_raw_capture_for_archive(tenant, request, "response", &object, lease);
+        let mut writer = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(request.to_string())
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let busy = tokio::time::timeout(std::time::Duration::from_secs(5), bind(owner))
+            .await
+            .expect("binding must yield before the settlement transaction ends")
+            .unwrap();
+        assert!(!busy);
+        writer.rollback().await.unwrap();
+        assert!(bind(owner).await.unwrap());
+        let versions = || {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT r.xmin::text, o.xmin::text FROM request_records r
+                 JOIN conversation_projection_outbox o ON o.request_id=r.id
+                 WHERE r.id=$1 AND r.response_object=$2",
+            )
+            .bind(request.to_string())
+            .bind(&object.object_locator)
+            .fetch_one(&db.pool)
+        };
+        let before = versions().await.unwrap();
+        assert!(!bind(Uuid::now_v7()).await.unwrap());
+        assert!(bind(owner).await.unwrap());
+        assert_eq!(versions().await.unwrap(), before);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn postgres_session_body_waits_for_capture_and_both_uploads() {
     run_postgres(None, readiness_contract).await;
 }
