@@ -111,6 +111,7 @@ async fn check_unknown_state(
     if active_owners == 0 {
         state.proxy_lifecycles.wait_for_idle().await;
     }
+    let single = request_id.is_none();
     let request_id = match request_id {
         Some(id) => id,
         None => {
@@ -122,6 +123,28 @@ async fn check_unknown_state(
     };
     *phase = "connect";
     let pool = sqlx::AnyPool::connect(database_url).await.unwrap();
+    if single {
+        // Owner release does not await the independent operational writer.
+        // Avoid repeating the full accounting query while it is still queued.
+        *phase = "operational terminal";
+        loop {
+            let row = sqlx::query(
+                "SELECT q.completed_at, o.completed_at AS operational_completed
+                 FROM request_records q LEFT JOIN proxy_operational_terminals o ON o.request_id=q.id
+                 WHERE q.id=$1 AND q.key_id=$2",
+            )
+            .bind(request_id.to_string())
+            .bind(key_id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(row.get::<Option<i64>, _>("completed_at"), None);
+            if row.get::<Option<i64>, _>("operational_completed").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     *phase = "terminal query";
     loop {
         let row = sqlx::query(
@@ -271,7 +294,14 @@ async fn read_unknown_receipt(
     active_owners: usize,
 ) -> Value {
     let mut phase = "owner";
-    let (receipt, detail) = tokio::time::timeout(Duration::from_secs(3), async {
+    // Single-request probes observe asynchronous publication just like
+    // settled rows. Keep the tighter explicit cancellation deadline intact.
+    let timeout = if request_id.is_none() {
+        TERMINAL_OBSERVATION_TIMEOUT
+    } else {
+        Duration::from_secs(3)
+    };
+    let (receipt, detail) = tokio::time::timeout(timeout, async {
         let request_id = check_unknown_state(
             &fixture.state,
             &fixture.database_url,
