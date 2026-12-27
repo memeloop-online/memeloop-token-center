@@ -1240,6 +1240,13 @@ mod operational_plan_tests {
         let (request_id, key_id, created_at) = seed_overlay_history(database).await;
         if postgres.is_some() {
             let reader = database.observation_reader();
+            let inherited: bool = sqlx::query_scalar(
+                "SELECT setting = reset_val FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(&reader.pool)
+            .await
+            .unwrap();
+            assert!(inherited, "analytics must inherit the database timeout");
             let key = Uuid::parse_str(&key_id).unwrap();
             let mut held = Vec::new();
             for _ in 0..database.pool.options().get_max_connections() {
