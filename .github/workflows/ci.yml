@@ -521,6 +521,14 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       - uses: ./.github/actions/rust-cache
+      - name: Fetch locked signed host dependencies before starting fixtures
+        timeout-minutes: 6
+        run: |
+          # A sparse fallback may still lack index entries or crate archives.
+          # Bound network time separately from the single shared prebuild.
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo fetch --locked --target "${host:?}"
+          echo 'CARGO_NET_OFFLINE=true' >> "$GITHUB_ENV"
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
       - name: Compile signed host tests during fixture and gateway downloads
