@@ -1390,13 +1390,13 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
             .apply_claimed_metered_usage_task(legacy_owner, legacy_reservation.id)
             .await
     });
-    wait_for_stats_lock(&admin, legacy_pid, gate_pid).await;
+    wait_for_stats_lock(&mut gate, legacy_pid, gate_pid).await;
     let terminal_task = tokio::spawn(async move {
         terminal
             .write_claimed_terminal_stats_task(terminal_owner, terminal_id)
             .await
     });
-    wait_for_stats_lock(&admin, terminal_pid, legacy_pid).await;
+    wait_for_stats_lock(&mut gate, terminal_pid, legacy_pid).await;
     gate.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         assert!(legacy_task.await.unwrap().unwrap());
@@ -1428,18 +1428,18 @@ async fn postgres_terminal_and_legacy_metered_workers_share_account_first_order(
         .unwrap();
 }
 
-async fn wait_for_stats_lock(admin: &sqlx::PgPool, pid: i32, blocker: i32) {
-    // Observe the specific dependency on the existing admin connection.
+async fn wait_for_stats_lock(gate: &mut sqlx::AnyConnection, pid: i32, blocker: i32) {
+    // Observe the specific dependency on the existing gate connection.
     // A wait on an unrelated lock is not evidence of account-first ordering.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let waiting: bool = sqlx::query_scalar("SELECT $2 = ANY(pg_blocking_pids($1))")
+            let waiting: i32 = sqlx::query_scalar("SELECT ($2 = ANY(pg_blocking_pids($1)))::int")
                 .bind(pid)
                 .bind(blocker)
-                .fetch_one(admin)
+                .fetch_one(&mut *gate)
                 .await
                 .unwrap();
-            if waiting {
+            if waiting == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
