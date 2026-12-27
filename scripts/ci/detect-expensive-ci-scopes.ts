@@ -91,10 +91,10 @@ const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.
 // ignored cases run only against the release binary, so keep them in scope.
 const rustTestsOnly = verifiedPr && paths.every(path =>
   /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
-// Proxy fixtures can need a signed binary, but neither they nor the Cucumber
-// steps are inputs to the browser app or the migration CLI.
+// Both Rust module trees are under #[cfg(test)] in api/proxy.rs and db/mod.rs.
+// Keep signed fixtures and archive selection independent of web and migration.
 const requestTestsOnly = verifiedPr && paths.every(path =>
-  /^(?:tests\/cucumber|(?:tests\/steps|src\/api\/proxy\/tests)(?:\/\w+)+)\.rs$/.test(path));
+  /^(?:tests\/cucumber|tests\/steps(?:\/\w+)+|src\/(?:api\/proxy\/tests|db\/tests\/terminal_stats_write)(?:\/\w+)*)\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
