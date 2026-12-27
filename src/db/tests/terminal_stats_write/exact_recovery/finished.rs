@@ -231,7 +231,88 @@ async fn exact_finished(db: Database) {
         .unwrap();
         assert_eq!(totals, (1, 10));
     }
+    batch_finished(&db).await;
     db.close().await;
+}
+
+async fn batch_finished(db: &Database) {
+    let (key, reservation, id) = deferred_success(db).await;
+    let at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1")
+            .bind(id.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let batch = TerminalRecoveryBatch {
+        from_created_at: at,
+        to_created_at: at + 1,
+        after: None,
+        limit: 1,
+        events_only: true,
+        apply: true,
+    };
+    // Without a statistics receipt this mode cannot even claim the row.
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
+    assert_eq!(pending(db, id).await, (1, 0));
+    let saved = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            events_only: false,
+            ..batch
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.next, Some((at, id)));
+    assert_eq!((saved.applied, saved.events_pending), (1, 1));
+    enqueue_archive_tail(db, &key, id).await;
+    let (_, _, neighbor) = deferred_success(db).await;
+    let preview = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            apply: false,
+            ..batch
+        })
+        .await
+        .unwrap();
+    assert_eq!((preview.applied, preview.events_pending), (0, 1));
+    assert_eq!(pending(db, id).await, (1, 1));
+    let result = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(result.next, Some((at, id)));
+    assert_eq!(
+        (
+            result.examined,
+            result.applied,
+            result.events_pending,
+            result.conflicts
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
+    assert_eq!(pending(db, id).await, (0, 2));
+    assert_eq!(pending(db, neighbor).await, (1, 0));
+    assert!(archive_tail(db, id).await.is_none());
+    assert_counts_for_event(db, id, reservation.id, 1, "finished").await;
+    assert_counts(db, id, reservation.id, 1).await;
+    let totals: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT requests FROM request_daily_aggregates WHERE key_id=$1),
+                (SELECT settled_lifetime_micros FROM account_usage_state WHERE account_id=$2)",
+    )
+    .bind(key.key_id.to_string())
+    .bind(key.account_id.to_string())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(totals, (1, 10));
 }
 
 #[tokio::test]

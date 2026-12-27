@@ -427,6 +427,20 @@ impl Database {
                     })
                 })
                 .collect::<Result<Vec<_>, AppError>>()?;
+            if batch.events_only && batch.apply {
+                // A pending finished envelope gates the ordinary worker claim.
+                // Reinspect each identity and drain its ordered predecessors
+                // under the exact publisher's locks. Never fall back to stats.
+                for identity in identities {
+                    report.next = Some((identity.created_at, identity.request_id));
+                    report.examined += 1;
+                    report.record(
+                        self.recover_exact_terminal(identity, true, true).await,
+                        true,
+                    )?;
+                }
+                continue;
+            }
             let before = self.inspect_terminal_window(&identities).await?;
             let mut verify = Vec::new();
             let mut outcomes = Vec::new();
