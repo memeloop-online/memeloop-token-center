@@ -544,7 +544,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const manualRelease = parse(read('.github/workflows/manual-release.yml')) as Workflow;
   const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
-  assert.equal(cucumber?.env?.MTC_E2E_BINARY, "${{ env.MTC_RELEASE_GATEWAY_BINARY || format('{0}/target/debug/memeloop-token-center', github.workspace) }}");
+  assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ env.MTC_RELEASE_GATEWAY_BINARY }}');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
   assert.ok(!workflow.includes('Dockerfile.importer'));
   assert.ok(!workflow.includes('memeloop-token-center-importer'));
@@ -620,11 +620,8 @@ test('release contains only runtime images and no retired migration delivery sur
   const imageServiceBuilds = dockerfile.split('\n').filter((line) => /\bcargo\s+build\b/.test(line));
   assert.equal(imageServiceBuilds.length, 2);
   for (const line of imageServiceBuilds) assert.ok(hasRuntimeFeature(line), 'service image must include the installed-revision runtime');
-  for (const [name, job] of [['web', web]] as const) {
-    const serviceBuilds = job?.steps?.filter((step) => /\bcargo\s+build\b/.test(step.run ?? '')) ?? [];
-    assert.equal(serviceBuilds.length, 1, `${name} must build the service binary once`);
-    assert.ok(hasRuntimeFeature(serviceBuilds[0]?.run ?? ''), `${name} must test the production service feature set`);
-  }
+  assert.ok(!web?.steps?.some(step => /\bcargo\s+build\b/.test(step.run ?? '') ||
+    /rust-cache|rust-toolchain/.test(step.uses ?? '')), 'web E2E must consume the same-run gateway without local Rust setup');
   const memoryDockerBuild = memoryBinary?.steps?.find((step) => step.uses?.startsWith('docker/build-push-action@'));
   assert.equal(memoryDockerBuild?.with?.target, 'release-input-export');
   assert.equal(memoryDockerBuild?.with?.platforms, 'linux/amd64');
@@ -657,14 +654,15 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(gateway?.with?.path, compressedGateway);
   assert.equal(gateway?.with?.['compression-level'], 0);
   const compressGateway = memoryBinary?.steps?.find(step => step.name === 'Compress the gateway for artifact transport');
-  assert.equal(compressGateway?.if, "steps.memory-scope.outputs.memory == 'true'");
+  const buildGateway = "steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'";
+  assert.equal(compressGateway?.if, buildGateway);
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
   for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {
     const job = parsed.jobs?.[name];
     assert.deepEqual(job?.needs, ['changes', 'memory-binary']);
     const action: WorkflowStep | undefined = job?.steps?.find(step => step.uses === './.github/actions/restore-gateway');
-    assert.equal(action?.if, "needs.memory-binary.outputs.memory == 'true'");
+    assert.equal(action?.if, name === 'web-e2e' ? undefined : "needs.memory-binary.outputs.memory == 'true'");
     assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   }
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
@@ -694,11 +692,11 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(verifyGateway?.run ?? '', /MTC_RELEASE_GATEWAY_BINARY=.*memeloop-token-center.*GITHUB_ENV/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
-  assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
+  assert.equal(memoryDockerBuild?.if, buildGateway);
   const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
   assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
   for (const step of scopedSteps.slice(0, -3)) {
-    assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
+    assert.equal(step.if, buildGateway, 'both gateway artifacts must cover web-only and memory builds');
   }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
