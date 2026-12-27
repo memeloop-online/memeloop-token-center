@@ -47,6 +47,9 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
+#[path = "qualified_source_tests.rs"]
+mod qualified_source_tests;
+
 async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
     let db = &fixture.state.db;
     let prefix = 2 * CLAIM_PAGE_MIN;
