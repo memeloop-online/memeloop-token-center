@@ -33,6 +33,8 @@ impl ArchiveStore {
         };
         let result = if super::durable_roots::routed_root(location) {
             self.find_root(&path, options).await?.1
+        } else if super::raw_capture::is_capture_key(location) {
+            self.raw_get(&path, options).await?.1
         } else {
             store.get_opts(&path, options).await?
         };

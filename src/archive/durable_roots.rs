@@ -88,6 +88,17 @@ impl ArchiveStore {
                     Err(_) => true,
                 })
             });
+        let captures = stream::iter(self.raw_archives())
+            .flat_map(|store| store.list(Some(&Path::from("tenants"))))
+            .filter_map(|entry| async move {
+                match entry {
+                    Ok(entry) if super::raw_capture::is_capture_key(entry.location.as_ref()) => {
+                        Some(Ok(entry.location.to_string()))
+                    }
+                    Ok(_) => None,
+                    Err(error) => Some(Err(AppError::from(error))),
+                }
+            });
         self.inner
             .list(Some(&Path::from("tenants")))
             .chain(history)
@@ -104,6 +115,7 @@ impl ArchiveStore {
                 self.source_recovery_scan()
                     .map(|entry| entry.map(|item| item.location)),
             )
+            .chain(captures)
     }
 
     /// Restore an independently verified durable root without replacing any
@@ -113,6 +125,9 @@ impl ArchiveStore {
         let path = archive_path(location)?;
         if !is_durable_root_location(location) {
             return Err(AppError::BadRequest("invalid durable root location".into()));
+        }
+        if super::raw_capture::is_capture_key(location) {
+            return self.restore_raw(location, bytes).await;
         }
         if super::path::is_history_root_location(location) {
             let root = super::HistoryArchiveRoot::decode(location, &bytes)?;

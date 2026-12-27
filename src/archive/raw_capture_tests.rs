@@ -4,6 +4,235 @@ use uuid::Uuid;
 use super::tests::memory_store;
 
 #[tokio::test]
+async fn raw_roots_attempts_and_failures_follow_durable_not_staging() {
+    use futures_util::TryStreamExt;
+    use object_store::{ObjectStoreExt, path::Path};
+
+    let old = memory_store();
+    let archive = super::cutover::split_memory(&old);
+    let durable = &archive.bound_objects.as_ref().unwrap().store;
+    let cache = &archive.staging_objects.as_ref().unwrap().store;
+    let tenant = Uuid::now_v7();
+    let request = Uuid::now_v7();
+    let body = archive
+        .put_tenant_content(tenant, Bytes::from_static(b"capture"))
+        .await
+        .unwrap();
+    let prefix = format!("tenants/{tenant}/raw/v1/{request}");
+    let attempt = super::RawResponseAttempt {
+        outbound_attempt: 2,
+        subattempt: 1,
+        upstream_account_id: Uuid::now_v7(),
+        model_route_id: Uuid::now_v7(),
+        status_code: 502,
+    };
+    for _ in 0..2 {
+        for side in ["request", "response"] {
+            archive
+                .publish_raw_capture_failure(tenant, request, side)
+                .await
+                .unwrap();
+            archive
+                .publish_raw_capture(tenant, request, side, &body)
+                .await
+                .unwrap();
+            assert!(
+                archive
+                    .raw_capture_failed(tenant, request, side)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                archive
+                    .raw_capture_reference(tenant, request, side)
+                    .await
+                    .unwrap(),
+                Some(body.clone())
+            );
+        }
+        archive
+            .publish_response_attempt_failure(tenant, request, attempt)
+            .await
+            .unwrap();
+        archive
+            .publish_response_attempt(tenant, request, attempt, &body)
+            .await
+            .unwrap();
+    }
+    let capture = archive
+        .response_subattempt(tenant, request, 2, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(capture.attempt, attempt);
+    assert!(
+        archive
+            .response_attempt(tenant, request, 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let changed = super::RawResponseAttempt {
+        status_code: 503,
+        ..attempt
+    };
+    assert!(
+        archive
+            .publish_response_attempt(tenant, request, changed, &body)
+            .await
+            .is_err()
+    );
+    let roots = archive
+        .durable_roots()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(roots.len(), 6);
+    let restored = super::ArchiveStore::bound_object_memory_for_test();
+    for suffix in [
+        "request.json",
+        "response.json",
+        "attempts/2/subattempts/1/response.json",
+    ] {
+        for tail in ["", ".failed"] {
+            let key = format!("{prefix}/{suffix}{tail}");
+            let path = Path::from(key.as_str());
+            assert!(roots.contains(&key));
+            let bytes = durable.get(&path).await.unwrap().bytes().await.unwrap();
+            for other in [&old.inner, cache, &archive.inner] {
+                assert!(matches!(
+                    other.head(&path).await,
+                    Err(object_store::Error::NotFound { .. })
+                ));
+            }
+            assert_eq!(archive.get(&key).await.unwrap(), bytes);
+            assert_eq!(archive.head_size(&key).await.unwrap(), bytes.len() as u64);
+            assert!(archive.get_bounded(&key, bytes.len() - 1).await.is_err());
+            restored
+                .restore_durable_root(&key, bytes.clone())
+                .await
+                .unwrap();
+            restored
+                .restore_durable_root(&key, bytes.clone())
+                .await
+                .unwrap();
+            assert_eq!(restored.get(&key).await.unwrap(), bytes);
+            assert!(restored.inner.head(&path).await.is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn pre_cutover_raw_replay_keeps_legacy_ownership_and_corruption_is_not_a_miss() {
+    use object_store::{ObjectStoreExt, path::Path};
+    let mut archive = super::ArchiveStore::bound_object_memory_for_test();
+    archive.set_write_defaults_for_test(Some(false), None);
+    let tenant = Uuid::now_v7();
+    let request = Uuid::now_v7();
+    let key = Path::from(format!("tenants/{tenant}/raw/v1/{request}/request.json"));
+    let body = archive
+        .put_tenant_content(tenant, Bytes::from_static(b"before"))
+        .await
+        .unwrap();
+    let attempt = super::RawResponseAttempt {
+        outbound_attempt: 1,
+        subattempt: 0,
+        upstream_account_id: Uuid::now_v7(),
+        model_route_id: Uuid::now_v7(),
+        status_code: 200,
+    };
+    archive
+        .publish_raw_capture(tenant, request, "request", &body)
+        .await
+        .unwrap();
+    archive
+        .publish_response_attempt(tenant, request, attempt, &body)
+        .await
+        .unwrap();
+    archive
+        .publish_raw_capture_failure(tenant, request, "response")
+        .await
+        .unwrap();
+    archive.set_write_defaults_for_test(Some(true), None);
+    let durable = &archive.bound_objects.as_ref().unwrap().store;
+    let moved = archive
+        .put_tenant_content(tenant, Bytes::from_static(b"before"))
+        .await
+        .unwrap();
+    archive
+        .publish_raw_capture(tenant, request, "request", &moved)
+        .await
+        .unwrap();
+    assert_eq!(
+        archive
+            .raw_capture_reference(tenant, request, "request")
+            .await
+            .unwrap(),
+        Some(body.clone())
+    );
+    archive
+        .publish_response_attempt(tenant, request, attempt, &body)
+        .await
+        .unwrap();
+    assert_eq!(
+        archive
+            .response_attempt(tenant, request, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .response,
+        body
+    );
+    assert!(
+        archive
+            .raw_capture_failed(tenant, request, "response")
+            .await
+            .unwrap()
+    );
+    let other = archive
+        .put_tenant_content(tenant, Bytes::from_static(b"after"))
+        .await
+        .unwrap();
+    assert!(
+        archive
+            .publish_raw_capture(tenant, request, "request", &other)
+            .await
+            .is_err()
+    );
+    assert!(
+        archive
+            .publish_response_attempt(tenant, request, attempt, &other)
+            .await
+            .is_err()
+    );
+    assert!(durable.head(&key).await.is_err());
+    assert!(
+        durable
+            .head(&Path::from(format!(
+                "tenants/{tenant}/raw/v1/{request}/attempts/1/response.json"
+            )))
+            .await
+            .is_err()
+    );
+    durable
+        .put(&key, Bytes::from_static(b"broken").into())
+        .await
+        .unwrap();
+    assert!(
+        archive
+            .publish_raw_capture(tenant, request, "request", &moved)
+            .await
+            .is_err()
+    );
+    assert!(
+        archive
+            .raw_capture_reference(tenant, request, "request")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn durable_raw_roots_are_idempotent_and_reject_changed_bytes() {
     let store = memory_store();
     let tenant = Uuid::now_v7();
