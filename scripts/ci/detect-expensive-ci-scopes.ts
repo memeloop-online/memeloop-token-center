@@ -192,15 +192,20 @@ if (eventName === 'pull_request' && verifiedMergeMode) {
     'src/api/traffic.rs', 'src/api/sse/unique_json.rs', 'src/api/session_reading.rs',
     'src/api/proxy.rs', 'src/api/proxy/request_source.rs', 'src/api/proxy/buffered_upstream.rs',
     'src/api/proxy/persistence.rs', 'src/api/proxy/streaming.rs', 'src/api/proxy/upstream_response.rs',
-    'src/api/proxy/tests/archive_terminal.rs', 'src/api/proxy/tests/gateway_persistence.rs',
     '.github/workflows/conversation-objects.yml', '.github/workflows/ci.yml',
-    'scripts/ci/detect-expensive-ci-scopes.ts',
+  ]);
+  // These leaves run in nextest, not the archive harness. Keep shared test
+  // modules and new database tests in scope until reviewed individually.
+  const suiteOnlyDbTests = new Set([
+    'src/db/tests/proxy_lifecycle.rs',
+    'src/db/tests/terminal_stats_write/recovery.rs',
   ]);
   const archiveRoots = [
     'src/archive/', 'src/db/', 'src/gateway_body/', 'src/response_archive_spool/',
     '.github/actions/local-postgres/', '.github/actions/archive-rustfs/', '.github/actions/archive-contract/',
   ];
-  const archive = !verifiedPr || paths.some(path => archiveFiles.has(path) || archiveRoots.some(root => path.startsWith(root)));
+  const archive = !verifiedPr || paths.some(path =>
+    !suiteOnlyDbTests.has(path) && (archiveFiles.has(path) || archiveRoots.some(root => path.startsWith(root))));
   appendFileSync(outputValue, `archive=${String(archive)}\n`, 'utf8');
 }
 
