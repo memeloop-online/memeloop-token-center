@@ -8,6 +8,7 @@ pub(super) struct StreamingFinalizationInput<'a> {
     pub(super) output_timing: super::timing::OutputTiming,
     pub(super) state: &'a AppState,
     pub(super) status_code: i64,
+    pub(super) classification: StreamingTerminalClassification,
     pub(super) protocol: Protocol,
     pub(super) is_codex_route: bool,
     pub(super) codex_retry: CodexRetryTerminalGuard,
@@ -53,6 +54,7 @@ pub(super) fn classify_streaming_terminal(
     is_codex_route: bool,
     transport_error: Option<&'static str>,
     sse_summary: Option<&ResponsesSseSummary>,
+    confirmed_interrupt: bool,
 ) -> StreamingTerminalClassification {
     let mapped_chat_incomplete = is_codex_route
         && matches!(protocol, Protocol::OpenAiChat)
@@ -80,6 +82,19 @@ pub(super) fn classify_streaming_terminal(
     };
     let (status_code, error_code) = match transport_error {
         Some("downstream_disconnected") => (499, Some("client_cancelled")),
+        None if confirmed_interrupt
+            && is_codex_route
+            && matches!(protocol, Protocol::OpenAiResponses)
+            && sse_summary.is_some_and(|summary| {
+                matches!(summary.outcome, ResponsesSseOutcome::TerminatedIncomplete)
+                    && !summary.protocol_invalid
+                    && !summary.observed_protocol_invalid
+                    && !summary.usage_invalid
+                    && summary.usage.is_some()
+            }) =>
+        {
+            (499, Some("client_cancelled"))
+        }
         Some("downstream_backpressure") => (504, Some("downstream_backpressure")),
         Some("delivery_state") => (500, Some("delivery_state")),
         Some(error) => (502, Some(error)),
@@ -208,6 +223,7 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
         output_timing,
         state,
         status_code,
+        classification,
         protocol,
         is_codex_route,
         mut codex_retry,
@@ -232,13 +248,6 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
         routing_terminal_observed_at,
         routing_terminal_pre_published,
     } = input;
-    let classification = classify_streaming_terminal(
-        status_code,
-        protocol,
-        is_codex_route,
-        transport_error,
-        sse_summary.as_ref(),
-    );
     let mapped_chat_incomplete = classification.mapped_chat_incomplete;
     let mut terminal_status = classification.status_code;
     let mut error_code = classification.error_code;
@@ -340,10 +349,12 @@ pub(super) async fn finalize_streaming_lifecycle(input: StreamingFinalizationInp
                 })
             )) {
         CodexRetryTerminal::Succeeded
-    } else if matches!(
-        transport_error,
-        Some("downstream_disconnected" | "downstream_backpressure")
-    ) {
+    } else if error_code == Some("client_cancelled")
+        || matches!(
+            transport_error,
+            Some("downstream_disconnected" | "downstream_backpressure")
+        )
+    {
         CodexRetryTerminal::Cancelled
     } else {
         CodexRetryTerminal::Failed
@@ -520,6 +531,7 @@ mod tests {
                 true,
                 transport_error,
                 Some(&captured),
+                false,
             );
             if conflicting {
                 assert_eq!(transport_error, Some("upstream_invalid_response"));
@@ -774,6 +786,7 @@ mod tests {
                 true,
                 Some(error),
                 Some(&incomplete),
+                true,
             );
             assert_eq!(
                 (terminal.status_code, terminal.error_code),

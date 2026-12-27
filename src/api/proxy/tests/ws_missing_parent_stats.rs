@@ -13,14 +13,28 @@ use tokio_tungstenite::{
 
 #[tokio::test]
 async fn unavailable_idle_websocket_records_local_missing_parent() {
-    let fixture = codex_route_fixture("ws-missing-parent-stats").await;
+    check_idle_disconnect(true).await;
+}
+
+#[tokio::test]
+async fn idle_websocket_disconnect_requests_reconnect_without_another_create() {
+    check_idle_disconnect(false).await;
+}
+
+async fn check_idle_disconnect(queued: bool) {
+    let fixture = codex_route_fixture(if queued {
+        "ws-missing-parent-stats"
+    } else {
+        "ws-idle-disconnect"
+    })
+    .await;
 
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", upstream.local_addr().unwrap());
     let accepted = Arc::new(AtomicUsize::new(0));
     let accepted_peer = accepted.clone();
-    let idle_closed = Arc::new(Notify::new());
-    let idle_closed_peer = idle_closed.clone();
+    let release = Arc::new(Notify::new());
+    let peer_release = release.clone();
     let peer = tokio::spawn(async move {
         loop {
             let (stream, _) = upstream.accept().await.unwrap();
@@ -36,17 +50,27 @@ async fn unavailable_idle_websocket_records_local_missing_parent() {
 
             let mut response = completed_response_with_usage(3, 7);
             response["id"] = "resp-missing-parent".into();
-            for event in [
-                json!({"type":"response.created","response":{"id":response["id"]}}),
-                json!({"type":"response.completed","response":response}),
-            ] {
+            let created = json!({"type":"response.created","response":{"id":response["id"]}});
+            socket
+                .send(Message::Text(created.to_string().into()))
+                .await
+                .unwrap();
+            let completed = json!({"type":"response.completed","response":response});
+            if queued {
+                peer_release.notified().await;
+                // Flush the terminal and close together before handoff.
                 socket
-                    .send(Message::Text(event.to_string().into()))
+                    .feed(Message::Text(completed.to_string().into()))
                     .await
                     .unwrap();
+            } else {
+                socket
+                    .send(Message::Text(completed.to_string().into()))
+                    .await
+                    .unwrap();
+                peer_release.notified().await;
             }
             socket.close(None).await.unwrap();
-            idle_closed_peer.notify_one();
         }
     });
 
@@ -76,6 +100,20 @@ async fn unavailable_idle_websocket_records_local_missing_parent() {
         loop {
             let message = client.next().await.unwrap().unwrap().into_text().unwrap();
             let event: Value = serde_json::from_str(&message).unwrap();
+            if queued && event["type"] == "response.created" {
+                request["previous_response_id"] = event["response"]["id"].clone();
+                request["input"][0]["content"] = "next".into();
+                client
+                    .send(Message::Text(request.to_string().into()))
+                    .await
+                    .unwrap();
+                client
+                    .send(Message::Ping(Default::default()))
+                    .await
+                    .unwrap();
+                assert!(matches!(client.next().await, Some(Ok(Message::Pong(_)))));
+                release.notify_one();
+            }
             if event["type"] == "response.completed" {
                 break event["response"]["id"].as_str().unwrap().to_owned();
             }
@@ -85,18 +123,31 @@ async fn unavailable_idle_websocket_records_local_missing_parent() {
     .unwrap();
     assert_eq!(response_id, "resp-missing-parent");
 
-    // The completed turn will commit this socket before dispatching another
-    // create. Wait until its close frame has been flushed so that continuation
-    // deterministically exercises the unavailable-idle-socket path.
-    tokio::time::timeout(Duration::from_secs(10), idle_closed.notified())
-        .await
-        .unwrap();
-    request["previous_response_id"] = response_id.into();
-    request["input"][0]["content"] = "next".into();
-    client
-        .send(Message::Text(request.to_string().into()))
-        .await
-        .unwrap();
+    if !queued {
+        release.notify_one();
+        let frame = tokio::time::timeout(Duration::from_secs(10), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Close(Some(close)) = frame else {
+            panic!("expected reconnect close, got {frame:?}");
+        };
+        assert_eq!(u16::from(close.code), 1001);
+        wait_for_request_settlement(&fixture, 1).await;
+        let rows = fixture
+            .state
+            .db
+            .list_requests(fixture.key_id, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status_code, Some(200));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        gateway.abort();
+        peer.abort();
+        return;
+    }
 
     let reply = tokio::time::timeout(Duration::from_secs(10), client.next())
         .await
@@ -111,13 +162,15 @@ async fn unavailable_idle_websocket_records_local_missing_parent() {
     assert_eq!(reply["error"]["code"], "previous_response_not_found");
     assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-    wait_for_request_settlement(&fixture, 2).await;
-    let rows = fixture
-        .state
-        .db
-        .list_requests(fixture.key_id, 10)
-        .await
-        .unwrap();
+    // Accounting can commit before the independent operational receipt.
+    // The successful first turn's receipt cannot satisfy the local error check.
+    let rows = wait_for_settled_rows(&fixture, 2, |rows| {
+        rows.iter().any(|row| {
+            row.error_code.as_deref() == Some("previous_response_not_found")
+                && row.operational_terminal.is_some()
+        })
+    })
+    .await;
     assert_eq!(rows.len(), 2);
     let missing = rows
         .iter()

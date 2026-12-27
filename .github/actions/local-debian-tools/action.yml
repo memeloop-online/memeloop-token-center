@@ -35,7 +35,9 @@ runs:
         cd "$tools"
         mkdir -p lists/partial archives/partial
         test -s /etc/apt/sources.list.d/debian.sources
-        opts=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/debian.sources -o Dir::Etc::sourceparts=-
+        # Keep the runner's mirrors and signing policy; use HTTPS only in this job.
+        sed -E '/^URIs:/I s|([[:space:]])http://|\1https://|g' /etc/apt/sources.list.d/debian.sources > "$tools/debian.sources"
+        opts=(-o Dir::Etc::sourcelist="$tools/debian.sources" -o Dir::Etc::sourceparts=-
           -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=2
           -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
         apt-get "${opts[@]}" update

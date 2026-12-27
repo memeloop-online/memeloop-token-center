@@ -792,6 +792,13 @@ struct ControlScan {
 }
 
 impl RecoveryLane {
+    fn minimum_interval(self) -> Duration {
+        match self {
+            Self::Local => RECOVERY_MIN_INTERVAL,
+            _ => DISCOVERY_MIN_INTERVAL,
+        }
+    }
+
     fn for_role(role: RuntimeRole) -> &'static [Self] {
         match role {
             // Control neither serves proxy traffic nor runs the DB recovery
@@ -912,6 +919,39 @@ impl Journal {
         archive: Option<crate::archive::ArchiveStore>,
         background: Option<RuntimeRole>,
     ) -> Arc<Self> {
+        Self::create_with_cadence(
+            directory,
+            database,
+            archive,
+            background,
+            RecoveryLane::minimum_interval,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replacement_for_test(
+        directory: PathBuf,
+        database: Database,
+        archive: crate::archive::ArchiveStore,
+    ) -> Arc<Self> {
+        // A replacement must observe the same bytes across distinct inventories.
+        // Accelerate only its scan clocks, including local and orphan rescans.
+        Self::create_with_cadence(
+            directory,
+            database,
+            Some(archive),
+            Some(RuntimeRole::All),
+            |_| Duration::from_millis(50),
+        )
+    }
+
+    fn create_with_cadence(
+        directory: PathBuf,
+        database: Database,
+        archive: Option<crate::archive::ArchiveStore>,
+        background: Option<RuntimeRole>,
+        cadence: fn(RecoveryLane) -> Duration,
+    ) -> Arc<Self> {
         let journal = Arc::new(Self {
             directory,
             database: database.clone(),
@@ -968,17 +1008,15 @@ impl Journal {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(worker);
         let weak = Arc::downgrade(&journal);
-        let recovery = tokio::spawn(async move {
-            // One cancellation boundary, independent clocks. A paginated scan
-            // can stay open for hours without delaying local or DB recovery.
-            futures_util::future::join_all(
-                lanes
-                    .iter()
-                    .copied()
-                    .map(|lane| Self::recovery_loop(&weak, &recovery_database, lane)),
-            )
-            .await;
-        });
+        let recovery =
+            tokio::spawn(async move {
+                // One cancellation boundary, independent clocks. A paginated scan
+                // can stay open for hours without delaying local or DB recovery.
+                futures_util::future::join_all(lanes.iter().copied().map(|lane| {
+                    Self::recovery_loop(&weak, &recovery_database, lane, cadence(lane))
+                }))
+                .await;
+            });
         *journal
             .recovery_worker
             .lock()
@@ -1705,11 +1743,12 @@ impl Journal {
             .clear();
     }
 
-    async fn recovery_loop(weak: &std::sync::Weak<Self>, database: &Database, lane: RecoveryLane) {
-        let minimum = match lane {
-            RecoveryLane::Local => RECOVERY_MIN_INTERVAL,
-            _ => DISCOVERY_MIN_INTERVAL,
-        };
+    async fn recovery_loop(
+        weak: &std::sync::Weak<Self>,
+        database: &Database,
+        lane: RecoveryLane,
+        minimum: Duration,
+    ) {
         let mut interval = minimum;
         let mut control = ControlScan::default();
         while let Some(journal) = weak.upgrade() {

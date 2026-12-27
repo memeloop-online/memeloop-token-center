@@ -173,10 +173,6 @@ function verifyWorkflow(workflow) {
     if (!isRecord(job)) {
       fail(`${name} job must be a mapping`);
     }
-    if (name === 'changes') {
-      assertExactPermissions(job.permissions, { contents: 'read', actions: 'read' }, name);
-      continue;
-    }
     if (job.permissions === undefined) continue;
     assertExactPermissions(job.permissions, { contents: 'read' }, name);
   }
