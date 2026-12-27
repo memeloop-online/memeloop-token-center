@@ -58,6 +58,13 @@ for (const messages of turns) {
 }
 // Both complete responses returned while the archive worker was absent.
 assert.equal(sql(`SELECT count(*) FROM conversation_observations WHERE request_id IN ('${ids.join("','")}')`), '0');
+const pendingTerminals = () => sql(`SELECT count(*) FROM (
+  SELECT request_id FROM proxy_operational_terminals WHERE finished_event_pending=1
+  UNION SELECT id FROM request_record_locators WHERE finished_event_envelope_json IS NOT NULL
+) pending WHERE request_id IN ('${ids.join("','")}')`);
+if (process.env.MTC_DEFERRED_REQUEST_EVENTS === 'terminal') {
+  assert.equal(pendingTerminals(), '2', 'both requests should start with deferred completion events');
+}
 const laneSnapshot = () => sql("SELECT 'metered',count(*),coalesce(sum(attempts),0) FROM metered_usage_projection_outbox UNION ALL SELECT 'plugin',count(*),coalesce(sum(consecutive_failures),0) FROM plugin_service_data_snapshots");
 sql("INSERT INTO plugin_service_data_snapshots (runtime_revision,plugin_id,endpoint_id,endpoint_revision,next_attempt_at) VALUES (0,'unrelated-fixture','pending','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0)");
 const untouched = laneSnapshot();
@@ -127,6 +134,7 @@ try {
     await delay(1000);
   }
   assert(cluster, 'both turns must belong to one session');
+  assert.equal(pendingTerminals(), '0', 'projector must drain completion events without a broad Worker');
   assert.equal(sql(`SELECT count(*) FROM terminal_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL`), '2', 'terminal receipts remain unprojected');
   assert.equal(sql(`SELECT count(*) FROM conversation_projection_outbox WHERE request_id IN ('${ids.join("','")}') AND projected_at IS NOT NULL AND attempts=1`), '2', 'body must complete exactly once without cancellation retries');
   const dialoguePath = `/self/v1/sessions/${segment(cluster)}/requests/${ids[1]}/dialogue`;

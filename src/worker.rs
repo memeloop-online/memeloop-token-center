@@ -669,27 +669,7 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
     );
     let archive_ready = Arc::new(tokio::sync::Notify::new());
     let stats_ready = archive_ready.clone();
-    // The event cursor and archive outbox can both lag under load. Publish
-    // durable facts without waiting for either. The regular writer remains
-    // responsible for ordered notifications and wakes the archive consumer.
-    periodic!(
-        "terminal_facts",
-        WRITE_INTERVAL,
-        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
-                let capacity = state
-                    .db
-                    .terminal_fact_capacity(projection_batch_limit(state, false));
-                if capacity == 0
-                    || process_terminal_batch(state, Uuid::now_v7(), capacity, true).await
-                        != capacity
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
-    );
+    spawn_projection_inputs(&mut roles, &state, &role_shutdown, false);
     periodic!(
         "terminal_stats_write",
         WRITE_INTERVAL,
@@ -711,17 +691,6 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
                     break;
                 }
                 tokio::task::yield_now().await;
-            }
-        }
-    );
-    // Pending events are prerequisites for statistics. Drain them independently
-    // so a slow statistics batch cannot postpone its own next inputs.
-    periodic!(
-        "request_event_delivery",
-        WRITE_INTERVAL,
-        async |state: &AppState, _shutdown: &watch::Receiver<bool>| {
-            if let Err(error) = state.db.publish_pending_proxy_started_events().await {
-                tracing::warn!(%error, "worker failed to publish pending request events");
             }
         }
     );
@@ -1458,10 +1427,53 @@ async fn update_conversation_identity_page(
     }
 }
 
+// Both roles must be able to make progress when the other is offline.
+// Facts can commit before ordered notifications; body projection still waits
+// for the terminal event. Keep the two inputs independent of archive I/O.
+fn spawn_projection_inputs(
+    roles: &mut JoinSet<&'static str>,
+    state: &AppState,
+    shutdown: &watch::Receiver<bool>,
+    dedicated: bool,
+) {
+    let events = state.clone();
+    let stop = shutdown.clone();
+    roles.spawn(async move {
+        run_periodic(WRITE_INTERVAL, stop, || async {
+            if let Err(error) = events.db.publish_pending_proxy_started_events().await {
+                tracing::warn!(%error, "worker failed to publish pending request events");
+            }
+        })
+        .await;
+        "request_event_delivery"
+    });
+    let state = state.clone();
+    let shutdown = shutdown.clone();
+    roles.spawn(async move {
+        run_periodic(WRITE_INTERVAL, shutdown.clone(), || async {
+            while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+                let capacity = state
+                    .db
+                    .terminal_fact_capacity(projection_batch_limit(&state, dedicated));
+                if capacity == 0
+                    || process_terminal_batch(&state, Uuid::now_v7(), capacity, true).await
+                        != capacity
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        "terminal_facts"
+    });
+}
+
 async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<bool>) {
     let (role_stop, role_shutdown) = watch::channel(false);
     let (oauth_stop, oauth_shutdown) = watch::channel(false);
     let mut roles = JoinSet::new();
+    spawn_projection_inputs(&mut roles, &state, &role_shutdown, true);
     let archive_state = state.clone();
     let archive_shutdown = role_shutdown.clone();
     roles.spawn(async move {
