@@ -3921,12 +3921,12 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
         .await;
 
     let cases = [
-        json!({"temperature": 0.7}),
-        json!({"max_tokens": 63}),
-        json!({"service_tier": "flex"}),
-        allowed,
+        ("temperature", json!({"temperature": 0.7})),
+        ("max_tokens", json!({"max_tokens": 63})),
+        ("service_tier_flex", json!({"service_tier": "flex"})),
+        ("allowed_tools", allowed),
     ];
-    for extra in &cases {
+    for (scenario, extra) in &cases {
         let mut request = json!({
             "model": fixture.model,
             "messages": [{"role": "user", "content": "translate"}],
@@ -3937,7 +3937,17 @@ async fn codex_specific_chat_limits_skip_to_a_compatible_native_candidate() {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let response = send_codex_route(&fixture, &upstream, "/v1/chat/completions", request).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "scenario={scenario} error_category={}",
+            response
+                .extensions()
+                .get::<crate::error::PublicErrorCode>()
+                .map(|code| code.0)
+                .filter(|code| crate::error::is_public_error_code(code))
+                .unwrap_or("unclassified")
+        );
         let _ = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
