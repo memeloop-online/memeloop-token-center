@@ -61,6 +61,8 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(index?.uses, registry?.uses);
   assert.equal(index?.if, "runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')");
   assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
+  assert.deepEqual(registry?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
+  assert.deepEqual(reader?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
   assert.deepEqual(index?.with, {
     path: '~/.cargo/registry/index',
     key: `sparse-${registry?.with?.key}`,
