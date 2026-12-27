@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -17,7 +18,7 @@ for (const model of ['gpt-5.6-luna', 'gpt-5.6-terra']) for (const confirmed of [
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
-    page.setDefaultTimeout(5_000);
+    setFixtureTimeouts(page, 5_000);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     const reads: string[] = [];
     const writes: string[] = [];
@@ -125,7 +126,7 @@ test('manual text, audio and generation models work with incomplete group or acc
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
-    page.setDefaultTimeout(5_000);
+    setFixtureTimeouts(page, 5_000);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.route('**/internal/v1/**', route => {
       assert.equal(route.request().method(), 'GET');

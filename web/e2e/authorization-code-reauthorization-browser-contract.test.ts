@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['authorization-code']);
 
 test('Antigravity reauthorization preserves the account and consumes identity-mismatched sessions without replay', { timeout: 60_000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 1000 }, hasTouch: true });
@@ -78,13 +77,11 @@ test('Antigravity reauthorization preserves the account and consumes identity-mi
     assert.equal(starts, 2); assert.equal(completes, 3); assert.equal(reads, 1);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('Claude plugin login, original-account reauthorization and terminal identity mismatch use only the shared fragment flow', { timeout: 60_000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 1000 } });
@@ -167,5 +164,5 @@ test('Claude plugin login, original-account reauthorization and terminal identit
     assert.equal(starts, 3); assert.equal(completes, 5); assert.equal(reads, 2);
     assert.doesNotMatch(await page.locator('body').innerText(), /other-code|new-code|fixture-session/);
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

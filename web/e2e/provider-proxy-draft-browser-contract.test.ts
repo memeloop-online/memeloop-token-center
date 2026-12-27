@@ -829,7 +829,7 @@ test('account workspace returns without retained details, shares list tracks and
           assert.ok(await opened.evaluate(node => node.isConnected), 'the first click keeps the same account workspace mounted when statistics arrive');
           assert.equal(await rows.first().isVisible(), false);
           const panel = expiredDetails.locator('.upstream-quota');
-          await panel.locator('.upstream-quota-details').waitFor();
+          await panel.locator('.upstream-quota-details:has(> .upstream-quota-meta > span)').waitFor();
           const resetSlot = panel.locator('.upstream-quota-reset');
           assert.equal(await resetSlot.count(), 1, 'the plugin slot is mounted even without contributions');
           assert.equal(await resetSlot.evaluate(node => getComputedStyle(node).display), 'none', 'the empty plugin slot takes no layout space');

@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { useFixtureAddress } from './support/isolated-vite-server.js';
 import { operatorFixtureSession, operatorFixtureSessionHeaders } from './support/operator-session-fixture.js';
+
+const fixtureAddress = useFixtureAddress('index.html', '/src/main.tsx');
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
 
 // Exercise the real Operator and lazy pages; only the HTTP boundary is mocked.
 // Real empty-database acceptance remains a separate deployment check.
@@ -13,10 +20,7 @@ test('confirmed empty tenant scope allows global plugin management and first ten
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     context.skip('Chromium not installed'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer!.address();
-  assert.ok(address && typeof address === 'object');
+  const address = fixtureAddress();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -75,7 +79,6 @@ test('confirmed empty tenant scope allows global plugin management and first ten
     assert.equal(calls.includes('GET /internal/v1/plugins/first/configuration'), false);
   } finally {
     await browser.close();
-    await server.close();
   }
 });
 
@@ -85,62 +88,59 @@ for (const view of ['plugins', 'tenants', 'providers', 'service-credentials', 's
       if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
       context.skip('Chromium not installed'); return;
     }
-    const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-    await server.listen();
-    const address = server.httpServer!.address();
-    assert.ok(address && typeof address === 'object');
+    const address = fixtureAddress();
     const browser = await chromium.launch({ headless: true });
-    let release = () => {};
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    try {
-      const page = await browser.newPage();
-      await page.addInitScript(() => {
-        localStorage.setItem('mtc-locale', 'en');
-      });
-      const calls: string[] = [];
-      const writes: string[] = [];
-      const discovery = ['/internal/v1/plugins', '/internal/v1/tenants'];
-      const assertDiscoveryOnly = () => {
-        assert.deepEqual(writes, [], 'initial discovery must remain read-only');
-        assert.deepEqual([...new Set(calls)].sort(), discovery, 'only session-bound directory reads may overlap tenant discovery');
-      };
-      let unavailable = true;
-      await page.route('**/internal/v1/**', async route => {
-        const path = new URL(route.request().url()).pathname;
-        calls.push(path);
-        if (route.request().method() !== 'GET') writes.push(path);
-        if (path === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
-        if (path === '/internal/v1/tenants') {
-          await gate;
-          return unavailable
-            ? route.fulfill({ status: 503, json: { error: 'Discovery unavailable' } })
-            : route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
-        }
-        return route.fulfill({ json: [] });
-      });
-      const discoveryStarted = Promise.all(discovery.map(path => page.waitForRequest(request => new URL(request.url()).pathname === path)));
-      await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`);
-      await discoveryStarted;
-      assert.equal(await page.locator('[id^="operator-panel-"], .app-sidebar').count(), 0);
-      assertDiscoveryOnly();
-      assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
-      release();
-      await page.getByRole('alert').filter({ hasText: 'temporarily unavailable' }).waitFor();
-      assertDiscoveryOnly();
-      assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'failed discovery is not an empty scope');
-      unavailable = false;
-      await page.getByRole('alert').getByRole('button', { name: 'Retry', exact: true }).click();
-      if (view === 'system-settings') await page.locator('.app-appearance').waitFor();
-      else await page.locator('.console-context').getByText('No tenants are available to this credential.', { exact: true }).waitFor();
-      if (view === 'tenants' || view === 'providers') await page.getByLabel('Tenant ID', { exact: true }).waitFor();
-      if (view === 'plugins') await page.getByText('Create a tenant to configure plugins.', { exact: true }).waitFor();
-      const allowed = new Set(['/internal/v1/tenants', '/internal/v1/plugins', view === 'service-credentials' ? '/internal/v1/service-tokens' : view === 'plugins' ? '/internal/v1/plugins/runtime-access' : '/internal/v1/tenant-management']);
-      assert.deepEqual(calls.filter(path => !allowed.has(path)), [], 'confirmed empty discovery must not enable tenant-scoped resources');
-    } finally {
+    const { promise: gate, resolve: release } = deferred();
+    context.after(async () => {
       release();
       await browser.close();
-      await server.close();
-    }
+    });
+    const page = await browser.newPage();
+    await page.addInitScript(() => {
+      localStorage.setItem('mtc-locale', 'en');
+    });
+    const calls: string[] = [];
+    const writes: string[] = [];
+    const discovery = ['/internal/v1/plugins', '/internal/v1/tenants'];
+    // Request events precede route handlers. Wait for the same observations
+    // the assertions use, even if both arrive before DOMContentLoaded.
+    const discoveryStarted = deferred();
+    const assertDiscoveryOnly = () => {
+      assert.deepEqual(writes, [], 'initial discovery must remain read-only');
+      assert.deepEqual([...new Set(calls)].sort(), discovery, 'only session-bound directory reads may overlap tenant discovery');
+    };
+    let unavailable = true;
+    await page.route('**/internal/v1/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      calls.push(path);
+      if (route.request().method() !== 'GET') writes.push(path);
+      if (discovery.every(path => calls.includes(path))) discoveryStarted.resolve();
+      if (path === '/internal/v1/plugins') return route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
+      if (path === '/internal/v1/tenants') {
+        await gate;
+        return unavailable
+          ? route.fulfill({ status: 503, json: { error: 'Discovery unavailable' } })
+          : route.fulfill({ headers: operatorFixtureSessionHeaders, json: [] });
+      }
+      return route.fulfill({ json: [] });
+    });
+    await page.goto(`http://127.0.0.1:${address.port}/?view=${view}`, { waitUntil: 'domcontentloaded' });
+    await discoveryStarted.promise;
+    assert.equal(await page.locator('[id^="operator-panel-"], .app-sidebar').count(), 0);
+    assertDiscoveryOnly();
+    assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'loading is not an empty scope');
+    release();
+    await page.getByRole('alert').filter({ hasText: 'temporarily unavailable' }).waitFor();
+    assertDiscoveryOnly();
+    assert.equal(await page.getByText('No tenants are available to this credential.', { exact: true }).count(), 0, 'failed discovery is not an empty scope');
+    unavailable = false;
+    await page.getByRole('alert').getByRole('button', { name: 'Retry', exact: true }).click();
+    if (view === 'system-settings') await page.locator('.app-appearance').waitFor();
+    else await page.locator('.console-context').getByText('No tenants are available to this credential.', { exact: true }).waitFor();
+    if (view === 'tenants' || view === 'providers') await page.getByLabel('Tenant ID', { exact: true }).waitFor();
+    if (view === 'plugins') await page.getByText('Create a tenant to configure plugins.', { exact: true }).waitFor();
+    const allowed = new Set(['/internal/v1/tenants', '/internal/v1/plugins', view === 'service-credentials' ? '/internal/v1/service-tokens' : view === 'plugins' ? '/internal/v1/plugins/runtime-access' : '/internal/v1/tenant-management']);
+    assert.deepEqual(calls.filter(path => !allowed.has(path)), [], 'confirmed empty discovery must not enable tenant-scoped resources');
   });
 }
 
@@ -149,10 +149,7 @@ test('a service-only account opens service credentials without reading unrelated
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required');
     context.skip('Chromium not installed'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer!.address();
-  assert.ok(address && typeof address === 'object');
+  const address = fixtureAddress();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ locale: 'zh-CN', colorScheme: 'dark' });
@@ -193,6 +190,5 @@ test('a service-only account opens service credentials without reading unrelated
     assert.deepEqual([...new Set(calls)], ['/internal/v1/service-tokens']);
   } finally {
     await browser.close();
-    await server.close();
   }
 });

@@ -37,6 +37,11 @@ runs:
           MTC_RUSTFS_TEST_SECRET_KEY=synthetic-test-only-secret-707
           `);
       - uses: ./.github/actions/checkout-plugin-examples
+      - name: Compile archive tests before starting RustFS
+        shell: node {0}
+        run: |
+          const { compileTests } = await import(`${process.env.GITHUB_ACTION_PATH}/archive.ts`);
+          compileTests();
       - name: Start isolated RustFS TEST fixture
         uses: ./.github/actions/archive-rustfs
         with:

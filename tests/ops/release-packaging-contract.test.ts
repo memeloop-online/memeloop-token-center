@@ -45,7 +45,7 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
-  const [hosted, arc, registry, retry, fetch, reader] = steps;
+  const [hosted, arc, registry, index, fetch, reader] = steps;
   assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
@@ -56,12 +56,28 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
   assert.equal(registry?.with?.['restore-keys'], '${{ steps.arc.outputs.registry }}');
   assert.equal(registry?.with?.path, '~/.cargo/registry/index\n~/.cargo/registry/cache\n');
-  assert.equal(retry?.uses, registry?.uses);
-  assert.equal(retry?.if, "runner.environment == 'self-hosted' && steps.registry.outputs.cache-matched-key == '' && steps.registry.outputs.cache-primary-key != ''");
-  assert.deepEqual(retry?.with, { ...registry?.with, key: '${{ steps.registry.outputs.cache-primary-key }}' });
-  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true' && steps.registry-retry.outputs.cache-hit != 'true'");
+  assert.equal(steps.filter(step => step.with?.path === registry?.with?.path).length, 1);
+  assert.equal(index?.id, 'index');
+  assert.equal(index?.uses, registry?.uses);
+  assert.equal(index?.if, "runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')");
+  assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
+  assert.deepEqual(registry?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
+  assert.deepEqual(reader?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
+  assert.deepEqual(index?.with, {
+    path: '~/.cargo/registry/index',
+    key: `sparse-${registry?.with?.key}`,
+    'restore-keys': `sparse-${registry?.with?.key}-\nsparse-${registry?.with?.['restore-keys']}`,
+    'lookup-only': "${{ steps.registry.outputs.cache-matched-key != '' }}",
+  });
+  assert.equal(fetch?.if, "steps.arc.outputs.writer == 'true' && steps.registry.outputs.cache-hit != 'true'");
   assert.equal(fetch?.shell, 'node {0}');
   assert.match(fetch?.run ?? '', /'cargo', \['fetch', '--locked', '--target'/);
+  assert.equal(outputs['index-key']?.value.replace(/\s+/g, ' '), [
+    "${{ steps.arc.outputs.writer == 'true' &&",
+    '!startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key) &&',
+    "(steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') &&",
+    "format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}",
+  ].join(' '));
   assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
   assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
@@ -76,13 +92,16 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   const writer = suite.find(step => step.id === 'rust-cache');
   assert.equal(writer?.with?.['save-if'], "${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}");
   const saves = suite.filter(step => step.uses?.startsWith('actions/cache/save@'));
-  assert.equal(saves.length, 2);
+  assert.equal(saves.length, 3);
+  const [sparse, early, late] = saves;
+  assert.ok(sparse && early && late);
   for (const save of saves) {
-    assert.equal(save['timeout-minutes'], 2);
+    assert.equal(save['timeout-minutes'], save === sparse ? 1 : 2);
     assert.equal(save['continue-on-error'], true);
   }
-  const [early, late] = saves;
-  assert.ok(early && late);
+  assert.ok(suite.indexOf(sparse) < suite.indexOf(early));
+  assert.equal(sparse.if, "steps.rust-cache.outputs.index-key != ''");
+  assert.deepEqual(sparse.with, { path: index?.with?.path, key: '${{ steps.rust-cache.outputs.index-key }}' });
   const tests = suite.findIndex(step => step.run?.includes('cargo nextest run'));
   assert.ok(suite.indexOf(early) < tests && tests < suite.indexOf(late));
   assert.equal(early.if, "steps.rust-cache.outputs.registry-key != ''");
@@ -224,10 +243,15 @@ test('the signed host and release HTTP checks share the verified installer and g
   const setup = job.steps!.findIndex(step => step.uses === './.github/actions/prepare-signed-host');
   const installIndex = job.steps!.findIndex(step => step.with?.source === 'ghcr.io/memeloop-online/mtc-soonest-reset');
   const gatewayVerify = job.steps!.findIndex(step => step.uses === './.github/actions/restore-gateway');
+  const cache = job.steps!.findIndex(step => step.uses === './.github/actions/rust-cache');
+  const fetch = job.steps!.findIndex(step => step.run?.includes('cargo fetch --locked --target'));
   const prebuild = job.steps!.findIndex(step => step.run?.includes('--all-features --no-run'));
   const join = job.steps!.findIndex(step => step.run?.includes('$HOST_BUILD_DIR/status'));
   const loader = job.steps!.findIndex(step => step.run?.includes('loader_feature_boundary'));
-  assert.ok(prebuild >= 0 && prebuild < setup && setup < gatewayVerify);
+  assert.ok(cache >= 0 && cache < fetch && fetch < prebuild && prebuild < setup && setup < gatewayVerify);
+  assert.ok(job.steps![fetch]?.['timeout-minutes']);
+  assert.ok(job.steps![fetch]?.run?.includes('CARGO_NET_OFFLINE=true'));
+  assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-run'), 1);
   assert.ok(gatewayVerify < join && join < loader);
   assert.equal(occurrences(job.steps!.map(step => step.run).join('\n'), '--no-default-features'), 1);
   const http = job.steps!.findIndex(step => step.run?.includes('remaining_quota_release_gateway_over_http'));
@@ -260,7 +284,9 @@ test('the signed host and release HTTP checks share the verified installer and g
 test('real object storage runs once and the combined nextest suite keeps its full proxy coverage', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
   const suite = jobs['rust-suite']!;
-  assert.deepEqual(suite.strategy!.matrix!.include, [{ name: 'suite' }, { name: 'cucumber' }]);
+  assert.deepEqual(suite.strategy!.matrix, {
+    name: `\${{ fromJSON(needs.changes.outputs.unit_only == 'true' && '["suite"]' || '["suite","cucumber"]') }}`,
+  });
   assert.equal(jobs['network-proxy-contracts'], undefined);
   assert.equal(suite.env?.MTC_TEST_S3_ENDPOINT, undefined);
   const storage = suite.steps!.filter(step => step.name?.startsWith('Start MinIO') || step.name?.startsWith('Start isolated RustFS'));
@@ -530,7 +556,7 @@ test('release contains only runtime images and no retired migration delivery sur
   const manualRelease = parse(read('.github/workflows/manual-release.yml')) as Workflow;
   const browserSteps = (parse(workflow) as Workflow).jobs?.['web-e2e']?.steps ?? [];
   const cucumber = browserSteps.find((step) => step.run === 'npm run test:e2e');
-  assert.equal(cucumber?.env?.MTC_E2E_BINARY, "${{ env.MTC_RELEASE_GATEWAY_BINARY || format('{0}/target/debug/memeloop-token-center', github.workspace) }}");
+  assert.equal(cucumber?.env?.MTC_E2E_BINARY, '${{ env.MTC_RELEASE_GATEWAY_BINARY }}');
   contains('web/e2e/server.mjs', "'--features', 'experimental-plugin-revisions'");
   assert.ok(!workflow.includes('Dockerfile.importer'));
   assert.ok(!workflow.includes('memeloop-token-center-importer'));
@@ -582,14 +608,12 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(occurrences(workflows, 'actions/checkout@'), occurrences(workflows, 'persist-credentials: false'));
 
   const parsed = parse(workflow) as Workflow;
-  assert.match(parsed.concurrency?.group ?? '', /^ci-\$\{\{ github\.workflow \}\}-/);
-  assert.match(parsed.concurrency?.group ?? '', /github\.event_name == 'pull_request'/);
-  assert.match(parsed.concurrency?.group ?? '', /github\.event\.pull_request\.number/);
-  assert.match(parsed.concurrency?.group ?? '', /github\.run_id/);
-  const cancelInProgress = parsed.concurrency?.['cancel-in-progress'];
-  assert.equal(typeof cancelInProgress, 'string');
-  assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'pull_request'/);
-  assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'push'.*github\.ref == 'refs\/heads\/master'/);
+  // Default single pending slot: master pushes coalesce without interrupting
+  // publication. Tags and manual runs keep their own run-scoped groups.
+  assert.deepEqual(parsed.concurrency, {
+    group: "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || format('run-{0}', github.run_id)) }}",
+    'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
+  });
   const memoryBinary = parsed.jobs?.['memory-binary'];
   const releaseInputAssembly = parsed.jobs?.['release-input-assembly'];
   const rust = parsed.jobs?.rust;
@@ -606,11 +630,8 @@ test('release contains only runtime images and no retired migration delivery sur
   const imageServiceBuilds = dockerfile.split('\n').filter((line) => /\bcargo\s+build\b/.test(line));
   assert.equal(imageServiceBuilds.length, 2);
   for (const line of imageServiceBuilds) assert.ok(hasRuntimeFeature(line), 'service image must include the installed-revision runtime');
-  for (const [name, job] of [['web', web]] as const) {
-    const serviceBuilds = job?.steps?.filter((step) => /\bcargo\s+build\b/.test(step.run ?? '')) ?? [];
-    assert.equal(serviceBuilds.length, 1, `${name} must build the service binary once`);
-    assert.ok(hasRuntimeFeature(serviceBuilds[0]?.run ?? ''), `${name} must test the production service feature set`);
-  }
+  assert.ok(!web?.steps?.some(step => /\bcargo\s+build\b/.test(step.run ?? '') ||
+    /rust-cache|rust-toolchain/.test(step.uses ?? '')), 'web E2E must consume the same-run gateway without local Rust setup');
   const memoryDockerBuild = memoryBinary?.steps?.find((step) => step.uses?.startsWith('docker/build-push-action@'));
   assert.equal(memoryDockerBuild?.with?.target, 'release-input-export');
   assert.equal(memoryDockerBuild?.with?.platforms, 'linux/amd64');
@@ -643,31 +664,51 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(gateway?.with?.path, compressedGateway);
   assert.equal(gateway?.with?.['compression-level'], 0);
   const compressGateway = memoryBinary?.steps?.find(step => step.name === 'Compress the gateway for artifact transport');
-  assert.equal(compressGateway?.if, "steps.memory-scope.outputs.memory == 'true'");
+  const buildGateway = "steps.release-input.outcome == 'success'";
+  assert.equal(compressGateway?.if, buildGateway);
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
   for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {
     const job = parsed.jobs?.[name];
     assert.deepEqual(job?.needs, ['changes', 'memory-binary']);
     const action: WorkflowStep | undefined = job?.steps?.find(step => step.uses === './.github/actions/restore-gateway');
-    assert.equal(action?.if, "needs.memory-binary.outputs.memory == 'true'");
+    assert.equal(action?.if, name === 'web-e2e' ? undefined : "needs.memory-binary.outputs.memory == 'true'");
     assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
   }
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  const [downloadGateway, verifyGateway] = restoreGateway.steps;
+  assert.equal(restoreGateway.steps.length, 3);
+  const [downloadGateway, fallbackGateway, verifyGateway] = restoreGateway.steps;
+  assert.equal(downloadGateway?.id, 'gateway');
+  assert.match(downloadGateway?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
+  assert.equal(downloadGateway?.['continue-on-error'], true);
   assert.equal(downloadGateway?.with?.name, gateway?.with?.name);
   assert.equal(downloadGateway?.with?.path, '${{ runner.temp }}/http-gateway');
+  assert.equal(fallbackGateway?.if, "steps.gateway.outcome == 'failure'");
+  assert.equal(fallbackGateway?.uses, downloadGateway?.uses);
+  assert.deepEqual(fallbackGateway?.with, {
+    name: 'memory-binary-${{ github.sha }}',
+    path: '${{ runner.temp }}/gateway-fallback',
+  });
+  assert.equal(fallbackGateway?.['continue-on-error'], undefined);
+  assert.equal(verifyGateway?.if, undefined);
+  assert.equal(verifyGateway?.['continue-on-error'], undefined);
+  assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, '${{ steps.gateway.outcome }}');
   assert.equal(verifyGateway?.env?.GATEWAY_SHA256, '${{ inputs.sha256 }}');
-  assert.match(verifyGateway?.run ?? '', /xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
-  assert.match(verifyGateway?.run ?? '', /sha256sum --check --strict/);
+  const restoreScript = verifyGateway?.run ?? '';
+  assert.match(restoreScript, /success\) xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz" > memeloop-token-center/);
+  assert.match(restoreScript, /failure\) cp "\$RUNNER_TEMP\/gateway-fallback\/memeloop-token-center" memeloop-token-center/);
+  assert.match(restoreScript, /esac\s+printf .*"\$GATEWAY_SHA256" \| sha256sum --check --strict\s+chmod 0755 memeloop-token-center\s+echo "MTC_RELEASE_GATEWAY_BINARY=/);
+  assert.doesNotMatch(restoreScript, /\bcargo\b/);
   assert.match(verifyGateway?.run ?? '', /MTC_RELEASE_GATEWAY_BINARY=.*memeloop-token-center.*GITHUB_ENV/);
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
-  assert.equal(memoryDockerBuild?.if, "steps.memory-scope.outputs.memory == 'true'");
+  assert.equal(memoryDockerBuild?.if, buildGateway);
   const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
   assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
-  for (const step of scopedSteps.slice(0, -3)) {
-    assert.equal(step.if, "steps.memory-scope.outputs.memory == 'true'", 'every artifact step must follow the same memory scope');
+  assert.equal(scopedSteps[0]?.id, 'release-input');
+  assert.equal(scopedSteps[0]?.if, "steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'");
+  for (const step of scopedSteps.slice(1, -3)) {
+    assert.equal(step.if, buildGateway, 'both gateway artifacts must cover web-only and memory builds');
   }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
   assert.equal(web?.if, "needs.changes.outputs.web == 'true'");
@@ -709,10 +750,13 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
   assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
+  assert.equal(parsed.jobs?.['archive-contract']?.needs, 'changes');
+  assert.equal(parsed.jobs?.['archive-contract']?.if, "github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'");
   assert.equal(parsed.jobs?.['api-contract']?.needs, 'changes');
   assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}');
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(parsed.jobs?.changes?.outputs?.backup, '${{ steps.scope.outputs.backup }}');
+  assert.equal(parsed.jobs?.changes?.outputs?.schemas, '${{ steps.scope.outputs.schemas }}');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
   assert.ok(read('scripts/ci/detect-expensive-ci-scopes.ts').includes('--find-renames=100%'));
@@ -752,13 +796,18 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(String(releaseStep?.run), /release_flags=\(--latest\)/);
   assert.equal(releaseStep?.env?.IS_PRERELEASE, '${{ needs.changes.outputs.is_prerelease }}');
   const packaging = parsed.jobs?.packaging;
+  assert.equal(packaging?.env?.KUBECONFORM_BIN, "${{ needs.changes.outputs.schemas != 'false' && '/tmp/kubeconform' || '' }}");
+  assert.equal(packaging?.steps?.find(step => step.name === 'Install pinned Kubernetes schema validator')?.if, "env.KUBECONFORM_BIN != ''");
+  const helmContract = packaging?.steps?.find(step => step.run?.includes('tests/ops/helm-packaging-contract.test.ts'));
+  assert.ok(helmContract);
+  assert.equal(helmContract.if, undefined);
+  assert.equal(helmContract.env?.KUBECONFORM_BIN, undefined);
   const backupIf = "needs.changes.outputs.backup == 'true'";
   for (const name of backupPackagingSteps) {
     assert.equal(packaging?.steps?.find((step) => step.name === name)?.if, backupIf, name);
   }
   for (const name of backupPackagingArtifacts) {
-    const step = packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name);
-    assert.equal(step?.if, backupIf, name);
+    assert.equal(packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)?.if, backupIf, name);
   }
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
   assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
@@ -780,7 +829,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   const prerequisites = ['changes', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
-  const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
+  const steps = { 'memory-scope': { outputs: { memory: 'true', web: 'true' } }, 'release-input': { outcome: 'success' } };
   const admits = (condition: string | undefined, cancelled = false): boolean => {
     assert.ok(condition, 'a guarded job must have a condition');
     // These fixture expressions use GitHub's common boolean/equality subset.
@@ -824,10 +873,15 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
   const memoryBuild = jobs['memory-binary']?.steps?.find(step => step.name === 'Build, runtime-smoke, and export the exact Docker-native service input');
-  assert.equal(admits(memoryBuild?.if), true, 'full-scope dispatch builds the binary');
-  steps['memory-scope'].outputs.memory = 'false';
-  assert.equal(admits(memoryBuild?.if), false, 'non-memory scope must not build');
-  steps['memory-scope'].outputs.memory = 'true';
+  const input = jobs['memory-binary']?.steps?.find(step => step.id === 'release-input');
+  for (const [memory, web] of [[false, false], [true, false], [false, true], [true, true]] as const) {
+    steps['memory-scope'].outputs = { memory: String(memory), web: String(web) };
+    steps['release-input'].outcome = admits(input?.if) ? 'success' : 'skipped';
+    assert.equal(admits(memoryBuild?.if), memory || web);
+  }
+  steps['release-input'].outcome = 'failure';
+  assert.equal(admits(memoryBuild?.if), false);
+  steps['release-input'].outcome = 'success';
   const backupSteps = [
     ...backupPackagingSteps.map((name) => jobs.packaging?.steps?.find((step) => step.name === name)),
     ...backupPackagingArtifacts.map((name) => jobs.packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)),
