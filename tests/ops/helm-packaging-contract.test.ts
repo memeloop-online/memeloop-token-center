@@ -4,11 +4,53 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseAllDocuments } from 'yaml';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { occurrences, read, repository, run } from './contract-helpers.ts';
 
 const chart = join(repository, 'charts/memeloop-token-center');
 const helm = process.env.HELM_BIN ?? 'helm';
+const kubeconform = process.env.KUBECONFORM_BIN;
+const schemaCache = kubeconform ? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+after(() => {
+  if (schemaCache) rmSync(schemaCache, { recursive: true, force: true });
+});
+
+function onlySchemaDownloads(stdout: string): boolean {
+  try {
+    // Non-verbose kubeconform JSON lists only errors and invalid resources.
+    const { resources, summary } = JSON.parse(stdout);
+    return summary.invalid === 0 && summary.errors > 0 && summary.errors === resources.length
+      && resources.every(({ status, msg }: { status: string; msg: string }) =>
+        status === 'statusError' && msg.startsWith('failed downloading schema at https://raw.githubusercontent.com/yannh/kubernetes-json-schema/'));
+  } catch {
+    return false;
+  }
+}
+
+test('only isolated kubeconform schema download failures allow another pass', () => {
+  const download = { status: 'statusError', msg: 'failed downloading schema at https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/master-standalone-strict/job-batch-v1.json: timeout' };
+  const summary = { invalid: 0, errors: 1 };
+  assert.ok(onlySchemaDownloads(JSON.stringify({ resources: [download], summary })));
+  assert.ok(!onlySchemaDownloads(JSON.stringify({
+    resources: [download, { status: 'statusInvalid' }], summary: { ...summary, invalid: 1 },
+  })));
+  assert.ok(!onlySchemaDownloads(JSON.stringify({ resources: [{ ...download, msg: 'error while parsing' }], summary })));
+  assert.ok(!onlySchemaDownloads('incomplete output'));
+});
+
+function validateManifest(input: string) {
+  assert.ok(kubeconform && schemaCache);
+  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-cache', schemaCache, '-output', 'json'];
+  for (let attempt = 0; ; attempt++) {
+    const result = spawnSync(kubeconform, args, { cwd: repository, input, encoding: 'utf8', timeout: 90_000 });
+    if (result.error) throw result.error;
+    // The downloader already retries internally. Allow just one more pass.
+    if (attempt === 0 && result.status === 1 && !result.stderr.trim() && onlySchemaDownloads(result.stdout)) continue;
+    assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`);
+    return;
+  }
+}
+
 const reviewed = `sha256:${'a'.repeat(64)}`;
 const installer = `sha256:${'c'.repeat(64)}`;
 const artifact = `sha256:${'d'.repeat(64)}`;
@@ -122,7 +164,7 @@ test('dedicated RustFS is isolated and archive routing requires explicit cutover
   assert.throws(() => render(['--set', 'rustfs.connectArchive=true']));
   const pinned = render([...flags, '--set-string', `rustfs.image.digest=${reviewed}`]);
   assert.equal(pinned.find(document => document.kind === 'Deployment' && document.metadata.name.endsWith('-rustfs')).spec.template.spec.containers[0].image, `rustfs/rustfs@${reviewed}`);
-  if (process.env.KUBECONFORM_BIN) run(process.env.KUBECONFORM_BIN, ['-strict', '-summary', '-ignore-missing-schemas'], { input: run(helm, ['template', 'rustfs-test', chart, ...flags]), stdio: ['pipe', 'pipe', 'pipe'] });
+  if (kubeconform) validateManifest(run(helm, ['template', 'rustfs-test', chart, ...flags]));
 });
 
 interface RuntimeDeployment {
@@ -495,10 +537,7 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       assert.equal(result.status, 0, `body size must not force a 12x memory budget: ${result.stderr}`);
     }
 
-    if (process.env.KUBECONFORM_BIN) {
-      const result = spawnSync(process.env.KUBECONFORM_BIN, ['-strict', '-summary', '-ignore-missing-schemas'], { cwd: repository, input: Object.values(output).join('\n---\n'), encoding: 'utf8', shell: false });
-      assert.equal(result.status, 0, result.stderr);
-    }
+    if (kubeconform) validateManifest(Object.values(output).join('\n---\n'));
   } finally { rmSync(workspace, { recursive: true, force: true }); }
 });
 
