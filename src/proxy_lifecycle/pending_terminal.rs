@@ -526,7 +526,18 @@ impl Drop for RecoveryEntry<'_> {
     }
 }
 
+type ReceiptCopies = Vec<(String, blake3::Hash)>;
+
+fn receipt_copies(sources: &[(String, bytes::Bytes)]) -> ReceiptCopies {
+    sources
+        .iter()
+        .filter(|(name, _)| !name.starts_with("local:"))
+        .map(|(name, bytes)| (name.clone(), blake3::hash(bytes)))
+        .collect()
+}
+
 struct Pending {
+    copies: ReceiptCopies,
     snapshot: Arc<Snapshot>,
     activity: Option<ProxyLifecycleActivity>,
     disconnected_owner: Option<super::owner::RequestOwnerLease>,
@@ -1234,6 +1245,7 @@ impl Journal {
             receipt_id,
             Pending {
                 snapshot: Arc::new(snapshot),
+                copies: Vec::new(),
                 activity: None,
                 disconnected_owner: None,
                 retained: Some(Box::new(retained)),
@@ -1618,8 +1630,12 @@ impl Journal {
         database: &Database,
         snapshot: serde_json::Value,
     ) -> bool {
-        self.recover_one(database, serde_json::from_value(snapshot).unwrap())
-            .await
+        self.recover_one(
+            database,
+            serde_json::from_value(snapshot).unwrap(),
+            Vec::new(),
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -1862,25 +1878,39 @@ impl Journal {
         let mut sources = archive
             .terminal_receipt_sources(self.receipt_namespace(), &inventory.names, receipt_id)
             .await?;
-        if let Some(names) = archive.terminal_scope() {
-            for name in names {
-                let file = self
-                    .directory
-                    .with_file_name(name)
-                    .join(format!("{receipt_id}.json"));
-                match crate::terminal_journal::read_copy(
-                    &file,
-                    crate::archive::TERMINAL_RECEIPT_READ_LIMIT as u64,
-                )
-                .await
-                {
-                    Ok(bytes) => sources.push((format!("local:{name}"), bytes.into())),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        return Err(crate::error::AppError::storage(
-                            "terminal_receipt_read_failed",
-                        ));
-                    }
+        // In unpinned mode the current remote receipt supersedes its local
+        // cache. With only historical copies, compare the local source too.
+        let current = self.receipt_location(receipt_id);
+        let fallback = (path == ReceiptPath::Database
+            && archive.split_terminal_receipts()
+            && archive.terminal_scope().is_none()
+            && !sources
+                .iter()
+                .any(|(key, _)| key.rsplit(':').next() == Some(current.as_str())))
+        .then(|| self.receipt_namespace());
+        for name in archive
+            .terminal_scope()
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .chain(fallback)
+        {
+            let file = self
+                .directory
+                .with_file_name(name)
+                .join(format!("{receipt_id}.json"));
+            match crate::terminal_journal::read_copy(
+                &file,
+                crate::archive::TERMINAL_RECEIPT_READ_LIMIT as u64,
+            )
+            .await
+            {
+                Ok(bytes) => sources.push((format!("local:{name}"), bytes.into())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(crate::error::AppError::storage(
+                        "terminal_receipt_read_failed",
+                    ));
                 }
             }
         }
@@ -2056,8 +2086,8 @@ impl Journal {
                 {
                     // Remote state is authoritative; never overwrite it from a
                     // cache that may predate its latest acknowledged update.
-                    Ok(Some(remote)) => {
-                        progressed |= self.recover_one(database, remote).await;
+                    Ok(Some((remote, copies))) => {
+                        progressed |= self.recover_one(database, remote, copies).await;
                         continue;
                     }
                     Err(_) => {
@@ -2069,11 +2099,15 @@ impl Journal {
                         }
                         continue;
                     }
-                    Ok(None) if !self.publish_receipt(&snapshot, None).await => continue,
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if let Some(copies) = self.publish_receipt(&snapshot, None).await {
+                            progressed |= self.recover_one(database, snapshot, copies).await;
+                        }
+                        continue;
+                    }
                 }
             }
-            progressed |= self.recover_one(database, snapshot).await;
+            progressed |= self.recover_one(database, snapshot, Vec::new()).await;
         }
         self.finish_receipt_pass(ReceiptPath::Local);
         progressed
@@ -2296,7 +2330,10 @@ impl Journal {
                 }
                 #[cfg(test)]
                 let _publication = journal.publication_gate.acquire().await.unwrap();
-                let published = journal.publish_receipt(&snapshot, Some(revision)).await;
+                let published = journal
+                    .publish_receipt(&snapshot, Some(revision))
+                    .await
+                    .is_some();
                 let mut pending = journal.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = pending.get_mut(&receipt_id) {
                     entry.publication_running = false;
@@ -2325,7 +2362,12 @@ impl Journal {
         }
     }
 
-    fn acknowledge_publication(&self, snapshot: &Snapshot, revision: Option<u64>) {
+    fn acknowledge_publication(
+        &self,
+        snapshot: &Snapshot,
+        revision: Option<u64>,
+        copies: &ReceiptCopies,
+    ) {
         if let Some(revision) = revision
             && let Some(entry) = self
                 .pending
@@ -2334,6 +2376,7 @@ impl Journal {
                 .get_mut(&snapshot.receipt_id)
         {
             entry.durable = true;
+            entry.copies.clone_from(copies);
             entry.published_revision = Some(revision);
         }
         tracing::info!(request_id = %snapshot.request_id, receipt_id = %snapshot.receipt_id,
@@ -2356,21 +2399,30 @@ impl Journal {
         )
     }
 
-    async fn publish_receipt(&self, snapshot: &Snapshot, revision: Option<u64>) -> bool {
+    async fn publish_receipt(
+        &self,
+        snapshot: &Snapshot,
+        revision: Option<u64>,
+    ) -> Option<ReceiptCopies> {
         let compact = snapshot.clone();
+        let mut copies = Vec::new();
         // New claimed receipts contain only the small source metadata seed;
         // legacy receipts preserve their original conversation/digest.
         let result = async {
             let bytes = serde_json::to_vec(&compact)
                 .map_err(|_| crate::error::AppError::internal("terminal_receipt_encode"))?;
             if let Some(archive) = &self.archive {
-                archive
-                    .put(
-                        &self.receipt_location(snapshot.receipt_id),
+                let source = archive
+                    .put_terminal_receipt(
+                        self.receipt_namespace(),
+                        snapshot.receipt_id,
                         bytes.clone().into(),
                     )
                     .await?;
-                self.acknowledge_publication(snapshot, revision);
+                if archive.split_terminal_receipts() {
+                    copies.push((source, blake3::hash(&bytes)));
+                }
+                self.acknowledge_publication(snapshot, revision, &copies);
                 // A compact local cache preserves existing process-restart
                 // recovery. Remote publication, not this cache, is the ACK.
                 let _ = write_compact_receipt(&self.directory, &bytes, snapshot.receipt_id).await;
@@ -2378,7 +2430,7 @@ impl Journal {
                 write_compact_receipt(&self.directory, &bytes, snapshot.receipt_id)
                     .await
                     .map_err(|_| crate::error::AppError::storage("terminal_receipt_write"))?;
-                self.acknowledge_publication(snapshot, revision);
+                self.acknowledge_publication(snapshot, revision, &copies);
             }
             Ok::<(), crate::error::AppError>(())
         }
@@ -2389,9 +2441,9 @@ impl Journal {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             tracing::error!(request_id = %snapshot.request_id, receipt_id = %snapshot.receipt_id,
                 error_category = error.diagnostic_category(), "terminal receipt publication failed; in-memory responsibility retained");
-            false
+            None
         } else {
-            true
+            Some(copies)
         }
     }
 
@@ -2464,13 +2516,13 @@ impl Journal {
             {
                 continue;
             }
-            let Ok(Some(snapshot)) = self
+            let Ok(Some((snapshot, copies))) = self
                 .current_archive_snapshot(archive, receipt_id, None)
                 .await
             else {
                 continue;
             };
-            progressed |= self.recover_one(database, snapshot).await;
+            progressed |= self.recover_one(database, snapshot, copies).await;
             if let Some((_, known)) = self
                 .awaiting_evidence
                 .lock()
@@ -2515,10 +2567,10 @@ impl Journal {
                     {
                         continue;
                     }
-                    if let Ok(Some(snapshot)) =
+                    if let Ok(Some((snapshot, copies))) =
                         self.current_archive_snapshot(archive, id, None).await
                     {
-                        self.recover_one(database, snapshot).await;
+                        self.recover_one(database, snapshot, copies).await;
                     }
                 }
             }
@@ -2535,7 +2587,7 @@ impl Journal {
         archive: &crate::archive::ArchiveStore,
         receipt_id: Uuid,
         local: Option<&[u8]>,
-    ) -> Result<Option<Snapshot>, crate::error::AppError> {
+    ) -> Result<Option<(Snapshot, ReceiptCopies)>, crate::error::AppError> {
         let inventory = self.complete_namespaces()?;
         let path = if local.is_some() {
             ReceiptPath::Local
@@ -2573,6 +2625,16 @@ impl Journal {
                 return Ok(None);
             }
         }
+        let copies = if archive.split_terminal_receipts() {
+            receipt_copies(&sources)
+        } else {
+            Vec::new()
+        };
+        let digest = digest.or_else(|| {
+            archive
+                .split_terminal_receipts()
+                .then(|| Self::pinned_digest(&sources))
+        });
         let mut sources = sources.into_iter();
         let Some((location, bytes)) = sources.next() else {
             if let Some(local) = local {
@@ -2592,7 +2654,7 @@ impl Journal {
         };
         // A historical-only copy belongs to the DB-driven recovery path.
         // Never publish a stale local cache over that authority.
-        if location != self.receipt_location(receipt_id) {
+        if location.rsplit(':').next() != Some(self.receipt_location(receipt_id).as_str()) {
             return Err(defer_to_database());
         }
         let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| defer_to_database())?;
@@ -2615,13 +2677,18 @@ impl Journal {
             &inventory,
             path,
         )?;
-        Ok(Some(snapshot))
+        Ok(Some((snapshot, copies)))
     }
 
     /// One recovery attempt at a time. The object/local stream remains the
     /// checkpoint while waiting; unknown predecessors never fill an in-memory
     /// backlog or prevent later receipts from being visited.
-    async fn recover_one(&self, database: &Database, snapshot: Snapshot) -> bool {
+    async fn recover_one(
+        &self,
+        database: &Database,
+        snapshot: Snapshot,
+        copies: ReceiptCopies,
+    ) -> bool {
         let digest = serde_json::to_vec(&snapshot)
             .ok()
             .map(|bytes| *blake3::hash(&bytes).as_bytes());
@@ -2658,6 +2725,7 @@ impl Journal {
                 return false;
             };
             entry.insert(Pending {
+                copies,
                 snapshot: snapshot.clone(),
                 activity: None,
                 disconnected_owner: None,
@@ -2728,14 +2796,14 @@ impl Journal {
     async fn recovery_receipt_sources(
         &self,
         receipt_id: Uuid,
-    ) -> Result<Vec<bytes::Bytes>, crate::error::AppError> {
+    ) -> Result<(Vec<bytes::Bytes>, ReceiptCopies), crate::error::AppError> {
         let mut sources = Vec::new();
         let inventory = if let Some(archive) = &self.archive {
             let names = self.complete_namespaces()?;
             let remote = self
                 .verified_archive_sources(archive, receipt_id, &names, ReceiptPath::Database)
                 .await?;
-            if archive.terminal_scope().is_some() {
+            if archive.terminal_scope().is_some() || archive.split_terminal_receipts() {
                 if remote.is_empty() {
                     self.forget_missing_source(receipt_id, names.generation, ReceiptPath::Database);
                 } else {
@@ -2746,7 +2814,12 @@ impl Journal {
                         ReceiptPath::Database,
                     )?;
                 }
-                return Ok(remote.into_iter().map(|(_, bytes)| bytes).collect());
+                let copies = if archive.split_terminal_receipts() {
+                    receipt_copies(&remote)
+                } else {
+                    Vec::new()
+                };
+                return Ok((remote.into_iter().map(|(_, bytes)| bytes).collect(), copies));
             }
             let current = remote
                 .first()
@@ -2761,7 +2834,7 @@ impl Journal {
                     &names,
                     ReceiptPath::Database,
                 )?;
-                return Ok(sources);
+                return Ok((sources, Vec::new()));
             }
             Some(names)
         } else {
@@ -2806,7 +2879,7 @@ impl Journal {
                 self.forget_missing_source(receipt_id, names.generation, ReceiptPath::Database);
             }
         }
-        Ok(sources)
+        Ok((sources, Vec::new()))
     }
 
     async fn annotate_recovery_unknown(
@@ -2844,7 +2917,8 @@ impl Journal {
             ..Default::default()
         };
         for candidate in page.candidates {
-            let sources = match self.recovery_receipt_sources(candidate.receipt_id).await {
+            let (sources, copies) = match self.recovery_receipt_sources(candidate.receipt_id).await
+            {
                 Ok(sources) => sources,
                 Err(_) => {
                     report.deferred += 1;
@@ -2854,7 +2928,7 @@ impl Journal {
             let pinned = self
                 .archive
                 .as_ref()
-                .is_some_and(|a| a.terminal_scope().is_some());
+                .is_some_and(|a| a.terminal_scope().is_some() || a.split_terminal_receipts());
             match verified_recovery_snapshot(sources, &candidate, pinned) {
                 RecoveryReceipt::Missing => {
                     report.missing_receipt += 1;
@@ -2873,7 +2947,7 @@ impl Journal {
                             pending_settlement_evidence(&input, snapshot.transport_not_delivered)
                         })
                         .is_some();
-                    if self.recover_one(database, *snapshot).await {
+                    if self.recover_one(database, *snapshot, copies).await {
                         report.settled += 1;
                     } else if authoritative_evidence {
                         report.deferred += 1;
@@ -3151,29 +3225,37 @@ impl Journal {
         // A publication owns its PUT and local-cache write until completion.
         // Pin retirement under the same lock used to start publishers so no
         // late writer can recreate a receipt after deletion.
-        let removed =
+        let retirement =
             if applied && operational_acknowledged && conversation_complete && summary_published {
                 let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                pending.get_mut(&receipt_id).is_some_and(|entry| {
+                pending.get_mut(&receipt_id).and_then(|entry| {
                     if entry.publication_running {
-                        return false;
+                        return None;
                     }
                     entry.retiring = true;
-                    true
+                    Some(entry.copies.clone())
                 })
             } else {
-                false
+                None
             };
-        if removed {
+        let removed = retirement.is_some();
+        if let Some(copies) = retirement {
             if let Some(archive) = &self.archive {
                 let location = self.receipt_location(receipt_id);
                 // Recovery may have found this exact receipt in an older
                 // database-URL namespace. Its absence from the current one is
                 // already retired and must not pin acknowledged work forever.
-                let removed_or_absent = match archive.source_object_exists(&location).await {
-                    Ok(true) => archive.delete(&location).await.is_ok(),
-                    Ok(false) => true,
-                    Err(_) => false,
+                let removed_or_absent = if archive.split_terminal_receipts() {
+                    archive
+                        .retire_terminal_receipts(receipt_id, &copies)
+                        .await
+                        .is_ok()
+                } else {
+                    match archive.source_object_exists(&location).await {
+                        Ok(true) => archive.delete(&location).await.is_ok(),
+                        Ok(false) => true,
+                        Err(_) => false,
+                    }
                 };
                 if !removed_or_absent {
                     // Keep the already acknowledged receipt for safe idempotent retry.
