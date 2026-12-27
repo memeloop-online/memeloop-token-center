@@ -5,6 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::*;
 
+// Direct probes bind the tenant once and one parameter per key. Recursive
+// pages still need their own row budget because one seed can yield many rows.
+const PREFIX_READ_KEYS: usize = CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1;
+
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Fingerprint {
@@ -48,6 +52,10 @@ pub(crate) struct PrefixPaths {
     known_atoms: Option<HashSet<String>>,
     #[cfg(test)]
     pub(super) page_sizes: Vec<usize>,
+    #[cfg(test)]
+    node_probe_sizes: Vec<usize>,
+    #[cfg(test)]
+    atom_probe_sizes: Vec<usize>,
 }
 
 fn invalid_path() -> AppError {
@@ -82,9 +90,10 @@ impl PrefixPaths {
         atoms: &[crate::conversation::SemanticAtom],
         nodes: &[PrefixNode],
     ) -> Result<(), sqlx::Error> {
-        let atom_batch = CONVERSATION_INSERT_BATCH_BIND_LIMIT / SEMANTIC_ATOM_INSERT_BIND_COUNT;
         let mut atom_hashes = HashSet::new();
-        for batch in atoms.chunks(atom_batch) {
+        for batch in atoms.chunks(PREFIX_READ_KEYS) {
+            #[cfg(test)]
+            self.atom_probe_sizes.push(batch.len());
             atom_hashes.extend(
                 existing_atoms(
                     connection,
@@ -94,8 +103,7 @@ impl PrefixPaths {
                 .await?,
             );
         }
-        let node_batch = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
-        for batch in nodes.chunks(node_batch) {
+        for batch in nodes.chunks(PREFIX_READ_KEYS) {
             self.query_keys(
                 connection,
                 tenant_id,
@@ -156,6 +164,8 @@ impl PrefixPaths {
         if keys.len() == 0 {
             return Ok(0);
         }
+        #[cfg(test)]
+        self.node_probe_sizes.push(keys.len());
         let mut query = sqlx::query(sqlx::AssertSqlSafe(select_nodes(keys.len()))).bind(tenant_id);
         for hash in keys {
             query = query.bind(hash);
@@ -284,8 +294,7 @@ impl PreparedCandidatePaths {
         mut paths: PrefixPaths,
     ) -> Result<Self, ConversationContentError> {
         if let Some(keys) = paths.deferred_keys.take() {
-            let budget = CONVERSATION_INSERT_BATCH_BIND_LIMIT / CONTEXT_NODE_INSERT_BIND_COUNT;
-            for batch in keys.chunks(budget) {
+            for batch in keys.chunks(PREFIX_READ_KEYS) {
                 let missing: Vec<_> = batch.iter().map(String::as_str).collect();
                 paths.read_keys(connection, &tenant_id, &missing).await?;
             }

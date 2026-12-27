@@ -4,15 +4,14 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { revealWindowedTableRow } from './support/windowed-table.js';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { requestEgressCopy } from '../src/operator/requestEgressCopy.js';
 import './support/request-egress-fixtures.js';
 
+const getOrigin = fixtureOrigin(['request-egress', 'request-lifecycle']);
+
 test('operator exit history keeps addresses, coverage, scope and failed reads distinct with bilingual narrow screenshots', { timeout: 90_000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   const artifactRoot = fileURLToPath(new URL('../e2e-artifacts/request-diagnostics/', import.meta.url));
   await mkdir(artifactRoot, { recursive: true });
@@ -121,14 +120,11 @@ test('operator exit history keeps addresses, coverage, scope and failed reads di
       assert.deepEqual(errors, []);
       await page.close();
     }
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('request list exit lines render only real recorded exits with exact text and the preserved tooltip', { timeout: 90_000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   const artifactRoot = fileURLToPath(new URL('../e2e-artifacts/request-diagnostics/', import.meta.url));
   await mkdir(artifactRoot, { recursive: true });
@@ -191,5 +187,5 @@ test('request list exit lines render only real recorded exits with exact text an
       assert.deepEqual(errors, []);
       await page.close();
     }
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

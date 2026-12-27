@@ -4,6 +4,31 @@ use object_store::{ObjectStoreExt, PutPayload, memory::InMemory, path::Path};
 use std::sync::Arc;
 use uuid::Uuid;
 
+impl super::ArchiveStore {
+    pub(crate) fn writer_memory_for_test() -> Self {
+        let mut store = Self::bound_object_memory_for_test();
+        let cache = BoundObjectBackend {
+            store: Arc::new(InMemory::new()),
+            identity: "c".repeat(64),
+        };
+        let durable = &store.bound_objects.as_ref().unwrap().identity;
+        let rules = serde_json::json!({
+            "version":1, "rules":[], "staging_rollout":"writer",
+            "defaults":{"cas_backend_identity":durable, "staging_backend_identity":cache.identity}
+        });
+        store.write_rules = Arc::new(
+            super::routing::ArchiveWriteRules::parse_backends(
+                Some(&rules.to_string()),
+                Some(durable),
+                Some(&cache.identity),
+            )
+            .unwrap(),
+        );
+        store.staging_objects = Some(cache);
+        store
+    }
+}
+
 #[tokio::test]
 async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
@@ -590,6 +615,9 @@ async fn cutover_keeps_old_roots_and_promotes_only_to_durable_cas() {
 #[ignore = "requires isolated RustFS fixture"]
 async fn training_cas_real_s3_configuration_and_reader() {
     let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
+    // This real-store contract checks multipart, readback and delete together.
+    // The readiness tests cover the shorter production probe deadline separately.
+    config.s3_timeouts.readiness_millis = config.s3_timeouts.request_millis;
     let required = |name| std::env::var(name).expect("RustFS fixture configuration");
     config.archive_object_s3 = Some(crate::config::ArchiveObjectS3Config {
         endpoint: required("MTC_RUSTFS_TEST_ENDPOINT"),

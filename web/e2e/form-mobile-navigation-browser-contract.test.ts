@@ -4,15 +4,14 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { fixtureAssets } from './support/fixture-assets.js';
+
+const getOrigin = fixtureOrigin(['form-journey'], [fixtureAssets()]);
 
 test('mobile navigation closes before editing and uses an opaque surface', { timeout: 60_000 }, async () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 320, height: 1000 } });
@@ -111,5 +110,5 @@ test('mobile navigation closes before editing and uses an opaque surface', { tim
     assert.equal(await providerSave.isEnabled(), true, 'explicit cancellation restores the independent upstream save');
     assert.equal(await closeEditor.isEnabled(), true);
     assert.equal(await page.evaluate(() => window.formJourneyWrites), 0);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

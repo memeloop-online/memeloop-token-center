@@ -3,27 +3,28 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+// Both SPA routes also use index.html. Vite merges this entry with the fixture's.
+const getOrigin = fixtureOrigin(['portal-shared-design'], [{
+  name: 'portal-spa-entry',
+  config: () => ({ optimizeDeps: { entries: ['index.html'] } }),
+}]);
 
 test('Public entry isolates deployment HTML and keeps the requested workspace behind sign-in', { timeout: 60000 }, async () => {
-  const server = await createIsolatedFixtureServer({
-    root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent',
-    server: { host: '127.0.0.1', port: 0 },
-    plugins: [{
-      name: 'public-landing-fixture',
-      transformIndexHtml: html => html.replace('<head>', `<head>
-        <meta name="application-name" content="Fixture &amp; Co">
-        <link rel="icon" href="/fixture-icon.svg">
-        <meta name="mtc-landing-html" content="&lt;p&gt;Custom introduction&lt;/p&gt;&lt;script&gt;parent.document.title=123&lt;/script&gt;">`),
-    }],
-  });
-  await server.listen();
-  const address = server.httpServer!.address();
-  assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 360, height: 800 }, locale: 'en-US', colorScheme: 'light' });
+    // Only this page receives the custom deployment metadata.
+    await page.route(url => url.origin === origin && ['/requests', '/portal'].includes(url.pathname), async route => {
+      const response = await route.fetch();
+      const body = (await response.text()).replace('<head>', `<head>
+        <meta name="application-name" content="Fixture &amp; Co">
+        <link rel="icon" href="/fixture-icon.svg">
+        <meta name="mtc-landing-html" content="&lt;p&gt;Custom introduction&lt;/p&gt;&lt;script&gt;parent.document.title=123&lt;/script&gt;">`);
+      await route.fulfill({ response, body });
+    });
     const workspace = page.locator('.app-sidebar, .app-main-content, .app-mobile-menu, [role="tabpanel"]');
     await page.route('**/operator/auth/session', route => route.fulfill({ status: 401, json: {} }));
     await page.goto(`${origin}/requests`);
@@ -73,14 +74,11 @@ test('Public entry isolates deployment HTML and keeps the requested workspace be
     await page.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
     await label.waitFor({ state: 'visible' });
     assert.deepEqual(errors, []);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('a late image submission cannot clear the video draft', { timeout: 60000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer!.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -92,7 +90,7 @@ test('a late image submission cannot clear the video draft', { timeout: 60000 },
     const pending = new Promise<void>(resolve => { release = resolve; });
     const endpoint = '**/v1/images/generations';
     await page.route(endpoint, async route => { await pending; await route.fulfill({ json: { id: 'fixture-job' } }); });
-    await page.goto(`http://127.0.0.1:${address.port}/portal?view=generate`);
+    await page.goto(`${origin}/portal?view=generate`);
     await page.locator('.self-sign-in input').fill('fixture-client-token');
     await page.locator('.self-sign-in button[type="submit"]').click();
     const panel = page.locator('.generation-create');
@@ -126,13 +124,11 @@ test('a late image submission cannot clear the video draft', { timeout: 60000 },
     assert.equal(await prompt.inputValue(), 'new video draft');
     assert.equal(await style.inputValue(), 'new style');
     assert.equal(await panel.locator('.notice.success').count(), 0);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('Portal shares Fluent controls, surfaces and metric styling across themes', { timeout: 60000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen(); const address = server.httpServer!.address(); assert.ok(address && typeof address !== 'string');
-  const base = `http://127.0.0.1:${address.port}/e2e/fixtures/portal-shared-design.html`;
+  const base = `${await getOrigin()}/e2e/fixtures/portal-shared-design.html`;
   const browser = await chromium.launch({ headless: true });
   const shots = fileURLToPath(new URL('../e2e-artifacts/ui-system/portal', import.meta.url)); await mkdir(shots, { recursive: true });
   const key = { key_id: 'fixture-key', alias: 'Shared design account', currency: 'USD', credential_generation: 1, created_at: 1, available_balance: '9223372036691.748787', policy: { enforcement_mode: 'prepaid', requests_per_minute: 60, tokens_per_minute: 6000, max_concurrency: 4, daily_budget: null, weekly_budget: null, lifetime_budget: null } };
@@ -180,5 +176,5 @@ test('Portal shares Fluent controls, surfaces and metric styling across themes',
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.querySelector('[data-testid="route"]')?.textContent === 'requests');
     await page.close();
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

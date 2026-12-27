@@ -47,6 +47,9 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
+#[path = "qualified_source_tests.rs"]
+mod qualified_source_tests;
+
 async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
     let db = &fixture.state.db;
     let prefix = 2 * CLAIM_PAGE_MIN;
@@ -1911,7 +1914,6 @@ async fn archive_pool_exhaustion_contract(url: String) {
         .options()
         .clone()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(1))
         .connect_lazy_with(worker.db.pool.connect_options().as_ref().clone())
         .into();
     let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
@@ -1962,12 +1964,20 @@ async fn archive_pool_exhaustion_contract(url: String) {
         "handoff needs an idle auxiliary slot"
     );
     let start = unix_millis();
-    let error = tokio::time::timeout(Duration::from_secs(5), async {
-        let (_, result) = tokio::join!(gate.wait(), attempt);
+    let mut handoff = std::pin::pin!(async {
+        let (_, result) = tokio::join!(biased; gate.wait(), attempt);
         result.unwrap_err()
-    })
-    .await
-    .expect("claim handoff must not queue on the exhausted worker pool");
+    });
+    // The worker's acquire timeout also budgets the auxiliary write. Advance
+    // only the blocked locator checkout, then run the handoff in real time.
+    assert!(futures_util::poll!(&mut handoff).is_pending());
+    assert_eq!(worker.db.pool.diagnostics().snapshot().0, 1);
+    tokio::time::pause();
+    tokio::time::advance(worker.db.pool.options().get_acquire_timeout()).await;
+    tokio::time::resume();
+    let error = tokio::time::timeout(Duration::from_secs(5), handoff)
+        .await
+        .expect("claim handoff must not queue on the exhausted worker pool");
     assert!(
         matches!(&error, AppError::Capacity { code: "database_pool_exhausted", facts }
         if facts.kind == Some("pool_timeout"))

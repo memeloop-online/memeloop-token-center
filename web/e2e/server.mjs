@@ -413,6 +413,9 @@ upstream.listen(Number(process.env.MTC_E2E_MOCK_PORT ?? 0), '127.0.0.1', async (
         MTC_LISTEN: `${listenHost}:${listenPort}`,
         MTC_DATABASE_URL: `sqlite://${join(testDirectory, 'browser.db')}?mode=rwc`,
         MTC_DATABASE_MAX_CONNECTIONS: '2',
+        // The all-role fixture shares SQLite's single writer with settlement.
+        // Drain conversation archives serially without disabling the worker.
+        MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1',
         MTC_KEY_PEPPER: 'browser-e2e-pepper-is-not-a-real-secret-value',
         MTC_SERVICE_TOKEN: process.env.MTC_E2E_SERVICE_TOKEN ?? 'browser-e2e-bootstrap-not-a-real-token',
         MTC_ARCHIVE_BACKEND: 'filesystem',

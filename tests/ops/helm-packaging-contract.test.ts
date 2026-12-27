@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -10,9 +10,15 @@ import { occurrences, read, repository, run } from './contract-helpers.ts';
 const chart = join(repository, 'charts/memeloop-token-center');
 const helm = process.env.HELM_BIN ?? 'helm';
 const kubeconform = process.env.KUBECONFORM_BIN;
-const schemaCache = kubeconform ? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+// kubeconform's disk keys omit the registry and strictness. Keep this pin in
+// the file hashed by packaging and never share its directory with other suites.
+const schemaRegistry = 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936';
+const persistentCache = process.env.GITHUB_JOB === 'packaging' && process.env.RUNNER_TEMP
+  ? join(process.env.RUNNER_TEMP, 'helm-kubeconform-schemas') : undefined;
+const schemaCache = kubeconform ? persistentCache ?? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+if (kubeconform && persistentCache) mkdirSync(persistentCache, { recursive: true });
 after(() => {
-  if (schemaCache) rmSync(schemaCache, { recursive: true, force: true });
+  if (schemaCache && !persistentCache) rmSync(schemaCache, { recursive: true, force: true });
 });
 
 function onlySchemaDownloads(stdout: string): boolean {
@@ -40,7 +46,8 @@ test('only isolated kubeconform schema download failures allow another pass', ()
 
 function validateManifest(input: string) {
   assert.ok(kubeconform && schemaCache);
-  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-cache', schemaCache, '-output', 'json'];
+  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-schema-location', schemaRegistry,
+    '-cache', schemaCache, '-output', 'json'];
   for (let attempt = 0; ; attempt++) {
     const result = spawnSync(kubeconform, args, { cwd: repository, input, encoding: 'utf8', timeout: 90_000 });
     if (result.error) throw result.error;
@@ -197,6 +204,8 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ]), /runtimeInventory cannot be combined/);
     const output: Record<string, string> = {
       default: render('default'),
+      terminalNamespace: render('terminal-namespace', ['--show-only', 'templates/deployment.yaml', '--set-string', `config.terminalNamespace=${'a'.repeat(64)}`]),
+      terminalHistory: render('terminal-history', ['--show-only', 'templates/deployment.yaml', '--set-string', 'config.terminalNamespace=current', '--set-string', 'config.terminalHistoryNamespaces={first,second}']),
       terminalStatsDisabled: render('default', ['--set', 'config.terminalProjectionEnabled=false']),
       terminalProjectionEnabled: render('default', ['--set', 'config.terminalProjectionEnabled=true']),
       terminalStatsAll: render('terminal-projection-all', ['--set', 'config.terminalProjectionEnabled=true', '--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.all.enabled=true', '--set', 'roles.gateway.enabled=false', '--set', 'roles.control.enabled=false', '--set', 'roles.worker.enabled=false']),
@@ -363,6 +372,10 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     assert.match(gatewayDeployment, /requests:\s+cpu: [^\n]+\s+ephemeral-storage: 2Gi\s+memory: 512Mi/);
     has('fractionalMemory', 'memory: 0.75Gi');
     assert.ok(!output.default!.includes('MTC_RESPONSES_REQUEST_SPOOL_BYTES'));
+    lacks('default', 'name: MTC_TERMINAL_NAMESPACE');
+    count('terminalNamespace', /name: MTC_TERMINAL_NAMESPACE\n\s+value: "a{64}"/, 3);
+    lacks('terminalNamespace', 'name: MTC_TERMINAL_HISTORY_NAMESPACES');
+    count('terminalHistory', /name: MTC_TERMINAL_HISTORY_NAMESPACES\n\s+value: "first,second"/, 3);
     count('default', /name: MTC_RESPONSES_REQUEST_SPOOL_PATH\n\s+value: \/var\/lib\/memeloop-token-center\/request-spool/, 2);
     assert.ok(!output.default!.includes('responses-request-spool'));
     const deployments = parseAllDocuments(output.default!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment');
@@ -481,6 +494,12 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['serviceAccount.automount=true'], ['plugins.mountpath=/plugins'], ['hostAliases[0].ip=10.28.0.22'], ['config.databaseMaxConnection=8'], ['config.gatewayBodyReadConcurrency=8193'], ['config.responsesBodyMaxBytes=4294967296'], ['config.responsesBodyMaxBytes=-1'], ['config.audioBodyMaxBytes=-1'], ['config.responsesBodyReadConcurrency=9'],
       ['config.runtimeProfiling.enabled=not-a-boolean'], ['config.runtimeProfiling.unknown=true'],
       ['config.terminalProjectionEnabled=not-a-boolean'], ['config.terminalProjectionEnabled=1'],
+      ['config.terminalNamespace='], ['config.terminalNamespace=.'], ['config.terminalNamespace=..'],
+      ['config.terminalNamespace=../escape'], [`config.terminalNamespace=${'a'.repeat(129)}`],
+      ['config.terminalHistoryNamespaces[0]=old'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces[0]=current'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces[0]=../old'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces={old,old}'],
       ['config.archiveSpoolCompression.enabled=not-a-boolean'], ['config.archiveSpoolCompression.unknown=true'],
       ['config.archiveObjectCompression.enabled=not-a-boolean'], ['config.archiveObjectCompression.unknown=true'],
       ['config.proxyMemoryBudgetBytes=268435455'], ['config.proxyMemoryBudgetBytes=2147483649'],

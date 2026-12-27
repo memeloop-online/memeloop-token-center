@@ -8,7 +8,11 @@ inputs:
 outputs:
   index-key:
     description: Missing ARC index for the trusted writer after an exact restore or locked fetch
-    value: ${{ steps.arc.outputs.writer == 'true' && steps.index.outputs.cache-hit != 'true' && (steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') && steps.index.outputs.cache-primary-key || '' }}
+    value: >-
+      ${{ steps.arc.outputs.writer == 'true' &&
+          !startsWith(steps.index.outputs.cache-matched-key, steps.index.outputs.cache-primary-key) &&
+          (steps.registry.outputs.cache-hit == 'true' || steps.fetch.outcome == 'success') &&
+          format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}
   registry-key:
     description: ARC registry key only after a successful locked fetch
     value: ${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}
@@ -52,6 +56,8 @@ runs:
     - id: registry
       if: runner.environment == 'self-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
       with:
         path: |
           ~/.cargo/registry/index
@@ -68,7 +74,11 @@ runs:
       with:
         path: ~/.cargo/registry/index
         key: sparse-${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}
-        restore-keys: sparse-${{ steps.arc.outputs.registry }}
+        # Prefer the same lock's completed writes over newer cross-lock seeds.
+        # Run-specific saves avoid abandoned reservations on the legacy key.
+        restore-keys: |-
+          sparse-${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}-
+          sparse-${{ steps.arc.outputs.registry }}
         lookup-only: ${{ steps.registry.outputs.cache-matched-key != '' }}
     # The caller saves caches with separate step deadlines, never in ARC post.
     - id: fetch
@@ -79,6 +89,8 @@ runs:
     - id: target
       if: runner.environment == 'self-hosted'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
       with:
         path: ${{ steps.arc.outputs.paths }}
         key: ${{ steps.arc.outputs.target }}
