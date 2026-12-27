@@ -499,6 +499,24 @@ export async function requestJson<T>(path: string, options: JsonRequest = {}): P
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+// Back off only repeated seed reads. Never replay a chat request while its
+// reservation is still being settled by the same SQLite-backed service.
+function waitForSeed(check: () => Promise<void>, message: string) {
+  return eventually(check, 30_000, message, 1_000);
+}
+
+function waitForCatalog(id: string, message: string) {
+  // Creating the upstream already schedules catalog and price synchronization.
+  return waitForSeed(async () => {
+    const catalog = await requestJson<{ status: string; models: Array<{ id: string }> }>(
+      `/internal/v1/upstreams/${id}/models?tenant_external_id=${encodeURIComponent(tenant)}&limit=1`,
+      { credential: bootstrapToken },
+    );
+    assert.equal(catalog.status, 'ready');
+    assert.ok(catalog.models.length > 0);
+  }, message);
+}
+
 async function seedThroughHttp(): Promise<SeedState> {
   // Keep the browser contract representative of both supported scopes: the
   // tenant-scoped service below sees only `tenant`, while the global service
@@ -517,14 +535,7 @@ async function seedThroughHttp(): Promise<SeedState> {
       credential: { type: 'api_key', value: 'browser-mock-upstream-not-a-secret' },
     },
   });
-  await eventually(async () => {
-    const catalog = await requestJson<{ status: string; models: Array<{ id: string }> }>(
-      `/internal/v1/upstreams/${upstream.id}/models/sync?tenant_external_id=${encodeURIComponent(tenant)}`,
-      { method: 'POST', credential: bootstrapToken },
-    );
-    assert.equal(catalog.status, 'ready');
-    assert.ok(catalog.models.length > 0);
-  }, 30_000, 'mock upstream model catalog did not become ready');
+  await waitForCatalog(upstream.id, 'mock upstream model catalog did not become ready');
   const otherUpstream = await requestJson<{ id: string }>('/internal/v1/upstreams', {
     method: 'POST', credential: bootstrapToken,
     body: {
@@ -535,14 +546,7 @@ async function seedThroughHttp(): Promise<SeedState> {
       credential: { type: 'api_key', value: 'browser-secondary-upstream-not-a-secret' },
     },
   });
-  await eventually(async () => {
-    const catalog = await requestJson<{ status: string; models: Array<{ id: string }> }>(
-      `/internal/v1/upstreams/${otherUpstream.id}/models/sync?tenant_external_id=${encodeURIComponent(tenant)}`,
-      { method: 'POST', credential: bootstrapToken },
-    );
-    assert.equal(catalog.status, 'ready');
-    assert.ok(catalog.models.length > 0);
-  }, 30_000, 'secondary mock upstream model catalog did not become ready');
+  await waitForCatalog(otherUpstream.id, 'secondary mock upstream model catalog did not become ready');
   const route = await requestJson<{ id: string }>('/internal/v1/model-routes', {
     method: 'POST', credential: bootstrapToken,
     body: {
@@ -691,12 +695,12 @@ async function seedThroughHttp(): Promise<SeedState> {
         max_tokens: 32,
       },
     });
-    await eventually(async () => {
+    await waitForSeed(async () => {
       const limits = await requestJson<{ concurrency: { active: number } }>(
         '/self/v1/key/limits', { credential: client.key },
       );
       assert.equal(limits.concurrency.active, 0, 'seed concurrency reservation is still pending');
-    }, 30_000, 'seed request did not release its concurrency reservation');
+    }, 'seed request did not release its concurrency reservation');
   }
   const failed = await fetch(new URL('/v1/chat/completions', baseURL), {
     method: 'POST',
@@ -710,7 +714,7 @@ async function seedThroughHttp(): Promise<SeedState> {
   });
   assert.equal(failed.status, 429);
 
-  await eventually(async () => {
+  await waitForSeed(async () => {
     const stats = await requestJson<{
       summary: { total_requests: number; successful_requests: number; failed_requests: number };
     }>('/self/v1/stats', { credential: client.key });
@@ -733,7 +737,7 @@ async function seedThroughHttp(): Promise<SeedState> {
       assert.deepEqual(counts, [51, 50, 1], `unexpected terminal request records: ${JSON.stringify(failures)}`);
     }
     assert.deepEqual(counts, [51, 50, 1]);
-  }, 30_000, 'fixture statistics did not settle');
+  }, 'fixture statistics did not settle');
 
   return {
     clientCredential: client.key,
@@ -757,8 +761,10 @@ export async function eventually(
   assertion: () => void | Promise<void>,
   timeout = 10_000,
   message = 'condition did not become true',
+  maxInterval = 100,
 ): Promise<void> {
   const deadline = Date.now() + timeout;
+  let interval = 100;
   let lastError: unknown;
   do {
     try {
@@ -766,7 +772,8 @@ export async function eventually(
       return;
     } catch (reason) {
       lastError = reason;
-      await delay(100);
+      await delay(Math.min(interval, Math.max(0, deadline - Date.now())));
+      interval = Math.min(interval * 2, maxInterval);
     }
   } while (Date.now() < deadline);
   const detail = lastError instanceof Error ? lastError.message : String(lastError);
