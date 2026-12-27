@@ -46,12 +46,14 @@ let stopping = false;
 let stopPromise;
 let comfySequence = 0;
 let seedanceCreateCount = 0;
-let generationBlocker;
-function releaseGenerationBlocker() {
-  if (!generationBlocker) return false;
-  generationBlocker.writeHead(400, { 'content-type': 'application/json' });
-  generationBlocker.end(JSON.stringify({ error: { message: 'deterministic worker blocker released' } }));
-  generationBlocker = undefined;
+const generationBlockers = new Map();
+function releaseGenerationBlocker(id) {
+  const blocker = generationBlockers.get(id);
+  // A release may precede dispatch if the client lost the creation response.
+  generationBlockers.set(id, null);
+  if (!blocker) return false;
+  blocker.writeHead(400, { 'content-type': 'application/json' });
+  blocker.end(JSON.stringify({ error: { message: 'deterministic worker blocker released' } }));
   return true;
 }
 const pendingSessionResponses = new Set();
@@ -153,12 +155,12 @@ const upstream = createServer((request, response) => {
     }
     if (request.method === 'GET' && requestUrl.pathname === '/__e2e/blocker-active') {
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      response.end(JSON.stringify({ active: Boolean(generationBlocker) }));
+      response.end(JSON.stringify({ active: Boolean(generationBlockers.get(requestUrl.searchParams.get('id'))) }));
       return;
     }
     if (request.method === 'POST' && requestUrl.pathname === '/__e2e/blocker-release') {
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ released: releaseGenerationBlocker() }));
+      response.end(JSON.stringify({ released: releaseGenerationBlocker(requestUrl.searchParams.get('id')) }));
       return;
     }
     if (request.method === 'GET' && requestUrl.pathname === '/__e2e/generation-counts') {
@@ -269,13 +271,11 @@ const upstream = createServer((request, response) => {
         response.end(JSON.stringify({ error: { message: 'invalid browser ComfyUI workflow' } }));
         return;
       }
-      if (prompt === 'browser-worker-blocker') {
+      if (prompt.startsWith('browser-worker-blocker-')) {
         // Hold the single worker until the portal DELETE settles, not for a guessed UI latency.
-        if (generationBlocker) return response.writeHead(409).end();
-        generationBlocker = response;
-        response.once('close', () => {
-          if (generationBlocker === response) generationBlocker = undefined;
-        });
+        if (stopping || generationBlockers.has(prompt)) return response.writeHead(400).end();
+        generationBlockers.set(prompt, response);
+        response.once('close', () => generationBlockers.set(prompt, null));
         return;
       }
       comfySequence += 1;
@@ -355,7 +355,7 @@ const upstream = createServer((request, response) => {
 });
 
 function closeUpstream() {
-  releaseGenerationBlocker();
+  for (const id of generationBlockers.keys()) releaseGenerationBlocker(id);
   return new Promise((resolveClose) => upstream.close(() => resolveClose()));
 }
 

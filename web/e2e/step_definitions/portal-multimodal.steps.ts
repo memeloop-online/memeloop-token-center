@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { waitForIndividualAuthorization } from './form-authorization.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
@@ -763,19 +764,20 @@ Then('用户通过真实下载控件取得代理图片和视频', async function
 When('用户通过门户创建并取消排队中的图片任务', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const observation = requireMultimodalObservation(this);
-  const blocker = await requestJson<{ job_id: string }>('/v1/images/generations', {
-    method: 'POST', credential: observation.blockerCredential,
-    body: {
-      model: observation.imageModel,
-      input: { parameters: { prompt: 'browser-worker-blocker', width: 512, height: 512 } },
-    },
-  });
+  const blockerId = `browser-worker-blocker-${randomUUID()}`;
   const rows = generationTableFor(page).locator('tbody tr').filter({ hasText: observation.imageModel });
   let released = false;
   try {
+    const blocker = await requestJson<{ job_id: string }>('/v1/images/generations', {
+      method: 'POST', credential: observation.blockerCredential,
+      body: {
+        model: observation.imageModel,
+        input: { parameters: { prompt: blockerId, width: 512, height: 512 } },
+      },
+    });
     await eventually(async () => {
       assert.ok(blocker.job_id);
-      const response = await fetch(`${runtime.mockOrigin}/__e2e/blocker-active`, { signal: AbortSignal.timeout(1_000) });
+      const response = await fetch(`${runtime.mockOrigin}/__e2e/blocker-active?id=${blockerId}`, { signal: AbortSignal.timeout(1_000) });
       assert.equal(response.status, 200);
       assert.equal((await response.json() as { active: boolean }).active, true);
     }, 10_000, 'the deterministic fixture did not occupy the single generation worker');
@@ -795,7 +797,7 @@ When('用户通过门户创建并取消排队中的图片任务', async function
     assert.equal(cancelled.status, 'cancelled');
   } finally {
     // Preserve the original step error if cleanup also fails.
-    released = await fetch(`${runtime.mockOrigin}/__e2e/blocker-release`, { method: 'POST', signal: AbortSignal.timeout(1_000) })
+    released = await fetch(`${runtime.mockOrigin}/__e2e/blocker-release?id=${blockerId}`, { method: 'POST', signal: AbortSignal.timeout(1_000) })
       .then(async response => response.ok && (await response.json() as { released: boolean }).released)
       .catch(() => false);
   }
