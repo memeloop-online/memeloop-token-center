@@ -971,21 +971,7 @@ jobs:
             if [ "$backend" = sqlite ]; then
               database="$RUNNER_TEMP/migration-smoke.sqlite"
               export MTC_DATABASE_URL="sqlite://$database?mode=rwc"
-              # Node is already pinned for this job. The gateway still runs every
-              # migration; this helper only edits fixtures and reads ledger rows.
-              sql() {
-                node -e '
-                  const { DatabaseSync } = require("node:sqlite");
-                  const [, path, sql] = process.argv;
-                  const db = new DatabaseSync(path);
-                  if (/^\s*SELECT\b/i.test(sql)) {
-                    for (const row of db.prepare(sql).iterate()) console.log(Object.values(row).join("|"));
-                  } else {
-                    db.exec(sql);
-                  }
-                  db.close();
-                ' "$database" "$1"
-              }
+              sql() { node scripts/ci/migration-sqlite.ts "$database" "$1"; }
             else
               export MTC_DATABASE_URL="postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test"
               sql() { psql -X -v ON_ERROR_STOP=1 -qAt "$MTC_DATABASE_URL" -c "$1"; }
