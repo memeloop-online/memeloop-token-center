@@ -71,7 +71,8 @@ function navigation(surface: AppSurface, locale: Locale, pluginNavigation: Plugi
     { id: 'system', label: label(locale, 'system'), items: [item('service-credentials'), item('plugins'), item('system-settings', 'settings')] },
   ];
   for (const pluginSection of pluginNavigation) {
-    const pluginItems = pluginSection.items.map((entry) => ({ route: entry.route as AppRouteKey, label: entry.label, icon: entry.icon as IconName }));
+    const pluginItems: NavigationItem[] = pluginSection.items.map((entry) => ({ route: entry.route, label: entry.label, icon: entry.icon as IconName }));
+    if (pluginSection.includesGenerations) pluginItems.push(item('generations'));
     const existing = sections.find((section) => section.id === pluginSection.id);
     if (existing) existing.items.push(...pluginItems);
     else sections.push({ id: pluginSection.id, label: pluginSection.label, items: pluginItems });
@@ -136,7 +137,8 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   const mobileCloseRef = useRef<HTMLButtonElement>(null);
   const restoreMobileFocus = useRef(true);
   const previousRoute = useRef(route);
-  const navigationRoute = surface === 'operator' && route === 'generations' ? 'requests' : route;
+  const navigationRoute = surface === 'operator' && route === 'generations'
+    && !navigationItems.some(item => item.route === route) ? 'requests' : route;
   const activeLabel = navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
   const routeErrorCopy: RouteErrorCopy = {
     eyebrow: label(locale, 'errorEyebrow'),

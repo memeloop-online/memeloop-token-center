@@ -108,7 +108,7 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
   const browser = await chromium.launch({ executablePath, headless: true });
   const url = (view = pluginRoute) => `http://127.0.0.1:${address.port}/operator?view=${view}`;
   try {
-    for (const scenario of ['tenant-gate', 'directory-gate', 'refresh-scope', 'logout-late', 'two-tabs', 'epoch-mismatch', 'directory-denied', 'directory-empty']) {
+    for (const scenario of ['generation-entry', 'tenant-gate', 'directory-gate', 'refresh-scope', 'logout-late', 'two-tabs', 'epoch-mismatch', 'directory-denied', 'directory-empty']) {
       await context.test(scenario, async () => {
         const session = await browser.newContext({ locale: 'en-US' });
         await session.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
@@ -121,6 +121,44 @@ test('session directory handoff reaches actual shell, module and tenant-scoped b
         if (scenario === 'directory-empty') state.emptyDirectory = true;
         const page = await session.newPage();
         try {
+          if (scenario === 'generation-entry') {
+            const [plugin] = manifest(1);
+            const [workspace] = plugin.contributions.operator_ui;
+            const { icon, renderer, module_entry, module_sha256, component_id } = workspace;
+            const installed = [{ ...plugin, contributions: { ...plugin.contributions, operator_ui: [
+              { ...workspace, category: { id: 'studio', label: 'Studio' } },
+              { icon, renderer, module_entry, module_sha256, component_id, label: 'Job actions', id: 'jobs',
+                slot: 'operator.page.before', target_route: 'generations', component_props: { navigationCategory: 'studio' } },
+            ] } }];
+            await page.route('**/internal/v1/plugins', request => request.fulfill({
+              headers: { 'x-mtc-operator-session-epoch': epoch(1) }, json: installed,
+            }));
+            await page.goto(url('generations'));
+            const jobs = page.getByRole('link', { name: 'Generation jobs', exact: true });
+            const tab = page.getByRole('tab', { name: 'Generation jobs', exact: true });
+            await page.getByTestId('directory-workspace').waitFor();
+            await page.locator('.operator-generations').waitFor();
+            assert.equal(await jobs.getAttribute('aria-current'), 'page');
+            assert.equal(await page.locator('.app-nav-section').filter({ has: jobs }).locator('h2').textContent(), 'Studio');
+            assert.equal(await tab.count(), 0);
+            await observed(() => state.calls.some(call => call.path === '/internal/v1/generations' && call.tenant === 'alpha-1'));
+            for (const label of ['Requests', 'Sessions']) {
+              await page.getByRole('link', { name: label, exact: true }).click();
+              await page.locator('.request-workspace-tabs').getByRole('tab', { name: label, selected: true }).waitFor();
+              assert.equal(await tab.count(), 0);
+            }
+            await jobs.click();
+            await page.locator('.operator-generations').waitFor();
+            await page.unroute('**/internal/v1/plugins');
+            state.emptyDirectory = true;
+            await page.reload();
+            await tab.waitFor();
+            await page.locator('.operator-generations').waitFor();
+            assert.equal(await tab.getAttribute('aria-selected'), 'true');
+            assert.equal(await jobs.count(), 0);
+            assert.equal(await page.getByRole('link', { name: 'Requests', exact: true }).getAttribute('aria-current'), 'page');
+            return;
+          }
           await page.goto(url());
           // HTTP request counters are observed outside React; no production state is written.
           if (scenario === 'tenant-gate') {
