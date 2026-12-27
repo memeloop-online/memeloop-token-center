@@ -4,7 +4,7 @@ import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { fixtureAssets } from './support/fixture-assets.js';
 import { openBrowserFixture } from './support/fixture-navigation.js';
 import { revealWindowedTableRow } from './support/windowed-table.js';
@@ -15,6 +15,8 @@ const routes = [
   { name: 'upstream-availability', ready: '.provider-availability', surface: '.provider-availability', action: '.provider-attempt-link' },
   { name: 'operator-form-sections', ready: '.mtc-form-section', surface: '.mtc-form-section', action: '.rjsf > button[type="submit"]' },
 ] as const;
+
+const getOrigin = fixtureOrigin(routes.map(route => route.name), [fixtureAssets()]);
 
 type SurfaceLayout = { client: number; scroll: number; left: number; right: number };
 type LayoutStability = { observer: ResizeObserver; generation: number; checkedGeneration: number; stableFrames: number };
@@ -82,9 +84,7 @@ test('shared surfaces contain long content and retain keyboard actions across lo
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium required for UI system contracts');
     context.skip('Chromium required'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, plugins: [fixtureAssets()], logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   const artifacts = fileURLToPath(new URL('../e2e-artifacts/ui-system/', import.meta.url));
   await mkdir(artifacts, { recursive: true });
@@ -92,7 +92,7 @@ test('shared surfaces contain long content and retain keyboard actions across lo
     for (const route of routes) for (const locale of ['en', 'zh-CN']) {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
       page.setDefaultTimeout(5_000);
-      if (route.name === 'request-diagnostics') await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: `http://127.0.0.1:${address.port}` });
+      if (route.name === 'request-diagnostics') await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
       const errors: string[] = [];
       page.on('pageerror', error => errors.push(error.message));
       // Fixed wall time keeps credential expiry meaningful; timers/RAF run normally.
@@ -106,7 +106,7 @@ test('shared surfaces contain long content and retain keyboard actions across lo
         }
         await request.continue();
       });
-      await openBrowserFixture(page, `http://127.0.0.1:${address.port}/e2e/fixtures/${route.name}.html?long-tokens=1`,
+      await openBrowserFixture(page, `${origin}/e2e/fixtures/${route.name}.html?long-tokens=1`,
         page.locator(route.ready).first());
       if (route.name === 'operator-overview') {
         await page.getByRole('button', { name: 'Switch tenant', exact: true }).click();
@@ -276,5 +276,5 @@ test('shared surfaces contain long content and retain keyboard actions across lo
       assert.deepEqual(errors, [], `${route.name} ${locale}: runtime errors`);
       await page.close();
     }
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
