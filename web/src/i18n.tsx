@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { readPreference, writePreference } from './preferences';
 
 export type Locale = 'zh-CN' | 'en';
 type Variables = Record<string, string | number>;
@@ -2019,8 +2020,8 @@ interface I18nValue {
 const I18nContext = createContext<I18nValue | undefined>(undefined);
 
 function readPreferences() {
-  const language = localStorage.getItem('mtc-locale');
-  const color = localStorage.getItem('mtc-theme');
+  const language = readPreference('mtc-locale');
+  const color = readPreference('mtc-theme');
   const localePreference: Locale | 'auto' = language === 'zh-CN' || language === 'en' ? language : 'auto';
   const themePreference: Theme | 'auto' = color === 'dark' || color === 'light' ? color : 'auto';
   const preferred = navigator.languages?.find(value => /^(zh|en)(-|$)/i.test(value)) ?? navigator.language;
@@ -2050,9 +2051,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
-  function save(key: string, value: string) {
-    if (value === 'auto') localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
+  function save(key: 'mtc-locale' | 'mtc-theme', value: string) {
+    writePreference(key, value === 'auto' ? null : value);
     update(readPreferences());
   }
   const value = useMemo<I18nValue>(() => ({
