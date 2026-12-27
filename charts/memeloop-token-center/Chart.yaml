@@ -6,4 +6,4 @@ version: 1.0.0
 appVersion: "1.0.0"
 annotations:
   artifacthub.io/license: Apache-2.0
-  memeloop.io/schema-generation: "177"
+  memeloop.io/schema-generation: "178"

@@ -233,6 +233,10 @@ pub(in crate::api) fn control_router(state: AppState) -> Router<AppState> {
             get(upstream_account_availability),
         )
         .route(
+            "/internal/v1/upstreams/quota/history",
+            post(upstream_quota_history),
+        )
+        .route(
             "/internal/v1/upstreams/quota/windows",
             post(upstream_quota_windows),
         )

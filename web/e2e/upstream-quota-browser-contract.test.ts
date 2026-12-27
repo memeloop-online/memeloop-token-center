@@ -7,7 +7,7 @@ import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { createServer } from 'vite';
 
-declare global { interface Window { quotaReads: number; quotaWrites: number; quotaPrepares: number; quotaConfirms: number; quotaStatuses: number; quotaReconciles: number; quotaCurrents: number; releaseQuotaRead?: () => void } }
+declare global { interface Window { quotaObservedAt?: number; quotaReads: number; quotaWrites: number; quotaPrepares: number; quotaConfirms: number; quotaStatuses: number; quotaReconciles: number; quotaCurrents: number; releaseQuotaRead?: () => void } }
 
 test('upstream themes and mock-only quota demand, consent and reconciliation contract', { timeout: 90_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
@@ -86,6 +86,33 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
     }
     // Exercise the real UpstreamQuota, with fetch replaced by the strict local fixture.
     const quotaUrl = `${base}/e2e/fixtures/upstream-quota.html?mode=unknown`;
+    await page.goto(quotaUrl);
+    const history = page.getByRole('button', { name: 'Quota cycle history', exact: true });
+    await history.waitFor();
+    assert.equal(await page.evaluate(() => window.quotaReads), 0);
+    await history.click();
+    const cycles = page.locator('.upstream-quota-window');
+    await cycles.first().getByText('Used: 0%', { exact: true }).waitFor();
+    assert.equal(await cycles.count(), 3);
+    await page.getByText(/by model and currency include only records processed so far\. Reporting delays/).waitFor();
+    await cycles.nth(1).getByText('No costs reported yet. This does not mean zero cost.').waitFor();
+    const observed = await page.evaluate(() => {
+      if (window.quotaObservedAt === undefined) throw new Error('Missing quota history fixture observation');
+      return new Date(window.quotaObservedAt).toLocaleString('en');
+    });
+    await cycles.first().getByText(`Last observation before reset: ${observed}`, { exact: true }).waitFor();
+    assert.match(await cycles.first().innerText(), /Weekly quota remaining at the same observation: .*25%/);
+    assert.match(await cycles.last().innerText(), /Weekly quota remaining at the same observation: Unknown/);
+    assert.match(await cycles.last().innerText(), /Used: Unknown/);
+    assert.equal(await page.getByText('alpha · 0 USD · Requests: 0', { exact: true }).count(), 2);
+    assert.equal(await page.getByText('alpha · 0.000001 EUR · Requests: 2', { exact: true }).count(), 2);
+    assert.equal(await page.getByText('beta · 0.25 EUR · Requests: 3', { exact: true }).count(), 2);
+    assert.equal(await page.getByText(/Requests: 4/).count(), 0);
+    await page.getByRole('button', { name: 'Previous 7 days' }).click();
+    await page.getByText('No completed cycles recorded for this range.').waitFor();
+    assert.equal(await cycles.count(), 0);
+    await history.click();
+    assert.equal(await page.evaluate(() => window.quotaReads), 2);
     await page.goto(quotaUrl);
     const view = page.getByRole('button', { name: 'View quota', exact: true });
     await view.waitFor();

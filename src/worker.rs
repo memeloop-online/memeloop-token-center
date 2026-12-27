@@ -1734,7 +1734,11 @@ async fn run_conversation_archive_with_limits(
                                 state
                                     .metrics
                                     .observe_background_write(BackgroundWriteKind::Conversation, false);
-                                tracing::error!(%error, request_id = %task.request_id, "conversation archive remains pending");
+                                tracing::error!(
+                                    error_category = error.diagnostic_category(),
+                                    request_id = %task.request_id,
+                                    "conversation archive remains pending"
+                                );
                             }
                         }
                         result
@@ -1861,6 +1865,7 @@ pub async fn connect_reviewed_session_archive(
     .await?;
     db.refresh_http_settings().await?;
     let archive = crate::archive::ArchiveStore::from_config(config).await?;
+    let db = db.with_terminal_stats_write_enabled(config.terminal_stats_write_enabled);
     Ok((db.with_archive(archive.clone()), archive))
 }
 
@@ -1994,6 +1999,7 @@ async fn archive_session_body_with_result(
             .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
             .await?;
         if !bound {
+            tracing::warn!(%request_id, side, stage = "raw_binding_defer", "conversation archive binding deferred");
             db.defer_session_body_archive(lease_owner, request_id)
                 .await?;
         }
@@ -2071,7 +2077,7 @@ async fn archive_session_body_with_result(
         return Err(AppError::storage("exact_session_body_source_changed"));
     }
     if locators.pending || request_capture_pending {
-        tracing::debug!(%request_id, %lease_owner, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
+        tracing::info!(%request_id, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
         db.update_claimed_conversation_identity(lease_owner, request_id)
             .await?;
         db.defer_pending_session_body_archive(lease_owner, request_id)
@@ -2103,6 +2109,18 @@ async fn archive_session_body_with_result(
             exact.map(|exact| [exact.request.clone(), exact.response.clone()]),
         )
         .await;
+    #[cfg(test)]
+    let prepared = prepared.and_then(|value| {
+        crate::db::Database::semantic_coverage_test_boundary("source_prepare_transport").map_err(
+            |_| {
+                AppError::from(object_store::Error::Generic {
+                    store: "test",
+                    source: Box::new(std::io::Error::other("transient body preparation")),
+                })
+            },
+        )?;
+        Ok(value)
+    });
     tracing::debug!(%request_id, %lease_owner, succeeded = prepared.is_ok(), stage = "source_stream_done", "conversation archive stage");
     let prepared = match prepared {
         Ok(Some(prepared)) => prepared,
@@ -2120,6 +2138,18 @@ async fn archive_session_body_with_result(
         }
         Err(error) => {
             if exact.is_some() {
+                return Err(error);
+            }
+            let transient = db.is_transient_archive_failure(&error);
+            tracing::warn!(
+                %request_id, stage = "source_prepare_failed", transient,
+                error_category = error.diagnostic_category(),
+                "conversation body preparation failed"
+            );
+            // The normal worker has an independent, owner-fenced handoff.
+            // Do not mistake a transport failure for proof of missing source,
+            // or consume its lease with the long missing-body backoff first.
+            if transient && !report_deferred_error {
                 return Err(error);
             }
             let retry = if let Some(identity) = locators.source_identity {

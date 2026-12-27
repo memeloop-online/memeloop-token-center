@@ -26,6 +26,7 @@ mod executor;
 #[derive(Debug)]
 pub struct AnyConnection {
     pub(crate) backend: Box<dyn AnyConnectionBackend>,
+    postgres_uncached: bool,
 }
 
 impl AnyConnection {
@@ -68,6 +69,21 @@ impl AnyConnection {
         <DB::Connection as Connection>::Options:
             for<'b> TryFrom<&'b AnyConnectOptions, Error = Error>,
     {
+        // sqlx-postgres 0.9.0 chooses a named Parse from `persistent`
+        // alone, but only tracks/closes it when the cache is enabled.
+        // Match PgConnectOptions' last-value-wins URL parsing once per
+        // connection. Invalid values still fail in the driver's parser.
+        let postgres_uncached = matches!(options.database_url.scheme(), "postgres" | "postgresql")
+            && options
+                .database_url
+                .query_pairs()
+                .fold(false, |disabled, (key, value)| {
+                    if key == "statement-cache-capacity" {
+                        value.parse::<usize>() == Ok(0)
+                    } else {
+                        disabled
+                    }
+                });
         let res = TryFrom::try_from(options);
 
         Box::pin(async move {
@@ -79,6 +95,7 @@ impl AnyConnection {
 
             Ok(AnyConnection {
                 backend: Box::new(options.connect().await?),
+                postgres_uncached,
             })
         })
     }

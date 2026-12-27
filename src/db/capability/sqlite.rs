@@ -298,7 +298,9 @@ impl Database {
         self.install_schema_track(if last == Some(166) {
             super::SchemaTrack::Linear166
         } else {
-            if last == Some(177) {
+            if last == Some(178) {
+                super::SchemaTrack::Linear178
+            } else if last == Some(177) {
                 super::SchemaTrack::Linear177
             } else if last == Some(176) {
                 super::SchemaTrack::Linear176
@@ -368,7 +370,7 @@ mod tests {
         db.migrate().await.unwrap();
         assert_eq!(
             db.schema_track.get(),
-            Some(&crate::db::capability::SchemaTrack::Linear177)
+            Some(&crate::db::capability::SchemaTrack::Linear178)
         );
         let db = db
             .with_deferred_request_events(crate::config::DeferredRequestEvents::TerminalAndArchive)
