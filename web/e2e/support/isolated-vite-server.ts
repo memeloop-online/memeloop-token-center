@@ -1,8 +1,32 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { after, before } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createServer, type InlineConfig } from 'vite';
 import { operatorFixtureSession } from './operator-session-fixture.js';
+
+/** One optimizer per test file, never a shared cache across Node workers. */
+export function useFixtureAddress(html: string, entry: string) {
+  let server: Awaited<ReturnType<typeof createIsolatedFixtureServer>> | undefined;
+  before(async () => {
+    server = await createIsolatedFixtureServer({
+      root: fileURLToPath(new URL('../..', import.meta.url)),
+      configFile: false, logLevel: 'silent',
+      optimizeDeps: { entries: [html] },
+      server: { host: '127.0.0.1', port: 0 },
+    });
+    await server.listen();
+    // Transform the real entry without running any application or mock requests.
+    if (!await server.transformRequest(entry)) throw new Error(`Missing fixture entry: ${entry}`);
+  }, { timeout: 30_000 });
+  after(async () => { await server?.close(); });
+  return () => {
+    const address = server?.httpServer?.address();
+    if (!address || typeof address === 'string') throw new Error('Fixture server not listening');
+    return address;
+  };
+}
 
 /** Concurrent fixtures must not invalidate each other's optimized modules. */
 export async function createIsolatedFixtureServer(config: InlineConfig) {
