@@ -1731,9 +1731,10 @@ async fn run_conversation_archive_with_limits(
                                 .observe_background_write(BackgroundWriteKind::Conversation, true),
                             Ok(false) => {}
                             Err(error) => {
-                                state
-                                    .metrics
-                                    .observe_background_write(BackgroundWriteKind::Conversation, false);
+                                state.metrics.observe_background_write(
+                                    BackgroundWriteKind::Conversation,
+                                    false,
+                                );
                                 tracing::error!(
                                     error_category = error.diagnostic_category(),
                                     request_id = %task.request_id,
