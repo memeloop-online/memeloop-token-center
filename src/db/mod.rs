@@ -176,6 +176,8 @@ async fn initialize_postgres_connection(
 ) -> Result<(), sqlx::Error> {
     let (statement, lock, idle) = match profile {
         ConnectionProfile::Serve => (Some("0"), "0", "30000"),
+        // Analytics must respect the deployment's statement_timeout.
+        ConnectionProfile::Observation => (None, "0", "30000"),
         // Deep prefix reads and inserts use the database's statement budget.
         ConnectionProfile::ConversationProjector => (None, "1000", "15000"),
         ConnectionProfile::Migration => (Some("900000"), "60000", "300000"),
@@ -208,6 +210,7 @@ async fn wait_for_initial_postgres_connection(pool: &AnyPool) -> Result<(), sqlx
 #[derive(Clone, Copy)]
 enum ConnectionProfile {
     Serve,
+    Observation,
     Migration,
     ConversationProjector,
 }
@@ -770,6 +773,7 @@ impl Database {
         };
         let diagnostics = request_pool::PoolDiagnostics::new(match profile {
             ConnectionProfile::Serve => "serve",
+            ConnectionProfile::Observation => "observation",
             ConnectionProfile::Migration => "migration",
             ConnectionProfile::ConversationProjector => "conversation_projector",
         });
@@ -855,6 +859,7 @@ impl Database {
             pool,
             pool_role: match profile {
                 ConnectionProfile::Serve => "serve",
+                ConnectionProfile::Observation => "observation",
                 ConnectionProfile::Migration => "migration",
                 ConnectionProfile::ConversationProjector => "conversation_projector",
             },
@@ -1037,7 +1042,7 @@ impl Database {
     pub(crate) fn observation_reader(&self) -> Self {
         match self.backend {
             DatabaseBackend::PostgreSql => {
-                self.independent_persistence_pool_for("observation-reads")
+                self.auxiliary_pool("observation-reads", ConnectionProfile::Observation)
             }
             // A second pool would not share an in-memory SQLite database.
             DatabaseBackend::Sqlite => self.clone(),
@@ -1049,6 +1054,10 @@ impl Database {
     }
 
     pub(crate) fn independent_persistence_pool_for(&self, label: &'static str) -> Self {
+        self.auxiliary_pool(label, self.connection_profile)
+    }
+
+    fn auxiliary_pool(&self, label: &'static str, profile: ConnectionProfile) -> Self {
         Self {
             archive: self.archive.clone(),
             http_clients: self.http_clients.clone(),
@@ -1056,7 +1065,6 @@ impl Database {
             pool_role: "independent_persistence",
             pool: {
                 let backend = self.backend;
-                let profile = self.connection_profile;
                 let application_name = postgres_application_name(&format!("mtc-{label}"));
                 let diagnostics = request_pool::PoolDiagnostics::new(label);
                 let initialization_diagnostics = diagnostics.clone();
@@ -1111,7 +1119,7 @@ impl Database {
             terminal_fifo_turn: self.terminal_fifo_turn.clone(),
             archive_writers: self.archive_writers.clone(),
             auxiliary_pool_max_connections: self.auxiliary_pool_max_connections,
-            connection_profile: self.connection_profile,
+            connection_profile: profile,
             #[cfg(test)]
             deferred_operational_events_test: self.deferred_operational_events_test,
             #[cfg(test)]

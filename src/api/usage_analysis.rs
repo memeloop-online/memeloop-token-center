@@ -75,7 +75,7 @@ pub(super) async fn internal_usage_analysis(
     let section = query.section;
     let (tenant, filter) = authorized_usage_analysis_query(&state, &headers, query).await?;
     let response = state
-        .db
+        .observation_db
         .usage_analysis_by_section(tenant.as_deref(), filter, section)
         .await?;
     Ok(Json(response))
@@ -98,7 +98,7 @@ pub(super) async fn internal_usage_analysis_trends(
     }
     if section == UsageAnalysisSection::Trends {
         let analysis = state
-            .db
+            .observation_db
             .usage_analysis_by_section(tenant.as_deref(), filter, section)
             .await?;
         return Ok(Json(UsageAnalysisTrendsResponse {
@@ -115,11 +115,16 @@ pub(super) async fn internal_usage_analysis_trends(
     let response = match tenant {
         Some(tenant) => {
             state
-                .db
+                .observation_db
                 .operator_usage_analysis_trends(&tenant, filter)
                 .await?
         }
-        None => state.db.global_usage_analysis_trends(filter).await?,
+        None => {
+            state
+                .observation_db
+                .global_usage_analysis_trends(filter)
+                .await?
+        }
     };
     Ok(Json(response))
 }
@@ -147,7 +152,7 @@ pub(super) async fn internal_model_request_counts(
     };
     Ok(Json(
         state
-            .db
+            .observation_db
             .model_request_counts(tenant.as_deref(), &filter)
             .await?,
     ))

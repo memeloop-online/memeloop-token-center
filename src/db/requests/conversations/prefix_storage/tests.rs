@@ -275,6 +275,7 @@ async fn contract(url: &str) {
         .collect();
     let repeated_array =
         serde_json::to_string(&all_hashes[..MAX_CONVERSATION_FINGERPRINT_ATOMS]).unwrap();
+    let mut expected = all_hashes.clone();
     let nodes_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM context_nodes WHERE tenant_id = $1")
             .bind(first.tenant_id.to_string())
@@ -312,15 +313,20 @@ async fn contract(url: &str) {
             cluster
         );
         let (encoded, fingerprint, full) = load(&database, first.tenant_id, request).await;
-        let expected: Vec<_> = extract_atoms(&body)
-            .into_iter()
-            .map(|atom| atom.content_hash)
-            .collect();
+        // Only the last entry is new. Keep continuations in the oracle, but
+        // discard each sibling after comparing the entire persisted path.
+        let entry = body["input"].as_array().unwrap().last().unwrap();
+        let mut tail = extract_atoms(&json!({"input": [entry]}));
+        assert_eq!(tail.len(), 1);
+        expected.push(tail.pop().unwrap().content_hash);
         assert_eq!(
             full, expected,
             "lossless readback for long observation {index}"
         );
         assert_eq!(fingerprint, expected[..MAX_CONVERSATION_FINGERPRINT_ATOMS]);
+        if index % 2 == 1 {
+            expected.pop().unwrap();
+        }
         assert!(
             encoded.len() < 128,
             "reference storage must stay independent of prefix length"
