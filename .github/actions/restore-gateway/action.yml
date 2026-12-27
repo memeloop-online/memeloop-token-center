@@ -4,10 +4,33 @@ inputs:
   sha256:
     description: Digest of the uncompressed gateway
     required: true
+  compressed-sha256:
+    description: Digest of the exact xz file exported by memory-binary
+    required: true
+  storage-secret:
+    description: Runner storage credential for trusted cluster jobs only
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
+    # Docker runs on GitHub. The first cluster consumer seeds this run's
+    # immutable object; later consumers do not download it over the WAN.
+    - shell: bash
+      id: internal
+      if: inputs.storage-secret != ''
+      continue-on-error: true
+      env:
+        CI_STORAGE_SECRET: ${{ inputs.storage-secret }}
+        XZ_SHA256: ${{ inputs.compressed-sha256 }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/http-gateway"
+        cd "$RUNNER_TEMP/http-gateway"
+        timeout 45s bash /opt/github-ci-hooks/ci-storage.sh get gateway.xz gateway.xz "$XZ_SHA256"
+        printf '%s  gateway.xz\n' "$XZ_SHA256" | sha256sum --check --strict
+        mv gateway.xz memeloop-token-center.xz
     - id: gateway
+      if: steps.internal.outcome != 'success'
       uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
       continue-on-error: true
       with:
@@ -21,16 +44,28 @@ runs:
         path: ${{ runner.temp }}/gateway-fallback
     - shell: bash
       env:
-        DOWNLOAD_OUTCOME: ${{ steps.gateway.outcome }}
+        DOWNLOAD_OUTCOME: ${{ steps.internal.outcome == 'success' && 'success' || steps.gateway.outcome }}
+        XZ_SHA256: ${{ inputs.compressed-sha256 }}
         GATEWAY_SHA256: ${{ inputs.sha256 }}
       run: |
         mkdir -p "$RUNNER_TEMP/release-service-input"
         cd "$RUNNER_TEMP/release-service-input"
         case "$DOWNLOAD_OUTCOME" in
-          success) xz -dc "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" > memeloop-token-center ;;
+          success)
+            printf '%s  %s\n' "$XZ_SHA256" "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" | sha256sum --check --strict
+            xz -dc "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" > memeloop-token-center ;;
           failure) cp "$RUNNER_TEMP/gateway-fallback/memeloop-token-center" memeloop-token-center ;;
           *) exit 1 ;;
         esac
         printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
         chmod 0755 memeloop-token-center
         echo "MTC_RELEASE_GATEWAY_BINARY=$PWD/memeloop-token-center" >> "$GITHUB_ENV"
+    - shell: bash
+      if: inputs.storage-secret != '' && steps.gateway.outcome == 'success'
+      continue-on-error: true
+      env:
+        CI_STORAGE_SECRET: ${{ inputs.storage-secret }}
+        XZ_SHA256: ${{ inputs.compressed-sha256 }}
+      run: |
+        cd "$RUNNER_TEMP/http-gateway"
+        timeout 45s bash /opt/github-ci-hooks/ci-storage.sh put gateway.xz memeloop-token-center.xz "$XZ_SHA256"
