@@ -449,7 +449,13 @@ fn multi_agent_compatibility_is_explicit_and_provider_scoped() {
         Some(ResponsesViaChatDialect::KimiV1)
     );
 
-    let claude = catalog.get("anthropic-claude").expect("Claude provider");
+    assert!(!catalog.contains("anthropic-claude"));
+    catalog
+        .extend([ProviderCatalog::messages_fixture("anthropic-claude")])
+        .unwrap();
+    let claude = catalog
+        .get("anthropic-claude")
+        .expect("contributed provider");
     assert!(claude.protocols.iter().any(|protocol| protocol == "openai"));
     assert!(
         claude

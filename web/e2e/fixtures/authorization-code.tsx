@@ -33,7 +33,11 @@ function Fixture() {
   const [tenant, setTenant] = useState('fixture-a');
   const [, setLocked] = useState(false);
   const [reads, setReads] = useState(0);
-  const connection = <AuthorizationCodeConnection key={tenant} token="fixture-token" tenant={tenant} provider={selectedProvider} existing={account} onLock={setLocked} onChanged={async () => {
+  const subscription: ProviderType | undefined = fragmentMode && new URLSearchParams(location.search).has('subscription')
+    ? { ...provider, id: 'anthropic-claude', display_name: 'Claude Code subscription', protocols: ['anthropic', 'openai'] }
+    : undefined;
+  const connection = <AuthorizationCodeConnection key={tenant} token="fixture-token" tenant={tenant} provider={subscription ?? selectedProvider}
+    existing={subscription && account ? { ...account, driver: subscription.id, config: {} } : account} onLock={setLocked} onChanged={async () => {
     const response = await fetch('/internal/v1/upstreams');
     setReads(value => value + 1);
     if (!response.ok) throw new Error('fixture list read failed');

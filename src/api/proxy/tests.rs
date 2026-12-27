@@ -1182,12 +1182,12 @@ async fn anthropic_messages_preserves_open_headers_tool_envelope_and_retry_metad
         "prompt-caching-2024-07-31,context-management-2025-06-27"
     );
     assert_eq!(request.headers["anthropic-workspace-id"], "workspace-a");
-    assert_eq!(
-        request.headers["x-claude-code-session-id"],
-        "claude-session-a"
+    assert!(
+        !request
+            .headers
+            .keys()
+            .any(|name| name.as_str().starts_with("x-claude-code-"))
     );
-    assert_eq!(request.headers["x-claude-code-agent-id"], "agent-a");
-    assert_eq!(request.headers["x-claude-code-parent-agent-id"], "parent-a");
     let body: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(body["tools"][0]["name"], "run");
     assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
@@ -7014,6 +7014,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut headers = HeaderMap::new();
     headers.insert("x-mtc-subagent", "true".parse().unwrap());
     let from_header = conversation_hints(
+        None,
         Protocol::OpenAiResponses,
         &headers,
         &json!({"metadata": {"parent_turn_id": "parent-header"}}),
@@ -7022,6 +7023,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     assert_eq!(from_header.parent_turn_id.as_deref(), Some("parent-header"));
 
     let from_body = conversation_hints(
+        None,
         Protocol::OpenAiResponses,
         &HeaderMap::new(),
         &json!({
@@ -7035,7 +7037,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
     let mut orphan_headers = HeaderMap::new();
     orphan_headers.insert("x-mtc-subagent", "true".parse().unwrap());
     assert!(
-        !conversation_hints(Protocol::OpenAiResponses, &orphan_headers, &json!({})).subagent,
+        !conversation_hints(None, Protocol::OpenAiResponses, &orphan_headers, &json!({})).subagent,
         "an explicit marker without a parent reference must fail closed"
     );
 
@@ -7074,7 +7076,7 @@ fn subagent_hint_accepts_only_the_restricted_header_or_typed_metadata_marker() {
             headers.insert("x-mtc-subagent", value.parse().unwrap());
         }
         assert!(
-            !conversation_hints(Protocol::OpenAiResponses, &headers, &body).subagent,
+            !conversation_hints(None, Protocol::OpenAiResponses, &headers, &body).subagent,
             "unsupported marker was accepted: headers={headers:?}, body={body}"
         );
     }
@@ -7105,7 +7107,7 @@ fn execution_metadata_accepts_bounded_declared_values_and_w3c_trace_context() {
             .unwrap(),
     );
 
-    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
+    let hints = conversation_hints(None, Protocol::OpenAiResponses, &headers, &json!({}));
     assert_eq!(hints.session_id.as_deref(), Some("codex-session-7"));
     assert_eq!(hints.session_name.as_deref(), Some("release dogfood"));
     assert_eq!(
@@ -7146,7 +7148,7 @@ fn execution_metadata_fails_closed_for_invalid_trace_and_secret_like_labels() {
             .parse()
             .unwrap(),
     );
-    let hints = conversation_hints(Protocol::OpenAiResponses, &headers, &json!({}));
+    let hints = conversation_hints(None, Protocol::OpenAiResponses, &headers, &json!({}));
     assert!(hints.trace_id.is_none());
     assert!(hints.span_id.is_none());
     assert!(hints.parent_span_id.is_none());

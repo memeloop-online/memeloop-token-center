@@ -348,6 +348,7 @@ impl ProviderForwardPlan {
             self.account_identity_header == Some(name)
                 || super::forbidden_plugin_transport_header(name)
                 || crate::api::anthropic::owns_request_header(name)
+                || super::ClientHeaders::reserved(name)
                 || matches!(
                     name,
                     "accept"
