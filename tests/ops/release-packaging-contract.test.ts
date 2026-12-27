@@ -101,37 +101,24 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.deepEqual(early.with, { path: registry?.with?.path, key: '${{ steps.rust-cache.outputs.registry-key }}' });
 });
 
-test('internal compiler and storage credentials stay on default branch pushes in the cluster', () => {
-  const { jobs = {}, env } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  const repo = 'memeloop-online/memeloop-token-center';
-  const trusted = (event_name: string, ref: string, repository = repo) => runInNewContext(
-    env!.CI_STORAGE_TRUSTED!.slice(3, -2), {
-      github: { event_name, ref, repository, event: { repository: { default_branch: 'master' } } },
-      format: (pattern: string, value: string) => pattern.replace('{0}', value),
-    });
-  assert.equal(trusted('push', 'refs/heads/master'), true);
-  for (const event of ['pull_request', 'pull_request_target', 'workflow_dispatch']) {
-    assert.equal(trusted(event, 'refs/heads/master'), false);
-  }
-  assert.equal(trusted('push', 'refs/heads/master', 'other/fork'), false);
-  assert.equal(trusted('push', 'refs/tags/v1.0.0'), false);
-  assert.equal(trusted('push', 'refs/heads/other'), false);
+test('ARC compiler cache starts before Cargo without repository credentials', () => {
+  const workflow = read('.github/workflows/ci.yml');
+  assert.doesNotMatch(workflow + read('.github/actions/restore-gateway/action.yml') +
+    read('.github/actions/rust-cache/action.yml'), /CI_STORAGE_SECRET|storage-secret/);
+  const { jobs = {} } = parse(workflow) as Workflow;
   const compilers: string[] = [];
   for (const [job, { steps = [] }] of Object.entries(jobs)) {
     for (const step of steps) {
-      if (!JSON.stringify(step).includes('secrets.CI_STORAGE_SECRET')) continue;
-      const guard = step.if ?? '';
-      const access = String(step.with?.['storage-secret'] ?? guard);
-      assert.ok(access.includes("env.CI_STORAGE_TRUSTED == 'true'") && access.includes("runner.environment == 'self-hosted'"));
-      if (step.uses === './.github/actions/restore-gateway') continue;
-      assert.ok(step.run?.includes('/opt/github-ci-hooks/ci-storage.sh'));
-      if (step.run?.endsWith('ci-storage.sh compiler')) {
-        compilers.push(job);
-        assert.ok(steps.indexOf(step) < steps.findIndex(s => s.uses === './.github/actions/rust-cache'));
-      }
+      if (step.run !== 'bash /opt/github-ci-hooks/ci-storage.sh compiler') continue;
+      compilers.push(job);
+      assert.equal(step.if, (job === 'migration-smoke' ? "needs.memory-binary.outputs.memory != 'true' && " : '') +
+        "runner.environment == 'self-hosted'");
+      assert.equal(step['continue-on-error'], true);
+      const build = job === 'archive-contract' ? 'archive-contract' : 'rust-cache';
+      assert.ok(steps.indexOf(step) < steps.findIndex(s => s.uses === `./.github/actions/${build}`));
     }
   }
-  assert.deepEqual(compilers.sort(), ['migration-smoke', 'rust-suite', 'signed-host-contracts']);
+  assert.deepEqual(compilers.sort(), ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts']);
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
@@ -353,10 +340,10 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   assert.equal(checkout('packaging')['sparse-checkout'], undefined);
 });
 
-const internalSource = "env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted'";
+const internalSource = "runner.environment == 'self-hosted'";
 const sourceDigest = '${{ needs.changes.outputs.source_sha256 }}';
 
-test('changes packs only trusted full checkouts before repository code and otherwise stays sparse', () => {
+test('changes shares the full depth-two checkout on ARC before repository code and otherwise stays sparse', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
   const steps = jobs.changes!.steps!;
   assert.equal(jobs.changes!.needs, undefined);
@@ -369,7 +356,7 @@ test('changes packs only trusted full checkouts before repository code and other
     assert.equal(checkout.with?.['persist-credentials'], false);
   }
   const [sparse, full] = checkouts;
-  assert.equal(sparse?.if, "env.CI_STORAGE_TRUSTED != 'true' || runner.environment != 'self-hosted'");
+  assert.equal(sparse?.if, "runner.environment != 'self-hosted'");
   assert.equal(sparse?.with?.['sparse-checkout-cone-mode'], false);
   assert.ok(sparse?.with?.['sparse-checkout']);
   assert.equal(full?.if, internalSource);
@@ -388,34 +375,23 @@ test('changes packs only trusted full checkouts before repository code and other
   }
   assert.equal(put?.['working-directory'], '${{ runner.temp }}');
   assert.equal(put?.run, 'bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256"');
-  assert.deepEqual(put?.env, {
-    SOURCE_SHA256: '${{ steps.source-pack.outputs.sha256 }}',
-    CI_STORAGE_SECRET: '${{ secrets.CI_STORAGE_SECRET }}',
-  });
+  assert.deepEqual(put?.env, { SOURCE_SHA256: '${{ steps.source-pack.outputs.sha256 }}' });
   assert.equal(jobs.changes!.outputs?.source_sha256, "${{ steps.source-put.outcome == 'success' && steps.source-pack.outputs.sha256 || '' }}");
-  assert.doesNotMatch(JSON.stringify(steps.filter(step => step !== put)), /CI_STORAGE_SECRET/);
+  assert.doesNotMatch(JSON.stringify(steps), /CI_STORAGE_(?:SECRET|TRUSTED)|secrets\./);
   const fetchBase = steps.find(step => step.env?.BEFORE === '${{ github.event.before }}')!;
   assert.equal(fetchBase.if, "github.event_name == 'push'");
   assert.ok(steps.indexOf(put!) < steps.indexOf(fetchBase));
   assert.ok(steps.indexOf(fetchBase) < steps.findIndex(step => step.id === 'scope'));
 });
 
-test('isolated checks use only a verified same-run source snapshot or their original checkout', () => {
+test('all seven ARC checks restore a digest-verified same-run source pack or use their original checkout', () => {
   const { jobs = {}, env } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
-  type SnapshotStep = WorkflowStep & { 'continue-on-error'?: boolean; 'timeout-minutes'?: number; 'working-directory'?: string };
-  const optional = (step: SnapshotStep) => {
-    assert.equal(step['continue-on-error'], true);
-    assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
-  };
-  const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
+  const memorySteps = jobs['memory-binary']!.steps!;
+  const [checkout] = memorySteps;
   assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
   assert.equal(checkout?.with?.['fetch-depth'], 0);
   assert.equal(checkout?.with?.['persist-credentials'], false);
-  assert.equal(pack?.id, 'source-pack');
-  optional(pack!);
-  assert.equal(pack?.if, "env.CI_STORAGE_TRUSTED != 'true'");
-  assert.equal(pack?.run, '${{ env.PACK_CI_SOURCE }}');
-  assert.doesNotMatch(JSON.stringify([checkout, pack, upload]), /CI_STORAGE_SECRET/);
+  assert.doesNotMatch(JSON.stringify(memorySteps), /source-pack|PACK_CI_SOURCE|git pack-objects|source\.pack|ci-source-/);
   const packScript = env!.PACK_CI_SOURCE!;
   assert.ok(packScript.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
   assert.match(packScript, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
@@ -424,56 +400,34 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.match(packScript, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
   assert.ok(packScript.includes(`sha256=$(sha256sum < "$RUNNER_TEMP/source.pack" | cut -d ' ' -f1)`));
   assert.ok(packScript.includes('echo "sha256=$sha256" >> "$GITHUB_OUTPUT"'));
-  assert.doesNotMatch(packScript, /--revs|--all\b|TOKEN|CI_STORAGE_SECRET/);
-  optional(upload!);
-  assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
-  assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[0-9a-f]{40}$/);
-  assert.equal(upload?.with?.name, 'ci-source-${{ github.sha }}');
-  assert.equal(upload?.with?.path, '${{ runner.temp }}/source.pack');
-  assert.equal(upload?.with?.overwrite, true);
-  assert.equal(upload?.with?.['retention-days'], 1);
+  assert.doesNotMatch(packScript, /--revs|--all\b|TOKEN|CI_STORAGE_(?:SECRET|TRUSTED)|ci-storage\.sh/);
   const restoreScript = env!.RESTORE_CI_SOURCE!;
   assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
   inOrder(restoreScript, [
-    'pack="$RUNNER_TEMP/ci-source/source.pack"', 'if [[ "${CI_STORAGE_TRUSTED:-}" == true ]]; then',
+    'set -euo pipefail', 'cd "$RUNNER_TEMP"',
+    'bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"',
     'pack="$RUNNER_TEMP/source.pack"', '[[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ && -f "$pack" && ! -L "$pack" ]]',
-    `printf '%s  %s\\n' "$SOURCE_SHA256" "$pack" | sha256sum --check --strict`, 'fi',
+    `printf '%s  %s\\n' "$SOURCE_SHA256" "$pack" | sha256sum --check --strict`,
     'git index-pack --stdin --fsck-objects < "$pack"', 'git cat-file -p "$GITHUB_SHA"',
   ]);
   assert.ok(restoreScript.includes(`git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow`));
   assert.ok(restoreScript.includes('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then test "${#parents[@]}" -eq 2; fi'));
   assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
   assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
-  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout|CI_STORAGE_SECRET/);
+  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout|CI_STORAGE_(?:SECRET|TRUSTED)/);
   const consumers = ['api-contract', 'archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
-  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers);
-  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-get')).sort(),
-    consumers.filter(name => name !== 'archive-contract'));
+  assert.doesNotMatch(JSON.stringify(jobs), /source-download|source-get|ci-source-\$\{\{/);
+  assert.deepEqual(Object.entries(jobs).flatMap(([name, job]) =>
+    (job.steps ?? []).filter(step => step.id === 'source-restore').map(() => name)).sort(), consumers);
   for (const name of consumers) {
-    const steps = jobs[name]!.steps! as SnapshotStep[];
-    const start = steps.findIndex(step => step.id === 'source-download');
-    const [download, restore, fallback] = steps.slice(start, start + 3);
-    assert.doesNotMatch(JSON.stringify([download, restore, fallback]), /CI_STORAGE_SECRET/);
-    if (name === 'archive-contract') {
-      assert.equal(download?.if, "runner.environment == 'self-hosted'");
-      assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
-    } else {
-      const get = steps[start - 1]!;
-      assert.equal(get.id, 'source-get');
-      optional(get);
-      assert.equal(get.if, `${internalSource} && needs.changes.outputs.source_sha256 != ''`);
-      assert.equal(get['working-directory'], '${{ runner.temp }}');
-      assert.deepEqual(get.env, { SOURCE_SHA256: sourceDigest, CI_STORAGE_SECRET: '${{ secrets.CI_STORAGE_SECRET }}' });
-      assert.equal(get.run, 'bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"');
-      assert.equal(download?.if, "env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'");
-      assert.equal(restore?.if, "steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'");
-      assert.deepEqual(restore?.env, { SOURCE_SHA256: sourceDigest });
-    }
-    optional(download!);
-    assert.match(download?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
-    assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/ci-source' });
-    optional(restore!);
-    assert.equal(restore?.id, 'source-restore');
+    const steps = jobs[name]!.steps!;
+    const start = steps.findIndex(step => step.id === 'source-restore');
+    const [restore, fallback] = steps.slice(start, start + 2);
+    assert.equal(restore?.if, `${internalSource} && needs.changes.outputs.source_sha256 != ''`);
+    assert.deepEqual(restore?.env, { SOURCE_SHA256: sourceDigest });
+    assert.equal(restore?.['continue-on-error'], true);
+    assert.equal(restore?.['timeout-minutes'], 2);
+    assert.doesNotMatch(JSON.stringify([restore, fallback]), /CI_STORAGE_(?:SECRET|TRUSTED)|secrets\./);
     if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
     assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
     assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);
@@ -758,11 +712,10 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(action?.if, name === 'web-e2e' ? undefined : "needs.memory-binary.outputs.memory == 'true'");
     assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
     assert.equal(action?.with?.['compressed-sha256'], '${{ needs.memory-binary.outputs.gateway_xz_sha256 }}');
-    assert.ok(String(action?.with?.['storage-secret']).includes('secrets.CI_STORAGE_SECRET'));
   }
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
   const [internal, downloadGateway, fallbackGateway, verifyGateway, seed] = restoreGateway.steps;
-  assert.equal(internal?.if, "inputs.storage-secret != ''");
+  assert.equal(internal?.if, "runner.environment == 'self-hosted'");
   assert.equal(internal?.['continue-on-error'], true);
   assert.match(internal?.run ?? '', /ci-storage\.sh get gateway\.xz gateway\.xz "\$XZ_SHA256"[\s\S]*sha256sum --check --strict/);
   assert.equal(downloadGateway?.id, 'gateway');
@@ -783,7 +736,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, "${{ steps.internal.outcome == 'success' && 'success' || steps.gateway.outcome }}");
   assert.equal(verifyGateway?.env?.GATEWAY_SHA256, '${{ inputs.sha256 }}');
   assert.equal(verifyGateway?.env?.XZ_SHA256, '${{ inputs.compressed-sha256 }}');
-  assert.equal(seed?.if, "inputs.storage-secret != '' && steps.gateway.outcome == 'success'");
+  assert.equal(seed?.if, "runner.environment == 'self-hosted' && steps.gateway.outcome == 'success'");
   assert.equal(seed?.['continue-on-error'], true);
   assert.match(seed?.run ?? '', /ci-storage\.sh put gateway\.xz memeloop-token-center\.xz "\$XZ_SHA256"/);
   const restoreScript = verifyGateway?.run ?? '';

@@ -7,10 +7,6 @@ inputs:
   compressed-sha256:
     description: Digest of the exact xz file exported by memory-binary
     required: true
-  storage-secret:
-    description: Runner storage credential for trusted cluster jobs only
-    required: false
-    default: ''
 runs:
   using: composite
   steps:
@@ -18,10 +14,9 @@ runs:
     # immutable object; later consumers do not download it over the WAN.
     - shell: bash
       id: internal
-      if: inputs.storage-secret != ''
+      if: runner.environment == 'self-hosted'
       continue-on-error: true
       env:
-        CI_STORAGE_SECRET: ${{ inputs.storage-secret }}
         XZ_SHA256: ${{ inputs.compressed-sha256 }}
       run: |
         mkdir -p "$RUNNER_TEMP/http-gateway"
@@ -61,10 +56,9 @@ runs:
         chmod 0755 memeloop-token-center
         echo "MTC_RELEASE_GATEWAY_BINARY=$PWD/memeloop-token-center" >> "$GITHUB_ENV"
     - shell: bash
-      if: inputs.storage-secret != '' && steps.gateway.outcome == 'success'
+      if: runner.environment == 'self-hosted' && steps.gateway.outcome == 'success'
       continue-on-error: true
       env:
-        CI_STORAGE_SECRET: ${{ inputs.storage-secret }}
         XZ_SHA256: ${{ inputs.compressed-sha256 }}
       run: |
         cd "$RUNNER_TEMP/http-gateway"
