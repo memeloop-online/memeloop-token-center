@@ -3482,19 +3482,22 @@ mod tests {
         let database = Database::connect("sqlite::memory:").await.unwrap();
         let journal = Journal::create(directory.path().to_owned(), database.clone(), None, None);
         let snapshot = retry_snapshot();
-        journal.register_claim(crate::db::PendingProxySettlementClaim {
-            request_id: snapshot.request_id,
-            tenant_id: snapshot.tenant_id,
-            key_id: snapshot.reservation.key_id,
-            account_id: snapshot.reservation.account_id,
-            reservation_id: snapshot.reservation.id,
-            owner_token: Uuid::now_v7(),
-            fence: Uuid::now_v7(),
-            contract_digest: String::new(),
-            input_token_ceiling: 8,
-            output_token_ceiling: 8,
-            requested_service_tier: "default".to_owned(),
-        });
+        journal.register_claim(
+            crate::db::PendingProxySettlementClaim {
+                request_id: snapshot.request_id,
+                tenant_id: snapshot.tenant_id,
+                key_id: snapshot.reservation.key_id,
+                account_id: snapshot.reservation.account_id,
+                reservation_id: snapshot.reservation.id,
+                owner_token: Uuid::now_v7(),
+                fence: Uuid::now_v7(),
+                contract_digest: String::new(),
+                input_token_ceiling: 8,
+                output_token_ceiling: 8,
+                requested_service_tier: "default".to_owned(),
+            },
+            false,
+        );
         let _held = journal.hold_operational_for_test().await;
         let _finance = journal.hold_writer_for_test().await;
         let id = journal.submit_with_preparation(snapshot, (), None, async { None });

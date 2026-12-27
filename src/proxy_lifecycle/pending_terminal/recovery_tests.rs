@@ -493,7 +493,7 @@ async fn blocked_worker_checkout_does_not_consume_live_terminal_capacity() {
     assert!(futures_util::poll!(&mut worker).is_pending());
     assert!(journal.contains_receipt_for_test(other_id));
 
-    journal.register_claim(fixture.claim.clone());
+    journal.register_claim(fixture.claim.clone(), false);
     let id = journal.submit_with_preparation(snapshot, (), None, async { None });
     tokio::time::timeout(
         Duration::from_secs(5),
