@@ -165,9 +165,8 @@ const migration = rust && !rustTestsOnly && !requestTestsOnly && !migrationUncha
 // CNPG backup contracts exercise Docker, pinned fixture images and deployment
 // preparations. Keep verified PRs on the full path for backup, deployment, CI
 // and Node toolchain changes; unrelated verified PRs can skip the fixtures.
-const backupRoots = [
-  '.github/actions/', '.github/workflows/', 'charts/', 'scripts/ci/', 'scripts/deploy/', 'tests/deployment/',
-];
+const deploymentRoots = ['charts/', 'scripts/deploy/', 'tests/deployment/'];
+const backupRoots = ['.github/actions/', '.github/workflows/', 'scripts/ci/', ...deploymentRoots];
 const backupFiles = new Set(['package.json', 'package-lock.json', 'tsconfig.scripts.json']);
 const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) =>
   backupFiles.has(path) || backupRoots.some((root) => path.startsWith(root)));
@@ -175,6 +174,15 @@ const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) 
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
 if (eventName === 'pull_request' && verifiedMergeMode) {
+  // CI-only changes still exercise the backup fixtures, but need no remote schemas.
+  const schemaFiles = new Set([
+    ...backupFiles, 'scripts/ci/fixture-image.ts', 'scripts/ci/backup-egress-mirror-provenance.ts',
+    'tests/ops/helm-packaging-contract.test.ts', 'tests/ops/archive-budget-rollout.test.ts',
+    'tests/ops/contract-helpers.ts',
+  ]);
+  const schemas = !verifiedPr || paths.some(path =>
+    schemaFiles.has(path) || deploymentRoots.some(root => path.startsWith(root)));
+  appendFileSync(outputValue, `schemas=${schemas}\n`, 'utf8');
   // Integration binaries cannot import #[cfg(test)] modules of the library.
   // Mixed changes that touch Cucumber steps still need the integration job.
   const unitOnly = rustTestsOnly || (requestTestsOnly && paths.every(path => path.startsWith('src/')));

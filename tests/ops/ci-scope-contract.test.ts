@@ -88,14 +88,15 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const result = run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'pull_request', '--verified-merge', output], {
         cwd: temporary, env: { ...env, BASE_SHA: eventBase, GITHUB_SHA: checkout, PR_HEAD_SHA: head },
       });
-      const { archive, backup, unit_only, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
+      const { archive, backup, schemas, unit_only, ...scopes } = Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=', 2)));
       assert.ok(archive === 'true' || archive === 'false');
       assert.ok(backup === 'true' || backup === 'false');
-      return { archive, backup, unit_only, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
+      return { archive, backup, schemas, unit_only, scopes, evidence: JSON.parse(result) as Record<string, unknown> };
     };
     const verified = resolve(merge, prHead);
     assert.equal(verified.archive, 'false');
     assert.equal(verified.backup, 'false');
+    assert.equal(verified.schemas, 'false');
     assert.deepEqual(verified.scopes, webOnly);
     assert.equal(verified.evidence.comparison_base, actualBase);
     assert.equal(verified.evidence.change_count, 1);
@@ -105,6 +106,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.equal(fallback.unit_only, 'false');
       assert.equal(fallback.archive, 'true');
       assert.equal(fallback.backup, 'true');
+      assert.equal(fallback.schemas, 'true');
       assert.deepEqual(fallback.scopes, fullPlugin);
       assert.equal(fallback.evidence.force_full, true);
     }
@@ -226,15 +228,18 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
       assert.deepEqual(scopes('push', changes), fullPlugin);
     }
-    const backupCases: readonly [string[], string][] = [
+    const backupCases: readonly [string[], string, string?][] = [
       [['README.md'], 'false'],
       [['tests/deployment/cnpg-backup/contract.test.ts'], 'true'],
       [['charts/memeloop-token-center/templates/deployment.yaml'], 'true'],
-      [['.github/workflows/ci.yml'], 'true'],
+      [['.github/workflows/ci.yml'], 'true', 'false'],
+      [['scripts/ci/detect-expensive-ci-scopes.ts'], 'true', 'false'],
+      [['scripts/deploy/render.ts'], 'true'],
+      [['tests/ops/helm-packaging-contract.test.ts'], 'false', 'true'],
       [['scripts/ci/fixture-image.ts'], 'true'],
       [['package-lock.json'], 'true'],
     ];
-    for (const [paths, expected] of backupCases) {
+    for (const [paths, expected, expectedSchemas = expected] of backupCases) {
       git('read-tree', actualBase);
       for (const path of paths) {
         mkdirSync(join(temporary, path.slice(0, path.lastIndexOf('/') + 1)), { recursive: true });
@@ -244,7 +249,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       const candidate = commit('backup scope candidate', actualBase);
       const checkout = commit('backup scope merge', actualBase, candidate);
       git('update-ref', 'HEAD', checkout);
-      assert.equal(resolve(checkout, candidate).backup, expected, paths.join(', '));
+      const result = resolve(checkout, candidate);
+      assert.equal(result.backup, expected, paths.join(', '));
+      assert.equal(result.schemas, expectedSchemas, paths.join(', '));
     }
     for (const [from, to, expected, archive] of [
       [leaf, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', leaf, fullPlugin, false],

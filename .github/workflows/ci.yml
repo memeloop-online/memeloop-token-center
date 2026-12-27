@@ -101,6 +101,7 @@ jobs:
       archive: ${{ steps.scope.outputs.archive }}
       memory: ${{ steps.scope.outputs.memory }}
       backup: ${{ steps.scope.outputs.backup }}
+      schemas: ${{ steps.scope.outputs.schemas }}
       plugin_installer: ${{ steps.scope.outputs.plugin_installer }}
       version: ${{ steps.release.outputs.version }}
       version_tag: ${{ steps.release.outputs.version_tag }}
@@ -1729,6 +1730,8 @@ jobs:
   packaging:
     needs: changes
     runs-on: ubuntu-latest
+    env:
+      KUBECONFORM_BIN: ${{ needs.changes.outputs.schemas != 'false' && '/tmp/kubeconform' || '' }}
     permissions:
       contents: read
       pull-requests: read
@@ -1788,6 +1791,7 @@ jobs:
           key: ${{ steps.npm-downloads.outputs.key }}
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
       - name: Install pinned Kubernetes schema validator
+        if: env.KUBECONFORM_BIN != ''
         run: |
           curl --fail --location --retry 3 --retry-all-errors \
             https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
@@ -1796,13 +1800,9 @@ jobs:
             | sha256sum --check
           tar -xzf /tmp/kubeconform.tar.gz -C /tmp kubeconform
       - name: Lint, render, reject invalid values, and validate Kubernetes resources
-        env:
-          KUBECONFORM_BIN: /tmp/kubeconform
         run: node --test tests/ops/helm-packaging-contract.test.ts tests/ops/archive-budget-rollout.test.ts
       - name: Validate pinned backup egress preparation and safety counterexamples
         if: needs.changes.outputs.backup == 'true'
-        env:
-          KUBECONFORM_BIN: /tmp/kubeconform
         run: node --test tests/deployment/backup-egress/contract.test.ts
       - name: Exercise bounded CNPG export, interrupted copy and isolated full restore
         if: needs.changes.outputs.backup == 'true'

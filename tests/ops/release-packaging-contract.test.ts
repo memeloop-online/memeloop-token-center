@@ -744,6 +744,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(parsed.jobs?.['api-contract']?.if, '${{ !cancelled() }}');
   const scope = parsed.jobs?.changes?.steps?.find((step) => step.id === 'scope');
   assert.equal(parsed.jobs?.changes?.outputs?.backup, '${{ steps.scope.outputs.backup }}');
+  assert.equal(parsed.jobs?.changes?.outputs?.schemas, '${{ steps.scope.outputs.schemas }}');
   assert.equal(scope?.env?.PR_HEAD_SHA, '${{ github.event.pull_request.head.sha }}');
   assert.ok(scope?.run?.includes('detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"'));
   assert.ok(read('scripts/ci/detect-expensive-ci-scopes.ts').includes('--find-renames=100%'));
@@ -783,6 +784,12 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(String(releaseStep?.run), /release_flags=\(--latest\)/);
   assert.equal(releaseStep?.env?.IS_PRERELEASE, '${{ needs.changes.outputs.is_prerelease }}');
   const packaging = parsed.jobs?.packaging;
+  assert.equal(packaging?.env?.KUBECONFORM_BIN, "${{ needs.changes.outputs.schemas != 'false' && '/tmp/kubeconform' || '' }}");
+  assert.equal(packaging?.steps?.find(step => step.name === 'Install pinned Kubernetes schema validator')?.if, "env.KUBECONFORM_BIN != ''");
+  const helmContract = packaging?.steps?.find(step => step.run?.includes('tests/ops/helm-packaging-contract.test.ts'));
+  assert.ok(helmContract);
+  assert.equal(helmContract.if, undefined);
+  assert.equal(helmContract.env?.KUBECONFORM_BIN, undefined);
   const backupIf = "needs.changes.outputs.backup == 'true'";
   for (const name of backupPackagingSteps) {
     assert.equal(packaging?.steps?.find((step) => step.name === name)?.if, backupIf, name);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import { validateSchemas } from '../kubeconform.ts';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -70,6 +71,6 @@ test('copy bundle is standalone, pinned and suspended without database, allocati
   assert.equal(importProbe.status, 1);
   assert.equal(importProbe.stdout, '');
   assert.match(importProbe.stderr, /^Copy failed; preserve partial and inspect the owned copy Jobs\. No automatic retry\.$/m);
-  execFileSync('/tmp/kubeconform', ['-strict', '-summary', '-exit-on-error', '-'], { input: manifest, timeout: 90_000 });
+  validateSchemas(manifest);
   assert.throws(() => prepareCopyArtifact(output, revision));
 });
