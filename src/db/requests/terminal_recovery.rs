@@ -59,7 +59,10 @@ pub struct TerminalRecoveryBatchReport {
     pub eligible: usize,
     pub applied: usize,
     pub events_pending: usize,
+    /// Active leases skipped without waiting. Rescan this window after release.
+    pub busy: usize,
     pub conflicts: usize,
+    /// Last examined identity, not a completion watermark.
     pub next: Option<(i64, Uuid)>,
 }
 
@@ -88,6 +91,7 @@ impl TerminalRecoveryBatchReport {
                 self.eligible += usize::from(result.applied || result.state == target);
                 self.applied += usize::from(result.applied);
                 self.events_pending += usize::from(result.state == "event_pending");
+                self.busy += usize::from(result.state == "busy");
             }
             Err(AppError::Conflict(_)) => self.conflicts += 1,
             Err(error) => return Err(error),

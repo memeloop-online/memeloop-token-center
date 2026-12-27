@@ -270,7 +270,7 @@ async fn batch_finished(db: &Database) {
     assert_eq!(saved.next, Some((at, id)));
     assert_eq!((saved.applied, saved.events_pending), (1, 1));
     enqueue_archive_tail(db, &key, id).await;
-    let (_, _, neighbor) = deferred_success(db).await;
+    let (_, neighbor_reservation, neighbor) = deferred_success(db).await;
     let preview = db
         .recover_terminal_stats_batch(TerminalRecoveryBatch {
             apply: false,
@@ -313,6 +313,95 @@ async fn batch_finished(db: &Database) {
     .await
     .unwrap();
     assert_eq!(totals, (1, 10));
+    rescan_busy_events(db, neighbor, neighbor_reservation.id).await;
+}
+
+async fn rescan_busy_events(db: &Database, neighbor: Uuid, reservation: Uuid) {
+    let (_, other_reservation, other) = deferred_success(db).await;
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT created_at,request_id FROM terminal_projection_outbox
+         WHERE request_id IN ($1,$2) ORDER BY created_at,request_id",
+    )
+    .bind(neighbor.to_string())
+    .bind(other.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    let first = Uuid::parse_str(&rows[0].1).unwrap();
+    let last = Uuid::parse_str(&rows[1].1).unwrap();
+    let batch = TerminalRecoveryBatch {
+        from_created_at: rows[0].0,
+        to_created_at: rows[1].0 + 1,
+        after: None,
+        limit: 2,
+        events_only: true,
+        apply: true,
+    };
+    let saved = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            events_only: false,
+            ..batch
+        })
+        .await
+        .unwrap();
+    assert_eq!((saved.applied, saved.events_pending), (2, 2));
+    let owner = Uuid::now_v7().to_string();
+    sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=$2, lease_expires_at=$3 WHERE request_id=$1")
+        .bind(first.to_string()).bind(&owner).bind(unix_millis()+60_000)
+        .execute(&db.pool).await.unwrap();
+    let preview = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            apply: false,
+            ..batch
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            preview.examined,
+            preview.busy,
+            preview.events_pending,
+            preview.applied
+        ),
+        (2, 1, 1, 0)
+    );
+    assert_eq!(pending(db, last).await, (1, 1));
+    let page = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!((page.examined, page.busy, page.conflicts), (2, 1, 0));
+    assert_eq!((page.applied, page.events_pending), (1, 0));
+    assert_eq!(page.next, Some((rows[1].0, last)));
+    assert_eq!(page.next, preview.next);
+    assert_eq!(pending(db, first).await, (1, 1));
+    assert_eq!(pending(db, last).await, (0, 2));
+    let released = sqlx::query("UPDATE terminal_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1 AND lease_owner=$2")
+        .bind(first.to_string()).bind(&owner).execute(&db.pool).await.unwrap();
+    assert_eq!(released.rows_affected(), 1);
+    let tail = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            after: page.next,
+            ..batch
+        })
+        .await
+        .unwrap();
+    assert_eq!((tail.examined, tail.next), (0, None));
+    let retry = db.recover_terminal_stats_batch(batch).await.unwrap();
+    assert_eq!(
+        (retry.examined, retry.applied, retry.busy, retry.conflicts),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(retry.next, Some((rows[0].0, first)));
+    for (id, reservation_id) in [(neighbor, reservation), (other, other_reservation.id)] {
+        assert_eq!(pending(db, id).await, (0, 2));
+        assert_counts_for_event(db, id, reservation_id, 1, "finished").await;
+        assert_counts(db, id, reservation_id, 1).await;
+    }
+    assert_eq!(
+        db.recover_terminal_stats_batch(batch)
+            .await
+            .unwrap()
+            .examined,
+        0
+    );
 }
 
 #[tokio::test]
