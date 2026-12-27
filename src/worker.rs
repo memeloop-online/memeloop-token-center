@@ -1425,7 +1425,8 @@ fn spawn_projection_inputs(
         run_periodic(WRITE_INTERVAL, stop.clone(), || async {
             while !*stop.borrow() && stop.has_changed().is_ok() {
                 let limit = projection_batch_limit(&ordered, dedicated);
-                let projected = process_terminal_batch(&ordered, Uuid::now_v7(), limit, false).await;
+                let projected =
+                    process_terminal_batch(&ordered, Uuid::now_v7(), limit, false).await;
                 if projected == 0 {
                     break;
                 }
