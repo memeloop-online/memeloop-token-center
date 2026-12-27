@@ -389,16 +389,35 @@ impl Database {
         };
         let lower = batch.after.map_or(batch.from_created_at, |(time, _)| time);
         let upper = batch.to_created_at;
+        // Keep the ordered request partition as the driver even for broad
+        // windows. The outbox PK makes LIMIT 1 exact, not a candidate cap.
+        // Its reservation_id is NOT NULL: null-safe equality is equivalent
+        // here and keeps the reservation check residual to the request probe.
+        let reservation_match = match self.backend {
+            DatabaseBackend::PostgreSql => "t.reservation_id IS NOT DISTINCT FROM r.reservation_id",
+            DatabaseBackend::Sqlite => "t.reservation_id=r.reservation_id",
+        };
+        let matched = format!(
+            "t.request_id=r.id AND t.created_at=r.created_at AND t.tenant_id=r.tenant_id
+             AND t.key_id=r.key_id AND {reservation_match}
+             AND t.projected_at IS NULL AND {stage}"
+        );
+        let join = match self.backend {
+            DatabaseBackend::PostgreSql => format!(
+                "CROSS JOIN LATERAL (
+                    SELECT request_id,tenant_id,key_id,account_id,reservation_id,created_at
+                    FROM terminal_projection_outbox t WHERE {matched} LIMIT 1
+                 ) t"
+            ),
+            DatabaseBackend::Sqlite => format!("JOIN terminal_projection_outbox t ON {matched}"),
+        };
         let statement = format!(
             "SELECT t.request_id,t.tenant_id,t.key_id,t.account_id,t.reservation_id,t.created_at
-             FROM request_records r JOIN terminal_projection_outbox t
-               ON t.request_id=r.id AND t.created_at=r.created_at AND t.tenant_id=r.tenant_id
-              AND t.key_id=r.key_id AND t.reservation_id=r.reservation_id
+             FROM request_records r {join}
              WHERE r.created_at >= {lower} AND r.created_at < {upper}
                AND (r.created_at,r.id) > ({lower},$1)
                AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 399
-               AND COALESCE(r.error_code,'')='' AND r.usage_basis='provider_reported'
-               AND t.projected_at IS NULL AND {stage}
+               AND (r.error_code IS NULL OR r.error_code='') AND r.usage_basis='provider_reported'
              ORDER BY r.created_at,r.id LIMIT $2"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(statement))
