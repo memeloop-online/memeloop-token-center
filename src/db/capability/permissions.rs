@@ -58,6 +58,16 @@ pub fn requirements(role: CapabilityRole) -> Vec<RelationOperations> {
 /// New relations are required only once their migration is registered.
 pub fn requirements_at(role: CapabilityRole, version: i64) -> Vec<RelationOperations> {
     let mut rows = requirements(role);
+    if version >= 178 && matches!(role, CapabilityRole::Worker | CapabilityRole::Control) {
+        rows.push(RelationOperations {
+            table: "upstream_quota_history",
+            operations: if matches!(role, CapabilityRole::Worker) {
+                &["SELECT", "INSERT", "UPDATE"]
+            } else {
+                &["SELECT"]
+            },
+        });
+    }
     if version >= 166
         && matches!(
             role,

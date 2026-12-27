@@ -384,6 +384,8 @@ mod exact_read_tests {
     struct ObservedStore {
         inner: InMemory,
         gets: Mutex<Vec<String>>,
+        heads: AtomicUsize,
+        next_payload: Mutex<Option<object_store::GetResultPayload>>,
         lists: AtomicUsize,
         puts: AtomicUsize,
         miss_once: AtomicBool,
@@ -425,7 +427,9 @@ mod exact_read_tests {
         async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
             // ObjectStore::head also delegates to get_opts(head=true).
             // Count payload GETs separately from metadata HEAD operations.
-            if !opts.head {
+            if opts.head {
+                self.heads.fetch_add(1, Ordering::SeqCst);
+            } else {
                 self.gets.lock().unwrap().push(path.to_string());
             }
             if self.fail_once.swap(false, Ordering::SeqCst) {
@@ -440,7 +444,12 @@ mod exact_read_tests {
                     source: "synthetic race".into(),
                 });
             }
-            self.inner.get_opts(path, opts).await
+            let head = opts.head;
+            let mut result = self.inner.get_opts(path, opts).await?;
+            if !head && let Some(payload) = self.next_payload.lock().unwrap().take() {
+                result.payload = payload;
+            }
+            Ok(result)
         }
         fn delete_stream(
             &self,
@@ -470,6 +479,60 @@ mod exact_read_tests {
         ) -> object_store::Result<()> {
             self.inner.copy_opts(from, to, opts).await
         }
+    }
+
+    #[tokio::test]
+    async fn bounded_read_uses_one_get_and_preserves_missing_objects_as_errors() {
+        let store = Arc::new(ObservedStore::default());
+        let mut archive = super::super::tests::memory_store();
+        archive.inner = store.clone();
+        let body = Bytes::from_static(b"body");
+        let location = archive.put_content(body.clone()).await.unwrap();
+        assert_eq!(
+            archive.get_bounded(&location, body.len()).await.unwrap(),
+            body
+        );
+        let missing = "missing/object";
+        let error = archive.get_bounded(missing, 4).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Storage { code: "object_storage_failed", facts }
+            if facts.kind == Some("not_found"))
+        );
+        assert_eq!(*store.gets.lock().unwrap(), [location.as_str(), missing]);
+        assert_eq!(store.heads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn bounded_read_checks_get_metadata_before_polling_and_counts_actual_chunks() {
+        use object_store::GetResultPayload;
+        let store = Arc::new(ObservedStore::default());
+        let mut archive = super::super::tests::memory_store();
+        archive.inner = store.clone();
+        let location = archive
+            .put_content(Bytes::from_static(b"ab"))
+            .await
+            .unwrap();
+        let unpollable = futures_util::stream::poll_fn(|_| panic!("oversized payload was polled"));
+        *store.next_payload.lock().unwrap() = Some(GetResultPayload::Stream(Box::pin(unpollable)));
+        let error = archive.get_bounded(&location, 1).await.unwrap_err();
+        assert_eq!(
+            error.diagnostic_category(),
+            "archive_object_exceeds_byte_read_limit"
+        );
+
+        // Metadata still reports two bytes, but a later chunk exceeds the limit.
+        let chunks = futures_util::stream::iter([
+            Ok(Bytes::from_static(b"ab")),
+            Ok(Bytes::from_static(b"c")),
+        ]);
+        *store.next_payload.lock().unwrap() = Some(GetResultPayload::Stream(Box::pin(chunks)));
+        let error = archive.get_bounded(&location, 2).await.unwrap_err();
+        assert_eq!(
+            error.diagnostic_category(),
+            "archive_object_exceeds_byte_read_limit"
+        );
+        assert_eq!(*store.gets.lock().unwrap(), [location.as_str(); 2]);
+        assert_eq!(store.heads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -472,11 +472,18 @@ async fn assert_lifecycle_contract() {
 
 #[given("a token center backed by SQLite and memory object storage")]
 async fn start_test_service(world: &mut TokenCenterWorld) {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    // Keep SQLite, its WAL and the terminal journals on the same scenario-local
+    // filesystem. Only the ephemeral SQLite fixture uses the runner's tmpfs.
+    let temp_dir = match std::env::var_os("MTC_CUCUMBER_SQLITE_DIR") {
+        Some(root) => tempfile::tempdir_in(root),
+        None => tempfile::tempdir(),
+    }
+    .expect("temporary SQLite scenario directory");
     let database_path = temp_dir.path().join("token-center.db");
     let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
     let mock = MockServer::start().await;
     let mut config = Config::for_test(database_url);
+    config.responses_request_spool_path = temp_dir.path().join("spool").display().to_string();
     config.upstream_openai_url = Some(mock.uri());
     config.upstream_anthropic_url = Some(mock.uri());
     let state = AppState::initialize(config)

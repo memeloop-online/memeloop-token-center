@@ -90,9 +90,9 @@ pub(super) fn verified_download_stream(
                                 (source, 0, true),
                             ));
                         }
-                        Some(Err(_)) => {
+                        Some(Err(error)) => {
                             return Some((
-                                Err(std::io::Error::other("archive download stream failed")),
+                                Err(std::io::Error::other(AppError::from(error))),
                                 (source, 0, true),
                             ));
                         }
@@ -102,9 +102,9 @@ pub(super) fn verified_download_stream(
 
             loop {
                 match source.next().await {
-                    Some(Err(_)) => {
+                    Some(Err(error)) => {
                         return Some((
-                            Err(std::io::Error::other("archive download stream failed")),
+                            Err(std::io::Error::other(AppError::from(error))),
                             (source, remaining, true),
                         ));
                     }
@@ -142,11 +142,9 @@ pub(super) fn verified_download_stream(
                                             (source, 0, true),
                                         ));
                                     }
-                                    Some(Err(_)) => {
+                                    Some(Err(error)) => {
                                         return Some((
-                                            Err(std::io::Error::other(
-                                                "archive download stream failed",
-                                            )),
+                                            Err(std::io::Error::other(AppError::from(error))),
                                             (source, 0, true),
                                         ));
                                     }

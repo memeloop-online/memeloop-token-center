@@ -113,9 +113,6 @@ impl ArchiveStore {
             return Ok(body.freeze());
         }
         let (store, path) = self.resolve_read(location)?;
-        if store.head(&path).await?.size > maximum as u64 {
-            return Err(AppError::storage("archive_object_exceeds_byte_read_limit"));
-        }
         Self::read_bounded_from(store.as_ref(), &path, maximum).await
     }
 
