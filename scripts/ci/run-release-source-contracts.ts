@@ -10,6 +10,8 @@ for (const script of [
   'tests/ops/candidate-publish-contract.test.ts',
   'tests/ops/readme-canonical-contract.test.ts',
   'tests/ops/request-stats-reconcile-static.ts',
+  'tests/ops/session-detail-bounded-query-contract.test.ts',
+  'tests/ops/session-list-bounded-query-contract.test.ts',
   'tests/ops/history-partition-backfill-static.ts',
   'scripts/ci/compact-runtime-probe.test.ts',
 ]) {
