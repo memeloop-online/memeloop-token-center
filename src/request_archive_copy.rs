@@ -172,8 +172,25 @@ pub(super) async fn batch(
     let (db, archive) = worker::connect_reviewed_session_archive(config)
         .await
         .map_err(|_| "session_body_recovery_initialization_failed")?;
+    run_reviewed(
+        &items,
+        digest,
+        stage,
+        async |item| execute(&db, &archive, &item.exact, stage, item.attempt).await,
+        || std::io::stdout().lock(),
+    )
+    .await
+}
+
+async fn run_reviewed<W: Write>(
+    items: &[Reviewed],
+    digest: &str,
+    stage: Stage,
+    mut run: impl AsyncFnMut(&Reviewed) -> Result<(Value, bool), &'static str>,
+    mut writer: impl FnMut() -> W,
+) -> Result<(), &'static str> {
     for (index, item) in items.iter().enumerate() {
-        let result = execute(&db, &archive, &item.exact, stage, item.attempt).await;
+        let result = run(item).await;
         let (output, proceed) = match result {
             Ok(outcome) => outcome,
             Err(code) => (json!({"error_code": code}), false),
@@ -182,7 +199,7 @@ pub(super) async fn batch(
             "batch_sha256": digest, "stage": stage, "ordinal": index + 1,
             "manifest_sha256": item.digest, "result": output
         });
-        let mut out = std::io::stdout().lock();
+        let mut out = writer();
         writeln!(out, "{receipt}")
             .and_then(|_| out.flush())
             .map_err(|_| "request_copy_receipt_failed")?;
@@ -228,6 +245,64 @@ mod tests {
     fn check(items: Vec<Value>, stage: Stage) -> Result<Vec<Reviewed>, &'static str> {
         let bytes = serde_json::to_vec(&json!({"stage":stage,"items":items})).unwrap();
         review(&bytes, &format!("{:x}", Sha256::digest(&bytes)), stage)
+    }
+
+    #[tokio::test]
+    async fn stopped_batch_records_the_failure_and_only_runs_a_new_reviewed_suffix() {
+        let stage = Stage::ProjectSession;
+        let [a, b, c] = [1, 2, 3].map(Uuid::from_u128);
+        let entries = [a, b, c].map(entry);
+        let plan = |items: &[Value]| {
+            let bytes = serde_json::to_vec(&json!({"stage":stage,"items":items})).unwrap();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            (review(&bytes, &digest, stage).unwrap(), digest)
+        };
+        let (items, digest) = plan(&entries);
+        // Quarantine B. Only unattempted C is on the newly reviewed manifest.
+        let (suffix, next) = plan(&entries[2..]);
+        assert_ne!(next, digest);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let read_only = File::open(log.path()).unwrap();
+        let ok = json!({"request_session_readable":true});
+        let error = "exact_request_archive_session_failed";
+        let stopped = Err("request_copy_batch_stopped");
+        let failed = Err("request_copy_receipt_failed");
+        for (rows, pin, sink, expected, ids) in [
+            (&items, &digest, log.as_file(), stopped, vec![a, b]),
+            (&suffix, &next, log.as_file(), Ok(()), vec![c]),
+            (&items, &digest, &read_only, failed, vec![a]),
+        ] {
+            let mut calls = Vec::new();
+            let result = run_reviewed(
+                rows,
+                pin,
+                stage,
+                async |item| {
+                    calls.push(item.exact.request_id);
+                    if item.exact.request_id == b {
+                        return Err(error);
+                    }
+                    Ok((ok.clone(), true))
+                },
+                || sink,
+            )
+            .await;
+            assert_eq!(result, expected);
+            assert_eq!(calls, ids);
+        }
+        let receipt = |batch: &str, ordinal: usize, index: usize, result: Value| {
+            json!({"batch_sha256":batch,"stage":"project-session","ordinal":ordinal,
+                "manifest_sha256":entries[index]["manifest_sha256"],"result":result})
+        };
+        assert_eq!(
+            std::fs::read_to_string(log.path()).unwrap(),
+            format!(
+                "{}\n{}\n{}\n",
+                receipt(&digest, 1, 0, ok.clone()),
+                receipt(&digest, 2, 1, json!({"error_code":error})),
+                receipt(&next, 1, 2, ok)
+            )
+        );
     }
 
     #[test]
