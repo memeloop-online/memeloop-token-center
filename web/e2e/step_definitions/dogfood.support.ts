@@ -231,7 +231,7 @@ export async function submitPortalGeneration(
   duration = '5',
   parameters: Record<string, string> = {},
   expectsDuration = kind === 'video',
-): Promise<unknown> {
+): Promise<{ request: unknown; jobId: string }> {
   const panel = page.locator('.generation-create');
   const kindSelect = panel.getByLabel('生成类型');
   await kindSelect.selectOption(kind);
@@ -274,8 +274,10 @@ export async function submitPortalGeneration(
   assert.equal(new URL(request.url()).pathname, endpoint);
   const response = await responsePromise;
   assert.equal(response.status(), 202);
+  const { job_id: jobId } = await response.json() as { job_id: string };
+  assert.match(jobId, uuidPattern);
   await assertContains(panel.getByRole('status'), '任务已创建');
-  return request.postDataJSON();
+  return { request: request.postDataJSON(), jobId };
 }
 
 export async function waitForGenerationStatus(page: Page, generationModel: string, status: string): Promise<Locator> {

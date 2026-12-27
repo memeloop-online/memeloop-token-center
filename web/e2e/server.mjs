@@ -46,7 +46,14 @@ let stopping = false;
 let stopPromise;
 let comfySequence = 0;
 let seedanceCreateCount = 0;
-let blockerActive = false;
+let generationBlocker;
+function releaseGenerationBlocker() {
+  if (!generationBlocker) return false;
+  generationBlocker.writeHead(400, { 'content-type': 'application/json' });
+  generationBlocker.end(JSON.stringify({ error: { message: 'deterministic worker blocker released' } }));
+  generationBlocker = undefined;
+  return true;
+}
 const pendingSessionResponses = new Set();
 const pendingSessionWaiters = new Set();
 let sessionFixtureReleased = false;
@@ -146,7 +153,12 @@ const upstream = createServer((request, response) => {
     }
     if (request.method === 'GET' && requestUrl.pathname === '/__e2e/blocker-active') {
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      response.end(JSON.stringify({ active: blockerActive }));
+      response.end(JSON.stringify({ active: Boolean(generationBlocker) }));
+      return;
+    }
+    if (request.method === 'POST' && requestUrl.pathname === '/__e2e/blocker-release') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ released: releaseGenerationBlocker() }));
       return;
     }
     if (request.method === 'GET' && requestUrl.pathname === '/__e2e/generation-counts') {
@@ -258,12 +270,12 @@ const upstream = createServer((request, response) => {
         return;
       }
       if (prompt === 'browser-worker-blocker') {
-        blockerActive = true;
-        setTimeout(() => {
-          blockerActive = false;
-          response.writeHead(400, { 'content-type': 'application/json' });
-          response.end(JSON.stringify({ error: { message: 'deterministic worker blocker released' } }));
-        }, 5_000);
+        // Hold the single worker until the portal DELETE settles, not for a guessed UI latency.
+        if (generationBlocker) return response.writeHead(409).end();
+        generationBlocker = response;
+        response.once('close', () => {
+          if (generationBlocker === response) generationBlocker = undefined;
+        });
         return;
       }
       comfySequence += 1;
@@ -343,6 +355,7 @@ const upstream = createServer((request, response) => {
 });
 
 function closeUpstream() {
+  releaseGenerationBlocker();
   return new Promise((resolveClose) => upstream.close(() => resolveClose()));
 }
 
