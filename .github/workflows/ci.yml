@@ -942,11 +942,7 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - uses: ./.github/actions/local-postgres
         if: runner.environment == 'self-hosted'
-      - uses: ./.github/actions/local-debian-tools
-        if: runner.environment == 'self-hosted'
-        with:
-          profile: migration
-      - name: Install PostgreSQL and SQLite clients for migration acceptance
+      - name: Install PostgreSQL client for migration acceptance
         if: runner.environment != 'self-hosted'
         timeout-minutes: 15
         env:
@@ -958,7 +954,7 @@ jobs:
           apt_sources=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 update
           sudo apt-get "${apt_sources[@]}" -o Acquire::Retries=3 -o DPkg::Lock::Timeout=60 \
-            install --yes --no-install-recommends postgresql-client sqlite3
+            install --yes --no-install-recommends postgresql-client
       - name: SQLite and PostgreSQL migration and replay smoke test
         env:
           MTC_KEY_PEPPER: ci-key-pepper-with-more-than-thirty-two-bytes
@@ -975,7 +971,21 @@ jobs:
             if [ "$backend" = sqlite ]; then
               database="$RUNNER_TEMP/migration-smoke.sqlite"
               export MTC_DATABASE_URL="sqlite://$database?mode=rwc"
-              sql() { sqlite3 -batch -bail "$database" "$1"; }
+              # Node is already pinned for this job. The gateway still runs every
+              # migration; this helper only edits fixtures and reads ledger rows.
+              sql() {
+                node -e '
+                  const { DatabaseSync } = require("node:sqlite");
+                  const [, path, sql] = process.argv;
+                  const db = new DatabaseSync(path);
+                  if (/^\s*SELECT\b/i.test(sql)) {
+                    for (const row of db.prepare(sql).iterate()) console.log(Object.values(row).join("|"));
+                  } else {
+                    db.exec(sql);
+                  }
+                  db.close();
+                ' "$database" "$1"
+              }
             else
               export MTC_DATABASE_URL="postgres://token_center:token_center@127.0.0.1:5432/memeloop_token_center_test"
               sql() { psql -X -v ON_ERROR_STOP=1 -qAt "$MTC_DATABASE_URL" -c "$1"; }
