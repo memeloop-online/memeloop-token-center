@@ -150,11 +150,9 @@ const browserSourceInputs = new Set([
   'src/api/web.rs',
   'src/provider/catalog.rs',
   'src/db/credentials/service_tokens.rs',
-  'src/db/requests/conversations.rs',
-  'src/db/session_analytics.rs',
 ]);
 const browserUnchanged = verifiedPr && paths.every(path =>
-  !browserSourceInputs.has(path) && (/^src\/.+\.rs$/.test(path) || runtimeInputs.has(path) || forwardingInputs.has(path)));
+  !browserSourceInputs.has(path) && (/^src\/.+\.rs$/.test(path) || path.startsWith('tests/ops/') || runtimeInputs.has(path) || forwardingInputs.has(path)));
 const browserContracts = web && !browserUnchanged;
 
 // The migrate CLI and the fixed PostgreSQL plan probes do not run proxy routing

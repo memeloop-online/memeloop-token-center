@@ -166,13 +166,14 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[statsLock, 'scripts/maintenance/reconcile-observability-day.sql', 'tests/ops/request-stats-reconcile-static.ts'], runtimeOnly],
       [['src/db/requests/lifecycle.rs', 'src/db/requests/metered_usage_write.rs',
         'src/db/requests/metered_usage_write/daily.rs', terminal], runtimeOnly],
-      [[conversation], full],
+      [[conversation], requestOnly],
+      [[conversation, 'tests/ops/helm-packaging-contract.test.ts'], rustWithoutBrowser],
       [[manifest, 'src/provider/catalog.rs', 'src/oauth.rs'], fullPlugin],
-      [['src/db/migrations/observation_prefix.rs', conversation, 'src/db/requests/conversations/prefix_storage.rs'], full],
+      [['src/db/migrations/observation_prefix.rs', conversation, 'src/db/requests/conversations/prefix_storage.rs'], requestOnly],
       [['src/db/requests/conversations/prefix_storage.rs'], requestOnly],
       [[manifest, 'src/api/codex_transport/bad_request.rs', 'src/api/proxy/routing.rs', 'src/api/proxy/routing/codex/retry.rs',
         'src/plugin/provider_forward.rs', 'src/plugin/provider_forward/retry.rs'], { ...runtimeOnly, plugin_installer: 'true' }],
-      [[conversation, 'src/db/requests/conversations/archive_readiness_tests.rs', terminal, 'src/worker.rs'], full],
+      [[conversation, 'src/db/requests/conversations/archive_readiness_tests.rs', terminal, 'src/worker.rs'], requestOnly],
       [['src/db/allocation.rs', 'src/db/allocation_history.rs'], runtimeOnly],
       ...['src/config.rs', 'src/db/stats_lock_extra.rs']
         .map((other): [string[], typeof full] => [[statsLock, other], rustWithoutBrowser]),
@@ -186,7 +187,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[docs, 'docs/docs/guide.md'], staticContractsOnly],
       [[docs, leaf], fullPlugin],
       [['src/db/requests/stats.rs'], requestOnly],
-      [[leaf, 'src/db/requests/conversations.rs'], full],
+      [[leaf, 'src/db/requests/conversations.rs'], requestOnly],
       [[sql, 'ops/postgres/README.md', 'ops/postgres/history-partition-backfill.sql'], staticContractsOnly],
       [['ops/postgres/unknown.sql'], full],
       [[sql, 'ops/postgres/unknown.sql'], full],
@@ -195,10 +196,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       [[sql, 'migrations/postgres/0001_init.sql'], fullPlugin],
     ];
     for (const other of [
-      'web/App.tsx', 'openapi/openapi.yaml', 'src/db/credentials/service_tokens.rs', 'src/db/session_analytics.rs',
+      'web/App.tsx', 'openapi/openapi.yaml', 'src/db/credentials/service_tokens.rs',
       'src/db/requests/data.sql', 'unknown.txt', sql,
     ]) matrix.push([[leaf, other], fullPlugin]);
-    for (const other of ['src/bin/install-plugin-oci.rs', 'src/api/routes/control.rs',
+    for (const other of ['src/bin/install-plugin-oci.rs', 'src/api/routes/control.rs', 'src/db/session_analytics.rs',
       'src/db/plugin_installer_network.rs', 'src/db/requests_extra.rs']) matrix.push([[leaf, other], rustWithoutBrowser]);
     for (const [paths, expected, fileListScope] of matrix) {
       git('read-tree', actualBase);
