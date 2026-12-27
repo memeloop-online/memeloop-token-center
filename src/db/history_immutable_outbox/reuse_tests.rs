@@ -177,6 +177,27 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
         .execute(&mut *tx)
         .await
         .unwrap();
+    // The operator view requires a tenant-scoped key or a retained reservation.
+    let principal = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO principals(id,tenant_id,external_id,created_at) VALUES($1,$2,$1,1000)",
+    )
+    .bind(&principal)
+    .bind(&tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,
+         status,credential_generation,created_at,updated_at)
+         VALUES($1,$2,$3,$1,'fixture','USD','{}','active',1,1000,1000)",
+    )
+    .bind(&key)
+    .bind(&tenant)
+    .bind(&principal)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,created_at,model,protocol,
          status_class,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,
