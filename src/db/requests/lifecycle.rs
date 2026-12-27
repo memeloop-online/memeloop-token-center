@@ -2870,10 +2870,12 @@ pub(crate) async fn request_event_candidate_after_lock(
             let sql = format!(
                 "SELECT event_at, event_id FROM request_events WHERE event_at >= {now} ORDER BY event_at DESC, event_id DESC LIMIT 1"
             );
-            sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .persistent(false)
+            // Only the typed i64 varies. Use the simple protocol so each new
+            // timestamp doesn't cost a prepare round trip under the cursor.
+            let tip = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
                 .fetch_optional(&mut **transaction)
-                .await?
+                .await?;
+            tip.as_ref().map(sqlx::FromRow::from_row).transpose()?
         } else {
             sqlx::query_as(
                 "SELECT event_at, event_id FROM request_events ORDER BY event_at DESC, event_id DESC LIMIT 1",
