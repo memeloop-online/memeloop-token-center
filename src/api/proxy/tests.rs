@@ -3269,10 +3269,19 @@ async fn assert_exactly_once_side_effects_for(
     // Once claimed, drive the real worker to completion outside that wait budget:
     // parsing an archived 64 MiB stream is not a request-delivery deadline.
     let mut discovery_budget = Duration::from_secs(10);
+    let mut claim_turn = 0;
+    let mut empty_polls = 0;
+    let mut deferred = 0;
+    let mut backoff = false;
     loop {
         let started = tokio::time::Instant::now();
         let tasks = tokio::time::timeout(discovery_budget, async {
             loop {
+                // Empty claims still open SQLite write transactions. Leave room
+                // for the publisher; charge every pause to the discovery budget.
+                if backoff {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 for pending_id in fixture
                     .state
                     .db
@@ -3297,12 +3306,15 @@ async fn assert_exactly_once_side_effects_for(
                             .unwrap()
                     );
                 }
+                // Match the worker's terminal-projection fence, not the
+                // unrestricted claim used to prepare bodies ahead of stats.
                 let tasks = fixture
                     .state
                     .db
-                    .claim_conversation_archive_tasks(archive_owner, 32)
+                    .claim_conversation_archive_tasks_from_turn(archive_owner, 32, claim_turn)
                     .await
                     .unwrap();
+                claim_turn += 1;
                 if !tasks.is_empty() {
                     return Some(tasks);
                 }
@@ -3316,20 +3328,28 @@ async fn assert_exactly_once_side_effects_for(
                 if observation_count == 1 {
                     return None;
                 }
-                tokio::task::yield_now().await;
+                empty_polls += 1;
+                backoff = true;
             }
         })
         .await
-        .expect("conversation archive publication/claim");
+        .unwrap_or_else(|_| {
+            panic!(
+                "conversation archive publication/claim: request={request_id}, turns={claim_turn}, empty={empty_polls}, deferred={deferred}"
+            )
+        });
         discovery_budget = discovery_budget.saturating_sub(started.elapsed());
         let Some(tasks) = tasks else { break };
+        backoff = true;
         for task in tasks {
             if !crate::worker::archive_session_body(&fixture.state, archive_owner, task.request_id)
                 .await
                 .unwrap()
             {
+                deferred += 1;
                 continue;
             }
+            backoff = false;
             assert!(
                 !fixture
                     .state
