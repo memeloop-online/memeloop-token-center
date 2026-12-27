@@ -900,8 +900,8 @@ pub(crate) async fn refresh_polling_credential(
         .then(|| polling_account_id(credential))
         .transpose()?;
     if !wire.identity_fields.is_empty()
-        && credential.adapter_state().is_some()
         && current_account_id.is_none()
+        && credential.provider_identity_state()?.is_some()
     {
         return Err(polling_identity_error());
     }
@@ -954,13 +954,15 @@ pub(crate) async fn refresh_polling_credential(
     }
     let adapter_state = match refreshed_account_id {
         _ if current_account_id.is_some() => credential.adapter_state().cloned(),
-        Some(account_id) => Some(
-            serde_json::to_value(PollingIdentity {
-                schema: LEGACY_IDENTITY_SCHEMA.to_owned(),
-                account_id,
-            })
-            .map_err(|_| AppError::internal("polling_refresh_state"))?,
-        ),
+        Some(account_id) => {
+            let mut state = credential
+                .adapter_state()
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            state["schema"] = Value::String(LEGACY_IDENTITY_SCHEMA.to_owned());
+            state["account_id"] = Value::String(account_id);
+            Some(state)
+        }
         None => credential.adapter_state().cloned(),
     };
     Ok(UpstreamCredential::OAuth {
@@ -1230,7 +1232,18 @@ mod tests {
                 json!({"session":"new","account":{"id":"original"},"renewal":"rotated"}),
             ),
             ("/switch", json!({"session":"new","accountId":"different"})),
+            (
+                "/adopt",
+                json!({"session":"new","accountId":"original","renewal":"rotated"}),
+            ),
         ] {
+            if route == "/adopt" {
+                let patch = current.provider_adapter_secret_patch().unwrap().unwrap();
+                if let UpstreamCredential::OAuth { adapter_state, .. } = &mut current {
+                    *adapter_state = None;
+                }
+                current = current.with_provider_adapter_secret_patch(&patch).unwrap();
+            }
             Mock::given(method("POST"))
                 .and(path(route))
                 .and(header("authorization", "Bearer refresh-secret"))

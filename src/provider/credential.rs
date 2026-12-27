@@ -353,6 +353,9 @@ impl UpstreamCredential {
             && let Some(Value::Object(object)) = &mut state
         {
             object.remove(PROVIDER_ADAPTER_SECRET_PATCH_KEY);
+            if object.is_empty() {
+                return Ok(None);
+            }
         }
         Ok(state)
     }
