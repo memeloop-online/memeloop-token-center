@@ -795,8 +795,7 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(packaging?.steps?.find((step) => step.name === name)?.if, backupIf, name);
   }
   for (const name of backupPackagingArtifacts) {
-    const step = packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name);
-    assert.equal(step?.if, backupIf, name);
+    assert.equal(packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)?.if, backupIf, name);
   }
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
   assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
