@@ -76,9 +76,10 @@ env:
     echo "path=$path" >> "$GITHUB_OUTPUT"
 
 concurrency:
-  # Supersede older runs for the same PR or master push; other events remain independent.
+  # Keep the running master push and only the newest pending push (default queue).
+  # Only a newer run of the same PR may interrupt work in progress.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || format('run-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:

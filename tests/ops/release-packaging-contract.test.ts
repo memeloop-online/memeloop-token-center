@@ -596,14 +596,12 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(occurrences(workflows, 'actions/checkout@'), occurrences(workflows, 'persist-credentials: false'));
 
   const parsed = parse(workflow) as Workflow;
-  assert.match(parsed.concurrency?.group ?? '', /^ci-\$\{\{ github\.workflow \}\}-/);
-  assert.match(parsed.concurrency?.group ?? '', /github\.event_name == 'pull_request'/);
-  assert.match(parsed.concurrency?.group ?? '', /github\.event\.pull_request\.number/);
-  assert.match(parsed.concurrency?.group ?? '', /github\.run_id/);
-  const cancelInProgress = parsed.concurrency?.['cancel-in-progress'];
-  assert.equal(typeof cancelInProgress, 'string');
-  assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'pull_request'/);
-  assert.match(String(cancelInProgress ?? ''), /github\.event_name == 'push'.*github\.ref == 'refs\/heads\/master'/);
+  // Default single pending slot: master pushes coalesce without interrupting
+  // publication. Tags and manual runs keep their own run-scoped groups.
+  assert.deepEqual(parsed.concurrency, {
+    group: "ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || format('run-{0}', github.run_id)) }}",
+    'cancel-in-progress': "${{ github.event_name == 'pull_request' }}",
+  });
   const memoryBinary = parsed.jobs?.['memory-binary'];
   const releaseInputAssembly = parsed.jobs?.['release-input-assembly'];
   const rust = parsed.jobs?.rust;
