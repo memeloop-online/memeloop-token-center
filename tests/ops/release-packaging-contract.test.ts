@@ -540,8 +540,14 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   inOrder(prepare?.run ?? '', [
     'set -euo pipefail', 'docker pull', 'exit 0', 'install -m600 "$archive" crane.tar.gz', `! ${checksum}; then`,
     'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
-    'tar -xzf crane.tar.gz crane', './crane config --platform linux/amd64 "$installer"',
-    './crane export --platform linux/amd64 "$installer"',
+    'tar -xzf crane.tar.gz crane', 'retry_registry_read()',
+    '(GET|HEAD) [^ ]+ unexpected status code (502|503|504)( |$)', 'tail -n 1 crane.err',
+    'attempt < 3 && status < 124', 'exit "$status"',
+    'for attempt in 1 2 3', './crane config --platform linux/amd64 "$installer" > config.json 2> crane.err',
+    'retry_registry_read config "$attempt" "$?"', 'done',
+    `jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision' config.json`,
+    'for attempt in 1 2 3', './crane export --platform linux/amd64 "$installer" "installer-$attempt.tar" 2> crane.err',
+    'mv "installer-$attempt.tar" installer.tar', 'retry_registry_read export "$attempt" "$?"',
   ]);
   assert.ok(prepare?.run?.includes('installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"'));
 });

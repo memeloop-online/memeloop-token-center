@@ -47,17 +47,40 @@ runs:
         fi
         echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict
         tar -xzf crane.tar.gz crane
-        ./crane config --platform linux/amd64 "$installer" |
-          jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision'
+        retry_registry_read() {
+          local operation=$1 attempt=$2 status=$3 last
+          local transient='^Error:.* (GET|HEAD) [^ ]+ unexpected status code (502|503|504)( |$)'
+          # Earlier "retrying" lines may precede a permanent failure.
+          last=$(tail -n 1 crane.err)
+          if [[ $last =~ $transient ]]; then
+            echo "Installer $operation attempt $attempt: HTTP ${BASH_REMATCH[2]}" >&2
+            if (( attempt < 3 && status < 124 )); then
+              sleep "$attempt"
+              return
+            fi
+          else
+            echo "Installer $operation failed (exit $status); not retrying" >&2
+          fi
+          exit "$status"
+        }
+        for attempt in 1 2 3; do
+          if timeout 60 ./crane config --platform linux/amd64 "$installer" > config.json 2> crane.err; then
+            break
+          else
+            retry_registry_read config "$attempt" "$?"
+          fi
+        done
+        jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision' config.json
         # An interrupted layer can leave a partial tar. Start each attempt
         # with a fresh output and keep the same pinned installer digest.
         for attempt in 1 2 3; do
           echo "Exporting pinned installer (attempt $attempt)"
-          if timeout 300 ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar"; then
+          if timeout 300 ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar" 2> crane.err; then
             mv "installer-$attempt.tar" installer.tar
             break
+          else
+            retry_registry_read export "$attempt" "$?"
           fi
-          if [[ "$attempt" == 3 ]]; then exit 1; fi
         done
         for binary in install-plugin-oci cosign; do
           tar -xOf installer.tar "usr/local/bin/$binary" > "$binary"
