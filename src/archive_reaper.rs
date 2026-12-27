@@ -236,10 +236,7 @@ impl ArchiveReaper {
         archive
             .source_recovery_scan()
             .for_each_concurrent(concurrency.max(1), |entry| async move {
-                let replay = async {
-                    let key = entry?;
-                    self.database.replay_source_receipt(&key).await
-                };
+                let replay = async { self.database.replay_listed_source_receipt(entry?).await };
                 match tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, replay).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => tracing::warn!(

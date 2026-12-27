@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
-use object_store::{PutMode, PutOptions, PutPayload, path::Path};
+use futures_util::{Stream, StreamExt, stream};
+use object_store::{
+    GetOptions, GetResult, ObjectStore, PutMode, PutOptions, PutPayload, path::Path,
+};
 
 use super::{
     ArchiveStore,
@@ -8,17 +12,85 @@ use super::{
 };
 use crate::error::AppError;
 
+#[derive(Clone)]
+pub(super) struct RootBackend {
+    pub store: Arc<dyn ObjectStore>,
+    pub frozen: bool,
+}
+
+pub(super) fn routed_root(key: &str) -> bool {
+    super::path::is_history_root_location(key)
+        || (key.starts_with("request-source-recovery/")
+            && super::request_source_recovery::is_receipt_location(key))
+}
+
 impl ArchiveStore {
+    // Keep the logical keys in historical snapshots unchanged. Use the same
+    // physical namespace before and after installing the full cutover overlay.
+    pub(super) fn root_writer(&self) -> Result<Arc<dyn ObjectStore>, AppError> {
+        match self.cas_backend_identity()? {
+            Some(id) => Ok(super::cutover::primary(
+                self.bound_backend(id)?.store.clone(),
+            )),
+            None if self.legacy_staging.is_none() => Ok(self.inner.clone()),
+            None => Err(AppError::storage("archive_object_backend_missing")),
+        }
+    }
+
+    pub(super) fn root_sources(&self) -> impl Iterator<Item = RootBackend> + use<> {
+        let active = self.bound_objects.as_ref().map(|b| RootBackend {
+            store: super::cutover::primary(b.store.clone()),
+            frozen: false,
+        });
+        let historical = self.historical_objects.as_ref().map(|b| RootBackend {
+            store: super::cutover::primary(b.store.clone()),
+            frozen: true,
+        });
+        let legacy = RootBackend {
+            store: self.legacy_staging.as_ref().unwrap_or(&self.inner).clone(),
+            frozen: self.legacy_staging.is_some(),
+        };
+        active.into_iter().chain(historical).chain([legacy])
+    }
+
+    pub(super) async fn find_root(
+        &self,
+        path: &Path,
+        options: GetOptions,
+    ) -> Result<(RootBackend, GetResult), AppError> {
+        for source in self.root_sources() {
+            match source.store.get_opts(path, options.clone()).await {
+                Ok(result) => return Ok((source, result)),
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(AppError::NotFound)
+    }
+
     /// Stream durable root identities, independently of optional SQL indexes.
     /// CAS bodies, staging objects and evictable request caches are excluded.
     /// Consumers must not assume backend listing order or retain a list cursor.
     pub fn durable_roots(&self) -> impl Stream<Item = Result<String, AppError>> + Send + '_ {
+        // Only explicit inventory walks tenant prefixes. The reaper lists
+        // just the receipt inbox, never this full inventory.
+        let extra = self
+            .bound_objects
+            .iter()
+            .filter(|_| self.legacy_staging.is_none())
+            .chain(&self.historical_objects)
+            .map(|b| super::cutover::primary(b.store.clone()));
+        let history = stream::iter(extra)
+            .flat_map(|store| store.list(Some(&Path::from("tenants"))))
+            .filter(|entry| {
+                std::future::ready(match entry {
+                    Ok(meta) => super::path::is_history_root_location(meta.location.as_ref()),
+                    Err(_) => true,
+                })
+            });
         self.inner
             .list(Some(&Path::from("tenants")))
-            .chain(
-                self.inner
-                    .list(Some(&Path::from(super::request_source_recovery::INBOX))),
-            )
+            .chain(history)
             .filter_map(|entry| async move {
                 match entry {
                     Ok(entry) if is_durable_root_location(entry.location.as_ref()) => {
@@ -28,6 +100,10 @@ impl ArchiveStore {
                     Err(error) => Some(Err(error.into())),
                 }
             })
+            .chain(
+                self.source_recovery_scan()
+                    .map(|entry| entry.map(|item| item.location)),
+            )
     }
 
     /// Restore an independently verified durable root without replacing any
@@ -42,14 +118,34 @@ impl ArchiveStore {
             let root = super::HistoryArchiveRoot::decode(location, &bytes)?;
             self.verify_tenant_content(root.tenant_id, &root.object)
                 .await?;
+            // Historical snapshots carry only a logical root key. Never
+            // shadow an earlier owner with a different key_id or CAS locator.
+            if self.bound_objects.is_some() || self.historical_objects.is_some() {
+                match self.find_root(&path, GetOptions::default()).await {
+                    Err(AppError::NotFound) => (),
+                    Err(error) => return Err(error),
+                    Ok((_, result)) => {
+                        if Self::bounded_result(result, bytes.len()).await? != bytes {
+                            return Err(AppError::Conflict(
+                                "history archive root content conflict".into(),
+                            ));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
         }
         if super::request_source_recovery::is_receipt_location(location) {
             let receipt = super::request_source_recovery::SourceReceipt::decode(location, &bytes)?;
             self.verify_tenant_content(receipt.tenant_id, &receipt.object)
                 .await?;
         }
-        match self
-            .inner
+        let store = if routed_root(location) {
+            self.root_writer()?
+        } else {
+            self.inner.clone()
+        };
+        match store
             .put_opts(
                 &path,
                 PutPayload::from_bytes(bytes.clone()),
@@ -60,9 +156,10 @@ impl ArchiveStore {
             )
             .await
         {
-            Ok(_) => Ok(()),
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                if self.get_bounded(location, bytes.len()).await? == bytes {
+            Ok(_) if !routed_root(location) => Ok(()),
+            // A fallback copy is not evidence that this write was durable.
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {
+                if Self::read_bounded_from(store.as_ref(), &path, bytes.len()).await? == bytes {
                     Ok(())
                 } else {
                     Err(AppError::Conflict("durable root content conflict".into()))
