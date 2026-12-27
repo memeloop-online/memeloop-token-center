@@ -62,6 +62,13 @@ impl TransportProxyGroups {
                 tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
+        Ok(())
+    }
+
+    pub(crate) fn start_signal_merge(
+        self: &Arc<Self>,
+        database_url: &str,
+    ) -> Result<(), sqlx::Error> {
         let signal_pool: AnyPool = labeled_pool_options(database_url, "mtc-proxy-signal")
             .max_connections(1)
             .acquire_timeout(Duration::from_secs(10))

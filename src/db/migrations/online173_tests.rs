@@ -59,6 +59,71 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn postgres_semantic_retirement_uses_due_order_and_exact_writer_probe() {
+    use crate::db::semantic_archive_binding::SEMANTIC_RETIREMENT_PAGE;
+
+    let fixture = Fixture::new().await;
+    let mut connection = fixture.database.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE conversation_projection_outbox (
+            request_id TEXT PRIMARY KEY, tenant_id TEXT, semantic_snapshot_json TEXT,
+            projected_at BIGINT, lease_owner TEXT, lease_expires_at BIGINT, observed_at BIGINT);
+         INSERT INTO conversation_projection_outbox
+            SELECT i::text,'t','{}',1,CASE WHEN i%10=0 THEN 'semantic-raw-retire-v1' END,i,i
+            FROM generate_series(1,10000) i;
+         INSERT INTO conversation_projection_outbox VALUES
+            ('b','t','{}',1,'semantic-raw-retire-v1',NULL,1),
+            ('a','t','{}',1,'semantic-raw-retire-v1',0,1),
+            ('c','t','{}',1,'semantic-raw-retire-v1',NULL,2),
+            ('pending','t','{}',NULL,'semantic-raw-retire-v1',0,0);
+         CREATE TABLE archive_staging_attempts (owner_id TEXT, state TEXT);
+         INSERT INTO archive_staging_attempts
+            SELECT i::text,CASE WHEN i%2=0 THEN 'writing' ELSE 'bound' END
+            FROM generate_series(1,10000) i;
+         ANALYZE conversation_projection_outbox;
+         ANALYZE archive_staging_attempts",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    for index in [
+        post_commit_indexes::SEMANTIC_RETIREMENT,
+        post_commit_indexes::STAGING_WRITER,
+    ] {
+        index.ensure(&mut connection).await.unwrap();
+        index.ensure(&mut connection).await.unwrap();
+    }
+    let ids: Vec<String> = sqlx::query_scalar(SEMANTIC_RETIREMENT_PAGE)
+        .fetch_all(&mut *connection)
+        .await
+        .unwrap();
+    assert_eq!(ids, ["a", "b", "c", "10"]);
+    for (query, expected) in [
+        (
+            SEMANTIC_RETIREMENT_PAGE,
+            "conversation_semantic_retirement_due_idx",
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM archive_staging_attempts WHERE owner_id='absent' AND state='writing')",
+            "archive_staging_writing_owner_idx",
+        ),
+    ] {
+        let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("EXPLAIN {query}")))
+            .fetch_all(&mut *connection)
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains(expected), "{plan}");
+        assert!(
+            !plan.contains("Sort") && !plan.contains("Seq Scan"),
+            "{plan}"
+        );
+    }
+    drop(connection);
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
 async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
     let fixture = Fixture::new().await;
@@ -66,6 +131,8 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
     sqlx::raw_sql(
         "CREATE TABLE terminal_projection_outbox (
             request_id TEXT PRIMARY KEY, completed_at BIGINT NOT NULL, projected_at BIGINT,
+            tenant_id TEXT NOT NULL DEFAULT 'tenant', key_id TEXT NOT NULL DEFAULT 'key',
+            session_id TEXT NOT NULL DEFAULT 'unlinked:key',
             lease_owner TEXT, lease_expires_at BIGINT);
          CREATE INDEX terminal_projection_pending_idx ON terminal_projection_outbox
             (projected_at, lease_expires_at, completed_at, request_id);
@@ -132,9 +199,39 @@ async fn postgres_terminal_claim_reuses_ordered_index_and_avoids_sort() {
             "{keys}"
         );
     }
+    verify_terminal_session_merge_index(&mut connection).await;
     verify_unknown_recovery_index(&mut connection).await;
     drop(connection);
     fixture.cleanup().await;
+}
+
+async fn verify_terminal_session_merge_index(connection: &mut sqlx::AnyConnection) {
+    sqlx::raw_sql(
+        "UPDATE terminal_projection_outbox SET projected_at=completed_at, session_id='source'
+         WHERE request_id IN ('1','2');
+         ANALYZE terminal_projection_outbox",
+    )
+    .execute(&mut *connection)
+    .await
+    .unwrap();
+    post_commit_indexes::TERMINAL_SESSION
+        .ensure(connection)
+        .await
+        .unwrap();
+    let plan = sqlx::query_scalar::<_, String>(
+        "EXPLAIN UPDATE terminal_projection_outbox SET session_id = $1
+         WHERE tenant_id = $2 AND key_id = $3 AND session_id = $4",
+    )
+    .bind("target")
+    .bind("tenant")
+    .bind("key")
+    .bind("source")
+    .fetch_all(&mut *connection)
+    .await
+    .unwrap()
+    .join("\n");
+    assert!(plan.contains("terminal_projection_session_idx"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
 }
 
 async fn verify_unknown_recovery_index(connection: &mut sqlx::AnyConnection) {

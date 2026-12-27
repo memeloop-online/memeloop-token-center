@@ -210,8 +210,12 @@ pub(super) async fn write_metered_request_fact_in_transaction(
     direction: i64,
 ) -> Result<(), AppError> {
     if project_session_rollups {
-        add_request_fact_to_session_rollup_in_transaction(transaction, request_id, direction)
-            .await?;
+        super::super::session_rollup::add_request_fact_to_session_rollup_with_stats_gate_held(
+            transaction,
+            request_id,
+            direction,
+        )
+        .await?;
     }
     update_metered_request_analysis_in_transaction(
         transaction,

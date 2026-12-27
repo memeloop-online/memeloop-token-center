@@ -16,6 +16,25 @@ pub(super) const TERMINAL_ORDER: Index = Index {
     predicate: Some("(projected_at IS NULL)"),
 };
 
+// Cluster merges move even completed snapshots under the exclusive stats
+// gate. Probe by source cluster UUID; the UPDATE still checks tenant and key.
+pub(super) const TERMINAL_SESSION: Index = Index {
+    name: "terminal_projection_session_idx",
+    table: "terminal_projection_outbox",
+    keys: "session_id",
+    predicate: None,
+};
+
+// Once facts commit, notification-only backlog must not lengthen either
+// direction of the facts queue, even when no new work remains.
+pub(super) const TERMINAL_FACT_ORDER: Index = Index {
+    name: "terminal_pending_fact_order_idx",
+    predicate: Some(
+        "((projected_at IS NULL) AND (statistics_outcome IS NULL) AND (usage_basis = 'provider_reported'::text) AND (error_code = ''::text))",
+    ),
+    ..TERMINAL_ORDER
+};
+
 pub(super) const SESSION_DUE: Index = Index {
     name: "conversation_pending_due_idx",
     table: "conversation_projection_outbox",
@@ -40,6 +59,26 @@ pub(super) const SESSION_REBUILD: Index = Index {
     ..SESSION_DUE
 };
 
+// Retirement runs after projection, outside all the pending-only indexes.
+// Keep the NULL-as-zero retry order of SEMANTIC_RETIREMENT_PAGE.
+pub(super) const SEMANTIC_RETIREMENT: Index = Index {
+    name: "conversation_semantic_retirement_due_idx",
+    table: "conversation_projection_outbox",
+    keys: "( CASE WHEN lease_expires_at IS NULL THEN '0'::bigint ELSE lease_expires_at END), observed_at, request_id",
+    predicate: Some(
+        "((projected_at IS NOT NULL) AND (lease_owner = 'semantic-raw-retire-v1'::text))",
+    ),
+};
+
+// Both retirement and retention check for an active writer across owner
+// kinds. The general owner index starts with owner_kind, not owner_id.
+pub(super) const STAGING_WRITER: Index = Index {
+    name: "archive_staging_writing_owner_idx",
+    table: "archive_staging_attempts",
+    keys: "owner_id",
+    predicate: Some("(state = 'writing'::text)"),
+};
+
 pub(super) const SESSION_RECENT: Index = Index {
     name: "conversation_pending_recent_idx",
     table: "conversation_projection_outbox",
@@ -55,6 +94,16 @@ pub(super) const EDGE_SOURCE: Index = Index {
     table: "conversation_edges",
     keys: "from_observation_id",
     predicate: None,
+};
+
+// Keep historical holds out of the ordered scan for every cleanup batch.
+pub(super) const ELIGIBLE_CLEANUP: Index = Index {
+    name: "archive_staging_eligible_cleanup_idx",
+    table: "archive_staging_attempts",
+    keys: "next_cleanup_at, lease_expires_at, attempt_id",
+    predicate: Some(
+        "((state = 'cleanup_pending'::text) AND ((historical_retirement IS NULL) OR (historical_retirement ~~ 'verified:%'::text)))",
+    ),
 };
 
 pub(super) const UNKNOWN_RECOVERY: Index = Index {

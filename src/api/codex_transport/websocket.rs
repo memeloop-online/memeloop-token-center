@@ -75,7 +75,9 @@ impl Default for Session {
 
 #[derive(Default)]
 struct State {
-    idle: Option<Box<Native>>,
+    idle: Option<Box<Native<upstream::Idle>>>,
+    // A stateless commit may preserve an older native socket for branching.
+    latest_native: bool,
     empty_warmup: Option<String>,
     stateless: Option<Stateless>,
 }
@@ -160,8 +162,8 @@ enum Pending {
     },
 }
 
-struct Native {
-    socket: Socket,
+struct Native<S = Socket> {
+    socket: S,
     identity: Identity,
     response: String,
     created_at: Instant,
@@ -185,6 +187,7 @@ pub(in crate::api) struct Turn {
     previous: Option<String>,
     pending: Arc<Mutex<Option<Pending>>>,
     failure: Arc<OnceLock<(u16, &'static str)>>,
+    pub(in crate::api) confirmed_interrupt: Arc<OnceLock<()>>,
     downstream: tokio::sync::watch::Receiver<()>,
     native: Arc<Mutex<Option<Binding>>>,
     pin: Option<(Uuid, Uuid)>,
@@ -266,6 +269,20 @@ impl<'a> WireSession<'a> {
 }
 
 impl Session {
+    pub(in crate::api) async fn idle_disconnected(&self) {
+        let signal = self.state.lock().ok().and_then(|state| {
+            state
+                .idle
+                .as_ref()
+                .filter(|_| state.latest_native)
+                .map(|idle| idle.socket.disconnected.clone())
+        });
+        match signal {
+            Some(signal) => signal.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub(in crate::api) fn prepare(
         &self,
         request: &mut Value,
@@ -341,6 +358,7 @@ impl Session {
                 previous,
                 pending: Arc::default(),
                 failure: Arc::default(),
+                confirmed_interrupt: Arc::default(),
                 downstream,
                 native: Arc::default(),
                 pin,
@@ -612,19 +630,28 @@ impl Turn {
         {
             match pending.take() {
                 Some(Pending::Native(native)) => {
+                    state.latest_native = true;
                     let response = native.response.clone();
                     let rule = native
                         .identity
                         .protocol
                         .as_ref()
                         .and_then(|protocol| protocol.control.clone());
-                    state.idle = Some(native);
+                    state.idle = Some(Box::new(Native {
+                        socket: upstream::Idle::start(native.socket),
+                        identity: native.identity,
+                        response: native.response,
+                        created_at: native.created_at,
+                        awaiting_ack: native.awaiting_ack,
+                    }));
                     return rule.map(|rule| (response, rule));
                 }
                 Some(Pending::EmptyWarmup(response)) => {
+                    state.latest_native = false;
                     state.empty_warmup = Some(response);
                 }
                 Some(Pending::Stateless { response, source }) => {
+                    state.latest_native = false;
                     state.stateless = Some(Stateless {
                         response,
                         source,
@@ -767,26 +794,27 @@ impl Turn {
             .take();
         let mut downstream = self.downstream.clone();
         let reusable = match idle {
-            Some(mut idle)
+            Some(idle)
                 if idle.identity == identity
                     && self.previous.as_ref().is_none_or(|id| id == &idle.response) =>
             {
                 let expired = socket_expired(idle.created_at, Instant::now(), max_connection_age);
                 // Check age only before reuse. A live turn keeps the socket it owns.
                 let ready = if expired {
-                    false
+                    Err(upstream::IdleFailure::Expired)
                 } else {
                     tokio::select! {
                         biased;
                         _ = downstream.changed() => return Err("downstream_disconnected"),
-                        ready = upstream::reusable(&mut idle.socket) => ready,
+                        ready = idle.socket.resume() => ready,
                     }
                 };
-                if !ready {
+                if let Err(reason) = &ready {
                     tracing::warn!(
                         request_id = %handshake.request_id,
                         continuation = self.previous.is_some(),
                         expired,
+                        idle_failure = ?reason,
                         missing_source = self
                             .previous
                             .is_some()
@@ -798,7 +826,7 @@ impl Turn {
                         return Err(MISSING);
                     }
                 }
-                ready.then_some((idle.socket, idle.created_at))
+                ready.ok().map(|socket| (socket, idle.created_at))
             }
             Some(old) if self.previous.is_some() => {
                 let old = &old.identity;
@@ -876,6 +904,7 @@ impl Turn {
                 controls,
                 created_at,
                 None::<String>,
+                None::<String>,
                 false,
             )),
             |state| async move {
@@ -887,6 +916,7 @@ impl Turn {
                     mut controls,
                     created_at,
                     mut awaiting,
+                    mut accepted_interrupt,
                     mut rejected,
                 )) = state
                 else {
@@ -919,16 +949,22 @@ impl Turn {
                         "upstream responses websocket error"
                     );
                 }
-                if let Some(accepted) = identity
+                if let Some((accepted, interrupt)) = identity
                     .protocol
                     .as_ref()
                     .and_then(|plan| plan.control.as_ref())
-                    .and_then(|rule| rule.acknowledgement(&event))
+                    .and_then(|rule| {
+                        rule.acknowledgement(&event)
+                            .map(|accepted| (accepted, rule.request == "response.interrupt"))
+                    })
                 {
                     if awaiting.is_none() || event["response_id"].as_str() != awaiting.as_deref() {
                         return Err(std::io::Error::other("unexpected_control_ack"));
                     }
-                    awaiting = None;
+                    let tracked = awaiting.take();
+                    if accepted && interrupt {
+                        accepted_interrupt = tracked;
+                    }
                     rejected = !accepted;
                 }
                 let missing = identity
@@ -949,6 +985,21 @@ impl Turn {
                     let _ = turn.failure.set((400, MISSING));
                 }
                 let next = if turn.observe(&event) {
+                    // An ACK alone can race a normal completion. Only bind
+                    // a provider-declared interruption to this exact command.
+                    if !rejected
+                        && let Some(id) = accepted_interrupt.as_deref()
+                        && event["type"] == "response.incomplete"
+                        && event.pointer("/response/id").and_then(Value::as_str) == Some(id)
+                        && event.pointer("/response/status").and_then(Value::as_str)
+                            == Some("incomplete")
+                        && event
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            == Some("interrupted")
+                    {
+                        let _ = turn.confirmed_interrupt.set(());
+                    }
                     // Never reuse a connection with a partially flushed frame.
                     // Dropping its pending write cannot delay terminal delivery.
                     if !rejected
@@ -972,7 +1023,15 @@ impl Turn {
                     None
                 } else {
                     Some((
-                        reader, writer, identity, turn, controls, created_at, awaiting, rejected,
+                        reader,
+                        writer,
+                        identity,
+                        turn,
+                        controls,
+                        created_at,
+                        awaiting,
+                        accepted_interrupt,
+                        rejected,
                     ))
                 };
                 Ok(Some((

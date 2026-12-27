@@ -930,6 +930,13 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>>;
 
+    /// Complete atomically only if the destination does not exist.
+    async fn put_multipart_create(&self, _path: &Path) -> Result<Box<dyn MultipartUpload>> {
+        Err(Error::NotSupported {
+            source: "conditional multipart completion unavailable".into(),
+        })
+    }
+
     /// Perform a get request with options
     ///
     /// ## Example
@@ -1315,6 +1322,10 @@ macro_rules! as_ref_impl {
                 opts: PutMultipartOptions,
             ) -> Result<Box<dyn MultipartUpload>> {
                 self.as_ref().put_multipart_opts(location, opts).await
+            }
+
+            async fn put_multipart_create(&self, path: &Path) -> Result<Box<dyn MultipartUpload>> {
+                self.as_ref().put_multipart_create(path).await
             }
 
             async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
