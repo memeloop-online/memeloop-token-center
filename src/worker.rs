@@ -668,31 +668,11 @@ pub(crate) async fn run_until_shutdown_with_reaper_period(
         }
     );
     let archive_ready = Arc::new(tokio::sync::Notify::new());
-    let stats_ready = archive_ready.clone();
-    spawn_projection_inputs(&mut roles, &state, &role_shutdown, false);
-    periodic!(
-        "terminal_stats_write",
-        WRITE_INTERVAL,
-        async |state: &AppState, shutdown: &watch::Receiver<bool>| {
-            while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
-                let limit = projection_batch_limit(state, false);
-                let projected =
-                    process_terminal_stats_write_batch_with_limit(state, Uuid::now_v7(), limit)
-                        .await;
-                if projected == 0 {
-                    break;
-                }
-                // Coalesce a committed batch into one local refill. Periodic
-                // scans still cover other processes and interrupted workers.
-                stats_ready.notify_one();
-                // A full successful batch can leave ready facts behind. Never
-                // spin on a released lease, a partial batch or a failed write.
-                if projected != limit {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        }
+    spawn_projection_inputs(
+        &mut roles,
+        &state,
+        &role_shutdown,
+        Some(archive_ready.clone()),
     );
     let terminal_recovery_cursor = Mutex::new(None::<(String, String)>);
     periodic!(
@@ -1429,13 +1409,39 @@ async fn update_conversation_identity_page(
 
 // Both roles must be able to make progress when the other is offline.
 // Facts can commit before ordered notifications; body projection still waits
-// for the terminal event. Keep the two inputs independent of archive I/O.
+// for the terminal event. Keep all three lanes independent of archive I/O.
 fn spawn_projection_inputs(
     roles: &mut JoinSet<&'static str>,
     state: &AppState,
     shutdown: &watch::Receiver<bool>,
-    dedicated: bool,
+    archive_ready: Option<Arc<tokio::sync::Notify>>,
 ) {
+    let dedicated = archive_ready.is_none();
+    // Ordered projection must not wait for identity scans or response I/O.
+    // Keep one writer per role: publication still serializes on the cursor.
+    let ordered = state.clone();
+    let stop = shutdown.clone();
+    roles.spawn(async move {
+        run_periodic(WRITE_INTERVAL, stop.clone(), || async {
+            while !*stop.borrow() && stop.has_changed().is_ok() {
+                let limit = projection_batch_limit(&ordered, dedicated);
+                let projected = process_terminal_batch(&ordered, Uuid::now_v7(), limit, false).await;
+                if projected == 0 {
+                    break;
+                }
+                if let Some(ready) = &archive_ready {
+                    ready.notify_one();
+                }
+                // Never spin on a released lease, partial batch or failed write.
+                if projected != limit {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        "terminal_stats_write"
+    });
     let events = state.clone();
     let stop = shutdown.clone();
     roles.spawn(async move {
@@ -1473,7 +1479,7 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
     let (role_stop, role_shutdown) = watch::channel(false);
     let (oauth_stop, oauth_shutdown) = watch::channel(false);
     let mut roles = JoinSet::new();
-    spawn_projection_inputs(&mut roles, &state, &role_shutdown, true);
+    spawn_projection_inputs(&mut roles, &state, &role_shutdown, None);
     let archive_state = state.clone();
     let archive_shutdown = role_shutdown.clone();
     roles.spawn(async move {
@@ -1484,7 +1490,6 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
             // heartbeats; elapsed wall time alone never cancels progressing work.
             {
                 let limit = projection_batch_limit(&archive_state, true);
-                process_terminal_stats_write_batch_with_limit(&archive_state, Uuid::now_v7(), limit).await;
                 update_conversation_identity_page(&archive_state, &cursor, limit).await;
                 if let Err(error) = crate::session_response_worker::process_one(&archive_state).await {
                     tracing::warn!(%error, "conversation projector response reading remains pending");
@@ -1511,14 +1516,6 @@ async fn run_conversation_projector(state: AppState, shutdown: watch::Receiver<b
         BlockingTasks::new(),
     )
     .await;
-}
-
-async fn process_terminal_stats_write_batch_with_limit(
-    state: &AppState,
-    lease_owner: Uuid,
-    limit: i64,
-) -> i64 {
-    process_terminal_batch(state, lease_owner, limit, false).await
 }
 
 async fn process_terminal_batch(
@@ -2253,6 +2250,37 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn both_projectors_schedule_one_ordered_writer_without_the_identity_loop() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AppState::initialize_for_maintenance(Config::for_test(format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("projection-roles.db").display()
+        )))
+        .await
+        .unwrap();
+        // Pre-signal shutdown so we can inspect supervised roles without
+        // racing timers, polling the database or starting the archive reader.
+        let (_stop, shutdown) = watch::channel(true);
+        for ready in [None, Some(Arc::new(tokio::sync::Notify::new()))] {
+            let mut roles = JoinSet::new();
+            spawn_projection_inputs(&mut roles, &state, &shutdown, ready);
+            let mut names = Vec::new();
+            while let Some(role) = roles.join_next().await {
+                names.push(role.unwrap());
+            }
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                [
+                    "request_event_delivery",
+                    "terminal_facts",
+                    "terminal_stats_write"
+                ]
+            );
+        }
+    }
 
     #[tokio::test]
     async fn projection_limits_use_role_defaults_and_honor_small_and_large_overrides() {
