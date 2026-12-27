@@ -1225,11 +1225,25 @@ impl Database {
         let now = unix_millis();
         // Lock without rewriting the row or firing history triggers. SQLite
         // already serializes writers at BEGIN IMMEDIATE.
-        let task = sqlx::query(match self.backend {
-            DatabaseBackend::PostgreSql => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR NO KEY UPDATE",
-            DatabaseBackend::Sqlite => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3",
-        })
-            .bind(request_id.to_string()).bind(lease_owner.to_string()).bind(now).fetch_optional(&mut *transaction).await?;
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => " FOR NO KEY UPDATE OF t",
+            DatabaseBackend::Sqlite => "",
+        };
+        let task = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT t.reservation_id, t.account_id, t.key_id, t.cost_micros,
+                    t.account_projected_at, t.statistics_outcome,
+                    (SELECT COUNT(*) FROM metered_usage_projection_outbox m
+                     WHERE m.reservation_id=t.reservation_id AND m.account_id=t.account_id
+                       AND m.key_id=t.key_id AND m.actual_micros=t.cost_micros
+                       AND m.projected_at IS NULL AND m.lease_owner='terminal-v118') AS matched
+             FROM terminal_projection_outbox t WHERE t.request_id=$1 AND t.projected_at IS NULL
+               AND t.lease_owner=$2 AND t.lease_expires_at>$3{lock}"
+        )))
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .bind(now)
+        .fetch_optional(&mut *transaction)
+        .await?;
         let Some(task) = task else {
             return Ok(false);
         };
@@ -1249,9 +1263,7 @@ impl Database {
             let account_id: String = task.try_get("account_id")?;
             let key_id: String = task.try_get("key_id")?;
             let cost_micros: i64 = task.try_get("cost_micros")?;
-            let matched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM metered_usage_projection_outbox WHERE reservation_id = $1 AND account_id = $2 AND key_id = $3 AND actual_micros = $4 AND projected_at IS NULL AND lease_owner = 'terminal-v118'")
-                .bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).fetch_one(&mut *transaction).await?;
-            if matched != 1 {
+            if task.try_get::<i64, _>("matched")? != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt does not match its settlement".into(),
                 ));
@@ -1263,8 +1275,10 @@ impl Database {
                 now,
             )
             .await?;
-            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118'")
-                .bind(now).bind(&reservation_id).execute(&mut *transaction).await?;
+            // Recheck the settlement at the write fence even if the initial
+            // statement had to wait for the terminal row lock.
+            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118' AND account_id=$3 AND key_id=$4 AND actual_micros=$5")
+                .bind(now).bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).execute(&mut *transaction).await?;
             if acknowledged.rows_affected() != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt ownership changed".into(),
