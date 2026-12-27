@@ -1753,6 +1753,16 @@ jobs:
         id: npm-downloads
         timeout-minutes: 2
         continue-on-error: true
+      - name: Restore pinned strict Helm schemas
+        id: helm-schemas
+        if: needs.changes.outputs.schemas != 'false'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/helm-kubeconform-schemas
+          key: helm-strict-v0.6.7-${{ hashFiles('tests/ops/helm-packaging-contract.test.ts') }}-${{ hashFiles('charts/memeloop-token-center/templates/**') }}
+          restore-keys: helm-strict-v0.6.7-${{ hashFiles('tests/ops/helm-packaging-contract.test.ts') }}-
       - name: Preview bilingual release notes when the version summary changes
         if: github.event_name == 'pull_request'
         id: preview
@@ -1902,3 +1912,15 @@ jobs:
       - name: Enforce repository TypeScript-only script policy
         run: node --test tests/ops/repository-script-language-contract.test.ts
       - run: docker compose config --quiet
+      - name: Save validated Helm schemas after successful packaging
+        if: >-
+          success() && github.repository == 'memeloop-online/memeloop-token-center' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          steps.helm-schemas.outcome == 'success' && steps.helm-schemas.outputs.cache-primary-key != '' &&
+          steps.helm-schemas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/helm-kubeconform-schemas
+          key: ${{ steps.helm-schemas.outputs.cache-primary-key }}
