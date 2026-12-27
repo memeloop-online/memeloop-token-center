@@ -281,6 +281,10 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
     return { page, pageErrors, writes, state, text, releaseStart: () => { assert.ok(releaseStart); releaseStart(); }, releaseList: () => { assert.ok(releaseList); releaseList(); } };
   }
   try {
+    // Prepare the cold fixture graph before the first timed navigation. The
+    // browser still loads and runs the real providers page with its own clock.
+    assert.ok(await server.transformRequest('/e2e/fixtures/authorization-code.tsx'));
+    await server.waitForRequestsIdle();
     for (const locale of ['zh-CN', 'en'] as const) {
       const chinese = locale === 'zh-CN';
       const journey = await open({ locale, reauthorize: true, manageOnly: true, expiredAuthorization: true });
