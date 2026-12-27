@@ -7,7 +7,7 @@ import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
 import { createServer } from 'vite';
 
-declare global { interface Window { quotaReads: number; quotaWrites: number; quotaPrepares: number; quotaConfirms: number; quotaStatuses: number; quotaReconciles: number; quotaCurrents: number; releaseQuotaRead?: () => void } }
+declare global { interface Window { quotaObservedAt?: number; quotaReads: number; quotaWrites: number; quotaPrepares: number; quotaConfirms: number; quotaStatuses: number; quotaReconciles: number; quotaCurrents: number; releaseQuotaRead?: () => void } }
 
 test('upstream themes and mock-only quota demand, consent and reconciliation contract', { timeout: 90_000 }, async (context) => {
   if (!hasDefaultChromium(context)) return;
@@ -96,8 +96,10 @@ test('upstream themes and mock-only quota demand, consent and reconciliation con
     assert.equal(await cycles.count(), 3);
     await page.getByText(/by model and currency include only records processed so far\. Reporting delays/).waitFor();
     await cycles.nth(1).getByText('No costs reported yet. This does not mean zero cost.').waitFor();
-    const observed = await page.evaluate(() =>
-      new Date((window as Window & { quotaObservedAt: number }).quotaObservedAt).toLocaleString('en'));
+    const observed = await page.evaluate(() => {
+      if (window.quotaObservedAt === undefined) throw new Error('Missing quota history fixture observation');
+      return new Date(window.quotaObservedAt).toLocaleString('en');
+    });
     await cycles.first().getByText(`Last observation before reset: ${observed}`, { exact: true }).waitFor();
     assert.match(await cycles.first().innerText(), /Weekly quota remaining at the same observation: .*25%/);
     assert.match(await cycles.last().innerText(), /Weekly quota remaining at the same observation: Unknown/);
