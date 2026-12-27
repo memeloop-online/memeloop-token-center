@@ -5113,6 +5113,8 @@ async fn codex_streaming_truncated_upstream_ends_with_a_safe_sse_error_frame() {
     let rendered = String::from_utf8(body.to_vec()).unwrap();
     assert!(rendered.contains("resp-truncated"));
     assert_eq!(rendered.matches("event: response.failed").count(), 1);
+    assert!(rendered.contains("\"code\":\"upstream_stream_read_error\""));
+    assert!(!rendered.contains("upstream_rejected"));
     assert_eq!(rendered.matches("upstream request failed").count(), 1);
 
     accepted.await.unwrap();
