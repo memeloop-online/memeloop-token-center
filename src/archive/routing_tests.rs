@@ -30,6 +30,117 @@ impl super::ArchiveStore {
 }
 
 #[tokio::test]
+async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generations()
+-> Result<(), crate::error::AppError> {
+    let mut current = super::ArchiveStore::writer_memory_for_test();
+    let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
+    let cache = &current.staging_objects.as_ref().unwrap().identity;
+    let mut rules = serde_json::json!({
+        "version":1, "rules":[], "staging_rollout":"reader",
+        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":durable}
+    });
+    let parse = |rules: &serde_json::Value| {
+        super::routing::ArchiveWriteRules::parse_backends(
+            Some(&rules.to_string()),
+            Some(durable),
+            Some(cache),
+        )
+    };
+    current.write_rules = Arc::new(parse(&rules)?);
+    assert_eq!(current.root_backend_identity()?, Some(durable));
+    let mut bridge = current.clone();
+    rules["defaults"]["legacy_root_writes"] = true.into();
+    bridge.write_rules = Arc::new(parse(&rules)?);
+    assert!(bridge.staging_writer().is_none());
+    let mut writers = bridge.root_sources().filter(|source| source.writer);
+    assert!(Arc::ptr_eq(&writers.next().unwrap().store, &bridge.inner));
+    assert!(writers.next().is_none());
+
+    let tenant = Uuid::now_v7();
+    let id = Uuid::now_v7();
+    let bytes = Bytes::from_static(b"content");
+    let body = bridge.put_tenant_content(tenant, bytes.clone()).await?;
+    let (identity, key) = super::routing::split(&body.object_locator)?.unwrap();
+    assert_eq!(identity, durable);
+    assert!(matches!(
+        bridge.inner.head(&Path::from(key)).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    let attempt = bridge.new_response_staging_key(id, None)?;
+    assert_eq!(attempt.backend_identity_text().as_deref(), Some(durable));
+    let mut upload = bridge
+        .start_writer(&format!("{}/body", attempt.canonical_prefix()))
+        .await?;
+    upload.write(bytes.clone()).await?;
+    let staged = upload.finish_staged().await?;
+    assert_eq!(
+        bridge.promote_staged_text_to_cas(tenant, &staged).await?,
+        body
+    );
+
+    let path = Path::from(format!("tenants/{tenant}/raw/v1/{id}/request.json"));
+    bridge
+        .publish_raw_capture(tenant, id, "request", &body)
+        .await?;
+    bridge.inner.head(&path).await?;
+    assert!(matches!(
+        current.root_writer()?.head(&path).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+    current
+        .publish_raw_capture(tenant, id, "response", &body)
+        .await?;
+    current
+        .root_writer()?
+        .head(&Path::from(format!(
+            "tenants/{tenant}/raw/v1/{id}/response.json"
+        )))
+        .await?;
+    for (reader, side) in [(&current, "request"), (&bridge, "response")] {
+        assert_eq!(
+            reader.raw_capture_reference(tenant, id, side).await?,
+            Some(body.clone())
+        );
+    }
+    let label = bridge
+        .put_terminal_receipt("old", id, bytes.clone())
+        .await?;
+    assert_eq!(label, format!("terminal-receipts/v1/old/{id}.json"));
+    assert_eq!(
+        current.terminal_receipt_at("old", id).await?,
+        Some((label, bytes))
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_root_bridge_rejects_frozen_or_unqualified_placement() {
+    let durable = "a".repeat(64);
+    let cache = "c".repeat(64);
+    let parse = |rules: &serde_json::Value| {
+        super::routing::ArchiveWriteRules::parse_backends(
+            Some(&rules.to_string()),
+            Some(&durable),
+            Some(&cache),
+        )
+    };
+    let mut rules = serde_json::json!({
+        "version":1, "rules":[],
+        "defaults":{"cas_backend_identity":durable, "staging_backend_identity":cache}
+    });
+    assert!(parse(&rules).is_ok());
+    rules["defaults"]["legacy_root_writes"] = true.into();
+    assert!(parse(&rules).is_err());
+    rules["staging_rollout"] = "writer".into();
+    assert!(parse(&rules).is_err());
+    rules["staging_rollout"] = "reader".into();
+    rules["defaults"]["staging_backend_identity"] = serde_json::Value::Null;
+    assert!(parse(&rules).is_err());
+    rules["defaults"]["cas_backend_identity"] = serde_json::Value::Null;
+    assert!(parse(&rules).is_err());
+}
+
+#[tokio::test]
 async fn staging_rollout_requires_explicit_mode_and_keeps_legacy_root() {
     use crate::config::{ArchiveBackend, ArchiveObjectS3Config, Config};
     let mut config = Config::for_test("sqlite::memory:".to_owned());

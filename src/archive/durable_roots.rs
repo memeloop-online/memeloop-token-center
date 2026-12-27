@@ -28,10 +28,10 @@ pub(super) fn routed_root(key: &str) -> bool {
 }
 
 impl ArchiveStore {
-    // Keep the logical keys in historical snapshots unchanged. Use the same
-    // physical namespace before and after installing the full cutover overlay.
+    // The reader bridge keeps logical roots visible to pre-cutover readers.
+    // Once enabled, primary uses the same namespace with or without the overlay.
     pub(super) fn root_writer(&self) -> Result<Arc<dyn ObjectStore>, AppError> {
-        match self.cas_backend_identity()? {
+        match self.root_backend_identity()? {
             Some(id) => Ok(super::cutover::primary(
                 self.bound_backend(id)?.store.clone(),
             )),
@@ -41,11 +41,11 @@ impl ArchiveStore {
     }
 
     pub(super) fn root_sources(&self) -> impl Iterator<Item = RootBackend> + use<> {
-        let configured = matches!(self.cas_backend_identity(), Ok(Some(_)));
+        let writer = self.root_backend_identity();
         let active = self.bound_objects.as_ref().map(|b| RootBackend {
             store: super::cutover::primary(b.store.clone()),
             frozen: false,
-            writer: configured,
+            writer: matches!(writer, Ok(Some(_))),
         });
         let historical = self.historical_objects.as_ref().map(|b| RootBackend {
             store: super::cutover::primary(b.store.clone()),
@@ -55,7 +55,7 @@ impl ArchiveStore {
         let legacy = RootBackend {
             store: self.legacy_staging.as_ref().unwrap_or(&self.inner).clone(),
             frozen: self.legacy_staging.is_some(),
-            writer: !configured && self.legacy_staging.is_none(),
+            writer: matches!(writer, Ok(None)) && self.legacy_staging.is_none(),
         };
         active.into_iter().chain(historical).chain([legacy])
     }

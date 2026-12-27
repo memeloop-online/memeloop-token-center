@@ -228,6 +228,13 @@ impl ArchiveStore {
         Ok(identity)
     }
 
+    // Old readers understand qualified CAS locators, but look up roots only in inner.
+    pub(super) fn root_backend_identity(&self) -> Result<Option<&str>, AppError> {
+        Ok(self
+            .cas_backend_identity()?
+            .filter(|_| !self.write_rules.defaults.legacy_root_writes))
+    }
+
     #[cfg(test)]
     pub(super) fn set_write_defaults_for_test(&mut self, cas: Option<bool>, staging: Option<bool>) {
         let identity = self
@@ -292,6 +299,8 @@ pub(crate) struct ArchiveWriteRules {
 struct ArchivePlacementDefaults {
     cas_backend_identity: Option<String>,
     staging_backend_identity: Option<String>,
+    #[serde(default)]
+    legacy_root_writes: bool,
 }
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -356,8 +365,15 @@ impl ArchiveWriteRules {
             StagingRollout::Reader => identity,
             _ => staging,
         };
-        // Until the separately frozen root cutover, retain the original CAS
-        // policy. Reader mode also keeps all existing scoped staging rules.
+        // Only the reader bridge may pin roots to the unfrozen legacy store.
+        // Staged promotion inherits the attempt's identity, not the CAS default.
+        if rules.defaults.legacy_root_writes
+            && (rules.staging_rollout != StagingRollout::Reader
+                || default_cas.is_none()
+                || default_staging != default_cas)
+        {
+            return Err(AppError::storage("archive_write_rules_invalid"));
+        }
         if default_cas != identity && (default_cas.is_some() || (distinct && !rules.staging_only()))
             || default_staging != target && (default_staging.is_some() || target != identity)
         {
