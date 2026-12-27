@@ -23,7 +23,7 @@ impl<'c> Executor<'c> for &'c mut AnyConnection {
             Ok(arguments) => arguments,
             Err(error) => return stream::once(future::ready(Err(error))).boxed(),
         };
-        let persistent = query.persistent();
+        let persistent = !self.postgres_uncached && query.persistent();
         self.backend.fetch_many(query.sql(), persistent, arguments)
     }
 
@@ -39,7 +39,7 @@ impl<'c> Executor<'c> for &'c mut AnyConnection {
             Ok(arguments) => arguments,
             Err(error) => return future::ready(Err(error)).boxed(),
         };
-        let persistent = query.persistent();
+        let persistent = !self.postgres_uncached && query.persistent();
         self.backend
             .fetch_optional(query.sql(), persistent, arguments)
     }

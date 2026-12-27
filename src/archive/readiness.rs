@@ -424,6 +424,15 @@ impl ArchiveStore {
                 Ok(())
             }
             Err(failure) => {
+                #[cfg(test)]
+                eprintln!(
+                    "canary_stage={} timed_out={} error_class={} elapsed_ms={} deadline_ms={}",
+                    failure.stage.as_str(),
+                    failure.timed_out,
+                    failure.error_class,
+                    elapsed.as_millis(),
+                    deadline.as_millis()
+                );
                 self.readiness_metrics.observe(
                     failure.stage,
                     if failure.timed_out { 2 } else { 1 },
