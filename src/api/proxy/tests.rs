@@ -3112,6 +3112,8 @@ async fn gated_completed_sse_upstream_endpoint(
     (endpoint, terminal_tx, accepted)
 }
 
+const TERMINAL_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usize) {
     wait_for_settled_rows(fixture, expected, |_| true).await;
 }
@@ -3124,7 +3126,7 @@ async fn wait_for_settled_rows(
     let lifecycles = &fixture.state.proxy_lifecycles;
     let mut observed = (0, 0);
     let mut operational = 0;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(TERMINAL_OBSERVATION_TIMEOUT, async {
         // Wake on finalization, but don't require unrelated streams to go idle
         // or archive writers to drain before checking the actual request rows.
         let mut idle = std::pin::pin!(lifecycles.wait_for_idle());
