@@ -124,10 +124,15 @@ export function AppShell(props: AppShellProps) {
   return <NavigationGuardProvider controller={props.onNavigate.navigationGuard}><AppShellContent {...props} /></NavigationGuardProvider>;
 }
 
+const sidebarPreferenceKey = 'mtc-sidebar-collapsed';
+
 function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes, account }: AppShellProps) {
   const { locale, t, theme } = useI18n();
   const guardedNavigation = useGuardedNavigation();
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('mtc-sidebar-collapsed') === 'true');
+  const [collapsed, setCollapsed] = useState(() => {
+    try { return localStorage.getItem(sidebarPreferenceKey) === 'true'; }
+    catch { return false; }
+  });
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigationSections = navigation(surface, locale, pluginNavigation, allowedRoutes);
   const navigationItems = navigationSections.flatMap((section) => section.items);
@@ -213,10 +218,12 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     setMobileOpen(false);
   }, [activeLabel, route]);
 
-  const changeCollapsed = () => setCollapsed((current) => {
-    localStorage.setItem('mtc-sidebar-collapsed', String(!current));
-    return !current;
-  });
+  const changeCollapsed = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    try { localStorage.setItem(sidebarPreferenceKey, String(next)); }
+    catch { /* Keep navigation usable even when the preference cannot be saved. */ }
+  };
   const navigate = (nextRoute: AppRouteKey) => {
     if (nextRoute === route) { setMobileOpen(false); return; }
     void guardedNavigation(() => {
