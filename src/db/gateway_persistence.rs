@@ -831,9 +831,9 @@ impl Database {
         // Verified immutable bytes let the replay worker retire only its private scratch.
         let mut held_carrier = false;
         if let Some(owner) = receipt.cleanup_owner()? {
-            held_carrier = self
-                .historical_staging_retirement_held(owner.key()?)
-                .await?;
+            let key = owner.key()?;
+            held_carrier = entry.carrier_held(archive, key)
+                || self.historical_staging_retirement_held(key).await?;
             if !held_carrier {
                 archive.release_carrier_object(&owner).await?;
             }

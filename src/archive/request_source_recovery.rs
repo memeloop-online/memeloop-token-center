@@ -4,7 +4,7 @@ use super::{ArchiveStore, CasArchiveObject};
 use crate::error::AppError;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use object_store::{ObjectStoreExt, path::Path};
+use object_store::{ObjectMeta, ObjectStoreExt, PutMode, path::Path};
 use uuid::Uuid;
 
 pub(super) const INBOX: &str = "request-source-recovery/v1";
@@ -12,14 +12,64 @@ pub(super) const INBOX: &str = "request-source-recovery/v1";
 pub(crate) struct InboxEntry {
     pub(super) location: String,
     source: super::durable_roots::RootBackend,
+    retirement: Path,
 }
 
 impl InboxEntry {
-    pub(crate) async fn read(&self, archive: &ArchiveStore) -> Result<SourceReceipt, AppError> {
+    // ObjectStore has no conditional DELETE. Keep the immutable owner and
+    // retire only this generation, in the same store but outside the inbox.
+    fn marker(location: &str, meta: &ObjectMeta) -> Result<Path, AppError> {
+        let version = meta
+            .version
+            .as_deref()
+            .filter(|v| !v.is_empty() && *v != "null");
+        let etag = meta.e_tag.as_deref().filter(|v| !v.is_empty());
+        if version.is_none() && etag.is_none() {
+            return Err(AppError::storage("request_source_recovery_unversioned"));
+        }
+        let identity = serde_json::to_vec(&(
+            location,
+            version,
+            etag,
+            meta.size,
+            meta.last_modified.unix_timestamp_nanos(),
+        ))
+        .map_err(|_| AppError::storage("request_source_recovery_identity"))?;
+        Ok(Path::from(format!(
+            "request-source-retired/v1/{}",
+            blake3::hash(&identity)
+        )))
+    }
+
+    pub(crate) fn carrier_held(
+        &self,
+        archive: &ArchiveStore,
+        key: crate::archive_staging::ArchiveStagingKey,
+    ) -> bool {
+        self.source.frozen
+            || match key.backend_identity_text() {
+                None => archive.legacy_staging.is_some(),
+                Some(id) => archive
+                    .historical_objects
+                    .as_ref()
+                    .is_some_and(|old| old.identity == id),
+            }
+    }
+
+    async fn read_version(&self) -> Result<SourceReceipt, AppError> {
         let path = super::path::archive_path(&self.location)?;
-        let bytes =
-            ArchiveStore::read_bounded_from(self.source.store.as_ref(), &path, 4096).await?;
-        let receipt = SourceReceipt::decode(&self.location, &bytes)?;
+        let result = self.source.store.get(&path).await?;
+        if Self::marker(&self.location, &result.meta)? != self.retirement {
+            return Err(AppError::storage("request_source_recovery_replaced"));
+        }
+        SourceReceipt::decode(
+            &self.location,
+            &ArchiveStore::bounded_result(result, 4096).await?,
+        )
+    }
+
+    pub(crate) async fn read(&self, archive: &ArchiveStore) -> Result<SourceReceipt, AppError> {
+        let receipt = self.read_version().await?;
         archive
             .verify_tenant_content(receipt.tenant_id, &receipt.object)
             .await?;
@@ -35,20 +85,24 @@ impl InboxEntry {
         if self.source.frozen {
             return Ok(());
         }
-        let key = super::path::archive_path(&self.location)?;
-        // A digest alone does not identify the CAS backend. Another reaper
-        // may already have retired this key before it was published again.
-        let result = match self.source.store.get(&key).await {
-            Ok(result) => result,
-            Err(object_store::Error::NotFound { .. }) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        let bytes = ArchiveStore::bounded_result(result, 4096).await?;
-        if SourceReceipt::decode(&self.location, &bytes)? != *receipt {
+        if self.read_version().await? != *receipt {
             return Err(AppError::storage("request_source_recovery_identity"));
         }
-        match self.source.store.delete(&key).await {
-            Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        self.commit_retirement().await
+    }
+
+    async fn commit_retirement(self) -> Result<(), AppError> {
+        match self
+            .source
+            .store
+            .put_opts(
+                &self.retirement,
+                Bytes::new().into(),
+                PutMode::Create.into(),
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -205,11 +259,32 @@ impl ArchiveStore {
                 .store
                 .list(Some(&Path::from(INBOX)))
                 .map(move |entry| {
-                    Ok(InboxEntry {
-                        location: entry?.location.to_string(),
-                        source: source.clone(),
-                    })
+                    let source = source.clone();
+                    async move {
+                        let meta = entry?;
+                        let location = meta.location.to_string();
+                        // S3 LIST omits version IDs. Pin the same generation
+                        // that GET will verify, even for identical replacements.
+                        let meta = if meta.version.is_none() {
+                            source.store.head(&meta.location).await?
+                        } else {
+                            meta
+                        };
+                        let retirement = InboxEntry::marker(&location, &meta)?;
+                        match source.store.head(&retirement).await {
+                            Ok(_) => Ok(None),
+                            Err(object_store::Error::NotFound { .. }) => Ok(Some(InboxEntry {
+                                location,
+                                source,
+                                retirement,
+                            })),
+                            Err(error) => Err(AppError::from(error)),
+                        }
+                    }
                 })
+                .buffer_unordered(4)
+                .filter_map(|entry| std::future::ready(entry.transpose()))
+                .boxed()
         }))
         .boxed()
     }
@@ -230,7 +305,7 @@ impl ArchiveStore {
 
     #[cfg(test)]
     pub(crate) async fn source_entry(&self, key: &str) -> Result<InboxEntry, AppError> {
-        let (source, _) = self
+        let (source, result) = self
             .find_root(
                 &super::path::archive_path(key)?,
                 object_store::GetOptions {
@@ -240,6 +315,7 @@ impl ArchiveStore {
             )
             .await?;
         Ok(InboxEntry {
+            retirement: InboxEntry::marker(key, &result.meta)?,
             source,
             location: key.into(),
         })
@@ -288,6 +364,27 @@ mod tests {
         let entries: Vec<_> = split.source_recovery_scan().try_collect().await.unwrap();
         assert_eq!(entries.len(), 2);
         let frozen = entries.into_iter().find(|e| e.source.frozen).unwrap();
+        let bare =
+            crate::gateway_body::request_spool::request_body_staging_key(&receipt.staged_locator)
+                .unwrap();
+        let cache = bare
+            .with_backend_identity(Some(&split.staging_objects.as_ref().unwrap().identity))
+            .unwrap();
+        assert!(frozen.carrier_held(&split, cache));
+        assert!(frozen.carrier_held(&split, bare));
+        let live = split
+            .source_entry(&current.location().unwrap())
+            .await
+            .unwrap();
+        assert!(live.carrier_held(&split, bare));
+        assert!(!live.carrier_held(&split, cache));
+        let mut rotated = active.clone();
+        rotated.historical_objects = rotated.bound_objects.take();
+        let historical = bare
+            .with_backend_identity(Some(&rotated.historical_objects.as_ref().unwrap().identity))
+            .unwrap();
+        assert!(live.carrier_held(&rotated, historical));
+        assert!(!live.carrier_held(&active, bare));
         assert_eq!(frozen.read(&split).await.unwrap(), receipt);
         frozen.retire(&receipt).await.unwrap();
         assert_eq!(active.source_recovery_keys().await.unwrap().len(), 2);
@@ -317,6 +414,32 @@ mod tests {
             .await
             .unwrap();
         assert!(active.source_recovery_keys().await.unwrap().is_empty());
+
+        // Simulate replacement between the last verified GET and committing
+        // retirement. A late marker for the previous generation cannot hide
+        // (or delete) even a byte-identical republication.
+        let key = current.location().unwrap();
+        let writer = active.root_writer().unwrap();
+        let bytes = Bytes::from(serde_json::to_vec(&current).unwrap());
+        writer
+            .put(&Path::from(key.as_str()), bytes.clone().into())
+            .await
+            .unwrap();
+        let stale = active.source_entry(&key).await.unwrap();
+        let late = active.source_entry(&key).await.unwrap();
+        let verified = stale.read(&active).await.unwrap();
+        assert_eq!(late.read_version().await.unwrap(), verified);
+        writer
+            .put(&Path::from(key.as_str()), bytes.into())
+            .await
+            .unwrap();
+        late.commit_retirement().await.unwrap();
+        assert!(stale.retire(&verified).await.is_err());
+        assert_eq!(
+            active.source_recovery_keys().await.unwrap(),
+            vec![key.clone()]
+        );
+        assert_eq!(active.read_source_recovery(&key).await.unwrap(), current);
     }
 
     #[tokio::test]
