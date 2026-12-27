@@ -353,23 +353,50 @@ test('source jobs omit only unrelated binary assets while scanners and packaging
   assert.equal(checkout('packaging')['sparse-checkout'], undefined);
 });
 
-test('changes checks out only scope and release inputs without waiting for artifacts', () => {
-  const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
+const internalSource = "env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted'";
+const sourceDigest = '${{ needs.changes.outputs.source_sha256 }}';
+
+test('changes packs only trusted full checkouts before repository code and otherwise stays sparse', () => {
+  const { jobs = {} } = parse(read('.github/workflows/ci.yml'), { maxAliasCount: 0 }) as Workflow;
   const steps = jobs.changes!.steps!;
   assert.equal(jobs.changes!.needs, undefined);
   assert.equal(steps[0]?.run, '${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}');
   assert.doesNotMatch(JSON.stringify(steps), /artifact|ci-source|RESTORE_CI_SOURCE|sleep /);
   const checkouts = steps.filter(step => step.uses?.startsWith('actions/checkout@'));
-  assert.equal(checkouts.length, 1);
-  const checkout = checkouts[0]!;
-  assert.equal(checkout.if, undefined);
-  assert.equal(checkout.with?.['fetch-depth'], 2);
-  assert.equal(checkout.with?.['persist-credentials'], false);
-  assert.equal(checkout.with?.['sparse-checkout-cone-mode'], false);
-  assert.ok(checkout.with?.['sparse-checkout']);
+  assert.equal(checkouts.length, 2);
+  for (const checkout of checkouts) {
+    assert.equal(checkout.with?.['fetch-depth'], 2);
+    assert.equal(checkout.with?.['persist-credentials'], false);
+  }
+  const [sparse, full] = checkouts;
+  assert.equal(sparse?.if, "env.CI_STORAGE_TRUSTED != 'true' || runner.environment != 'self-hosted'");
+  assert.equal(sparse?.with?.['sparse-checkout-cone-mode'], false);
+  assert.ok(sparse?.with?.['sparse-checkout']);
+  assert.equal(full?.if, internalSource);
+  assert.equal(full?.with?.['sparse-checkout'], undefined);
+  const [pack, put] = steps.slice(steps.indexOf(full!) + 1);
+  assert.equal(pack?.id, 'source-pack');
+  assert.equal(pack?.if, internalSource);
+  assert.equal(pack?.run, '${{ env.PACK_CI_SOURCE }}');
+  assert.equal(put?.id, 'source-put');
+  assert.equal(put?.if, `${internalSource} && steps.source-pack.outcome == 'success'`);
+  assert.deepEqual(steps.slice(0, steps.indexOf(put!)).filter(step => step.run).map(step => step.run),
+    ['${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}', '${{ env.PACK_CI_SOURCE }}']);
+  for (const step of [pack, put]) {
+    assert.equal(step?.['continue-on-error'], true);
+    assert.equal(step?.['timeout-minutes'], 2);
+  }
+  assert.equal(put?.['working-directory'], '${{ runner.temp }}');
+  assert.equal(put?.run, 'bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256"');
+  assert.deepEqual(put?.env, {
+    SOURCE_SHA256: '${{ steps.source-pack.outputs.sha256 }}',
+    CI_STORAGE_SECRET: '${{ secrets.CI_STORAGE_SECRET }}',
+  });
+  assert.equal(jobs.changes!.outputs?.source_sha256, "${{ steps.source-put.outcome == 'success' && steps.source-pack.outputs.sha256 || '' }}");
+  assert.doesNotMatch(JSON.stringify(steps.filter(step => step !== put)), /CI_STORAGE_SECRET/);
   const fetchBase = steps.find(step => step.env?.BEFORE === '${{ github.event.before }}')!;
   assert.equal(fetchBase.if, "github.event_name == 'push'");
-  assert.ok(steps.indexOf(checkout) < steps.indexOf(fetchBase));
+  assert.ok(steps.indexOf(put!) < steps.indexOf(fetchBase));
   assert.ok(steps.indexOf(fetchBase) < steps.findIndex(step => step.id === 'scope'));
 });
 
@@ -386,12 +413,18 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.equal(checkout?.with?.['persist-credentials'], false);
   assert.equal(pack?.id, 'source-pack');
   optional(pack!);
-  assert.ok(pack!.run!.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
-  assert.match(pack!.run!, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
-  assert.ok(pack!.run!.includes('git rev-parse "$revision" "$revision^{tree}"'));
-  assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
-  assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
-  assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
+  assert.equal(pack?.if, "env.CI_STORAGE_TRUSTED != 'true'");
+  assert.equal(pack?.run, '${{ env.PACK_CI_SOURCE }}');
+  assert.doesNotMatch(JSON.stringify([checkout, pack, upload]), /CI_STORAGE_SECRET/);
+  const packScript = env!.PACK_CI_SOURCE!;
+  assert.ok(packScript.includes('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'));
+  assert.match(packScript, /revisions=\$\(git rev-list -1 --parents HEAD\)\s+for revision in \$revisions; do/);
+  assert.ok(packScript.includes('git rev-parse "$revision" "$revision^{tree}"'));
+  assert.ok(packScript.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
+  assert.match(packScript, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
+  assert.ok(packScript.includes(`sha256=$(sha256sum < "$RUNNER_TEMP/source.pack" | cut -d ' ' -f1)`));
+  assert.ok(packScript.includes('echo "sha256=$sha256" >> "$GITHUB_OUTPUT"'));
+  assert.doesNotMatch(packScript, /--revs|--all\b|TOKEN|CI_STORAGE_SECRET/);
   optional(upload!);
   assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
   assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[0-9a-f]{40}$/);
@@ -401,25 +434,46 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.equal(upload?.with?.['retention-days'], 1);
   const restoreScript = env!.RESTORE_CI_SOURCE!;
   assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
-  assert.match(restoreScript, /git index-pack --stdin --fsck-objects < "\$RUNNER_TEMP\/ci-source\/source\.pack"[\s\S]+git cat-file -p "\$GITHUB_SHA"/);
+  inOrder(restoreScript, [
+    'pack="$RUNNER_TEMP/ci-source/source.pack"', 'if [[ "${CI_STORAGE_TRUSTED:-}" == true ]]; then',
+    'pack="$RUNNER_TEMP/source.pack"', '[[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ && -f "$pack" && ! -L "$pack" ]]',
+    `printf '%s  %s\\n' "$SOURCE_SHA256" "$pack" | sha256sum --check --strict`, 'fi',
+    'git index-pack --stdin --fsck-objects < "$pack"', 'git cat-file -p "$GITHUB_SHA"',
+  ]);
   assert.ok(restoreScript.includes(`git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow`));
   assert.ok(restoreScript.includes('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then test "${#parents[@]}" -eq 2; fi'));
   assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
   assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling\s+mv -T "\$stage" "\$GITHUB_WORKSPACE"\s*$/);
-  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout/);
-  const consumers = ['web-e2e', 'web-browser', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'api-contract', 'archive-contract'];
-  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers.sort());
+  assert.doesNotMatch(restoreScript, /git (?:fetch|remote)|TOKEN|sparse-checkout|CI_STORAGE_SECRET/);
+  const consumers = ['api-contract', 'archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
+  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-download')).sort(), consumers);
+  assert.deepEqual(Object.keys(jobs).filter(name => jobs[name]?.steps?.some(step => step.id === 'source-get')).sort(),
+    consumers.filter(name => name !== 'archive-contract'));
   for (const name of consumers) {
     const steps = jobs[name]!.steps! as SnapshotStep[];
     const start = steps.findIndex(step => step.id === 'source-download');
     const [download, restore, fallback] = steps.slice(start, start + 3);
+    assert.doesNotMatch(JSON.stringify([download, restore, fallback]), /CI_STORAGE_SECRET/);
+    if (name === 'archive-contract') {
+      assert.equal(download?.if, "runner.environment == 'self-hosted'");
+      assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
+    } else {
+      const get = steps[start - 1]!;
+      assert.equal(get.id, 'source-get');
+      optional(get);
+      assert.equal(get.if, `${internalSource} && needs.changes.outputs.source_sha256 != ''`);
+      assert.equal(get['working-directory'], '${{ runner.temp }}');
+      assert.deepEqual(get.env, { SOURCE_SHA256: sourceDigest, CI_STORAGE_SECRET: '${{ secrets.CI_STORAGE_SECRET }}' });
+      assert.equal(get.run, 'bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"');
+      assert.equal(download?.if, "env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'");
+      assert.equal(restore?.if, "steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'");
+      assert.deepEqual(restore?.env, { SOURCE_SHA256: sourceDigest });
+    }
     optional(download!);
-    assert.equal(download?.if, "runner.environment == 'self-hosted'");
     assert.match(download?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
     assert.deepEqual(download?.with, { name: upload?.with?.name, path: '${{ runner.temp }}/ci-source' });
     optional(restore!);
     assert.equal(restore?.id, 'source-restore');
-    assert.equal(restore?.if, "steps.source-download.outcome == 'success'");
     if (name.startsWith('web-')) assert.equal(restore?.['working-directory'], '.');
     assert.equal(restore?.run, '${{ env.RESTORE_CI_SOURCE }}');
     assert.match(fallback?.uses ?? '', /^actions\/checkout@[0-9a-f]{40}$/);

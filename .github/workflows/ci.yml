@@ -39,6 +39,28 @@ env:
     !/vendor/oci-client/tests/fixtures/blob.tar.gz
     !/docs/screenshots/
     !/docs/public/images/
+  # Pack the checkout and its direct parents before running repository code.
+  PACK_CI_SOURCE: |
+    set -euo pipefail
+    test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+    # Share immutable trees and blobs only; always ship the exact event commits.
+    export LC_ALL=C
+    base="$RUNNER_TEMP/base-objects"
+    : > "$base"
+    if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$CI_SOURCE_BASE^{commit}"; then
+      {
+        git rev-parse "$CI_SOURCE_BASE^{tree}"
+        git ls-tree -r -t --format='%(objectname)' "$CI_SOURCE_BASE"
+      } | sort -u > "$base"
+    fi
+    revisions=$(git rev-list -1 --parents HEAD)
+    for revision in $revisions; do
+      git rev-parse "$revision" "$revision^{tree}"
+      git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
+        awk '$1 == "160000" { exit 1 } { print $2 }'
+    done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+    sha256=$(sha256sum < "$RUNNER_TEMP/source.pack" | cut -d ' ' -f1)
+    echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
   # Only publish a verified checkout into an empty workspace, on the same filesystem.
   # The staging repo has no remote, hooks, saved credentials or history beyond HEAD's parents.
   RESTORE_CI_SOURCE: |
@@ -46,6 +68,12 @@ env:
     shopt -s nullglob dotglob
     entries=("$GITHUB_WORKSPACE"/*)
     test "${#entries[@]}" -eq 0
+    pack="$RUNNER_TEMP/ci-source/source.pack"
+    if [[ "${CI_STORAGE_TRUSTED:-}" == true ]]; then
+      pack="$RUNNER_TEMP/source.pack"
+      [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ && -f "$pack" && ! -L "$pack" ]]
+      printf '%s  %s\n' "$SOURCE_SHA256" "$pack" | sha256sum --check --strict
+    fi
     stage=$(mktemp -d "$RUNNER_TEMP/ci-source.XXXXXXXX")
     test "$(stat -c %d "$stage")" = "$(stat -c %d "$GITHUB_WORKSPACE")"
     cd "$stage"
@@ -56,7 +84,7 @@ env:
         printf '%s\n' "$objects" > .git/objects/info/alternates
       fi
     fi
-    git index-pack --stdin --fsck-objects < "$RUNNER_TEMP/ci-source/source.pack"
+    git index-pack --stdin --fsck-objects < "$pack"
     # Derive the depth-two boundary from the expected commit, never artifact metadata.
     git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p' > .git/shallow
     mapfile -t parents < .git/shallow
@@ -95,6 +123,7 @@ jobs:
           'k3s-staging-runner' || 'ubuntu-latest' }}
     outputs:
       isolated: ${{ job.status == 'success' && runner.environment == 'self-hosted' && 'true' || 'false' }}
+      source_sha256: ${{ steps.source-put.outcome == 'success' && steps.source-pack.outputs.sha256 || '' }}
       rust: ${{ steps.scope.outputs.rust }}
       unit_only: ${{ steps.scope.outputs.unit_only }}
       web: ${{ steps.scope.outputs.web }}
@@ -119,6 +148,7 @@ jobs:
         with:
           node-version: 24.18.0
       - name: Check out scope and release inputs
+        if: env.CI_STORAGE_TRUSTED != 'true' || runner.environment != 'self-hosted'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # A PR's merge commit must expose both parents to the scope detector.
@@ -141,6 +171,26 @@ jobs:
             /scripts/ci/github-release-notes.ts
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
+      - name: Check out the full event tree and direct parents for internal checks
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: source-pack
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: ${{ env.PACK_CI_SOURCE }}
+      - id: source-put
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && steps.source-pack.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ steps.source-pack.outputs.sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256"
       - name: Fetch the exact pre-push commit if missing
         if: github.event_name == 'push'
         env:
@@ -207,8 +257,17 @@ jobs:
       run:
         working-directory: web
     steps:
+      - id: source-get
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && needs.changes.outputs.source_sha256 != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"
       - id: source-download
-        if: runner.environment == 'self-hosted'
+        if: env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -216,7 +275,9 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
-        if: steps.source-download.outcome == 'success'
+        if: steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
         continue-on-error: true
         timeout-minutes: 2
         working-directory: .
@@ -271,8 +332,17 @@ jobs:
       run:
         working-directory: web
     steps:
+      - id: source-get
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && needs.changes.outputs.source_sha256 != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"
       - id: source-download
-        if: runner.environment == 'self-hosted'
+        if: env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -280,7 +350,9 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
-        if: steps.source-download.outcome == 'success'
+        if: steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
         continue-on-error: true
         timeout-minutes: 2
         working-directory: .
@@ -502,8 +574,17 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
+      - id: source-get
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && needs.changes.outputs.source_sha256 != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"
       - id: source-download
-        if: runner.environment == 'self-hosted'
+        if: env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -511,7 +592,9 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
-        if: steps.source-download.outcome == 'success'
+        if: steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
@@ -706,8 +789,17 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
+      - id: source-get
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && needs.changes.outputs.source_sha256 != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"
       - id: source-download
-        if: runner.environment == 'self-hosted'
+        if: env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -715,7 +807,9 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
-        if: steps.source-download.outcome == 'success'
+        if: steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
@@ -918,8 +1012,17 @@ jobs:
           --health-cmd "pg_isready -U token_center -d memeloop_token_center_test"
           --health-interval 5s --health-timeout 3s --health-retries 20
     steps:
+      - id: source-get
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && needs.changes.outputs.source_sha256 != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"
       - id: source-download
-        if: runner.environment == 'self-hosted'
+        if: env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -927,7 +1030,9 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
-        if: steps.source-download.outcome == 'success'
+        if: steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
@@ -1169,8 +1274,17 @@ jobs:
         id: scratch
         if: ${{ !cancelled() }}
         run: ${{ env.PREPARE_LIGHTWEIGHT_WORKSPACE }}
+      - id: source-get
+        if: env.CI_STORAGE_TRUSTED == 'true' && runner.environment == 'self-hosted' && needs.changes.outputs.source_sha256 != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: ${{ runner.temp }}
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
+          CI_STORAGE_SECRET: ${{ secrets.CI_STORAGE_SECRET }}
+        run: bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$SOURCE_SHA256"
       - id: source-download
-        if: runner.environment == 'self-hosted'
+        if: env.CI_STORAGE_TRUSTED != 'true' && runner.environment == 'self-hosted'
         continue-on-error: true
         timeout-minutes: 8
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -1178,7 +1292,9 @@ jobs:
           name: ci-source-${{ github.sha }}
           path: ${{ runner.temp }}/ci-source
       - id: source-restore
-        if: steps.source-download.outcome == 'success'
+        if: steps.source-get.outcome == 'success' || steps.source-download.outcome == 'success'
+        env:
+          SOURCE_SHA256: ${{ needs.changes.outputs.source_sha256 }}
         continue-on-error: true
         timeout-minutes: 2
         run: ${{ env.RESTORE_CI_SOURCE }}
@@ -1252,27 +1368,10 @@ jobs:
           persist-credentials: false
       - name: Pack the checked-out commit, direct parents and their trees before running repository code
         id: source-pack
+        if: env.CI_STORAGE_TRUSTED != 'true'
         continue-on-error: true
         timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          # Share immutable trees and blobs only; always ship the exact event commits.
-          export LC_ALL=C
-          base="$RUNNER_TEMP/base-objects"
-          : > "$base"
-          if [[ "$CI_SOURCE_BASE" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$CI_SOURCE_BASE^{commit}"; then
-            {
-              git rev-parse "$CI_SOURCE_BASE^{tree}"
-              git ls-tree -r -t --format='%(objectname)' "$CI_SOURCE_BASE"
-            } | sort -u > "$base"
-          fi
-          revisions=$(git rev-list -1 --parents HEAD)
-          for revision in $revisions; do
-            git rev-parse "$revision" "$revision^{tree}"
-            git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision" |
-              awk '$1 == "160000" { exit 1 } { print $2 }'
-          done | sort -u | comm -23 - "$base" | git pack-objects --stdout > "$RUNNER_TEMP/source.pack"
+        run: ${{ env.PACK_CI_SOURCE }}
       - name: Share the same-run Git snapshot with isolated checks
         if: steps.source-pack.outcome == 'success'
         continue-on-error: true
