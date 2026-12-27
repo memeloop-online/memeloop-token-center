@@ -40,8 +40,18 @@ runs:
         opts=(-o Dir::Etc::sourcelist="$tools/debian.sources" -o Dir::Etc::sourceparts=-
           -o Dir::State::lists="$tools/lists" -o Dir::Cache="$tools" -o Acquire::Retries=2
           -o Acquire::http::Timeout=15 -o APT::Update::Error-Mode=any)
-        apt-get "${opts[@]}" update
-        apt-get "${opts[@]}" download "${missing[@]}"
+        fetch_tools() {
+          apt-get "${opts[@]}" update && apt-get "${opts[@]}" download "${missing[@]}"
+        }
+        if ! fetch_tools; then
+          # Retry a failed mirror through Debian's own CDN with the same keyring and suites.
+          sed -E '/^URIs:/I s#https://[^/[:space:]]+/debian(-security)?/?([[:space:]]|$)#https://deb.debian.org/debian\1\2#g' "$tools/debian.sources" > "$tools/official.sources"
+          if cmp -s "$tools/debian.sources" "$tools/official.sources"; then exit 1; fi
+          mv "$tools/official.sources" "$tools/debian.sources"
+          mkdir "$tools/retry"
+          cd "$tools/retry"
+          fetch_tools
+        fi
         for package in *.deb; do dpkg-deb -x "$package" "$tools/root"; done
         if [[ -d "$tools/root/usr/share/fonts" ]]; then
           echo "XDG_DATA_HOME=$tools/root/usr/share" >> "$GITHUB_ENV"

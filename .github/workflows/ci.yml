@@ -1262,15 +1262,15 @@ jobs:
         run: node scripts/ci/detect-expensive-ci-scopes.ts "$EVENT_NAME" --verified-merge "$GITHUB_OUTPUT"
       # Web-only PRs need the same verified gateway and fallback, not release assembly.
       - id: release-input
-        if: &build-gateway steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'
+        if: steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'
         name: Resolve Docker-native release binary identity
         run: |
           echo "timestamp=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
           echo 'target=linux/amd64' >> "$GITHUB_OUTPUT"
-      - if: *build-gateway
+      - if: steps.release-input.outcome == 'success'
         uses: ./.github/actions/setup-hosted-buildx
       - name: Build, runtime-smoke, and export the exact Docker-native service input
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -1285,14 +1285,14 @@ jobs:
           cache-from: type=gha,scope=service-release-input
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=service-release-input,ignore-error=true' || '' }}
       - name: Seal the binary identity for same-run acceptance
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         run: >-
           node scripts/ci/create-memory-binary-manifest.ts
           "$RUNNER_TEMP/release-service-input/memeloop-token-center"
           "$GITHUB_SHA"
           "$RUNNER_TEMP/memory-binary"
       - name: Copy the Docker-native runtime libraries into the sealed artifact
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         run: |
           install -m 0644 "$RUNNER_TEMP/release-service-input/libgcc_s.so.1" \
             "$RUNNER_TEMP/memory-binary/libgcc_s.so.1"
@@ -1311,26 +1311,26 @@ jobs:
           cp -R "$RUNNER_TEMP/release-service-input/third-party-licenses" \
             "$RUNNER_TEMP/memory-binary/third-party-licenses"
       - name: Seal the complete Docker-native service release input
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         run: >-
           node scripts/ci/create-release-service-input-manifest.ts
           "$RUNNER_TEMP/memory-binary"
           "$GITHUB_SHA"
       - name: Normalize exported binary permissions for artifact transport
         id: gateway
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         run: |
           cd "$RUNNER_TEMP/memory-binary"
           chmod 0644 memeloop-token-center
           jq -er --arg rev "$GITHUB_SHA" 'select(.revision == $rev) | .files["memeloop-token-center"] | select(test("^[a-f0-9]{64}$")) | "sha256=\(.)"' release-service-input.json >> "$GITHUB_OUTPUT"
       - name: Compress the gateway for artifact transport
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         run: |
           mkdir -p "$RUNNER_TEMP/http-gateway"
           xz -6 -c "$RUNNER_TEMP/memory-binary/memeloop-token-center" \
             > "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz"
       - name: Export the compressed gateway for the signed HTTP test
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: http-gateway-${{ github.sha }}
@@ -1339,7 +1339,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload the exact-revision memory acceptance binary
-        if: *build-gateway
+        if: steps.release-input.outcome == 'success'
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
           name: memory-binary-${{ github.sha }}

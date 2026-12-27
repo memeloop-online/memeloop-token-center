@@ -664,7 +664,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(gateway?.with?.path, compressedGateway);
   assert.equal(gateway?.with?.['compression-level'], 0);
   const compressGateway = memoryBinary?.steps?.find(step => step.name === 'Compress the gateway for artifact transport');
-  const buildGateway = "steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'";
+  const buildGateway = "steps.release-input.outcome == 'success'";
   assert.equal(compressGateway?.if, buildGateway);
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
@@ -705,7 +705,9 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(memoryDockerBuild?.if, buildGateway);
   const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
   assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
-  for (const step of scopedSteps.slice(0, -3)) {
+  assert.equal(scopedSteps[0]?.id, 'release-input');
+  assert.equal(scopedSteps[0]?.if, "steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'");
+  for (const step of scopedSteps.slice(1, -3)) {
     assert.equal(step.if, buildGateway, 'both gateway artifacts must cover web-only and memory builds');
   }
   assert.equal(rust?.if, "needs.changes.outputs.rust == 'true'");
@@ -825,7 +827,7 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   const prerequisites = ['changes', 'api-contract', 'packaging', 'memory-binary', 'web-e2e', 'web-browser', 'rust', 'signed-host-contracts', 'rust-suite', 'migration-smoke', 'release-input-assembly'];
   const needs = Object.fromEntries([...prerequisites, 'publish-ghcr', 'verify-ghcr-release'].map(name => [name, { result: 'success', outputs: { ...outputs } }]));
   const github = { event_name: 'workflow_dispatch', repository: 'memeloop-online/memeloop-token-center', ref: 'refs/heads/master', ref_protected: true };
-  const steps = { 'memory-scope': { outputs: { memory: 'true' } } };
+  const steps = { 'memory-scope': { outputs: { memory: 'true', web: 'true' } }, 'release-input': { outcome: 'success' } };
   const admits = (condition: string | undefined, cancelled = false): boolean => {
     assert.ok(condition, 'a guarded job must have a condition');
     // These fixture expressions use GitHub's common boolean/equality subset.
@@ -869,10 +871,15 @@ test('normal CI dispatch runs all validation and publishes only protected offici
   }
   assert.equal(jobs['memory-binary']?.if, undefined, 'memory scope must run independently on dispatch');
   const memoryBuild = jobs['memory-binary']?.steps?.find(step => step.name === 'Build, runtime-smoke, and export the exact Docker-native service input');
-  assert.equal(admits(memoryBuild?.if), true, 'full-scope dispatch builds the binary');
-  steps['memory-scope'].outputs.memory = 'false';
-  assert.equal(admits(memoryBuild?.if), false, 'non-memory scope must not build');
-  steps['memory-scope'].outputs.memory = 'true';
+  const input = jobs['memory-binary']?.steps?.find(step => step.id === 'release-input');
+  for (const [memory, web] of [[false, false], [true, false], [false, true], [true, true]] as const) {
+    steps['memory-scope'].outputs = { memory: String(memory), web: String(web) };
+    steps['release-input'].outcome = admits(input?.if) ? 'success' : 'skipped';
+    assert.equal(admits(memoryBuild?.if), memory || web);
+  }
+  steps['release-input'].outcome = 'failure';
+  assert.equal(admits(memoryBuild?.if), false);
+  steps['release-input'].outcome = 'success';
   const backupSteps = [
     ...backupPackagingSteps.map((name) => jobs.packaging?.steps?.find((step) => step.name === name)),
     ...backupPackagingArtifacts.map((name) => jobs.packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)),
