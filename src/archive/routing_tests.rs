@@ -590,6 +590,9 @@ async fn cutover_keeps_old_roots_and_promotes_only_to_durable_cas() {
 #[ignore = "requires isolated RustFS fixture"]
 async fn training_cas_real_s3_configuration_and_reader() {
     let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
+    // This real-store contract checks multipart, readback and delete together.
+    // The readiness tests cover the shorter production probe deadline separately.
+    config.s3_timeouts.readiness_millis = config.s3_timeouts.request_millis;
     let required = |name| std::env::var(name).expect("RustFS fixture configuration");
     config.archive_object_s3 = Some(crate::config::ArchiveObjectS3Config {
         endpoint: required("MTC_RUSTFS_TEST_ENDPOINT"),
