@@ -22,6 +22,18 @@ mod proxy_settings;
 mod quota;
 mod rejections;
 
+// Provider configuration alone does not grant access to traffic or costs.
+async fn require_upstream_statistics(
+    headers: &axum::http::HeaderMap,
+    state: &crate::AppState,
+) -> Result<crate::model::AuthenticatedService, crate::error::AppError> {
+    let service = super::require_service(headers, state, "providers:read").await?;
+    if !service.allows("requests:read") {
+        return Err(crate::error::AppError::Forbidden);
+    }
+    Ok(service)
+}
+
 fn restrict_transport_proxy_capability(
     service: &crate::model::AuthenticatedService,
     account: &mut crate::provider::UpstreamAccountView,
@@ -58,7 +70,9 @@ pub(in crate::api) use quota::{
     confirm_quota_reset, current_quota_reset, get_quota_reset, prepare_quota_reset,
     reconcile_quota_reset, recover_quota_reset,
 };
-pub(in crate::api) use quota::{upstream_quota, upstream_quota_batch, upstream_quota_windows};
+pub(in crate::api) use quota::{
+    upstream_quota, upstream_quota_batch, upstream_quota_history, upstream_quota_windows,
+};
 
 pub(in crate::api) use oauth::{
     disconnect_upstream_oauth, poll_codex_oauth, poll_cursor_oauth, recover_upstream_oauth,

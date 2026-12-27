@@ -40,7 +40,7 @@ export function QuotaCredits({ snapshot, now, refreshFailed = false, compact = f
 /** Compact and expanded quota surfaces share the supplier-window naming contract. */
 export function useQuotaWindowLabel() {
   const { t } = useI18n();
-  return (provider: string, window: UpstreamQuotaSnapshot['windows'][number]) => {
+  return (provider: string, window: Parameters<typeof quotaWindowPresentation>[1]) => {
     const presentation = quotaWindowPresentation(provider, window);
     const baseScope = presentation.supplierLabel ?? t(presentation.scopeKey);
     const scope = presentation.qualifier ? t('quota.scopeWithQualifier', { scope: baseScope, qualifier: presentation.qualifier }) : baseScope;

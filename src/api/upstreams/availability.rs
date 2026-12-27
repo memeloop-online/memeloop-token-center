@@ -5,7 +5,7 @@ use axum::{
 };
 use serde::Deserialize;
 
-use super::super::{require_service, require_service_tenant};
+use super::super::require_service_tenant;
 use crate::{AppState, db::UpstreamAccountAvailabilityFilter, error::AppError};
 
 /// The upstream page always selects a tenant before reading operational facts.
@@ -52,13 +52,7 @@ pub(in crate::api) async fn upstream_account_availability(
     headers: HeaderMap,
     Query(query): Query<UpstreamAvailabilityQuery>,
 ) -> Result<impl axum::response::IntoResponse, AppError> {
-    let service = require_service(&headers, &state, "providers:read").await?;
-    // Recent terminal identifiers, outcomes, and request deep links are
-    // request data. Do not grant them to a service that can only administer
-    // provider configuration.
-    if !service.allows("requests:read") {
-        return Err(AppError::Forbidden);
-    }
+    let service = super::require_upstream_statistics(&headers, &state).await?;
     let (tenant_external_id, filter) = query.into_request(&service)?;
     let availability = state
         .db
