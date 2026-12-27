@@ -84,7 +84,11 @@ impl ArchiveStore {
         })
     }
 
-    async fn observe_receipts(&self, key: &str) -> Result<Vec<ObservedReceipt>, AppError> {
+    async fn observe_receipts(
+        &self,
+        key: &str,
+        recovery: bool,
+    ) -> Result<Vec<ObservedReceipt>, AppError> {
         let path = archive_path(key)?;
         let reads = self.receipt_stores().map(|(tag, source)| {
             let path = &path;
@@ -100,9 +104,10 @@ impl ArchiveStore {
                 // The filesystem implementation has no conditional PUT.
                 let sidecar = !source.writer
                     || matches!(&result.payload, object_store::GetResultPayload::File(..));
-                // Reader-only instances may still consider bare keys writable
-                // while another instance already retires them in durable storage.
-                if (sidecar || (tag.is_empty() && self.split_terminal_receipts()))
+                // Either source may have been retired by the opposite rollout
+                // role. Only recovery needs the extra check for a tagged writer:
+                // retirement already fences its own version by conditional PUT.
+                if (sidecar || ((recovery || tag.is_empty()) && self.split_terminal_receipts()))
                     && self.has_retirement_ack(&label, &meta).await?
                 {
                     return Ok(None);
@@ -167,7 +172,7 @@ impl ArchiveStore {
                 })
                 .ok_or_else(|| AppError::storage("terminal_receipt_key_invalid"))?;
             self.check_terminal_namespace(ns)?;
-            for mut observed in self.observe_receipts(key).await? {
+            for mut observed in self.observe_receipts(key, false).await? {
                 let digest = blake3::hash(&observed.bytes);
                 // A newly discovered sibling needs byte-identical evidence for
                 // this key. A known source must still match its own proof.
@@ -243,14 +248,13 @@ impl ArchiveStore {
             .receipt_stores()
             .map(|(tag, source)| {
                 let prefix = prefix.clone();
-                let check_ack = !source.writer || (split && tag.is_empty());
                 source
                     .store
                     .list(Some(&prefix))
                     .map_err(AppError::from)
                     .try_filter_map(move |entry| {
                         let eligible = entry.size != 0 && entry.location.prefix_matches(&prefix);
-                        let label = check_ack.then(|| format!("{tag}{}", entry.location));
+                        let label = (eligible && split).then(|| format!("{tag}{}", entry.location));
                         async move {
                             if !eligible {
                                 return Ok(None);
@@ -333,7 +337,7 @@ impl ArchiveStore {
             }
             let location = terminal_receipt_location(namespace, receipt_id);
             sources.extend(
-                self.observe_receipts(&location)
+                self.observe_receipts(&location, true)
                     .await?
                     .into_iter()
                     .map(|receipt| (receipt.label, receipt.bytes)),
@@ -532,7 +536,12 @@ mod tests {
             .put_terminal_receipt("current", id, Bytes::from_static(b"original"))
             .await
             .unwrap();
-        let stale = archive.observe_receipts(&key).await.unwrap().pop().unwrap();
+        let stale = archive
+            .observe_receipts(&key, false)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
         let new = Bytes::from_static(b"new financial evidence");
         archive
             .put_terminal_receipt("current", id, new.clone())
@@ -629,6 +638,45 @@ mod tests {
                 .await
                 .unwrap(),
             vec![copies[0].clone()]
+        );
+        reader
+            .retire_terminal_receipts(id, &[(copies[0].0.clone(), blake3::hash(&data))])
+            .await
+            .unwrap();
+        assert!(
+            writer
+                .terminal_receipt_at("new", id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            writer
+                .terminal_receipts("new")
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let replacement = Bytes::from_static(b"new evidence");
+        writer
+            .put_terminal_receipt("new", id, replacement.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.terminal_receipt_at("new", id).await.unwrap(),
+            Some((copies[0].0.clone(), replacement))
+        );
+        assert_eq!(
+            writer
+                .terminal_receipts("new")
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .len(),
+            1
         );
     }
 
