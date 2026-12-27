@@ -3527,16 +3527,24 @@ mod tests {
             Some(archive.clone()),
             None,
         );
-        let snapshot = retry_snapshot();
-        let id = journal.submit_with_preparation(snapshot.clone(), (), None, async { None });
-        let copies = journal.publish_receipt(&snapshot, None).await.unwrap();
+        let id = journal.submit_with_preparation(retry_snapshot(), (), None, async { None });
+        let (snapshot, revision) = {
+            let pending = journal.pending.lock().unwrap();
+            let entry = &pending[&id];
+            (entry.snapshot.clone(), entry.snapshot_revision)
+        };
         journal
-            .pending
-            .lock()
-            .unwrap()
-            .get_mut(&id)
-            .unwrap()
-            .retiring = true;
+            .publish_receipt(&snapshot, Some(revision))
+            .await
+            .unwrap();
+        let copies = {
+            let mut pending = journal.pending.lock().unwrap();
+            let entry = pending.get_mut(&id).unwrap();
+            assert!(entry.durable);
+            assert_eq!(entry.published_revision, Some(revision));
+            entry.retiring = true;
+            entry.copies.clone()
+        };
         let local = journal.directory.join(format!("{id}.json"));
         let original = tokio::fs::read(&local).await.unwrap();
         let changed = bytes::Bytes::from_static(b"conflicting evidence");
@@ -3545,7 +3553,11 @@ mod tests {
             .await
             .unwrap();
         assert!(!journal.retire_acknowledged(id, &copies).await);
-        assert!(!journal.contains_receipt_for_test(id));
+        // The local file is still evidence, not a live publication owner.
+        assert!(!journal.pending.lock().unwrap().contains_key(&id));
+        journal.start_publications();
+        assert!(journal.tasks.lock().unwrap().is_empty());
+        assert!(journal.contains_receipt_for_test(id));
         assert_eq!(
             archive.get(&journal.receipt_location(id)).await.unwrap(),
             changed
