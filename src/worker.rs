@@ -1645,14 +1645,14 @@ async fn process_session_body_rebuild_recovery(state: &AppState) {
 
 enum ArchiveRefill {
     Available,
-    One,
+    Committed(i64),
 }
 
 impl ArchiveRefill {
-    fn limit(self, available: i64) -> i64 {
+    fn limit(&self, available: i64) -> i64 {
         match self {
             Self::Available => available,
-            Self::One => available.min(1),
+            Self::Committed(count) => available.min(*count),
         }
     }
 }
@@ -1681,16 +1681,25 @@ async fn next_archive_refill(
                 Some(result) = running.join_next(), if !running.is_empty() => result,
             }
         };
-        if let Err(error) = &result {
-            tracing::error!(%error, "conversation archive task stopped");
+        // A claim can take long enough for several writers to finish. Collect
+        // only results already available now, before starting another claim.
+        // Never wait for a slow sibling or add a batching delay.
+        let mut committed = 0;
+        for outcome in std::iter::once(result).chain(std::iter::from_fn(|| running.try_join_next()))
+        {
+            match outcome {
+                Ok(Ok(true)) => committed += 1,
+                Ok(Ok(false) | Err(_)) => {}
+                Err(error) => tracing::error!(%error, "conversation archive task stopped"),
+            }
         }
         if archive_ready.is_some() {
             return Some(ArchiveRefill::Available);
         }
-        // Only a committed body earns its own replacement. A skipped, deferred
-        // or failed sibling must not create extra claims before the next tick.
-        if matches!(result, Ok(Ok(true))) {
-            return Some(ArchiveRefill::One);
+        // In the dedicated role, skipped, deferred and failed siblings do
+        // not earn replacements before the next tick.
+        if committed > 0 {
+            return Some(ArchiveRefill::Committed(committed));
         }
     }
 }
@@ -2375,6 +2384,41 @@ mod tests {
                 .is_none()
         );
         assert_eq!(running.len(), 2, "shutdown wins over completion and tick");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn archive_refill_coalesces_ready_results_but_respects_backoff_and_capacity() {
+        for dedicated in [true, false] {
+            let (_stop, mut shutdown) = watch::channel(false);
+            let mut ticks = tokio::time::interval(WRITE_INTERVAL);
+            ticks.tick().await;
+            let start = tokio::time::Instant::now();
+            let ready = tokio::sync::Notify::new();
+            let mut running = JoinSet::new();
+            running.spawn(std::future::pending());
+            let finished = [
+                running.spawn(async { Ok(true) }),
+                running.spawn(async { Ok(false) }),
+                running.spawn(async { Err(AppError::internal("archive fixture")) }),
+                running.spawn(async { Ok(true) }),
+            ];
+            while !finished.iter().all(|task| task.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+            let refill = next_archive_refill(
+                &mut running,
+                &mut ticks,
+                (!dedicated).then_some(&ready),
+                &mut shutdown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(running.len(), 1, "only the unfinished sibling remains");
+            assert_eq!(refill.limit(4), if dedicated { 2 } else { 4 });
+            assert_eq!(refill.limit(1), 1);
+            assert_eq!(refill.limit(0), 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]
