@@ -331,6 +331,9 @@ type TerminalClaimKey = (i64, String);
 #[derive(Clone, Default, PartialEq)]
 struct TerminalClaimPages {
     live_before: Option<TerminalClaimKey>,
+    // Rotate released account-only retries within the bounded live head.
+    retry_head_before: Option<TerminalClaimKey>,
+    yield_retry_head: bool,
     // Freeze the far end of each FIFO sweep so appends cannot prevent wrapping.
     fifo: Option<(TerminalClaimKey, TerminalClaimKey)>,
 }
