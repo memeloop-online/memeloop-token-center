@@ -414,6 +414,89 @@ async fn reviewed_events(db: &Database) {
     }
     assert_eq!(pending(db, neighbor.request_id).await, (1, 1));
     assert_financial_counts(db, neighbor.request_id, neighbor.reservation_id, 1).await;
+    changed_after_claim(db, neighbor, TerminalRecoveryBatch { limit: 1, ..batch }).await;
+}
+
+async fn changed_after_claim(
+    db: &Database,
+    id: TerminalRecoveryIdentity,
+    batch: TerminalRecoveryBatch,
+) {
+    // The finished predecessor commits while valid. Invalidate success at
+    // the exact lease transition, before the independent projected writer.
+    let (inject, remove) = match db.backend {
+        DatabaseBackend::Sqlite => (
+            "CREATE TRIGGER lose_success AFTER UPDATE OF lease_owner ON terminal_projection_outbox
+             WHEN NEW.lease_owner IS NOT NULL BEGIN
+                UPDATE request_records SET error_code='lost_success' WHERE id=NEW.request_id;
+             END;",
+            "DROP TRIGGER lose_success",
+        ),
+        DatabaseBackend::PostgreSql => (
+            "CREATE FUNCTION lose_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+               UPDATE request_records SET error_code='lost_success' WHERE id=NEW.request_id AND created_at=NEW.created_at;
+               RETURN NEW; END $$;
+             CREATE TRIGGER lose_success AFTER UPDATE OF lease_owner ON terminal_projection_outbox
+             FOR EACH ROW WHEN (NEW.lease_owner IS NOT NULL) EXECUTE FUNCTION lose_success()",
+            "DROP TRIGGER lose_success ON terminal_projection_outbox; DROP FUNCTION lose_success()",
+        ),
+    };
+    sqlx::raw_sql(inject).execute(&db.pool).await.unwrap();
+    assert!(matches!(
+        db.recover_reviewed_terminal_events(batch, &[id]).await,
+        Err(AppError::Conflict(_))
+    ));
+    sqlx::raw_sql(remove).execute(&db.pool).await.unwrap();
+    let request = id.request_id.to_string();
+    let owner: String = sqlx::query_scalar(
+        "SELECT t.lease_owner FROM terminal_projection_outbox t JOIN request_records r
+         ON r.id=t.request_id AND r.created_at=t.created_at
+         WHERE t.request_id=$1 AND r.error_code='lost_success' AND t.projected_at IS NULL",
+    )
+    .bind(&request)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let owner = Uuid::parse_str(&owner).unwrap();
+    assert_eq!(pending(db, id.request_id).await, (0, 2));
+    let reject = async || {
+        assert!(matches!(
+            db.write_claimed_events_for_test(owner, id).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(projected_event_ids(db, id.request_id).await.is_empty());
+        assert_financial_counts(db, id.request_id, id.reservation_id, 1).await;
+    };
+    reject().await;
+    sqlx::query("UPDATE request_records SET error_code=NULL WHERE id=$1 AND created_at=$2")
+        .bind(&request)
+        .bind(id.created_at)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // A matching request UUID and lease alone cannot authorize publication.
+    for account in [Uuid::now_v7(), id.account_id] {
+        sqlx::query("UPDATE terminal_projection_outbox SET account_id=$1 WHERE request_id=$2")
+            .bind(account.to_string())
+            .bind(&request)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        if account != id.account_id {
+            reject().await;
+        }
+    }
+    sqlx::query("INSERT INTO observability_prune_boundaries(scope,before_day,recorded_at) VALUES ('global',$1,$2)")
+        .bind(id.created_at / 86_400_000 + 1).bind(unix_millis()).execute(&db.pool).await.unwrap();
+    reject().await;
+    sqlx::query("DELETE FROM observability_prune_boundaries WHERE scope='global'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The same unconsumed lease succeeds only after the source is restored.
+    assert!(db.write_claimed_events_for_test(owner, id).await.unwrap());
+    assert_counts(db, id.request_id, id.reservation_id, 1).await;
 }
 
 async fn exact_stats_only(db: &Database) {
