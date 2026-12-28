@@ -1946,24 +1946,30 @@ async fn archive_session_body_with_result(
     }
     #[cfg(test)]
     crate::db::Database::wait_raw_archive_gate_for_test(request_id).await;
-    // A gateway can change the locator or staging hold between verification
-    // and binding. A rejected bind is not proof that we lost the archive lease.
-    // Yield our own claim, rechecking for a bind that raced our active lease.
-    let bind_capture = async |side: &str, object: &crate::archive::CasArchiveObject, before: &_| {
-        let bound = db
-            .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
-            .await?;
-        if !bound {
-            tracing::warn!(%request_id, side, stage = "raw_binding_defer", "conversation archive binding deferred");
-            db.defer_pending_session_body_archive(
-                lease_owner,
-                request_id,
-                Some((before, side, &object.object_locator)),
-            )
-            .await?;
-        }
-        Ok::<_, AppError>(bound)
-    };
+    // A skipped, still-eligible row is contention, not a failed original.
+    // Both deferrals yield only our own unfinished claim.
+    let bind_capture =
+        async |side: &str, object: &crate::archive::CasArchiveObject, prior: Option<&str>| {
+            let binding = db
+                .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
+                .await?;
+            if !binding.is_bound() {
+                let already_bound = binding.busy_locator_match();
+                tracing::warn!(
+                    %request_id, side, stage = "raw_binding_defer", busy = already_bound.is_some(),
+                    matched_before = prior == Some(object.object_locator.as_str()), already_bound,
+                    "conversation archive binding deferred"
+                );
+                if already_bound.is_some() {
+                    db.defer_busy_session_body_archive(lease_owner, request_id)
+                        .await?;
+                } else {
+                    db.defer_session_body_archive(lease_owner, request_id)
+                        .await?;
+                }
+            }
+            Ok::<_, AppError>(binding.is_bound())
+        };
     tracing::debug!(%request_id, %lease_owner, stage = "raw_response_reference_start", "conversation archive stage");
     #[cfg(test)]
     crate::db::Database::semantic_coverage_test_boundary("raw_response_reference").map_err(
@@ -1985,7 +1991,9 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none() && !bind_capture("response", &response, &locators).await? {
+        if exact.is_none()
+            && !bind_capture("response", &response, locators.response.as_deref()).await?
+        {
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -2014,7 +2022,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none() && !bind_capture("request", &request, &locators).await? {
+        if exact.is_none() && !bind_capture("request", &request, Some(&locators.request)).await? {
             return Ok(false);
         }
         locators.request = request.object_locator;
@@ -2039,7 +2047,7 @@ async fn archive_session_body_with_result(
         tracing::info!(%request_id, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
         db.update_claimed_conversation_identity(lease_owner, request_id)
             .await?;
-        db.defer_pending_session_body_archive(lease_owner, request_id, None)
+        db.defer_pending_session_body_archive(lease_owner, request_id)
             .await?;
         return Ok(false);
     }
