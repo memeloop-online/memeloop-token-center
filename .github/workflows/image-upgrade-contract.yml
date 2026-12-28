@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: '163→165 image digest, reader-177-178 (b4 release), or reader-177-178-pr1814 (fixed PR binary)'
+        description: '163→165 image digest, reader-177-178 (mixed) or reader-178-drained (migrate first); append -pr1814 for fixed PR binary'
         required: true
         type: string
 permissions:
@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      READER: ${{ inputs.image == 'reader-177-178' || inputs.image == 'reader-177-178-pr1814' }}
-      PR_BINARY: ${{ inputs.image == 'reader-177-178-pr1814' }}
+      READER: ${{ contains(fromJSON('["reader-177-178","reader-177-178-pr1814","reader-178-drained","reader-178-drained-pr1814"]'), inputs.image) }}
+      PR_BINARY: ${{ inputs.image == 'reader-177-178-pr1814' || inputs.image == 'reader-178-drained-pr1814' }}
       INPUT_SHA: 054c63ce40630e0e7cc686ec73d62f5e11df2196
       INPUT_HEAD: 7f410991cf3c5a0f77401eb2a735ba175fb3f0ad
       INPUT_RUN: '52371241991'
@@ -123,6 +123,7 @@ jobs:
         if: env.READER == 'true'
         env:
           IMAGE_READER_HANDOFF: 'true'
+          IMAGE_DRAIN_FIRST: ${{ inputs.image == 'reader-178-drained' || inputs.image == 'reader-178-drained-pr1814' }}
         run: node tests/ops/image-e2e/reader-handoff.ts
       - name: Migrate using the currently deployed image
         if: env.READER != 'true'
@@ -189,5 +190,5 @@ jobs:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts
       - name: Safe diagnostics
-        if: failure()
+        if: failure() && env.READER != 'true'
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'

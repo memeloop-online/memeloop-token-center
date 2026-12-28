@@ -14,11 +14,17 @@ const next = process.env.PR_BINARY === 'true' ? '054c63ce40630e0e7cc686ec73d62f5
 const registry = 'ghcr.io/memeloop-online/memeloop-token-center@sha256:';
 const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084 };
 type Role = keyof typeof ports;
+type ProcessRole = Role | 'history';
+const drainFirst = process.env.IMAGE_DRAIN_FIRST === 'true';
+const plan = drainFirst ? 'drain-before-178' : 'mixed-on-177';
+const running = new Map<ProcessRole, string>();
 const psql = ['image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test'];
 let phase = 'input';
 
 function docker(args: string[], env: NodeJS.ProcessEnv = {}, timeout = 20_000, input?: string) {
   const result = spawnSync('docker', args, { encoding: 'utf8', timeout, input, env: { PATH: process.env.PATH, ...env } });
+  if (result.status !== 0) evidence({ phase, exit_code: result.status,
+    failure: args.at(-1) === 'migrate' ? 'migration_command' : 'fixture_command' });
   assert.equal(result.status, 0, 'isolated docker command failed');
   return result.stdout.trim();
 }
@@ -28,7 +34,9 @@ function sql(query: string) {
 }
 async function until(seconds: number, check: () => boolean | Promise<boolean>) {
   const end = performance.now() + seconds * 1000;
-  while (!await check()) {
+  for (;;) {
+    checkProcesses();
+    if (await check()) return;
     assert(performance.now() < end, 'convergence deadline');
     await delay(750);
   }
@@ -56,7 +64,49 @@ function storage(operation: string, bucket: string, prefix?: string) {
   return (page.Contents ?? []) as { Key: string; ETag: string; Size: number }[];
 }
 
-const name = (role: Role) => role === 'gateway' ? 'image-e2e-service' : `image-e2e-${role}`;
+const name = (role: ProcessRole) => role === 'history' ? 'image-e2e-delivery'
+  : role === 'gateway' ? 'image-e2e-service' : `image-e2e-${role}`;
+
+// Project only state fields of containers launched by this script. No log, env,
+// argv, health message, or user-controlled text enters the diagnostics.
+function state(role: ProcessRole) {
+  const result = spawnSync('docker', ['inspect', '--type', 'container', '--format',
+    '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.Image}}', name(role)],
+  { encoding: 'utf8', timeout: 3000, env: { PATH: process.env.PATH } });
+  const match = result.status === 0 && /^(created|running|paused|restarting|removing|exited|dead) (\d+) (true|false) (sha256:[a-f0-9]{64})$/.exec(result.stdout.trim());
+  if (!match) return { role, state: 'inspect_failed', exit_code: null, oom: null, image_match: false };
+  return { role, state: match[1], exit_code: ['exited', 'dead'].includes(match[1]!) ? Number(match[2]) : null,
+    oom: match[3] === 'true', image_match: match[4] === running.get(role) };
+}
+function checkProcesses() {
+  for (const role of running.keys()) {
+    const info = state(role);
+    if (info.state !== 'running' || !info.image_match || info.oom) {
+      evidence({ phase, ...info, failure: 'role_not_running_or_replaced' });
+      throw new Error('role unavailable');
+    }
+  }
+}
+const publicCodes = new Set(['service_initializing', 'database_initialization_failed', 'application_initialization_failed',
+  'database_storage_full', 'database_unavailable', 'database_schema_outdated']);
+const checkValue = (value: unknown) => typeof value === 'string' && ['initializing', 'failed', 'ok', 'outdated'].includes(value) ? value : 'unknown';
+const boundedNumber = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 10000 ? value : null;
+async function probe(role: Role) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${ports[role]}/readyz`, { redirect: 'error', signal: AbortSignal.timeout(2000) });
+    const body = await response.json().catch(() => null);
+    const checks = body?.checks, schema = checks?.database_schema;
+    const ready = response.status === 200 && checks?.database === 'ok' && schema?.status === 'ok' && checks?.archive === 'ok';
+    const category = ready ? 'ready' : publicCodes.has(body?.error?.code) ? body.error.code
+      : checks?.archive === 'failed' ? 'archive_check_failed' : 'unexpected_readiness';
+    return { http: response.status, category, application: checkValue(checks?.application), database: checkValue(checks?.database),
+      archive: checkValue(checks?.archive), schema: checkValue(schema?.status), required: boundedNumber(schema?.required_version),
+      applied: boundedNumber(schema?.latest_applied_version), missing: boundedNumber(schema?.missing_migration_count) };
+  } catch (error) {
+    return { http: null, category: error instanceof Error && error.name === 'TimeoutError' ? 'probe_timeout' : 'listener_unreachable' };
+  }
+}
+
 function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history') {
   const env: NodeJS.ProcessEnv = {
     MTC_DATABASE_URL: `postgres://mtc_fixture:${pg}@127.0.0.1:5432/token_center_test`,
@@ -81,31 +131,43 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history')
     MTC_DATABASE_MAX_CONNECTIONS: '4', MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS: '2',
     MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1', MTC_PROJECTION_BATCH_LIMIT: '4',
   });
-  const args = role === 'migrate' ? ['--rm'] : ['-d', '--name', role === 'history' ? 'image-e2e-delivery' : name(role)];
+  const args = role === 'migrate' ? ['--rm'] : ['-d', '--name', name(role)];
   const command = role === 'migrate' ? ['migrate'] : role === 'history'
     ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16'] : ['serve', '--role', role];
-  // A private on-disk container layer per role: no shared spool across restarts.
+  // Control checks that the directory exists and is empty before opening
+  // journals. A fresh anonymous disk volume models its private emptyDir.
+  if (bridge && role === 'control') args.push('--mount', 'type=volume,dst=/tmp/spool,volume-nocopy');
+  if (role !== 'migrate') running.set(role, id);
   docker(['run', '--network=host', ...args,
     ...Object.keys(env).flatMap(key => ['-e', key]), id, ...command],
     env, role === 'migrate' ? 180_000 : 15_000);
 }
 async function start(id: string, bridge: boolean, role: Role) {
   launch(id, bridge, role);
+  let previous = '';
   await until(75, async () => {
-    const reply = await fetch(`http://127.0.0.1:${ports[role]}/readyz`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
-    await reply?.body?.cancel();
-    return reply?.status === 200;
+    const status = await probe(role);
+    if (previous !== JSON.stringify(status)) {
+      evidence({ phase, ...state(role), ...status });
+      previous = JSON.stringify(status);
+    }
+    // No migration can run concurrently in this fixture. Waiting cannot fill the gap.
+    if (status.category === 'database_schema_outdated') throw new Error('missing migration');
+    return status.category === 'ready';
   });
   evidence({ phase, ready: role, bridge });
 }
 function stop(role: Role | 'history', fault = false) {
-  const container = role === 'history' ? 'image-e2e-delivery' : name(role);
+  const container = name(role);
+  checkProcesses();
   assert(!fault || role === 'gateway');
   // Never count a forced stop as a clean writer handoff.
   docker(fault ? ['kill', container] : ['stop', '--time', '75', container], {}, 85_000);
-  assert.equal(docker(['inspect', '--format', '{{.State.ExitCode}} {{.State.OOMKilled}}', container]),
-    fault ? '137 false' : '0 false');
+  const info = state(role);
+  evidence({ phase, ...info, planned_fault: fault });
+  assert(info.state === 'exited' && info.image_match && !info.oom && info.exit_code === (fault ? 137 : 0));
   docker(['rm', container]);
+  running.delete(role);
 }
 
 // The release migrator checks the full key order and predicates on every invocation.
@@ -185,11 +247,14 @@ function durable(id: string, key: string) {
   if (!row) return null;
   const receipts = storage('list-objects-v2', buckets.MTC_S3, 'terminal-receipts/v1/')
     .filter(entry => entry.Key.endsWith(`/${row.receipt}.json`) && entry.Size > 0);
-  const prefix = `tenants/${row.tenant}/raw/v1/${id}/`;
-  const roots = storage('list-objects-v2', buckets.MTC_S3, prefix);
-  if (receipts.length !== 1 || !['request', 'response'].every(side =>
-    roots.some(entry => entry.Key === `${prefix}${side}.json` && entry.Size > 0))) return null;
+  if (receipts.length !== 1 || !rawRoots(row.tenant, id)) return null;
   return { ...row, version: receipts[0]!.ETag };
+}
+function rawRoots(tenant: string, id: string) {
+  assert(uuid.test(tenant) && uuid.test(id));
+  const prefix = `tenants/${tenant}/raw/v1/${id}/`;
+  const roots = storage('list-objects-v2', buckets.MTC_S3, prefix);
+  return ['request', 'response'].every(side => roots.some(entry => entry.Key === `${prefix}${side}.json` && entry.Size > 0));
 }
 
 // The live writer must no longer be able to settle when the gate is released.
@@ -302,6 +367,11 @@ async function prepare(oldImage: string, candidate: string) {
   const original = await runImageContract({ verifyPublished: true, stagingWriter: 'legacy' });
   const baseline = await checkpoint(original);
   stop('worker');
+  const prior = [{ stream: original, proof: baseline }];
+  if (drainFirst) {
+    stop('history');
+    return { base, prior };
+  }
   phase = 'reader-on-177';
   await start(candidate, true, 'worker');
   assert.deepEqual(schema(177), base);
@@ -312,17 +382,14 @@ async function prepare(oldImage: string, candidate: string) {
   stop('worker');
   stop('history');
   evidence({ phase, original: 1, mixed: 1, old_worker_graceful: true });
-  return { base, prior: [{ stream: original, proof: baseline }, { stream: mixed, proof: observed }] };
+  prior.push({ stream: mixed, proof: observed });
+  return { base, prior };
 }
 
-async function main() {
-  const oldImage = image(registry + 'b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d', old);
-  const candidate = image(process.env.PR_BINARY === 'true' ? 'reader-control:verified'
-    : registry + '8ec7b542508f9143202466855bba87bb9e7e4551622885a5ec44797725a3b8b7', next);
-  const { base, prior } = await prepare(oldImage, candidate);
+async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
   let release: Awaited<ReturnType<typeof holdBilling>> | undefined;
   phase = 'gate-after-grant';
-  const interrupted = await runImageContract({
+  return runImageContract({
     verifyPublished: true,
     stagingWriter: 'legacy',
     beforeStream: async () => {
@@ -365,7 +432,44 @@ async function main() {
       assert.deepEqual(settled(id, key), recovered);
     },
   }).finally(async () => { if (release) await release(); });
-  prior.push({ stream: interrupted, proof: await checkpoint(interrupted) });
+}
+
+async function main() {
+  evidence({ phase, plan, old, next });
+  const oldImage = image(registry + 'b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d', old);
+  const candidate = image(process.env.PR_BINARY === 'true' ? 'reader-control:verified'
+    : registry + '8ec7b542508f9143202466855bba87bb9e7e4551622885a5ec44797725a3b8b7', next);
+  const { base, prior } = await prepare(oldImage, candidate);
+  const takeOver = async () => {
+    const interrupted = await upgrade(candidate, base);
+    prior.push({ stream: interrupted, proof: await checkpoint(interrupted) });
+  };
+  if (drainFirst) {
+    // Do not run a new binary on the old schema. Leave one settled predecessor
+    // and one unbilled successor for the same replacement, then read both back.
+    phase = 'old-settled-backlog';
+    const backlog = await runImageContract({
+      verifyPublished: true, stagingWriter: 'legacy',
+      afterStream: async (id, key) => {
+        await until(60, () => {
+          if (!settled(id, key)) return false;
+          const tenant = sql(`SELECT o.tenant_id FROM proxy_operational_terminals o
+            JOIN terminal_projection_outbox t USING(request_id,tenant_id,key_id,account_id,reservation_id)
+            WHERE o.request_id='${id}' AND o.key_id='${key}' AND o.finished_event_pending=1
+              AND o.finished_event_envelope_json IS NOT NULL AND t.projected_at IS NULL`);
+          return Boolean(tenant) && rawRoots(tenant, id);
+        });
+        const paid = settled(id, key);
+        assert(paid);
+        evidence({ phase, settled: 1, finished_pending: 1, projected: 0, raw_sides: 2 });
+        await takeOver();
+        assert.deepEqual(settled(id, key), paid);
+      },
+    });
+    prior.push({ stream: backlog, proof: await checkpoint(backlog) });
+  } else {
+    await takeOver();
+  }
   phase = 'restart';
   stop('conversation-projector');
   stop('worker');
@@ -388,7 +492,7 @@ async function main() {
   assert.equal(sql(`SELECT count(*) FROM pending_proxy_settlements WHERE state='pending'`), '0');
   assert.equal(storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/').length, 0);
   assert.equal(schema(178).prefix, base.prefix);
-  evidence({ phase: 'accepted', old, next, upgrade: '177->178', indexes: 5, recovered: 1,
+  evidence({ phase: 'accepted', plan, old, next, upgrade: '177->178', indexes: 5, recovered: 1,
     streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0 });
 }
 
@@ -397,6 +501,7 @@ main().catch((error: unknown) => {
   const location = error instanceof Error
     ? error.stack?.match(/^\s+at .*\/(reader-handoff|image-contract|retirement-contract)\.ts:(\d+):\d+\)?$/m)
     : null;
-  evidence({ phase, next, accepted: false, check: location ? `${location[1]}:${location[2]}` : 'unknown' });
+  evidence({ phase, plan, next, roles: [...running.keys()].map(state),
+    accepted: false, check: location ? `${location[1]}:${location[2]}` : 'unknown' });
   process.exitCode = 1;
 });
