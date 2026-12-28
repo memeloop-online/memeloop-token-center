@@ -720,6 +720,11 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         });
     }
     let mut tx = db.begin_write_transaction().await.unwrap();
+    let mut opening = past.clone();
+    opening.observed_at -= 86_400_000;
+    opening.started_at -= 86_400_000;
+    opening.windows[2].remaining_fraction = Some(0.91);
+    history::record(&mut tx, tenant_id, &opening).await.unwrap();
     history::record(&mut tx, tenant_id, &past).await.unwrap();
     past.observed_at += 50;
     past.windows[1].remaining_fraction = None;
@@ -760,6 +765,15 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         assert_eq!(row["weekly"].as_array().unwrap().len(), 1);
     }
     assert_eq!(rows[1]["window_id"], "two-day");
+    assert_eq!(rows[1]["observed_at"], reset - 50);
+    assert_eq!(
+        rows[1]["first_observation"],
+        json!({
+            "observed_at": opening.observed_at, "remaining_fraction": 0.91,
+            "weekly": [{"id":"code:primary_window", "reset_at":now + 86_400_000,
+                        "remaining_fraction":0.98}]
+        })
+    );
     assert_eq!(rows[1]["weekly"][0]["remaining_fraction"], 0.77);
     assert_eq!(
         rows[1]["costs"],
@@ -769,6 +783,8 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
         ])
     );
     assert_eq!(rows[0]["remaining_fraction"], 0.32);
+    assert_eq!(rows[0]["first_observation"]["observed_at"], reset - 100);
+    assert_eq!(rows[0]["first_observation"]["remaining_fraction"], 0.32);
     assert_eq!(rows[0]["weekly"][0]["remaining_fraction"], 0.98);
     assert_eq!(
         rows[0]["costs"],
@@ -789,6 +805,45 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
             .unwrap()
             .is_empty()
     );
+    // A pre-upgrade row has latest evidence only. Refresh cannot infer its first.
+    let mut tx = db.begin_write_transaction().await.unwrap();
+    // An incompatible optional field cannot hide the usable latest sample.
+    let mut incompatible = serde_json::to_value(&past).unwrap();
+    incompatible["first_observation"] = json!({"windows":[]});
+    for (id, at, evidence) in [
+        (
+            "two-day",
+            opening.observed_at,
+            serde_json::to_value(&opening).unwrap(),
+        ),
+        ("code:secondary_window", past.observed_at, incompatible),
+    ] {
+        sqlx::query(
+            "UPDATE upstream_quota_history SET observation_json=$1, observed_at=$2
+             WHERE tenant_id=$3 AND upstream_account_id=$4 AND reset_at=$5 AND window_id=$6",
+        )
+        .bind(evidence.to_string())
+        .bind(at)
+        .bind(tenant_id.to_string())
+        .bind(account.id.to_string())
+        .bind(reset)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    history::record(&mut tx, tenant_id, &past).await.unwrap();
+    tx.commit().await.unwrap();
+    let refreshed = db
+        .quota_history(tenant, &[account.id], reset, reset + 1)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.len(), 2);
+    assert_eq!(refreshed[0]["remaining_fraction"], 0.12);
+    for row in refreshed {
+        assert_eq!(row["observed_at"], past.observed_at);
+        assert_eq!(row.get("first_observation"), Some(&serde_json::Value::Null));
+    }
     let legacy: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM upstream_account_health WHERE upstream_account_id=$1",
     )
@@ -836,6 +891,12 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     let saved: RoutingQuotaObservation = serde_json::from_str(&evidence).unwrap();
     assert_eq!(saved.observed_at, now);
     assert_eq!(saved.windows[0].remaining_fraction, Some(0.88));
+    let history: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(
+        history["first_observation"]["observed_at"],
+        value.observed_at
+    );
+    assert_eq!(history["first_observation"]["remaining_fraction"], 0.98);
     let mut rejected = newer.clone();
     rejected.started_at += 1;
     rejected.observed_at = now;

@@ -112,6 +112,7 @@ async fn check_unknown_state(
     if active_owners == 0 {
         state.proxy_lifecycles.wait_for_idle().await;
     }
+    let single_request = request_id.is_none();
     let request_id = match request_id {
         Some(id) => id,
         None => {
@@ -232,6 +233,26 @@ async fn check_unknown_state(
             "owner count"
         };
         tokio::time::sleep(OBSERVATION_INTERVAL).await;
+        if single_request && published && !annotated {
+            // Owner release and publication can precede the annotation. Poll
+            // only its row, then recheck the complete accounting snapshot.
+            loop {
+                let (completed, reason): (Option<i64>, Option<String>) = sqlx::query_as(
+                    "SELECT q.completed_at, p.unknown_reason FROM request_records q \
+                     JOIN pending_proxy_settlements p ON p.request_id = q.id \
+                     WHERE q.id = $1 AND q.key_id = $2",
+                )
+                .bind(request_id.to_string())
+                .bind(key_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if completed.is_some() || reason.is_some() {
+                    break;
+                }
+                tokio::time::sleep(OBSERVATION_INTERVAL).await;
+            }
+        }
     }
     *phase = "close";
     pool.close().await;
@@ -272,7 +293,26 @@ pub(super) async fn assert_single_unknown_receipt(
     status_code: i64,
     error_code: Option<&str>,
 ) -> Value {
-    let receipt = single_unknown_receipt(fixture).await;
+    assert_receipt_status(
+        single_unknown_receipt(fixture).await,
+        status_code,
+        error_code,
+    )
+}
+
+pub(super) async fn assert_unknown_receipt_after_eof(
+    fixture: &CodexRouteFixture,
+    status_code: i64,
+    error_code: &str,
+) -> Value {
+    assert_receipt_status(
+        unknown_receipt_after_eof(fixture).await,
+        status_code,
+        Some(error_code),
+    )
+}
+
+fn assert_receipt_status(receipt: Value, status_code: i64, error_code: Option<&str>) -> Value {
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], json!(error_code));
     receipt

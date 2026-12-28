@@ -1559,6 +1559,24 @@ impl Database {
         })
     }
 
+    pub(super) fn captured_native_analysis_fact(
+        identity: &HistoryIdentity,
+        rows: &[AnyRow],
+    ) -> Result<Value, HistoryError> {
+        // Originals retain every source column; the read model must still
+        // satisfy the full identity predicate of the point lookup.
+        for row in rows {
+            if row.try_get::<String, _>("request_id")? == identity.request_id.to_string()
+                && row.try_get::<String, _>("tenant_id")? == identity.tenant_id.to_string()
+                && row.try_get::<String, _>("key_id")? == identity.key_id.to_string()
+                && row.try_get::<i64, _>("created_at")? == identity.created_at
+            {
+                return HistoryRead::decode_analysis_fact(row, true);
+            }
+        }
+        Ok(Value::Null)
+    }
+
     pub(crate) async fn history_analysis_fact_in_transaction(
         transaction: &mut Transaction<'_, Any>,
         identity: &HistoryIdentity,
@@ -1619,6 +1637,10 @@ impl HistoryRead<'_> {
         let Some(row) = row else {
             return Ok(Value::Null);
         };
+        Self::decode_analysis_fact(&row, false)
+    }
+
+    fn decode_analysis_fact(row: &AnyRow, native_original: bool) -> Result<Value, HistoryError> {
         let mut fact = serde_json::Map::new();
         for name in [
             "input_tokens",
@@ -1645,10 +1667,12 @@ impl HistoryRead<'_> {
             "route_id",
             "billing_unit",
         ] {
-            fact.insert(
-                name.into(),
-                serde_json::to_value(row.try_get::<Option<String>, _>(name)?)?,
-            );
+            let value = match (native_original, name) {
+                (true, "modality") => None,
+                (true, "route_id") => row.try_get("model_route_id")?,
+                _ => row.try_get::<Option<String>, _>(name)?,
+            };
+            fact.insert(name.into(), serde_json::to_value(value)?);
         }
         fact.insert("settled_fact".into(), Value::Bool(true));
         Ok(Value::Object(fact))

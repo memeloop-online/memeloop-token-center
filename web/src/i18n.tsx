@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { readPreference, writePreference } from './preferences.js';
 
 export type Locale = 'zh-CN' | 'en';
 type Variables = Record<string, string | number>;
@@ -468,6 +469,8 @@ const zh = {
   'quota.historyEmpty': '此时段没有已重置的周期记录。',
   'quota.historyFailed': '无法加载额度历史，请重试。',
   'quota.historyRange': '重置时间：{{from}} 至 {{to}}（不含结束时间）',
+  'quota.historyFirst': '周期内首次观测：{{time}}',
+  'quota.historyFirstBalance': '首次观测剩余：{{value}} · 同期周剩余：{{weekly}}',
   'quota.historyObserved': '重置前最后观测：{{time}}',
   'quota.historyUsed': '已用：{{value}}', 'quota.historyWeekly': '同次观测的周剩余额度：{{value}}',
   'quota.historyCosts': '按模型和币种展示 MTC 已登记的费用和请求数。统计有延迟，已重置周期的数据也可能不完整。周期可能重叠，请勿跨周期相加。',
@@ -1455,6 +1458,8 @@ const en = {
   'quota.historyEmpty': 'No completed cycles recorded for this range.',
   'quota.historyFailed': 'Could not load quota history. Try again.',
   'quota.historyRange': 'Resets from {{from}} to {{to}} (end excluded)',
+  'quota.historyFirst': 'First observation in cycle: {{time}}',
+  'quota.historyFirstBalance': 'First observed balance: {{value}} · Weekly remaining then: {{weekly}}',
   'quota.historyObserved': 'Last observation before reset: {{time}}',
   'quota.historyUsed': 'Used: {{value}}', 'quota.historyWeekly': 'Weekly quota remaining at the same observation: {{value}}',
   'quota.historyCosts': 'MTC costs and request counts by model and currency include only records processed so far. Reporting delays can leave even completed cycles incomplete. Cycles may overlap, so do not add them together.',
@@ -2019,8 +2024,8 @@ interface I18nValue {
 const I18nContext = createContext<I18nValue | undefined>(undefined);
 
 function readPreferences() {
-  const language = localStorage.getItem('mtc-locale');
-  const color = localStorage.getItem('mtc-theme');
+  const language = readPreference('mtc-locale');
+  const color = readPreference('mtc-theme');
   const localePreference: Locale | 'auto' = language === 'zh-CN' || language === 'en' ? language : 'auto';
   const themePreference: Theme | 'auto' = color === 'dark' || color === 'light' ? color : 'auto';
   const preferred = navigator.languages?.find(value => /^(zh|en)(-|$)/i.test(value)) ?? navigator.language;
@@ -2050,9 +2055,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
-  function save(key: string, value: string) {
-    if (value === 'auto') localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
+  function save(key: 'mtc-locale' | 'mtc-theme', value: string) {
+    writePreference(key, value === 'auto' ? null : value);
     update(readPreferences());
   }
   const value = useMemo<I18nValue>(() => ({

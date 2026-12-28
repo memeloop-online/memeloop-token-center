@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { validateSchemas } from '../kubeconform.ts';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -92,7 +93,7 @@ test('prepared resources cannot provision unbounded storage or start a productio
   assert.doesNotMatch(manifest, /\b(?:mkfs|losetup|fallocate)\b|storageClassName: local-path/);
   validateStorageResources(resources.filter(resource => ['StorageClass', 'Volume', 'PersistentVolume', 'PersistentVolumeClaim'].includes(resource.kind)));
   const coreManifest = resources.filter(resource => resource.apiVersion !== 'longhorn.io/v1beta2').map(resource => stringify(resource)).join('---\n');
-  execFileSync('/tmp/kubeconform', ['-strict', '-summary', '-exit-on-error', '-'], { input: coreManifest, timeout: 90_000 });
+  validateSchemas(coreManifest);
 });
 
 function fixture(backupMiB = 64, scratchMiB = 256, backupInodes = 8192): string {

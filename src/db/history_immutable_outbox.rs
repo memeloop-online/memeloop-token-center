@@ -194,8 +194,10 @@ async fn optional_native_envelope(
         key_id: parse_uuid(key.clone())?,
         created_at,
     };
+    let egress =
+        Database::history_egress_from_rows(history_identity.request_id, &captured_rows["egress"])?;
     let payload =
-        Database::history_original_view_in_transaction(transaction, &history_identity).await?;
+        Database::history_view_with_attempts(transaction, &history_identity, Some(&egress)).await?;
     let archive =
         Database::history_native_archive_in_transaction(transaction, &history_identity).await?;
     let payload_json = serde_json::to_value(&payload)
@@ -204,9 +206,7 @@ async fn optional_native_envelope(
         Database::history_statistics_in_transaction(transaction, &history_identity, &payload_json)
             .await?;
     let fact =
-        Database::history_analysis_fact_in_transaction(transaction, &history_identity).await?;
-    let egress =
-        Database::history_egress_from_rows(history_identity.request_id, &captured_rows["egress"])?;
+        Database::captured_native_analysis_fact(&history_identity, &captured_rows["statistics"])?;
     let transport = Database::history_transport_from_rows(&captured_rows["transport"])?;
     let mut observation = None;
     for row in &captured_rows["observations"] {

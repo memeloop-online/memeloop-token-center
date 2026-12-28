@@ -634,7 +634,26 @@ async fn contract(url: &str) {
             .unwrap();
         assert_eq!(prefix.paths.node_count(), PREFIX);
         assert!(prefix.paths.deferred_keys.as_ref().unwrap().is_empty());
+        let expected: Vec<_> = nodes
+            .chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1)
+            .map(|batch| batch.len())
+            .collect();
+        assert_eq!(prefix.paths.atom_probe_sizes, expected);
+        assert_eq!(prefix.paths.node_probe_sizes, expected);
         let mut read = database.pool.begin().await.unwrap();
+        // Existing hashes in another tenant must not satisfy a conflict read.
+        let mut foreign = PrefixPaths::for_worker();
+        let keys: Vec<_> = nodes
+            .iter()
+            .take(PREFIX_READ_KEYS)
+            .map(|node| node.node_hash.as_str())
+            .collect();
+        let other_tenant = Uuid::now_v7().to_string();
+        assert!(matches!(
+            foreign.read_keys(&mut read, &other_tenant, &keys).await,
+            Err(ConversationContentError::Application(error)) if matches!(*error, AppError::Conflict(_))
+        ));
+        assert_eq!(foreign.node_count(), 0);
         let prepared = PreparedCandidatePaths::load(
             &mut read,
             prefix.tenant_id.clone(),
@@ -646,6 +665,7 @@ async fn contract(url: &str) {
         .unwrap();
         read.commit().await.unwrap();
         assert!(prepared.paths.page_sizes.is_empty());
+        assert_eq!(prepared.paths.node_probe_sizes, expected);
         assert_eq!(
             prepared
                 .paths

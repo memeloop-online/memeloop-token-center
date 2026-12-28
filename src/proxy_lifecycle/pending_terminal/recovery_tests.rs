@@ -14,11 +14,19 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_limits(8, 2).await
+    }
+
+    async fn with_limits(main: u32, auxiliary: u32) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("pending-recovery.db").display()
-        ))
+        let database = Database::connect_with_max_and_auxiliary(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("pending-recovery.db").display()
+            ),
+            main,
+            auxiliary,
+        )
         .await
         .unwrap();
         database.migrate().await.unwrap();
@@ -162,19 +170,33 @@ impl Fixture {
             .unwrap();
     }
 
+    fn journal(&self) -> Arc<Journal> {
+        Journal::with_background(
+            self.directory.path().join(CURRENT_NAMESPACE),
+            self.database.clone(),
+            self.archive.clone(),
+            None,
+        )
+    }
+
     async fn recover_page(
         &self,
     ) -> (
         PendingProxySettlementRecoveryReport,
         crate::db::PendingProxySettlementRecoveryScan,
     ) {
-        let journal = Journal::with_archive(
-            self.directory.path().join(CURRENT_NAMESPACE),
-            self.database.clone(),
-            self.archive.clone(),
-        );
-        journal.stop_for_test().await;
+        let journal = self.journal();
+        assert!(journal.refresh_namespaces(&self.archive).await);
         let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+        let first = journal
+            .recover_pending_proxy_settlements_page(&self.database, 100, &mut scan)
+            .await
+            .unwrap();
+        if first.deferred == 0 {
+            return (first, scan);
+        }
+        assert_eq!((first.deferred, first.settled), (1, 0));
+        assert!(!journal.refresh_namespaces(&self.archive).await);
         let report = journal
             .recover_pending_proxy_settlements_page(&self.database, 100, &mut scan)
             .await
@@ -208,12 +230,1094 @@ impl Fixture {
     }
 }
 
+async fn pinned_fixture(history: &[&str]) -> Fixture {
+    let mut fixture = Fixture::new().await;
+    let mut config = crate::config::Config::for_test("sqlite::memory:".to_owned());
+    config.terminal_namespace = Some(CURRENT_NAMESPACE.to_owned().try_into().unwrap());
+    config.terminal_history_namespaces = history
+        .iter()
+        .map(|name| name.to_string().try_into().unwrap())
+        .collect();
+    fixture.archive = crate::archive::ArchiveStore::from_config(&config)
+        .await
+        .unwrap();
+    fixture
+}
+
+#[tokio::test]
+async fn early_replay_only_drains_explicit_history_directories() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE, "second"]).await;
+    let root = fixture.directory.path().join("early-terminals");
+    let journal = crate::early_request::Journal::with_background(
+        root.join(CURRENT_NAMESPACE),
+        fixture.archive.terminal_scope(),
+        fixture.database.clone(),
+        false,
+    );
+    let now = crate::db::unix_millis();
+    for name in [OLD_NAMESPACE, "second", "other-database"] {
+        let record = crate::db::EarlyRequestTerminal {
+            request_id: Uuid::now_v7(),
+            tenant_id: fixture.claim.tenant_id,
+            key_id: fixture.claim.key_id,
+            created_at: now,
+            completed_at: now,
+            duration_ms: 0,
+            protocol: "openai".into(),
+            model: "recovery-model".into(),
+            status_code: 503,
+            error_code: "no_authorized_upstream_candidate".into(),
+        };
+        write_compact_receipt(
+            &root.join(name),
+            &serde_json::to_vec(&record).unwrap(),
+            record.request_id,
+        )
+        .await
+        .unwrap();
+    }
+    journal.drain_for_test().await;
+    for (name, count) in [(OLD_NAMESPACE, 0), ("second", 0), ("other-database", 1)] {
+        assert_eq!(std::fs::read_dir(root.join(name)).unwrap().count(), count);
+    }
+    #[cfg(unix)]
+    {
+        let foreign = root.join("other-database");
+        let history = root.join(OLD_NAMESPACE);
+        std::fs::rename(&history, root.join("empty")).unwrap();
+        std::os::unix::fs::symlink(&foreign, &history).unwrap();
+        journal.drain_for_test().await;
+        let file = std::fs::read_dir(&foreign)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(
+            crate::terminal_journal::read_copy(&history.join(file.file_name()), u64::MAX)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_receipt_scope_excludes_other_databases_without_history() {
+    let fixture = pinned_fixture(&[]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    assert_eq!(
+        fixture
+            .archive
+            .terminal_receipt_namespaces(CURRENT_NAMESPACE)
+            .await
+            .unwrap(),
+        [CURRENT_NAMESPACE]
+    );
+    assert!(fixture.archive.terminal_receipts(OLD_NAMESPACE).is_err());
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(OLD_NAMESPACE, snapshot.receipt_id)
+            .await
+            .is_err()
+    );
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!((report.missing_receipt, report.settled), (1, 0));
+    assert_eq!(fixture.financial().await.4, 0);
+}
+
+#[tokio::test]
+async fn pinned_history_checks_remote_and_disk_before_settling() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE, "second"]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let mut conflict = snapshot.clone();
+    conflict.claim.as_mut().unwrap().fence = Uuid::now_v7();
+    fixture.store_receipt("other-database", &conflict).await;
+    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    fixture.store_receipt("second", &conflict).await;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let journal = fixture.journal();
+    for _ in 0..2 {
+        journal.refresh_namespaces(&fixture.archive).await;
+        assert!(
+            journal
+                .current_archive_snapshot(&fixture.archive, snapshot.receipt_id, None)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fixture.financial().await.4, 0);
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!((report.incompatible_receipt, report.settled), (1, 0));
+    fixture.store_receipt("second", &snapshot).await;
+    let dir = fixture.directory.path().join("second");
+    tokio::fs::create_dir_all(&dir).await.unwrap();
+    let path = dir.join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, serde_json::to_vec(&conflict).unwrap())
+        .await
+        .unwrap();
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!((report.incompatible_receipt, report.settled), (1, 0));
+    assert!(path.exists());
+    assert_eq!(fixture.financial().await.4, 0);
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let (report, _) = fixture.recover_page().await;
+    assert_eq!(report.settled, 1);
+    assert_eq!(fixture.financial().await.4, 1);
+}
+
+#[tokio::test]
+async fn pinned_history_recovers_local_only_receipt_by_database_id() {
+    let fixture = pinned_fixture(&[OLD_NAMESPACE, "second"]).await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let dir = fixture.directory.path().join("second");
+    #[cfg(unix)]
+    {
+        let foreign = fixture.directory.path().join("other-database");
+        write_compact_receipt(
+            &foreign,
+            &serde_json::to_vec(&snapshot).unwrap(),
+            snapshot.receipt_id,
+        )
+        .await
+        .unwrap();
+        std::os::unix::fs::symlink(&foreign, &dir).unwrap();
+        let (report, _) = fixture.recover_page().await;
+        assert_eq!((report.deferred, report.settled), (1, 0));
+        assert_eq!(fixture.financial().await.4, 0);
+        std::fs::remove_file(&dir).unwrap();
+    }
+    write_compact_receipt(
+        &dir,
+        &serde_json::to_vec(&snapshot).unwrap(),
+        snapshot.receipt_id,
+    )
+    .await
+    .unwrap();
+    let journal = fixture.journal();
+    let mut scan = Default::default();
+    for round in 0..2 {
+        if round == 1 {
+            // Even an identical additional copy changes the observed source set.
+            write_compact_receipt(
+                &fixture.directory.path().join(OLD_NAMESPACE),
+                &serde_json::to_vec(&snapshot).unwrap(),
+                snapshot.receipt_id,
+            )
+            .await
+            .unwrap();
+        }
+        journal.refresh_namespaces(&fixture.archive).await;
+        let report = journal
+            .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!((report.deferred, report.settled), (1, 0));
+        assert_eq!(fixture.financial().await.4, 0);
+    }
+    journal.refresh_namespaces(&fixture.archive).await;
+    let report = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(report.settled, 1);
+    assert_eq!(fixture.financial().await.4, 1);
+}
+
 fn provider_usage() -> TokenUsage {
     TokenUsage {
         input_tokens: 5,
         output_tokens: 7,
         ..TokenUsage::default()
     }
+}
+
+#[tokio::test]
+async fn blocked_worker_checkout_does_not_consume_live_terminal_capacity() {
+    let fixture = Fixture::with_limits(1, 1).await;
+    let main = &fixture.database;
+    let journal = Journal::with_background(
+        fixture.directory.path().join(CURRENT_NAMESPACE),
+        main.independent_persistence_pool_for("pending-terminals"),
+        fixture.archive.clone(),
+        None,
+    );
+    // Hold the only checkout, not a SQLite write transaction.
+    let _held = main
+        .acquire_readiness_connection(
+            &crate::db::DatabaseReadinessProgress::new(),
+            crate::db::DatabaseReadinessStage::Ping,
+        )
+        .await
+        .unwrap();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    let mut other = snapshot.clone();
+    other.receipt_id = Uuid::now_v7();
+    other.request_id = Uuid::now_v7();
+    other.claim.as_mut().unwrap().request_id = other.request_id;
+    let other_id = other.receipt_id;
+    let mut worker = Box::pin(journal.recover_one(main, other, Vec::new()));
+    assert!(futures_util::poll!(&mut worker).is_pending());
+    assert!(journal.contains_receipt_for_test(other_id));
+
+    journal.register_claim(fixture.claim.clone(), false);
+    let id = journal.submit_with_preparation(snapshot, (), None, async { None });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        journal.record_operational_receipt(&journal.database, id),
+    )
+    .await
+    .expect("worker checkout must not gate the live pool")
+    .unwrap();
+    assert!(
+        journal.pending.lock().unwrap()[&id]
+            .writes
+            .operational
+            .initialized()
+    );
+    assert!(journal.contains_receipt_for_test(other_id));
+}
+
+#[tokio::test]
+async fn cancelled_recovery_releases_only_its_residency_and_replays_once() {
+    let fixture = Fixture::with_limits(1, 1).await;
+    let journal = fixture.journal();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    let id = snapshot.receipt_id;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let held = fixture
+        .database
+        .acquire_readiness_connection(
+            &crate::db::DatabaseReadinessProgress::new(),
+            crate::db::DatabaseReadinessStage::Ping,
+        )
+        .await
+        .unwrap();
+    let mut first = Box::pin(journal.recover_one(&fixture.database, snapshot.clone(), Vec::new()));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(journal.contains_receipt_for_test(id));
+    drop(first);
+    assert!(!journal.contains_receipt_for_test(id));
+    assert!(
+        fixture
+            .archive
+            .source_object_exists(&journal.receipt_location(id))
+            .await
+            .unwrap()
+    );
+    drop(held);
+    assert!(
+        journal
+            .recover_one(&fixture.database, snapshot, Vec::new())
+            .await
+    );
+    assert!(!journal.contains_receipt_for_test(id));
+    let financial = fixture.financial().await;
+    assert_eq!(financial.0, "applied");
+    assert_eq!((financial.4, financial.5), (1, 1));
+}
+
+#[test]
+fn control_keeps_local_recovery_without_background_archive_enumeration() {
+    use RecoveryLane::*;
+    assert_eq!(RecoveryLane::for_role(RuntimeRole::Control), &[LocalOnly]);
+    for role in [RuntimeRole::Gateway, RuntimeRole::Worker, RuntimeRole::All] {
+        assert_eq!(RecoveryLane::for_role(role), &[Local, Namespaces, Orphans]);
+    }
+    assert!(RecoveryLane::for_role(RuntimeRole::ConversationProjector).is_empty());
+}
+
+#[tokio::test]
+async fn control_discovers_only_for_valid_local_work_and_worker_cannot_settle_it_again() {
+    let fixture = Fixture::new().await;
+    let control = fixture.journal();
+    let worker = fixture.journal();
+    let mut local = ControlScan::default();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    tokio::fs::create_dir_all(&control.directory).await.unwrap();
+    let path = control
+        .directory
+        .join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, b"invalid").await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+            assert!(
+                !control
+                    .recover_local_pass(&fixture.database, Some(&mut local))
+                    .await
+            );
+        }),
+    )
+    .await
+    .expect("invalid cache triggered archive discovery");
+    assert_eq!(control.receipt_discovery.lock().unwrap().started, 0);
+
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !control
+            .recover_local_pass(&fixture.database, Some(&mut local))
+            .await
+    );
+    assert_eq!(control.receipt_discovery.lock().unwrap().started, 1);
+    assert_eq!(fixture.financial().await.4, 0);
+    assert!(path.exists());
+    // A worker can already have observed the pending row before the
+    // inherited local receipt is recovered by the control process.
+    worker.refresh_namespaces(&fixture.archive).await;
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    let page = worker
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((page.deferred, page.settled), (1, 0));
+    assert!(
+        control
+            .recover_local_pass(&fixture.database, Some(&mut local))
+            .await
+    );
+    assert!(!path.exists());
+    assert!(
+        !control
+            .recover_local_pass(&fixture.database, Some(&mut local))
+            .await
+    );
+    assert_eq!(control.receipt_discovery.lock().unwrap().started, 2);
+    worker.refresh_namespaces(&fixture.archive).await;
+    let repeat = worker
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(repeat, PendingProxySettlementRecoveryReport::default());
+    let after = fixture.financial().await;
+    assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn control_renews_expired_inventory_in_place_and_resumes_after_failed_refresh() {
+    for fail_refresh in [false, true] {
+        let fixture = Fixture::new().await;
+        let control = fixture.journal();
+        let mut scan = ControlScan::default();
+        tokio::fs::create_dir_all(&control.directory).await.unwrap();
+        let mut snapshot = fixture.snapshot(
+            200,
+            None,
+            None,
+            crate::model::RequestUsageBasis::ProviderReported,
+            provider_usage(),
+            false,
+        );
+        for _ in 0..4 {
+            snapshot.receipt_id = Uuid::now_v7();
+            tokio::fs::write(
+                control
+                    .directory
+                    .join(format!("{}.json", snapshot.receipt_id)),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        tokio::time::pause();
+        {
+            let pass = control.recover_local_pass(&fixture.database, Some(&mut scan));
+            tokio::pin!(pass);
+            // Poll between file reads; the pass retains its actual ReadDir.
+            // No assumption about filesystem iteration order is required.
+            let mut expired = false;
+            let mut failed = false;
+            loop {
+                if let std::task::Poll::Ready(progressed) = futures_util::poll!(&mut pass) {
+                    assert!(!progressed);
+                    break;
+                }
+                let (count, started) = {
+                    let state = control.receipt_discovery.lock().unwrap();
+                    (state.pending.len(), state.started)
+                };
+                if !expired && count == 1 {
+                    tokio::time::advance(RECOVERY_MAX_INTERVAL).await;
+                    expired = true;
+                } else if fail_refresh && !failed && started == 2 {
+                    // A LIST completing outside its freshness window cannot
+                    // authorize any GETs. The lane must back off at this file.
+                    tokio::time::advance(RECOVERY_MAX_INTERVAL).await;
+                    failed = true;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(expired);
+            assert_eq!(failed, fail_refresh);
+        }
+        tokio::time::resume();
+        assert_eq!(control.receipt_discovery.lock().unwrap().started, 2);
+        assert_eq!(scan.resume.is_some(), fail_refresh);
+        if fail_refresh {
+            assert_eq!(control.receipt_discovery.lock().unwrap().pending.len(), 1);
+            assert!(
+                !control
+                    .recover_local_pass(&fixture.database, Some(&mut scan))
+                    .await
+            );
+            assert!(scan.resume.is_none());
+        }
+        let state = control.receipt_discovery.lock().unwrap();
+        assert_eq!(state.started, 2 + u64::from(fail_refresh));
+        assert_eq!(state.pending.len(), 4);
+        assert_eq!(
+            state
+                .pending
+                .values()
+                .filter(|item| item.started == 1)
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn stalled_namespace_refresh_does_not_block_current_or_historical_exact_replay() {
+    for namespace in [CURRENT_NAMESPACE, OLD_NAMESPACE] {
+        let fixture = Fixture::new().await;
+        let snapshot = fixture.snapshot(
+            200,
+            None,
+            None,
+            crate::model::RequestUsageBasis::ProviderReported,
+            provider_usage(),
+            false,
+        );
+        fixture.record_operational(&snapshot).await;
+        fixture.store_receipt(namespace, &snapshot).await;
+        let journal = fixture.journal();
+        assert!(journal.refresh_namespaces(&fixture.archive).await);
+        let first = journal
+            .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut Default::default())
+            .await
+            .unwrap();
+        assert_eq!(first.deferred, 1);
+        assert!(!journal.refresh_namespaces(&fixture.archive).await);
+        crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+            let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+            tokio::select! {
+                biased;
+                _ = journal.refresh_namespaces(&fixture.archive) => panic!("LIST did not stall"),
+                page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan) => {
+                    assert_eq!(page.unwrap().settled, 1);
+                },
+                _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("exact replay waited for LIST"),
+            }
+        }).await;
+        let financial = fixture.financial().await;
+        assert_eq!((financial.3, financial.4, financial.5), (Some(12), 1, 1));
+    }
+}
+
+#[tokio::test]
+async fn cold_discovery_defers_replay_but_not_new_publications_or_db_pages() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let journal = fixture.journal();
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    tokio::fs::write(
+        journal
+            .directory
+            .join(format!("{}.json", snapshot.receipt_id)),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .await
+    .unwrap();
+    let mut live = snapshot.clone();
+    live.receipt_id = Uuid::now_v7();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+        tokio::select! {
+            biased;
+            _ = journal.refresh_namespaces(&fixture.archive) => panic!("discovery stopped"),
+            () = async {
+                assert!(journal.current_archive_snapshot(&fixture.archive, snapshot.receipt_id, None).await.is_err());
+                assert!(!journal.recover_local(&fixture.database).await);
+                let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
+                assert_eq!((page.scanned, page.deferred, page.missing_receipt), (1, 1, 0));
+                assert!(journal.publish_receipt(&live, None).await.is_some());
+            } => {},
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("foreground work waited for LIST"),
+        }
+    }).await;
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(CURRENT_NAMESPACE, snapshot.receipt_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(CURRENT_NAMESPACE, live.receipt_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let before = fixture.financial().await;
+    assert_eq!((before.1, before.3, before.4), (None, None, 0));
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let gap = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((gap.deferred, gap.settled), (1, 0));
+    assert_eq!(fixture.financial().await.4, 0);
+    // Even with an identical namespace list, a later successful discovery
+    // followed by fresh exact reads permits local-only recovery exactly once.
+    assert!(!journal.refresh_namespaces(&fixture.archive).await);
+    let recovered = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(recovered.settled, 1);
+    let repeated = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(repeated, PendingProxySettlementRecoveryReport::default());
+    let financial = fixture.financial().await;
+    assert_eq!((financial.3, financial.4, financial.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn expired_inventory_cannot_publish_local_over_conflicting_historical_amount() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let journal = fixture.journal();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let mut historical = snapshot.clone();
+    historical.usage.input_tokens += 1;
+    fixture.store_receipt(OLD_NAMESPACE, &historical).await;
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    let path = journal
+        .directory
+        .join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let cold = fixture.journal();
+    assert!(!cold.recover_local(&fixture.database).await);
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(CURRENT_NAMESPACE, snapshot.receipt_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fixture.financial().await.4, 0);
+    tokio::time::pause();
+    tokio::time::advance(RECOVERY_MAX_INTERVAL).await;
+    tokio::time::resume();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    assert!(!journal.recover_local(&fixture.database).await);
+    let expired = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((expired.deferred, expired.missing_receipt), (1, 0));
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(!journal.recover_local(&fixture.database).await);
+    let gap = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(gap.deferred, 1);
+    journal.refresh_namespaces(&fixture.archive).await;
+    let conflict = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(conflict.incompatible_receipt, 1);
+    assert!(path.exists());
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(CURRENT_NAMESPACE, snapshot.receipt_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let financial = fixture.financial().await;
+    assert_eq!(
+        (financial.0.as_str(), financial.3, financial.4),
+        ("pending", None, 0)
+    );
+    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    let retry = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!(retry.deferred, 1);
+    // The same generation already probed the conflict. The next observes
+    // the repair and a subsequent discovery covers that observation.
+    for expected in [0, 1, 0] {
+        journal.refresh_namespaces(&fixture.archive).await;
+        let page = journal
+            .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!(page.settled, expected);
+    }
+    let after = fixture.financial().await;
+    assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn fresh_inventory_miss_cannot_hide_a_new_conflicting_namespace() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    let journal = fixture.journal();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let mut historical = snapshot.clone();
+    historical.usage.input_tokens += 1;
+    fixture.store_receipt(OLD_NAMESPACE, &historical).await;
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    let path = journal
+        .directory
+        .join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    crate::archive::ArchiveStore::with_stalled_receipt_lists(async {
+        tokio::select! {
+            biased;
+            _ = journal.refresh_namespaces(&fixture.archive) => panic!("LIST did not stall"),
+            () = async {
+                assert!(!journal.recover_local(&fixture.database).await);
+                for _ in 0..2 {
+                    let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
+                    assert_eq!((page.deferred, page.settled, page.missing_receipt), (1, 0, 0));
+                }
+            } => {},
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("gap triggered an inline LIST"),
+        }
+    }).await;
+    assert_eq!(fixture.financial().await.4, 0);
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(!journal.recover_local(&fixture.database).await);
+    let page = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((page.incompatible_receipt, page.settled), (1, 0));
+    assert!(path.exists());
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_at(CURRENT_NAMESPACE, snapshot.receipt_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let after = fixture.financial().await;
+    assert_eq!((after.0.as_str(), after.3, after.4), ("pending", None, 0));
+}
+
+#[test]
+fn only_a_discovery_started_after_observation_covers_unchanged_evidence() {
+    let mut gaps = ReceiptDiscovery {
+        started: 2,
+        ..Default::default()
+    };
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let local = blake3::hash(b"local");
+    let other = blake3::hash(b"other");
+    let path = ReceiptPath::Local;
+    assert!(!gaps.verified(first, local, 1, path));
+    assert!(!gaps.verified(first, local, 2, path));
+    assert!(!gaps.verified(second, other, 2, path));
+    gaps.started = 3;
+    assert!(gaps.verified(first, local, 3, path));
+    assert!(gaps.verified(second, other, 3, path));
+    assert!(!gaps.verified(first, local, 3, path));
+    gaps.started = 4;
+    assert!(!gaps.verified(first, blake3::hash(b"changed"), 4, path));
+}
+
+#[test]
+fn bounded_window_rechecks_every_receipt_despite_a_repeating_oversized_prefix() {
+    let path = ReceiptPath::Database;
+    for reverse in [false, true] {
+        let mut window = DiscoveryWindow::<2>::default();
+        let mut ids = (1..=11).map(Uuid::from_u128).collect::<Vec<_>>();
+        if reverse {
+            ids.reverse();
+        }
+        let mut passed = std::collections::HashSet::new();
+        for generation in 1..=48 {
+            window.started = generation;
+            // Do not remove successful IDs: unknown receipts at the front
+            // of a real scan may stay in the durable queue indefinitely.
+            for &id in &ids {
+                if window.claim(id, generation, path)
+                    && window.verified(id, blake3::hash(id.as_bytes()), generation, path)
+                {
+                    assert!(generation > 1);
+                    passed.insert(id);
+                }
+                assert!(window.pending.len() <= 2);
+                assert!(window.probes.len() <= 2);
+            }
+            window.finish_pass(path);
+        }
+        assert_eq!(passed.len(), ids.len());
+    }
+}
+
+#[test]
+fn full_window_preserves_slow_rechecks_and_reclaims_only_after_source_pass() {
+    let mut window = DiscoveryWindow::<1> {
+        started: 1,
+        ..Default::default()
+    };
+    let retained = Uuid::from_u128(1);
+    let other = Uuid::from_u128(2);
+    let digest = blake3::hash(b"receipt");
+    let path = ReceiptPath::Orphan;
+    assert!(!window.verified(retained, digest, 1, path));
+    window.finish_pass(path);
+    for generation in 2..=10 {
+        window.started = generation;
+        assert!(!window.claim(other, generation, ReceiptPath::Database));
+        window.finish_pass(ReceiptPath::Database);
+    }
+    assert!(window.claim(retained, 10, path));
+    assert!(window.verified(retained, digest, 10, path));
+    assert!(window.claim(other, 10, path));
+    assert!(!window.verified(other, digest, 10, path));
+    window.finish_pass(path);
+    assert!(window.pending.contains_key(&other));
+    window.finish_pass(path);
+    assert!(window.pending.is_empty());
+}
+
+#[tokio::test]
+async fn current_hit_requires_later_discovery_and_detects_new_conflicting_namespace() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let journal = fixture.journal();
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    let path = journal
+        .directory
+        .join(format!("{}.json", snapshot.receipt_id));
+    tokio::fs::write(&path, serde_json::to_vec(&snapshot).unwrap())
+        .await
+        .unwrap();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let first = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((first.deferred, first.settled), (1, 0));
+    let mut other = snapshot.clone();
+    other.usage.input_tokens += 1;
+    fixture.store_receipt(OLD_NAMESPACE, &other).await;
+    assert!(!journal.recover_local(&fixture.database).await);
+    assert!(
+        !journal
+            .recover_archive(&fixture.archive, &fixture.database)
+            .await
+    );
+    assert_eq!(fixture.financial().await.4, 0);
+
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(
+        !journal
+            .recover_archive(&fixture.archive, &fixture.database)
+            .await
+    );
+    assert!(!journal.recover_local(&fixture.database).await);
+    let conflict = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((conflict.incompatible_receipt, conflict.settled), (1, 0));
+    assert!(path.exists());
+    assert_eq!(fixture.financial().await.4, 0);
+    fixture.store_receipt(OLD_NAMESPACE, &snapshot).await;
+    for expected in [0, 1, 0] {
+        assert!(!journal.refresh_namespaces(&fixture.archive).await);
+        let page = journal
+            .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!(page.settled, expected);
+    }
+    let after = fixture.financial().await;
+    assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+}
+
+#[tokio::test]
+async fn orphan_stream_continues_after_item_error_and_rechecks_known_tail_after_terminal_error() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let journal = fixture.journal();
+    for terminal_error in [false, true] {
+        journal.refresh_namespaces(&fixture.archive).await;
+        let mut entries = vec![Err(crate::error::AppError::NotFound)];
+        if !terminal_error {
+            entries.push(Ok((journal.receipt_location(snapshot.receipt_id), None)));
+        }
+        assert!(
+            !journal
+                .recover_orphan_stream(
+                    &fixture.archive,
+                    &fixture.database,
+                    futures_util::stream::iter(entries)
+                )
+                .await
+        );
+        assert_eq!(fixture.financial().await.4, i64::from(terminal_error));
+    }
+}
+
+#[test]
+fn exact_probe_claims_are_per_receipt_and_generation() {
+    let mut discovery = ReceiptDiscovery::default();
+    let id = Uuid::now_v7();
+    assert!(discovery.claim(id, 1, ReceiptPath::Local));
+    assert!(!discovery.claim(id, 1, ReceiptPath::Database));
+    assert!(!discovery.claim(id, 1, ReceiptPath::Orphan));
+    assert!(discovery.claim(Uuid::now_v7(), 1, ReceiptPath::Database));
+    assert!(discovery.claim(id, 2, ReceiptPath::Database));
+    assert!(!discovery.claim(id, 1, ReceiptPath::Local));
+    assert!(!discovery.claim(id, 2, ReceiptPath::Orphan));
+}
+
+#[tokio::test]
+async fn conflicting_exact_copies_cannot_race_the_orphan_scan_or_local_cache() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    fixture.record_operational(&snapshot).await;
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let mut other = snapshot.clone();
+    other.usage.input_tokens += 1;
+    fixture.store_receipt(OLD_NAMESPACE, &other).await;
+    let journal = fixture.journal();
+    let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+    let cold = journal
+        .recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan)
+        .await
+        .unwrap();
+    assert_eq!((cold.deferred, cold.missing_receipt), (1, 0));
+    assert!(fixture.financial().await.1.is_none());
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(
+        !journal
+            .recover_archive(&fixture.archive, &fixture.database)
+            .await
+    );
+    tokio::fs::create_dir_all(&journal.directory).await.unwrap();
+    tokio::fs::write(
+        journal
+            .directory
+            .join(format!("{}.json", snapshot.receipt_id)),
+        serde_json::to_vec(&snapshot).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(!journal.recover_local(&fixture.database).await);
+    let (page, _) = fixture.recover_page().await;
+    assert_eq!(page.incompatible_receipt, 1);
+    let financial = fixture.financial().await;
+    assert_eq!((financial.0.as_str(), financial.4), ("pending", 0));
+}
+
+#[tokio::test]
+async fn split_receipts_require_matching_evidence_before_exactly_once_settlement() {
+    async fn projection(fixture: &Fixture) -> (String, i64, i64, i64) {
+        let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+        let row = sqlx::query_as(
+            "SELECT usage_basis, input_tokens, output_tokens, cost_micros
+             FROM terminal_projection_outbox WHERE request_id=$1 AND reservation_id=$2",
+        )
+        .bind(fixture.claim.request_id.to_string())
+        .bind(fixture.claim.reservation_id.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        row
+    }
+
+    let mut fixture = Fixture::new().await;
+    fixture.archive = crate::archive::ArchiveStore::bound_object_memory_for_test();
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    let id = snapshot.receipt_id;
+    fixture.record_operational(&snapshot).await;
+    let baseline = fixture.financial().await;
+    assert_eq!((baseline.3, baseline.4), (None, 0));
+    let journal = fixture.journal();
+    assert!(journal.publish_receipt(&snapshot, None).await.is_some());
+    assert!(
+        !fixture
+            .archive
+            .source_object_exists(&journal.receipt_location(id))
+            .await
+            .unwrap()
+    );
+    let mut conflict = snapshot.clone();
+    conflict.usage.input_tokens += 1;
+    fixture.store_receipt(CURRENT_NAMESPACE, &conflict).await;
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    assert!(
+        !journal
+            .recover_archive(&fixture.archive, &fixture.database)
+            .await
+    );
+    assert!(!journal.recover_local(&fixture.database).await);
+    let (blocked, _) = fixture.recover_page().await;
+    assert_eq!((blocked.incompatible_receipt, blocked.settled), (1, 0));
+    // Unknown usage has a projection, not a charge.
+    let before = fixture.financial().await;
+    assert_eq!((before.3, before.4, before.5), (None, 0, 1));
+    assert_eq!(projection(&fixture).await, ("not_observed".into(), 0, 0, 0));
+    assert_eq!(
+        fixture
+            .archive
+            .terminal_receipt_sources(CURRENT_NAMESPACE, &[], id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    fixture.store_receipt(CURRENT_NAMESPACE, &snapshot).await;
+    let (recovered, _) = fixture.recover_page().await;
+    assert_eq!(recovered.settled, 1);
+    assert!(
+        fixture
+            .archive
+            .terminal_receipt_sources(CURRENT_NAMESPACE, &[], id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.recover_page().await.0.settled, 0);
+    let after = fixture.financial().await;
+    assert_eq!((after.3, after.4, after.5), (Some(12), 1, 1));
+    assert_eq!(
+        projection(&fixture).await,
+        ("provider_reported".into(), 5, 7, 12)
+    );
 }
 
 #[tokio::test]

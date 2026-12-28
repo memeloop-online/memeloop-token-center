@@ -25,7 +25,6 @@ try {
 } catch {
   console.warn(`Runner archive unavailable for ${tool}`);
 }
-// Crane uses the same-run artifact when the mounted archive is unavailable.
 if (!url) process.exit(1);
 execFileSync('curl', ['--fail', '--location', '--retry', '3', '--retry-all-errors',
   '--connect-timeout', '30', '--speed-limit', '1', '--speed-time', '120',

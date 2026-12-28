@@ -1,68 +1,20 @@
 name: Prepare the signed host fixture installer
-description: Verify the pinned installer revision and keep its matching cosign executable.
+description: Verify the pinned Docker installer and its matching cosign before installing fixtures
 runs:
   using: composite
   steps:
-    - id: runner-crane
-      if: runner.environment == 'self-hosted'
-      shell: bash --noprofile --norc -euo pipefail {0}
-      run: |
-        mkdir -p "$RUNNER_TEMP/signed-host-tool"
-        if node "$GITHUB_ACTION_PATH/../runner-tool.ts" crane "$SIGNED_HOST_CRANE_SHA256" "$RUNNER_TEMP/signed-host-tool/crane.tar.gz"; then
-          echo 'hit=true' >> "$GITHUB_OUTPUT"
-        fi
-    - name: Retrieve the same-run Crane archive when available
-      if: runner.environment == 'self-hosted' && steps.runner-crane.outputs.hit != 'true'
-      continue-on-error: true
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-      with:
-        name: signed-host-crane-${{ github.sha }}
-        path: ${{ runner.temp }}/signed-host-tool
     - shell: bash
       run: |
         set -euo pipefail
-        mkdir -p "$RUNNER_TEMP/host-plugin-fixtures"
-        if [[ "$RUNNER_ENVIRONMENT" != self-hosted ]]; then
-          docker pull "$MTC_FIXTURE_INSTALLER"
-          revision=$(docker image inspect "$MTC_FIXTURE_INSTALLER" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
-          test "$revision" = "$MTC_FIXTURE_INSTALLER_REVISION"
-          exit 0
-        fi
-        test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-        test "$(id -u)" != 0
-        grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
-        grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+        test "$RUNNER_ENVIRONMENT" = github-hosted
         [[ "$MTC_FIXTURE_INSTALLER" =~ ^ghcr\.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:[a-f0-9]{64}$ ]]
-        # Keep the pinned repository and digest for both registry operations.
-        installer="${MTC_GHCR_MIRROR:-ghcr.io}"
-        installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"
-        dir=$(mktemp -d "$RUNNER_TEMP/verified-installer.XXXXXXXX")
-        cd "$dir"
-        archive="$RUNNER_TEMP/signed-host-tool/crane.tar.gz"
-        if [[ ! -f "$archive" || -L "$archive" ]] ||
-           ! install -m600 "$archive" crane.tar.gz ||
-           ! echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict; then
-          curl --fail --location --retry 3 --retry-all-errors --max-time 120 \
-            "$SIGNED_HOST_CRANE_URL" --output crane.tar.gz
-        fi
-        echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict
-        tar -xzf crane.tar.gz crane
-        ./crane config --platform linux/amd64 "$installer" |
-          jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision'
-        # An interrupted layer can leave a partial tar. Start each attempt
-        # with a fresh output and keep the same pinned installer digest.
-        for attempt in 1 2 3; do
-          echo "Exporting pinned installer (attempt $attempt)"
-          if timeout 300 ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar"; then
-            mv "installer-$attempt.tar" installer.tar
-            break
-          fi
-          if [[ "$attempt" == 3 ]]; then exit 1; fi
-        done
-        for binary in install-plugin-oci cosign; do
-          tar -xOf installer.tar "usr/local/bin/$binary" > "$binary"
-          test -s "$binary"
-          chmod 0500 "$binary"
-        done
-        ./install-plugin-oci --mtc-cosign-runtime-check
-        echo "MTC_FIXTURE_BIN=$dir/install-plugin-oci" >> "$GITHUB_ENV"
+        [[ "$MTC_FIXTURE_INSTALLER_REVISION" =~ ^[a-f0-9]{40}$ ]]
+        docker pull --platform linux/amd64 "$MTC_FIXTURE_INSTALLER"
+        docker image inspect "$MTC_FIXTURE_INSTALLER" |
+          jq -e --arg image "$MTC_FIXTURE_INSTALLER" --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '
+            length == 1 and (.[0] | .Os == "linux" and .Architecture == "amd64" and
+              (.RepoDigests | index($image) != null) and .Config.Labels["org.opencontainers.image.revision"] == $revision)'
+        docker run --rm --pull=never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+          --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m \
+          --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER" --mtc-cosign-runtime-check
+        mkdir "$RUNNER_TEMP/host-plugin-fixtures"

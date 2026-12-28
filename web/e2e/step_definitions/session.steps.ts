@@ -547,7 +547,11 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
   assert.equal(await context.inputValue(), target);
   assert.equal(await context.locator('option').count(), 3, 'the linked turn remains available outside the latest page');
   const earlier = page.locator('.self-sessions .session-detail').getByRole('button', { name: '加载更早请求' });
+  // The button changes its accessible name while loading, before the page is merged.
+  const manual = requests[1].request_id;
+  const manualOption = context.locator(`option[value="${manual}"]`);
   await earlier.click();
+  await manualOption.waitFor({ state: 'attached' });
   await earlier.waitFor({ state: 'detached' });
   const labels = await context.locator('option').allTextContents();
   assert.equal(new Set(labels).size, requests.length);
@@ -559,12 +563,12 @@ Then('从自助请求列表打开较早请求时读取该条会话正文', async
     assert.equal(read.status(), 200);
     assert.equal(await context.inputValue(), id);
   };
-  const manual = requests[1].request_id;
   const latest = requests.at(-1)!.request_id;
   await checkContext(manual, () => context.selectOption(manual));
   await checkContext(latest, () => page.locator('.self-sessions .session-open[aria-pressed="true"]').click());
-  assert.equal(await context.locator(`option[value="${manual}"]`).count(), 0);
+  assert.equal(await manualOption.count(), 0);
   await earlier.click();
+  await manualOption.waitFor({ state: 'attached' });
   await earlier.waitFor({ state: 'detached' });
   assert.equal(await context.inputValue(), latest);
 

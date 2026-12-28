@@ -8,9 +8,12 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { authorizationJourneyCopy } from '../src/operator/authorizationJourneyCopy.js';
 import { providerConnectionCopy } from '../src/operator/providerConnectionCopy.js';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { isUpstreamModelCatalog } from '../src/operator/managedModelSync.js';
 import { quotaBatchFixtureResponse } from './support/quota-batch.js';
+
+const getOrigin = fixtureOrigin(['authorization-code']);
 
 const copy = {
   'zh-CN': {
@@ -32,9 +35,7 @@ const copy = {
 } as const;
 
 test('Kimi display-name editing saves metadata alone and keeps unknown identity and connection state clear', { timeout: 180_000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     for (const locale of ['zh-CN', 'en'] as const) {
@@ -219,13 +220,11 @@ test('Kimi display-name editing saves metadata alone and keeps unknown identity 
       assert.deepEqual(errors, []);
       await page.close();
     }
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('Kimi device login is explicit, respects poll intervals and expiry, and preserves account identity and scope', { timeout: 120_000 }, async () => {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen(); const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const url = `http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?full-page&scope-controls`;
+  const url = `${await getOrigin()}/e2e/fixtures/authorization-code.html?full-page&scope-controls`;
   const browser = await chromium.launch({ headless: true });
   const account = { id: 'original-kimi', tenant_external_id: 'fixture-a', driver: 'kimi-oauth', name: 'My Kimi', auth_kind: 'oauth', connection_method: 'oauth', status: 'active', credential_generation: 3, credential_expires_at: null, created_at: 1, updated_at: 4, route_count: 2, config: {}, can_reauthorize: true, has_proxy: false };
   const provider = { id: 'kimi-oauth', display_name: 'Kimi', source: 'builtin', protocols: ['anthropic'], modalities: ['text'], config_schema: { type: 'object' }, credential_schema: { type: 'object', properties: { type: { const: 'oauth' } } }, oauth_adapter: { flow_kind: 'kimi_device' } };
@@ -236,7 +235,7 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
     const page = await browser.newPage({ viewport: { width: 390, height: 1000 } });
     const pageErrors: string[] = [];
     page.on('pageerror', error => pageErrors.push(error.message));
-    page.setDefaultTimeout(5_000);
+    setFixtureTimeouts(page, 5_000);
     await page.clock.install({ time: initialTime });
     await page.addInitScript((value) => localStorage.setItem('mtc-locale', value), locale);
     const writes: { path: string; body: Record<string, unknown> }[] = [];
@@ -438,5 +437,5 @@ test('Kimi device login is explicit, respects poll intervals and expiry, and pre
       assert.equal(scoped.writes.length, 1);
       await scoped.page.close();
     }
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

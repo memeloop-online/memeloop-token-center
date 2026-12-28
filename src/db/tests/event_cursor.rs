@@ -100,6 +100,33 @@ async fn postgres_event_cursor_does_not_reuse_a_claimed_locator_without_event() 
     let database = Database::connect(isolated.url()).await.unwrap();
     database.migrate().await.unwrap();
     claimed_locator_without_event_keeps_its_global_identity(&database).await;
+
+    // A backwards clock must still find the future tip. Its BIGINT exceeds
+    // 32 bits and the exact UUIDv7 suffix must survive PG text decoding.
+    let tip = RequestEventCursor {
+        event_at: 0x1234_5678_9abc,
+        event_id: "12345678-9abc-7000-8000-00000000000a".into(),
+    };
+    let mut tx = database.begin_write_transaction().await.unwrap();
+    requests::lock_request_event_cursor(&mut tx).await.unwrap();
+    let (tenant, key, request) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    assert!(
+        tip.claim(
+            &mut tx,
+            &tenant.to_string(),
+            &key.to_string(),
+            &request.to_string()
+        )
+        .await
+        .unwrap()
+    );
+    insert_event(&mut tx, &tip, tenant, key, request).await;
+    let next = requests::request_event_candidate_after_lock(&mut tx, tip.event_at - 1, None)
+        .await
+        .unwrap();
+    assert_eq!(next.event_at, tip.event_at);
+    assert_eq!(next.event_id, "12345678-9abc-7000-8000-00000000000b");
+    tx.rollback().await.unwrap();
     database.close().await;
     isolated.cleanup().await;
 }

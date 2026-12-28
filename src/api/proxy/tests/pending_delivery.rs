@@ -626,7 +626,8 @@ async fn wait_for_operational(fixture: &CodexRouteFixture) -> crate::model::Requ
             if rows.len() == 1 && rows[0].operational_terminal.is_some() {
                 return rows.remove(0);
             }
-            tokio::task::yield_now().await;
+            // Leave the writer a turn without continuously reloading the full view.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1527,7 +1528,7 @@ async fn operational_database_failure_does_not_block_finance_and_replays_before_
         .await
         .unwrap();
     fixture.state.pending_terminals =
-        crate::proxy_lifecycle::pending_terminal::Journal::with_archive(
+        crate::proxy_lifecycle::pending_terminal::Journal::replacement_for_test(
             directory.clone(),
             fixture.state.db.independent_persistence_pool(),
             fixture.state.archive.clone(),

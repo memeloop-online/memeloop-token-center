@@ -131,6 +131,9 @@ impl ArchiveStore {
     }
 
     pub async fn from_config(config: &Config) -> Result<Self, AppError> {
+        let terminal_scope = config
+            .terminal_scope()
+            .map_err(|error| AppError::BadRequest(error.to_string()))?;
         config
             .s3_timeouts
             .validate()
@@ -282,10 +285,12 @@ impl ArchiveStore {
             historical_objects,
             write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
+            reader_readiness: Arc::default(),
             readiness_path,
             readiness_deadline: Duration::from_millis(config.s3_timeouts.readiness_millis.into()),
             readiness_metrics: Arc::default(),
             write_observations: Arc::default(),
+            terminal_scope: terminal_scope.map(Into::into),
         })
     }
 }

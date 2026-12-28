@@ -151,6 +151,9 @@ impl ArchiveReaper {
         key: crate::archive_staging::ArchiveStagingKey,
         marker: &str,
     ) -> Result<ReviewedStagingCleanup, AppError> {
+        if key.backend_identity.is_none() && self.archive.legacy_staging_frozen() {
+            return Ok(ReviewedStagingCleanup::Protected);
+        }
         let Some(lease) = self
             .database
             .claim_reviewed_staging_cleanup(self.owner.clone(), key, marker)
@@ -209,6 +212,7 @@ impl ArchiveReaper {
                 .claim_archive_staging_cleanup_batch(
                     self.owner.clone(),
                     ARCHIVE_REAPER_CLAIM_BATCH - pass.claimed as usize,
+                    self.archive.legacy_staging_frozen(),
                 )
                 .await?;
             if leases.is_empty() {
@@ -236,10 +240,7 @@ impl ArchiveReaper {
         archive
             .source_recovery_scan()
             .for_each_concurrent(concurrency.max(1), |entry| async move {
-                let replay = async {
-                    let key = entry?;
-                    self.database.replay_source_receipt(&key).await
-                };
+                let replay = async { self.database.replay_listed_source_receipt(entry?).await };
                 match tokio::time::timeout(ARCHIVE_REAPER_OPERATION_TIMEOUT, replay).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => tracing::warn!(

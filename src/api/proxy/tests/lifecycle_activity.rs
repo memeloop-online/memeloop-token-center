@@ -132,7 +132,16 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     .expect("all 65 stream owners must exit");
     // Writers may enqueue metadata before exiting. Fence them before the gateway drain.
     fixture.state.persistence.drain_for_test().await;
-    drain_archive_capture(&fixture).await;
+    // Idle stream owners do not imply that the independent SQLite writers
+    // have finished. Fence their handoffs before the worker claims its first batch.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        fixture.state.pending_terminals.drain().await;
+        fixture.state.responses_request_spool.drain_uploads().await;
+        fixture.state.routing_persistence.drain().await;
+        drain_archive_capture(&fixture).await;
+    })
+    .await
+    .expect("terminal, request upload, routing and archive writers must drain");
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     // Drive the worker's two queues in batches. Bound stalls, not the sum
     // of 65 real SQLite transactions. A deferred write is eligible next pass.
