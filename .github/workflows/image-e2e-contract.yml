@@ -82,7 +82,7 @@ jobs:
           [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
           history_args=()
           if [[ "$HISTORY" == true ]]; then
-            history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123)
+            history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
           fi
           docker run -d --name image-e2e-service --network host \
             "${history_args[@]}" \
@@ -102,7 +102,8 @@ jobs:
           E2E_HISTORY_IMAGE: '1'
         run: |
           node tests/ops/projector-delivery-reader/install.ts
-          docker exec -d image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16
+          docker exec image-e2e-service /usr/local/bin/memeloop-token-center request-history deliver-incremental --enabled --page-size 16 >"$RUNNER_TEMP/history-delivery.log" 2>&1 &
+          echo "DELIVERY_PID=$!" >> "$GITHUB_ENV"
       - name: Measure concurrent delivery and verify usage, events and published conversations
         id: burst
         if: inputs.burst
@@ -125,6 +126,11 @@ jobs:
       - name: Enforce concurrent verification independently of single-stream checks
         if: ${{ !cancelled() && inputs.burst && steps.burst.outcome != 'success' }}
         run: exit 1
+      - name: Check history process and report batch counts without source contents
+        if: ${{ !cancelled() && inputs.burst }}
+        run: |
+          kill -0 "$DELIVERY_PID"
+          grep -Eo '(attempted|acked)=[0-9]+|batch deadline exceeded|delivery deferred' "$RUNNER_TEMP/history-delivery.log" | sort | uniq -c || true
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'
