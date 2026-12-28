@@ -43,7 +43,21 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
     request_id: &str,
     direction: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    use std::sync::LazyLock;
+    static STATEMENTS: LazyLock<[String; 3]> =
+        LazyLock::new(|| session_rollup_sql(["request_stats_facts"; 3]));
+    for statement in STATEMENTS.iter() {
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .bind(request_id)
+            .bind(direction)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(super) fn session_rollup_sql([fact, hourly, daily]: [&'static str; 3]) -> [String; 3] {
+    let totals = format!(
         r#"INSERT INTO session_usage_totals (
                tenant_id, key_id, session_id, currency, last_activity_at,
                requests, errors, input_tokens, output_tokens, cached_input_tokens,
@@ -55,7 +69,7 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
                        THEN input_tokens - cached_input_tokens - cache_write_tokens ELSE 0 END),
                   CAST($2 AS BIGINT) * (output_tokens), CAST($2 AS BIGINT) * (cached_input_tokens), CAST($2 AS BIGINT) * (cache_write_tokens), CAST($2 AS BIGINT) * (generation_units),
                   CAST($2 AS BIGINT) * (1), CAST($2 AS BIGINT) * (duration_ms), CAST($2 AS BIGINT) * (cost_micros)
-             FROM request_stats_facts WHERE request_id = $1
+             FROM {fact} WHERE request_id = $1
            ON CONFLICT (tenant_id, key_id, session_id, currency) DO UPDATE SET
                last_activity_at = CASE
                    WHEN session_usage_totals.last_activity_at < excluded.last_activity_at
@@ -70,17 +84,9 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
                duration_count = session_usage_totals.duration_count + excluded.duration_count,
                duration_sum_ms = session_usage_totals.duration_sum_ms + excluded.duration_sum_ms,
                cost_micros = session_usage_totals.cost_micros + excluded.cost_micros"#,
-    )
-    .bind(request_id)
-    .bind(direction)
-    .execute(&mut **tx)
-    .await?;
-
-    for (table, bucket_column, divisor) in [
-        ("session_usage_hourly", "hour_bucket", 3_600_000_i64),
-        ("session_usage_daily", "day_bucket", 86_400_000_i64),
-    ] {
-        let statement = format!(
+    );
+    let bucket = |table: &str, bucket_column: &str, divisor: i64, source: &str| {
+        format!(
             r#"INSERT INTO {table} (
                    tenant_id, key_id, session_id, {bucket_column}, model, protocol,
                    status_class, error_code, upstream_account_id, model_route_id,
@@ -98,7 +104,7 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
                            THEN input_tokens - cached_input_tokens - cache_write_tokens ELSE 0 END),
                       CAST($2 AS BIGINT) * (output_tokens), CAST($2 AS BIGINT) * (cached_input_tokens), CAST($2 AS BIGINT) * (cache_write_tokens), CAST($2 AS BIGINT) * (generation_units),
                       CAST($2 AS BIGINT) * (1), CAST($2 AS BIGINT) * (duration_ms), CAST($2 AS BIGINT) * (cost_micros)
-                 FROM request_stats_facts WHERE request_id = $1
+                 FROM {source} WHERE request_id = $1
                ON CONFLICT (
                    tenant_id, key_id, session_id, {bucket_column}, model, protocol,
                    status_class, error_code, upstream_account_id, model_route_id, currency)
@@ -112,14 +118,13 @@ pub(super) async fn add_request_fact_to_session_rollup_with_stats_gate_held(
                    duration_count = {table}.duration_count + excluded.duration_count,
                    duration_sum_ms = {table}.duration_sum_ms + excluded.duration_sum_ms,
                    cost_micros = {table}.cost_micros + excluded.cost_micros"#,
-        );
-        sqlx::query(sqlx::AssertSqlSafe(statement))
-            .bind(request_id)
-            .bind(direction)
-            .execute(&mut **tx)
-            .await?;
-    }
-    Ok(())
+        )
+    };
+    [
+        totals,
+        bucket("session_usage_hourly", "hour_bucket", 3_600_000, hourly),
+        bucket("session_usage_daily", "day_bucket", 86_400_000, daily),
+    ]
 }
 
 #[must_use]
