@@ -276,17 +276,20 @@ impl Database {
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string()).bind(identity.key_id.to_string())
         .fetch_optional(&mut **transaction).await?.unwrap_or_default();
-        let rows = sqlx::query(sqlx::AssertSqlSafe(point_request_event_sql(
+        let mut statement = sqlx::query(sqlx::AssertSqlSafe(point_request_event_sql(
             &event,
             locator,
             transaction.as_mut().backend_name() == "PostgreSQL",
+            4,
         )))
         .persistent(false)
         .bind(identity.request_id.to_string())
         .bind(identity.tenant_id.to_string())
-        .bind(identity.key_id.to_string())
-        .fetch_all(&mut **transaction)
-        .await?;
+        .bind(identity.key_id.to_string());
+        if let Some(at) = locator {
+            statement = statement.bind(at);
+        }
+        let rows = statement.fetch_all(&mut **transaction).await?;
         Self::enrich_history_event_in_transaction(transaction, rows, identity.tenant_id, generation)
             .await
     }
@@ -309,15 +312,18 @@ impl Database {
         .bind(&draft.key_id)
         .fetch_one(&mut **transaction)
         .await?;
+        let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
         let sql = point_request_event_sql(
             super::super::history_immutable_outbox::EventDraft::VALUES_SQL,
             created_at,
-            transaction.as_mut().backend_name() == "PostgreSQL",
+            postgres,
+            15, // The draft itself binds the first fourteen fields.
         );
-        let rows = draft
-            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false))
-            .fetch_all(&mut **transaction)
-            .await?;
+        let mut statement = draft.bind(sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(postgres));
+        if let Some(at) = created_at {
+            statement = statement.bind(at);
+        }
+        let rows = statement.fetch_all(&mut **transaction).await?;
         let tenant_id = parse_uuid(draft.tenant_id.clone())?;
         // For a projected native event the point projection already has all
         // canonical parent fields except egress. Retired keys still require
@@ -2367,14 +2373,19 @@ fn enriched_request_events_sql(events: &str) -> String {
     request_events_projection_sql(events, "", "", "e.protocol = 'generation' AND ", "")
 }
 
-fn point_request_event_sql(events: &str, created_at: Option<i64>, postgres: bool) -> String {
-    // Only an i64 from the scoped locator is interpolated; identifiers and
-    // event contents remain parameters. Never cache per-timestamp statements.
+fn point_request_event_sql(
+    events: &str,
+    created_at: Option<i64>,
+    postgres: bool,
+    time_parameter: usize,
+) -> String {
+    // Keep the exact timestamp read from the scoped locator even if the
+    // locator changes between the two statements within the same UTC day.
     match created_at {
         Some(at) => request_events_projection_sql(
             events,
             "",
-            &format!("AND r.created_at = {at}"),
+            &format!("AND r.created_at = ${time_parameter}{}", if postgres { native_day_guard(at) } else { String::new() }),
             "e.protocol = 'generation' AND ",
             "CAST(CASE WHEN r.protocol = e.protocol AND tenant.id IS NOT NULL AND key_record.id IS NOT NULL
                   THEN 1 ELSE 0 END AS BIGINT) AS scoped_native_parent,",
@@ -3291,6 +3302,29 @@ mod query_shape_tests {
 #[cfg(test)]
 mod history_point_contract_tests {
     use super::*;
+
+    #[test]
+    fn event_draft_parent_is_exact_and_plans_are_shared_only_within_a_day() {
+        let draft = |created_at| {
+            point_request_event_sql(
+                crate::db::history_immutable_outbox::EventDraft::VALUES_SQL,
+                created_at,
+                true,
+                15,
+            )
+        };
+        let first = draft(Some(0));
+        assert_eq!(first, draft(Some(86_399_999)));
+        assert_ne!(first, draft(Some(86_400_000)));
+        assert!(
+            first.contains(
+                "AND r.created_at = $15 AND r.created_at >= 0 AND r.created_at <= 86399999"
+            )
+        );
+        let missing = draft(None);
+        assert!(missing.contains("ONLY request_records") && missing.contains("AND 1 = 0"));
+        assert!(!missing.contains("$15"));
+    }
 
     #[test]
     fn history_point_query_binds_partition_and_full_identity() {
