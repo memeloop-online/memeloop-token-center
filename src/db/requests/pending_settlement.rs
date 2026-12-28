@@ -69,6 +69,45 @@ pub(crate) struct PendingProxySettlementRecoveryPage {
     pub(crate) candidates: Vec<PendingProxySettlementRecovery>,
 }
 
+// Exact rechecks and the periodic cursor must use the same authority join.
+macro_rules! recovery_sql {
+    ($filter:literal, $suffix:literal) => {
+        concat!(
+            "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest ",
+            "FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason,state ",
+            "FROM pending_proxy_settlements WHERE ",
+            $filter,
+            ") p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ",
+            $suffix
+        )
+    };
+}
+
+fn recovery_candidate(
+    row: &sqlx::any::AnyRow,
+) -> Result<Option<PendingProxySettlementRecovery>, AppError> {
+    let Some(receipt_id) = row.try_get::<Option<String>, _>("recovery_receipt_id")? else {
+        return Ok(None);
+    };
+    let Ok(receipt_id) = Uuid::parse_str(&receipt_id) else {
+        return Ok(None);
+    };
+    let Ok((claim, _)) = recovery_claim(row) else {
+        return Ok(None);
+    };
+    let Some(operational_digest) =
+        row.try_get::<Option<String>, _>("recovery_operational_digest")?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PendingProxySettlementRecovery {
+        claim,
+        receipt_id,
+        operational_digest,
+        unknown_reason: row.try_get("unknown_reason")?,
+    }))
+}
+
 pub(super) struct Receipt<'a> {
     pub claim: &'a PendingProxySettlementClaim,
     pub id: Uuid,
@@ -789,6 +828,10 @@ impl Database {
         limit: i64,
         scan: &mut PendingProxySettlementRecoveryScan,
     ) -> Result<PendingProxySettlementRecoveryPage, AppError> {
+        #[cfg(test)]
+        if let Ok(result) = crate::db::test_support::SETTLEMENT_READ.try_with(|read| read(None)) {
+            result?;
+        }
         let limit = limit.clamp(1, 1_000);
         let mut connection = self.pool.acquire().await?;
         let now = self.request_owner_now(&mut connection).await?;
@@ -796,9 +839,10 @@ impl Database {
         let upper = *scan.upper.get_or_insert(now);
         let rows = match &scan.after {
             Some((updated_at, request_id)) => {
-                sqlx::query(
-                    "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ORDER BY p.updated_at, p.request_id",
-                )
+                sqlx::query(recovery_sql!(
+                    "state = 'pending' AND updated_at <= $1 AND (updated_at, request_id) > ($2, $3) ORDER BY updated_at, request_id LIMIT $4",
+                    "ORDER BY p.updated_at, p.request_id"
+                ))
                 .bind(upper)
                 .bind(updated_at)
                 .bind(request_id)
@@ -807,9 +851,10 @@ impl Database {
                 .await?
             }
             None => {
-                sqlx::query(
-                    "SELECT p.updated_at,p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,p.owner_token,p.fence,p.contract_digest,p.contract_json,p.unknown_reason,o.receipt_id AS recovery_receipt_id,o.operational_digest AS recovery_operational_digest FROM (SELECT request_id,updated_at,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,unknown_reason FROM pending_proxy_settlements WHERE state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2) p LEFT JOIN proxy_operational_terminals o ON o.request_id = p.request_id AND o.tenant_id = p.tenant_id AND o.key_id = p.key_id AND o.account_id = p.account_id AND o.reservation_id = p.reservation_id AND o.owner_token = p.owner_token AND o.fence = p.fence AND o.contract_digest = p.contract_digest ORDER BY p.updated_at, p.request_id",
-                )
+                sqlx::query(recovery_sql!(
+                    "state = 'pending' AND updated_at <= $1 ORDER BY updated_at, request_id LIMIT $2",
+                    "ORDER BY p.updated_at, p.request_id"
+                ))
                 .bind(upper)
                 .bind(limit)
                 .fetch_all(&self.pool)
@@ -824,26 +869,9 @@ impl Database {
             let request_id: String = row.try_get("request_id")?;
             let updated_at: i64 = row.try_get("updated_at")?;
             last = Some((updated_at, request_id));
-            let Some(receipt_id) = row.try_get::<Option<String>, _>("recovery_receipt_id")? else {
-                continue;
-            };
-            let Ok(receipt_id) = Uuid::parse_str(&receipt_id) else {
-                continue;
-            };
-            let Ok((claim, _)) = recovery_claim(&row) else {
-                continue;
-            };
-            let Some(operational_digest) =
-                row.try_get::<Option<String>, _>("recovery_operational_digest")?
-            else {
-                continue;
-            };
-            candidates.push(PendingProxySettlementRecovery {
-                claim,
-                receipt_id,
-                operational_digest,
-                unknown_reason: row.try_get("unknown_reason")?,
-            });
+            if let Some(candidate) = recovery_candidate(&row)? {
+                candidates.push(candidate);
+            }
         }
         if complete {
             scan.after = None;
@@ -855,6 +883,50 @@ impl Database {
             scanned,
             candidates,
         })
+    }
+
+    /// The wakeup is not authority. Only return still-pending, unchanged
+    /// requests; a replacement receipt belongs to a future periodic scan.
+    pub(crate) async fn recheck_pending_proxy_settlements(
+        &self,
+        expected: &[&PendingProxySettlementRecovery],
+    ) -> Result<Vec<PendingProxySettlementRecovery>, AppError> {
+        if expected.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if let Ok(result) =
+            crate::db::test_support::SETTLEMENT_READ.try_with(|read| read(Some(expected.len())))
+        {
+            result?;
+        }
+        let binds = (1..=expected.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Bound by primary keys before filtering state, not a walk of the
+        // (state, updated_at, request_id) index in periodic cursor order.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            recovery_sql!("request_id IN ({}) LIMIT {}", "WHERE p.state = 'pending'"),
+            binds,
+            expected.len()
+        )));
+        for candidate in expected {
+            query = query.bind(candidate.claim.request_id.to_string());
+        }
+        let mut confirmed = Vec::new();
+        for row in query.fetch_all(&self.pool).await? {
+            if let Some(current) = recovery_candidate(&row)?
+                && expected.iter().any(|prior| {
+                    current.claim == prior.claim
+                        && current.receipt_id == prior.receipt_id
+                        && current.operational_digest == prior.operational_digest
+                })
+            {
+                confirmed.push(current);
+            }
+        }
+        Ok(confirmed)
     }
 
     #[cfg(test)]
