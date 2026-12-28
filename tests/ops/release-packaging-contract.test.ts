@@ -274,9 +274,13 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.equal(occurrences(install, '--cosign-certificate-identity'), 1);
   assert.equal(occurrences(install, '--cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com'), 1);
   assert.equal(job.env!.MTC_GHCR_MIRROR, '${{ vars.MTC_GHCR_MIRROR }}');
-  assert.ok(install.includes('install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"'));
+  inOrder(install, [
+    'install_source="$FIXTURE_SOURCE"', '! -f "${MTC_FIXTURE_BIN%/*}/use-ghcr"',
+    'install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"',
+    'proxy=(--egress-proxy "$dependencies")', '--allowed-source "$install_source"', '"${install[@]}"',
+  ]);
+  assert.equal(occurrences(install, 'install_source='), 2);
   assert.ok(install.includes('HTTPS_PROXY="$dependencies"'));
-  assert.ok(install.includes('proxy=(--egress-proxy "$dependencies")'));
   assert.ok(install.includes('"${MTC_FIXTURE_BIN%/*}/crane" manifest "$install_source$1"'));
   const warm = install.indexOf('warm_referrers 2>/dev/null');
   const invoke = install.indexOf('"${install[@]}"');
@@ -540,18 +544,49 @@ test('the optional signed-host Crane handoff verifies both cache and download be
   inOrder(prepare?.run ?? '', [
     'set -euo pipefail', 'docker pull', 'exit 0', 'install -m600 "$archive" crane.tar.gz', `! ${checksum}; then`,
     'curl --fail', '"$SIGNED_HOST_CRANE_URL" --output crane.tar.gz', 'fi', checksum,
-    'tar -xzf crane.tar.gz crane', 'retry_registry_read()',
-    '(GET|HEAD) [^ ]+ unexpected status code (502|503|504)( |$)',
-    '(unexpected EOF|connection reset by peer)$', '[1-5][0-9]{2}', 'tail -n 1 crane.err',
-    '$operation == export && $last =~ $interrupted && ! ${last,,} =~ $permanent', 'exit "$status"',
-    'attempt < 3 && status < 124', 'exit "$status"',
-    'for attempt in 1 2 3', './crane config --platform linux/amd64 "$installer" > config.json 2> crane.err',
-    'retry_registry_read config "$attempt" "$?"', 'done',
-    `jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision' config.json`,
-    'for attempt in 1 2 3', './crane export --platform linux/amd64 "$installer" "installer-$attempt.tar" 2> crane.err',
-    'mv "installer-$attempt.tar" installer.tar', 'retry_registry_read export "$attempt" "$?"',
+    'tar -xzf crane.tar.gz crane', 'GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?', 'mirror_host=${installer%%/*}',
+    'if [[ "$installer" != "$MTC_FIXTURE_INSTALLER"', 'code=$(curl -q --fail --silent --max-time 2 --proxy "$dependencies"',
+    '"https://$mirror_host/api/v2.0/health") &&', '[[ $code == 200 ]] &&', 'jq -es', 'health.json', 'installer="$MTC_FIXTURE_INSTALLER"',
+    'for attempt in 1 2 3', 'if [[ "$installer" == "$MTC_FIXTURE_INSTALLER" ]]',
+    `proxy=(env HTTPS_PROXY="$dependencies" NO_PROXY='' no_proxy='')`,
+    '"${proxy[@]}" ./crane config --platform linux/amd64 "$installer" > config.json',
+    'length==1 and .[0].config.Labels["org.opencontainers.image.revision"] == $revision',
+    '"${proxy[@]}" ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar"',
+    'mv "installer-$attempt.tar" installer.tar', 'break', '! unavailable "$status"', 'exit "$status"',
+    'installer="$MTC_FIXTURE_INSTALLER"', 'done', './install-plugin-oci --mtc-cosign-runtime-check',
+    'if [[ "$installer" == "$MTC_FIXTURE_INSTALLER" ]]', 'touch "$dir/use-ghcr"', 'MTC_FIXTURE_BIN=',
   ]);
   assert.ok(prepare?.run?.includes('installer="${installer%/}/${MTC_FIXTURE_INSTALLER#ghcr.io/}"'));
+});
+
+test('signed host switches only for explicit DB outage or unavailable reads, never failed authorization or integrity', () => {
+  const { runs } = parse(read('.github/actions/prepare-signed-host/action.yml')) as { runs: { steps: WorkflowStep[] } };
+  const script = runs.steps.at(-1)?.run ?? '';
+  const health = script.match(/jq -es '([^']+)' health\.json/)?.[1];
+  assert.ok(health);
+  const database = { name: 'database', status: 'unhealthy' };
+  const shouldPreselect = (components: unknown[], status = 'unhealthy') =>
+    run('jq', ['-cs', health], { input: JSON.stringify({ status, components }), stdio: 'pipe' }).trim();
+  assert.equal(shouldPreselect([database, { name: 'registry', status: 'healthy' }]), 'true');
+  assert.equal(shouldPreselect([{ name: 'registry', status: 'unhealthy' }]), 'false');
+  assert.equal(shouldPreselect([database, { ...database, status: 'healthy' }]), 'false');
+  assert.equal(shouldPreselect([database], 'healthy'), 'false');
+  const classifier = script.match(/^unavailable\(\) \{[\s\S]*?^\}/m)?.[0];
+  assert.ok(classifier);
+  const decide = (error: string, status = 1) => run('bash', ['-euc',
+    `${classifier}\nif unavailable "$1" "$2"; then echo switch; else echo stop; fi`,
+    'classify', String(status), error]).trim();
+  const get = 'Error: fetching config: GET https://mirror.invalid/v2/repo/manifests/sha256:abc';
+  assert.equal(decide(`${get}: MANIFEST_UNKNOWN: manifest unknown; map[Revision:sha256:abc]`), 'switch');
+  assert.equal(decide(`${get} unexpected status code 503 Service Unavailable`), 'switch');
+  assert.equal(decide('Error: exporting: unexpected EOF'), 'switch');
+  assert.equal(decide('', 124), 'switch');
+  for (const error of [
+    `${get}: UNAUTHORIZED: dial tcp: connect: connection refused`,
+    `${get} unexpected status code 403 Forbidden: unexpected EOF`,
+    'Error: digest mismatch: unexpected EOF', 'Error: x509: certificate signed by unknown authority',
+    `Error: exporting: unexpected EOF\n${get}: DENIED`, 'Error: unknown failure',
+  ]) assert.equal(decide(error), 'stop', error);
 });
 
 test('action pins require a complete immutable SHA, not a trailing version comment', () => {

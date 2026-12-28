@@ -23,9 +23,10 @@ runs:
         printf 'Installing signed fixture %s@%s\n' "$FIXTURE_SOURCE" "$FIXTURE_DIGEST"
         plugins="$RUNNER_TEMP/host-plugin-fixtures"
         install_source="$FIXTURE_SOURCE"
-        # Self-hosted runners resolve GHCR through the configured Harbor
-        # pull-through cache while preserving the pinned digest and signer policy.
-        if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "${MTC_GHCR_MIRROR:-}" && "$FIXTURE_SOURCE" == ghcr.io/* ]]; then
+        # Follow the verified installer's choice before invoking cosign.
+        # Neither a signature failure nor an opaque registry error changes source.
+        if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "${MTC_GHCR_MIRROR:-}" &&
+              "$FIXTURE_SOURCE" == ghcr.io/* && ! -f "${MTC_FIXTURE_BIN%/*}/use-ghcr" ]]; then
           install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"
         fi
         proxy=()
