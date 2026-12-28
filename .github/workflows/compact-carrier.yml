@@ -59,3 +59,6 @@ jobs:
         run: cargo test --locked --lib derived_plan_replay_releases_its_own_ram_before_reading_ancestor
       - name: Default HTTP TLS compact and cancellation contract
         run: cargo test --locked --lib native_tls_socks_h1_h2_stream_tool_cancel_and_compact_contract -- --nocapture
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true
