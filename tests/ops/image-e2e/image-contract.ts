@@ -149,12 +149,12 @@ export async function runImageContract(options: {
   }
   if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
   if (retired.length || options.verifyPublished) {
-    const identity = fixtureIdentity(requestId, issued.key_id);
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
-    assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'retired raw lacks authorized semantic authority');
+    assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
     const revision = authority.manifest_revision, leaf = authority.semantic_head?.node_hash;
     assert(typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision));
     if (retired.length) {
+      const identity = fixtureIdentity(requestId, issued.key_id);
       const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
       const scope = { ...identity, revision, leaf, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
       const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
@@ -166,8 +166,14 @@ export async function runImageContract(options: {
     const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
     expected.push({ role: 'assistant', text: assistant });
     await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
-    fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the full user-facing read.
-    evidence({ phase: retired.length ? 'retired_archive_verified' : 'published_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
+    if (retired.length) {
+      fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the full user-facing read.
+      evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
+    } else {
+      // A published conversation can be readable while physical retirement is still protected.
+      // The burst checks the entire wave's ledger and event state after all API reads.
+      evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true });
+    }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
   return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives };
