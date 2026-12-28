@@ -481,8 +481,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      MTC_FIXTURE_INSTALLER: &fixture-installer ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
-      MTC_FIXTURE_INSTALLER_REVISION: &fixture-revision 1368aae3569989bf268af1c41e2a9c2291f8a36b
+      MTC_FIXTURE_INSTALLER: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+      MTC_FIXTURE_INSTALLER_REVISION: 1368aae3569989bf268af1c41e2a9c2291f8a36b
       MTC_GHCR_MIRROR: ${{ vars.MTC_GHCR_MIRROR }}
     services:
       postgres:
@@ -1286,8 +1286,9 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
         env:
-          image: *fixture-installer
-          revision: *fixture-revision
+          # The packaging contract enforces equality with the consumer's pins.
+          image: ghcr.io/memeloop-online/memeloop-token-center-plugin-installer@sha256:1acb139721529b746ff188cce819b964f28a8f03a0eee1c3a39f634f104e0218
+          revision: 1368aae3569989bf268af1c41e2a9c2291f8a36b
         run: |
           set -euo pipefail
           cd "$(mktemp -d "$RUNNER_TEMP/fixture-pack.XXXXXXXX")"
