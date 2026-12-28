@@ -7,17 +7,30 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+    - id: gateway
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      continue-on-error: true
       with:
         name: http-gateway-${{ github.sha }}
         path: ${{ runner.temp }}/http-gateway
+    - name: Recover the same gateway from the full build artifact
+      if: steps.gateway.outcome == 'failure'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: memory-binary-${{ github.sha }}
+        path: ${{ runner.temp }}/gateway-fallback
     - shell: bash
       env:
+        DOWNLOAD_OUTCOME: ${{ steps.gateway.outcome }}
         GATEWAY_SHA256: ${{ inputs.sha256 }}
       run: |
         mkdir -p "$RUNNER_TEMP/release-service-input"
         cd "$RUNNER_TEMP/release-service-input"
-        xz -dc "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" > memeloop-token-center
+        case "$DOWNLOAD_OUTCOME" in
+          success) xz -dc "$RUNNER_TEMP/http-gateway/memeloop-token-center.xz" > memeloop-token-center ;;
+          failure) cp "$RUNNER_TEMP/gateway-fallback/memeloop-token-center" memeloop-token-center ;;
+          *) exit 1 ;;
+        esac
         printf '%s  memeloop-token-center\n' "$GATEWAY_SHA256" | sha256sum --check --strict
         chmod 0755 memeloop-token-center
         echo "MTC_RELEASE_GATEWAY_BINARY=$PWD/memeloop-token-center" >> "$GITHUB_ENV"

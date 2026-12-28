@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { mkdirSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -309,7 +310,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     await lifecycle.close();
 
     const plaintext = await browser.newPage();
-    plaintext.setDefaultTimeout(10_000);
+    setFixtureTimeouts(plaintext, 10_000);
     await plaintext.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await plaintext.goto(fixture('service-plaintext'));
     await waitForInitialServiceCredential(plaintext, 'service-plaintext');
@@ -348,7 +349,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     assert.equal(await plaintext.getByRole('button', { name: 'Rotate service credential', exact: true }).isDisabled(), false);
 
     const aba = await browser.newPage();
-    aba.setDefaultTimeout(10_000);
+    setFixtureTimeouts(aba, 10_000);
     await aba.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await aba.goto(fixture('service-scope-aba'));
     await waitForInitialServiceCredential(aba, 'service-scope-aba');
@@ -379,7 +380,7 @@ test('credential workspaces isolate loads and preserve issued service plaintext'
     // Exercise the actual page and shipped schemas on this same server.
     for (const locale of ['en', 'zh-CN'] as const) {
       const client = await browser.newPage({ viewport: { width: 390, height: 844 } });
-      client.setDefaultTimeout(5_000);
+      setFixtureTimeouts(client, 5_000);
       await client.addInitScript(value => localStorage.setItem('mtc-locale', value), locale);
       await client.goto(`${fixture('client-form')}&account-catalog-failure`);
       const english = locale === 'en';

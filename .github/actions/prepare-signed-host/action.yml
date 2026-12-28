@@ -47,17 +47,59 @@ runs:
         fi
         echo "$SIGNED_HOST_CRANE_SHA256  crane.tar.gz" | sha256sum --check --strict
         tar -xzf crane.tar.gz crane
-        ./crane config --platform linux/amd64 "$installer" |
-          jq -e --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" '.config.Labels["org.opencontainers.image.revision"] == $revision'
-        # An interrupted layer can leave a partial tar. Start each attempt
-        # with a fresh output and keep the same pinned installer digest.
+        dependencies="http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}"
+        # Decide before the first registry request. A missing or inconclusive
+        # health endpoint leaves the configured mirror first.
+        mirror_host=${installer%%/*}
+        if [[ "$installer" != "$MTC_FIXTURE_INSTALLER" && "$mirror_host" =~ ^[A-Za-z0-9.-]+(:[0-9]+)?$ ]] &&
+           code=$(curl -q --fail --silent --max-time 2 --proxy "$dependencies" --noproxy '' --proto '=https' \
+             -o health.json -w '%{http_code}' "https://$mirror_host/api/v2.0/health") &&
+           [[ $code == 200 ]] &&
+           jq -es 'length==1 and (.[0] | .status=="unhealthy" and (.components|type)=="array" and
+             [.components[] | select(.name=="database") | .status]==["unhealthy"])' health.json >/dev/null 2>&1; then
+          echo '::warning::Mirror database unhealthy; selecting pinned GHCR artifacts via the dependency proxy'
+          installer="$MTC_FIXTURE_INSTALLER"
+        fi
+        # Only a failed read can change transport. In particular Harbor can
+        # return UNAUTHORIZED with "connection refused" in the same message.
+        unavailable() {
+          local status=$1 error=$2 last=${2##*$'\n'}
+          local reject='auth|forbidden|denied|[[:space:]=](401|403|407)([^0-9]|$)|digest|checksum|certificate|signature|mismatch'
+          local missing='(GET|HEAD) https://[^ ]+/(manifests|blobs)/[^ ]+(: (MANIFEST_UNKNOWN|BLOB_UNKNOWN):| unexpected status code 404( |$))'
+          local gateway='(GET|HEAD) https://[^ ]+ unexpected status code (502|503|504)( |$)'
+          local interrupted=': (unexpected EOF|EOF|connection reset by peer|connection refused|i/o timeout|TLS handshake timeout|no such host|context deadline exceeded)$'
+          [[ ! ${error,,} =~ $reject ]] || return 1
+          [[ $status == 124 && -z $error ]] ||
+            [[ $status -lt 124 && $last == Error:* && ( $last =~ $missing || $last =~ $gateway || $last =~ $interrupted ) ]]
+        }
+        # Keep the existing three-attempt budget. A new source must pass
+        # its own config check before exporting to a fresh, isolated tar.
+        proxy=()
         for attempt in 1 2 3; do
-          echo "Exporting pinned installer (attempt $attempt)"
-          if timeout 300 ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar"; then
-            mv "installer-$attempt.tar" installer.tar
-            break
+          if [[ "$installer" == "$MTC_FIXTURE_INSTALLER" ]]; then
+            proxy=(env HTTPS_PROXY="$dependencies" NO_PROXY='' no_proxy='')
           fi
-          if [[ "$attempt" == 3 ]]; then exit 1; fi
+          if timeout 60 "${proxy[@]}" ./crane config --platform linux/amd64 "$installer" > config.json 2> crane.err; then
+            jq -es --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" \
+              'length==1 and .[0].config.Labels["org.opencontainers.image.revision"] == $revision' config.json
+            echo "Exporting pinned installer (attempt $attempt)"
+            if timeout 300 "${proxy[@]}" ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar" 2> crane.err; then
+              mv "installer-$attempt.tar" installer.tar
+              break
+            else
+              status=$?
+            fi
+          else
+            status=$?
+          fi
+          if (( attempt == 3 )) || ! unavailable "$status" "$(<crane.err)"; then
+            echo "Pinned installer read failed (exit $status); stopping" >&2
+            exit "$status"
+          fi
+          if [[ "$installer" != "$MTC_FIXTURE_INSTALLER" ]]; then
+            echo '::warning::Mirror unavailable; fetching the same pinned installer from GHCR via the dependency proxy'
+            installer="$MTC_FIXTURE_INSTALLER"
+          fi
         done
         for binary in install-plugin-oci cosign; do
           tar -xOf installer.tar "usr/local/bin/$binary" > "$binary"
@@ -65,4 +107,7 @@ runs:
           chmod 0500 "$binary"
         done
         ./install-plugin-oci --mtc-cosign-runtime-check
+        if [[ "$installer" == "$MTC_FIXTURE_INSTALLER" ]]; then
+          touch "$dir/use-ghcr"
+        fi
         echo "MTC_FIXTURE_BIN=$dir/install-plugin-oci" >> "$GITHUB_ENV"
