@@ -2,6 +2,7 @@ import { proxyCheckbox } from './support/provider-proxy-options.js';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
 import { fixtureOrigin } from './support/fixture-origin.js';
 
@@ -156,7 +157,8 @@ test('plugin OAuth uses default client, full callback once, safe errors and isol
     assert.equal(completes, 1); assert.doesNotMatch(await page.locator('body').innerText(), /must-not-display|fixture-code|fixture-session-secret/);
     assert.match(await page.locator('body').innerText(), /可继续接入至/);
     assert.equal(await page.getByRole('button', { name: '完成授权', exact: true }).count(), 0);
-    const artifacts = `${root}/e2e-artifacts/oauth-authorization-code`; await mkdir(artifacts, { recursive: true });
+    const artifacts = fileURLToPath(new URL('../e2e-artifacts/oauth-authorization-code', import.meta.url));
+    await mkdir(artifacts, { recursive: true });
     await page.screenshot({ path: `${artifacts}/mobile-safe-error.png`, fullPage: true });
     await page.getByRole('button', { name: 'Switch scope' }).click();
     await start.waitFor();
