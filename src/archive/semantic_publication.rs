@@ -482,7 +482,7 @@ mod exact_read_tests {
     }
 
     #[tokio::test]
-    async fn raw_reference_rechecks_only_the_active_fence_after_full_cutover() {
+    async fn raw_reference_rechecks_all_retirement_roots_after_full_cutover() {
         let active = Arc::new(ObservedStore::default());
         let historical = Arc::new(ObservedStore::default());
         let legacy = Arc::new(ObservedStore::default());
@@ -523,8 +523,8 @@ mod exact_read_tests {
                 *active.gets.lock().unwrap(),
                 [qualified.as_str(), reference.as_str(), qualified.as_str()]
             );
-            assert_eq!(*historical.gets.lock().unwrap(), [qualified.as_str()]);
-            assert_eq!(*legacy.gets.lock().unwrap(), [fence.as_str()]);
+            assert_eq!(*historical.gets.lock().unwrap(), [qualified.as_str(); 2]);
+            assert_eq!(*legacy.gets.lock().unwrap(), [fence.as_str(); 2]);
             for store in [&active, &historical, &legacy] {
                 assert_eq!(store.heads.load(Ordering::SeqCst), 0);
             }
@@ -569,30 +569,48 @@ mod exact_read_tests {
             "archive-primary/v1/tenants/{tenant}/semantic/v2/requests/{request}/{}-coverage.json",
             prepared.publication.revision
         );
+        // A visible retirement must short-circuit even the raw locator GET.
         active.gets.lock().unwrap().clear();
-        active.miss_once.store(true, Ordering::SeqCst);
         assert_eq!(read().await.unwrap(), None);
         assert_eq!(
             *active.gets.lock().unwrap(),
-            [
-                qualified.as_str(),
-                reference.as_str(),
-                qualified.as_str(),
-                coverage.as_str()
-            ]
+            [qualified.as_str(), coverage.as_str()]
         );
 
-        // A fence becomes visible between the two reads. Its mere presence
-        // cannot authorize retirement, nor may the reader return the old body.
-        active
-            .put(&Path::from(qualified), Bytes::from_static(b"{}").into())
-            .await
-            .unwrap();
-        active.miss_once.store(true, Ordering::SeqCst);
-        assert_eq!(
-            read().await.unwrap_err().diagnostic_category(),
-            "raw_retirement_invalid"
-        );
+        // Hide the real fence on the first lookup only, on each possible root.
+        let marker = Path::from(qualified.as_str());
+        let bytes = active.get(&marker).await.unwrap().bytes().await.unwrap();
+        for (store, path) in [
+            (&active, marker.clone()),
+            (&historical, marker),
+            (&legacy, Path::from(fence)),
+        ] {
+            store.put(&path, bytes.clone().into()).await.unwrap();
+            active.gets.lock().unwrap().clear();
+            store.miss_once.store(true, Ordering::SeqCst);
+            assert_eq!(read().await.unwrap(), None);
+            assert_eq!(
+                *active.gets.lock().unwrap(),
+                [
+                    qualified.as_str(),
+                    reference.as_str(),
+                    qualified.as_str(),
+                    coverage.as_str()
+                ]
+            );
+
+            // A malformed late fence must not expose the old body or authorize retirement.
+            store
+                .put(&path, Bytes::from_static(b"{}").into())
+                .await
+                .unwrap();
+            store.miss_once.store(true, Ordering::SeqCst);
+            assert_eq!(
+                read().await.unwrap_err().diagnostic_category(),
+                "raw_retirement_invalid"
+            );
+            store.delete(&path).await.unwrap();
+        }
     }
 
     #[tokio::test]
