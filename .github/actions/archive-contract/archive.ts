@@ -25,6 +25,10 @@ function ignored(name: string, env = {}) {
   test(['--lib', name, '--', '--ignored'], env);
 }
 
+export function compileTests() {
+  test(['--no-run', '--lib', '--test', 'proxy_atomic_postgres']);
+}
+
 export async function beforeRestart() {
   bucket('PUT');
   bucket('PUT', canonical);

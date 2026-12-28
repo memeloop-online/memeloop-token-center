@@ -1246,7 +1246,8 @@ async fn fetch_codex_models(
             let client = state
                 .codex_clients
                 .account_transport_snapshot(account, credential, generation)?;
-            let account_id = codex_account_header(credential)?;
+            let account_id = crate::oauth::managed::codex::account_header_value(credential)
+                .map_err(|_| "credential_invalid")?;
             let (credential_header, credential_value) = credential
                 .request_header(unix_millis())
                 .map_err(|_| "credential_invalid")?
@@ -1421,31 +1422,6 @@ fn normalize_codex_model(value: &Value) -> Result<DiscoveredUpstreamModel, &'sta
         reservation_token_bound: Some(context_window),
         reservation_bound_source: Some("mtc_context_window_bound".to_owned()),
     })
-}
-
-fn codex_account_header(credential: &UpstreamCredential) -> Result<String, &'static str> {
-    let Some(state) = credential.adapter_state().and_then(Value::as_object) else {
-        return Err("credential_invalid");
-    };
-    if state.len() != 2
-        || !matches!(
-            state.get("schema").and_then(Value::as_str),
-            Some("openai-codex-oauth-v1")
-        )
-    {
-        return Err("credential_invalid");
-    }
-    let account_id = state
-        .get("account_id")
-        .and_then(Value::as_str)
-        .ok_or("credential_invalid")?;
-    if account_id.is_empty()
-        || account_id.len() > 200
-        || !account_id.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-    {
-        return Err("credential_invalid");
-    }
-    Ok(account_id.to_owned())
 }
 
 async fn bounded_json_response(
@@ -1940,7 +1916,14 @@ mod tests {
                         header: "authorization".into(),
                         prefix: "Bearer ".into(),
                         adapter_state: Some(json!({
-                            "schema": "openai-codex-oauth-v1", "account_id": "catalog-test-account"
+                            "schema": "openai-codex-oauth-v1",
+                            "account_id": "catalog-test-account",
+                            "refresh_binding": {
+                                "package_id": "synthetic-codex",
+                                "package_digest": format!("sha256:{}", "a".repeat(64)),
+                                "recipe_id": "codex-refresh-v1",
+                                "account_id": "catalog-test-account"
+                            }
                         })),
                         proxy_url: None,
                         proxy_network_scope: None,
@@ -2131,6 +2114,14 @@ mod tests {
                 let requests = server.received_requests().await.unwrap();
                 assert_eq!(requests.len(), 1, "no pagination, pricing or OAuth request");
                 assert_eq!(requests[0].method.as_str(), "GET");
+                assert_eq!(
+                    requests[0].headers["chatgpt-account-id"],
+                    "catalog-test-account"
+                );
+                assert_eq!(
+                    requests[0].headers["authorization"],
+                    "Bearer catalog-test-access"
+                );
             }
         }
         server.reset().await;

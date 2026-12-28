@@ -511,13 +511,7 @@ async fn prepare_sqlite_schema() -> TempDir {
 
 #[given("a token center backed by SQLite and memory object storage")]
 async fn start_test_service(world: &mut TokenCenterWorld) {
-    // Keep SQLite, its WAL and the terminal journals on the same scenario-local
-    // filesystem. Only the ephemeral SQLite fixture uses the runner's tmpfs.
-    let temp_dir = match std::env::var_os("MTC_CUCUMBER_SQLITE_DIR") {
-        Some(root) => tempfile::tempdir_in(root),
-        None => tempfile::tempdir(),
-    }
-    .expect("temporary SQLite scenario directory");
+    let temp_dir = tempfile::tempdir().expect("temporary SQLite scenario directory");
     let database_path = temp_dir.path().join("token-center.db");
     tokio::fs::copy(
         SQLITE_SCHEMA.get().expect("Cucumber schema"),

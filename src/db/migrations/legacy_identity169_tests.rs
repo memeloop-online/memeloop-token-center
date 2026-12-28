@@ -296,7 +296,7 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .filter(|version| !after.iter().any(|row| row.0 == *version))
         .count();
     assert_eq!(missing_old, 0);
-    assert_eq!(after.last().unwrap().0, 177);
+    assert_eq!(after.last().unwrap().0, 178);
     let after_oid: i64 =
         sqlx::query_scalar("SELECT 'operator_identity_links'::regclass::oid::bigint")
             .fetch_one(&database.pool)
@@ -321,7 +321,7 @@ async fn postgres_legacy_identity169_preserves_released_business_and_resumes_onl
         .expect("converged schema must pass normal strict Worker startup");
     assert_eq!(
         capability.track,
-        crate::db::capability::SchemaTrack::StartedDuty { generation: 177 }
+        crate::db::capability::SchemaTrack::StartedDuty { generation: 178 }
     );
     runtime.migrate().await.unwrap();
     assert_eq!(ledger(&runtime).await, after);
