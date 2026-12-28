@@ -22,8 +22,12 @@ export class GenerationActionRegistry {
   }
 }
 
+export function isTerminalGenerationStatus(status: string): boolean {
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled';
+}
+
 export function hasPendingGenerationJobs(jobs: ReadonlyArray<{ status: string }>): boolean {
-  return jobs.some(({ status }) => status !== 'succeeded' && status !== 'failed' && status !== 'cancelled');
+  return jobs.some(({ status }) => !isTerminalGenerationStatus(status));
 }
 
 export function startCompletionPolling(

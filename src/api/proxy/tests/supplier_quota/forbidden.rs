@@ -34,7 +34,7 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
             .expect(0)
             .mount(&unauthorized)
             .await;
-        let fixture = resilient_route_fixture(
+        let mut fixture = resilient_route_fixture(
             "concurrency403",
             &[
                 (primary.uri(), 0),
@@ -46,9 +46,18 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
         let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
         sqlx::query("DELETE FROM routing_grants WHERE key_id=$1 AND model_route_id IN (SELECT id FROM model_routes WHERE upstream_account_id=$2)")
             .bind(fixture.key_id.to_string()).bind(fixture.accounts[2].to_string()).execute(&pool).await.unwrap();
-        let before = fixture
+        // SQLite has one writer. Warm a single independent routing connection
+        // with the existing baseline read so quota and diagnostic jobs don't
+        // race cold connections inside the diagnostic's two-second budget.
+        fixture.state.routing_persistence_db = fixture
             .state
             .db
+            .clone()
+            .with_auxiliary_pool_max_connections(1)
+            .independent_persistence_pool_for("routing-persistence");
+        let before = fixture
+            .state
+            .routing_persistence_db
             .probe_account_context(fixture.accounts[0])
             .await
             .unwrap();
@@ -64,7 +73,16 @@ async fn concurrency403_uses_authorized_alternate_without_invalidating_credentia
         }
         fixture.state.routing_persistence.drain_for_test().await;
         let kind: String = sqlx::query_scalar("SELECT failure_kind FROM request_upstream_transport_diagnostics WHERE upstream_account_id=$1")
-            .bind(fixture.accounts[0].to_string()).fetch_one(&pool).await.unwrap();
+            .bind(fixture.accounts[0].to_string())
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {failure} diagnostic after routing drain: {}",
+                    fixture.state.routing_persistence.render_routing()
+                )
+            });
         assert_eq!(kind, failure);
         let after = fixture
             .state
@@ -148,6 +166,78 @@ async fn delayed_complete403_body_fails_over_only_for_definite_quota() {
         }
         standby.verify().await;
         server.abort();
+    }
+}
+
+#[tokio::test]
+async fn explicit_quota_with_execution_evidence_keeps_health_and_original_reply_without_replay() {
+    for (status, native_kimi, wire) in [
+        (
+            StatusCode::FORBIDDEN,
+            false,
+            r#"{"error":{"code":"insufficient_user_quota"}, "usage":{"total_tokens":7}}"#,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            true,
+            r#"{"error":{"type":"usage_limit_reached","details":[{"tool_calls":[{"id":"started"}]}]}}"#,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+            r#"{"error":{"code":"insufficient_quota"}, "response":{"output_text":"already produced"}}"#,
+        ),
+    ] {
+        let primary = MockServer::start().await;
+        let standby = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(status.as_u16())
+                    .insert_header("retry-after", "0")
+                    .set_body_raw(wire, "application/json"),
+            )
+            .expect(1)
+            .mount(&primary)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(successful_chat_response())
+            .expect(0)
+            .mount(&standby)
+            .await;
+        let fixture = resilient_route_fixture(
+            "quota-with-execution",
+            &[(primary.uri(), 0), (standby.uri(), 10)],
+        )
+        .await;
+        let pool = if native_kimi {
+            install_native_kimi_primary(&fixture).await
+        } else {
+            sqlx::AnyPool::connect(&fixture.database_url).await.unwrap()
+        };
+        let request = send_resilient_chat(&fixture, None, false);
+        let response = if native_kimi {
+            routing::with_native_kimi_mock_target(primary.uri(), request).await
+        } else {
+            request.await
+        };
+        assert_eq!(response.status(), status);
+        let bytes = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), wire.as_bytes());
+        primary.verify().await;
+        standby.verify().await;
+
+        fixture.state.routing_persistence.drain_for_test().await;
+        let health: String = sqlx::query_scalar(
+            "SELECT failure_kind FROM upstream_supplier_availability WHERE upstream_account_id=$1",
+        )
+        .bind(fixture.accounts[0].to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(health, "quota_exhausted");
+        pool.close().await;
     }
 }
 
@@ -679,13 +769,35 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
             serde_json::from_slice::<Value>(&body).unwrap()["choices"][0]["message"]["content"],
             "ok"
         );
-        tokio::time::timeout(Duration::from_secs(3),async {
+        // This fixture has one fully consumed response. Let its owner release
+        // SQLite before probing; idle alone does not prove financial completion.
+        let lifecycles = &fixture.state.proxy_lifecycles;
+        let mut phase = "owner release";
+        tokio::time::timeout(Duration::from_secs(15), async {
+            lifecycles.wait_for_idle().await;
+            phase = "financial completion";
             loop {
-                let done:i64=sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE key_id=$1 AND completed_at IS NOT NULL")
-                    .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
-                if done==1 { break; } tokio::task::yield_now().await;
+                let (requests, completed): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COUNT(completed_at) FROM request_records WHERE key_id=$1",
+                )
+                .bind(fixture.key_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(requests <= 1, "retry created {requests} requests");
+                if completed == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "Kimi retry: recovers={recovers}, standby={has_standby}, phase={phase}, owners={}",
+                lifecycles.active()
+            )
+        });
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_records WHERE key_id=$1),(SELECT COUNT(*) FROM usage_reservations WHERE key_id=$1),(SELECT COUNT(*) FROM ledger_entries WHERE source IN (SELECT reservation_id FROM request_records WHERE key_id=$1) AND kind='usage')")
             .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
         assert_eq!(counts, (1, 1, 1));

@@ -15,14 +15,60 @@ pub(super) const TERMINAL_FACT_SELECT: &str =
        FROM terminal_projection_outbox WHERE request_id = $1";
 
 pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
-// Bound the reverse index walk even when all recent requests failed. Older
-// successes remain eligible in the unbounded FIFO pass.
+// Older successes remain eligible in the FIFO sweep.
 const LIVE_STATS_WINDOW_MILLIS: i64 = 15 * 60 * 1_000;
+
+fn paged_terminal_claim(
+    claim: &str,
+    facts_only: bool,
+    live: bool,
+    continuing: bool,
+    direction: &str,
+) -> String {
+    // Match the completion/fact partial indexes. Attempts, leases and event
+    // or settlement probes must not extend either index walk.
+    let pending = if facts_only {
+        "projected_at IS NULL AND statistics_outcome IS NULL AND usage_basis='provider_reported' AND error_code=''"
+    } else {
+        "projected_at IS NULL"
+    };
+    let seek = match (live, continuing) {
+        (_, false) => "",
+        (true, true) => "AND (completed_at,request_id) < ($7,$8)",
+        (false, true) => {
+            "AND (completed_at,request_id) > ($7,$8) AND (completed_at,request_id) <= ($9,$10)"
+        }
+    };
+    let (end, tail) = if !live && !continuing {
+        (
+            ",end_at,end_id",
+            format!(
+                "CROSS JOIN (SELECT completed_at AS end_at, request_id AS end_id
+                 FROM terminal_projection_outbox WHERE {pending}
+                 ORDER BY completed_at DESC, request_id DESC LIMIT 1) tail"
+            ),
+        )
+    } else {
+        ("", String::new())
+    };
+    // Return page boundaries even if no candidate survived the readiness checks.
+    format!(
+        "WITH page AS MATERIALIZED (
+             SELECT completed_at,request_id FROM terminal_projection_outbox AS src
+             WHERE {pending} AND completed_at >= $5 {seek}
+             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6
+         ), claimed AS ({claim})
+         SELECT page.*, claimed.request_id AS picked, claimed.account_projected_at {end}
+         FROM page LEFT JOIN claimed USING (request_id) {tail}
+         ORDER BY page.completed_at {direction}, page.request_id {direction}"
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct TerminalStatsClaim {
     pub(crate) request_id: Uuid,
     account_projected: bool,
+    facts_only: bool,
 }
 
 impl From<Uuid> for TerminalStatsClaim {
@@ -30,6 +76,7 @@ impl From<Uuid> for TerminalStatsClaim {
         Self {
             request_id,
             account_projected: false,
+            facts_only: false,
         }
     }
 }
@@ -38,7 +85,14 @@ impl From<Uuid> for TerminalStatsClaim {
 pub(super) enum TerminalWriteMode {
     Worker,
     Exact(super::TerminalRecoveryIdentity),
-    HistoricalStats,
+    // Only recover-one carries a reviewed identity through both transactions.
+    HistoricalStats(Option<super::TerminalRecoveryIdentity>),
+}
+
+pub(super) enum ExactEventStep {
+    Clear,
+    Published,
+    Blocked,
 }
 
 // Bind positions are selected by the two in-process callers, never input SQL.
@@ -324,82 +378,162 @@ impl Database {
             return Ok(());
         }
         let deferred = self.can_drain_deferred_terminal_events();
-        let started = match self.backend {
-            DatabaseBackend::PostgreSql => {
-                "SELECT request_id AS id,created_at,tenant_id,key_id,CAST(-1 AS BIGINT) AS generation FROM request_started_event_duties ORDER BY created_at,request_id LIMIT 32"
-            }
-            DatabaseBackend::Sqlite => {
-                "SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM request_records WHERE started_event_pending=1 ORDER BY created_at,id LIMIT 32"
-            }
+        // Bound each scan on its pending index before ranking. Rank zero keeps
+        // the full FIFO batch; equal ranks share the live batch across sources
+        // even when their timestamps differ. A quiet source lends its slots.
+        const PAGE: usize = 32;
+        let mut fifo = Vec::new();
+        let mut recent = Vec::new();
+        let mut source = |from: &str, time: &str, id: &str, generation: i64| {
+            let scan = |direction: &str| {
+                format!(
+                    "SELECT {id} AS id,{time} AS created_at,tenant_id,key_id,
+                            CAST({generation} AS BIGINT) AS generation FROM {from}
+                     ORDER BY {time} {direction},{id} {direction} LIMIT {PAGE}"
+                )
+            };
+            fifo.push(format!("SELECT * FROM ({}) pending", scan("ASC")));
+            recent.push(format!(
+                "SELECT pending.*, ROW_NUMBER() OVER (ORDER BY created_at DESC,id DESC) AS priority
+                 FROM ({}) pending",
+                scan("DESC")
+            ));
         };
-        let candidates = if deferred {
-            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts
-             UNION
-             SELECT request_id,request_created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
-                SELECT request_id,request_created_at,tenant_id,key_id FROM proxy_operational_terminals
-                WHERE finished_event_pending=1 ORDER BY request_created_at,request_id LIMIT 32
-             ) finishes
-             UNION
-             SELECT id,created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id,created_at,tenant_id,key_id FROM request_record_locators
-                WHERE finished_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) settled
-             UNION
-             SELECT id,created_at,tenant_id,key_id,CAST(1 AS BIGINT) AS generation FROM (
-                SELECT id,created_at,tenant_id,key_id FROM generation_jobs
-                WHERE request_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) jobs")
-        } else {
-            format!("SELECT id,created_at,tenant_id,key_id,generation FROM ({started}) starts")
-        };
-        let candidates = if archives {
-            format!(
-                "SELECT * FROM ({candidates} UNION
-             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
-                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at,id LIMIT 32
-             ) archive ORDER BY created_at,id LIMIT 32) backlog
-             UNION
-             SELECT id, created_at, tenant_id, key_id, CAST(0 AS BIGINT) AS generation FROM (
-                SELECT id, created_at, tenant_id, key_id FROM request_record_locators
-                WHERE archive_event_envelope_json IS NOT NULL ORDER BY created_at DESC,id DESC LIMIT 32
-             ) recent ORDER BY created_at,id,generation"
-            )
-        } else if deferred {
-            format!("{candidates} ORDER BY created_at,id LIMIT 32")
-        } else {
-            candidates.to_owned()
-        };
+        match self.backend {
+            DatabaseBackend::PostgreSql => source(
+                "request_started_event_duties",
+                "created_at",
+                "request_id",
+                -1,
+            ),
+            DatabaseBackend::Sqlite => source(
+                "request_records WHERE started_event_pending=1",
+                "created_at",
+                "id",
+                0,
+            ),
+        }
+        if deferred {
+            source(
+                "proxy_operational_terminals WHERE finished_event_pending=1",
+                "request_created_at",
+                "request_id",
+                0,
+            );
+            source(
+                "request_record_locators WHERE finished_event_envelope_json IS NOT NULL",
+                "created_at",
+                "id",
+                0,
+            );
+            source(
+                "generation_jobs WHERE request_event_envelope_json IS NOT NULL",
+                "created_at",
+                "id",
+                1,
+            );
+        }
+        if archives {
+            source(
+                "request_record_locators WHERE archive_event_envelope_json IS NOT NULL",
+                "created_at",
+                "id",
+                0,
+            );
+        }
+        // Merge overlapping scans and terminal authorities before the cap.
+        // Keep distinct generations, then restore publication order.
+        let fifo = fifo.join(" UNION ");
+        let recent = recent.join(" UNION ALL ");
+        let limit = PAGE * 2;
+        let candidates = format!(
+            "WITH backlog AS ({fifo} ORDER BY created_at,id,generation LIMIT {PAGE}),
+             candidates AS (
+                SELECT backlog.*, CAST(0 AS BIGINT) AS priority FROM backlog
+                UNION ALL {recent}
+             ), selected AS (
+                SELECT id,created_at,tenant_id,key_id,generation,MIN(priority) AS priority FROM candidates
+                GROUP BY id,created_at,tenant_id,key_id,generation
+                ORDER BY MIN(priority),created_at DESC,id DESC,generation LIMIT {limit}
+             )
+             SELECT * FROM selected ORDER BY created_at,id,generation"
+        );
         let rows = sqlx::query(sqlx::AssertSqlSafe(candidates))
             .fetch_all(&self.pool)
             .await?;
-        for row in rows {
+        self.publish_request_event_rows(rows, archives, None)
+            .await?;
+        self.recover_legacy_started_duty_page().await?;
+        Ok(())
+    }
+
+    // Select only this request, never a backlog page or legacy start sweep.
+    // The publisher takes the projection lock inside each publication transaction.
+    pub(super) async fn publish_exact_request_event(
+        &self,
+        identity: super::TerminalRecoveryIdentity,
+    ) -> Result<ExactEventStep, AppError> {
+        if !self.can_drain_deferred_terminal_events() || self.legacy163_mode()? {
+            return Ok(ExactEventStep::Clear);
+        }
+        // Use the writer's own gate, including an archive-only tail after
+        // finished committed. Older schemas have no archive envelope column.
+        let archives = self.can_drain_archive_events();
+        let locator_pending = pending_locator_event(archives);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT request_id AS id,request_created_at AS created_at,tenant_id,key_id,CAST(0 AS BIGINT) AS generation
+             FROM proxy_operational_terminals
+             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND request_created_at=$4
+               AND account_id=$5 AND reservation_id=$6 AND (finished_event_pending=1
+                 OR EXISTS (SELECT 1 FROM request_record_locators l
+                   WHERE l.id=$1 AND l.tenant_id=$2 AND l.key_id=$3 AND l.created_at=$4
+                     AND {locator_pending}))"
+        )))
+        .bind(identity.request_id.to_string())
+        .bind(identity.tenant_id.to_string())
+        .bind(identity.key_id.to_string())
+        .bind(identity.created_at)
+        .bind(identity.account_id.to_string())
+        .bind(identity.reservation_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(ExactEventStep::Clear);
+        }
+        if self
+            .publish_request_event_rows(rows, archives, Some(identity))
+            .await?
+        {
+            Ok(ExactEventStep::Published)
+        } else {
+            Ok(ExactEventStep::Blocked)
+        }
+    }
+
+    // True means a frozen request event (possibly an ordered predecessor)
+    // committed. A skipped lock is not progress and must not spin.
+    async fn publish_request_event_rows(
+        &self,
+        rows: Vec<AnyRow>,
+        archives: bool,
+        exact: Option<super::TerminalRecoveryIdentity>,
+    ) -> Result<bool, AppError> {
+        let deferred = self.can_drain_deferred_terminal_events();
+        let mut published = false;
+        let mut rows = rows.into_iter().map(|row| (row, None));
+        let mut released = None;
+        while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
             let id: String = row.try_get("id")?;
             let created_at: i64 = row.try_get("created_at")?;
             let tenant_id: String = row.try_get("tenant_id")?;
             let key_id: String = row.try_get("key_id")?;
             let mut transaction = self.begin_write_transaction().await?;
-            if row.try_get::<i64, _>("generation")? == -1 {
-                let prepared = super::lifecycle::prepare_pending_started_in_transaction(
-                    &mut transaction,
-                    &id,
-                    true,
-                )
-                .await?;
-                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
-                    transaction.rollback().await?;
-                    continue;
-                }
-                crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-                    &mut transaction,
-                    prepared,
-                    unix_millis(),
-                )
-                .await?;
-                transaction.commit().await?;
+            let generation = row.try_get::<i64, _>("generation")?;
+            if generation == -1 {
+                Self::deliver_pending_start(transaction, &id).await?;
                 continue;
             }
-            if row.try_get::<i64, _>("generation")? != 0 {
+            if generation != 0 {
                 use crate::db::history_immutable_outbox::{
                     FrozenGenerationEvents, FrozenOperationalEvents,
                 };
@@ -421,20 +555,20 @@ impl Database {
                 let Some(envelope) = envelope else {
                     continue;
                 };
-                if !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
+                let Some(mode) = FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
+                else {
                     transaction.rollback().await?;
                     continue;
-                }
-                if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
-                    transaction.rollback().await?;
-                    continue;
-                }
-                FrozenGenerationEvents::publish(
-                    &mut transaction,
+                };
+                let delivery = FrozenGenerationEvents::prepare_delivery(
+                    &mode,
                     &envelope,
                     (&tenant_id, &key_id, &id),
-                )
-                .await?;
+                )?;
+                if !delivery.try_publish(&mut transaction).await? {
+                    transaction.rollback().await?;
+                    continue;
+                }
                 let ack = sqlx::query("UPDATE generation_jobs SET request_event_envelope_json=NULL WHERE id=$1 AND request_event_envelope_json=$2")
                     .bind(&id).bind(&envelope).execute(&mut *transaction).await?;
                 if ack.rows_affected() != 1 {
@@ -442,6 +576,33 @@ impl Database {
                 }
                 transaction.commit().await?;
                 continue;
+            }
+            if let Some(identity) = exact {
+                let lock = match self.backend {
+                    DatabaseBackend::PostgreSql => " FOR UPDATE OF t SKIP LOCKED",
+                    DatabaseBackend::Sqlite => "",
+                };
+                let guard = format!(
+                    "SELECT t.request_id FROM terminal_projection_outbox t
+                     WHERE t.request_id=$1 AND t.created_at=$2 AND t.tenant_id=$3 AND t.key_id=$4
+                       AND t.account_id=$5 AND t.reservation_id=$6 AND t.projected_at IS NULL
+                       AND (t.lease_expires_at IS NULL OR t.lease_expires_at <= $7){lock}"
+                );
+                if sqlx::query(sqlx::AssertSqlSafe(guard))
+                    .bind(&id)
+                    .bind(created_at)
+                    .bind(&tenant_id)
+                    .bind(&key_id)
+                    .bind(identity.account_id.to_string())
+                    .bind(identity.reservation_id.to_string())
+                    .bind(unix_millis())
+                    .fetch_optional(&mut *transaction)
+                    .await?
+                    .is_none()
+                {
+                    transaction.rollback().await?;
+                    continue;
+                }
             }
             if matches!(self.backend, DatabaseBackend::PostgreSql) {
                 // Never wait behind a terminal owner or hold its row while
@@ -453,7 +614,7 @@ impl Database {
                     // A frozen receipt survives pruning of its request partition.
                     // Keep skipping a busy live row; a missing row has no writer
                     // to serialize with and the receipt CAS protects publication.
-                    if !deferred {
+                    if !deferred || exact.is_some() {
                         continue;
                     }
                     let still_live: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4")
@@ -468,10 +629,17 @@ impl Database {
                 use crate::db::history_immutable_outbox::{
                     FrozenOperationalEvents, TerminalEventAuthority,
                 };
-                if archives && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await? {
-                    transaction.rollback().await?;
-                    continue;
-                }
+                let archive_mode = if archives {
+                    let Some(mode) =
+                        FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
+                    else {
+                        transaction.rollback().await?;
+                        continue;
+                    };
+                    Some(mode)
+                } else {
+                    None
+                };
                 let archive_column = if archives {
                     "archive_event_envelope_json"
                 } else {
@@ -507,11 +675,32 @@ impl Database {
                     ),
                     None => (None, None),
                 };
-                let operational = sqlx::query_scalar::<_, String>(
-                    "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1",
-                )
-                    .bind(&id).bind(created_at).bind(&tenant_id).bind(&key_id)
-                    .fetch_optional(&mut *transaction).await?;
+                // Fold the operational row lock into its read only when no
+                // successor could mistake a skipped predecessor for a missing
+                // one. PostgreSQL starts have their own generation (-1).
+                let lock_on_read = matches!(self.backend, DatabaseBackend::PostgreSql)
+                    && settled.is_none()
+                    && archive.is_none();
+                let suffix = if lock_on_read { row_lock } else { "" };
+                let operational_query = format!(
+                    "SELECT finished_event_envelope_json FROM proxy_operational_terminals WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1{suffix}"
+                );
+                let operational =
+                    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(operational_query))
+                        .bind(&id)
+                        .bind(created_at)
+                        .bind(&tenant_id)
+                        .bind(&key_id)
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                // A follow-up must lock the same pending envelope. Leave any
+                // changed predecessor chain to a fresh candidate scan.
+                if (lock_on_read && operational.is_none())
+                    || (expected.is_some() && (!lock_on_read || operational != expected))
+                {
+                    transaction.rollback().await?;
+                    continue;
+                }
                 let selected = match (settled, operational) {
                     (Some(settled), Some(operational)) => {
                         if FrozenOperationalEvents::follows_operational(&settled)? {
@@ -520,13 +709,19 @@ impl Database {
                             Some((settled, TerminalEventAuthority::Settled))
                         }
                     }
+                    // Only fall back to the standalone started sweep for
+                    // background candidates, never for a stale exact lookup.
+                    (None, None) if exact.is_some() && archive.is_none() => {
+                        transaction.rollback().await?;
+                        continue;
+                    }
                     (Some(settled), None) => Some((settled, TerminalEventAuthority::Settled)),
                     (None, Some(operational)) => {
                         Some((operational, TerminalEventAuthority::Operational))
                     }
                     (None, None) => None,
                 };
-                if let Some(archive) = archive {
+                if let (Some(archive), Some(mode)) = (archive, archive_mode.as_ref()) {
                     use crate::db::history_immutable_outbox::FrozenArchiveEvents;
                     let batch = FrozenArchiveEvents::read(&archive)?;
                     let waits_for_terminal = selected
@@ -535,24 +730,38 @@ impl Database {
                         .transpose()?
                         .unwrap_or(false);
                     if !waits_for_terminal {
-                        if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                        let (delivery, rest) =
+                            batch.prepare_first(mode, (&tenant_id, &key_id, &id))?;
+                        let last_archive = rest.is_none();
+                        if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
                             continue;
                         }
-                        let rest = batch
-                            .publish_first(&mut transaction, (&tenant_id, &key_id, &id))
-                            .await?;
                         let ack = sqlx::query("UPDATE request_record_locators SET archive_event_envelope_json=$1 WHERE id=$2 AND archive_event_envelope_json=$3")
                             .bind(rest).bind(&id).bind(archive).execute(&mut *transaction).await?;
                         if ack.rows_affected() != 1 {
                             return Err(AppError::storage("history_archive_event_ack"));
                         }
                         transaction.commit().await?;
+                        published = true;
+                        // A newer page can displace this live identity before
+                        // the next scan. Give only its just-unblocked finished
+                        // one fresh transaction, never another archive or retry.
+                        // FIFO keeps its full page; exact recovery owns its loop.
+                        if last_archive
+                            && exact.is_none()
+                            && matches!(self.backend, DatabaseBackend::PostgreSql)
+                            && let Some((envelope, TerminalEventAuthority::Operational)) = selected
+                            && row.try_get::<i64, _>("priority")? > 0
+                        {
+                            released = Some((row, Some(envelope)));
+                        }
                         continue;
                     }
                 }
                 if let Some((envelope, authority)) = selected {
                     if authority == TerminalEventAuthority::Operational
+                        && !lock_on_read
                         && matches!(self.backend, DatabaseBackend::PostgreSql)
                         && sqlx::query("SELECT request_id FROM proxy_operational_terminals WHERE request_id=$1 AND finished_event_pending=1 FOR UPDATE SKIP LOCKED")
                             .bind(&id).fetch_optional(&mut *transaction).await?.is_none()
@@ -560,31 +769,27 @@ impl Database {
                         continue;
                     }
                     let identity = (tenant_id.as_str(), key_id.as_str(), id.as_str());
-                    if !archives
-                        && !FrozenOperationalEvents::try_lock_mode(&mut transaction).await?
-                    {
+                    let mode = match archive_mode {
+                        Some(mode) => Some(mode),
+                        None => FrozenOperationalEvents::try_lock_mode(&mut transaction).await?,
+                    };
+                    let Some(mode) = mode else {
                         transaction.rollback().await?;
                         continue;
-                    }
-                    if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
+                    };
+                    let delivery = FrozenOperationalEvents::prepare_delivery(
+                        &mode, &envelope, identity, authority,
+                    )?;
+                    if !delivery.try_publish(&mut transaction).await? {
                         transaction.rollback().await?;
                         continue;
                     }
                     let ack_sql = match authority {
                         TerminalEventAuthority::Operational => {
-                            FrozenOperationalEvents::publish(&mut transaction, &envelope, identity)
-                                .await?;
-                            "UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1"
+                            "UPDATE proxy_operational_terminals SET finished_event_pending=0,finished_event_envelope_json=NULL WHERE request_id=$1 AND request_created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_pending=1 AND finished_event_envelope_json=$5"
                         }
                         TerminalEventAuthority::Settled => {
-                            FrozenOperationalEvents::publish_as(
-                                &mut transaction,
-                                &envelope,
-                                identity,
-                                authority,
-                            )
-                            .await?;
-                            "UPDATE request_record_locators SET finished_event_envelope_json=NULL WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_envelope_json IS NOT NULL"
+                            "UPDATE request_record_locators SET finished_event_envelope_json=NULL WHERE id=$1 AND created_at=$2 AND tenant_id=$3 AND key_id=$4 AND finished_event_envelope_json=$5"
                         }
                     };
                     let acknowledged = sqlx::query(ack_sql)
@@ -592,44 +797,50 @@ impl Database {
                         .bind(created_at)
                         .bind(&tenant_id)
                         .bind(&key_id)
+                        .bind(&envelope)
                         .execute(&mut *transaction)
                         .await?;
                     if acknowledged.rows_affected() != 1 {
                         return Err(AppError::storage("history_operational_event_ack_conflict"));
                     }
                     transaction.commit().await?;
+                    published = true;
                     continue;
                 }
             }
-            let prepared = super::lifecycle::prepare_pending_started_in_transaction(
-                &mut transaction,
-                &id,
-                true,
-            )
-            .await?;
-            if !super::lifecycle::try_request_event_cursor(&mut transaction).await? {
-                transaction.rollback().await?;
-                continue;
-            }
-            crate::db::history_immutable_outbox::PreparedEventCapture::publish(
-                &mut transaction,
-                prepared,
-                unix_millis(),
-            )
-            .await?;
-            transaction.commit().await?;
+            Self::deliver_pending_start(transaction, &id).await?;
         }
-        self.recover_legacy_started_duty_page().await?;
+        Ok(published)
+    }
+
+    async fn deliver_pending_start(
+        mut transaction: Transaction<'_, Any>,
+        id: &str,
+    ) -> Result<(), AppError> {
+        use crate::db::history_immutable_outbox::PreparedEventCapture;
+        let prepared =
+            super::lifecycle::prepare_pending_started_in_transaction(&mut transaction, id, true)
+                .await?;
+        if PreparedEventCapture::try_publish_taken_start(&mut transaction, prepared).await? {
+            transaction.commit().await?;
+        } else {
+            transaction.rollback().await?;
+        }
         Ok(())
     }
 
+    // Page on the partial index alone. Already projected keys must advance
+    // the cursor, but need no settlement payload or owner lookup.
     pub(in crate::db) const UNKNOWN_RECOVERY_PAGE: &str =
-            "SELECT p.request_id, p.tenant_id, p.key_id, p.reservation_id,
-                    CAST(CASE WHEN NOT EXISTS (SELECT 1 FROM terminal_projection_outbox t WHERE t.request_id = p.request_id)
-                         THEN 1 ELSE 0 END AS BIGINT) AS missing
-             FROM pending_proxy_settlements p
-             WHERE p.state = 'pending' AND p.unknown_reason IS NOT NULL
-               AND p.request_id > $1 AND p.request_id <= $2 ORDER BY p.request_id LIMIT 32";
+        "SELECT page.request_id, p.tenant_id, p.key_id, p.reservation_id,
+                CAST(CASE WHEN p.request_id IS NULL THEN 0 ELSE 1 END AS BIGINT) AS missing
+         FROM (SELECT request_id FROM pending_proxy_settlements
+               WHERE state = 'pending' AND unknown_reason IS NOT NULL
+                 AND request_id > $1 AND request_id <= $2 ORDER BY request_id LIMIT 32) page
+         LEFT JOIN terminal_projection_outbox t ON t.request_id = page.request_id
+         LEFT JOIN pending_proxy_settlements p
+           ON p.request_id = CASE WHEN t.request_id IS NULL THEN page.request_id END
+         ORDER BY page.request_id";
 
     pub(crate) async fn recover_unknown_terminal_stats_writes(
         &self,
@@ -715,18 +926,54 @@ impl Database {
         lease_owner: Uuid,
         limit: i64,
     ) -> Result<Vec<TerminalStatsClaim>, AppError> {
+        self.claim_terminal_batch(lease_owner, limit, false).await
+    }
+
+    // Share the existing worker pool. Do not pre-lease more facts than can
+    // start now, and leave at least half of the spare slots for other duties.
+    pub(crate) fn terminal_fact_capacity(&self, limit: i64) -> i64 {
+        if !matches!(self.backend, DatabaseBackend::PostgreSql)
+            || !self.can_drain_deferred_terminal_events()
+        {
+            return 0;
+        }
+        let busy = (self.pool.size() as usize).saturating_sub(self.pool.num_idle());
+        let spare = (self.pool.options().get_max_connections() as usize).saturating_sub(busy);
+        limit
+            .min(i64::from(self.auxiliary_pool_max_connections()))
+            .min((spare / 2) as i64)
+    }
+
+    pub(crate) async fn claim_terminal_batch(
+        &self,
+        lease_owner: Uuid,
+        limit: i64,
+        facts_only: bool,
+    ) -> Result<Vec<TerminalStatsClaim>, AppError> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
         let now = unix_millis();
         let mut transaction = self.begin_write_transaction().await?;
-        let suffix = match self.backend {
-            DatabaseBackend::PostgreSql => " FOR UPDATE SKIP LOCKED",
-            DatabaseBackend::Sqlite => "",
-        };
-        let mut eligibility =
-            terminal_claim_eligibility(1, 3, self.can_drain_deferred_terminal_events());
-        if self.can_drain_deferred_terminal_events() {
+        let pg = matches!(self.backend, DatabaseBackend::PostgreSql);
+        let require_events = !facts_only && self.can_drain_deferred_terminal_events();
+        let mut eligibility = terminal_claim_eligibility(1, 3, require_events);
+        let alias = if facts_only { " AS t" } else { "" };
+        if facts_only {
+            // Only these settled successes can subsequently pass SUCCESS_FACT_MATCH.
+            // Unknown placeholders, failures and pruned rows retain the normal
+            // ordered writer. No event is emitted by this lane.
+            eligibility.push_str(&format!(
+                " AND statistics_outcome IS NULL AND usage_basis='provider_reported'
+                  AND status_code BETWEEN 200 AND 399 AND error_code=''
+                  AND {NO_UNKNOWN_SETTLEMENT}
+                  AND EXISTS (SELECT 1 FROM usage_reservations u WHERE u.id=t.reservation_id
+                              AND u.account_id=t.account_id AND u.key_id=t.key_id
+                              AND u.status='settled' AND u.actual_micros=t.cost_micros)
+                  AND NOT EXISTS (SELECT 1 FROM observability_prune_boundaries b
+                                  WHERE b.scope='global' AND b.before_day>t.created_at/86400000)"
+            ));
+        } else if require_events {
             let pending = pending_locator_event(self.can_drain_archive_events());
             eligibility.push_str(&format!(
                 " AND NOT EXISTS (SELECT 1 FROM request_record_locators l WHERE l.id=terminal_projection_outbox.request_id AND {pending})"
@@ -734,36 +981,87 @@ impl Database {
         }
         // Always reserve FIFO progress. A single-slot worker alternates across
         // ticks, including when different Database clones service those ticks.
+        let lane = if facts_only {
+            &self.terminal_fifo_turn.facts
+        } else {
+            &self.terminal_fifo_turn.ordered
+        };
         let live_limit = if limit == 1 {
-            i64::from(
-                !self
-                    .terminal_fifo_turn
-                    .fetch_xor(true, std::sync::atomic::Ordering::Relaxed),
-            )
+            let turn = &lane.fifo_turn;
+            i64::from(!turn.fetch_xor(true, std::sync::atomic::Ordering::Relaxed))
         } else {
             limit - (limit / 4).max(1)
         };
         let mut tasks = Vec::new();
-        // First attempts precede retries. A transient event cursor conflict
-        // must not send a recent, still-unwritten success to the backlog.
-        // Our own updated leases exclude prior picks in the same transaction.
-        for (live, filter) in [(true, " AND attempts = 0"), (true, ""), (false, "")] {
+        // Keep first attempts ahead of retries. Once event fences clear, a
+        // receipt from the independent facts lane still needs live publication.
+        let live_retry = if require_events {
+            " AND (statistics_outcome IS NULL OR (statistics_outcome = 'applied' AND account_projected_at IS NOT NULL))"
+        } else {
+            " AND statistics_outcome IS NULL"
+        };
+        let previous = if pg {
+            lane.pages.lock().unwrap().clone()
+        } else {
+            TerminalClaimPages::default()
+        };
+        let mut next = previous.clone();
+        // Leave room for competing claims and for the live picks in this transaction.
+        let window = limit.saturating_mul(2).max(32);
+        // Always probe the newest first attempts. The retry and FIFO passes
+        // can continue through a blocked page, independently of each other.
+        let first_attempt = " AND attempts = 0 AND statistics_outcome IS NULL";
+        for (live, first, filter, wrap) in [
+            (true, true, first_attempt, false),
+            (true, false, live_retry, false),
+            (false, false, "", false),
+            (false, false, "", true),
+        ] {
+            // If a partial batch exhausted an old sweep, lend its unused slots
+            // to one fresh FIFO page. Idle polls yield at the wrap as usual.
+            if wrap && (previous.fifo.is_none() || next.fifo.is_some() || tasks.is_empty()) {
+                continue;
+            }
             let capacity = if live { live_limit } else { limit };
             let remaining = capacity - tasks.len() as i64;
             if remaining <= 0 {
                 continue;
             }
-            let (success, order) = if live {
+            let (success, direction) = if live {
                 (
-                    " AND completed_at >= $5 AND statistics_outcome IS NULL AND status_code BETWEEN 200 AND 399 AND error_code = ''",
-                    "completed_at DESC, request_id DESC",
+                    " AND completed_at >= $5 AND status_code BETWEEN 200 AND 399 AND error_code = ''",
+                    "DESC",
                 )
             } else {
-                ("", "completed_at, request_id")
+                ("", "ASC")
             };
-            let statement = format!(
-                "UPDATE terminal_projection_outbox SET lease_owner = $1, lease_expires_at = $2, attempts = attempts + 1 WHERE request_id IN (SELECT request_id FROM terminal_projection_outbox WHERE {eligibility}{success}{filter} ORDER BY {order} LIMIT $4{suffix}) RETURNING request_id, account_projected_at"
+            let fifo = previous.fifo.as_ref().filter(|_| !live && !wrap);
+            let cursor = if live {
+                previous.live_before.as_ref().filter(|_| !first)
+            } else {
+                fifo.map(|(after, _)| after)
+            };
+            let (scope, lock) = if pg {
+                (
+                    "request_id = ANY(ARRAY(SELECT request_id FROM page)) AND ",
+                    " FOR UPDATE SKIP LOCKED",
+                )
+            } else {
+                ("", "")
+            };
+            let mut statement = format!(
+                "UPDATE terminal_projection_outbox SET lease_owner=$1, lease_expires_at=$2,
+                        attempts=attempts+1
+                 WHERE request_id IN (
+                     SELECT request_id FROM terminal_projection_outbox{alias}
+                     WHERE {scope}{eligibility}{success}{filter}
+                     ORDER BY completed_at {direction}, request_id {direction} LIMIT $4{lock}
+                 ) RETURNING request_id, account_projected_at"
             );
+            if pg {
+                statement =
+                    paged_terminal_claim(&statement, facts_only, live, cursor.is_some(), direction);
+            }
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(lease_owner.to_string())
                 .bind(now.saturating_add(TERMINAL_CLAIM_TTL_MILLIS))
@@ -771,6 +1069,17 @@ impl Database {
                 .bind(remaining);
             if live {
                 query = query.bind(now.saturating_sub(LIVE_STATS_WINDOW_MILLIS));
+            } else if pg {
+                query = query.bind(i64::MIN);
+            }
+            if pg {
+                query = query.bind(window);
+                if let Some((at, id)) = cursor {
+                    query = query.bind(*at).bind(id);
+                    if let Some((_, (end_at, end_id))) = fifo {
+                        query = query.bind(*end_at).bind(end_id);
+                    }
+                }
             }
             let rows = query
                 .fetch_all(&mut *transaction)
@@ -785,15 +1094,52 @@ impl Database {
                     });
                     tracing::error!(sqlstate, "terminal statistics write claim database failure");
                 })?;
-            for row in rows {
+            let mut edge = rows.last();
+            let mut more = rows.len() as i64 == window;
+            for (index, row) in rows.iter().enumerate() {
+                if pg && row.try_get::<Option<String>, _>("picked")?.is_none() {
+                    continue;
+                }
                 tasks.push((
                     row.try_get::<String, _>("request_id")?,
                     row.try_get::<Option<i64>, _>("account_projected_at")?
                         .is_some(),
                 ));
+                if tasks.len() as i64 == capacity {
+                    // Even the first short page may have unexamined siblings.
+                    // A released lease must not win every subsequent poll.
+                    more |= index + 1 < rows.len();
+                    edge = Some(row);
+                    break;
+                }
+            }
+            if pg && !first {
+                let resume = if let Some(row) = edge.filter(|_| more) {
+                    Some((row.try_get("completed_at")?, row.try_get("request_id")?))
+                } else {
+                    None
+                };
+                if live {
+                    next.live_before = resume;
+                } else if let Some(after) = resume {
+                    let through = match fifo {
+                        Some((_, end)) => end.clone(),
+                        None => (rows[0].try_get("end_at")?, rows[0].try_get("end_id")?),
+                    };
+                    next.fifo = (after != through).then_some((after, through));
+                } else {
+                    next.fifo = None;
+                }
             }
         }
         transaction.commit().await?;
+        if pg && next != previous {
+            // Never hold a scheduling lock over I/O or overwrite a concurrent advance.
+            let mut current = lane.pages.lock().unwrap();
+            if *current == previous {
+                *current = next;
+            }
+        }
         // A malformed historical TEXT key keeps its normal lease for inspection
         // and retry. It must neither roll back nor hide valid sibling claims.
         let claimed = tasks.len();
@@ -803,6 +1149,7 @@ impl Database {
                 Some(TerminalStatsClaim {
                     request_id: parse_uuid(id).ok()?,
                     account_projected,
+                    facts_only,
                 })
             })
             .collect();
@@ -830,7 +1177,12 @@ impl Database {
         lease_owner: Uuid,
         claim: TerminalStatsClaim,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
-        self.write_terminal_stats_with_recovery(lease_owner, claim, TerminalWriteMode::Worker)
+        let mode = if claim.facts_only {
+            TerminalWriteMode::HistoricalStats(None)
+        } else {
+            TerminalWriteMode::Worker
+        };
+        self.write_terminal_stats_with_recovery(lease_owner, claim, mode)
             .await
     }
 
@@ -843,10 +1195,17 @@ impl Database {
         let request_id = claim.request_id;
         let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
+        let exact_stats = match mode {
+            TerminalWriteMode::HistoricalStats(identity) => identity,
+            _ => None,
+        };
+        if exact_stats.is_some_and(|identity| identity.request_id != request_id) {
+            return Err(AppError::Conflict("terminal stats recovery identity changed".into()));
+        }
         // A committed account receipt skips a second checkout on retries.
         // The locked stats read below still requires the live receipt and lease.
         if !claim.account_projected && !self
-            .apply_terminal_account_receipt(lease_owner, request_id)
+            .apply_terminal_account_receipt(lease_owner, request_id, exact_stats)
             .await?
         {
             return Ok(false);
@@ -898,12 +1257,22 @@ impl Database {
         }
         timings.enter(StatsWriteStage::FactWrite);
         let pruned = task.try_get::<i64, _>("pruned")? != 0;
+        if pruned && (claim.facts_only || exact_stats.is_some()) {
+            // Retention advanced after claim. Only the event-fenced lane can
+            // publish a pruned acknowledgement.
+            transaction.rollback().await?;
+            self.release_terminal_stats_write_lease(&request_id, &owner).await?;
+            return Ok(false);
+        }
+        if let Some(identity) = exact_stats {
+            self.verify_locked_terminal_stats(&mut transaction, identity, lease_owner).await?;
+        }
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
         let mut daily_replaced = false;
         if notification_only {
-            if matches!(mode, TerminalWriteMode::HistoricalStats) {
+            if matches!(mode, TerminalWriteMode::HistoricalStats(_)) {
                 return Ok(false);
             }
             let (fact_join, lock) = if pruned {
@@ -951,7 +1320,7 @@ impl Database {
             .map(|row| row.try_get::<i64, _>("replaceable"))
             .transpose()?
             == Some(1);
-        if existing_fact.is_some() && !replacing_unknown {
+        if existing_fact.is_some() && (exact_stats.is_some() || !replacing_unknown) {
             return Err(AppError::Conflict(
                 "unacknowledged terminal statistics write already has a fact".into(),
             ));
@@ -993,7 +1362,7 @@ impl Database {
         let _key_id: String = task.try_get("key_id")?;
         // The claimed outbox row and its acknowledgement are the financial
         // publication fence; semantic archive also use this event kind.
-        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats) && !pruned;
+        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats(_)) && !pruned;
         // Build the event from the exact row acknowledged by this owner.
         let draft_row = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL
@@ -1056,6 +1425,8 @@ impl Database {
         if self.can_drain_deferred_terminal_events() {
             let cursor_busy = !super::lifecycle::try_request_event_cursor(&mut transaction).await?;
             if cursor_busy || !terminal_events_are_delivered_in_transaction(&mut transaction, &request_id, self.can_drain_archive_events()).await? {
+                timings.cursor_busy = cursor_busy;
+                timings.events_pending = !cursor_busy;
                 transaction.rollback().await?;
                 // Only a committed fact can cross the rollback boundary. A
                 // started duty still belongs to its original transaction.
@@ -1118,16 +1489,31 @@ impl Database {
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
+        exact_stats: Option<super::TerminalRecoveryIdentity>,
     ) -> Result<bool, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = unix_millis();
         // Lock without rewriting the row or firing history triggers. SQLite
         // already serializes writers at BEGIN IMMEDIATE.
-        let task = sqlx::query(match self.backend {
-            DatabaseBackend::PostgreSql => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR NO KEY UPDATE",
-            DatabaseBackend::Sqlite => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3",
-        })
-            .bind(request_id.to_string()).bind(lease_owner.to_string()).bind(now).fetch_optional(&mut *transaction).await?;
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => " FOR NO KEY UPDATE OF t",
+            DatabaseBackend::Sqlite => "",
+        };
+        let task = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT t.reservation_id, t.account_id, t.key_id, t.cost_micros,
+                    t.account_projected_at, t.statistics_outcome,
+                    (SELECT COUNT(*) FROM metered_usage_projection_outbox m
+                     WHERE m.reservation_id=t.reservation_id AND m.account_id=t.account_id
+                       AND m.key_id=t.key_id AND m.actual_micros=t.cost_micros
+                       AND m.projected_at IS NULL AND m.lease_owner='terminal-v118') AS matched
+             FROM terminal_projection_outbox t WHERE t.request_id=$1 AND t.projected_at IS NULL
+               AND t.lease_owner=$2 AND t.lease_expires_at>$3{lock}"
+        )))
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .bind(now)
+        .fetch_optional(&mut *transaction)
+        .await?;
         let Some(task) = task else {
             return Ok(false);
         };
@@ -1135,6 +1521,10 @@ impl Database {
             .try_get::<Option<i64>, _>("account_projected_at")?
             .is_none()
         {
+            if let Some(identity) = exact_stats {
+                self.verify_locked_terminal_stats(&mut transaction, identity, lease_owner)
+                    .await?;
+            }
             if task
                 .try_get::<Option<String>, _>("statistics_outcome")?
                 .is_some()
@@ -1147,9 +1537,7 @@ impl Database {
             let account_id: String = task.try_get("account_id")?;
             let key_id: String = task.try_get("key_id")?;
             let cost_micros: i64 = task.try_get("cost_micros")?;
-            let matched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM metered_usage_projection_outbox WHERE reservation_id = $1 AND account_id = $2 AND key_id = $3 AND actual_micros = $4 AND projected_at IS NULL AND lease_owner = 'terminal-v118'")
-                .bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).fetch_one(&mut *transaction).await?;
-            if matched != 1 {
+            if task.try_get::<i64, _>("matched")? != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt does not match its settlement".into(),
                 ));
@@ -1161,8 +1549,10 @@ impl Database {
                 now,
             )
             .await?;
-            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118'")
-                .bind(now).bind(&reservation_id).execute(&mut *transaction).await?;
+            // Recheck the settlement at the write fence even if the initial
+            // statement had to wait for the terminal row lock.
+            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118' AND account_id=$3 AND key_id=$4 AND actual_micros=$5")
+                .bind(now).bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).execute(&mut *transaction).await?;
             if acknowledged.rows_affected() != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt ownership changed".into(),

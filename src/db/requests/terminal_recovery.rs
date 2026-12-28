@@ -1,6 +1,6 @@
 use super::super::*;
 use super::terminal_stats_write::{
-    TERMINAL_CLAIM_TTL_MILLIS, TerminalWriteMode, terminal_claim_eligibility,
+    ExactEventStep, TERMINAL_CLAIM_TTL_MILLIS, TerminalWriteMode, terminal_claim_eligibility,
 };
 
 // An earlier unknown placeholder can be replaced while its settlement is
@@ -59,7 +59,10 @@ pub struct TerminalRecoveryBatchReport {
     pub eligible: usize,
     pub applied: usize,
     pub events_pending: usize,
+    /// Active leases skipped without waiting. Rescan this window after release.
+    pub busy: usize,
     pub conflicts: usize,
+    /// Last examined identity, not a completion watermark.
     pub next: Option<(i64, Uuid)>,
 }
 
@@ -88,6 +91,7 @@ impl TerminalRecoveryBatchReport {
                 self.eligible += usize::from(result.applied || result.state == target);
                 self.applied += usize::from(result.applied);
                 self.events_pending += usize::from(result.state == "event_pending");
+                self.busy += usize::from(result.state == "busy");
             }
             Err(AppError::Conflict(_)) => self.conflicts += 1,
             Err(error) => return Err(error),
@@ -102,7 +106,7 @@ impl Database {
         &self,
         identity: TerminalRecoveryIdentity,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        self.inspect_terminal_with_owner(identity)
+        self.inspect_terminal_with_owner(identity, false, None)
             .await
             .map(|(report, _)| report)
     }
@@ -110,14 +114,44 @@ impl Database {
     async fn inspect_terminal_with_owner(
         &self,
         identity: TerminalRecoveryIdentity,
+        stats_only: bool,
+        transaction: Option<&mut Transaction<'_, Any>>,
     ) -> Result<(TerminalRecoveryReport, Option<String>), AppError> {
-        let mut rows = self.terminal_inspection_rows(&[identity]).await?;
+        let mut rows = self
+            .terminal_inspection_rows(&[identity], stats_only, transaction)
+            .await?;
         Self::decode_terminal_inspection(rows.pop().as_ref())
+    }
+
+    // Called only after the original writer locked the leased outbox row.
+    // Account and fact ACKs commit separately: neither can trust the earlier
+    // pool snapshot or a request_id alone.
+    pub(super) async fn verify_locked_terminal_stats(
+        &self,
+        transaction: &mut Transaction<'_, Any>,
+        identity: TerminalRecoveryIdentity,
+        owner: Uuid,
+    ) -> Result<(), AppError> {
+        let (current, claimed_owner) = self
+            .inspect_terminal_with_owner(identity, true, Some(transaction))
+            .await?;
+        if current.state != "busy"
+            || claimed_owner != Some(owner.to_string())
+            || current.statistics_acknowledged
+            || current.fact_exists
+        {
+            return Err(AppError::Conflict(
+                "terminal stats recovery source changed".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn terminal_inspection_rows(
         &self,
         identities: &[TerminalRecoveryIdentity],
+        stats_only: bool,
+        transaction: Option<&mut Transaction<'_, Any>>,
     ) -> Result<Vec<AnyRow>, AppError> {
         if identities.is_empty() {
             return Ok(Vec::new());
@@ -134,6 +168,18 @@ impl Database {
         }
         let values = values.join(",");
         let times = times.join(",");
+        // The batch candidate query supplies these predicates for historical
+        // recovery. The exact operation has no window or candidate lookup.
+        let settled = if stats_only {
+            " WHERE r.completed_at IS NOT NULL AND COALESCE(r.error_code,'')=''"
+        } else {
+            ""
+        };
+        let pending = if transaction.is_some() {
+            " AND t.statistics_outcome IS NULL"
+        } else {
+            ""
+        };
         let statement = format!("WITH wanted(request_id,tenant_id,key_id,account_id,reservation_id,created_at) AS (VALUES {values})
           SELECT t.request_id,t.account_projected_at,t.projected_at,t.statistics_outcome,t.lease_owner,t.lease_expires_at,t.cost_micros,
             CAST(CASE WHEN t.usage_basis='provider_reported' AND t.status_code BETWEEN 200 AND 399
@@ -157,6 +203,7 @@ impl Database {
           JOIN request_records r ON r.id=t.request_id AND r.created_at IN ({times}) AND r.created_at=t.created_at AND r.tenant_id=t.tenant_id AND r.key_id=t.key_id AND r.reservation_id=t.reservation_id
           JOIN usage_reservations u ON u.id=t.reservation_id AND u.account_id=t.account_id AND u.key_id=t.key_id
           JOIN proxy_operational_terminals o ON o.request_id=t.request_id AND o.request_created_at=t.created_at AND o.tenant_id=t.tenant_id AND o.key_id=t.key_id AND o.account_id=t.account_id AND o.reservation_id=t.reservation_id
+          {settled}{pending}
           ");
         let mut query = sqlx::query(sqlx::AssertSqlSafe(statement)).persistent(false);
         for identity in identities {
@@ -167,7 +214,10 @@ impl Database {
                 .bind(identity.account_id.to_string())
                 .bind(identity.reservation_id.to_string());
         }
-        Ok(query.fetch_all(&self.pool).await?)
+        Ok(match transaction {
+            Some(tx) => query.fetch_all(&mut **tx).await?,
+            None => query.fetch_all(&self.pool).await?,
+        })
     }
 
     fn decode_terminal_inspection(
@@ -251,19 +301,137 @@ impl Database {
         ))
     }
 
+    async fn unclaimed_terminal_report(
+        &self,
+        identity: TerminalRecoveryIdentity,
+    ) -> Result<TerminalRecoveryReport, AppError> {
+        let mut current = self.inspect_terminal_recovery(identity).await?;
+        if current.state == "eligible" {
+            current.state = "not_claimed";
+        }
+        Ok(current)
+    }
+
     pub async fn recover_one_terminal_stats_write(
         &self,
         identity: TerminalRecoveryIdentity,
         apply: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        let before = self.inspect_terminal_recovery(identity).await?;
+        self.recover_exact_terminal(identity, apply, false).await
+    }
+
+    /// Historical projection of one reviewed identity, without draining even
+    /// its predecessors. Repeating an event_pending item is read-only.
+    pub async fn recover_one_terminal_stats_only(
+        &self,
+        identity: TerminalRecoveryIdentity,
+        apply: bool,
+    ) -> Result<TerminalRecoveryReport, AppError> {
+        let (before, _) = self
+            .inspect_terminal_with_owner(identity, true, None)
+            .await?;
+        self.finish_terminal_recovery(
+            identity,
+            apply,
+            TerminalWriteMode::HistoricalStats(Some(identity)),
+            before,
+        )
+        .await
+    }
+
+    pub(in crate::db) async fn resume_reviewed_body_completion(
+        &self,
+        request_id: Uuid,
+        tenant_id: Uuid,
+        key_id: Uuid,
+        created_at: i64,
+    ) -> Result<(), AppError> {
+        if !self.terminal_stats_write_enabled {
+            return Ok(());
+        }
+        let row = sqlx::query(
+            "SELECT account_id,reservation_id FROM terminal_projection_outbox
+             WHERE request_id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at=$4
+               AND projected_at IS NULL AND account_projected_at IS NOT NULL
+               AND statistics_outcome='applied'",
+        )
+        .bind(request_id.to_string())
+        .bind(tenant_id.to_string())
+        .bind(key_id.to_string())
+        .bind(created_at)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let identity = TerminalRecoveryIdentity {
+            request_id,
+            tenant_id,
+            key_id,
+            created_at,
+            account_id: parse_uuid(row.try_get("account_id")?)?,
+            reservation_id: parse_uuid(row.try_get("reservation_id")?)?,
+        };
+        // The archive-only schema check does not install the event drain gates.
+        self.verify_startup_capabilities(crate::db::capability::CapabilityRole::Maintenance)
+            .await?;
+        let publisher = self
+            .clone()
+            .with_deferred_request_events(self.deferred_request_events)?;
+        if !publisher.can_drain_archive_events() {
+            return Err(AppError::storage("reviewed_body_event_schema_unverified"));
+        }
+        publisher
+            .recover_exact_terminal(identity, true, true)
+            .await?;
+        Ok(())
+    }
+
+    async fn recover_exact_terminal(
+        &self,
+        identity: TerminalRecoveryIdentity,
+        apply: bool,
+        events_only: bool,
+    ) -> Result<TerminalRecoveryReport, AppError> {
+        let mut before = self.inspect_terminal_recovery(identity).await?;
+        // Each commit may expose another ordered predecessor of projected.
+        // On lock contention leave the writer lease and attempt count alone.
+        while apply && matches!(before.state, "eligible" | "event_pending") {
+            if events_only && before.state != "event_pending" {
+                return Ok(before);
+            }
+            match self.publish_exact_request_event(identity).await? {
+                ExactEventStep::Clear => break,
+                ExactEventStep::Published => {
+                    before = self.inspect_terminal_recovery(identity).await?
+                }
+                ExactEventStep::Blocked => return self.unclaimed_terminal_report(identity).await,
+            }
+        }
+        self.finish_terminal_recovery(identity, apply, TerminalWriteMode::Exact(identity), before)
+            .await
+    }
+
+    async fn finish_terminal_recovery(
+        &self,
+        identity: TerminalRecoveryIdentity,
+        apply: bool,
+        mode: TerminalWriteMode,
+        before: TerminalRecoveryReport,
+    ) -> Result<TerminalRecoveryReport, AppError> {
         match self
-            .recover_terminal_task(identity, apply, TerminalWriteMode::Exact(identity), before)
+            .recover_terminal_task(identity, apply, mode, before)
             .await?
         {
             RecoveryAttempt::Observed(report) => Ok(report),
             RecoveryAttempt::Verify { applied } => {
-                let mut after = self.inspect_terminal_recovery(identity).await?;
+                let (mut after, _) = self
+                    .inspect_terminal_with_owner(
+                        identity,
+                        matches!(mode, TerminalWriteMode::HistoricalStats(Some(_))),
+                        None,
+                    )
+                    .await?;
                 after.applied = applied;
                 Ok(after)
             }
@@ -274,7 +442,9 @@ impl Database {
         &self,
         identities: &[TerminalRecoveryIdentity],
     ) -> Result<std::collections::HashMap<Uuid, AnyRow>, AppError> {
-        let rows = self.terminal_inspection_rows(identities).await?;
+        let rows = self
+            .terminal_inspection_rows(identities, false, None)
+            .await?;
         rows.into_iter()
             .map(|row| Ok((parse_uuid(row.try_get("request_id")?)?, row)))
             .collect()
@@ -303,16 +473,35 @@ impl Database {
         };
         let lower = batch.after.map_or(batch.from_created_at, |(time, _)| time);
         let upper = batch.to_created_at;
+        // Keep the ordered request partition as the driver even for broad
+        // windows. The outbox PK makes LIMIT 1 exact, not a candidate cap.
+        // Its reservation_id is NOT NULL: null-safe equality is equivalent
+        // here and keeps the reservation check residual to the request probe.
+        let reservation_match = match self.backend {
+            DatabaseBackend::PostgreSql => "t.reservation_id IS NOT DISTINCT FROM r.reservation_id",
+            DatabaseBackend::Sqlite => "t.reservation_id=r.reservation_id",
+        };
+        let matched = format!(
+            "t.request_id=r.id AND t.created_at=r.created_at AND t.tenant_id=r.tenant_id
+             AND t.key_id=r.key_id AND {reservation_match}
+             AND t.projected_at IS NULL AND {stage}"
+        );
+        let join = match self.backend {
+            DatabaseBackend::PostgreSql => format!(
+                "CROSS JOIN LATERAL (
+                    SELECT request_id,tenant_id,key_id,account_id,reservation_id,created_at
+                    FROM terminal_projection_outbox t WHERE {matched} LIMIT 1
+                 ) t"
+            ),
+            DatabaseBackend::Sqlite => format!("JOIN terminal_projection_outbox t ON {matched}"),
+        };
         let statement = format!(
             "SELECT t.request_id,t.tenant_id,t.key_id,t.account_id,t.reservation_id,t.created_at
-             FROM request_records r JOIN terminal_projection_outbox t
-               ON t.request_id=r.id AND t.created_at=r.created_at AND t.tenant_id=r.tenant_id
-              AND t.key_id=r.key_id AND t.reservation_id=r.reservation_id
+             FROM request_records r {join}
              WHERE r.created_at >= {lower} AND r.created_at < {upper}
                AND (r.created_at,r.id) > ({lower},$1)
                AND r.completed_at IS NOT NULL AND r.status_code BETWEEN 200 AND 399
-               AND COALESCE(r.error_code,'')='' AND r.usage_basis='provider_reported'
-               AND t.projected_at IS NULL AND {stage}
+               AND (r.error_code IS NULL OR r.error_code='') AND r.usage_basis='provider_reported'
              ORDER BY r.created_at,r.id LIMIT $2"
         );
         let rows = sqlx::query(sqlx::AssertSqlSafe(statement))
@@ -329,7 +518,7 @@ impl Database {
         let mode = if batch.events_only {
             TerminalWriteMode::Worker
         } else {
-            TerminalWriteMode::HistoricalStats
+            TerminalWriteMode::HistoricalStats(None)
         };
         for window in rows.chunks(INSPECTION_WINDOW) {
             let identities = window
@@ -345,6 +534,20 @@ impl Database {
                     })
                 })
                 .collect::<Result<Vec<_>, AppError>>()?;
+            if batch.events_only && batch.apply {
+                // A pending finished envelope gates the ordinary worker claim.
+                // Reinspect each identity and drain its ordered predecessors
+                // under the exact publisher's locks. Never fall back to stats.
+                for identity in identities {
+                    report.next = Some((identity.created_at, identity.request_id));
+                    report.examined += 1;
+                    report.record(
+                        self.recover_exact_terminal(identity, true, true).await,
+                        true,
+                    )?;
+                }
+                continue;
+            }
             let before = self.inspect_terminal_window(&identities).await?;
             let mut verify = Vec::new();
             let mut outcomes = Vec::new();
@@ -395,7 +598,7 @@ impl Database {
     ) -> Result<RecoveryAttempt, AppError> {
         let eligible = match mode {
             TerminalWriteMode::Exact(_) => matches!(before.state, "eligible" | "event_pending"),
-            TerminalWriteMode::HistoricalStats => before.state == "eligible",
+            TerminalWriteMode::HistoricalStats(_) => before.state == "eligible",
             TerminalWriteMode::Worker => before.state == "event_pending",
         };
         if !apply || !eligible {
@@ -413,7 +616,7 @@ impl Database {
             7,
             9,
             self.can_drain_deferred_terminal_events()
-                && !matches!(mode, TerminalWriteMode::HistoricalStats),
+                && !matches!(mode, TerminalWriteMode::HistoricalStats(_)),
         );
         let stage = if before.statistics_acknowledged {
             "statistics_outcome='applied'"
@@ -446,15 +649,20 @@ impl Database {
             claimed
         };
         if !claimed {
-            let mut current = self.inspect_terminal_recovery(identity).await?;
-            if current.state == "eligible" {
-                current.state = "not_claimed";
-            }
-            return Ok(RecoveryAttempt::Observed(current));
+            return self
+                .unclaimed_terminal_report(identity)
+                .await
+                .map(RecoveryAttempt::Observed);
         }
         // Recheck current authoritative source after claiming, before the
         // original writer performs any account update.
-        let (current, claimed_owner) = self.inspect_terminal_with_owner(identity).await?;
+        let (current, claimed_owner) = self
+            .inspect_terminal_with_owner(
+                identity,
+                matches!(mode, TerminalWriteMode::HistoricalStats(Some(_))),
+                None,
+            )
+            .await?;
         // A changed/pruned source is read-only. The original writer still
         // independently validates ownership and expiry in its transaction.
         if current.state != "busy" || claimed_owner != Some(owner.to_string()) {

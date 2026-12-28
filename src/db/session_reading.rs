@@ -112,6 +112,39 @@ impl Database {
         })
     }
 
+    // Session identity can be visible before the body worker publishes its
+    // leaf. Recheck both in one snapshot only on the missing-leaf path.
+    pub(crate) async fn session_dialogue_leaf(
+        &self,
+        scope: &SessionContextScope,
+    ) -> Result<Option<String>, AppError> {
+        if let Some(leaf) = scope.leaf.as_ref().filter(|leaf| !leaf.is_empty()) {
+            return Ok(Some(leaf.clone()));
+        }
+        let row = sqlx::query(
+            "SELECT NULLIF(o.leaf_node_hash,'') AS leaf, p.request_id AS pending
+             FROM conversation_observations o
+             JOIN conversation_clusters c ON c.id=o.cluster_id AND c.tenant_id=$1
+             LEFT JOIN conversation_projection_outbox p ON p.request_id=o.request_id
+               AND p.key_id=o.key_id AND p.tenant_id=c.tenant_id AND p.projected_at IS NULL
+             WHERE o.request_id=$2 AND o.key_id=$3 AND o.cluster_id=$4",
+        )
+        .bind(scope.tenant_id.to_string())
+        .bind(scope.request_id.to_string())
+        .bind(scope.key_id.to_string())
+        .bind(scope.session_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        let leaf: Option<String> = row.try_get("leaf")?;
+        if leaf.is_none() && row.try_get::<Option<String>, _>("pending")?.is_some() {
+            return Err(AppError::Conflict(
+                "session dialogue is still being prepared".into(),
+            ));
+        }
+        Ok(leaf)
+    }
+
     /// `head` must be either the authorized leaf or an ancestor issued by the
     /// API's authenticated cursor. It is never accepted directly from a query.
     pub(crate) async fn session_context_page(

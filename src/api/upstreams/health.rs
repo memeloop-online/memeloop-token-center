@@ -172,6 +172,7 @@ fn classify_probe_error(error: &AppError) -> ProbeDisposition {
         | AppError::NotFound
         | AppError::Conflict(_)
         | AppError::ProxyGroupConflict(_)
+        | AppError::CandidateIncompatible { .. }
         | AppError::CompactionProducerUnavailable
         | AppError::PluginInputTooLarge
         | AppError::DatabaseUnavailable(_)

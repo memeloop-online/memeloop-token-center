@@ -12,6 +12,7 @@ declare global {
   interface Window {
     overviewSessionEpoch?: string;
     overviewDrilldownFixture: {
+      requestOriginScroll?: number;
       calls: string[];
       requestQueryBodies: unknown[];
       route: string;
@@ -299,9 +300,18 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
 
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1`);
     const requestOrigin = page.locator('.request-table').getByRole('button', { name: 'Named Codex conversation', exact: true });
+    // The lazy chart above the recent requests can replace a shorter placeholder.
+    const trendCanvas = page.locator('.overview-trend-primary canvas').first();
+    await trendCanvas.waitFor();
     await requestOrigin.scrollIntoViewIfNeeded();
-    const requestScroll = await page.evaluate(() => window.scrollY);
+    // Playwright may scroll again during click actionability checks. Capture the
+    // actual departure position before the application handles that click.
+    await requestOrigin.evaluate(button => button.addEventListener('click', () => {
+      window.overviewDrilldownFixture.requestOriginScroll = window.scrollY;
+    }, { capture: true, once: true }));
     await requestOrigin.click();
+    const requestScroll = await page.evaluate(() => window.overviewDrilldownFixture.requestOriginScroll);
+    assert.ok(requestScroll !== undefined && requestScroll > 0, 'the origin must exercise a nonzero scroll offset');
     await readyDetail();
     const requestFocusCalls = await page.evaluate(() => window.overviewDrilldownFixture.calls);
     assert.equal(requestFocusCalls.includes('POST /internal/v1/sessions/summaries'), true, 'request rows carry their credential into exact summary focus');
@@ -310,9 +320,11 @@ test('Usage virtual credential buckets open scoped requests while real sessions 
     await page.screenshot({ path: join(evidence, 'request-session-detail-desktop.png'), fullPage: true });
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await page.getByRole('button', { name: 'Back to originating request', exact: true }).click();
+    await trendCanvas.waitFor();
     await page.waitForFunction(() => window.overviewDrilldownFixture.route === 'overview'
       && document.activeElement?.textContent === 'Named Codex conversation');
-    assert.ok(Math.abs((await page.evaluate(() => window.scrollY)) - requestScroll) <= 1);
+    const restoredScroll = await page.evaluate(() => window.scrollY);
+    assert.ok(Math.abs(restoredScroll - requestScroll) <= 1, JSON.stringify({ requestScroll, restoredScroll }));
     await page.screenshot({ path: join(evidence, 'request-session-return-desktop.png'), fullPage: true });
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/operator-overview-drilldown.html?request-session=1&filter-state=1`);
     await page.getByRole('button', { name: 'Open details for drilled-model', exact: true }).click();

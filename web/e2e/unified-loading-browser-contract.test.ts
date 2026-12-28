@@ -6,7 +6,9 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium, type Page } from 'playwright';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['resource-loading']);
 
 const artifacts = fileURLToPath(new URL('../e2e-artifacts/ui-system/loading/', import.meta.url));
 const repository = fileURLToPath(new URL('../..', import.meta.url));
@@ -145,10 +147,7 @@ test('shared loading retains coordinates, one announcement and scoped data acros
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for unified loading acceptance');
     context.skip('Chromium is required'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   const caseFailures: string[] = [];
   try {
@@ -198,7 +197,7 @@ test('shared loading retains coordinates, one announcement and scoped data acros
       const draft = page.locator('[data-workspace-draft]');
       const announcement = page.locator('[data-page-loading-announcement]');
       try {
-        await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/resource-loading.html?mode=unified&ignore-abort=1`);
+        await page.goto(`${origin}/e2e/fixtures/resource-loading.html?mode=unified&ignore-abort=1`);
         await announcement.getByText(loadingLabel, { exact: true }).waitFor();
         await page.evaluate(async () => { await document.fonts.ready; });
         assert.equal(await announcement.count(), 1, 'nested loading regions reuse the page announcement');
@@ -353,7 +352,6 @@ test('shared loading retains coordinates, one announcement and scoped data acros
     assert.deepEqual(caseFailures, [], 'each locale and viewport must complete its loading contracts');
   } finally {
     await browser.close();
-    await server.close();
   }
 });
 
@@ -363,10 +361,7 @@ test('inline loading stays in one existing row without a local live announcement
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for inline loading acceptance');
     context.skip('Chromium is required'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     for (const locale of locales) for (const viewport of viewports) {
@@ -377,7 +372,7 @@ test('inline loading stays in one existing row without a local live announcement
       page.on('pageerror', (error) => errors.push(error.message));
       try {
         await initializePage(page, locale);
-        await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/resource-loading.html?mode=inline`);
+        await page.goto(`${origin}/e2e/fixtures/resource-loading.html?mode=inline`);
         await page.locator('.mtc-loading-inline').waitFor();
         await page.evaluate(async () => { await document.fonts.ready; });
         assert.equal(await page.getByRole('status').count(), 0);
@@ -400,7 +395,6 @@ test('inline loading stays in one existing row without a local live announcement
     }
   } finally {
     await browser.close();
-    await server.close();
   }
 });
 
@@ -410,9 +404,7 @@ test('concurrent page reads share one announcement without gating a completed re
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for concurrent loading acceptance');
     context.skip('Chromium is required'); return;
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   const viewport = viewports[1];
   const page = await browser.newPage({ viewport, deviceScaleFactor: 1, reducedMotion: 'reduce', colorScheme: 'light' });
@@ -431,7 +423,7 @@ test('concurrent page reads share one announcement without gating a completed re
   const geometryFailures: string[] = [];
   const screenshot = (state: string, assertions: string[] = []) => capture(page, 'concurrent-page', state, 'en', viewport, screenshots, assertions, geometryFailures);
   try {
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/resource-loading.html?mode=unified&secondary-page=1`);
+    await page.goto(`${origin}/e2e/fixtures/resource-loading.html?mode=unified&secondary-page=1`);
     const announcement = page.locator('[data-page-loading-announcement]');
     await announcement.getByText('Loading…', { exact: true }).waitFor();
     await page.evaluate(async () => { await document.fonts.ready; });
@@ -466,6 +458,5 @@ test('concurrent page reads share one announcement without gating a completed re
   } finally {
     Object.values(gates).forEach((gate) => gate.release());
     await browser.close();
-    await server.close();
   }
 });

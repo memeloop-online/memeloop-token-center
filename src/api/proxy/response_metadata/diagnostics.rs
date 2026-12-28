@@ -192,9 +192,10 @@ mod tests {
                 extract_buffered_usage_checked(
                     &serde_json::to_vec(&value).unwrap(),
                     "http-json",
-                    Protocol::OpenAiChat
+                    Protocol::OpenAiChat,
+                    false
                 ),
-                ExtractedUsage::Invalid
+                Ok(ExtractedUsage::Invalid)
             ));
         }
     }

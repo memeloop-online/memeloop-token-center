@@ -288,7 +288,7 @@ async fn oversized_chat_event_errors_downstream_and_cannot_recover_into_done() {
     fixture
         .state
         .db
-        .record_upstream_account_failure(
+        .seed_upstream_account_health(
             fixture.upstream_account_id,
             credential_generation,
             UpstreamFailureKind::Connection,

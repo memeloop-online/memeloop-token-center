@@ -131,11 +131,12 @@ export function routeRequest(draft: RouteDraft, customModelConfirmed: boolean) {
     custom_model_confirmed_accounts: Object.keys(upstream_models_by_account).filter(id => confirmed.has(id)) };
 }
 
-export function RouteFields({ token, tenant, draft, existingSelection, upstreams, providers, providerGroups, routeGroups, credentials, onChange, onCatalogValidity }: {
+export function RouteFields({ token, tenant, draft, existingSelection, upstreams, providers, providerGroups, routeGroups, credentials, priorityPeers, onChange, onCatalogValidity }: {
   token: string;
   tenant: string;
   draft: RouteDraft;
   existingSelection: boolean;
+  priorityPeers?: { id: string; priority: number; description: string }[];
   upstreams: UpstreamAccount[];
   providers: ProviderType[];
   providerGroups: GroupView[];
@@ -211,6 +212,15 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
     ...draft.route_group_names.map((name) => ({ value: `new:${name}`, label: name, created: true })),
   ];
   const priorityValid = Number.isInteger(draft.priority) && Math.abs(draft.priority) <= 1000000;
+  const priorityGroups = new Map<number, { id: string; description: string }[]>();
+  if (priorityValid && priorityPeers?.length) {
+    priorityGroups.set(draft.priority, [{ id: '', description: t('routes.currentDraft') }]);
+    for (const peer of priorityPeers) {
+      const group = priorityGroups.get(peer.priority);
+      if (group) group.push(peer);
+      else priorityGroups.set(peer.priority, [peer]);
+    }
+  }
   const contextWindowValid = validContextWindow(draft.context_window);
   return <div className="route-form-sections form-journey">
     <FormSection title={t('routes.identitySection')} description={t('routes.identityHint')}>
@@ -284,7 +294,16 @@ export function RouteFields({ token, tenant, draft, existingSelection, upstreams
       })}
     </div>}
     <FormSection title={journey.priority}>
+    <p className="muted">{t('routes.priorityScope')}</p>
     <label>{t('routes.priority')}<Input type="number" required step={1} aria-invalid={!priorityValid} aria-describedby={priorityHintId} min={-1000000} max={1000000} value={Number.isNaN(draft.priority) ? '' : String(draft.priority)} onChange={(event) => onChange({ ...draft, priority: event.target.valueAsNumber })} /></label><small id={priorityHintId} className={priorityValid ? 'field-hint' : 'field-error'}>{t('routes.priorityHint')}</small>
+    {priorityGroups.size > 0 && <section aria-label={t('routes.priorityPreview')}>
+      <h4>{t('routes.priorityPreview')}</h4>
+      <ul>{[...priorityGroups].sort(([a], [b]) => a - b)
+        .map(([priority, rows]) => <li key={priority}>
+          <strong>{priority}</strong>{rows.length > 1 && <> · <span>{t('routes.priorityTie')}</span></>}
+          {rows.map(row => <div key={row.id}>{row.id ? row.description : <strong aria-current="true">{row.description}</strong>}</div>)}
+        </li>)}</ul>
+    </section>}
     </FormSection>
     </FormSection><FormSection title={journey.routeAccess} description={t('routes.accessHint')}>
     <MultiCombobox label={t('routes.routeGroups')} options={routeGroupOptions} value={routeGroupValue} onChange={(selected) => onChange({ ...draft, route_group_ids: selected.filter((item) => !item.created).map((item) => item.value), route_group_names: selected.filter((item) => item.created).map((item) => item.label) })} placeholder={t('routes.searchOrCreateRouteGroups')} emptyText={t('groups.noMatches')} removeLabel={(name) => t('groups.removeMember', { name })} allowCreate createLabel={(name) => t('routes.createRouteGroupNamed', { name })} hint={t('routes.routeGroupsHint')} />

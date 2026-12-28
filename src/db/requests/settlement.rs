@@ -739,6 +739,7 @@ pub(crate) async fn reserve_usage_with_id_in_transaction(
         id,
         serde_json::to_string(price)
             .map_err(|_| AppError::internal("settlement_reserve_usage_with_id_in_transaction_1"))?,
+        None,
     )
     .await
 }
@@ -753,6 +754,7 @@ pub(super) async fn reserve_usage_with_snapshot_in_transaction(
     now: i64,
     id: Uuid,
     price_snapshot_json: String,
+    duty: Option<super::started_duty::ProxyDuty<'_>>,
 ) -> Result<UsageReservation, AppError> {
     let (reserved_micros, reserved_tokens) = usage_contract_amounts(
         key.policy.enforcement_mode,
@@ -775,6 +777,7 @@ pub(super) async fn reserve_usage_with_snapshot_in_transaction(
             input_micros_per_million: price.input_micros_per_million,
             output_micros_per_million: price.output_micros_per_million,
             price_tiers: price.tiers.clone(),
+            duty,
         },
         now,
         id,
@@ -822,6 +825,7 @@ pub(crate) async fn reserve_metered_usage_with_id_in_transaction(
             input_micros_per_million: 0,
             output_micros_per_million: 0,
             price_tiers: Vec::new(),
+            duty: None,
         },
         now,
         id,
@@ -836,6 +840,7 @@ pub(crate) async fn reserve_metered_usage_with_id_in_transaction(
 }
 
 struct ReservationContract<'a> {
+    duty: Option<super::started_duty::ProxyDuty<'a>>,
     price_id: Uuid,
     reserved_micros: i64,
     reserved_tokens: i64,
@@ -857,6 +862,7 @@ async fn reserve_usage_contract_with_id_in_transaction(
     id: Uuid,
 ) -> Result<UsageReservation, AppError> {
     let ReservationContract {
+        duty,
         price_id,
         reserved_micros,
         reserved_tokens,
@@ -871,9 +877,21 @@ async fn reserve_usage_contract_with_id_in_transaction(
     } = contract;
     let window_start = now / 60_000 * 60_000;
     if !key.policy.enforcement_mode.enforces_prepaid_limits() {
-        sqlx::query(
-            "INSERT INTO usage_reservations (id, account_id, key_id, price_id, reserved_micros, reserved_tokens, reserved_units, billing_unit, micros_per_unit, rate_window_start, status, created_at, price_snapshot_json, enforcement_mode, tpm_window_applied) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'reserved', $11, $12, $13, 0)",
+        const RESERVE: &str = "INSERT INTO usage_reservations (id, account_id, key_id, price_id, reserved_micros, reserved_tokens, reserved_units, billing_unit, micros_per_unit, rate_window_start, status, created_at, price_snapshot_json, enforcement_mode, tpm_window_applied) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'reserved', $11, $12, $13, 0)";
+        static WITH_DUTY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+            "WITH started AS (
+                INSERT INTO request_started_event_duties(request_id,created_at,tenant_id,key_id,reservation_id,protocol,model,request_object,legacy_marker,event_envelope_json)
+                VALUES($14,$11,$15,$3,$1,$16,$17,$18,$19,$20)
+                ON CONFLICT(request_id) DO NOTHING RETURNING 1
+             ) {RESERVE} RETURNING (SELECT COUNT(*) FROM started) AS duties"
         )
+        });
+        let query = sqlx::query(sqlx::AssertSqlSafe(if duty.is_some() {
+            WITH_DUTY.as_str()
+        } else {
+            RESERVE
+        }))
         .bind(id.to_string())
         .bind(key.account_id.to_string())
         .bind(key.key_id.to_string())
@@ -886,9 +904,27 @@ async fn reserve_usage_contract_with_id_in_transaction(
         .bind(window_start)
         .bind(now)
         .bind(&price_snapshot_json)
-        .bind(key.policy.enforcement_mode.as_str())
-        .execute(&mut **tx)
-        .await?;
+        .bind(key.policy.enforcement_mode.as_str());
+        if let Some(duty) = duty {
+            let request = duty.request;
+            let row = query
+                .bind(request.request_id.to_string())
+                .bind(request.tenant_id.to_string())
+                .bind(&request.protocol)
+                .bind(&request.model)
+                .bind(&request.request_object)
+                .bind(duty.legacy)
+                .bind(&duty.envelope)
+                .fetch_one(&mut **tx)
+                .await?;
+            if row.try_get::<i64, _>("duties")? == 0 {
+                // Reuse the existing identity check and legacy marker handoff.
+                super::started_duty::insert_envelope(tx, request, now, duty.legacy, duty.envelope)
+                    .await?;
+            }
+        } else {
+            query.execute(&mut **tx).await?;
+        }
         return Ok(UsageReservation {
             id,
             account_id: key.account_id,
@@ -1286,17 +1322,25 @@ pub(crate) async fn resize_usage_reservation_in_transaction(
     } else {
         None
     };
-    let current = sqlx::query(
+    // Keep the reservation locked through snapshot replacement without
+    // creating a throwaway PostgreSQL tuple. SQLite needs the writer lock.
+    let lock_sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+        "SELECT reserved_micros, reserved_tokens, rate_window_start, enforcement_mode, tpm_window_applied
+         FROM usage_reservations
+         WHERE id = $1 AND account_id = $2 AND key_id = $3 AND status = 'reserved'
+         FOR NO KEY UPDATE"
+    } else {
         "UPDATE usage_reservations SET reserved_tokens = reserved_tokens
          WHERE id = $1 AND account_id = $2 AND key_id = $3 AND status = 'reserved'
-         RETURNING reserved_micros, reserved_tokens, rate_window_start, enforcement_mode, tpm_window_applied",
-    )
-    .bind(reservation.id.to_string())
-    .bind(reservation.account_id.to_string())
-    .bind(reservation.key_id.to_string())
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(|| AppError::Conflict("proxy reservation is no longer active".into()))?;
+         RETURNING reserved_micros, reserved_tokens, rate_window_start, enforcement_mode, tpm_window_applied"
+    };
+    let current = sqlx::query(lock_sql)
+        .bind(reservation.id.to_string())
+        .bind(reservation.account_id.to_string())
+        .bind(reservation.key_id.to_string())
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| AppError::Conflict("proxy reservation is no longer active".into()))?;
     let old_micros: i64 = current.try_get("reserved_micros")?;
     let old_tokens: i64 = current.try_get("reserved_tokens")?;
     let rate_window_start: i64 = current.try_get("rate_window_start")?;

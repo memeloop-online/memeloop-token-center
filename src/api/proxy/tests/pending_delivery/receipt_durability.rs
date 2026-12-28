@@ -169,7 +169,7 @@ async fn another_pod_recovers_finance_and_conversation_seed_without_the_original
     let second_directory = fixture._directory.path().join("second-pod").join(namespace);
     assert!(!second_directory.exists());
     fixture.state.pending_terminals =
-        crate::proxy_lifecycle::pending_terminal::Journal::with_archive(
+        crate::proxy_lifecycle::pending_terminal::Journal::replacement_for_test(
             second_directory,
             fixture.state.db.independent_persistence_pool(),
             fixture.state.archive.clone(),

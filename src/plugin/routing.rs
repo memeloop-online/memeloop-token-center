@@ -138,24 +138,6 @@ impl GroupRoutingTransientSignal {
             Self::default()
         }
     }
-
-    pub(crate) fn has_samples(self) -> bool {
-        self.sample_count > 0 && self.last_observed_at > 0 && self.revision > 0
-    }
-
-    pub(crate) fn should_open(self, minimum_samples: u32, open_threshold_micros: u32) -> bool {
-        self.sample_count >= u64::from(minimum_samples) && self.ewma_micros >= open_threshold_micros
-    }
-
-    #[cfg(test)]
-    pub(crate) fn should_recover(
-        self,
-        recover_threshold_micros: u32,
-        minimum_probe_successes: u32,
-    ) -> bool {
-        self.ewma_micros <= recover_threshold_micros
-            && self.recovery_successes >= u64::from(minimum_probe_successes)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -278,31 +260,10 @@ struct GroupRoutingPlanV2 {
     candidates: Vec<GroupRoutingDirectiveV2>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct GroupRoutingObserveInputV2 {
-    tenant_id: String,
-    seed: u64,
-    remaining_deadline_ms: u64,
-    config: Value,
-    candidate: GroupRoutingCandidateV2,
-    outcome: GroupRoutingOutcome,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GroupRoutingExecutionDirective {
     pub(crate) directive: GroupRoutingDirective,
     pub(crate) transient_policy: Option<GroupRoutingTransientPolicy>,
-}
-
-impl GroupRoutingExecutionDirective {
-    /// V1 has no transient policy and retains its established directive
-    /// behavior. V2 shadow policy is observational only: none of its health
-    /// controls may change host admission, waiting, or cooldown state.
-    pub(crate) fn health_directives_enabled(&self) -> bool {
-        self.transient_policy
-            .is_none_or(GroupRoutingTransientPolicy::is_active)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -311,10 +272,6 @@ pub(crate) struct GroupRoutingExecutionPlan {
 }
 
 impl GroupRoutingTransientPolicy {
-    pub(crate) fn is_active(self) -> bool {
-        self.mode == GroupRoutingTransientPolicyMode::Active
-    }
-
     pub(crate) fn is_valid(self) -> bool {
         (1..=10_000).contains(&self.min_samples)
             && self.open_micros <= 1_000_000
@@ -869,14 +826,14 @@ impl PluginRuntime {
         })
     }
 
-    pub(crate) fn execute_group_routing_observe_with_health(
+    pub fn execute_group_routing_observe(
         &self,
         plugin_id: &str,
         input: &GroupRoutingObserveInput,
-        transient_signal: Option<GroupRoutingTransientSignal>,
-    ) -> Result<GroupRoutingExecutionDirective, AppError> {
-        validate_candidate(&input.candidate, &input.tenant_id)?;
-        let version = self.group_routing_version(plugin_id).ok_or_else(invalid)?;
+    ) -> Result<GroupRoutingDirective, AppError> {
+        if self.group_routing_version(plugin_id) != Some(GROUP_ROUTING_VERSION) {
+            return Err(invalid());
+        }
         validate_input(&GroupRoutingInput {
             tenant_id: input.tenant_id.clone(),
             seed: input.seed,
@@ -891,57 +848,6 @@ impl PluginRuntime {
         // scheduling wait budget. It still gets bounded execution, but
         // validate_directive requires recovery_wait_ms == 0 in that case:
         // observation never extends the original request's wait deadline.
-        if version == GROUP_ROUTING_V2_VERSION {
-            transient_health_window_ms(&input.config)?;
-            let signal = transient_signal.ok_or_else(invalid)?;
-            let v2 = GroupRoutingObserveInputV2 {
-                tenant_id: input.tenant_id.clone(),
-                seed: input.seed,
-                remaining_deadline_ms: input.remaining_deadline_ms,
-                config: input.config.clone(),
-                candidate: GroupRoutingCandidateV2 {
-                    tenant_id: input.candidate.tenant_id.clone(),
-                    route_id: input.candidate.route_id.clone(),
-                    account_id: input.candidate.account_id.clone(),
-                    generation: input.candidate.generation,
-                    health: input.candidate.health,
-                    transient_signal: signal,
-                },
-                outcome: input.outcome,
-            };
-            let output =
-                self.call_group_routing(plugin_id, &v2, EXECUTION_LIMIT.as_millis() as u64, true)?;
-            let mut directive: GroupRoutingDirectiveV2 =
-                serde_json::from_str(&output).map_err(|_| invalid())?;
-            if !directive.transient_policy.is_valid() {
-                return Err(invalid());
-            }
-            if input
-                .config
-                .get("transient_health_mode")
-                .and_then(Value::as_str)
-                != Some("active")
-            {
-                directive.transient_policy.mode = GroupRoutingTransientPolicyMode::Shadow;
-            }
-            let directive_v1 = v1_directive(&directive);
-            let mut candidate = input.candidate.clone();
-            match input.outcome {
-                GroupRoutingOutcome::HardQuota => candidate.health = GroupRoutingHealth::HardQuota,
-                GroupRoutingOutcome::Authentication => {
-                    candidate.health = GroupRoutingHealth::Authentication
-                }
-                _ => {}
-            }
-            validate_directive(&directive_v1, &candidate, input.remaining_deadline_ms)?;
-            return Ok(GroupRoutingExecutionDirective {
-                directive: directive_v1,
-                transient_policy: Some(directive.transient_policy),
-            });
-        }
-        if transient_signal.is_some() {
-            return Err(invalid());
-        }
         let output =
             self.call_group_routing(plugin_id, input, EXECUTION_LIMIT.as_millis() as u64, true)?;
         let directive: GroupRoutingDirective =
@@ -957,23 +863,7 @@ impl PluginRuntime {
             _ => {}
         }
         validate_directive(&directive, &candidate, input.remaining_deadline_ms)?;
-        Ok(GroupRoutingExecutionDirective {
-            directive,
-            transient_policy: None,
-        })
-    }
-
-    pub fn execute_group_routing_observe(
-        &self,
-        plugin_id: &str,
-        input: &GroupRoutingObserveInput,
-    ) -> Result<GroupRoutingDirective, AppError> {
-        if self.group_routing_version(plugin_id) != Some(GROUP_ROUTING_VERSION) {
-            return Err(invalid());
-        }
-        Ok(self
-            .execute_group_routing_observe_with_health(plugin_id, input, None)?
-            .directive)
+        Ok(directive)
     }
 
     fn call_group_routing(
@@ -1165,7 +1055,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(active.candidates[0].transient_policy.unwrap().is_active());
+        assert_eq!(
+            active.candidates[0].transient_policy.unwrap().mode,
+            GroupRoutingTransientPolicyMode::Active
+        );
         let mut invalid = directive(GroupRoutingTransientPolicyMode::Active);
         invalid.transient_policy.recover_micros = 700_001;
         assert!(

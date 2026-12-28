@@ -1751,8 +1751,13 @@ async fn failed_capture_fact_is_retried_after_object_storage_recovers() {
     let health = healthy.clone();
     let acknowledgements = accepted.clone();
     Mock::given(any())
-        .respond_with(move |_request: &wiremock::Request| {
-            if health.load(Ordering::Acquire) {
+        .respond_with(move |request: &wiremock::Request| {
+            // A failed conditional create probes the same key for a lost ACK.
+            // Recovery during that GET cannot make a rejected PUT durable.
+            if request.method.as_str() == "GET" {
+                return ResponseTemplate::new(404);
+            }
+            if request.method.as_str() == "PUT" && health.load(Ordering::Acquire) {
                 acknowledgements.fetch_add(1, Ordering::Release);
                 ResponseTemplate::new(200).insert_header("ETag", "\"synthetic-failure-fact\"")
             } else {
@@ -1797,13 +1802,45 @@ async fn failed_capture_fact_is_retried_after_object_storage_recovers() {
     )
     .await
     .expect("background owner must finish after the failure fact PUT is acknowledged");
-    assert!(accepted.load(Ordering::Acquire) > 0);
+    assert_eq!(accepted.load(Ordering::Acquire), 1);
     let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.last().unwrap().method.as_str(),
+        "PUT",
+        "the successful create ends recovery"
+    );
+    let failure_path = format!(
+        "/failure-fact-contract/tenants/{}/raw/v1/{}/response.json.failed",
+        identity.tenant_id, identity.request_id
+    );
+    let mut puts = 0;
+    let mut probes = 0;
+    for request in requests {
+        assert_eq!(
+            request.url.path(),
+            failure_path,
+            "no prefix root or supplier replay"
+        );
+        match request.method.as_str() {
+            "PUT" => {
+                assert_eq!(request.headers.get("if-none-match").unwrap(), "*");
+                assert_eq!(
+                    request.body.as_slice(),
+                    br#"{"format_version":1,"reason":"capture_failed"}"#
+                );
+                puts += 1;
+            }
+            "GET" => {
+                assert!(puts > 0, "only probe after a conditional PUT");
+                assert!(request.body.is_empty());
+                probes += 1;
+            }
+            method => panic!("unexpected failure fact operation: {method}"),
+        }
+    }
     assert!(
-        requests
-            .iter()
-            .all(|r| r.method.as_str() == "PUT" && r.url.path().ends_with("/response.json.failed")),
-        "only the failure fact may publish; no prefix root or supplier replay"
+        puts >= 2 && probes >= 1,
+        "expected a rejected create, reconciliation and retry"
     );
     assert_eq!(state.persistence.stream_memory.snapshot().0, 0);
 }

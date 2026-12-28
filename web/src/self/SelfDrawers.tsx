@@ -30,7 +30,7 @@ export function GenerationDrawer({ job, currency, cancelling = false, onDownload
   const { locale, t } = useI18n();
   return <DrawerFrame title={job.model} eyebrow={t('self.generationDetail')} onClose={onClose}>
     <p className="muted break-anywhere">{job.job_id} · {t(`generationStatus.${job.status}`)}</p>
-    {(job.status === 'queued' || job.status === 'running') && <button type="button" className="danger" disabled={cancelling} onClick={onCancel}>{cancelling ? t('common.loading') : t('self.cancelGeneration')}</button>}
+    {job.can_cancel && <button type="button" className="danger" disabled={cancelling} onClick={onCancel}>{cancelling ? t('common.loading') : t('self.cancelGeneration')}</button>}
     <h3>{t('self.billing')}</h3>
     <div className="request-diagnostics"><span><b>{t('self.units')}</b>{job.billed_units === null ? `≤ ${formatNumber(job.estimated_units, locale)}` : formatNumber(job.billed_units, locale)}</span><span><b>{t('request.cost')}</b>{currency ? formatCurrency(job.cost, currency, locale) : '—'}</span></div>
     <h3>{t('self.resultArchive')}</h3>

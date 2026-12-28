@@ -19,13 +19,12 @@ export function restoreRequestSessionOrigin(origin: SessionRequestOrigin) {
     window.scrollTo(0, origin.scrollY);
     return;
   }
+  const selector = origin.openDetail
+    ? '.request-detail-session .request-diagnostic-session'
+    : `tr[data-request-id="${CSS.escape(origin.requestId)}"] .request-session-cell .table-link`;
   let remainingFrames = 300;
   const restore = () => {
-    const target = origin.openDetail
-      ? document.querySelector<HTMLElement>('.request-diagnostic-session')
-      : [...document.querySelectorAll<HTMLElement>('tr[data-request-id]')]
-        .find(row => row.dataset.requestId === origin.requestId)
-        ?.querySelector<HTMLElement>('.request-session-cell button') ?? null;
+    const target = document.querySelector<HTMLElement>(selector);
     if (target) {
       window.scrollTo(0, origin.scrollY);
       target.focus({ preventScroll: true });

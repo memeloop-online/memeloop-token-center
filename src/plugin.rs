@@ -153,6 +153,8 @@ pub enum ClientCompaction {
         summary_instruction: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         developer_as_system_models: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        omit_unreferenced_tool_search_models: Vec<String>,
     },
 }
 
@@ -2788,10 +2790,12 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), AppError> {
     if let Some(ClientCompaction::ResponsesV2 {
         summary_instruction,
         developer_as_system_models,
+        omit_unreferenced_tool_search_models,
     }) = &manifest.contributions.client_compaction
         && (summary_instruction.trim().is_empty()
             || developer_as_system_models
                 .iter()
+                .chain(omit_unreferenced_tool_search_models)
                 .any(|model| model.trim().is_empty()))
     {
         return Err(AppError::BadRequest(

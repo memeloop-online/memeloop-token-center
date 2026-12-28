@@ -13,7 +13,7 @@ const repositoryRoot = resolve(webRoot, '..');
 const baseURL = new URL(process.env.MTC_E2E_BASE_URL ?? 'http://127.0.0.1:41739');
 const listenHost = baseURL.hostname;
 const listenPort = baseURL.port || '80';
-const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
+let mockPort;
 // Keep SQLite, its WAL and the spool on the job volume, as in the Rust suite.
 const testDirectory = mkdtempSync(join(process.env.RUNNER_TEMP || tmpdir(), 'memeloop-token-center-e2e-'));
 const requestSpoolPath = join(testDirectory, 'request-spool');
@@ -46,7 +46,16 @@ let stopping = false;
 let stopPromise;
 let comfySequence = 0;
 let seedanceCreateCount = 0;
-let blockerActive = false;
+const generationBlockers = new Map();
+function releaseGenerationBlocker(id) {
+  const blocker = generationBlockers.get(id);
+  // A release may precede dispatch if the client lost the creation response.
+  generationBlockers.set(id, null);
+  if (!blocker) return false;
+  blocker.writeHead(400, { 'content-type': 'application/json' });
+  blocker.end(JSON.stringify({ error: { message: 'deterministic worker blocker released' } }));
+  return true;
+}
 const pendingSessionResponses = new Set();
 const pendingSessionWaiters = new Set();
 let sessionFixtureReleased = false;
@@ -146,7 +155,12 @@ const upstream = createServer((request, response) => {
     }
     if (request.method === 'GET' && requestUrl.pathname === '/__e2e/blocker-active') {
       response.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
-      response.end(JSON.stringify({ active: blockerActive }));
+      response.end(JSON.stringify({ active: Boolean(generationBlockers.get(requestUrl.searchParams.get('id'))) }));
+      return;
+    }
+    if (request.method === 'POST' && requestUrl.pathname === '/__e2e/blocker-release') {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ released: releaseGenerationBlocker(requestUrl.searchParams.get('id')) }));
       return;
     }
     if (request.method === 'GET' && requestUrl.pathname === '/__e2e/generation-counts') {
@@ -257,13 +271,11 @@ const upstream = createServer((request, response) => {
         response.end(JSON.stringify({ error: { message: 'invalid browser ComfyUI workflow' } }));
         return;
       }
-      if (prompt === 'browser-worker-blocker') {
-        blockerActive = true;
-        setTimeout(() => {
-          blockerActive = false;
-          response.writeHead(400, { 'content-type': 'application/json' });
-          response.end(JSON.stringify({ error: { message: 'deterministic worker blocker released' } }));
-        }, 5_000);
+      if (prompt.startsWith('browser-worker-blocker-')) {
+        // Hold the single worker until the portal DELETE settles, not for a guessed UI latency.
+        if (stopping || generationBlockers.has(prompt)) return response.writeHead(400).end();
+        generationBlockers.set(prompt, response);
+        response.once('close', () => generationBlockers.set(prompt, null));
         return;
       }
       comfySequence += 1;
@@ -343,6 +355,7 @@ const upstream = createServer((request, response) => {
 });
 
 function closeUpstream() {
+  for (const id of generationBlockers.keys()) releaseGenerationBlocker(id);
   return new Promise((resolveClose) => upstream.close(() => resolveClose()));
 }
 
@@ -390,8 +403,9 @@ upstream.on('error', (error) => {
   stop(1);
 });
 
-upstream.listen(mockPort, '127.0.0.1', async () => {
-  process.send?.({ type: 'mock-listening', databasePath: join(testDirectory, 'browser.db') });
+upstream.listen(Number(process.env.MTC_E2E_MOCK_PORT ?? 0), '127.0.0.1', async () => {
+  mockPort = upstream.address().port;
+  process.send?.({ type: 'mock-listening', mockPort, databasePath: join(testDirectory, 'browser.db') });
   if (process.env.MTC_E2E_OIDC_FIXTURE === '1') {
     try {
       oidcFixture = await startOidcHttpsFixture({ directory: testDirectory, controlPort: Number(listenPort) });
@@ -412,6 +426,9 @@ upstream.listen(mockPort, '127.0.0.1', async () => {
         MTC_LISTEN: `${listenHost}:${listenPort}`,
         MTC_DATABASE_URL: `sqlite://${join(testDirectory, 'browser.db')}?mode=rwc`,
         MTC_DATABASE_MAX_CONNECTIONS: '2',
+        // The all-role fixture shares SQLite's single writer with settlement.
+        // Drain conversation archives serially without disabling the worker.
+        MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1',
         MTC_KEY_PEPPER: 'browser-e2e-pepper-is-not-a-real-secret-value',
         MTC_SERVICE_TOKEN: process.env.MTC_E2E_SERVICE_TOKEN ?? 'browser-e2e-bootstrap-not-a-real-token',
         MTC_ARCHIVE_BACKEND: 'filesystem',

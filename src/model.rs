@@ -1854,6 +1854,7 @@ pub struct GenerationJobView {
     pub driver: String,
     pub billing_unit: String,
     pub status: String,
+    pub can_cancel: bool,
     pub upstream_job_id: Option<String>,
     pub estimated_units: i64,
     pub billed_units: Option<i64>,

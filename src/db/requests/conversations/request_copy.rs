@@ -41,7 +41,6 @@ struct RetainedRequestCopy {
 struct VerifiedRequestPrefix {
     legacy: bool,
     stored_prefix: prefix_storage::PrefixPaths,
-    atom_hashes: Vec<String>,
     atom_count: usize,
 }
 
@@ -658,20 +657,6 @@ impl Database {
             .await
     }
 
-    async fn readable_request_prefix_from_keys(
-        &self,
-        copy: &ExactRequestArchiveCopy,
-        leaf: &str,
-        keys: &[String],
-    ) -> Result<Option<VerifiedRequestPrefix>, AppError> {
-        if !valid_lower_hex_digest(leaf) {
-            return Ok(None);
-        }
-        let paths = self.query_request_prefix_paths(copy, keys).await?;
-        self.verify_readable_request_prefix(copy, leaf, None, paths)
-            .await
-    }
-
     async fn query_request_prefix_paths(
         &self,
         copy: &ExactRequestArchiveCopy,
@@ -695,7 +680,7 @@ impl Database {
         expected: Option<&ConversationSemanticSnapshot>,
         paths: prefix_storage::PrefixPaths,
     ) -> Result<Option<VerifiedRequestPrefix>, AppError> {
-        let (paths, atom_count, bounded_atom_hashes, mut encoded_atoms, legacy) = {
+        let (paths, atom_count, mut encoded_atoms, legacy) = {
             // hashes walks the stored edges, checking parent, depth and digest.
             let Ok(all_atom_hashes) = paths.hashes(Some(leaf), None) else {
                 return Ok(None);
@@ -774,13 +759,7 @@ impl Database {
                     }
                 }
             }
-            (
-                paths,
-                atom_count,
-                bounded_atom_hashes,
-                encoded_atoms,
-                legacy,
-            )
+            (paths, atom_count, encoded_atoms, legacy)
         };
         encoded_atoms.sort();
         for batch in encoded_atoms.chunks(32) {
@@ -808,7 +787,6 @@ impl Database {
         Ok(Some(VerifiedRequestPrefix {
             legacy,
             stored_prefix: paths,
-            atom_hashes: bounded_atom_hashes,
             atom_count,
         }))
     }
@@ -850,18 +828,12 @@ impl Database {
         else {
             return Ok(false);
         };
-        let Some(verified) = self
-            .readable_request_prefix_from_keys(copy, &receipt.leaf, &manifest.node_hashes)
-            .await?
-        else {
-            return Ok(false);
-        };
-        if u64::try_from(verified.atom_count).ok() != Some(manifest.depth)
-            || verified.atom_hashes != manifest.atom_hashes
-        {
+        // Authenticate the expected prefix before accepting historical turn
+        // bodies. Their stored bytes include origin, but their atom hash does not.
+        if !valid_lower_hex_digest(&receipt.leaf) {
             return Ok(false);
         }
-        let fingerprint = prefix_storage::Fingerprint::from_hashes(&verified.atom_hashes);
+        let fingerprint = prefix_storage::Fingerprint::from_hashes(&manifest.atom_hashes);
         if fingerprint.context_prefix_v1 != receipt.fingerprint.context_prefix_v1
             || fingerprint.atom_count != receipt.fingerprint.atom_count
         {
@@ -869,7 +841,7 @@ impl Database {
         }
         let snapshot = ConversationSemanticSnapshot {
             leaf: Some(receipt.leaf.clone()),
-            atom_hashes: verified.atom_hashes.clone(),
+            atom_hashes: manifest.atom_hashes,
             payload_digest: None,
         };
         let encoded = serde_json::to_string(&snapshot)
@@ -877,7 +849,14 @@ impl Database {
         if blake3::hash(encoded.as_bytes()).to_hex().as_str() != receipt.digest {
             return Ok(false);
         }
-        Ok(true)
+        let paths = self
+            .query_request_prefix_paths(copy, &manifest.node_hashes)
+            .await?;
+        let verified = self
+            .verify_readable_request_prefix(copy, &receipt.leaf, Some(&snapshot), paths)
+            .await?;
+        Ok(verified
+            .is_some_and(|prefix| u64::try_from(prefix.atom_count).ok() == Some(manifest.depth)))
     }
 
     async fn request_session_readable(

@@ -66,6 +66,80 @@ async fn expired_primary_credential_is_filtered_before_healthy_standby() {
 }
 
 #[tokio::test]
+async fn unfunded_standby_before_first_claim_releases_the_primary_hold_once() {
+    let upstream = MockServer::start().await;
+    let fixture = response_usage_fixture("preclaim", &upstream, 0).await;
+    add_native_chat_standby_route(&fixture, "compatibility-route-preclaim", &upstream.uri()).await;
+    // The primary holds the fixture's entire $1; the standby's output alone needs $2.
+    for (model, rate) in [
+        (fixture.model.as_str(), 10_000),
+        ("native-chat-model", 20_000),
+    ] {
+        fixture
+            .state
+            .db
+            .upsert_model_price(model, "USD", Decimal::ZERO, Decimal::from(rate))
+            .await
+            .unwrap();
+    }
+    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+    // Expire the selected HTTP credential after planning, before dispatch revalidation.
+    sqlx::query(
+        "CREATE TRIGGER expire_admitted_primary AFTER INSERT ON request_records
+         BEGIN UPDATE upstream_credentials SET expires_at = 0
+               WHERE upstream_account_id = NEW.upstream_account_id; END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let request = json!({
+        "model": fixture.model, "messages": [{"role": "user", "content": "preclaim"}],
+        "max_tokens": 100, "stream": false
+    });
+    let response = send_chat_usage_request(&fixture, &request).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    let request_id =
+        Uuid::parse_str(response.headers()[REQUEST_ID_HEADER].to_str().unwrap()).unwrap();
+    let body = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "insufficient_quota");
+    assert_eq!(body["error"]["reason"], "balance_exhausted");
+    assert_eq!(body["error"]["retryable"], false);
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+
+    wait_for_request_settlement(&fixture, 1).await;
+    pending_delivery::assert_financial_settled_once(&fixture, request_id).await;
+    let row = sqlx::query(
+        "SELECT q.status_code, q.error_code, q.upstream_account_id, r.reserved_micros, r.actual_micros,
+                a.available_micros, a.reserved_micros AS account_hold, k.reserved_micros AS key_hold,
+                (SELECT COUNT(*) FROM pending_proxy_settlements WHERE request_id = q.id) AS claims
+         FROM request_records q JOIN usage_reservations r ON r.id = q.reservation_id
+         JOIN credit_accounts a ON a.id = r.account_id JOIN key_budget_state k ON k.key_id = r.key_id
+         WHERE q.id = $1 AND q.completed_at IS NOT NULL",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("status_code"), 429);
+    assert_eq!(row.get::<String, _>("error_code"), "insufficient_quota");
+    assert_eq!(
+        row.get::<String, _>("upstream_account_id"),
+        fixture.upstream_account_id.to_string()
+    );
+    assert_eq!(row.get::<i64, _>("reserved_micros"), 1_000_000);
+    assert_eq!(row.get::<i64, _>("available_micros"), 1_000_000);
+    for field in ["claims", "actual_micros", "account_hold", "key_hold"] {
+        assert_eq!(row.get::<i64, _>(field), 0, "{field}");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn credential_expiring_after_resolution_skips_to_prepared_standby() {
     let fixture = codex_route_fixture("expiry-prepare-race").await;
     let standby =
@@ -366,6 +440,83 @@ async fn header_application_expiry_skips_to_standby_without_breaker_failure() {
     assert_eq!(actual, standby.to_string());
     assert_eq!(primary_failure_count, 0);
     pool.close().await;
+}
+
+#[tokio::test]
+async fn standby_expiring_at_header_application_preserves_primary_model_rejection() {
+    let fixture = codex_route_fixture("standby-header-expiry").await;
+    add_codex_standby_route(&fixture, "codex-route-standby-header-expiry", "account-456").await;
+    let upstream = MockServer::start().await;
+    let original = br#"{ "error": { "code": "model_not_found" } }"#;
+    let primary_post = std::sync::Arc::new(tokio::sync::Notify::new());
+    let seen = primary_post.clone();
+    Mock::given(method("POST"))
+        .and(path(codex_transport::RESPONSES_PATH))
+        .and(header_matcher("chatgpt-account-id", "account-123"))
+        .respond_with(move |_: &wiremock::Request| {
+            seen.notify_one();
+            ResponseTemplate::new(404)
+                .set_body_raw(original.as_slice(), "application/json")
+                .insert_header("retry-after", "37")
+        })
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    // Poll the same gateway request past its initial snapshot and primary POST.
+    // Only the selected standby's header application should see the expired clock.
+    let mut request = std::pin::pin!(send_codex_route(
+        &fixture,
+        &upstream,
+        "/v1/responses",
+        json!({"model": fixture.model, "input": "standby expiry", "stream": false}),
+    ));
+    tokio::select! {
+        biased;
+        seen = tokio::time::timeout(Duration::from_secs(5), primary_post.notified()) => {
+            seen.expect("primary must receive the POST before expiring the standby");
+        }
+        response = &mut request => panic!("gateway finished before primary POST: {}", response.status()),
+    }
+    let response = routing::with_test_credential_application_now_once(i64::MAX, async {
+        let response = request.await;
+        assert_ne!(
+            routing::credential_application_now(),
+            i64::MAX,
+            "the standby must reach credential application, not be filtered from the snapshot"
+        );
+        response
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(response.headers()[header::RETRY_AFTER], "37");
+    let delivered = to_bytes(response.into_body(), MAX_PROXY_RESPONSE_BODY)
+        .await
+        .unwrap();
+    assert_eq!(delivered.as_ref(), original.as_slice());
+    upstream.verify().await;
+    assert_eq!(
+        upstream.received_requests().await.unwrap().len(),
+        1,
+        "only the primary may POST; the expired standby must not send"
+    );
+
+    cancellation::assert_single_unknown_receipt(&fixture, 404, Some("http_404")).await;
+    let rows = fixture
+        .state
+        .db
+        .list_requests(fixture.key_id, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status_code, Some(404));
+    assert_eq!(
+        rows[0].upstream_account_id,
+        Some(fixture.upstream_account_id)
+    );
+    assert_eq!(rows[0].route_id, Some(fixture.route_id));
+    cancellation::assert_original_response(&fixture, rows[0].request_id, original).await;
 }
 
 #[tokio::test]

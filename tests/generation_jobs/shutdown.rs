@@ -44,12 +44,33 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
     let reservation = reserve(&database, &key, &price).await;
     let mut create = input(&key, upstream_id, reservation.clone(), &price);
     create.driver = "volcengine-seedance".to_owned();
-    create.request_object = state
+    let job = database.create_generation_job(create).await.unwrap();
+    // An unreadable archive is a pre-dispatch failure. Once storage recovers
+    // the same queued job must still be able to send exactly once.
+    assert!(
+        generation::process_one(&state, "archive-unavailable")
+            .await
+            .unwrap()
+    );
+    let queued = database
+        .generation_job(key.key_id, job.job_id)
+        .await
+        .unwrap();
+    assert_eq!(queued.status, "queued");
+    assert!(queued.upstream_job_id.is_none());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    let request_object = state
         .archive
         .put_content(bytes::Bytes::from_static(b"{\"input\":{}}"))
         .await
         .unwrap();
-    let job = database.create_generation_job(create).await.unwrap();
+    let ready = sqlx::query("UPDATE generation_jobs SET request_object = $1, next_attempt_at = 0 WHERE id = $2 AND submission_nonce IS NULL AND lease_owner IS NULL")
+        .bind(request_object)
+        .bind(job.job_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ready.rows_affected(), 1);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let worker_state = state.clone();
     let worker = tokio::spawn(async move {
@@ -85,9 +106,20 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
     );
     sqlx::query("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
-    // Force both expiry and age-out: neither may turn this into a refund.
-    sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0, next_attempt_at = 0, created_at = 0 WHERE id = $1")
+    // Even without a diagnostic code, an expired submitting attempt is
+    // operator-reconcilable, never an invitation to send again or refund.
+    sqlx::query("UPDATE generation_jobs SET error_code = NULL, lease_expires_at = 0, next_attempt_at = 0, created_at = 0 WHERE id = $1")
         .bind(job.job_id.to_string()).execute(&pool).await.unwrap();
+    let tenant: String = sqlx::query_scalar("SELECT external_id FROM tenants WHERE id = $1")
+        .bind(key.tenant_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let unresolved = database
+        .list_generation_quarantine(&tenant, 1, None)
+        .await
+        .unwrap();
+    assert_eq!(unresolved[0].job_id, job.job_id);
     let restarted = AppState::initialize({
         let mut config = Config::for_test(database_url);
         config.key_pepper = String::from_utf8(PEPPER.to_vec()).unwrap();
@@ -95,13 +127,11 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
     })
     .await
     .unwrap();
-    for _ in 0..3 {
-        assert!(
-            !generation::process_one(&restarted, "restarted-worker")
-                .await
-                .unwrap()
-        );
-    }
+    assert!(
+        !generation::process_one(&restarted, "restarted-worker")
+            .await
+            .unwrap()
+    );
     assert!(
         database
             .cancel_generation_job(key.key_id, job.job_id)
@@ -125,14 +155,8 @@ async fn dispatched_shutdown_is_durable_even_when_database_writes_are_blocked() 
 }
 
 #[tokio::test]
-async fn quarantine_fences_nonce_and_ack_clears_it_without_changing_ordinary_recovery() {
-    let (directory, database, key, upstream_id, price) = fixture().await;
-    let pool = AnyPool::connect(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("generation.db").display()
-    ))
-    .await
-    .unwrap();
+async fn only_the_dispatch_owner_and_nonce_can_clear_quarantine_with_an_ack() {
+    let (_directory, database, key, upstream_id, price) = fixture().await;
     let reservation = reserve(&database, &key, &price).await;
     let job = database
         .create_generation_job(input(&key, upstream_id, reservation, &price))
@@ -144,43 +168,41 @@ async fn quarantine_fences_nonce_and_ack_clears_it_without_changing_ordinary_rec
         .unwrap()
         .unwrap();
     let nonce = Uuid::now_v7();
+    assert!(
+        database
+            .mark_generation_submitting(job.job_id, "other", nonce)
+            .await
+            .is_err()
+    );
     database
         .mark_generation_submitting(job.job_id, "original", nonce)
         .await
         .unwrap();
-    assert!(
-        database
-            .arm_generation_shutdown_quarantine(job.job_id, "other", nonce)
-            .await
-            .is_err()
-    );
-    assert!(
-        database
-            .arm_generation_shutdown_quarantine(job.job_id, "original", Uuid::now_v7())
-            .await
-            .is_err()
-    );
-    // Ordinary submitting rows remain claimable after lease expiry.
-    sqlx::query("UPDATE generation_jobs SET lease_expires_at = 0 WHERE id = $1")
-        .bind(job.job_id.to_string())
-        .execute(&pool)
+    let guarded = database
+        .generation_job(key.key_id, job.job_id)
         .await
         .unwrap();
+    assert_eq!(guarded.status, "submitting");
     assert_eq!(
-        database
-            .claim_generation_job("recovered")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "submitting"
+        guarded.error_code.as_deref(),
+        Some("shutdown_delivery_unknown")
     );
+    assert!(
+        database
+            .reschedule_generation_job(job.job_id, "original", 500, Some("upstream_retry"))
+            .await
+            .is_err()
+    );
+    for (worker, submitted_nonce) in [("other", nonce), ("original", Uuid::now_v7())] {
+        assert!(
+            database
+                .mark_generation_submitted(job.job_id, worker, submitted_nonce, "stale")
+                .await
+                .is_err()
+        );
+    }
     database
-        .arm_generation_shutdown_quarantine(job.job_id, "recovered", nonce)
-        .await
-        .unwrap();
-    database
-        .mark_generation_submitted(job.job_id, "recovered", nonce, "confirmed-provider-job")
+        .mark_generation_submitted(job.job_id, "original", nonce, "confirmed-provider-job")
         .await
         .unwrap();
     let acknowledged = database
@@ -192,45 +214,6 @@ async fn quarantine_fences_nonce_and_ack_clears_it_without_changing_ordinary_rec
     assert_eq!(
         acknowledged.upstream_job_id.as_deref(),
         Some("confirmed-provider-job")
-    );
-}
-
-#[tokio::test]
-async fn generic_retry_cannot_clear_an_armed_delivery_unknown_guard() {
-    let (_directory, database, key, upstream_id, price) = fixture().await;
-    let reservation = reserve(&database, &key, &price).await;
-    let job = database
-        .create_generation_job(input(&key, upstream_id, reservation, &price))
-        .await
-        .unwrap();
-    database
-        .claim_generation_job("normal-error")
-        .await
-        .unwrap()
-        .unwrap();
-    let nonce = Uuid::now_v7();
-    database
-        .mark_generation_submitting(job.job_id, "normal-error", nonce)
-        .await
-        .unwrap();
-    database
-        .arm_generation_shutdown_quarantine(job.job_id, "normal-error", nonce)
-        .await
-        .unwrap();
-    assert!(
-        database
-            .reschedule_generation_job(job.job_id, "normal-error", 500, Some("upstream_retry"))
-            .await
-            .is_err()
-    );
-    let retried = database
-        .generation_job(key.key_id, job.job_id)
-        .await
-        .unwrap();
-    assert_eq!(retried.status, "submitting");
-    assert_eq!(
-        retried.error_code.as_deref(),
-        Some("shutdown_delivery_unknown")
     );
     assert_eq!(
         database.key_view(&key).await.unwrap().available_balance,

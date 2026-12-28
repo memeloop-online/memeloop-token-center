@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -22,7 +23,7 @@ test('multi-select escapes clipping and supports keyboard selection, dismissal a
   try {
     stage('browser launched');
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-    page.setDefaultTimeout(5_000);
+    setFixtureTimeouts(page, 5_000);
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/multi-combobox.html`);
     stage('checking selection, dismissal and retry');
     const input = page.getByRole('combobox', { name: 'Workspaces' });

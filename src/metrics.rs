@@ -63,8 +63,8 @@ struct MetricsInner {
     profiling: AtomicBool,
     database_ready: AtomicI64,
     archive_ready: AtomicI64,
-    readiness: tokio::sync::Mutex<Option<CachedReadiness>>,
-    readiness_snapshot: Mutex<Option<CachedReadiness>>,
+    readiness: ReadinessChecks,
+    reader_readiness: ReadinessChecks,
     process_started: Instant,
 }
 
@@ -95,8 +95,8 @@ impl Default for MetricsInner {
             profiling: AtomicBool::new(false),
             database_ready: AtomicI64::new(0),
             archive_ready: AtomicI64::new(0),
-            readiness: tokio::sync::Mutex::default(),
-            readiness_snapshot: Mutex::default(),
+            readiness: ReadinessChecks::default(),
+            reader_readiness: ReadinessChecks::default(),
             process_started: Instant::now(),
         }
     }
@@ -231,6 +231,12 @@ impl CodexEgressFailureStage {
             Self::Other => "other",
         }
     }
+}
+
+#[derive(Default)]
+struct ReadinessChecks {
+    cached: tokio::sync::Mutex<Option<CachedReadiness>>,
+    snapshot: Mutex<Option<CachedReadiness>>,
 }
 
 #[derive(Clone, Copy)]
@@ -675,20 +681,30 @@ impl Metrics {
     /// This keeps anonymous Kubernetes probes from amplifying into an S3 list
     /// and SQL query on every inbound request while still detecting dependency
     /// failures quickly enough for endpoint removal.
-    pub(crate) async fn readiness<F, Fut>(&self, check: F) -> (DatabaseReadiness, bool)
+    pub(crate) async fn readiness<F, Fut>(
+        &self,
+        reader: bool,
+        check: F,
+    ) -> (DatabaseReadiness, bool)
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = (DatabaseReadiness, bool)>,
     {
         const TTL: Duration = Duration::from_secs(5);
-        let Ok(mut cached) = self.inner.readiness.try_lock() else {
+        // A read-only observation must never satisfy a writer, even when
+        // routers share an AppState and one check is still in flight.
+        let checks = if reader {
+            &self.inner.reader_readiness
+        } else {
+            &self.inner.readiness
+        };
+        let Ok(mut cached) = checks.cached.try_lock() else {
             // Never let a probe burst build a waiter queue while one dependency
             // check is already running. Return the complete prior snapshot so
             // an unrelated metrics scrape cannot turn schema drift into a
             // false-ready boolean. Before the first completed check, fail closed.
-            return self
-                .inner
-                .readiness_snapshot
+            return checks
+                .snapshot
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .as_ref()
@@ -710,9 +726,8 @@ impl Metrics {
             archive,
         };
         *cached = Some(snapshot);
-        *self
-            .inner
-            .readiness_snapshot
+        *checks
+            .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(snapshot);
         drop(cached);
@@ -1672,13 +1687,13 @@ mod tests {
         let metrics = Metrics::default();
         let calls = AtomicUsize::new(0);
         let first = metrics
-            .readiness(|| async {
+            .readiness(false, || async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 (DatabaseReadiness::Ready, true)
             })
             .await;
         let second = metrics
-            .readiness(|| async {
+            .readiness(false, || async {
                 calls.fetch_add(1, Ordering::Relaxed);
                 (DatabaseReadiness::Unavailable, false)
             })
@@ -1698,7 +1713,8 @@ mod tests {
         };
         *metrics
             .inner
-            .readiness_snapshot
+            .readiness
+            .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(CachedReadiness {
             checked_at: Instant::now(),
@@ -1706,10 +1722,10 @@ mod tests {
             archive: true,
         });
         metrics.set_dependency_ready("database", true);
-        let _singleflight = metrics.inner.readiness.lock().await;
+        let _singleflight = metrics.inner.readiness.cached.lock().await;
 
         let result = metrics
-            .readiness(|| async { (DatabaseReadiness::Ready, true) })
+            .readiness(false, || async { (DatabaseReadiness::Ready, true) })
             .await;
 
         assert_eq!(result, (schema_outdated, true));

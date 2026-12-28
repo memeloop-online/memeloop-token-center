@@ -8,7 +8,7 @@ pub(super) use cancellation::CancellationGuard;
 pub(super) async fn finish_dispatch_failure(
     request: &BufferedRequest<'_>,
     error: crate::codex_clients::DispatchError,
-    last_dispatched_upstream: Option<(Uuid, Uuid)>,
+    last_dispatched_upstream: Option<(Uuid, Uuid, String)>,
 ) -> Result<Response, AppError> {
     use crate::codex_clients::DispatchError;
     let (status, body, retryable) = match error {
@@ -21,22 +21,16 @@ pub(super) async fn finish_dispatch_failure(
             false,
         ),
     };
-    let mut response = finish_local_buffered_error_with_upstream_attribution(
+    let mut response = finish_dispatch_error(
         request,
         status,
         Bytes::from(
             serde_json::to_vec(&body)
                 .map_err(|_| AppError::internal("lifecycle_finish_dispatch_failure_1"))?,
         ),
-        "application/json",
-        (
-            TokenUsage::default(),
-            crate::model::RequestUsageBasis::NotObserved,
-        ),
-        Some(error.code().to_owned()),
-        ProxyRequestUpstreamAttribution::LastDispatched(last_dispatched_upstream),
-    )
-    .await?;
+        error.code(),
+        last_dispatched_upstream,
+    )?;
     if retryable {
         response
             .headers_mut()
@@ -47,9 +41,9 @@ pub(super) async fn finish_dispatch_failure(
 pub(super) async fn finish_unavailable(
     request: &BufferedRequest<'_>,
     error_code: &str,
-    last_dispatched_upstream: Option<(Uuid, Uuid)>,
+    last_dispatched_upstream: Option<(Uuid, Uuid, String)>,
 ) -> Result<Response, AppError> {
-    let mut response = finish_local_buffered_error_with_upstream_attribution(
+    let mut response = finish_dispatch_error(
         request,
         StatusCode::SERVICE_UNAVAILABLE,
         Bytes::from(crate::error::explained_failure_body(
@@ -58,15 +52,9 @@ pub(super) async fn finish_unavailable(
             error_code,
             crate::error::ErrorFacts::new(),
         )),
-        "application/json",
-        (
-            TokenUsage::default(),
-            crate::model::RequestUsageBasis::NotObserved,
-        ),
-        Some(error_code.to_owned()),
-        ProxyRequestUpstreamAttribution::LastDispatched(last_dispatched_upstream),
-    )
-    .await?;
+        error_code,
+        last_dispatched_upstream,
+    )?;
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));

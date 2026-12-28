@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { readPreference, writePreference } from './preferences.js';
 
 export type Locale = 'zh-CN' | 'en';
 type Variables = Record<string, string | number>;
@@ -464,6 +465,17 @@ const zh = {
   'request.actions': '操作', 'request.tokenUnit': '词元', 'request.filterBy': '按 {{name}} 筛选请求',
   'modelPicker.unknown': '未提供来源信息',
   'providers.title': '上游服务', 'providers.description': '管理系统调用模型所用的提供商账号、授权和网络出口。修改连接或凭据会影响使用该账号的模型请求。',
+  'quota.history': '额度周期历史', 'quota.older': '前 7 天', 'quota.newer': '后 7 天',
+  'quota.historyEmpty': '此时段没有已重置的周期记录。',
+  'quota.historyFailed': '无法加载额度历史，请重试。',
+  'quota.historyRange': '重置时间：{{from}} 至 {{to}}（不含结束时间）',
+  'quota.historyFirst': '周期内首次观测：{{time}}',
+  'quota.historyFirstBalance': '首次观测剩余：{{value}} · 同期周剩余：{{weekly}}',
+  'quota.historyObserved': '重置前最后观测：{{time}}',
+  'quota.historyUsed': '已用：{{value}}', 'quota.historyWeekly': '同次观测的周剩余额度：{{value}}',
+  'quota.historyCosts': '按模型和币种展示 MTC 已登记的费用和请求数。统计有延迟，已重置周期的数据也可能不完整。周期可能重叠，请勿跨周期相加。',
+  'quota.historyCost': '{{model}} · {{amount}} {{currency}} · 请求数：{{count}}',
+  'quota.historyNoCost': '暂无已统计的费用记录，不代表零费用。', 'quota.historyUnknown': '未知',
   'quota.errorPermission': '当前登录凭据无权读取此租户的上游额度。请检查登录状态和读取权限。',
   'quota.errorCredential': '上游凭据不可用。请检查此账号的授权配置。',
   'quota.errorSupplierAuthorization': '供应商拒绝额度读取授权。请检查此账号的上游授权。',
@@ -716,6 +728,8 @@ const zh = {
   'routes.defaultModel': '默认上游模型', 'routes.accountMappingHint': '供应商使用不同模型名时，可为对应账号单独设置。其余账号沿用默认模型。',
   'routes.useDefault': '恢复默认', 'routes.setModel': '单独设置', 'routes.newGroup': '{{name}}（新建）', 'routes.unnamedCredential': '未命名凭证',
   'routes.assignedOnly': '已加入模型组或已直接授权', 'routes.expandSources': '展开 {{count}} 条配置', 'routes.foldSources': '收起配置',
+  'routes.priorityScope': '同名同协议的配置，数值越小优先级越高，相同数值并列。同一配置内的账号共享优先级，若需分别排序，请为各账号单独配置。实际选路还受授权、账号健康、会话偏好和组策略影响。',
+  'routes.priorityPreview': '配置优先级预览', 'routes.priorityTie': '并列', 'routes.currentDraft': '当前草稿',
   'routes.createTitle': '创建中转模型', 'routes.publicModel': '客户端请求名', 'routes.upstream': '上游账号',
   'routes.upstreamModel': '上游模型名', 'routes.protocol': '协议', 'routes.generation': '异步多模态生成',
   'routes.priority': '优先级', 'routes.empty': '当前租户暂无中转模型', 'routes.create': '创建中转模型', 'routes.created': '中转模型已创建',
@@ -912,7 +926,7 @@ const zh = {
   'status.queued': '排队中', 'status.running': '运行中', 'status.cancelling': '取消中', 'status.succeeded': '已成功', 'status.failed': '已失败', 'status.cancelled': '已取消',
   'auth.api-key': 'API 凭据', 'auth.oauth': 'OAuth', 'auth.none': '无需认证',
   'auth.api_key': 'API 凭据', 'auth.legacy': '其他认证方式',
-  'billingUnit.job': '任务', 'billingUnit.second': '秒', 'billingUnit.image': '图片', 'billingUnit.megapixel': '百万像素',
+  'billingUnit.job': '任务', 'billingUnit.second': '秒', 'billingUnit.image': '图片', 'billingUnit.megapixel': '百万像素', 'billingUnit.million_tokens': '百万词元',
   'self.title': '请求与用量', 'self.subtitle': '查看请求、用量与会话，或创建图片和视频任务。',
   'self.placeholder': '输入客户端凭据', 'self.balance': '可用余额 ({{currency}})',
   'self.stableCredential': '当前凭据', 'self.concurrency': '并发', 'self.allowedModels': '模型',
@@ -943,6 +957,10 @@ const zh = {
   'self.edgesTruncated': '部分关系未显示。',
   'self.historyHint': '按时间、模型、状态或请求编号筛选记录。',
   'self.loadedRequests': '已载入 {{count}} 条', 'self.exactMatch': '精确匹配', 'self.advancedFilters': '高级筛选',
+  'self.observedUpstream': '上游账号', 'self.observedRoute': '中转模型', 'self.otherObservedId': '已指定其他 ID',
+  'self.searchObserved': '搜索模型、时间或协议',
+  'self.observedIdHint': '仅列出当前凭据已载入请求中的上游和中转模型，显示最近调用的模型、时间和协议。可在高级筛选中输入完整 ID。',
+  'self.noObservedIds': '已载入的请求中暂无可选的上游或中转模型。可在高级筛选中输入完整 ID。',
   'self.invalidCredential': '凭据无效或已失效，请检查后重试。', 'self.readPermissionDenied': '当前凭据没有读取这项自助数据的权限。',
   'self.resourceMissing': '这项记录不存在或不属于当前凭据。', 'self.rateLimited': '请求过于频繁，请稍后重试。',
   'self.temporarilyUnavailable': '自助查询服务暂时不可用，请稍后重试。', 'self.invalidFilter': '筛选条件无效，请检查后重试。',
@@ -1436,6 +1454,17 @@ const en = {
   'request.actions': 'Actions', 'request.tokenUnit': 'tokens', 'request.filterBy': 'Filter requests by {{name}}',
   'modelPicker.unknown': 'Source not provided',
   'providers.title': 'Upstream services', 'providers.description': 'Manage provider accounts, authorization, and network connections used for model calls. Connection or credential changes affect model requests using that account.',
+  'quota.history': 'Quota cycle history', 'quota.older': 'Previous 7 days', 'quota.newer': 'Next 7 days',
+  'quota.historyEmpty': 'No completed cycles recorded for this range.',
+  'quota.historyFailed': 'Could not load quota history. Try again.',
+  'quota.historyRange': 'Resets from {{from}} to {{to}} (end excluded)',
+  'quota.historyFirst': 'First observation in cycle: {{time}}',
+  'quota.historyFirstBalance': 'First observed balance: {{value}} · Weekly remaining then: {{weekly}}',
+  'quota.historyObserved': 'Last observation before reset: {{time}}',
+  'quota.historyUsed': 'Used: {{value}}', 'quota.historyWeekly': 'Weekly quota remaining at the same observation: {{value}}',
+  'quota.historyCosts': 'MTC costs and request counts by model and currency include only records processed so far. Reporting delays can leave even completed cycles incomplete. Cycles may overlap, so do not add them together.',
+  'quota.historyCost': '{{model}} · {{amount}} {{currency}} · Requests: {{count}}',
+  'quota.historyNoCost': 'No costs reported yet. This does not mean zero cost.', 'quota.historyUnknown': 'Unknown',
   'quota.errorPermission': 'Your current credential cannot read upstream quota for this tenant. Check your sign-in and read permissions.',
   'quota.errorCredential': 'The upstream credential is unavailable. Check this account’s authorization configuration.',
   'quota.errorSupplierAuthorization': 'The supplier denied quota-read authorization. Check this account’s upstream authorization.',
@@ -1687,6 +1716,8 @@ const en = {
   'routes.defaultModel': 'Default upstream model', 'routes.accountMappingHint': 'Set a different model name for each account that needs one. Other accounts use the default.',
   'routes.useDefault': 'Use default', 'routes.setModel': 'Set model', 'routes.newGroup': '{{name}} (new)', 'routes.unnamedCredential': 'Unnamed credential',
   'routes.assignedOnly': 'In a model group or granted directly', 'routes.expandSources': 'Show {{count}} mappings', 'routes.foldSources': 'Hide mappings',
+  'routes.priorityScope': 'For mappings with the same name and protocol, lower numbers mean higher priority. Equal values are tied. Accounts in one mapping share a priority. Use separate mappings to rank accounts individually. Actual routing also depends on authorization, account health, session preferences, and group strategies.',
+  'routes.priorityPreview': 'Configured priorities', 'routes.priorityTie': 'Tied', 'routes.currentDraft': 'Current draft',
   'routes.createTitle': 'Create relay model', 'routes.publicModel': 'Client request name', 'routes.upstream': 'Upstream accounts',
   'routes.upstreamModel': 'Upstream model name', 'routes.protocol': 'Protocol', 'routes.generation': 'Asynchronous multimodal generation',
   'routes.priority': 'Priority', 'routes.empty': 'No relay models for this tenant', 'routes.create': 'Create relay model', 'routes.created': 'Relay model created',
@@ -1883,7 +1914,7 @@ const en = {
   'status.queued': 'Queued', 'status.running': 'Running', 'status.cancelling': 'Cancelling', 'status.succeeded': 'Succeeded', 'status.failed': 'Failed', 'status.cancelled': 'Cancelled',
   'auth.api-key': 'API credential', 'auth.oauth': 'OAuth', 'auth.none': 'No authentication',
   'auth.api_key': 'API credential', 'auth.legacy': 'Other authentication',
-  'billingUnit.job': 'Job', 'billingUnit.second': 'Second', 'billingUnit.image': 'Image', 'billingUnit.megapixel': 'Megapixel',
+  'billingUnit.job': 'Job', 'billingUnit.second': 'Second', 'billingUnit.image': 'Image', 'billingUnit.megapixel': 'Megapixel', 'billingUnit.million_tokens': 'Million tokens',
   'self.title': 'Requests and usage', 'self.subtitle': 'Review requests, usage, and sessions, or create image and video jobs.',
   'self.placeholder': 'Enter a client credential', 'self.balance': 'Available balance ({{currency}})', 'self.stableCredential': 'Current credential',
   'self.concurrency': 'Concurrency', 'self.allowedModels': 'Models', 'self.recent': 'Recent requests', 'self.conversations': 'Conversations',
@@ -1913,6 +1944,10 @@ const en = {
   'self.edgesTruncated': 'Some relationships are not shown.',
   'self.historyHint': 'Filter records by time, model, status, or request ID.',
   'self.loadedRequests': '{{count}} loaded', 'self.exactMatch': 'Exact match', 'self.advancedFilters': 'Advanced filters',
+  'self.observedUpstream': 'Upstream account', 'self.observedRoute': 'Relay model', 'self.otherObservedId': 'Other ID specified',
+  'self.searchObserved': 'Search by model, time or protocol',
+  'self.observedIdHint': 'Only upstreams and relay models from requests loaded for this credential are listed. Each shows the most recent model, time and protocol. Enter a full ID in Advanced filters.',
+  'self.noObservedIds': 'No upstreams or relay models are available in the loaded requests. Enter a full ID in Advanced filters.',
   'self.invalidCredential': 'The credential is invalid or no longer active.', 'self.readPermissionDenied': 'This credential cannot read the requested self-service data.',
   'self.resourceMissing': 'This record does not exist or does not belong to this credential.', 'self.rateLimited': 'Too many requests. Try again shortly.',
   'self.temporarilyUnavailable': 'Self-service queries are temporarily unavailable. Try again shortly.', 'self.invalidFilter': 'The filters are invalid. Check them and try again.',
@@ -1989,8 +2024,8 @@ interface I18nValue {
 const I18nContext = createContext<I18nValue | undefined>(undefined);
 
 function readPreferences() {
-  const language = localStorage.getItem('mtc-locale');
-  const color = localStorage.getItem('mtc-theme');
+  const language = readPreference('mtc-locale');
+  const color = readPreference('mtc-theme');
   const localePreference: Locale | 'auto' = language === 'zh-CN' || language === 'en' ? language : 'auto';
   const themePreference: Theme | 'auto' = color === 'dark' || color === 'light' ? color : 'auto';
   const preferred = navigator.languages?.find(value => /^(zh|en)(-|$)/i.test(value)) ?? navigator.language;
@@ -2020,9 +2055,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = locale;
   }, [locale]);
-  function save(key: string, value: string) {
-    if (value === 'auto') localStorage.removeItem(key);
-    else localStorage.setItem(key, value);
+  function save(key: 'mtc-locale' | 'mtc-theme', value: string) {
+    writePreference(key, value === 'auto' ? null : value);
     update(readPreferences());
   }
   const value = useMemo<I18nValue>(() => ({

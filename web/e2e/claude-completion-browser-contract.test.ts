@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { editProviderAccount } from './support/provider-account-navigation.js';
-import { fileURLToPath } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { chromium } from 'playwright';
 import { authorizationJourneyCopy } from '../src/operator/authorizationJourneyCopy.js';
 import { claudeCompletionLimits } from '../src/operator/authorizationCode.js';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { quotaBatchFixtureResponse } from './support/quota-batch.js';
 
 declare global {
@@ -18,12 +17,10 @@ declare global {
   }
 }
 
+const getOrigin = fixtureOrigin(['authorization-code']);
+
 async function fixture(context: TestContext, { locale = 'en', reauthorize = false, expiresIn = 600_000, scopeControls = false } = {}) {
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  context.after(() => server.close());
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   context.after(() => browser.close());
   const page = await browser.newPage();

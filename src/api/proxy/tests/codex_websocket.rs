@@ -835,7 +835,7 @@ where
             let event: Value = serde_json::from_str(&message).unwrap();
             if matches!(
                 event["type"].as_str(),
-                Some("response.completed" | "response.failed" | "error")
+                Some("response.completed" | "response.incomplete" | "response.failed" | "error")
             ) {
                 return event;
             }
@@ -1290,6 +1290,9 @@ async fn websocket_non_native_history_prewarm_and_output_replay() {
     wait_for_request_settlement(&fixture, 2).await;
     gateway.abort();
 }
+
+#[cfg(feature = "experimental-plugin-revisions")]
+mod terminal;
 
 #[cfg(feature = "experimental-plugin-revisions")]
 #[tokio::test]

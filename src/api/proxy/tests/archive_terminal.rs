@@ -1,7 +1,9 @@
 use super::*;
 
 #[tokio::test]
-async fn discarded_attempts_retain_distinct_originals_without_overwriting_final_response() {
+async fn cancelled_error_preview_keeps_the_full_original_separate_from_discarded_attempts() {
+    use futures_util::{StreamExt, stream};
+
     let directory = tempfile::tempdir().unwrap();
     let state = AppState::initialize(crate::config::Config::for_test(format!(
         "sqlite://{}?mode=rwc",
@@ -14,19 +16,10 @@ async fn discarded_attempts_retain_distinct_originals_without_overwriting_final_
         request_id: Uuid::now_v7(),
         reservation_id: Uuid::now_v7(),
     };
-    let final_body = Bytes::from_static(b"data: final supplier response\n\n");
-    for (ordinal, subattempt, byte) in [(1, 0, 1), (1, 1, 2), (2, 0, 3)] {
-        let body = if ordinal == 2 {
-            final_body.clone()
-        } else {
-            Bytes::from(vec![byte; 256 * 1024])
-        };
+    for (subattempt, byte) in [(0, 1), (1, 2)] {
+        let body = Bytes::from(vec![byte; 256 * 1024]);
         let response = UpstreamResponse::Prefetched {
-            status: if ordinal == 2 {
-                StatusCode::OK
-            } else {
-                StatusCode::TOO_MANY_REQUESTS
-            },
+            status: StatusCode::TOO_MANY_REQUESTS,
             headers: HeaderMap::new(),
             version: http::Version::HTTP_11,
             content_length: None,
@@ -37,22 +30,37 @@ async fn discarded_attempts_retain_distinct_originals_without_overwriting_final_
                     .collect::<Vec<_>>(),
             )),
         };
-        if ordinal == 2 {
-            drop(response.with_original_archive_capture(&state, identity));
-        } else {
-            drop(response.with_discarded_attempt_capture(
-                &state,
-                identity,
-                crate::archive::RawResponseAttempt {
-                    subattempt,
-                    outbound_attempt: ordinal,
-                    upstream_account_id: Uuid::now_v7(),
-                    model_route_id: Uuid::now_v7(),
-                    status_code: 429,
-                },
-            ));
-        }
+        drop(response.with_discarded_attempt_capture(
+            &state,
+            identity,
+            crate::archive::RawResponseAttempt {
+                subattempt,
+                outbound_attempt: 1,
+                upstream_account_id: Uuid::now_v7(),
+                model_route_id: Uuid::now_v7(),
+                status_code: 429,
+            },
+        ));
     }
+    let final_body = Bytes::from_static(br#"{"error":{"code":"model_not_found"}}"#);
+    let (release, tail) = tokio::sync::oneshot::channel();
+    let response = UpstreamResponse::Prefetched {
+        status: StatusCode::NOT_FOUND,
+        headers: HeaderMap::new(),
+        version: http::Version::HTTP_11,
+        content_length: Some(final_body.len() as u64),
+        stream: Box::pin(
+            stream::iter([Ok(final_body.slice(..10))])
+                .chain(stream::once(async move { Ok(tail.await.unwrap()) })),
+        ),
+    };
+    let mut preview = Box::pin(upstream_error::read_response_diagnostic_preserving(
+        response,
+        Some((&state, identity)),
+    ));
+    assert!(futures_util::poll!(preview.as_mut()).is_pending());
+    drop(preview);
+    release.send(final_body.slice(10..)).unwrap();
     tokio::time::timeout(Duration::from_secs(10), state.drain_proxy_tasks())
         .await
         .unwrap();

@@ -210,27 +210,20 @@ pub(super) async fn write_metered_request_fact_in_transaction(
     direction: i64,
 ) -> Result<(), AppError> {
     if project_session_rollups {
-        add_request_fact_to_session_rollup_in_transaction(transaction, request_id, direction)
-            .await?;
+        super::super::session_rollup::add_request_fact_to_session_rollup_with_stats_gate_held(
+            transaction,
+            request_id,
+            direction,
+        )
+        .await?;
     }
-    update_metered_request_analysis_in_transaction(
-        transaction,
-        request_id,
-        "usage_analysis_hourly",
-        "hour_bucket",
-        3_600_000,
-        direction,
-    )
-    .await?;
-    update_metered_request_analysis_in_transaction(
-        transaction,
-        request_id,
-        "usage_analysis_daily",
-        "day_bucket",
-        86_400_000,
-        direction,
-    )
-    .await?;
+    let audio =
+        update_metered_request_analysis_in_transaction(transaction, request_id, direction).await?;
+    // The daily upsert preserves audio-transcription in its conflict key.
+    // Use the actual fact (including during reversal), not the incoming receipt.
+    if !audio {
+        return Ok(());
+    }
     for (table, bucket_column, divisor) in [
         (
             "generation_usage_dimensions_hourly",
@@ -270,12 +263,60 @@ pub(super) async fn write_metered_request_fact_in_transaction(
 async fn update_metered_request_analysis_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
-    table: &str,
-    bucket_column: &str,
-    divisor: i64,
     direction: i64,
-) -> Result<(), AppError> {
-    let statement = format!(
+) -> Result<bool, AppError> {
+    use std::sync::LazyLock;
+    let statement = if transaction.as_mut().backend_name() == "PostgreSQL" {
+        // Consume the hourly RETURNING row before the daily upsert. Both
+        // directions use the same locked fact, including placeholder reversal.
+        static BOTH: LazyLock<String> = LazyLock::new(|| {
+            let hourly = analysis_sql("usage_analysis_hourly", "hour_bucket", 3_600_000, "fact");
+            let daily = analysis_sql(
+                "usage_analysis_daily",
+                "day_bucket",
+                86_400_000,
+                "fact CROSS JOIN hourly AS done(written_protocol)",
+            );
+            format!(
+                "WITH fact AS MATERIALIZED (SELECT * FROM request_stats_facts WHERE request_id=$1),
+                     hourly AS ({hourly}) {daily}"
+            )
+        });
+        BOTH.as_str()
+    } else {
+        static HOURLY: LazyLock<String> = LazyLock::new(|| {
+            analysis_sql(
+                "usage_analysis_hourly",
+                "hour_bucket",
+                3_600_000,
+                "request_stats_facts",
+            )
+        });
+        static DAILY: LazyLock<String> = LazyLock::new(|| {
+            analysis_sql(
+                "usage_analysis_daily",
+                "day_bucket",
+                86_400_000,
+                "request_stats_facts",
+            )
+        });
+        sqlx::query(sqlx::AssertSqlSafe(HOURLY.as_str()))
+            .bind(request_id)
+            .bind(direction)
+            .execute(&mut **transaction)
+            .await?;
+        DAILY.as_str()
+    };
+    let protocol: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(statement))
+        .bind(request_id)
+        .bind(direction)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    Ok(protocol.as_deref() == Some("audio-transcription"))
+}
+
+fn analysis_sql(table: &str, bucket_column: &str, divisor: i64, source: &str) -> String {
+    format!(
         r#"INSERT INTO {table} (
                tenant_id, key_id, {bucket_column}, source_kind, model, protocol, status_class,
                error_code, upstream_account_id, model_route_id, service_tier, currency,
@@ -311,7 +352,7 @@ async fn update_metered_request_analysis_in_transaction(
                   CAST($2 AS BIGINT) * (CASE WHEN duration_ms > 30000 AND duration_ms <= 60000 THEN 1 ELSE 0 END),
                   CAST($2 AS BIGINT) * (CASE WHEN duration_ms > 60000 THEN 1 ELSE 0 END),
                   CAST($2 AS BIGINT) * (cost_micros)
-             FROM request_stats_facts WHERE request_id = $1
+             FROM {source} WHERE request_id = $1
            ON CONFLICT (tenant_id, key_id, {bucket_column}, source_kind, model, protocol,
                         status_class, error_code, upstream_account_id, model_route_id,
                         service_tier, currency)
@@ -335,12 +376,7 @@ async fn update_metered_request_analysis_in_transaction(
                duration_bucket_9 = {table}.duration_bucket_9 + excluded.duration_bucket_9,
                duration_bucket_10 = {table}.duration_bucket_10 + excluded.duration_bucket_10,
                duration_bucket_11 = {table}.duration_bucket_11 + excluded.duration_bucket_11,
-               cost_micros = {table}.cost_micros + excluded.cost_micros"#,
-    );
-    sqlx::query(sqlx::AssertSqlSafe(statement))
-        .bind(request_id)
-        .bind(direction)
-        .execute(&mut **transaction)
-        .await?;
-    Ok(())
+               cost_micros = {table}.cost_micros + excluded.cost_micros
+           RETURNING protocol"#,
+    )
 }

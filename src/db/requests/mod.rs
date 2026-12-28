@@ -38,13 +38,20 @@ pub(crate) use lifecycle::{
     StartedProxyRequest, SwitchProxyCandidateInput, insert_request_started_record_in_transaction,
     lock_request_event_cursor, publish_request_started_with_obligation_in_transaction,
     record_request_finished_in_transaction, record_request_finished_with_stats_in_transaction,
-    request_event_candidate_after_lock,
+    request_event_candidate_after_lock, try_request_event_cursor,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{
     allocate_request_event_cursor, claim_request_event_locator, claim_request_record_locator,
 };
 pub use metered_usage_write::MeteredUsageWriteTask;
+#[cfg(test)]
+pub(super) async fn project_request_usage_fixture(
+    tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    request_id: &str,
+) -> Result<(), crate::error::AppError> {
+    metered_usage_write::write_metered_request_fact_in_transaction(tx, request_id, false, 1).await
+}
 pub(crate) use operational_terminal::{
     ExpiredProxyOwnerScan, PendingProxyOperationalTerminal, PendingProxyOperationalTerminalAck,
 };

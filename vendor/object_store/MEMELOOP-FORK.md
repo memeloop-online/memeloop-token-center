@@ -11,3 +11,6 @@ their string representation; HTTP and signing formats remain explicit UTC.
 Use the shared parser and formatter documented in [duration-compat](../duration-compat/README.md).
 Upstream issue tracking for duration config: apache/arrow-rs-object-store#908.
 Remove the fork when upstream provides equivalent maintained date and duration APIs.
+
+The retry adapter also exposes bounded, typed failure diagnostics to the host.
+Keep HTTP methods allowlisted and never log raw transport errors, URLs or bodies.

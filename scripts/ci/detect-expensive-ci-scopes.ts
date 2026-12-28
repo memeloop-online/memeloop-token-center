@@ -91,10 +91,11 @@ const verifiedPr = eventName === 'pull_request' && merge !== undefined && paths.
 // ignored cases run only against the release binary, so keep them in scope.
 const rustTestsOnly = verifiedPr && paths.every(path =>
   /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
-// Proxy fixtures can need a signed binary, but neither they nor the Cucumber
-// steps are inputs to the browser app or the migration CLI.
+// Both Rust module trees are under #[cfg(test)] in api/proxy.rs and db/mod.rs.
+// Keep signed fixtures and archive selection independent of web and migration.
+const requestUnitTest = /^src\/(?:api\/proxy\/tests|db\/tests\/terminal_stats_write)(?:\/\w+)*\.rs$/;
 const requestTestsOnly = verifiedPr && paths.every(path =>
-  /^(?:tests\/cucumber|(?:tests\/steps|src\/api\/proxy\/tests)(?:\/\w+)+)\.rs$/.test(path));
+  requestUnitTest.test(path) || /^tests\/(?:cucumber|steps(?:\/\w+)+)\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
@@ -135,7 +136,48 @@ const runtimeInputs = new Set([
 // database migrations. Keep schema and plugin code on its image-build path.
 const serviceOnly = (path: string) => runtimeInputs.has(path) || requestModule.test(path)
   || /^src\/db\/migrations(?:\/\w+)*\.rs$/.test(path);
-const installerUnchanged = rustTestsOnly || (verifiedPr && paths.every(serviceOnly));
+
+// The scope check runs before npm install. For workflow edits require the
+// standalone Buildx setup, build and runtime test to be byte-for-byte unchanged.
+function sameInstallerRecipe(base: string): boolean {
+  const recipe = (tree: string) => {
+    const workflow = execFileSync('git', ['--no-replace-objects', 'show', `${tree}:.github/workflows/ci.yml`], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+    });
+    const steps = workflow.split(/^      - /m);
+    const builds = steps.filter(step => step.includes('\n          file: Dockerfile.plugin-installer\n'));
+    if (builds.length !== 1) return undefined;
+    const index = steps.indexOf(builds[0]!);
+    if (!steps[index - 1]?.startsWith('uses: ./.github/actions/setup-hosted-buildx\n')
+      || !steps[index + 1]?.includes('run: node --test tests/ops/plugin-installer-image-contract.test.ts\n')) return undefined;
+    return steps.slice(index - 1, index + 2).join('      - ');
+  };
+  try {
+    const before = recipe(base);
+    return before !== undefined && before === recipe('HEAD');
+  } catch {
+    return false;
+  }
+}
+
+// Only reviewed test/CI changes can substitute the same-revision assembly
+// contract. Never infer eligibility from the absence of a known build input.
+const installerTestInputs = new Set([
+  '.config/nextest.toml', '.github/workflows/compact-carrier.yml',
+  '.github/workflows/conversation-objects.yml', '.github/workflows/request-capture-timing.yml',
+  '.github/workflows/ci.yml', 'scripts/ci/detect-expensive-ci-scopes.ts',
+  'scripts/ci/migration-sqlite.ts', 'scripts/ci/run-release-source-contracts.ts',
+  '.github/actions/archive-contract/archive.ts',
+  'src/db/requests/conversations/archive_readiness_tests.rs', 'tests/cucumber.rs',
+  'tests/ops/ci-scope-contract.test.ts', 'tests/ops/release-packaging-contract.test.ts',
+  'tests/ops/helm-packaging-contract.test.ts', 'tests/ops/candidate-publish-contract.test.ts',
+  'tests/ops/session-detail-bounded-query-contract.test.ts', 'tests/ops/session-list-bounded-query-contract.test.ts',
+]);
+const assemblyCoversInstaller = verifiedPr && memory && paths.every(path =>
+  installerTestInputs.has(path) || requestUnitTest.test(path) || /^(?:web\/e2e|tests\/deployment)\//.test(path)
+  || /^\.github\/actions\/(?:archive-contract|archive-rustfs|install-signed-host-fixture|local-debian-tools|prepare-signed-host|restore-gateway|rust-cache)\/action\.yml$/.test(path))
+  && (!paths.includes('.github/workflows/ci.yml') || sameInstallerRecipe(merge.base));
+const installerUnchanged = rustTestsOnly || (verifiedPr && paths.every(serviceOnly)) || assemblyCoversInstaller;
 const pluginInstaller = fullCoverage || (!installerUnchanged && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
 
 const forwardingInputs = new Set([
@@ -144,10 +186,15 @@ const forwardingInputs = new Set([
   'src/plugin/provider_forward.rs',
   'src/plugin/provider_forward/retry.rs',
 ]);
-// Browser fixtures exercise forwarding through mocks. Session detail, however,
-// reads conversations.rs directly; other source readers stay outside the list.
+// The mock browser suite reads these Rust files directly. The separate
+// web-e2e job still exercises the actual server for runtime changes.
+const browserSourceInputs = new Set([
+  'src/api/web.rs',
+  'src/provider/catalog.rs',
+  'src/db/credentials/service_tokens.rs',
+]);
 const browserUnchanged = verifiedPr && paths.every(path =>
-  path !== 'src/db/requests/conversations.rs' && (serviceOnly(path) || forwardingInputs.has(path)));
+  !browserSourceInputs.has(path) && (/^src\/.+\.rs$/.test(path) || path.startsWith('tests/ops/') || runtimeInputs.has(path) || forwardingInputs.has(path)));
 const browserContracts = web && !browserUnchanged;
 
 // The migrate CLI and the fixed PostgreSQL plan probes do not run proxy routing
@@ -160,9 +207,8 @@ const migration = rust && !rustTestsOnly && !requestTestsOnly && !migrationUncha
 // CNPG backup contracts exercise Docker, pinned fixture images and deployment
 // preparations. Keep verified PRs on the full path for backup, deployment, CI
 // and Node toolchain changes; unrelated verified PRs can skip the fixtures.
-const backupRoots = [
-  '.github/actions/', '.github/workflows/', 'charts/', 'scripts/ci/', 'scripts/deploy/', 'tests/deployment/',
-];
+const deploymentRoots = ['charts/', 'scripts/deploy/', 'tests/deployment/'];
+const backupRoots = ['.github/actions/', '.github/workflows/', 'scripts/ci/', ...deploymentRoots];
 const backupFiles = new Set(['package.json', 'package-lock.json', 'tsconfig.scripts.json']);
 const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) =>
   backupFiles.has(path) || backupRoots.some((root) => path.startsWith(root)));
@@ -170,20 +216,38 @@ const backup = eventName !== 'pull_request' || !verifiedPr || paths.some((path) 
 // Archive checks were a separate PR workflow. Keep the original path scope,
 // including both sides of moves, and never skip on an unverifiable merge.
 if (eventName === 'pull_request' && verifiedMergeMode) {
+  // CI-only changes still exercise the backup fixtures, but need no remote schemas.
+  const schemaFiles = new Set([
+    ...backupFiles, 'scripts/ci/fixture-image.ts', 'scripts/ci/backup-egress-mirror-provenance.ts',
+    'tests/ops/helm-packaging-contract.test.ts', 'tests/ops/archive-budget-rollout.test.ts',
+    'tests/ops/contract-helpers.ts',
+  ]);
+  const schemas = !verifiedPr || paths.some(path =>
+    schemaFiles.has(path) || deploymentRoots.some(root => path.startsWith(root)));
+  appendFileSync(outputValue, `schemas=${schemas}\n`, 'utf8');
+  // Integration binaries cannot import #[cfg(test)] modules of the library.
+  // Mixed changes that touch Cucumber steps still need the integration job.
+  const unitOnly = rustTestsOnly || (requestTestsOnly && paths.every(path => path.startsWith('src/')));
+  appendFileSync(outputValue, `unit_only=${unitOnly}\n`, 'utf8');
   const archiveFiles = new Set([
     'src/worker.rs', 'src/gateway_body.rs', 'src/api/audio.rs', 'src/api/auth.rs',
     'src/api/traffic.rs', 'src/api/sse/unique_json.rs', 'src/api/session_reading.rs',
     'src/api/proxy.rs', 'src/api/proxy/request_source.rs', 'src/api/proxy/buffered_upstream.rs',
     'src/api/proxy/persistence.rs', 'src/api/proxy/streaming.rs', 'src/api/proxy/upstream_response.rs',
-    'src/api/proxy/tests/archive_terminal.rs', 'src/api/proxy/tests/gateway_persistence.rs',
     '.github/workflows/conversation-objects.yml', '.github/workflows/ci.yml',
-    'scripts/ci/detect-expensive-ci-scopes.ts',
+  ]);
+  // These leaves run in nextest, not the archive harness. Keep shared test
+  // modules and new database tests in scope until reviewed individually.
+  const suiteOnlyDbTests = new Set([
+    'src/db/tests/proxy_lifecycle.rs',
+    'src/db/tests/terminal_stats_write/recovery.rs',
   ]);
   const archiveRoots = [
     'src/archive/', 'src/db/', 'src/gateway_body/', 'src/response_archive_spool/',
     '.github/actions/local-postgres/', '.github/actions/archive-rustfs/', '.github/actions/archive-contract/',
   ];
-  const archive = !verifiedPr || paths.some(path => archiveFiles.has(path) || archiveRoots.some(root => path.startsWith(root)));
+  const archive = !verifiedPr || paths.some(path =>
+    !suiteOnlyDbTests.has(path) && (archiveFiles.has(path) || archiveRoots.some(root => path.startsWith(root))));
   appendFileSync(outputValue, `archive=${String(archive)}\n`, 'utf8');
 }
 

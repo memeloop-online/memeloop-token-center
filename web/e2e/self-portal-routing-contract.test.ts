@@ -34,12 +34,11 @@ test('overview and generation creation remain separate page boundaries', async (
 });
 
 test('credential-bound portal work is abortable and remounts on identity generation', async () => {
-  const [portal, requests, sessions, generate, generations, overview] = await Promise.all([
+  const [portal, requests, sessions, generate, overview] = await Promise.all([
     readFile(new URL('../src/self/SelfPortal.tsx', import.meta.url), 'utf8'),
     readFile(new URL('../src/self/RequestsPage.tsx', import.meta.url), 'utf8'),
     readFile(new URL('../src/self/SessionsPage.tsx', import.meta.url), 'utf8'),
     readFile(new URL('../src/self/GeneratePage.tsx', import.meta.url), 'utf8'),
-    readFile(new URL('../src/self/GenerationsPage.tsx', import.meta.url), 'utf8'),
     readFile(new URL('../src/self/OverviewPage.tsx', import.meta.url), 'utf8'),
   ]);
   assert.match(portal, /authSequence\.current \+= 1/);
@@ -50,9 +49,6 @@ test('credential-bound portal work is abortable and remounts on identity generat
   assert.match(requests, /requestController\.current\?\.abort\(\)/);
   assert.match(sessions, /setSessions\(\[\]\)/);
   assert.match(generate, /setPrompt\(''\)/);
-  assert.match(generations, /setJobs\(\[\]\)/);
-  assert.match(generations, /startCompletionPolling\(refresh, 1_000\)/);
-  assert.doesNotMatch(generations, /setInterval/);
   assert.match(overview, /['"]\/self\/v1\/key['"]/);
   assert.match(overview, /return \(\) => controller\.abort\(\)/);
 });

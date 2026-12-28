@@ -1537,33 +1537,36 @@ impl BodyCarrier {
         ))
     }
 
-    /// Release only confirmed offloaded allocation owners. Callers can cancel
-    /// this wait by dropping the future; failed writes retain the RAM source.
+    /// Wait for an existing writer, but never retry a failed write here.
+    /// Failure or cancellation leaves unconfirmed segments in RAM for their owners.
     pub(crate) async fn seal_to_objects(self: &Arc<Self>) -> Result<(), AppError> {
-        if self.published.lock().unwrap().is_some() {
-            return Ok(());
-        }
-        if self.archive.is_none() {
-            return Err(AppError::internal("carrier_object_capability_missing"));
-        }
         loop {
+            if self.published.lock().unwrap().is_some() {
+                return Ok(());
+            }
+            if self.archive.is_none() {
+                return Err(AppError::internal("carrier_object_capability_missing"));
+            }
             match self.offload_one().await {
                 Ok(true) => {}
-                Ok(false) => {
-                    if self
-                        .segments
-                        .iter()
-                        .any(|slot| matches!(&*slot.lock().unwrap(), Segment::Packed(_)))
-                    {
-                        return Err(AppError::storage(
-                            "carrier_response_requires_stream_publication",
-                        ));
-                    }
-                    return Ok(());
-                }
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+                Ok(false) => break,
+                Err(AppError::Storage {
+                    code: "carrier_spill_in_progress",
+                    ..
+                }) => drop(self.offload.lock().await),
+                Err(error) => return Err(error),
             }
         }
+        if self
+            .segments
+            .iter()
+            .any(|slot| matches!(&*slot.lock().unwrap(), Segment::Packed(_)))
+        {
+            return Err(AppError::storage(
+                "carrier_response_requires_stream_publication",
+            ));
+        }
+        Ok(())
     }
 
     /// Bounded independently-owned replay output; its lease follows Bytes

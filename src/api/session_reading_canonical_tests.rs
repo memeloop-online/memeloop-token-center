@@ -81,14 +81,6 @@ async fn canonical_training_reads_complete_prefix_without_legacy_root_and_fails_
         sqlx::query("INSERT INTO context_nodes (tenant_id,node_hash,parent_hash,atom_hash,depth,created_at) VALUES ($1,$2,$3,$4,$5,1) ON CONFLICT DO NOTHING")
             .bind(key.tenant_id.to_string()).bind(&node.node_hash).bind(&node.parent_hash).bind(&node.atom_hash).bind(i64::try_from(node.depth).unwrap()).execute(&inspection).await.unwrap();
     }
-    sqlx::query("UPDATE conversation_observations SET leaf_node_hash=$1 WHERE request_id=$2")
-        .bind(&nodes.last().unwrap().node_hash)
-        .bind(request.to_string())
-        .execute(&inspection)
-        .await
-        .unwrap();
-    inspection.close().await;
-
     assert!(
         state
             .archive
@@ -113,6 +105,54 @@ async fn canonical_training_reads_complete_prefix_without_legacy_root_and_fails_
         "tenant_external_id=canonical-training&key_id={}",
         key.key_id
     );
+    let dialogue_path = format!("/self/v1/sessions/{session}/requests/{request}/dialogue");
+    let operator_path =
+        format!("/internal/v1/sessions/{session}/requests/{request}/dialogue?{query}");
+    let readers = [
+        (dialogue_path.as_str(), owner.key.as_str()),
+        (operator_path.as_str(), service.token.as_str()),
+    ];
+    // Identity and body objects exist, but publication of the leaf is pending.
+    sqlx::query("UPDATE conversation_observations SET leaf_node_hash=NULL WHERE request_id=$1")
+        .bind(request.to_string())
+        .execute(&inspection)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversation_projection_outbox
+        (request_id,tenant_id,key_id,principal_id,request_json,hints_json,observed_at)
+        VALUES ($1,$2,$3,$4,'{}','{}',$5)",
+    )
+    .bind(request.to_string())
+    .bind(key.tenant_id.to_string())
+    .bind(key.key_id.to_string())
+    .bind(key.principal_id.to_string())
+    .bind(crate::db::unix_millis())
+    .execute(&inspection)
+    .await
+    .unwrap();
+    for (path, token) in readers {
+        let response = http(&state, "GET", path, token).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["error"]["code"], "conflict");
+        assert!(body["error"]["message"].is_string());
+        assert!(body["error"]["message_en"].is_string());
+        assert!(body.get("turns").is_none());
+    }
+    let mut publication = state.db.begin_write_transaction().await.unwrap();
+    sqlx::query("UPDATE conversation_observations SET leaf_node_hash=$1 WHERE request_id=$2")
+        .bind(&nodes.last().unwrap().node_hash)
+        .bind(request.to_string())
+        .execute(&mut *publication)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE conversation_projection_outbox SET projected_at=$1, statistics_outcome='session_body' WHERE request_id=$2")
+        .bind(crate::db::unix_millis()).bind(request.to_string()).execute(&mut *publication).await.unwrap();
+    publication.commit().await.unwrap();
+    inspection.close().await;
     let route = format!("/internal/v1/sessions/{session}/requests/{request}/training?{query}");
     let response = http(&state, "GET", &route, &service.token).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -154,20 +194,26 @@ async fn canonical_training_reads_complete_prefix_without_legacy_root_and_fails_
     );
     assert_eq!(records[4]["parts"][0]["text"], "完整答案");
 
-    let dialogue_path = format!("/self/v1/sessions/{session}/requests/{request}/dialogue");
-    let response = http(&state, "GET", &dialogue_path, &owner.key).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    for (index, turn) in body["turns"].as_array().unwrap().iter().enumerate() {
-        for (part, original) in turn["parts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .zip(records[index + 1]["parts"].as_array().unwrap())
-        {
-            for (key, value) in original.as_object().unwrap() {
-                assert_eq!(&part[key], value);
+    for (path, token) in readers {
+        let response = http(&state, "GET", path, token).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["session_id"], session.to_string());
+        assert_eq!(body["request_id"], request.to_string());
+        assert_eq!(body["turns"].as_array().unwrap().len(), 4);
+        assert_eq!(body["turns"][3]["parts"][0]["text"], "完整答案");
+        for (index, turn) in body["turns"].as_array().unwrap().iter().enumerate() {
+            for (part, original) in turn["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(records[index + 1]["parts"].as_array().unwrap())
+            {
+                for (key, value) in original.as_object().unwrap() {
+                    assert_eq!(&part[key], value);
+                }
             }
         }
     }

@@ -416,9 +416,10 @@ function policyDraft(selection: NetworkProxySelection, strategies: NetworkProxyS
   };
 }
 
-export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsState = 'ready', initialAccountId, onChanged, closeRequest, embedded = false, disabled = false, onEditingChange, onPolicySaved }: WorkspaceProps & {
+export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsState = 'ready', initialAccountId, onChanged, closeRequest, embedded = false, disabled = false, onEditingChange, onPolicySaved, blockOwnerOnRead = true }: WorkspaceProps & {
   embedded?: boolean;
   disabled?: boolean;
+  blockOwnerOnRead?: boolean;
   onEditingChange?: (editing: boolean) => void;
   onPolicySaved?: (saved: NetworkProxySelection) => void;
   accounts: UpstreamAccount[];
@@ -475,9 +476,10 @@ export function NetworkProxyPolicyWorkspace({ token, tenant, accounts, accountsS
 
   useNavigationGuard(async () => !embedded || await requestClose());
   useLayoutEffect(() => {
-    onEditingChange?.(dirty || busy);
+    // Account details can close during a read. A save still owns its follow-up read.
+    onEditingChange?.(dirty || (busy && (blockOwnerOnRead || pendingWrite.current !== null)));
     return () => onEditingChange?.(false);
-  }, [dirty, busy, onEditingChange]);
+  }, [dirty, busy, blockOwnerOnRead, onEditingChange]);
 
   function changeDraft(change: Partial<PolicyDraft>) {
     setDraft(current => ({ ...current, ...change }));

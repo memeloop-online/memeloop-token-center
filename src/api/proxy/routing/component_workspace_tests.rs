@@ -54,7 +54,6 @@ async fn component_body_preparation_retains_only_the_dispatched_prepared_body() 
         component_context: Some(context),
         responses_chat: None,
         upstream_path: "/v1/chat/completions",
-        wait_for_compaction: false,
         compact_v2_bridge: false,
         wrap_compact_as_sse: false,
         responses_anthropic: None,

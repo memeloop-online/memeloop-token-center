@@ -21,28 +21,13 @@ runs:
       run: |
         set -euo pipefail
         printf 'Installing signed fixture %s@%s\n' "$FIXTURE_SOURCE" "$FIXTURE_DIGEST"
-        plugins="$RUNNER_TEMP/host-plugin-fixtures"
-        install_source="$FIXTURE_SOURCE"
-        # Self-hosted runners resolve GHCR through the configured Harbor
-        # pull-through cache while preserving the pinned digest and signer policy.
-        if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -n "${MTC_GHCR_MIRROR:-}" && "$FIXTURE_SOURCE" == ghcr.io/* ]]; then
-          install_source="${MTC_GHCR_MIRROR%/}/${FIXTURE_SOURCE#ghcr.io/}"
-        fi
-        proxy=()
-        if [[ "$RUNNER_ENVIRONMENT" == self-hosted ]]; then
-          proxy=(--egress-proxy "http://${GITHUB_CHECKOUT_PROXY_SERVICE_HOST:?}:${GITHUB_CHECKOUT_PROXY_SERVICE_PORT_DEPENDENCIES:?}")
-          # The pinned installer gives cosign a private HOME and XDG_CACHE_HOME.
-          installer=("${MTC_FIXTURE_BIN:?}")
-        else
-          installer=(docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges
-            --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
-            --mount "type=bind,src=$plugins,dst=/plugins"
-            --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER")
-          plugins=/plugins
-        fi
         install=(
-          "${installer[@]}" "$install_source@$FIXTURE_DIGEST" "${proxy[@]}" --plugin-dir "$plugins"
-          --allowed-source "$install_source"
+          docker run --rm --pull=never --read-only --cap-drop ALL --security-opt no-new-privileges
+          --user "$(id -u):$(id -g)" --env HOME=/tmp --tmpfs /tmp:rw,nosuid,nodev,size=64m
+          --mount "type=bind,src=$RUNNER_TEMP/host-plugin-fixtures,dst=/plugins"
+          --entrypoint /usr/local/bin/install-plugin-oci "$MTC_FIXTURE_INSTALLER"
+          "$FIXTURE_SOURCE@$FIXTURE_DIGEST" --plugin-dir /plugins
+          --allowed-source "$FIXTURE_SOURCE"
           --cosign-certificate-identity "https://github.com/memeloop-online/memeloop-token-center-example-plugins/.github/workflows/$FIXTURE_WORKFLOW@refs/heads/master"
           --cosign-certificate-oidc-issuer https://token.actions.githubusercontent.com
         )
@@ -55,14 +40,13 @@ runs:
           if [[ "$status" -eq 0 ]]; then
             exit 0
           fi
-          if [[ "$attempt" -eq 2 ]] ||
-             ! jq -e -Rs 'split("\n") | any(.[]; fromjson? |
-               .mtc_plugin_install == 1 and .stage == "install" and
-               (.category == "registry" or (.category == "signature" and
-                .cosign_operation == "verify" and (.exit_code == 1 or .exit_code == 10) and
-                .stderr_class == "unclassified")))' "$log" >/dev/null; then
+          if [[ "$attempt" -eq 2 ]]; then
             exit "$status"
           fi
+          jq -eRs 'split("\n") | first(.[] | fromjson? |
+            select(.mtc_plugin_install == 1 and .stage == "install") |
+            select(.category == "registry" or (.category == "signature" and .cosign_operation == "verify" and
+              (.exit_code == 1 or .exit_code == 10) and .stderr_class == "unclassified")))' "$log" >/dev/null || exit "$status"
           echo "::warning::Retrying signed fixture installation once in ${attempt}s with the same digest and signature verification"
           sleep "$attempt"
         done

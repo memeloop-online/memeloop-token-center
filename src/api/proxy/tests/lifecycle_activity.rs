@@ -130,26 +130,18 @@ async fn sixty_five_small_streams_keep_activity_and_settle_once() {
     )
     .await
     .expect("all 65 stream owners must exit");
-    // No new streams can arrive. Bound stalls in this batch, not the sum of
-    // 65 independent handoffs. Keep one drain future registered throughout;
-    // only a lower count can earn another interval, never writer churn.
-    let persistence = &fixture.state.persistence;
-    let drain = persistence.drain();
-    tokio::pin!(drain);
-    let mut remaining = persistence.pending_archives_for_test();
-    while tokio::time::timeout(Duration::from_secs(5), &mut drain)
-        .await
-        .is_err()
-    {
-        let pending = persistence.pending_archives_for_test();
-        assert!(
-            pending < remaining,
-            "archive handoff stalled: previous={remaining}, pending={pending}"
-        );
-        remaining = pending;
-    }
-    // Also fence gateway metadata and stream permits after the writers exit.
-    drain_archive_capture(&fixture).await;
+    // Writers may enqueue metadata before exiting. Fence them before the gateway drain.
+    fixture.state.persistence.drain_for_test().await;
+    // Idle stream owners do not imply that the independent SQLite writers
+    // have finished. Fence their handoffs before the worker claims its first batch.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        fixture.state.pending_terminals.drain().await;
+        fixture.state.responses_request_spool.drain_uploads().await;
+        fixture.state.routing_persistence.drain().await;
+        drain_archive_capture(&fixture).await;
+    })
+    .await
+    .expect("terminal, request upload, routing and archive writers must drain");
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     // Drive the worker's two queues in batches. Bound stalls, not the sum
     // of 65 real SQLite transactions. A deferred write is eligible next pass.

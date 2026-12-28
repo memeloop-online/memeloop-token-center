@@ -1,6 +1,7 @@
 use super::*;
 
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(10);
+const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(super) async fn assert_original_response(
     fixture: &CodexRouteFixture,
@@ -78,7 +79,7 @@ pub(super) async fn assert_unknown_request_state(
 ) {
     let mut phase = "owner";
     tokio::time::timeout(
-        Duration::from_secs(3),
+        CANCELLATION_TIMEOUT,
         check_unknown_state(
             state,
             database_url,
@@ -111,6 +112,7 @@ async fn check_unknown_state(
     if active_owners == 0 {
         state.proxy_lifecycles.wait_for_idle().await;
     }
+    let single_request = request_id.is_none();
     let request_id = match request_id {
         Some(id) => id,
         None => {
@@ -231,6 +233,26 @@ async fn check_unknown_state(
             "owner count"
         };
         tokio::time::sleep(OBSERVATION_INTERVAL).await;
+        if single_request && published && !annotated {
+            // Owner release and publication can precede the annotation. Poll
+            // only its row, then recheck the complete accounting snapshot.
+            loop {
+                let (completed, reason): (Option<i64>, Option<String>) = sqlx::query_as(
+                    "SELECT q.completed_at, p.unknown_reason FROM request_records q \
+                     JOIN pending_proxy_settlements p ON p.request_id = q.id \
+                     WHERE q.id = $1 AND q.key_id = $2",
+                )
+                .bind(request_id.to_string())
+                .bind(key_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if completed.is_some() || reason.is_some() {
+                    break;
+                }
+                tokio::time::sleep(OBSERVATION_INTERVAL).await;
+            }
+        }
     }
     *phase = "close";
     pool.close().await;
@@ -244,14 +266,26 @@ pub(super) async fn assert_unknown_receipt(
     error_code: &str,
     active_owners: usize,
 ) -> Value {
-    let receipt = read_unknown_receipt(fixture, Some(request_id), active_owners).await;
+    let receipt = read_unknown_receipt(
+        fixture,
+        Some(request_id),
+        active_owners,
+        CANCELLATION_TIMEOUT,
+    )
+    .await;
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], error_code);
     receipt
 }
 
 pub(super) async fn single_unknown_receipt(fixture: &CodexRouteFixture) -> Value {
-    read_unknown_receipt(fixture, None, 0).await
+    read_unknown_receipt(fixture, None, 0, CANCELLATION_TIMEOUT).await
+}
+
+// Opt in only after consuming the entire response. A dropped body can also
+// belong to a single-request fixture and must keep the cancellation deadline.
+pub(super) async fn unknown_receipt_after_eof(fixture: &CodexRouteFixture) -> Value {
+    read_unknown_receipt(fixture, None, 0, TERMINAL_OBSERVATION_TIMEOUT).await
 }
 
 pub(super) async fn assert_single_unknown_receipt(
@@ -259,7 +293,26 @@ pub(super) async fn assert_single_unknown_receipt(
     status_code: i64,
     error_code: Option<&str>,
 ) -> Value {
-    let receipt = single_unknown_receipt(fixture).await;
+    assert_receipt_status(
+        single_unknown_receipt(fixture).await,
+        status_code,
+        error_code,
+    )
+}
+
+pub(super) async fn assert_unknown_receipt_after_eof(
+    fixture: &CodexRouteFixture,
+    status_code: i64,
+    error_code: &str,
+) -> Value {
+    assert_receipt_status(
+        unknown_receipt_after_eof(fixture).await,
+        status_code,
+        Some(error_code),
+    )
+}
+
+fn assert_receipt_status(receipt: Value, status_code: i64, error_code: Option<&str>) -> Value {
     assert_eq!(receipt["status_code"], status_code);
     assert_eq!(receipt["error_code"], json!(error_code));
     receipt
@@ -269,9 +322,10 @@ async fn read_unknown_receipt(
     fixture: &CodexRouteFixture,
     request_id: Option<Uuid>,
     active_owners: usize,
+    timeout: Duration,
 ) -> Value {
     let mut phase = "owner";
-    let (receipt, detail) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (receipt, detail) = tokio::time::timeout(timeout, async {
         let request_id = check_unknown_state(
             &fixture.state,
             &fixture.database_url,
@@ -575,18 +629,22 @@ async fn cancellation_reloads_resized_reservation_and_settles_once() {
     let recovered_database = crate::db::Database::connect(&fixture.database_url)
         .await
         .unwrap();
+    let cancel = |duration| {
+        recovered_database.finish_unobserved_proxy_request(
+            request_id,
+            key.tenant_id,
+            &reservation,
+            duration,
+            (499, "request_cancelled"),
+            Some(durable.3),
+        )
+    };
     assert!(matches!(
-        recovered_database
-            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 100, durable.3)
-            .await
-            .unwrap(),
+        cancel(100).await.unwrap(),
         FinishProxyRequestResult::Finished { .. }
     ));
     assert!(matches!(
-        recovered_database
-            .finish_cancelled_proxy_request(request_id, key.tenant_id, &reservation, 200, durable.3)
-            .await
-            .unwrap(),
+        cancel(200).await.unwrap(),
         FinishProxyRequestResult::AlreadyFinished {
             status_code: 499,
             ..

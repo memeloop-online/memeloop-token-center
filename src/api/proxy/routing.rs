@@ -2,7 +2,6 @@ use super::*;
 use crate::db::UpstreamFailureKind;
 use std::sync::Arc;
 
-mod admission;
 mod anthropic;
 mod candidates;
 mod capacity;
@@ -29,13 +28,9 @@ pub(super) use policy::PreExecutionRecovery;
 pub(super) use policy::test_preexecution_wait;
 mod probe;
 mod readiness;
-pub(super) mod recovery_wait;
 mod route_types;
 
 pub(super) use crate::provider::PROXY_ROUTING_POLICY;
-pub(super) use admission::{
-    AdmittedProxyRouteInput, NextSendableProxyRouteInput, prepare_admitted_proxy_route,
-};
 pub(super) use candidates::{
     CandidatePreparationSummary, candidate_reservation_bounds, exhausted_candidate_error,
     next_planned_proxy_candidate, prepared_input_reservation_bound, retain_pinned_text_candidates,
@@ -49,14 +44,11 @@ pub(super) use codex::quota::{classify_stream_quota, classify_supplier_quota, qu
 pub(super) use codex::with_test_pre_delivery_connect_failures;
 #[cfg(test)]
 pub(super) use codex::with_test_send_failures;
-pub(super) use codex::{CodexRetryTerminal, CodexRetryTerminalGuard, runtime_transport_policy};
+pub(super) use codex::{CodexRetryTerminal, CodexRetryTerminalGuard};
 pub(in crate::api) use compact_file::ValidatedCompact;
 pub(super) use outcome::{attempt_failure_stage, classify_attempt_failure, failover_disposition};
 pub(crate) use policy::RequestAttemptBudget;
-pub(super) use probe::{SharedProbePermit, join_shared_probe};
-pub(crate) use probe::{
-    UpstreamAttemptGuard, UpstreamAttemptTerminal, current_gateway_failure_domain,
-};
+pub(crate) use probe::{UpstreamAttemptGuard, UpstreamAttemptTerminal};
 pub(super) use readiness::{
     CandidateCompatibility, PreparedRouteReadiness, candidate_compatibility,
     credential_application_error, refresh_route_snapshot,
@@ -219,19 +211,14 @@ pub(super) fn plan_proxy_route(
         state.providers.client_summary_instruction(),
         &mut forwarded_json,
     )?;
-    if http_json
-        && responses_protocol
-        && responses_chat.is_none()
-        && !responses_via_anthropic
-        && state.providers.developer_as_system(
-            route
-                .config
-                .get("responses_summary_plugin")
-                .and_then(Value::as_str),
-            &route.upstream_model,
-        )
-    {
-        adapt_developer_messages(&mut forwarded_json);
+    if http_json && responses_protocol && responses_chat.is_none() && !responses_via_anthropic {
+        let adaptations = state.providers.responses_adaptations(&route.upstream_model);
+        if adaptations.developer_as_system {
+            adapt_developer_messages(&mut forwarded_json);
+        }
+        if adaptations.omit_unreferenced_tool_search {
+            omit_unreferenced_tool_search(&mut forwarded_json);
+        }
     }
     let compact_v2_bridge = compact != CompactBridge::Off;
     let wrap_compact_as_sse =
@@ -344,8 +331,6 @@ pub(super) fn plan_proxy_route(
             config_json: "{}".to_owned(),
         },
     );
-    let wait_for_compaction = codex_plan.is_some()
-        && (matches!(protocol, Protocol::OpenAiResponsesCompact) || compact_input.trigger);
     // The forwarded tree is final. Size it before dispatch revalidation so
     // neither reservation nor materialization counts JSON on a DB checkout.
     let forwarded_length = if Arc::ptr_eq(&forwarded_json, request_json) {
@@ -356,7 +341,6 @@ pub(super) fn plan_proxy_route(
     Ok(PlannedProxyRoute {
         forwarded_length,
         request_workspace,
-        wait_for_compaction,
         route,
         forwarded_json,
         output_token_ceiling,
@@ -428,6 +412,53 @@ enum CompactBridge {
     Off,
     Dedicated,
     Summary,
+}
+
+fn omit_unreferenced_tool_search(request: &mut Arc<Value>) {
+    use crate::api::request_normalization::request_references_host_tool;
+    // Incremental requests can hide search calls in unresolved history.
+    if request["previous_response_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty())
+        || request["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["type"] == "item_reference"))
+    {
+        return;
+    }
+    let search = |tool: &Value| tool["type"] == "tool_search";
+    let declares = |item: &Value| {
+        item["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(search))
+    };
+    let additional = |item: &Value| item["type"] == "additional_tools" && declares(item);
+    if !(declares(request)
+        || request["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(additional)))
+        || request_references_host_tool(request, "tool_search")
+    {
+        return;
+    }
+    let strip = |item: &mut Value| {
+        if let Some(tools) = item.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.retain(|tool| !search(tool));
+        }
+    };
+    let body = Arc::make_mut(request);
+    strip(body);
+    if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+        items.retain_mut(|item| {
+            if additional(item) {
+                strip(item);
+                return item["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty());
+            }
+            true
+        });
+    }
 }
 
 fn adapt_developer_messages(request: &mut Arc<Value>) {
@@ -562,16 +593,14 @@ pub(super) async fn load_proxy_route(
             &planned.route.driver,
             context.clone(),
             planned.route.config.clone(),
-            Arc::unwrap_or_clone(planned.forwarded_json),
+            planned.forwarded_json,
             _temporary_memory
                 .as_ref()
                 .expect("component workspace reserved independently")
                 .clone(),
         )
         .await?;
-        // The component owns the forwarded tree until its blocking call ends.
-        // Only its prepared body is dispatched by execute_component_primary;
-        // serializing the input again would retain an unused full body copy.
+        // Only the prepared body is dispatched by execute_component_primary.
         (Some((prepared, context)), Vec::new())
     } else {
         let mut forwarded_body = Vec::with_capacity(encoded_length);
@@ -614,7 +643,6 @@ pub(super) async fn load_proxy_route(
     Ok(PreparedProxyRoute {
         request_workspace: planned.request_workspace,
         inspect_stream_rejection: false,
-        wait_for_compaction: planned.wait_for_compaction,
         route: planned.route,
         forwarded_body: Bytes::from(forwarded_body),
         component_input_bytes,
@@ -660,31 +688,28 @@ pub(super) async fn classify_account_supplier_quota(
     state: &AppState,
     route: &ResolvedUpstream,
     response: UpstreamResponse,
-) -> (
-    UpstreamResponse,
-    UpstreamFailureKind,
-    crate::db::SupplierQuotaEvidence,
-) {
+    identity: crate::db::ArchiveSpoolIdentity,
+) -> codex::quota::SupplierInspection {
     let policy = if response.status() == StatusCode::FORBIDDEN {
         concurrency_policy_for_account(state, route)
     } else {
         codex::quota::ConcurrencyPolicy::Legacy
     };
-    let (response, mut kind, evidence, rejected_before_execution) =
-        codex::quota::inspect_supplier_quota(response, policy).await;
-    if rejected_before_execution
+    let mut inspection =
+        codex::quota::inspect_supplier_quota(response, policy, Some((state, identity))).await;
+    if inspection.quota.can_retry_same_account()
         && matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_))
         && !signed_forward_revision_is_current(state, route).await
     {
         // A stale pin cannot authorize a different candidate either.
-        kind = UpstreamFailureKind::Authentication;
+        inspection.quota.invalidate_signed_rejection();
     }
-    (response, kind, evidence)
+    inspection
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn send_proxy_route(
-    state: &AppState,
+pub(super) async fn send_proxy_route<'a>(
+    state: &'a AppState,
     headers: &HeaderMap,
     protocol: Protocol,
     request_id: Uuid,
@@ -693,6 +718,7 @@ pub(super) async fn send_proxy_route(
     outbound_attempt: usize,
     recovery: &mut policy::PreExecutionRecovery,
     within_attempt_budget: bool,
+    held: &mut Option<Box<upstream_error::RetainedResponse<'a>>>,
 ) -> Result<ProxyRouteResponse, ProxySendError> {
     // Catalog/quota support does not implement Cursor's AgentService Run
     // conversation protocol. Never send its OAuth token and an OpenAI payload
@@ -701,10 +727,30 @@ pub(super) async fn send_proxy_route(
     if route.route.driver == crate::cursor_native::DRIVER {
         return Err(ProxySendError::CandidateUnavailable);
     }
-    let mut attempt = outbound_attempt;
+    let mut retained: Option<Box<upstream_error::RetainedResponse<'a>>> = None;
+    let mut bad_request_retry = None;
+    let archive = codex::RESPONSE_ARCHIVE_IDENTITY
+        .try_with(|id| (state, *id))
+        .ok();
+    let retain = |result| {
+        upstream_error::RetainedResponse::hold(
+            archive,
+            &route.route,
+            outbound_attempt,
+            1,
+            result,
+            None,
+        )
+    };
     let replayable_codex = route.codex.as_ref().is_some_and(|plan| plan.store_disabled);
     loop {
-        let mut result = if let Some(plan) = &route.codex {
+        // Codex supersedes the previous response before its first body await.
+        // Snapshot the attempt number before that handoff consumes the guard.
+        let is_retry = retained.is_some();
+        let previous = if is_retry { &mut retained } else { &mut *held };
+        let attempt = outbound_attempt.saturating_add(usize::from(is_retry));
+        let mut can_retry = recovery.can_claim(within_attempt_budget);
+        let sent = if let Some(plan) = &route.codex {
             codex::send_proxy_route(
                 state,
                 headers,
@@ -713,20 +759,43 @@ pub(super) async fn send_proxy_route(
                 plan,
                 candidate_rank,
                 attempt,
-                recovery,
-                within_attempt_budget,
+                can_retry,
+                previous,
             )
-            .await?
+            .await
         } else {
             http::send_reqwest_proxy_route(state, headers, protocol, request_id, route, attempt)
-                .await?
+                .await
         };
+        if sent.as_ref().is_err_and(ProxySendError::is_undispatched) {
+            if let Some(mut original) = retained.take() {
+                return Ok(original.take());
+            }
+        } else {
+            if is_retry {
+                recovery.record_dispatch();
+            }
+            upstream_error::supersede(previous);
+        }
+        let mut result = sent?;
+        if let Some(guard) = bad_request_retry.take() {
+            result.codex_retry = guard;
+        }
         let status = result.response.status();
         let check_standby =
             status == StatusCode::TOO_MANY_REQUESTS && route.inspect_stream_rejection;
-        let mut can_retry = recovery.can_claim(within_attempt_budget);
         if !can_retry && !check_standby {
             return Ok(result);
+        }
+        // The complete native 400 inspection already fenced the signed plan.
+        // It needs no pacing wait, but shares the same single replay allowance.
+        if replayable_codex && result.codex_transient_bad_request {
+            if !recovery.claim(within_attempt_budget) {
+                return Ok(result);
+            }
+            retained = Some(retain(result));
+            bad_request_retry = Some(CodexRetryTerminalGuard::start(&state.metrics));
+            continue;
         }
         let kimi = route.route.driver == crate::oauth::managed::kimi::PROVIDER_DRIVER
             && status == StatusCode::FORBIDDEN;
@@ -767,39 +836,29 @@ pub(super) async fn send_proxy_route(
                     .and_then(|quota| quota.evidence.reset_at),
             )
         } else {
-            let (response, kind, evidence, rejected_before_execution, can_switch) =
-                if direct_admission.is_some() || check_standby {
-                    codex::quota::inspect_direct_admission(
-                        result.response,
-                        direct_admission,
-                        policy,
-                    )
-                    .await
-                } else {
-                    let policy = concurrency_policy_for_account(state, &route.route);
-                    signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
-                    let (response, kind, evidence, local) =
-                        codex::quota::inspect_supplier_quota(result.response, policy).await;
-                    (response, kind, evidence, local, false)
-                };
-            result.response = response;
-            let reset_at = evidence.reset_at;
-            if kimi || status == StatusCode::TOO_MANY_REQUESTS {
-                result.rejection_quota = Some(codex::quota::StreamQuota {
-                    kind,
-                    evidence,
-                    rejected_before_execution: can_switch,
-                });
-            }
+            let inspection = if direct_admission.is_some() || check_standby {
+                codex::quota::inspect_direct_admission(
+                    result.response,
+                    direct_admission,
+                    policy,
+                    archive,
+                )
+                .await
+            } else {
+                let policy = concurrency_policy_for_account(state, &route.route);
+                signed_retry = matches!(policy, codex::quota::ConcurrencyPolicy::Signed(_));
+                codex::quota::inspect_supplier_quota(result.response, policy, archive).await
+            };
+            result.response = inspection.response;
+            let reset_at = inspection.quota.evidence.reset_at;
+            let rejected_before_execution = inspection.quota.can_retry_same_account();
+            result.rejection_quota = Some(inspection.quota);
             if !can_retry || !rejected_before_execution {
                 return Ok(result);
             }
             retry_at.max(reset_at)
         };
-        let mut retained = PreExecutionWaitResponse {
-            result: Some(result),
-            state,
-        };
+        let mut previous = retain(result);
         #[cfg(test)]
         test_preexecution_wait(route.route.account_id).notify_one();
         let retry = recovery
@@ -810,52 +869,14 @@ pub(super) async fn send_proxy_route(
         // or rotation while waiting invalidates that admission evidence.
         let current =
             !signed_retry || signed_forward_revision_is_current(state, &route.route).await;
-        let mut result = retained
-            .result
-            .take()
-            .expect("rejection retained during wait");
-        if !current && let Some(quota) = &mut result.rejection_quota {
-            quota.kind = UpstreamFailureKind::Authentication;
-            quota.rejected_before_execution = false;
-        }
         if !retry || !current {
+            let mut result = previous.take();
+            if !current && let Some(quota) = &mut result.rejection_quota {
+                quota.invalidate_signed_rejection();
+            }
             return Ok(result);
         }
-        if let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity) {
-            drop(result.response.with_discarded_attempt_capture(
-                state,
-                identity,
-                crate::archive::RawResponseAttempt {
-                    outbound_attempt: attempt,
-                    subattempt: 1,
-                    upstream_account_id: route.route.account_id,
-                    model_route_id: route.route.route_id,
-                    status_code: status.as_u16(),
-                },
-            ));
-        }
-        attempt = attempt.saturating_add(1);
-    }
-}
-
-// Waiting keeps the same rejection and archive identity. Cancellation must
-// preserve the source through the existing capture path, not silently drop it.
-struct PreExecutionWaitResponse<'a> {
-    result: Option<ProxyRouteResponse>,
-    state: &'a AppState,
-}
-
-impl Drop for PreExecutionWaitResponse<'_> {
-    fn drop(&mut self) {
-        if let Some(result) = self.result.take()
-            && let Ok(identity) = codex::RESPONSE_ARCHIVE_IDENTITY.try_with(|identity| *identity)
-        {
-            drop(
-                result
-                    .response
-                    .with_original_archive_capture(self.state, identity),
-            );
-        }
+        retained = Some(previous);
     }
 }
 
@@ -1016,6 +1037,65 @@ mod compact_bridge_tests {
     }
 
     #[test]
+    fn native_search_keeps_declarations_until_history_is_expanded() {
+        for mut body in [
+            json!({"previous_response_id":"resp_1","input":[]}),
+            json!({"input":[{"type":"item_reference","id":"item_1"}]}),
+        ] {
+            body["tools"] = json!([{"type":"tool_search"}]);
+            body["input"].as_array_mut().unwrap().push(json!({
+                "type":"additional_tools","tools":[{"type":"tool_search"}]
+            }));
+            let original = Arc::new(body);
+            let mut forwarded = original.clone();
+            omit_unreferenced_tool_search(&mut forwarded);
+            assert!(Arc::ptr_eq(&original, &forwarded));
+        }
+    }
+
+    #[test]
+    fn native_search_preserves_choices_history_and_ordinary_tools() {
+        let mut body = Arc::new(
+            json!({"previous_response_id":"","tools":[{"type":"tool_search"},{"type":"function","name":"tool_search"}],"input":[
+                {"type":"additional_tools","tools":[{"type":"tool_search"}]},
+                {"type":"additional_tools","tools":[{"type":"namespace","name":"functions"},{"type":"tool_search"}]},
+                {"type":"function_call","call_id":"c"},
+                {"type":"function_call_output","call_id":"c","output":"ok"}
+            ]}),
+        );
+        let original = body.clone();
+        omit_unreferenced_tool_search(&mut body);
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type":"additional_tools","tools":[{"type":"namespace","name":"functions"}]},
+                original["input"][2], original["input"][3]
+            ])
+        );
+        assert_eq!(
+            body["tools"],
+            json!([{"type":"function","name":"tool_search"}])
+        );
+        let unchanged = body.clone();
+        omit_unreferenced_tool_search(&mut body);
+        assert!(Arc::ptr_eq(&unchanged, &body));
+        for mut guarded in [
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"tool_search"}}),
+            json!({"tool_choice":{"type":"allowed_tools","tools":[{"type":"tool_search"}]}}),
+            json!({"input":[{"type":"tool_search_call_output"}]}),
+            json!({"input":[{"type":"tool_search_output"}]}),
+            json!({"input":[{"type":"tool_search_call"}]}),
+        ] {
+            guarded["tools"] = original["tools"].clone();
+            let mut forwarded = Arc::new(guarded);
+            let shared = forwarded.clone();
+            omit_unreferenced_tool_search(&mut forwarded);
+            assert!(Arc::ptr_eq(&shared, &forwarded));
+        }
+    }
+
+    #[test]
     fn developer_adaptation_changes_only_message_roles_in_place() {
         let original = Arc::new(json!({"input":[
             {"role":"developer","content":"first"},
@@ -1083,6 +1163,66 @@ mod compact_bridge_tests {
         .unwrap();
         assert_eq!(mode, CompactBridge::Off);
         assert!(Arc::ptr_eq(&request, &forwarded));
+    }
+
+    #[test]
+    fn single_native_route_preserves_foreign_state_across_model_changes() {
+        let request = Arc::new(
+            json!({"model":"source-model","previous_response_id":"resp_source","input":[
+                {"id":"cmp_resp_source","type":"compaction","encrypted_content":"opaque"},
+                {"type":"function_call_output","namespace":"agent","name":"goal_objective","output":"goal"},
+                {"type":"compaction","encrypted_content":"foreign","content":[
+                    {"type":"input_text","text":"first"},{"type":"output_text","text":"second"}]},
+                {"type":"function_call_output","namespace":"codex_app","name":"send_message_to_thread","output":"context"},
+                {"type":"function_call","call_id":"c","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"done"}
+            ]}),
+        );
+        for model in ["GLM-5.3", "kimi-k3.1-pro"] {
+            let mut route = route("http-json", json!({}));
+            route.upstream_model = model.into();
+            let mut forwarded = forward_native_request(&route, &request);
+            prepare_compact_bridge(
+                &route,
+                Protocol::OpenAiResponses,
+                &crate::api::new_api_transport::compact_input(&request),
+                true,
+                Some("Summarize this conversation."),
+                &mut forwarded,
+            )
+            .unwrap();
+            assert_eq!(forwarded["model"], model);
+            assert_eq!(forwarded["previous_response_id"], "resp_source");
+            let items = &forwarded["input"];
+            for index in [0, 4, 5] {
+                assert_eq!(items[index], request["input"][index]);
+            }
+            for index in [1, 2, 3] {
+                assert_eq!(items[index]["role"], "user");
+            }
+            assert!(
+                items[2]["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("first\nsecond")
+            );
+            assert_eq!(request["input"][2]["type"], "compaction");
+        }
+    }
+
+    #[test]
+    fn unreadable_checkpoint_keeps_its_parent_for_http_and_websocket() {
+        let mut checkpoint = crate::api::kimi_transport::responses::compaction_item(
+            "cmp_resp_test",
+            "continue the task",
+        );
+        checkpoint["summary"] = json!([{"type":"future_part"}]);
+        let original = json!({"previous_response_id":"resp_test","input":[checkpoint]});
+        let mut request = Arc::new(original.clone());
+        crate::api::new_api_transport::detach_checkpoint_parent(Arc::make_mut(&mut request));
+        assert_eq!(*request, original);
+        crate::api::new_api_transport::restore_checkpoints(&mut request).unwrap();
+        assert_eq!(*request, original);
     }
 
     #[test]

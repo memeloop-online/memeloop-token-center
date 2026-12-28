@@ -55,10 +55,12 @@ pub(super) fn memory_store() -> ArchiveStore {
         legacy_staging: None,
         historical_objects: None,
         readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
+        reader_readiness: Arc::default(),
         readiness_path: path::archive_path("readiness/archive-tests.bin").expect("readiness path"),
         readiness_deadline: Duration::from_secs(5),
         readiness_metrics: Arc::default(),
         write_observations: Arc::default(),
+        terminal_scope: None,
         write_rules: Default::default(),
     }
 }

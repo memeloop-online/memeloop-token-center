@@ -169,5 +169,94 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
         before.1, after.1,
         "all original/read-model fields and None values remain equal"
     );
+    let route = Uuid::now_v7().to_string();
+    let upstream = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO tenants (id,external_id,created_at) VALUES ($1,$2,1000)")
+        .bind(&tenant)
+        .bind(Uuid::now_v7().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // The operator view requires a tenant-scoped key or a retained reservation.
+    let principal = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO principals(id,tenant_id,external_id,created_at) VALUES($1,$2,$1,1000)",
+    )
+    .bind(&principal)
+    .bind(&tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,
+         status,credential_generation,created_at,updated_at)
+         VALUES($1,$2,$3,$1,'fixture','USD','{}','active',1,1000,1000)",
+    )
+    .bind(&key)
+    .bind(&tenant)
+    .bind(&principal)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,created_at,model,protocol,
+         status_class,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,
+         output_tokens,currency,cost_micros,session_id)
+         VALUES ($1,$2,$3,1000,'fixture','openai','success','',$4,$5,10,1,2,'USD',3,'session')",
+    )
+    .bind(&request)
+    .bind(&tenant)
+    .bind(&key)
+    .bind(&upstream)
+    .bind(&route)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (attempt, observed, final_response) in [(1_i64, 1100_i64, 1_i64), (2, 1200, 0)] {
+        sqlx::query(
+            r#"INSERT INTO request_egress_attempts (request_id,attempt_id,outbound_attempt,
+               connect_attempt,route_id,upstream_account_id,credential_generation,transport_revision,
+               observed_at,snapshot_json,transport_json,final_response)
+               VALUES ($1,$2,$3,1,$4,$5,1,1,$6,'{"kind":"direct"}','{}',$7)"#,
+        )
+        .bind(&request)
+        .bind(Uuid::now_v7().to_string())
+        .bind(attempt)
+        .bind(&route)
+        .bind(&upstream)
+        .bind(observed)
+        .bind(final_response)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    let expected = original_native_envelope(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    let actual = source_native_envelope_in_transaction(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    assert_eq!(actual.1["read_model"]["fact"]["route_id"], route);
+    assert_eq!(actual.1["payload"]["egress"]["observed_at"], 1100);
+    assert_eq!(actual.1, expected.1);
+    let other_key = sqlx::query(
+        "SELECT 1::bigint revision, $1::text tenant_id, $2::text key_id, 1000::bigint created_at",
+    )
+    .bind(&tenant)
+    .bind(Uuid::now_v7().to_string())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        optional_native_envelope(&mut tx, &request, &other_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        source_native_envelope_in_transaction(&mut tx, &request, &other_key)
+            .await
+            .is_err()
+    );
     tx.rollback().await.unwrap();
 }

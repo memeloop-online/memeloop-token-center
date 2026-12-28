@@ -671,6 +671,14 @@ impl Database {
         transaction: &mut Transaction<'_, Any>,
         identity: &crate::request_history::HistoryIdentity,
     ) -> Result<Option<RequestView>, AppError> {
+        Self::history_view_with_attempts(transaction, identity, None).await
+    }
+
+    pub(in crate::db) async fn history_view_with_attempts(
+        transaction: &mut Transaction<'_, Any>,
+        identity: &crate::request_history::HistoryIdentity,
+        attempts: Option<&[crate::db::egress::RequestEgressAttempt]>,
+    ) -> Result<Option<RequestView>, AppError> {
         let query = build_request_list_query_with_partition(
             RequestListScope::Global,
             &RequestListFilter {
@@ -696,12 +704,24 @@ impl Database {
             == 1;
         let mut view = request_views(rows)?.into_iter().next();
         if native && let Some(view) = &mut view {
-            let mut observations = egress::request_list_egress_in_transaction(
-                transaction,
-                &[identity.request_id.to_string()],
-            )
-            .await?;
-            view.egress = observations.remove(&identity.request_id);
+            if let Some(attempts) = attempts {
+                // Capture already orders by observed_at, attempt_id ascending.
+                // Take the last tie at the highest final_response rank.
+                view.egress = attempts
+                    .iter()
+                    .max_by_key(|attempt| attempt.final_response)
+                    .map(|attempt| crate::model::RequestEgressObservation {
+                        selected: attempt.selected.clone(),
+                        observed_at: attempt.observed_at,
+                    });
+            } else {
+                let mut observations = egress::request_list_egress_in_transaction(
+                    transaction,
+                    &[identity.request_id.to_string()],
+                )
+                .await?;
+                view.egress = observations.remove(&identity.request_id);
+            }
         }
         Ok(view)
     }

@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(child.environment[3], ("NO_PROXY".into(), "".into()));
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
         let hostile = format!("{proxy} proxy/pass:#% + unexpected EOF");
-        assert_eq!(cosign_stderr_class(hostile.as_bytes()), "unclassified");
+        assert_eq!(cosign_stderr_class(hostile.as_bytes()), "unexpected_eof");
         assert!(proxy_url(None, Some(&credentials)).is_err());
         assert_eq!(proxy_url(None, None).unwrap(), None);
     }

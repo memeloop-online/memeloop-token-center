@@ -554,9 +554,31 @@ async fn postgres_request_admission_lost_commit_ack_never_dispatches_and_orphan_
         }
         result
     });
-    fixture.wait_for_commit().await;
-    let killed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity WHERE application_name = $1 AND UPPER(query) LIKE 'COMMIT%' AND wait_event_type = 'Lock' AND wait_event = 'advisory') stopped WHERE terminated")
-        .bind(&fixture.schema).fetch_one(&fixture.admin).await.unwrap();
+    // Observe and signal in one statement on the gate holder. A second
+    // pg_stat_activity sample can miss the advisory wait during a wakeup.
+    let killed: i64 = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = sqlx::query_scalar(
+                "SELECT CASE WHEN pg_terminate_backend(MIN(pid)) THEN 1::bigint ELSE 0::bigint END
+                 FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = $1
+                   AND UPPER(query) LIKE 'COMMIT%'
+                   AND wait_event_type = 'Lock' AND wait_event = 'advisory'
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                 HAVING COUNT(*) = 1",
+            )
+            .bind(&fixture.schema)
+            .fetch_optional(&mut *blocker)
+            .await
+            .unwrap();
+            if let Some(signalled) = result {
+                break signalled;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected one admission COMMIT blocked by this fixture's advisory lock");
     assert_eq!(killed, 1);
     assert!(matches!(
         disconnected.await.unwrap(),
@@ -999,13 +1021,8 @@ impl PgFixture {
 
     async fn finish(self) {
         self.db.close().await;
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DROP SCHEMA {} CASCADE",
-            self.schema
-        )))
-        .execute(&self.admin)
-        .await
-        .unwrap();
+        // The database is fixture-local. Cascading through every partition
+        // before dropping it needlessly exhausts the shared lock table.
         self.admin.close().await;
         self.database.cleanup().await;
     }

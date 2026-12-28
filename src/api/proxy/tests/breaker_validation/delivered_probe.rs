@@ -53,7 +53,7 @@ async fn completed_only_codex_with_invalid_usage_never_records_recovery() {
         let _ = to_bytes(first.into_body(), MAX_PROXY_RESPONSE_BODY)
             .await
             .unwrap();
-        let receipt = cancellation::single_unknown_receipt(&fixture).await;
+        let receipt = cancellation::unknown_receipt_after_eof(&fixture).await;
         assert_eq!(receipt["status_code"], 502);
         assert!(
             !fixture
@@ -92,10 +92,7 @@ async fn completed_only_codex_with_invalid_usage_never_records_recovery() {
 
 #[tokio::test]
 async fn codex_concurrent_admission_does_not_wait_for_validated_output_or_eof() {
-    let mut fixture = codex_route_fixture("delivered-long-probe").await;
-    std::sync::Arc::make_mut(&mut fixture.state.config)
-        .upstream_health
-        .shared_probe_attempts = 0;
+    let fixture = codex_route_fixture("delivered-long-probe").await;
     make_account_half_open_probe(&fixture).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

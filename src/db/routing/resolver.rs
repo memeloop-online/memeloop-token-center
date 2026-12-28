@@ -461,12 +461,14 @@ impl Database {
             signals,
             currency.clone(),
         );
+        let queued_at = tokio::time::Instant::now();
         let (rows, price) = match self
             .queue_generation(&self.pool.group_reads.candidates, key, true)
             .await?
         {
             Read::Shared(rows) => rows,
             Read::Query(mut connection, sender) => {
+                let acquired_at = tokio::time::Instant::now();
                 connection.query_phase(true);
                 let rows = sqlx::query(statement.as_str())
                     .bind(tenant_id.to_string())
@@ -478,9 +480,11 @@ impl Database {
                     .bind(request_endpoint)
                     .fetch_all(&mut *connection)
                     .await?;
+                let fetched_at = tokio::time::Instant::now();
+                let followers = sender.receiver_count();
                 // Only readers admitted before candidate SQL can receive this
                 // price. Avoid a second FIFO checkout for the entire cohort.
-                let price = if sender.receiver_count() > 0
+                let price = if followers > 0
                     && rows.len() <= PROXY_ROUTING_POLICY.max_resolved_candidates()
                     && let Some(currency) = currency
                     && let Some(first) = rows.first()
@@ -517,8 +521,21 @@ impl Database {
                         None
                     }
                 };
+                let ready_at = tokio::time::Instant::now();
                 let batch = (std::sync::Arc::new(rows), price);
                 let _ = sender.send(batch.clone());
+                drop(sender);
+                if let Some(request_id) = crate::api::current_proxy_request_id() {
+                    tracing::info!(
+                        %request_id,
+                        followers,
+                        rows = batch.0.len(),
+                        queue_ms = acquired_at.duration_since(queued_at).as_millis() as u64,
+                        sql_ms = fetched_at.duration_since(acquired_at).as_millis() as u64,
+                        post_query_ms = ready_at.duration_since(fetched_at).as_millis() as u64,
+                        "authorized candidate snapshot timings"
+                    );
+                }
                 batch
             }
         };
@@ -551,7 +568,6 @@ impl Database {
                 request_endpoint,
             )
             .await?
-            .into()
         } else {
             rows
         };
@@ -650,7 +666,27 @@ impl Database {
         public_model: &str,
         protocol: &str,
         request_endpoint: Option<&'static str>,
-    ) -> Result<Vec<AnyRow>, AppError> {
+    ) -> Result<std::sync::Arc<Vec<AnyRow>>, AppError> {
+        use crate::db::queued_reads::Read;
+        // Both fallback statements still enforce grants. Neither a late
+        // reader nor a strict refresh can consume a previous fallback result.
+        let signals = self.key_pair_signals_enabled();
+        let key = (
+            tenant_id,
+            key_id,
+            public_model.to_owned(),
+            protocol.to_owned(),
+            request_endpoint,
+            signals,
+        );
+        let (mut connection, sender) = match self
+            .queue_generation(&self.pool.group_reads.fallback, key, true)
+            .await?
+        {
+            Read::Shared(rows) => return Ok(rows),
+            Read::Query(connection, sender) => (connection, sender),
+        };
+        connection.query_phase(true);
         let limit = PROXY_ROUTING_POLICY.candidate_query_limit();
         let configured = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT r.id AS route_id, r.priority, link.scheduling_weight,
@@ -715,7 +751,7 @@ impl Database {
              ORDER BY probe_rank ASC, r.priority ASC, r.id ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "COALESCE(link.upstream_model, r.upstream_model)"),
+            key_pair_rank = key_pair_rank_sql(signals, 5, "COALESCE(link.upstream_model, r.upstream_model)"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -724,17 +760,17 @@ impl Database {
         .bind(key_id.to_string())
         .bind(unix_millis())
         .bind(request_endpoint)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await?;
-        if !configured.is_empty() {
-            return Ok(configured);
-        }
-        tracing::info!(
-            event = "dispatch_candidate_fallback",
-            %tenant_id,
-            "no configured upstream was visible; selecting any active account on the route"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let rows = if !configured.is_empty() {
+            configured
+        } else {
+            tracing::info!(
+                event = "dispatch_candidate_fallback",
+                %tenant_id,
+                "no configured upstream was visible; selecting any active account on the route"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT r.id AS route_id, r.priority, 100 AS scheduling_weight, r.upstream_model,
                     a.id AS account_id, a.driver, a.updated_at AS transport_revision,
                     a.credential_generation, allowance.observation_json AS account_quota,
@@ -776,7 +812,7 @@ impl Database {
              ORDER BY probe_rank ASC, a.id ASC
              LIMIT $4",
             availability_rank = super::availability::CANDIDATE_AVAILABILITY_RANK,
-            key_pair_rank = key_pair_rank_sql(self.key_pair_signals_enabled(), 5, "r.upstream_model"),
+            key_pair_rank = key_pair_rank_sql(signals, 5, "r.upstream_model"),
         )))
         .bind(tenant_id.to_string())
         .bind(public_model)
@@ -785,9 +821,13 @@ impl Database {
         .bind(key_id.to_string())
         .bind(unix_millis())
         .bind(request_endpoint)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(AppError::from)
+        .fetch_all(&mut *connection)
+        .await?
+        };
+        connection.finish();
+        let rows = std::sync::Arc::new(rows);
+        let _ = sender.send(rows.clone());
+        Ok(rows)
     }
 
     /// Reads and validates one candidate immediately before request planning.
@@ -1066,10 +1106,11 @@ impl Database {
             public_model.to_owned(),
             protocol.to_owned(),
         );
-        let (mut connection, sender) = match self.queued_read(&self.grant_reads, key).await? {
-            crate::db::queued_reads::Read::Query(connection, sender) => (connection, sender),
-            crate::db::queued_reads::Read::Shared(authorized) => return Ok(authorized),
-        };
+        let (mut connection, sender) =
+            match self.queue_generation(&self.grant_reads, key, true).await? {
+                crate::db::queued_reads::Read::Query(connection, sender) => (connection, sender),
+                crate::db::queued_reads::Read::Shared(authorized) => return Ok(authorized),
+            };
         connection.query_phase(false);
         let found = sqlx::query(
             "SELECT r.id
@@ -1209,34 +1250,54 @@ fn order_authorized_candidates(
         }
         Some(_) => HintDisposition::OutsideAuthorizedSet,
     };
-    candidates.sort_by(|left, right| {
-        hint_rank(hint, left)
-            .cmp(&hint_rank(hint, right))
-            .then_with(|| avoid_rank(avoid, left).cmp(&avoid_rank(avoid, right)))
-            .then_with(|| left.probe_rank.cmp(&right.probe_rank))
-            .then_with(|| left.priority.cmp(&right.priority))
-            .then_with(|| {
-                weighted_rendezvous_score(key_id, selection_seed, left)
-                    .total_cmp(&weighted_rendezvous_score(key_id, selection_seed, right))
-            })
-            .then_with(|| left.route_id.cmp(&right.route_id))
-            .then_with(|| left.account_id.cmp(&right.account_id))
-    });
-    // Keep route, health, priority and explicit-hint slots intact. Only swap
-    // same-route equally eligible siblings within their existing slots.
-    for index in 0..candidates.len() {
-        if candidates[index].key_pair_rank == 0 || candidates[index].probe_rank != 0 {
+    let rank = |c: &RoutingCandidate| {
+        (
+            hint_rank(hint, c),
+            avoid_rank(avoid, c),
+            c.probe_rank,
+            c.priority,
+        )
+    };
+    candidates.sort_by_key(rank);
+    for group in candidates.chunk_by_mut(|a, b| rank(a) == rank(b)) {
+        if group.len() < 2 {
             continue;
         }
-        if let Some(replacement) = (index + 1..candidates.len()).find(|other| {
-            candidates[*other].key_pair_rank == 0
-                && candidates[*other].route_id == candidates[index].route_id
-                && candidates[*other].priority == candidates[index].priority
-                && candidates[*other].probe_rank == candidates[index].probe_rank
-                && hint_rank(hint, &candidates[*other]) == hint_rank(hint, &candidates[index])
-                && avoid_rank(avoid, &candidates[*other]) == avoid_rank(avoid, &candidates[index])
-        }) {
-            candidates.swap(index, replacement);
+        let key = |c: &RoutingCandidate| {
+            // Scores are nonnegative. Normalize -0 before ordering their bits.
+            let score = weighted_rendezvous_score(key_id, selection_seed, c);
+            (score.abs().to_bits(), c.route_id, c.account_id)
+        };
+        if group.len() == 2 {
+            if key(&group[1]) < key(&group[0]) {
+                group.swap(0, 1);
+            }
+            if group[0].probe_rank == 0
+                && group[0].route_id == group[1].route_id
+                && group[0].key_pair_rank != 0
+                && group[1].key_pair_rank == 0
+            {
+                group.swap(0, 1);
+            }
+            continue;
+        }
+        group.sort_by_cached_key(key);
+        if group[0].probe_rank != 0 {
+            continue;
+        }
+        // Move healthy siblings into the earliest overloaded slot of their
+        // own route, preserving the exact swap order without rescanning tails.
+        let mut deferred = BTreeMap::<_, std::collections::VecDeque<usize>>::new();
+        for i in 0..group.len() {
+            let route = group[i].route_id;
+            if group[i].key_pair_rank != 0 {
+                deferred.entry(route).or_default().push_back(i);
+            } else if let Some(slots) = deferred.get_mut(&route)
+                && let Some(slot) = slots.pop_front()
+            {
+                group.swap(slot, i);
+                slots.push_back(i);
+            }
         }
     }
     crate::upstream_quota::observations::defer_exhausted(candidates, |candidate| {
@@ -1387,6 +1448,29 @@ mod tests {
         rows[0].account_exhausted = false;
         order(&mut rows);
         assert_eq!(rows[0].account_id, hint);
+    }
+
+    #[test]
+    fn overload_swaps_preserve_interleaved_route_slots_and_fallback_order() {
+        let mut rows = (1..=6)
+            .map(|id| candidate(Uuid::from_u128(id)))
+            .collect::<Vec<_>>();
+        let order = |rows: &mut [RoutingCandidate]| {
+            order_authorized_candidates(rows, Uuid::nil(), Uuid::nil(), None, None);
+        };
+        order(&mut rows);
+        let ids = rows.iter().map(|r| r.account_id).collect::<Vec<_>>();
+        rows[1].route_id = Uuid::from_u128(2);
+        rows[4].route_id = Uuid::from_u128(2);
+        for i in [0, 1, 2] {
+            rows[i].key_pair_rank = 1;
+        }
+        rows.reverse();
+        order(&mut rows);
+        assert_eq!(
+            rows.iter().map(|r| r.account_id).collect::<Vec<_>>(),
+            [3, 4, 5, 0, 1, 2].map(|i| ids[i])
+        );
     }
 
     #[test]
@@ -1693,10 +1777,13 @@ mod tests {
     #[tokio::test]
     async fn empty_authorized_set_still_dispatches_without_rewriting_probe() {
         let directory = tempfile::tempdir().unwrap();
-        let database = Database::connect(&format!(
-            "sqlite://{}?mode=rwc",
-            directory.path().join("fallback.db").display()
-        ))
+        let database = Database::connect_with_max(
+            &format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("fallback.db").display()
+            ),
+            1,
+        )
         .await
         .unwrap();
         database.migrate().await.unwrap();
@@ -1778,6 +1865,25 @@ mod tests {
             selection_seed: Uuid::now_v7(),
         };
         let tenant_uuid = Uuid::parse_str(&tenant_id).unwrap();
+        let held = database.pool.acquire().await.unwrap();
+        let fallback = || {
+            Box::pin(database.fallback_dispatch_candidates(
+                tenant_uuid,
+                issued.key_id,
+                "gpt-fallback",
+                "openai",
+                None,
+            ))
+        };
+        let mut leader = fallback();
+        let mut follower = fallback();
+        assert!(futures_util::poll!(&mut leader).is_pending());
+        assert!(futures_util::poll!(&mut follower).is_pending());
+        held.finish();
+        let first = leader.await.unwrap();
+        let shared = follower.await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first, &shared));
         let ungranted = database
             .list_authorized_upstream_candidates_with_hint(
                 Uuid::now_v7(),

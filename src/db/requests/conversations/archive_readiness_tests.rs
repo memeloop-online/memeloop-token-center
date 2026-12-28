@@ -10,10 +10,22 @@ use std::future::Future;
 
 fn sqlite_database() -> (tempfile::TempDir, String) {
     let directory = tempfile::tempdir().unwrap();
-    let url = format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("test.db").display()
-    );
+    let path = directory.path().join("test.db");
+    // proxy_sqlite_url publishes a closed, migrated, data-free DB atomically.
+    // Never open that file for writing or share a fixture's WAL. A filtered
+    // archive-only run can still start from scratch without a proxy producer.
+    if let (Some(temp), Ok(run_id)) = (
+        std::env::var_os("RUNNER_TEMP"),
+        std::env::var("NEXTEST_RUN_ID"),
+    ) {
+        let template = std::path::PathBuf::from(temp)
+            .join(format!("proxy-schema-{run_id}"))
+            .join("schema.db");
+        if template.try_exists().unwrap() {
+            std::fs::copy(template, &path).unwrap();
+        }
+    }
+    let url = format!("sqlite://{}?mode=rwc", path.display());
     (directory, url)
 }
 
@@ -47,11 +59,139 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
+#[path = "qualified_source_tests.rs"]
+mod qualified_source_tests;
+
+async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
+    let db = &fixture.state.db;
+    let prefix = 2 * CLAIM_PAGE_MIN;
+    let released = CLAIM_PAGE_MIN + 1;
+    // The second warm-up poll already counts as the first continuation.
+    let probe_turn = 2 * i64::from(CLAIM_REVISIT_INTERVAL) - 1;
+    // Single-slot FIFO, retry, rebuild, and recent-without-snapshots (overflow).
+    for turn in [0, 2, 3, 1] {
+        let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
+        let enqueue = |first: i64, last: i64| async move {
+            sqlx::query(
+                "INSERT INTO conversation_projection_outbox
+                    (request_id, tenant_id, key_id, principal_id, request_json, hints_json,
+                     observed_at, attempts, statistics_outcome, lease_owner, lease_expires_at)
+                 SELECT lpad(to_hex(i), 32, '0')::uuid::text, tenant_id, key_id, principal_id,
+                        request_json, hints_json, 43, $3, $4,
+                        CASE WHEN i <= $5 THEN 'held' END,
+                        CASE WHEN i <= $5 THEN 9223372036854775807 END
+                 FROM conversation_projection_outbox CROSS JOIN generate_series($1::bigint, $2::bigint) i
+                 WHERE request_id = $6",
+            )
+            .bind(first)
+            .bind(last)
+            .bind(i64::from(turn == 2))
+            .bind((turn == 3).then_some("session_body"))
+            .bind(prefix)
+            .bind(fixture.request_id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        };
+        enqueue(1, prefix).await;
+        assert!(poll().await.unwrap().is_empty());
+        assert!(poll().await.unwrap().is_empty());
+        for visit in 1..=probe_turn + 1 {
+            let id = prefix + visit;
+            enqueue(id, id).await;
+            if visit == 2 {
+                sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1")
+                    .bind(Uuid::from_u128(released as u128).to_string())
+                    .execute(&db.pool).await.unwrap();
+            }
+            let batch = poll().await.unwrap();
+            assert_eq!(batch.len(), 1, "turn {turn}, visit {visit}");
+            // The first probe misses and must still fill from the tail. The
+            // second finds the released row; the next visit resumes the tail.
+            let expected = if visit == probe_turn {
+                released
+            } else if visit > probe_turn {
+                id - 1
+            } else {
+                id
+            };
+            assert_eq!(
+                batch[0].request_id,
+                Uuid::from_u128(expected as u128),
+                "turn {turn}, visit {visit}"
+            );
+        }
+        sqlx::query(
+            "DELETE FROM conversation_projection_outbox WHERE observed_at=43 AND request_id<>$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(poll().await.unwrap().is_empty());
+    }
+}
+
+async fn postgres_claim_pages(fixture: &Fixture) {
+    let db = &fixture.state.db;
+    // Equal due and observation times force the request_id tie-breaker.
+    // FIFO must bound the shared index before excluding a retry prefix.
+    // Turn 1 has no recent snapshots, so only overflow can make progress.
+    for turn in [0, 2, 3, 1] {
+        sqlx::query(
+            "INSERT INTO conversation_projection_outbox
+                (request_id, tenant_id, key_id, principal_id, request_json, hints_json,
+                 observed_at, attempts, statistics_outcome, lease_owner, lease_expires_at)
+             SELECT lpad(to_hex(i), 32, '0')::uuid::text, tenant_id, key_id, principal_id,
+                    request_json, hints_json, 42,
+                    CASE WHEN $2 = 2 OR ($2 = 0 AND i <= $1) THEN 1 ELSE 0 END, $3,
+                    CASE WHEN i <= $1 THEN 'held' END,
+                    CASE WHEN i <= $1 THEN 9223372036854775807 END
+             FROM conversation_projection_outbox CROSS JOIN generate_series(1::bigint, $1 + 2) i
+             WHERE request_id = $4",
+        )
+        .bind(CLAIM_PAGE_MIN)
+        .bind(turn as i64)
+        .bind((turn == 3).then_some("session_body"))
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let poll = || db.claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, turn);
+        assert!(poll().await.unwrap().is_empty(), "unbounded turn {turn}");
+        for offset in [1, 2] {
+            let batch = poll().await.unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(
+                batch[0].request_id,
+                Uuid::from_u128((CLAIM_PAGE_MIN + offset) as u128)
+            );
+        }
+        assert!(poll().await.unwrap().is_empty());
+        sqlx::query("UPDATE conversation_projection_outbox SET lease_owner=NULL, lease_expires_at=NULL WHERE request_id=$1")
+            .bind(Uuid::from_u128(1).to_string()).execute(&db.pool).await.unwrap();
+        let wrapped = poll().await.unwrap();
+        assert_eq!(wrapped.len(), 1);
+        assert_eq!(wrapped[0].request_id, Uuid::from_u128(1));
+        sqlx::query(
+            "DELETE FROM conversation_projection_outbox WHERE observed_at=42 AND request_id<>$1",
+        )
+        .bind(fixture.request_id.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+}
+
 async fn fair_archive_queue_contract(database_url: String) {
     let fixture = Fixture::new(database_url, true).await;
     let db = &fixture.state.db;
     sqlx::query("UPDATE conversation_projection_outbox SET projected_at = 1, statistics_outcome = NULL WHERE request_id = $1")
         .bind(fixture.request_id.to_string()).execute(&db.pool).await.unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        postgres_claim_revisits_under_continuous_arrivals(&fixture).await;
+        postgres_claim_pages(&fixture).await;
+    }
     let mut fresh = Vec::new();
     let mut retries = Vec::new();
     let mut rebuilds = Vec::new();
@@ -121,6 +261,22 @@ async fn fair_archive_queue_contract(database_url: String) {
         sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_owner END, lease_expires_at=CASE WHEN statistics_outcome='session_body' THEN 9223372036854775807 WHEN terminal_lease_owner IS NULL THEN NULL ELSE lease_expires_at END, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
             .bind(claimed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     }
+    // A blocked newest row must lend the slot to due-order overflow, not
+    // walk backwards through the entire recent lane looking for fresh[28].
+    let blocker = Uuid::now_v7();
+    sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=$1, terminal_lease_expires_at=$2 WHERE request_id=$3")
+        .bind(blocker.to_string()).bind(i64::MAX).bind(fresh[30].to_string())
+        .execute(&db.pool).await.unwrap();
+    let borrowed = db
+        .claim_conversation_archive_tasks_from_turn(Uuid::now_v7(), 1, 1)
+        .await
+        .unwrap();
+    assert_eq!(borrowed.len(), 1);
+    assert!([retries[0], rebuilds[0]].contains(&borrowed[0].request_id));
+    sqlx::query("UPDATE conversation_projection_outbox SET terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE terminal_lease_owner=$1")
+        .bind(blocker.to_string()).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE conversation_projection_outbox SET attempts=attempts-1, lease_owner=CASE WHEN statistics_outcome='session_body' THEN 'session-body-rebuild' ELSE lease_owner END, lease_expires_at=9223372036854775807, terminal_lease_owner=NULL, terminal_lease_expires_at=NULL WHERE request_id=$1")
+        .bind(borrowed[0].request_id.to_string()).execute(&db.pool).await.unwrap();
     let owner = Uuid::now_v7();
     let first = db
         .claim_conversation_archive_tasks(owner, 32)
@@ -570,6 +726,22 @@ async fn declared_identity_before_body_contract(database_url: String) {
         row.get::<Option<String>, _>("leaf_node_hash").is_none(),
         "identity publication must not invent body content"
     );
+    let scope = fixture
+        .state
+        .db
+        .session_context_scope(
+            None,
+            Some(fixture.key.tenant_id),
+            fixture.key.key_id,
+            Uuid::parse_str(&row.get::<String, _>("cluster_id")).unwrap(),
+            fixture.request_id,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        fixture.state.db.session_dialogue_leaf(&scope).await,
+        Err(AppError::Conflict(_))
+    ));
     let filtered = fixture
         .state
         .db
@@ -610,6 +782,15 @@ async fn declared_identity_before_body_contract(database_url: String) {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get::<String, _>("id"), observation);
     assert!(rows[0].get::<Option<String>, _>("leaf_node_hash").is_some());
+    assert_eq!(
+        fixture
+            .state
+            .db
+            .session_dialogue_leaf(&scope)
+            .await
+            .unwrap(),
+        rows[0].get::<Option<String>, _>("leaf_node_hash")
+    );
     let count: i64 = sqlx::query_scalar(
         "SELECT request_count FROM conversation_key_clusters WHERE cluster_id = $1",
     )
@@ -1186,7 +1367,8 @@ impl Fixture {
                     .await
                     .unwrap();
                     assert_eq!(released, 1, "deferred archive must release its lease");
-                    tokio::task::yield_now().await;
+                    // Give the source writer a turn before another publish/claim cycle.
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await
@@ -1674,6 +1856,50 @@ async fn transient_archive_read_contract(url: String) {
 }
 
 #[tokio::test]
+async fn late_preparation_transport_failure_does_not_inherit_five_minute_backoff() {
+    run_sqlite(|url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url,
+            false,
+            None,
+            None,
+            ArchiveBeforeTerminal::Bound,
+            true,
+        )
+        .await;
+        let owner = fixture.claim_ready().await;
+        let id = fixture.request_id;
+        let db = &fixture.state.db;
+        sqlx::query("UPDATE conversation_projection_outbox SET attempts=7 WHERE request_id=$1")
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let start = unix_millis();
+        let error = Database::with_semantic_coverage_fault(
+            "source_prepare_transport",
+            crate::worker::archive_session_body(&fixture.state, owner, id),
+        )
+        .await
+        .unwrap_err();
+        assert!(db.is_transient_archive_failure(&error));
+        let until: i64 = sqlx::query_scalar(
+            "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+             WHERE request_id=$1 AND projected_at IS NULL AND attempts=7
+               AND lease_owner='terminal-v118' AND terminal_lease_owner IS NULL",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!((start + 1000..=unix_millis() + 2000).contains(&until));
+        let replacement = fixture.claim().await;
+        fixture.assert_completed_by(replacement, true).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sqlite_transient_object_read_yields_unfinished_archive() {
     run_sqlite(transient_archive_read_contract).await;
 }
@@ -1701,7 +1927,6 @@ async fn archive_pool_exhaustion_contract(url: String) {
         .options()
         .clone()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(1))
         .connect_lazy_with(worker.db.pool.connect_options().as_ref().clone())
         .into();
     let gate = std::sync::Arc::new(tokio::sync::Barrier::new(2));
@@ -1752,12 +1977,20 @@ async fn archive_pool_exhaustion_contract(url: String) {
         "handoff needs an idle auxiliary slot"
     );
     let start = unix_millis();
-    let error = tokio::time::timeout(Duration::from_secs(5), async {
-        let (_, result) = tokio::join!(gate.wait(), attempt);
+    let mut handoff = std::pin::pin!(async {
+        let (_, result) = tokio::join!(biased; gate.wait(), attempt);
         result.unwrap_err()
-    })
-    .await
-    .expect("claim handoff must not queue on the exhausted worker pool");
+    });
+    // The worker's acquire timeout also budgets the auxiliary write. Advance
+    // only the blocked locator checkout, then run the handoff in real time.
+    assert!(futures_util::poll!(&mut handoff).is_pending());
+    assert_eq!(worker.db.pool.diagnostics().snapshot().0, 1);
+    tokio::time::pause();
+    tokio::time::advance(worker.db.pool.options().get_acquire_timeout()).await;
+    tokio::time::resume();
+    let error = tokio::time::timeout(Duration::from_secs(5), handoff)
+        .await
+        .expect("claim handoff must not queue on the exhausted worker pool");
     assert!(
         matches!(&error, AppError::Capacity { code: "database_pool_exhausted", facts }
         if facts.kind == Some("pool_timeout"))
@@ -1778,6 +2011,74 @@ async fn postgres_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
         archive_pool_exhaustion_contract,
     )
     .await;
+}
+
+#[tokio::test]
+async fn cold_archive_handoff_can_connect_past_one_worker_tick() {
+    run_sqlite(|url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url,
+            false,
+            None,
+            None,
+            ArchiveBeforeTerminal::Bound,
+            true,
+        )
+        .await;
+        let owner = fixture.claim_ready().await;
+        let db = &fixture.state.db;
+        let mut auxiliary = fixture.state.persistence_db.clone();
+        auxiliary.pool = db
+            .pool
+            .options()
+            .clone()
+            .min_connections(0)
+            .after_connect(|_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(
+                        crate::worker::WRITE_INTERVAL + std::time::Duration::from_millis(100),
+                    )
+                    .await;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(db.pool.connect_options().as_ref().clone())
+            .into();
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        let start = unix_millis();
+        auxiliary
+            .defer_transient_archive_failure(db, owner, fixture.request_id, &error)
+            .await
+            .unwrap();
+        assert_short_archive_retry(&fixture, owner, &error, start).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn postgres_retry_handoff_survives_one_slow_write_tick() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url, false, None, None, ArchiveBeforeTerminal::Bound, true,
+        ).await;
+        let owner = fixture.claim_ready().await;
+        let db = &fixture.state.db;
+        let id = fixture.request_id;
+        let mut blocker = db.begin_write_transaction().await.unwrap();
+        sqlx::query("SELECT request_id FROM conversation_projection_outbox WHERE request_id=$1 FOR UPDATE")
+            .bind(id.to_string()).fetch_one(&mut *blocker).await.unwrap();
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        let start = unix_millis();
+        let handoff = fixture.state.persistence_db.defer_transient_archive_failure(db, owner, id, &error);
+        tokio::pin!(handoff);
+        tokio::select! {
+            result = &mut handoff => panic!("handoff ended while locked: {result:?}"),
+            _ = tokio::time::sleep(crate::worker::WRITE_INTERVAL + std::time::Duration::from_millis(100)) => {}
+        }
+        blocker.rollback().await.unwrap();
+        handoff.await.unwrap();
+        assert_short_archive_retry(&fixture, owner, &error, start).await;
+    }).await;
 }
 
 #[tokio::test]
@@ -1837,6 +2138,59 @@ async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
         .await
         .unwrap();
     fixture.assert_deferred().await;
+}
+
+#[tokio::test]
+async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rewriting() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new(url, true).await;
+        let owner = fixture.claim().await;
+        let db = &fixture.state.db;
+        let request = fixture.request_id;
+        let tenant = fixture.key.tenant_id;
+        let object = fixture
+            .state
+            .archive
+            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        fixture
+            .state
+            .archive
+            .publish_raw_capture(tenant, request, "response", &object)
+            .await
+            .unwrap();
+        let bind =
+            |lease| db.bind_raw_capture_for_archive(tenant, request, "response", &object, lease);
+        let mut writer = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(request.to_string())
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let busy = tokio::time::timeout(std::time::Duration::from_secs(5), bind(owner))
+            .await
+            .expect("binding must yield before the settlement transaction ends")
+            .unwrap();
+        assert!(!busy);
+        writer.rollback().await.unwrap();
+        assert!(bind(owner).await.unwrap());
+        let versions = || {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT r.xmin::text, o.xmin::text FROM request_records r
+                 JOIN conversation_projection_outbox o ON o.request_id=r.id
+                 WHERE r.id=$1 AND r.response_object=$2",
+            )
+            .bind(request.to_string())
+            .bind(&object.object_locator)
+            .fetch_one(&db.pool)
+        };
+        let before = versions().await.unwrap();
+        assert!(!bind(Uuid::now_v7()).await.unwrap());
+        assert!(bind(owner).await.unwrap());
+        assert_eq!(versions().await.unwrap(), before);
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -2415,7 +2769,7 @@ async fn fenced_source_upload_contract(database_url: String) {
             if state == "bound" {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -3201,13 +3555,15 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     assert!(response_archive_spool::process_one_for_test(&historical.state).await);
     assert!(response_archive_spool::process_one_for_test(&historical.state).await);
     let owner = historical.claim().await;
-    assert!(
-        Database::with_semantic_coverage_fault(
-            "archive_commit_ack",
-            crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
-        )
-        .await
-        .is_err()
+    let fault = Database::with_semantic_coverage_fault(
+        "archive_commit_ack",
+        crate::worker::archive_session_body(&historical.state, owner, historical.request_id),
+    )
+    .await
+    .expect_err("the historical archive must lose its ACK after commit");
+    assert_eq!(
+        fault.diagnostic_category(),
+        "injected_semantic_coverage_boundary"
     );
     let mut fresh = Fixture::new(database_url, true).await;
     // Both tasks use exactly the same backing objects.
@@ -3220,15 +3576,34 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     fresh.capture().await;
     assert!(response_archive_spool::process_one_for_test(&fresh.state).await);
     assert!(response_archive_spool::process_one_for_test(&fresh.state).await);
-    sqlx::query(
-        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=0 WHERE request_id=$1",
-    )
-    .bind(fresh.request_id.to_string())
-    .execute(&fresh.state.db.pool)
-    .await
-    .unwrap();
     let financial_events = fresh.projected_event_ids().await;
     assert_eq!(financial_events.len(), 1);
+    // The full worker starts all its periodic roles on the first tick. Finish
+    // opening and returning its PostgreSQL connections before timing recovery.
+    for mut connection in fresh.state.db.hold_group_snapshot_pool_for_tests().await {
+        connection.return_to_pool().await;
+    }
+    // Hold only the fresh row, on the other pool. The real claim uses SKIP
+    // LOCKED, so it cannot reach the raw read before the historical GET stalls.
+    let mut admission = historical.state.db.pool.begin().await.unwrap();
+    let held = sqlx::query(
+        "UPDATE conversation_projection_outbox SET terminal_lease_expires_at=0
+         WHERE request_id=$1 AND projected_at IS NULL AND attempts=0
+           AND terminal_lease_owner IS NULL
+           AND EXISTS (SELECT 1 FROM conversation_projection_outbox h
+                       WHERE h.request_id=$2 AND h.projected_at IS NOT NULL
+                         AND h.lease_owner='semantic-coverage-v2')",
+    )
+    .bind(fresh.request_id.to_string())
+    .bind(historical.request_id.to_string())
+    .execute(&mut *admission)
+    .await
+    .unwrap();
+    assert_eq!(
+        held.rows_affected(),
+        1,
+        "historical coverage must be pending and the fresh body unclaimed before worker startup"
+    );
     let gate = Database::gate_coverage_read_for_test(historical.request_id);
     let fresh_gate = Database::gate_coverage_read_for_test(fresh.request_id);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -3249,6 +3624,7 @@ async fn coverage_read_does_not_block_body_worker_contract(database_url: String)
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.0.notified())
         .await
         .expect("the real worker must enter historical manifest recovery");
+    admission.commit().await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), fresh_gate.0.notified())
         .await
         .expect("a fresh archive must start during historical recovery");
@@ -4281,8 +4657,8 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
             .unwrap();
         let owner = fixture.claim().await;
         let _busy = match session {
-            Some(id) => db.archive_writers.session(&key, id).await,
-            None => db.archive_writers.key(&key).await,
+            Some(id) => db.archive_writers.locks.session(&key, id).await,
+            None => db.archive_writers.locks.key(&key).await,
         };
         let completed = tokio::time::timeout(
             crate::worker::WRITE_INTERVAL * 10,
@@ -4306,6 +4682,192 @@ async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
         assert_eq!(fixture.projected_event_ids().await, financial);
     }
     fixture.assert_completed(true).await;
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_response() {
+    let isolated = postgres_database(Some("identity reference locks require PostgreSQL"))
+        .await
+        .unwrap();
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let request = fixture.request_id.to_string();
+    let hints = ConversationHints {
+        session_id: Some("middle".into()),
+        parent_turn_id: Some("earlier-response".into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='middle-response' WHERE request_id=$2")
+        .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
+        .execute(&db.pool).await.unwrap();
+    // A newer child is already waiting for this response. Publishing only
+    // the middle identity must neither merge it nor require exclusive access.
+    let child = Uuid::now_v7();
+    let mut seed = db.pool.begin().await.unwrap();
+    lock_request_stats_rebuild_in_transaction(&mut seed)
+        .await
+        .unwrap();
+    db.record_conversation_observation_in_transaction(
+        &mut seed,
+        ConversationObservationInput {
+            key: &fixture.key,
+            request_id: child,
+            request_json: &serde_json::json!({}),
+            hints: &ConversationHints {
+                session_id: Some("newer".into()),
+                parent_turn_id: Some("middle-response".into()),
+                ..Default::default()
+            },
+            client_name: None,
+            upstream_response_id: None,
+            observed_at: 1,
+            attach_request_record: false,
+            content_stored: true,
+        },
+    )
+    .await
+    .unwrap();
+    seed.commit().await.unwrap();
+    let owner = fixture.claim().await;
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    let mut body = db.pool.begin().await.unwrap();
+    assert!(
+        !independent_body::try_lock(&mut body, fixture.request_id, owner)
+            .await
+            .unwrap(),
+        "a body that resolves the waiting child still requires an exclusive restart"
+    );
+    body.rollback().await.unwrap();
+    let mut identity = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut identity)
+        .await
+        .unwrap();
+    assert!(
+        independent_body::try_lock_membership(&mut identity, fixture.request_id, None)
+            .await
+            .unwrap()
+    );
+    let reference = format!(
+        "{}:{}:{}:earlier-response",
+        fixture.key.tenant_id, fixture.key.principal_id, fixture.key.key_id
+    );
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))")
+            .bind(reference)
+            .bind(CONVERSATION_REFERENCE_LOCK_SEED)
+            .fetch_one(&mut *online)
+            .await
+            .unwrap();
+    assert!(
+        !acquired,
+        "the parent cannot race the missing-parent lookup"
+    );
+    identity.rollback().await.unwrap();
+    db.update_declared_conversation_identity_pages(None, None, 32)
+        .await
+        .unwrap();
+    let mapped: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_observations o
+         JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+         JOIN request_stats_facts f ON f.request_id=o.request_id AND f.session_id=o.cluster_id
+         JOIN terminal_projection_outbox t ON t.request_id=f.request_id AND t.session_id=f.session_id
+         JOIN conversation_projection_outbox p ON p.request_id=f.request_id
+         WHERE o.request_id=$1 AND u.parent_reference='earlier-response'
+           AND o.upstream_response_id IS NULL AND o.leaf_node_hash IS NULL AND p.projected_at IS NULL"
+    ).bind(&request).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(mapped, 1);
+    let mut body = db.pool.begin().await.unwrap();
+    assert!(
+        !independent_body::try_lock(&mut body, fixture.request_id, owner)
+            .await
+            .unwrap(),
+        "enrichment must still reconcile children waiting for this response"
+    );
+    body.rollback().await.unwrap();
+    db.update_claimed_conversation_identity(owner, fixture.request_id)
+        .await
+        .unwrap();
+    for table in [
+        "session_usage_totals",
+        "session_usage_hourly",
+        "session_usage_daily",
+    ] {
+        let totals: Vec<(i64, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT s.requests,s.cost_micros=f.cost_micros FROM {table} s JOIN request_stats_facts f
+             ON f.key_id=s.key_id AND f.session_id=s.session_id WHERE f.request_id=$1"
+        )))
+        .bind(&request)
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(totals, [(1, true)], "{table}");
+    }
+    online.rollback().await.unwrap();
+    db.attach_conversation_upstream_response(fixture.request_id, "middle-response")
+        .await
+        .unwrap();
+    let resolved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM conversation_observations c JOIN conversation_observations p
+         ON p.cluster_id=c.cluster_id WHERE c.request_id=$1 AND p.request_id=$2
+           AND NOT EXISTS (SELECT 1 FROM conversation_unresolved_explicit_parents u WHERE u.child_observation_id=c.id)"
+    ).bind(child.to_string()).bind(&request).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(resolved, 1);
+    db.pool.close().await;
+    isolated.cleanup().await;
+}
+
+#[tokio::test]
+async fn postgres_body_preserves_queued_parent_alongside_online_writer() {
+    let isolated = postgres_database(Some("identity reference locks require PostgreSQL"))
+        .await
+        .unwrap();
+    let fixture = Fixture::new(isolated.url().to_owned(), false).await;
+    let db = &fixture.state.db;
+    let request = fixture.request_id.to_string();
+    let hints = ConversationHints {
+        session_id: Some("middle".into()),
+        parent_turn_id: Some("earlier-response".into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE conversation_projection_outbox SET hints_json=$1,upstream_response_id='middle-response' WHERE request_id=$2")
+        .bind(serde_json::to_string(&hints).unwrap()).bind(&request)
+        .execute(&db.pool).await.unwrap();
+    fixture.capture().await;
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
+    let owner = fixture.claim().await;
+    let mut online = db.pool.begin().await.unwrap();
+    lock_request_stats_writer_in_transaction(&mut online)
+        .await
+        .unwrap();
+    db.update_claimed_conversation_identity(owner, fixture.request_id)
+        .await
+        .unwrap();
+    let membership = || async {
+        sqlx::query_as::<_, (String, String, i64, i64)>(
+            "SELECT o.id,o.cluster_id,k.request_count,s.requests FROM conversation_observations o
+             JOIN conversation_unresolved_explicit_parents u ON u.child_observation_id=o.id
+             JOIN conversation_key_clusters k ON k.cluster_id=o.cluster_id AND k.key_id=o.key_id
+             JOIN request_stats_facts f ON f.request_id=o.request_id AND f.session_id=o.cluster_id
+             JOIN session_usage_totals s ON s.key_id=f.key_id AND s.session_id=f.session_id
+               AND s.currency=f.currency AND s.cost_micros=f.cost_micros
+             WHERE o.request_id=$1 AND u.parent_reference='earlier-response'",
+        )
+        .bind(&request)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = membership().await;
+    assert_eq!((before.2, before.3), (1, 1));
+    fixture.assert_completed_by(owner, true).await;
+    assert_eq!(membership().await, before);
+    online.rollback().await.unwrap();
     db.pool.close().await;
     isolated.cleanup().await;
 }
@@ -4346,13 +4908,25 @@ async fn postgres_unnamed_prepared_body_completes_alongside_online_writer() {
         .await
         .unwrap();
 
-    let projected = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
-    )
-    .await
-    .expect("an unnamed body archive must not wait for an exclusive statistics gap")
-    .unwrap();
+    let projected = crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST
+        .scope(std::cell::Cell::new(0), async {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                crate::worker::archive_session_body(&fixture.state, owner, fixture.request_id),
+            )
+            .await
+            .expect("an unnamed body archive must not wait for an exclusive statistics gap")
+            .unwrap();
+            crate::db::stats_lock::REQUEST_STATS_WRITER_QUERIES_FOR_TEST.with(|count| {
+                assert_eq!(
+                    count.get(),
+                    0,
+                    "reuse the successful nonblocking stats gate"
+                );
+            });
+            result
+        })
+        .await;
     assert!(projected);
     online.rollback().await.unwrap();
 
@@ -7752,6 +8326,45 @@ async fn completed_request_copy_contract(database_url: String) {
     let atom =
         serde_json::from_str::<crate::archive::ConversationBodyReference>(&encoded_atom).unwrap();
     let atom_locator = atom.conversation_body_v1.object_locator;
+
+    // A shared atom can still reference the historical turn including origin.
+    // A valid CAS reference alone must not authorize a different turn.
+    let text = db
+        .read_body_reference(exact.tenant_id, &encoded_atom)
+        .await
+        .unwrap();
+    let mut turn: Value = serde_json::from_str(&text).unwrap();
+    turn["origin"] = serde_json::json!("request");
+    let update_atom =
+        "UPDATE semantic_atoms SET content_json=$3 WHERE tenant_id=$1 AND content_hash=$2";
+    for matches in [true, false] {
+        if !matches {
+            turn["role"] = serde_json::json!("different");
+        }
+        let reference = db
+            .store_body_reference(exact.tenant_id, turn.to_string())
+            .await
+            .unwrap();
+        let result = sqlx::query(update_atom)
+            .bind(exact.tenant_id.to_string())
+            .bind(&atom.conversation_body_v1.blake3_digest)
+            .bind(reference)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+        assert_eq!(
+            db.request_copy_projection_matches(&exact).await.unwrap(),
+            matches
+        );
+    }
+    sqlx::query(update_atom)
+        .bind(exact.tenant_id.to_string())
+        .bind(&atom.conversation_body_v1.blake3_digest)
+        .bind(&encoded_atom)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     let mut digest_receipt = receipt_value.clone();
     let original_digest = digest_receipt["completed_snapshot_digest_v1"]

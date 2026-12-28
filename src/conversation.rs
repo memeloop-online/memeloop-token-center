@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -590,6 +590,7 @@ pub(crate) struct ReturnDocumentAccumulator {
     blocks: BTreeMap<u64, Value>,
     tool_inputs: BTreeMap<u64, String>,
     responses: BTreeMap<u64, Value>,
+    finished_items: BTreeSet<u64>,
     response_parts: BTreeMap<(u64, bool, u64), Value>,
 }
 
@@ -604,6 +605,7 @@ impl ReturnDocumentAccumulator {
             blocks,
             tool_inputs,
             responses,
+            finished_items,
             response_parts,
         } = self;
         let event = value.get("type").and_then(Value::as_str).unwrap_or("");
@@ -624,6 +626,9 @@ impl ReturnDocumentAccumulator {
                             })
                         })
                         .unwrap_or(position as u64);
+                    if finished_items.contains(&index) {
+                        continue;
+                    }
                     let target = responses
                         .entry(index)
                         .or_insert_with(|| Value::Object(Map::new()));
@@ -663,10 +668,13 @@ impl ReturnDocumentAccumulator {
                 value.get("output_index").and_then(Value::as_u64),
                 value.get("item"),
             ) {
-                responses.insert(index, item.clone());
                 if event == "response.output_item.done" {
+                    finished_items.insert(index);
                     response_parts.retain(|(output, _, _), _| *output != index);
+                } else if finished_items.contains(&index) {
+                    return;
                 }
+                responses.insert(index, item.clone());
             }
             return;
         }
@@ -680,6 +688,9 @@ impl ReturnDocumentAccumulator {
                 .get("output_index")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            if finished_items.contains(&index) {
+                return;
+            }
             let item = responses.entry(index).or_insert_with(|| match event {
                 "response.function_call_arguments.delta" => serde_json::json!({"type":"function_call","arguments":"","status":"partial"}),
                 "response.reasoning_summary_text.delta" => serde_json::json!({"type":"reasoning","summary":[],"status":"partial"}),
@@ -885,9 +896,19 @@ impl ReturnDocumentAccumulator {
             mut blocks,
             tool_inputs,
             mut responses,
+            finished_items,
             response_parts,
         } = self;
-        if let Some(value) = completed {
+        if let Some(mut value) = completed {
+            if let Some(output) = value.get_mut("output").and_then(Value::as_array_mut)
+                && output.is_empty()
+            {
+                output.extend(
+                    finished_items
+                        .into_iter()
+                        .filter_map(|i| responses.remove(&i)),
+                );
+            }
             return Some(value);
         }
         for ((index, summary, _), part) in response_parts {
@@ -1208,6 +1229,10 @@ fn flush_owned_bare_parts(turns: &mut Vec<SessionBodyTurn>, parts: &mut Vec<Valu
     }
 }
 
+pub(crate) fn is_compaction_event(kind: &str) -> bool {
+    matches!(kind, "compaction_trigger" | "compaction")
+}
+
 fn turn_from_owned_entry(mut entry: Value, origin: &str) -> SessionBodyTurn {
     let mut reasoning = Vec::new();
     if push_reasoning_part(&mut reasoning, &entry) {
@@ -1232,7 +1257,10 @@ fn turn_from_owned_entry(mut entry: Value, origin: &str) -> SessionBodyTurn {
         )
         .to_owned();
     // Entry-level tool fields retain the existing protocol-specific serialization.
-    if kind == "function_call" || kind == "function_call_output" || role == "tool" {
+    if is_compaction_event(kind)
+        || matches!(kind, "function_call" | "function_call_output")
+        || role == "tool"
+    {
         return turn_from_entry(&entry, origin);
     }
     let call_id = entry
@@ -1407,12 +1435,23 @@ fn turn_from_entry(entry: &Value, origin: &str) -> SessionBodyTurn {
     let role = entry.get("role").and_then(Value::as_str).unwrap_or(
         if matches!(kind, "function_call" | "function_call_output") {
             "tool"
-        } else if origin == "return" {
+        } else if kind == "compaction" || origin == "return" {
             "assistant"
         } else {
             "user"
         },
     );
+    if is_compaction_event(kind) {
+        // Keep only the event discriminator, never checkpoint data or provider IDs.
+        return SessionBodyTurn {
+            role: role.into(),
+            origin: origin.into(),
+            parts: vec![SessionBodyPart {
+                kind: kind.into(),
+                ..empty_part()
+            }],
+        };
+    }
     let call_id = entry
         .get("call_id")
         .and_then(Value::as_str)
@@ -2521,6 +2560,54 @@ mod tests {
     }
 
     #[test]
+    fn replayed_checkpoint_extends_the_return_prefix_without_changing_its_role() {
+        let trigger = json!({"type":"compaction_trigger"});
+        let checkpoint = json!({"type":"compaction","encrypted_content":"private"});
+        let first = session_body_from_documents(
+            &json!({"input":[trigger]}),
+            &json!({"output":[checkpoint]}),
+        );
+        let replay = SessionBody::from_request_document(json!({"input":[
+            trigger, checkpoint, {"role":"user","content":"next"}
+        ]}));
+        let (original, prefix) = first.into_prefix();
+        let (echo, nodes, _) = replay.into_archive_parts();
+        assert_eq!(original[0].role, "user");
+        assert_eq!(original[1].role, "assistant");
+        assert_eq!(echo[1].role, "assistant");
+        assert_eq!(original[1].content["origin"], "return");
+        assert_eq!(echo[1].content["origin"], "request");
+        let legacy = digest_value(&json!({"role":"assistant","parts":[]}));
+        assert_ne!(original[1].content_hash, legacy);
+        assert_eq!(prefix, nodes[..2]);
+        assert_eq!(infer_relation(&original, &echo).0, RelationKind::Continues);
+    }
+
+    #[test]
+    fn compaction_events_keep_only_their_kind_in_both_archive_paths() {
+        let checkpoint = json!({"type":"compaction","id":"private","encrypted_content":"secret"});
+        let request =
+            json!({"input":[{"type":"compaction_trigger"},checkpoint,{"type":"message"}]});
+        let response = json!({"output":[checkpoint]});
+        let borrowed = session_body_from_documents(&request, &response);
+        let mut owned = SessionBody::from_request_document(request);
+        owned.append_return_document(response);
+        assert_eq!(owned, borrowed);
+        let (atoms, _, _) = owned.into_archive_parts();
+        for (index, kind) in [
+            (0, "compaction_trigger"),
+            (1, "compaction"),
+            (3, "compaction"),
+        ] {
+            assert_eq!(
+                atoms[index].content["parts"],
+                json!([{"part_index":0,"kind":kind}])
+            );
+        }
+        assert_eq!(atoms[2].content["parts"], json!([]));
+    }
+
+    #[test]
     fn native_and_sdk_audio_are_archived_as_media_without_base64_text() {
         let request = json!({"input":[{"role":"user","content":[
             {"type":"input_audio","audio_url":"data:audio/ogg;base64,QQ=="},
@@ -2781,6 +2868,18 @@ mod semantic_partial_stream_contracts {
         assert_eq!(parts[1].call_id.as_deref(), Some("call-kept"));
         assert_eq!(parts[1].arguments.as_ref().unwrap()["x"], 1);
         assert_eq!(response["status"], "partial");
+    }
+
+    #[test]
+    fn empty_completed_output_keeps_finished_items_but_not_drafts() {
+        let item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"final answer"}]});
+        let response = accumulate(vec![
+            json!({"type":"response.output_text.delta","output_index":0,"delta":"draft"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":item}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","content":[]}}),
+            json!({"type":"response.completed","response":{"output":[],"status":"completed"}}),
+        ]);
+        assert_eq!(response, json!({"output":[item],"status":"completed"}));
     }
 
     #[test]

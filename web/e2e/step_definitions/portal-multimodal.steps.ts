@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { waitForIndividualAuthorization } from './form-authorization.support.js';
 import { readFile } from 'node:fs/promises';
 import { Given, Then, When } from '@cucumber/cucumber';
@@ -312,6 +313,7 @@ When('管理员通过可见生成任务页查看排队任务详情并取消', as
     driver: 'comfyui',
     billing_unit: 'job',
     status: 'queued',
+    can_cancel: true,
     upstream_job_id: null,
     estimated_units: 1,
     billed_units: null,
@@ -332,7 +334,7 @@ When('管理员通过可见生成任务页查看排队任务详情并取消', as
     const url = new URL(route.request().url());
     assert.equal(url.searchParams.get('tenant_external_id'), tenant);
     if (route.request().method() === 'DELETE') {
-      const body = { ...job, status: 'cancelled', completed_at: Date.now() };
+      const body = { ...job, status: 'cancelled', can_cancel: false, completed_at: Date.now() };
       operatorGenerationCancellations.set(this, { status: 200, body });
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
       return;
@@ -377,11 +379,10 @@ Then('生成任务取消请求包含明确租户且页面显示已取消', async
   const cancellation = operatorGenerationCancellations.get(this);
   assert.equal(cancellation?.status, 200);
   assert.equal(cancellation?.body.status, 'cancelled');
-  await assertContains(page.locator('.drawer').getByRole('status'), '已提交取消请求');
+  await assertContains(page.locator('.drawer').getByRole('status'), '已取消');
   await page.locator('.drawer').getByRole('button', { name: '关闭', exact: true }).click();
   await page.locator('.drawer').waitFor({ state: 'detached' });
-  const cancellationStatus = page.getByRole('status').filter({ hasText: '已提交取消请求' });
-  await assertContains(cancellationStatus, '已提交取消请求');
+  const cancellationStatus = page.getByRole('status').filter({ hasText: '已取消' });
   await assertCount(cancellationStatus, 1);
   const panel = page.locator('.operator-generations');
   assert.equal(await panel.evaluate(element => !!element.closest('[inert], [aria-hidden="true"]')), false, 'closing restores the generation page after the confirmed action');
@@ -392,7 +393,7 @@ Then('生成任务取消请求包含明确租户且页面显示已取消', async
 When('管理员通过真实控件创建多模态上游、价格、路由和凭据', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const seed = runtime.requireSeed();
-  const mockBaseUrl = `http://127.0.0.1:${Number(process.env.MTC_E2E_MOCK_PORT ?? 41740)}`;
+  const mockBaseUrl = runtime.mockOrigin;
   const imageModel = 'browser-ui-comfy-image';
   const videoModel = 'browser-ui-seedance-video';
 
@@ -618,16 +619,21 @@ When('管理员通过真实控件创建多模态上游、价格、路由和凭�
   await credentialForm.locator('#root_currency').selectOption('USD');
   await credentialForm.locator('#root_initial_balance').fill('10');
   await assertNoCount(credentialForm.locator('#root_policy_allowed_models'));
-  const newCredentialRoutes = credentialPanel.getByRole('combobox', { name: '单独授权的中转模型', exact: true });
   await waitForIndividualAuthorization(credentialPanel, 'model');
-  await newCredentialRoutes.fill(imageModel);
-  await newCredentialRoutes.press('Enter');
-  await newCredentialRoutes.fill(videoModel);
-  await newCredentialRoutes.press('Enter');
+  // The picker can open before its directory arrives, and a key with no grants is valid.
+  const routePicker = credentialPanel.locator('.multi-combobox').filter({
+    has: page.getByRole('combobox', { name: '单独授权的中转模型', exact: true }),
+  });
+  for (const model of [imageModel, videoModel]) {
+    await routePicker.getByRole('combobox').fill(model);
+    await routePicker.getByRole('option').filter({ hasText: model }).click();
+    await assertVisible(routePicker.locator('.selection-chip').filter({ hasText: model }));
+  }
   const keyResponsePromise = page.waitForResponse((response) => response.url().endsWith('/internal/v1/keys') && response.request().method() === 'POST');
   await credentialForm.getByRole('button', { name: '创建凭据', exact: true }).click();
   const keyResponse = await keyResponsePromise;
   assert.equal(keyResponse.status(), 201);
+  assert.deepEqual(keyResponse.request().postDataJSON().route_ids, [imageRoute.id, videoRoute.id]);
   const created = await keyResponse.json() as { key: string; key_id: string };
   assert.match(created.key_id, uuidPattern);
   const oneTimeSecret = page.locator('.one-time code');
@@ -675,7 +681,7 @@ When('普通凭据用户通过中文亮色门户创建图片和两种视频任�
   await enterPortalOverview(page);
   await openAppRoute(page, 'portal', 'generate');
   await assertVisible(page.getByRole('heading', { name: '创建多模态任务', exact: true }));
-  const imageRequest = await submitPortalGeneration(page, 'image', observation.imageModel, '画一个明亮的橙色圆形', '5', { 宽度: '512', 高度: '512' });
+  const { request: imageRequest } = await submitPortalGeneration(page, 'image', observation.imageModel, '画一个明亮的橙色圆形', '5', { 宽度: '512', 高度: '512' });
   assert.deepEqual(imageRequest, {
     model: observation.imageModel,
     input: { parameters: { width: 512, height: 512, prompt: '画一个明亮的橙色圆形' } },
@@ -686,12 +692,12 @@ When('普通凭据用户通过中文亮色门户创建图片和两种视频任�
     assert.deepEqual(await generationMockCounts(), { image: 1, video: 0 });
   }, 10_000, 'mock upstream did not receive exactly one image generation');
   await openAppRoute(page, 'portal', 'generate');
-  const seedanceRequest = await submitPortalGeneration(page, 'video', observation.videoModel, '一只狐狸跑过草地', '5');
+  const { request: seedanceRequest } = await submitPortalGeneration(page, 'video', observation.videoModel, '一只狐狸跑过草地', '5');
   assert.deepEqual(seedanceRequest, {
     model: observation.videoModel,
     input: { duration: 5, content: [{ type: 'text', text: '一只狐狸跑过草地' }] },
   });
-  const comfyVideoRequest = await submitPortalGeneration(
+  const { request: comfyVideoRequest } = await submitPortalGeneration(
     page, 'video', observation.imageModel, '一只机械鸟掠过城市', '60', { 宽度: '640', 高度: '360' }, false,
   );
   assert.deepEqual(comfyVideoRequest, {
@@ -734,9 +740,8 @@ Then('上游短期签名只保存在受保护引用中且不出现在公开响�
   });
   assert.ok(!JSON.stringify(detail).includes(canary), 'provider canary leaked through self-service generation detail');
 
-  const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
   // The fixture scans the database and archive tree within the Cucumber step deadline.
-  const persistenceResponse = await fetch(`http://127.0.0.1:${mockPort}/__e2e/never-persist-state`);
+  const persistenceResponse = await fetch(`${runtime.mockOrigin}/__e2e/never-persist-state`);
   assert.equal(persistenceResponse.status, 200);
   const persistence = await persistenceResponse.json() as {
     database: boolean; archive: boolean;
@@ -764,37 +769,51 @@ Then('用户通过真实下载控件取得代理图片和视频', async function
 When('用户通过门户创建并取消排队中的图片任务', async function (this: DogfoodWorld) {
   const page = this.requirePage();
   const observation = requireMultimodalObservation(this);
-  const blocker = await requestJson<{ job_id: string }>('/v1/images/generations', {
-    method: 'POST', credential: observation.blockerCredential,
-    body: {
-      model: observation.imageModel,
-      input: { parameters: { prompt: 'browser-worker-blocker', width: 512, height: 512 } },
-    },
-  });
-  await eventually(async () => {
-    assert.ok(blocker.job_id);
-    const mockPort = Number(process.env.MTC_E2E_MOCK_PORT ?? 41740);
-    const response = await fetch(`http://127.0.0.1:${mockPort}/__e2e/blocker-active`, { signal: AbortSignal.timeout(1_000) });
-    assert.equal(response.status, 200);
-    assert.equal((await response.json() as { active: boolean }).active, true);
-  }, 10_000, 'the deterministic fixture did not occupy the single generation worker');
-  await openAppRoute(page, 'portal', 'generate');
-  await submitPortalGeneration(page, 'image', observation.imageModel, '这个任务将在排队时取消', '5', { 宽度: '512', 高度: '512' });
-  await openAppRoute(page, 'portal', 'generations');
-  const generationTable = generationTableFor(page);
-  const row = generationTable.locator('tbody tr').filter({ hasText: observation.imageModel }).first();
-  const cancellationResponse = page.waitForResponse((response) => response.url().includes('/self/v1/generations/') && response.request().method() === 'DELETE');
-  await row.getByRole('button', { name: '取消任务', exact: true }).click();
-  const confirmation = page.getByRole('dialog', { name: '请确认操作', exact: true });
-  await assertVisible(confirmation);
-  await confirmation.getByRole('button', { name: '确认继续', exact: true }).click();
-  const response = await cancellationResponse;
-  assert.equal(response.status(), 200, '任务应在 worker 获取 lease 之前由真实门户控件取消');
+  const blockerId = `browser-worker-blocker-${randomUUID()}`;
+  const rows = generationTableFor(page).locator('tbody tr').filter({ hasText: observation.imageModel });
+  let released = false;
+  try {
+    const blocker = await requestJson<{ job_id: string }>('/v1/images/generations', {
+      method: 'POST', credential: observation.blockerCredential,
+      body: {
+        model: observation.imageModel,
+        input: { parameters: { prompt: blockerId, width: 512, height: 512 } },
+      },
+    });
+    await eventually(async () => {
+      assert.ok(blocker.job_id);
+      const response = await fetch(`${runtime.mockOrigin}/__e2e/blocker-active?id=${blockerId}`, { signal: AbortSignal.timeout(1_000) });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json() as { active: boolean }).active, true);
+    }, 10_000, 'the deterministic fixture did not occupy the single generation worker');
+    await openAppRoute(page, 'portal', 'generate');
+    const { jobId } = await submitPortalGeneration(page, 'image', observation.imageModel, '这个任务将在排队时取消', '5', { 宽度: '512', 高度: '512' });
+    await openAppRoute(page, 'portal', 'generations');
+    await rows.getByRole('button', { name: '取消任务', exact: true }).click();
+    const confirmation = page.getByRole('dialog', { name: '请确认操作', exact: true });
+    await assertVisible(confirmation);
+    const [response] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === `/self/v1/generations/${jobId}` && r.request().method() === 'DELETE'),
+      confirmation.getByRole('button', { name: '确认继续', exact: true }).click(),
+    ]);
+    assert.equal(response.status(), 200, '任务应在 worker 获取 lease 之前由真实门户控件取消');
+    const cancelled = await response.json();
+    assert.equal(cancelled.job_id, jobId);
+    assert.equal(cancelled.status, 'cancelled');
+  } finally {
+    // Preserve the original step error if cleanup also fails.
+    released = await fetch(`${runtime.mockOrigin}/__e2e/blocker-release?id=${blockerId}`, { method: 'POST', signal: AbortSignal.timeout(1_000) })
+      .then(async response => response.ok && (await response.json() as { released: boolean }).released)
+      .catch(() => false);
+  }
+  assert.equal(released, true, 'the generation worker must remain blocked until cancellation');
+  const row = rows.first();
   await assertContains(row, '已取消');
   await assertContains(row, '$0');
   // DELETE updates the row independently of any in-flight list poll.
   await assertVisible(page.getByRole('button', { name: '刷新生成任务', exact: true }));
   await assertContains(row, '已取消');
+  assert.deepEqual(await generationMockCounts(), { image: 2, video: 1 });
 });
 
 Then('取消任务不扣费且请求统计反映多模态用量', async function (this: DogfoodWorld) {

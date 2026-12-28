@@ -17,6 +17,7 @@ jobs:
       DELIVERY_SOURCE_SHA: 31f1e4ec0e76212d523b9439304fac6c12f2b6ec
       MTC_REQUEST_HISTORY_URL: http://127.0.0.1:8123
       E2E_COMBINED_HISTORY: '1'
+      MTC_DEFERRED_REQUEST_EVENTS: terminal
     services:
       postgres:
         image: postgres:16-alpine

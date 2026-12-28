@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import test, { after, before, describe, type TestContext } from 'node:test';
 
 import { chromium, type Page } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { operatorFixturePlugin } from './support/navigation-fixture-server.js';
 import { captureNavigationIdentity, seedNavigationIdentity } from './support/navigation-identity-artifacts.js';
 
@@ -14,11 +13,11 @@ declare global {
   }
 }
 
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
+const getOrigin = fixtureOrigin(['tenant-management'], [operatorFixturePlugin('/e2e/fixtures/tenant-management.html')]);
 const screenshotWidths = [320, 390, 768, 1024, 1440, 1920, 2560] as const;
 
-function fixture(port: number, scenario: 'default' | 'multiple' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty', view = 'tenants') {
-  return `http://127.0.0.1:${port}/operator?scenario=${scenario}&view=${view}`;
+function fixture(origin: string, scenario: 'default' | 'multiple' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty', view = 'tenants') {
+  return `${origin}/operator?scenario=${scenario}&view=${view}`;
 }
 
 async function fixtureCalls(page: Page) {
@@ -43,16 +42,13 @@ function recordIdentityProgress(context: TestContext, page: Page) {
 test('tenant management has one sidebar route and single-default scope stays implicit through refresh and history', { timeout: 30_000 }, async context => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) return context.skip('a local Chromium runtime is required for tenant navigation assertions');
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', plugins: [operatorFixturePlugin('/e2e/fixtures/tenant-management.html')], server: { host: '127.0.0.1', port: 0, strictPort: false } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const progress = recordIdentityProgress(context, page);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(fixture(address.port, 'default', 'overview'));
+    await page.goto(fixture(origin, 'default', 'overview'));
     const tenantLink = page.getByRole('link', { name: 'Identity management', exact: true });
     const serviceLink = page.locator('[aria-labelledby="app-nav-section-system"]').getByRole('link', { name: 'Service credentials', exact: true });
     const personalLink = page.locator('[aria-labelledby="app-nav-section-identity"]').getByRole('link', { name: 'Personal settings', exact: true });
@@ -133,8 +129,6 @@ test('tenant management has one sidebar route and single-default scope stays imp
   } finally {
     context.diagnostic('sidebar cleanup: closing browser');
     await browser.close();
-    context.diagnostic('sidebar cleanup: closing fixture server');
-    await server.close();
     context.diagnostic('sidebar cleanup complete');
   }
 });
@@ -142,15 +136,12 @@ test('tenant management has one sidebar route and single-default scope stays imp
 test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization boundaries, and screenshot widths', { timeout: 30_000 }, async (context) => {
   const executablePath = await localChromiumExecutable();
   if (!executablePath) return context.skip('a local Chromium runtime is required for tenant lifecycle assertions');
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', plugins: [operatorFixturePlugin('/e2e/fixtures/tenant-management.html')], server: { host: '127.0.0.1', port: 0, strictPort: false } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await seedNavigationIdentity(page, 'en', true);
-    await page.goto(fixture(address.port, 'multiple'));
+    await page.goto(fixture(origin, 'multiple'));
     await page.getByRole('heading', { name: 'Tenant management', exact: true }).waitFor();
     await page.getByRole('link', { name: 'Personal settings', exact: true }).click();
     const session = page.getByRole('region', { name: 'Current session', exact: true });
@@ -228,42 +219,31 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
 
     const denied = await browser.newPage({ viewport: { width: 1024, height: 720 } });
     await denied.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await denied.goto(fixture(address.port, 'denied'));
+    await denied.goto(fixture(origin, 'denied'));
     await denied.getByRole('alert').getByText('This account does not have access to the admin center. Ask an administrator for access.', { exact: true }).waitFor();
     assert.equal(await denied.getByRole('link', { name: 'Sign in', exact: true }).count(), 0);
     assert.equal(await denied.getByRole('button', { name: 'Sign out', exact: true }).count(), 1);
     assert.equal((await fixtureCalls(denied)).some((call) => call.includes('/internal/v1/tenant-management')), false, 'an unauthorized credential cannot load tenant CRUD');
   } finally {
     await browser.close();
-    await server.close();
   }
 });
 
 describe('independent management routes retain deep links, denial boundaries and bilingual screenshots', () => {
-  let server: Awaited<ReturnType<typeof createServer>> | undefined;
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-  let port = 0;
+  let origin: string;
   before(async () => {
     const executablePath = await localChromiumExecutable();
     if (!executablePath) return;
     console.info('identity matrix setup: starting shared fixture server and browser');
-    server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', plugins: [operatorFixturePlugin('/e2e/fixtures/tenant-management.html')], server: { host: '127.0.0.1', port: 0, strictPort: false } });
-    await server.listen();
-    const address = server.httpServer?.address();
-    assert.ok(address && typeof address !== 'string');
-    port = address.port;
+    origin = await getOrigin();
     browser = await chromium.launch({ executablePath, headless: true });
     console.info('identity matrix setup complete');
   });
   after(async () => {
-    try {
-      console.info('identity matrix cleanup: closing browser');
-      await browser?.close();
-    } finally {
-      console.info('identity matrix cleanup: closing fixture server');
-      await server?.close();
-      console.info('identity matrix cleanup complete');
-    }
+    console.info('identity matrix cleanup: closing browser');
+    await browser?.close();
+    console.info('identity matrix cleanup complete');
   });
   for (const locale of ['zh-CN', 'en']) {
     for (const scenario of ['default', 'slow', 'management-denied', 'management-error', 'background-refresh', 'services-denied', 'services-empty'] as const) {
@@ -279,7 +259,7 @@ describe('independent management routes retain deep links, denial boundaries and
         progress(`${locale} ${scenario}: open deep link`);
         await seedNavigationIdentity(page, locale);
         const view = scenario.startsWith('services-') ? 'service-credentials' : 'tenants';
-        await page.goto(fixture(port, scenario, view));
+        await page.goto(fixture(origin, scenario, view));
         const group = view === 'tenants' ? 'identity' : 'system';
         const title = view === 'tenants' ? locale === 'en' ? 'Identity management' : '身份管理' : locale === 'en' ? 'Service credentials' : '服务凭据';
         const selectedLink = page.locator(`[aria-labelledby="app-nav-section-${group}"]`).getByRole('link', { name: title, exact: true });

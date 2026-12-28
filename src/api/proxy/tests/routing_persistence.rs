@@ -1,274 +1,4 @@
 use super::*;
-use futures_util::FutureExt;
-
-async fn probe_guard(fixture: &CodexRouteFixture) -> (UpstreamAttemptGuard, sqlx::AnyPool) {
-    fixture
-        .state
-        .db
-        .record_upstream_account_failure(
-            fixture.upstream_account_id,
-            1,
-            UpstreamFailureKind::InvalidResponse,
-        )
-        .await
-        .unwrap();
-    let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
-    sqlx::query("UPDATE upstream_account_health SET cooldown_until=0, probe_lease_until=0 WHERE upstream_account_id=$1")
-        .bind(fixture.upstream_account_id.to_string()).execute(&pool).await.unwrap();
-    let revision: i64 = sqlx::query_scalar("SELECT updated_at FROM upstream_accounts WHERE id=$1")
-        .bind(fixture.upstream_account_id.to_string())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let admission = fixture
-        .state
-        .db
-        .claim_upstream_account_attempt_at_revision_with_health_config(
-            fixture.upstream_account_id,
-            1,
-            revision,
-            fixture.state.config.upstream_health,
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(admission, UpstreamAttemptAdmission::Probe { .. }));
-    (
-        UpstreamAttemptGuard::new(
-            &fixture.state,
-            Uuid::new_v4(),
-            fixture.route_id,
-            fixture.upstream_account_id,
-            1,
-            revision,
-            admission,
-            None,
-        ),
-        pool,
-    )
-}
-
-#[tokio::test]
-async fn queued_delivery_recovery_respects_epoch_generation_revision_and_probe_expiry() {
-    for fence in ["epoch", "generation", "revision", "expiry"] {
-        let fixture = codex_route_fixture(&format!("queued-fence-{fence}")).await;
-        let (mut guard, pool) = probe_guard(&fixture).await;
-        let holders = fixture
-            .state
-            .routing_persistence_db
-            .hold_group_snapshot_pool_for_tests()
-            .await;
-        assert!(guard.delivered_validated_output().now_or_never().is_some());
-        let statement = match fence {
-            "epoch" => {
-                "UPDATE upstream_account_health SET probe_lease_token='newer-epoch' WHERE upstream_account_id=$1"
-            }
-            "generation" => {
-                "UPDATE upstream_accounts SET credential_generation=credential_generation+1 WHERE id=$1"
-            }
-            "revision" => "UPDATE upstream_accounts SET updated_at=updated_at+1 WHERE id=$1",
-            _ => {
-                "UPDATE upstream_account_health SET probe_lease_until=0 WHERE upstream_account_id=$1"
-            }
-        };
-        sqlx::query(statement)
-            .bind(fixture.upstream_account_id.to_string())
-            .execute(&pool)
-            .await
-            .unwrap();
-        assert!(
-            guard
-                .complete(UpstreamAttemptTerminal::Inconclusive)
-                .now_or_never()
-                .is_some()
-        );
-        drop(holders);
-        fixture.state.routing_persistence.drain_for_test().await;
-        let failures: i64 = sqlx::query_scalar(
-            "SELECT consecutive_failures FROM upstream_account_health WHERE upstream_account_id=$1",
-        )
-        .bind(fixture.upstream_account_id.to_string())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(failures, 1, "stale recovery crossed {fence}");
-        assert!(
-            !fixture
-                .state
-                .metrics
-                .render(&crate::metrics::RuntimeMetrics::default())
-                .contains("event=\"recovered\"")
-        );
-        pool.close().await;
-    }
-}
-
-#[tokio::test]
-async fn cancelled_lease_abandonment_retains_recovery_order_and_bounded_cleanup() {
-    let fixture = codex_route_fixture("cancelled-recovery-ack").await;
-    let (mut guard, pool) = probe_guard(&fixture).await;
-    let holders = fixture
-        .state
-        .routing_persistence_db
-        .hold_group_snapshot_pool_for_tests()
-        .await;
-    guard.delivered_validated_output().await;
-    assert!(guard.abandon_without_observe().now_or_never().is_none());
-    drop(guard);
-    let lease_until: i64 = sqlx::query_scalar(
-        "SELECT probe_lease_until FROM upstream_account_health WHERE upstream_account_id=$1",
-    )
-    .bind(fixture.upstream_account_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(lease_until > crate::db::unix_millis());
-    drop(holders);
-    fixture.state.routing_persistence.drain_for_test().await;
-    let failures: i64 = sqlx::query_scalar(
-        "SELECT consecutive_failures FROM upstream_account_health WHERE upstream_account_id=$1",
-    )
-    .bind(fixture.upstream_account_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(failures, 0);
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn queued_recovery_cannot_overwrite_acknowledged_authentication_failure() {
-    let fixture = codex_route_fixture("acknowledged-authentication-fence").await;
-    let (mut guard, pool) = probe_guard(&fixture).await;
-    let holders = fixture
-        .state
-        .routing_persistence_db
-        .hold_group_snapshot_pool_for_tests()
-        .await;
-    guard.delivered_validated_output().await;
-    let (token, revision): (String, i64) = sqlx::query_as("SELECT probe_lease_token, transport_revision FROM upstream_account_health WHERE upstream_account_id=$1")
-        .bind(fixture.upstream_account_id.to_string()).fetch_one(&pool).await.unwrap();
-    assert!(
-        fixture
-            .state
-            .db
-            .record_upstream_account_probe_failure_at_revision_with_health_config(
-                fixture.upstream_account_id,
-                1,
-                revision,
-                Uuid::parse_str(&token).unwrap(),
-                UpstreamFailureKind::Authentication,
-                fixture.state.config.upstream_health,
-            )
-            .await
-            .unwrap()
-    );
-    guard.complete(UpstreamAttemptTerminal::Inconclusive).await;
-    drop(holders);
-    fixture.state.routing_persistence.drain_for_test().await;
-    let failure: String = sqlx::query_scalar(
-        "SELECT last_failure_kind FROM upstream_account_health WHERE upstream_account_id=$1",
-    )
-    .bind(fixture.upstream_account_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(failure, UpstreamFailureKind::Authentication.as_str());
-    assert!(
-        !fixture
-            .state
-            .metrics
-            .render(&crate::metrics::RuntimeMetrics::default())
-            .contains("event=\"recovered\"")
-    );
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn saturated_terminal_publication_converges_by_fenced_probe_expiry() {
-    let fixture = codex_route_fixture("saturated-terminal-expiry").await;
-    let (mut guard, pool) = probe_guard(&fixture).await;
-    fixture.state.routing_persistence.drain_for_test().await;
-    let saturation = fixture.state.routing_persistence.hold_all_jobs_for_test();
-    assert!(
-        !fixture
-            .state
-            .routing_persistence
-            .submit(1, async { panic!("rejected work ran") })
-    );
-    guard.delivered_validated_output().await;
-    assert!(
-        guard
-            .complete(UpstreamAttemptTerminal::Succeeded)
-            .now_or_never()
-            .is_some()
-    );
-    assert!(
-        fixture
-            .state
-            .routing_persistence
-            .render_routing()
-            .contains("outcome=\"capacity\"} 3\n")
-    );
-    let failures: i64 = sqlx::query_scalar(
-        "SELECT consecutive_failures FROM upstream_account_health WHERE upstream_account_id=$1",
-    )
-    .bind(fixture.upstream_account_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(failures, 1);
-    drop(guard);
-    drop(saturation);
-    fixture.state.routing_persistence.drain_for_test().await;
-    sqlx::query(
-        "UPDATE upstream_account_health SET probe_lease_until=0 WHERE upstream_account_id=$1",
-    )
-    .bind(fixture.upstream_account_id.to_string())
-    .execute(&pool)
-    .await
-    .unwrap();
-    let admission = fixture
-        .state
-        .db
-        .claim_upstream_account_attempt_with_health_config(
-            fixture.upstream_account_id,
-            1,
-            fixture.state.config.upstream_health,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(admission, UpstreamAttemptAdmission::Probe { .. }));
-    let revision: i64 = sqlx::query_scalar("SELECT updated_at FROM upstream_accounts WHERE id=$1")
-        .bind(fixture.upstream_account_id.to_string())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    let mut recovery = UpstreamAttemptGuard::new(
-        &fixture.state,
-        Uuid::new_v4(),
-        fixture.route_id,
-        fixture.upstream_account_id,
-        1,
-        revision,
-        admission,
-        None,
-    );
-    recovery.complete(UpstreamAttemptTerminal::Succeeded).await;
-    fixture.state.routing_persistence.drain_for_test().await;
-    let failures: i64 = sqlx::query_scalar(
-        "SELECT consecutive_failures FROM upstream_account_health WHERE upstream_account_id=$1",
-    )
-    .bind(fixture.upstream_account_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        failures, 1,
-        "customer success is not an account health sample"
-    );
-    pool.close().await;
-}
 
 #[tokio::test]
 async fn local_session_versions_fence_refresh_invalidation_and_older_terminals() {
@@ -342,7 +72,7 @@ async fn local_session_versions_fence_refresh_invalidation_and_older_terminals()
 }
 
 #[tokio::test]
-async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
+async fn customer_429_queues_one_diagnostic_without_waiting_for_sql() {
     let fixture = codex_route_fixture("mandatory-quota-optional-observe").await;
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
     let revision: i64 = sqlx::query_scalar("SELECT updated_at FROM upstream_accounts WHERE id=$1")
@@ -358,19 +88,19 @@ async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
         fixture.upstream_account_id,
         1,
         revision,
-        UpstreamAttemptAdmission::Healthy {
-            failure_epoch: Uuid::new_v4(),
-        },
-        None,
     );
-    guard
-        .complete(UpstreamAttemptTerminal::Failed {
-            kind: UpstreamFailureKind::RateLimited,
-            reason: UpstreamHealthReason::RateLimited,
-            failure_stage: "upstream_status",
-        })
-        .now_or_never()
-        .expect("quota response must return before diagnostic persistence");
+    let holders = fixture
+        .state
+        .routing_persistence_db
+        .hold_group_snapshot_pool_for_tests()
+        .await;
+    guard.complete(UpstreamAttemptTerminal::Failed {
+        kind: UpstreamFailureKind::RateLimited,
+        reason: UpstreamHealthReason::RateLimited,
+        failure_stage: "upstream_status",
+    });
+    guard.complete(UpstreamAttemptTerminal::invalid_response());
+    drop(holders);
     fixture.state.routing_persistence.drain_for_test().await;
     let diagnostics = fixture
         .state
@@ -380,6 +110,14 @@ async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
         .unwrap();
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].failure_kind, "rate_limited");
+    assert_eq!(diagnostics[0].failure_stage, "upstream_status");
+    assert_eq!(diagnostics[0].route_id, fixture.route_id);
+    assert_eq!(
+        diagnostics[0].upstream_account_id,
+        fixture.upstream_account_id
+    );
+    assert_eq!(diagnostics[0].credential_generation, 1);
+    assert_eq!(diagnostics[0].transport_revision, revision);
     let failure: Option<String> = sqlx::query_scalar(
         "SELECT last_failure_kind FROM upstream_account_health WHERE upstream_account_id=$1",
     )
@@ -395,34 +133,27 @@ async fn mandatory_quota_fence_does_not_wait_for_optional_observe() {
 }
 
 #[tokio::test]
-async fn health_publication_returns_ready_without_polling_sql() {
+async fn only_failed_attempts_consume_diagnostic_queue_capacity() {
     let fixture = codex_route_fixture("health-publication-ready").await;
-    let holders = fixture
-        .state
-        .routing_persistence_db
-        .hold_group_snapshot_pool_for_tests()
-        .await;
-    let mut guard = UpstreamAttemptGuard::new(
-        &fixture.state,
-        Uuid::new_v4(),
-        fixture.route_id,
-        fixture.upstream_account_id,
-        1,
-        0,
-        UpstreamAttemptAdmission::SharedProbe {
-            lease_token: Uuid::new_v4(),
-        },
-        None,
-    );
-    assert!(guard.delivered_validated_output().now_or_never().is_some());
-    assert!(
-        guard
-            .complete(UpstreamAttemptTerminal::Succeeded)
-            .now_or_never()
-            .is_some()
-    );
-    drop(holders);
-    fixture.state.routing_persistence.drain_for_test().await;
+    let queue = &fixture.state.routing_persistence;
+    queue.drain_for_test().await;
+    let _saturation = queue.hold_all_jobs_for_test();
+    let attempt = || {
+        UpstreamAttemptGuard::new(
+            &fixture.state,
+            Uuid::new_v4(),
+            fixture.route_id,
+            fixture.upstream_account_id,
+            1,
+            0,
+        )
+    };
+    drop(attempt());
+    attempt().complete(UpstreamAttemptTerminal::Succeeded);
+    attempt().complete(UpstreamAttemptTerminal::Inconclusive);
+    assert!(queue.render_routing().contains("outcome=\"capacity\"} 0\n"));
+    attempt().complete(UpstreamAttemptTerminal::invalid_response());
+    assert!(queue.render_routing().contains("outcome=\"capacity\"} 1\n"));
 }
 
 #[tokio::test]

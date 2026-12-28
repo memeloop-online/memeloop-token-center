@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useI18n, type Locale } from '../i18n';
+import { readPreference, writePreference } from '../preferences.js';
 import { appHref, type AppRouteKey, type AppSurface } from './routes';
 import { RouteErrorBoundary, type RouteErrorCopy } from './RouteErrorBoundary';
 import type { PluginNavigationSection } from '../operator/pluginContributions';
@@ -71,7 +72,8 @@ function navigation(surface: AppSurface, locale: Locale, pluginNavigation: Plugi
     { id: 'system', label: label(locale, 'system'), items: [item('service-credentials'), item('plugins'), item('system-settings', 'settings')] },
   ];
   for (const pluginSection of pluginNavigation) {
-    const pluginItems = pluginSection.items.map((entry) => ({ route: entry.route as AppRouteKey, label: entry.label, icon: entry.icon as IconName }));
+    const pluginItems: NavigationItem[] = pluginSection.items.map((entry) => ({ route: entry.route, label: entry.label, icon: entry.icon as IconName }));
+    if (pluginSection.includesGenerations) pluginItems.push(item('generations'));
     const existing = sections.find((section) => section.id === pluginSection.id);
     if (existing) existing.items.push(...pluginItems);
     else sections.push({ id: pluginSection.id, label: pluginSection.label, items: pluginItems });
@@ -123,10 +125,12 @@ export function AppShell(props: AppShellProps) {
   return <NavigationGuardProvider controller={props.onNavigate.navigationGuard}><AppShellContent {...props} /></NavigationGuardProvider>;
 }
 
+const sidebarPreferenceKey = 'mtc-sidebar-collapsed';
+
 function AppShellContent({ surface, route, onNavigate, children, pluginNavigation = [], allowedRoutes, account }: AppShellProps) {
   const { locale, t, theme } = useI18n();
   const guardedNavigation = useGuardedNavigation();
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('mtc-sidebar-collapsed') === 'true');
+  const [collapsed, setCollapsed] = useState(() => readPreference(sidebarPreferenceKey) === 'true');
   const [mobileOpen, setMobileOpen] = useState(false);
   const navigationSections = navigation(surface, locale, pluginNavigation, allowedRoutes);
   const navigationItems = navigationSections.flatMap((section) => section.items);
@@ -136,7 +140,8 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   const mobileCloseRef = useRef<HTMLButtonElement>(null);
   const restoreMobileFocus = useRef(true);
   const previousRoute = useRef(route);
-  const navigationRoute = surface === 'operator' && route === 'generations' ? 'requests' : route;
+  const navigationRoute = surface === 'operator' && route === 'generations'
+    && !navigationItems.some(item => item.route === route) ? 'requests' : route;
   const activeLabel = navigationItems.find((item) => item.route === navigationRoute)?.label ?? label(locale, surface);
   const routeErrorCopy: RouteErrorCopy = {
     eyebrow: label(locale, 'errorEyebrow'),
@@ -211,10 +216,11 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
     setMobileOpen(false);
   }, [activeLabel, route]);
 
-  const changeCollapsed = () => setCollapsed((current) => {
-    localStorage.setItem('mtc-sidebar-collapsed', String(!current));
-    return !current;
-  });
+  const changeCollapsed = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    writePreference(sidebarPreferenceKey, String(next));
+  };
   const navigate = (nextRoute: AppRouteKey) => {
     if (nextRoute === route) { setMobileOpen(false); return; }
     void guardedNavigation(() => {
@@ -243,7 +249,11 @@ function AppShellContent({ surface, route, onNavigate, children, pluginNavigatio
   let itemIndex = 0;
   return <div className={`product-app ${collapsed ? 'is-sidebar-collapsed' : ''} ${mobileOpen ? 'is-mobile-nav-open' : ''}`}>
     <a className="app-skip-link" href="#app-main-content">{label(locale, 'skip')}</a>
-    {mobileOpen && <div className="app-nav-backdrop" aria-hidden="true" onMouseDown={() => setMobileOpen(false)} />}
+    {mobileOpen && <div className="app-nav-backdrop" aria-hidden="true" onMouseDown={event => {
+      // The browser's default mousedown focus change would undo opener.focus().
+      event.preventDefault();
+      setMobileOpen(false);
+    }} />}
     <aside className="app-sidebar" id="app-sidebar" aria-label={label(locale, surface)} aria-modal={mobileOpen ? true : undefined} role={mobileOpen ? 'dialog' : undefined} ref={sidebarRef} tabIndex={mobileOpen ? -1 : undefined}>
       <div className="app-brand">
         <img src={siteIconUrl} alt="" />

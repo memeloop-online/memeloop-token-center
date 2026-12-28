@@ -167,6 +167,13 @@ pub enum AppError {
     ProxyGroupConflict(&'static str),
     #[error("invalid request: {0}")]
     BadRequest(String),
+    /// Candidate-local conversion limitation. The reason is a static log
+    /// label; only the normal invalid-request renderer may expose the detail.
+    #[error("invalid request: {detail}")]
+    CandidateIncompatible {
+        reason: &'static str,
+        detail: String,
+    },
     #[error(
         "invalid request: no available authorized upstream supports Responses compaction production"
     )]
@@ -209,6 +216,13 @@ pub enum AppError {
 }
 
 impl AppError {
+    pub(crate) fn candidate_incompatible(reason: &'static str, detail: impl Into<String>) -> Self {
+        Self::CandidateIncompatible {
+            reason,
+            detail: detail.into(),
+        }
+    }
+
     /// Low-cardinality diagnostic label safe for structured logs.
     ///
     /// Several variants intentionally carry operator-, provider-, or
@@ -227,7 +241,7 @@ impl AppError {
             Self::NotFound => "not_found",
             Self::Conflict(_) => "conflict",
             Self::ProxyGroupConflict(code) => code,
-            Self::BadRequest(_) => "invalid_request",
+            Self::BadRequest(_) | Self::CandidateIncompatible { .. } => "invalid_request",
             Self::CompactionProducerUnavailable => "compaction_producer_unavailable",
             Self::SchemaSecretAnalysisTooComplex => "schema_secret_analysis_too_complex",
             Self::PluginReleaseDownload(failure) => failure.code(),
@@ -356,7 +370,7 @@ impl IntoResponse for AppError {
             Self::ProxyGroupConflict(group_code) => {
                 (StatusCode::CONFLICT, *group_code, ErrorFacts::new())
             }
-            Self::BadRequest(_) => (
+            Self::BadRequest(_) | Self::CandidateIncompatible { .. } => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 ErrorFacts::new(),
@@ -407,7 +421,7 @@ impl IntoResponse for AppError {
         };
         let (mut message, mut message_en) = render_bilingual(code, facts);
         match &self {
-            Self::BadRequest(detail) => {
+            Self::BadRequest(detail) | Self::CandidateIncompatible { detail, .. } => {
                 if detail == PRIVATE_SCOPE_REQUIRED {
                     message = "该地址指向私网。请填写公网地址，或由全局管理员选择私网访问。".into();
                 } else if let Some(field) = request_field_fact(detail) {
@@ -1750,12 +1764,24 @@ pub(crate) fn object_store_error_kind(error: &object_store::Error) -> &'static s
 }
 
 impl From<object_store::Error> for AppError {
+    #[track_caller]
     fn from(error: object_store::Error) -> Self {
         let kind = object_store_error_kind(&error);
+        let caller = std::panic::Location::caller();
+        let request = error.request_diagnostics();
         // S3 errors may include the endpoint, access-key identifier, object
         // locator, or a signed URL. None of those belong in logs or in an
         // AppError that a higher layer could later log with Display.
-        tracing::error!(error_kind = kind, "object storage operation failed");
+        tracing::error!(
+            error_kind = kind,
+            operation = request.map_or("unknown", |r| r.operation),
+            status_class = request.map_or(kind, |r| r.class),
+            http_status = request.and_then(|r| r.status),
+            retries = request.map(|r| r.retries),
+            caller_file = caller.file(),
+            caller_line = caller.line(),
+            "object storage operation failed"
+        );
         Self::storage_with("object_storage_failed", ErrorFacts::new().kind(kind))
     }
 }
@@ -1822,6 +1848,9 @@ pub(crate) fn sqlx_error_kind(error: &sqlx::Error) -> &'static str {
         _ => "unknown",
     }
 }
+
+#[cfg(test)]
+mod storage_diagnostics_tests;
 
 #[cfg(test)]
 mod tests {
