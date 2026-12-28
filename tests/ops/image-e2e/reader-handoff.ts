@@ -299,14 +299,14 @@ async function prepare(oldImage: string, candidate: string) {
   launch(oldImage, false, 'history');
   await start(oldImage, false, 'control');
   await start(oldImage, false, 'worker');
-  const original = await runImageContract({ verifyPublished: true });
+  const original = await runImageContract({ verifyPublished: true, stagingWriter: 'legacy' });
   const baseline = await checkpoint(original);
   stop('worker');
   phase = 'reader-on-177';
   await start(candidate, true, 'worker');
   assert.deepEqual(schema(177), base);
   // Old gateway produces, the replacement Worker publishes, old readers consume.
-  const mixed = await runImageContract({ verifyPublished: true });
+  const mixed = await runImageContract({ verifyPublished: true, stagingWriter: 'legacy' });
   const observed = await checkpoint(mixed);
   assert.deepEqual(await checkpoint(original), baseline);
   stop('worker');
@@ -324,6 +324,7 @@ async function main() {
   phase = 'gate-after-grant';
   const interrupted = await runImageContract({
     verifyPublished: true,
+    stagingWriter: 'legacy',
     beforeStream: async () => {
       stop('control');
       release = await holdBilling();
@@ -371,7 +372,7 @@ async function main() {
   await start(candidate, true, 'worker');
   await start(candidate, true, 'conversation-projector');
   // Require real post-restart work, not merely a second readiness response.
-  const fresh = await runImageContract({ verifyPublished: true });
+  const fresh = await runImageContract({ verifyPublished: true, stagingWriter: 'reader' });
   prior.push({ stream: fresh, proof: await checkpoint(fresh) });
   for (const { stream, proof } of prior) {
     assert(stream.rereadPublished);
@@ -391,8 +392,11 @@ async function main() {
     streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0 });
 }
 
-main().catch(() => {
+main().catch((error: unknown) => {
   // No service logs, object keys, SQL, request payloads or credential-bearing errors.
-  evidence({ phase, next, accepted: false });
+  const location = error instanceof Error
+    ? error.stack?.match(/^\s+at .*\/(reader-handoff|image-contract|retirement-contract)\.ts:(\d+):\d+\)?$/m)
+    : null;
+  evidence({ phase, next, accepted: false, check: location ? `${location[1]}:${location[2]}` : 'unknown' });
   process.exitCode = 1;
 });

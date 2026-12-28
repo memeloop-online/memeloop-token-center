@@ -75,6 +75,8 @@ export async function runImageContract(options: {
   beforeStream?: () => Promise<void>;
   afterStream?: (requestId: string, keyId: string) => Promise<void>;
   verifyPublished?: boolean;
+  /** Gateway that staged the originals, not the Worker that later published the manifest. */
+  stagingWriter?: 'legacy' | 'reader';
   captured?: (requestId: string) => void;
   contract?: 'strict-live-raw';
 } = {}) {
@@ -83,6 +85,7 @@ export async function runImageContract(options: {
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
   const http = client('http://127.0.0.1:18080', service);
   const handoff = process.env.GITHUB_ACTIONS === 'true' && process.env.IMAGE_READER_HANDOFF === 'true';
+  assert.equal(options.stagingWriter !== undefined, handoff);
   const control = handoff ? client('http://127.0.0.1:18081', service) : http;
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
   const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
@@ -170,7 +173,7 @@ export async function runImageContract(options: {
     if (retired.length) {
       const identity = fixtureIdentity(requestId, issued.key_id);
       const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
-      const scope = { ...identity, revision, leaf, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
+      const scope = { ...identity, revision, leaf, stagingWriter: options.stagingWriter, lengths: { request: Buffer.byteLength(requestWire), response: body.length }, digests: { request: blake3(Buffer.from(requestWire)), response: blake3(body) } };
       const publication = exactFixtureMetadata(`${prefix}${revision}.json`);
       const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
       const manifest = boundManifest(publication, scope);
