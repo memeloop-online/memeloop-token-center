@@ -2,19 +2,41 @@ use super::*;
 use crate::upstream_quota::observations::RoutingQuotaWindow;
 use serde_json::{Value, json};
 
-// One winning observation per supplier reset, including all simultaneous windows.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FirstObservation {
+    observed_at: i64,
+    remaining_fraction: f64,
+    weekly: Vec<WeeklyBalance>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WeeklyBalance {
+    id: String,
+    reset_at: i64,
+    remaining_fraction: f64,
+}
+
+#[derive(serde::Deserialize)]
+struct HistoryEvidence {
+    #[serde(flatten)]
+    latest: RoutingQuotaObservation,
+    #[serde(default)]
+    first_observation: Value,
+}
+
 // Relative countdowns jitter between samples and cannot identify a cycle.
 pub(super) fn cycles(
     sample: &RoutingQuotaObservation,
-) -> impl Iterator<Item = (&RoutingQuotaWindow, i64, i64)> {
+) -> impl Iterator<Item = (&RoutingQuotaWindow, i64, i64, f64)> {
     sample.windows.iter().filter_map(|window| {
-        if !(0.0..=1.0).contains(&window.remaining_fraction?) {
+        let remaining = window.remaining_fraction?;
+        if !(0.0..=1.0).contains(&remaining) {
             return None;
         }
         let reset = window.reset_at?;
         let start = reset.checked_sub(window.period_seconds?.checked_mul(1000)?)?;
         (!window.reset_is_estimated && (start..reset).contains(&sample.observed_at))
-            .then_some((window, start, reset))
+            .then_some((window, start, reset, remaining))
     })
 }
 
@@ -29,13 +51,13 @@ pub(super) async fn record(
     // first accepted sample is unknown, not its last reading before upgrade.
     let (initial, refresh) = if tx.as_mut().backend_name() == "PostgreSQL" {
         (
-            "jsonb_set($7::text::jsonb, '{first_observation}', $7::text::jsonb)::text",
+            "jsonb_set($7::text::jsonb, '{first_observation}', $8::text::jsonb)::text",
             "jsonb_set($7::text::jsonb, '{first_observation}',
                 COALESCE(upstream_quota_history.observation_json::jsonb->'first_observation', 'null'::jsonb))::text",
         )
     } else {
         (
-            "json_set($7, '$.first_observation', json($7))",
+            "json_set($7, '$.first_observation', json($8))",
             "json_set($7, '$.first_observation',
                 json_extract(upstream_quota_history.observation_json, '$.first_observation'))",
         )
@@ -49,7 +71,22 @@ pub(super) async fn record(
               observation_json={refresh}
             WHERE upstream_quota_history.observed_at < excluded.observed_at"
     );
-    for (window, start, reset) in cycles(sample) {
+    let mut first = FirstObservation {
+        observed_at: sample.observed_at,
+        remaining_fraction: 0.0,
+        weekly: cycles(sample)
+            .filter(|(w, ..)| w.period_seconds == Some(604_800))
+            .map(|(w, _, reset_at, remaining_fraction)| WeeklyBalance {
+                id: w.id.clone(),
+                reset_at,
+                remaining_fraction,
+            })
+            .collect(),
+    };
+    for (window, start, reset, remaining) in cycles(sample) {
+        first.remaining_fraction = remaining;
+        let initial = serde_json::to_string(&first)
+            .map_err(|_| AppError::internal("quota_history_serialize"))?;
         sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .bind(tenant.to_string())
             .bind(sample.account_id.to_string())
@@ -58,6 +95,7 @@ pub(super) async fn record(
             .bind(start)
             .bind(sample.observed_at)
             .bind(&evidence)
+            .bind(initial)
             .execute(&mut **tx)
             .await?;
     }
@@ -154,20 +192,35 @@ impl Database {
                 if let Some(item) = results.last_mut() {
                     item["costs"] = Value::Array(std::mem::take(&mut costs));
                 }
-                let sample: RoutingQuotaObservation =
-                    serde_json::from_str(&row.try_get::<String, _>("observation_json")?)
-                        .map_err(|_| AppError::internal("quota_history_evidence"))?;
-                let (window, _, _) = cycles(&sample)
-                    .find(|(w, _, reset)| w.id == key.2 && *reset == key.1)
+                let HistoryEvidence {
+                    latest: sample,
+                    first_observation,
+                } = serde_json::from_str(&row.try_get::<String, _>("observation_json")?)
+                    .map_err(|_| AppError::internal("quota_history_evidence"))?;
+                // Optional evidence must never invalidate the last usable reading
+                // or expose an older writer's full routing snapshot.
+                let (window, start, _, _) = cycles(&sample)
+                    .find(|(w, _, reset, _)| w.id == key.2 && *reset == key.1)
                     .ok_or_else(|| AppError::internal("quota_history_window"))?;
+                let first = serde_json::from_value::<FirstObservation>(first_observation)
+                    .ok()
+                    .filter(|first| {
+                        (start..=sample.observed_at).contains(&first.observed_at)
+                            && (0.0..=1.0).contains(&first.remaining_fraction)
+                            && first.weekly.iter().all(|w| {
+                                (0.0..=1.0).contains(&w.remaining_fraction)
+                                    && (1..=604_800_000)
+                                        .contains(&w.reset_at.saturating_sub(first.observed_at))
+                            })
+                    });
                 let weekly: Vec<_> = cycles(&sample)
-                    .map(|(window, _, _)| window)
+                    .map(|(window, ..)| window)
                     .filter(|w| w.period_seconds == Some(604_800))
                     .collect();
                 results.push(json!({"upstream_account_id":key.0,"window_id":key.2,
                     "period_seconds":window.period_seconds,"reset_at":key.1,
                     "observed_at":sample.observed_at,"remaining_fraction":window.remaining_fraction,
-                    "weekly":weekly}));
+                    "first_observation":first,"weekly":weekly}));
                 previous = Some(key);
             }
             if let Some(amount) = row.try_get::<Option<i64>, _>("amount")? {
