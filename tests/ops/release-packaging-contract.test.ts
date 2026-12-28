@@ -258,6 +258,24 @@ test('the signed host and release HTTP checks share the verified installer and g
   assert.ok(setup >= 0 && installIndex > setup && http > installIndex);
   assert.ok(gatewayVerify >= 0 && http > gatewayVerify);
   const prepare = read('.github/actions/prepare-signed-host/action.yml');
+  const handoff = job.steps![setup - 1]!;
+  assert.equal(handoff.id, 'fixture-download');
+  assert.equal(handoff.if, "runner.environment == 'self-hosted' && needs.memory-binary.outputs.fixture_sha256 != ''");
+  assert.equal(handoff['continue-on-error'], true);
+  assert.equal(handoff['timeout-minutes'], 5);
+  assert.equal(handoff.with?.name, 'signed-host-installer-${{ github.sha }}');
+  assert.equal(handoff.with?.path, '${{ runner.temp }}/signed-host-installer');
+  assert.equal(job.steps![setup]?.env?.FIXTURE_SHA256, '${{ needs.memory-binary.outputs.fixture_sha256 }}');
+  assert.equal(job.steps![setup]?.env?.FIXTURE_DOWNLOAD, '${{ steps.fixture-download.outcome }}');
+  inOrder(prepare, [
+    'for attempt in 1 2 3', 'if [[ "$attempt" == 1 && "${FIXTURE_DOWNLOAD:-}" == failure ]]', 'continue',
+    'crane config', 'org.opencontainers.image.revision', 'if [[ "${FIXTURE_DOWNLOAD:-}" == success ]]',
+    '[[ "$FIXTURE_SHA256" =~ ^[a-f0-9]{64}$ ]]', 'install -m600 "$bundle" installer.tar',
+    'echo "$FIXTURE_SHA256  installer.tar" | sha256sum --check --strict',
+    '"$MTC_FIXTURE_INSTALLER" "$MTC_FIXTURE_INSTALLER_REVISION" > expected-source',
+    'tar -xOf installer.tar source | cmp - expected-source', 'break', 'crane export',
+    'tar -xOf installer.tar "usr/local/bin/$binary"', './install-plugin-oci --mtc-cosign-runtime-check',
+  ]);
   assert.match(prepare, /sha256sum --check --strict[\s\S]*crane config[\s\S]*org\.opencontainers\.image\.revision[\s\S]*crane export[\s\S]*--mtc-cosign-runtime-check/);
   const install = read('.github/actions/install-signed-host-fixture/action.yml');
   assert.equal(occurrences(install, '--cosign-certificate-identity'), 1);
@@ -712,6 +730,7 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(memoryBinary?.needs, undefined);
   assert.deepEqual(memoryBinary?.outputs, {
     memory: '${{ steps.memory-scope.outputs.memory }}',
+    fixture_sha256: "${{ steps.fixture-upload.outcome == 'success' && steps.fixture-pack.outputs.sha256 || '' }}",
     gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
   });
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
@@ -758,7 +777,30 @@ test('release contains only runtime images and no retired migration delivery sur
   const memoryScope = memoryBinary?.steps?.find((step) => step.id === 'memory-scope');
   assert.match(memoryScope?.run ?? '', /detect-expensive-ci-scopes\.ts.*--verified-merge/);
   assert.equal(memoryDockerBuild?.if, buildGateway);
-  const scopedSteps = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
+  const [pack, upload, ...scopedSteps] = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
+  assert.equal(pack?.id, 'fixture-pack');
+  assert.equal(pack?.if?.replace(/\s+/g, ' '), [
+    "steps.memory-scope.outputs.rust == 'true' && github.repository == 'memeloop-online/memeloop-token-center' &&",
+    "github.triggering_actor == github.actor && ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||",
+    "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&",
+    "github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User'))",
+  ].join(' '));
+  assert.equal(pack?.['continue-on-error'], true);
+  assert.equal(pack?.['timeout-minutes'], 2);
+  const pins = parsed.jobs!['signed-host-contracts']!.env!;
+  assert.deepEqual(pack?.env, { image: pins.MTC_FIXTURE_INSTALLER, revision: pins.MTC_FIXTURE_INSTALLER_REVISION });
+  inOrder(pack?.run ?? '', [
+    'docker pull --platform linux/amd64 "$image"', 'docker image inspect "$image"',
+    '.RepoDigests | index($image) != null', '.Config.Labels["org.opencontainers.image.revision"] == $revision',
+    'docker create --pull=never --platform linux/amd64 "$image"', 'for binary in install-plugin-oci cosign',
+    'docker cp "$container:/usr/local/bin/$binary"', '"$image" "$revision" > source',
+    'tar -czf "$RUNNER_TEMP/fixture.tar.gz" source usr/local/bin/install-plugin-oci usr/local/bin/cosign',
+    'sha256sum "$RUNNER_TEMP/fixture.tar.gz"', '>> "$GITHUB_OUTPUT"',
+  ]);
+  assert.equal(upload?.id, 'fixture-upload');
+  assert.equal(upload?.if, "steps.fixture-pack.outcome == 'success'");
+  assert.equal(upload?.with?.name, 'signed-host-installer-${{ github.sha }}');
+  assert.equal(upload?.with?.path, '${{ runner.temp }}/fixture.tar.gz');
   assert.deepEqual(scopedSteps.slice(-3).map(step => step.id), ['crane-cache', 'crane-verify', 'crane-upload']);
   assert.equal(scopedSteps[0]?.id, 'release-input');
   assert.equal(scopedSteps[0]?.if, "steps.memory-scope.outputs.memory == 'true' || steps.memory-scope.outputs.web == 'true'");
