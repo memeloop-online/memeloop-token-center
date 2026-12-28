@@ -1473,10 +1473,14 @@ impl Fixture {
     }
 
     async fn capture(&self) {
-        for (purpose, body) in [
-            (BufferedArchivePurpose::Request, Bytes::from_static(br#"{"messages":[{"role":"user","content":"archive question"}]}"#)),
-            (BufferedArchivePurpose::Response, Bytes::from_static(br#"{"choices":[{"message":{"role":"assistant","content":"archive assistant answer"},"finish_reason":"stop"}]}"#)),
-        ] {
+        self.capture_bodies(archive_bodies()).await;
+    }
+
+    async fn capture_bodies(
+        &self,
+        bodies: impl IntoIterator<Item = (BufferedArchivePurpose, Bytes)>,
+    ) {
+        for (purpose, body) in bodies {
             let archive = BufferedArchive::new(
                 self.identity,
                 purpose,
@@ -1490,7 +1494,10 @@ impl Fixture {
                 self.state
                     .db
                     .capture_buffered_archive_body_in_transaction(
-                        &mut transaction, unix_millis(), &archive, None,
+                        &mut transaction,
+                        unix_millis(),
+                        &archive,
+                        None,
                     )
                     .await
                     .unwrap()
@@ -2497,16 +2504,10 @@ async fn source_contract(database_url: String) {
             assert!(bind().await.unwrap(), "same CAS remains bound");
             assert_eq!(fixture.bound_ids().await, taken, "retry must not republish");
             if order == SourcePutOnly {
-                let [_, (purpose, body)] = archive_bodies();
-                assert!(
-                    response_archive_spool::capture_buffered(
-                        &fixture.state,
-                        fixture.identity,
-                        purpose,
-                        body,
-                    )
-                    .await
-                );
+                // Finance has settled. Fill only the response gap through the
+                // normal transactional capture, leaving the request CAS intact.
+                let [_, response] = archive_bodies();
+                fixture.capture_bodies([response]).await;
                 assert!(response_archive_spool::process_one_for_test(&fixture.state).await);
                 let both = fixture.bound_ids().await;
                 assert_eq!(both.len(), 2, "response has its own bound event");
