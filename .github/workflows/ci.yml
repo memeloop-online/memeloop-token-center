@@ -856,7 +856,9 @@ jobs:
           # job volume instead of the container writable layer.
           export TMPDIR="$RUNNER_TEMP"
           if [ "${{ matrix.name }}" = "cucumber" ]; then
-            cargo test --locked --all-features --test archive_s3
+            # One MinIO serves all cases. Keep the readiness deadline independent
+            # of unrelated multipart I/O; the CAS case still races its own writes.
+            cargo test --locked --all-features --test archive_s3 -- --test-threads=1
             # cucumber's harness rejects nextest's --list probe.
             # Isolate fixture syncs from runner disk traffic without moving Cargo's TMPDIR.
             # Leave small container mounts for the runtime and other test processes.
