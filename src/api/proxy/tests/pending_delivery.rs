@@ -1402,14 +1402,11 @@ async fn unavailable_journal_keeps_output_and_explicit_unacknowledged_financial_
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&delivered).contains("output despite unacknowledged journal"));
-    wait_for_request_settlement(&fixture, 1).await;
-    assert!(
-        fixture
-            .state
-            .pending_terminals
-            .failed_publications_for_test()
-            > 0
-    );
+    // Settlement and the failed publication are independent background writes.
+    // Require both before removing the fault, within the same observation budget.
+    let journal = &fixture.state.pending_terminals;
+    wait_for_settled_rows(&fixture, 1, |_| journal.failed_publications_for_test() > 0).await;
+    assert!(journal.failed_publications_for_test() > 0);
     let record = wait_for_operational(&fixture).await;
     assert_eq!(record.status_code, Some(200));
     let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
