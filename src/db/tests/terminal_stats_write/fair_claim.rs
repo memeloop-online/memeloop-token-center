@@ -158,20 +158,26 @@ async fn postgres_fair_terminal_claims_first_publication_revisits_gated_facts_on
     // A retry below the pick keeps the live page open even with fewer than 32 rows.
     let tail = enqueue(&db, now - 3, 2, None).await;
     let pick = enqueue(&db, now - 2, 2, None).await;
-    let sibling = enqueue(&db, now - 1, 1, Some("applied")).await;
+    let sibling = enqueue(&db, now - 1, 1, None).await;
     let newest = enqueue(&db, now, 1, Some("applied")).await;
-    // The facts lane already consumed attempt one. Neither ordered publication
-    // is eligible until its deferred finished envelope has been drained.
-    sqlx::raw_sql(
-        "UPDATE terminal_projection_outbox SET account_projected_at=completed_at
-         WHERE statistics_outcome='applied';
+    // Both have an account ACK on attempt one, but only newest has a fact.
+    // The same deferred finished gate must block both ordered claims.
+    let gated = sqlx::query(
+        "WITH acknowledged AS (
+             UPDATE terminal_projection_outbox SET account_projected_at=completed_at
+             WHERE attempts=1 AND ((request_id=$1 AND statistics_outcome='applied')
+                                OR (request_id=$2 AND statistics_outcome IS NULL))
+             RETURNING request_id,created_at,tenant_id,key_id
+         )
          INSERT INTO request_record_locators (id,created_at,tenant_id,key_id,finished_event_envelope_json)
-         SELECT request_id,created_at,tenant_id,key_id,'{}' FROM terminal_projection_outbox
-         WHERE statistics_outcome='applied';",
+         SELECT request_id,created_at,tenant_id,key_id,'{}' FROM acknowledged",
     )
+    .bind(newest.to_string())
+    .bind(sibling.to_string())
     .execute(&db.pool)
     .await
     .unwrap();
+    assert_eq!(gated.rows_affected(), 2);
     let claim = async |owner| {
         db.clone()
             .claim_terminal_stats_write_tasks(owner, 2)
