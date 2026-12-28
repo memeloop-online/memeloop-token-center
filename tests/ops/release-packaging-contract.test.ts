@@ -539,9 +539,28 @@ test('signed host switches only for explicit DB outage or unavailable reads, nev
   assert.equal(shouldPreselect([database], 'healthy'), 'false');
   const classifier = script.match(/^unavailable\(\) \{[\s\S]*?^\}/m)?.[0];
   assert.ok(classifier);
-  const decide = (error: string, status = 1) => run('bash', ['-euc',
-    `${classifier}\nif unavailable "$1" "$2"; then echo switch; else echo stop; fi`,
-    'classify', String(status), error]).trim();
+  // Pin the decision logic and exercise the action's actual patterns as data.
+  const lines = classifier.split('\n').map(line => line.trim());
+  const patterns = lines.splice(2, 4);
+  assert.deepEqual(lines, [
+    'unavailable() {',
+    "local status=$1 error=$2 last=${2##*$'\\n'}",
+    '[[ ! ${error,,} =~ $reject ]] || return 1',
+    '[[ $status == 124 && -z $error ]] ||',
+    '[[ $status -lt 124 && $last == Error:* && ( $last =~ $missing || $last =~ $gateway || $last =~ $interrupted ) ]]',
+    '}',
+  ]);
+  const [reject, ...retry] = ['reject', 'missing', 'gateway', 'interrupted'].map((name, i) => {
+    const pattern = patterns[i].match(new RegExp(`^local ${name}='([^']+)'$`))?.[1];
+    assert.ok(pattern, name);
+    return new RegExp(pattern.replaceAll('[:space:]', '\\s'), 'u');
+  });
+  const decide = (error: string, status = 1) => {
+    if (reject.test(error.toLowerCase())) return 'stop';
+    if (status === 124 && !error) return 'switch';
+    const last = error.slice(error.lastIndexOf('\n') + 1);
+    return status < 124 && last.startsWith('Error:') && retry.some(rule => rule.test(last)) ? 'switch' : 'stop';
+  };
   const get = 'Error: fetching config: GET https://mirror.invalid/v2/repo/manifests/sha256:abc';
   assert.equal(decide(`${get}: MANIFEST_UNKNOWN: manifest unknown; map[Revision:sha256:abc]`), 'switch');
   assert.equal(decide(`${get} unexpected status code 503 Service Unavailable`), 'switch');
