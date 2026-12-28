@@ -275,8 +275,145 @@ async fn exact_finished(db: Database) {
         assert_eq!(totals, (1, 10));
     }
     batch_finished(&db).await;
+    reviewed_events(&db).await;
     exact_stats_only(&db).await;
     db.close().await;
+}
+
+async fn reviewed_events(db: &Database) {
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (key, reservation, request_id) = deferred_success(db).await;
+        let created_at = sqlx::query_scalar(
+            "SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        ids.push(TerminalRecoveryIdentity {
+            request_id,
+            tenant_id: key.tenant_id,
+            key_id: key.key_id,
+            account_id: key.account_id,
+            reservation_id: reservation.id,
+            created_at,
+        });
+    }
+    ids.sort_by_key(|id| (id.created_at, id.request_id));
+    let (first, neighbor, last) = (ids[0], ids[1], ids[2]);
+    let reviewed = [first, last];
+    let batch = TerminalRecoveryBatch {
+        from_created_at: first.created_at,
+        to_created_at: last.created_at + 1,
+        after: None,
+        limit: 2,
+        events_only: true,
+        apply: true,
+    };
+    db.recover_one_terminal_stats_only(first, true)
+        .await
+        .unwrap();
+    // A valid first row cannot be published before the entire set passes.
+    assert!(
+        db.recover_reviewed_terminal_events(batch, &reviewed)
+            .await
+            .is_err()
+    );
+    assert_eq!(pending(db, last.request_id).await, (1, 0));
+    db.recover_one_terminal_stats_only(last, true)
+        .await
+        .unwrap();
+    assert!(
+        db.recover_reviewed_terminal_events(batch, &reviewed[..1])
+            .await
+            .is_err()
+    );
+    for bad in [
+        [first, first],
+        [last, first],
+        [
+            first,
+            TerminalRecoveryIdentity {
+                key_id: first.key_id,
+                ..last
+            },
+        ],
+        [
+            first,
+            TerminalRecoveryIdentity {
+                reservation_id: first.reservation_id,
+                ..last
+            },
+        ],
+    ] {
+        assert!(
+            db.recover_reviewed_terminal_events(batch, &bad)
+                .await
+                .is_err()
+        );
+    }
+    let preview = db
+        .recover_reviewed_terminal_events(
+            TerminalRecoveryBatch {
+                apply: false,
+                ..batch
+            },
+            &reviewed,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (preview.examined, preview.events_pending, preview.applied),
+        (2, 2, 0)
+    );
+    assert_eq!(pending(db, first.request_id).await, (1, 1));
+    assert_eq!(pending(db, last.request_id).await, (1, 1));
+
+    // A new eligible neighbor would displace the last row on a window rescan.
+    db.recover_one_terminal_stats_only(neighbor, true)
+        .await
+        .unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mut gate = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 FOR UPDATE",
+        )
+        .bind(last.request_id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+        assert!(
+            db.recover_reviewed_terminal_events(batch, &reviewed)
+                .await
+                .is_err()
+        );
+        gate.rollback().await.unwrap();
+    } else {
+        db.recover_one_terminal_stats_write(first, true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(pending(db, first.request_id).await, (0, 2));
+    assert_eq!(pending(db, last.request_id).await, (1, 1));
+    for expected in [1, 0] {
+        let report = db
+            .recover_reviewed_terminal_events(batch, &reviewed)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.examined, report.applied, report.events_pending),
+            (2, expected, 0)
+        );
+        assert_eq!(report.next, Some((last.created_at, last.request_id)));
+    }
+    for id in reviewed {
+        assert_eq!(pending(db, id.request_id).await, (0, 2));
+        assert_counts_for_event(db, id.request_id, id.reservation_id, 1, "finished").await;
+        assert_counts(db, id.request_id, id.reservation_id, 1).await;
+    }
+    assert_eq!(pending(db, neighbor.request_id).await, (1, 1));
+    assert_financial_counts(db, neighbor.request_id, neighbor.reservation_id, 1).await;
 }
 
 async fn exact_stats_only(db: &Database) {

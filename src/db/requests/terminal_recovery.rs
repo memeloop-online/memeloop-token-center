@@ -23,7 +23,8 @@ pub(super) const SUCCESS_FACT_MATCH: &str = "
     AND f.cache_known_input_tokens IS NOT DISTINCT FROM t.cache_known_input_tokens
     AND f.generation_units=t.generation_units AND f.billing_unit=t.billing_unit";
 
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TerminalRecoveryIdentity {
     pub request_id: Uuid,
     pub tenant_id: Uuid,
@@ -114,11 +115,11 @@ impl Database {
     async fn inspect_terminal_with_owner(
         &self,
         identity: TerminalRecoveryIdentity,
-        stats_only: bool,
+        require_completed: bool,
         transaction: Option<&mut Transaction<'_, Any>>,
     ) -> Result<(TerminalRecoveryReport, Option<String>), AppError> {
         let mut rows = self
-            .terminal_inspection_rows(&[identity], stats_only, transaction)
+            .terminal_inspection_rows(&[identity], require_completed, transaction)
             .await?;
         Self::decode_terminal_inspection(rows.pop().as_ref())
     }
@@ -150,7 +151,7 @@ impl Database {
     async fn terminal_inspection_rows(
         &self,
         identities: &[TerminalRecoveryIdentity],
-        stats_only: bool,
+        require_completed: bool,
         transaction: Option<&mut Transaction<'_, Any>>,
     ) -> Result<Vec<AnyRow>, AppError> {
         if identities.is_empty() {
@@ -170,7 +171,7 @@ impl Database {
         let times = times.join(",");
         // The batch candidate query supplies these predicates for historical
         // recovery. The exact operation has no window or candidate lookup.
-        let settled = if stats_only {
+        let settled = if require_completed {
             " WHERE r.completed_at IS NOT NULL AND COALESCE(r.error_code,'')=''"
         } else {
             ""
@@ -393,7 +394,8 @@ impl Database {
         apply: bool,
         events_only: bool,
     ) -> Result<TerminalRecoveryReport, AppError> {
-        let mut before = self.inspect_terminal_recovery(identity).await?;
+        let inspect = || self.inspect_terminal_with_owner(identity, events_only, None);
+        let (mut before, _) = inspect().await?;
         // Each commit may expose another ordered predecessor of projected.
         // On lock contention leave the writer lease and attempt count alone.
         while apply && matches!(before.state, "eligible" | "event_pending") {
@@ -402,9 +404,7 @@ impl Database {
             }
             match self.publish_exact_request_event(identity).await? {
                 ExactEventStep::Clear => break,
-                ExactEventStep::Published => {
-                    before = self.inspect_terminal_recovery(identity).await?
-                }
+                ExactEventStep::Published => (before, _) = inspect().await?,
                 ExactEventStep::Blocked => return self.unclaimed_terminal_report(identity).await,
             }
         }
@@ -441,13 +441,67 @@ impl Database {
     async fn inspect_terminal_window(
         &self,
         identities: &[TerminalRecoveryIdentity],
+        require_completed: bool,
     ) -> Result<std::collections::HashMap<Uuid, AnyRow>, AppError> {
         let rows = self
-            .terminal_inspection_rows(identities, false, None)
+            .terminal_inspection_rows(identities, require_completed, None)
             .await?;
         rows.into_iter()
             .map(|row| Ok((parse_uuid(row.try_get("request_id")?)?, row)))
             .collect()
+    }
+
+    /// The manifest is the entire selection. Never refill a completed slot
+    /// from the time window, even when resuming after a partial commit.
+    pub async fn recover_reviewed_terminal_events(
+        &self,
+        batch: TerminalRecoveryBatch,
+        identities: &[TerminalRecoveryIdentity],
+    ) -> Result<TerminalRecoveryBatchReport, AppError> {
+        let window = batch.from_created_at..batch.to_created_at;
+        let mut requests = std::collections::HashSet::new();
+        let mut reservations = std::collections::HashSet::new();
+        if !batch.events_only
+            || batch.after.is_some()
+            || identities.is_empty()
+            || identities.len() > INSPECTION_WINDOW
+            || batch.limit != identities.len() as i64
+            || identities.iter().any(|id| {
+                !window.contains(&id.created_at)
+                    || !requests.insert(id.request_id)
+                    || !reservations.insert(id.reservation_id)
+            })
+            || !identities.is_sorted_by_key(|id| (id.created_at, id.request_id))
+        {
+            return Err(AppError::BadRequest(
+                "invalid terminal event manifest".into(),
+            ));
+        }
+
+        // One snapshot checks every identity, settlement and fact before any
+        // lease or event. Retain no database locks across independent writes.
+        let rows = self.inspect_terminal_window(identities, true).await?;
+        let mut report = TerminalRecoveryBatchReport::default();
+        let mut pending = Vec::new();
+        for &id in identities {
+            let (before, _) = Self::decode_terminal_inspection(rows.get(&id.request_id))?;
+            report.examined += 1;
+            report.next = Some((id.created_at, id.request_id));
+            match before.state {
+                "already_done" => {}
+                "event_pending" if batch.apply => pending.push(id),
+                "event_pending" => report.record(Ok(before), true)?,
+                _ => return Err(AppError::Conflict("terminal event not ready".into())),
+            }
+        }
+        for id in pending {
+            let result = self.recover_exact_terminal(id, true, true).await?;
+            if result.state != "already_done" {
+                return Err(AppError::Conflict("terminal event not confirmed".into()));
+            }
+            report.record(Ok(result), true)?;
+        }
+        Ok(report)
     }
 
     /// Walk successful, settled request candidates in a half-open creation window.
@@ -548,7 +602,7 @@ impl Database {
                 }
                 continue;
             }
-            let before = self.inspect_terminal_window(&identities).await?;
+            let before = self.inspect_terminal_window(&identities, false).await?;
             let mut verify = Vec::new();
             let mut outcomes = Vec::new();
             for identity in identities {
@@ -575,7 +629,7 @@ impl Database {
             }
             // The writer's return value, not a later observation of a receipt
             // possibly published by another worker, determines applied count.
-            let after = self.inspect_terminal_window(&verify).await?;
+            let after = self.inspect_terminal_window(&verify, false).await?;
             for (identity, applied) in verify.into_iter().zip(outcomes) {
                 let result = Self::decode_terminal_inspection(after.get(&identity.request_id)).map(
                     |(mut current, _)| {
@@ -665,7 +719,10 @@ impl Database {
             .await?;
         // A changed/pruned source is read-only. The original writer still
         // independently validates ownership and expiry in its transaction.
-        if current.state != "busy" || claimed_owner != Some(owner.to_string()) {
+        if current.state != "busy"
+            || claimed_owner != Some(owner.to_string())
+            || (before.statistics_acknowledged && !current.statistics_acknowledged)
+        {
             // No manual ACK or lease rewrite: the claimed lease expires after
             // the shared five-minute TTL if the source changed after claim.
             return Ok(RecoveryAttempt::Observed(current));
