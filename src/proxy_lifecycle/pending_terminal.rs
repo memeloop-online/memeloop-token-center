@@ -589,6 +589,7 @@ struct ReceiptNamespaces {
     generation: u64,
     started: tokio::time::Instant,
     names: Arc<[String]>,
+    db_handoff: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -623,6 +624,7 @@ struct DiscoveryWindow<const CAPACITY: usize> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Probe {
     Claimed,
+    DatabaseWaiting,
     // Local/orphan validation cannot adjudicate historical-only or
     // incompatible sources. Allow the DB owner one independent validation.
     DatabaseOnly,
@@ -683,9 +685,12 @@ impl<const CAPACITY: usize> DiscoveryWindow<CAPACITY> {
             entry.seen = true;
         }
         if let Some(state) = self.probes.get_mut(&id) {
-            if path == ReceiptPath::Database && *state == Probe::DatabaseOnly {
-                *state = Probe::Claimed;
-                return true;
+            if path == ReceiptPath::Database {
+                if *state == Probe::DatabaseOnly {
+                    *state = Probe::Claimed;
+                    return true;
+                }
+                *state = Probe::DatabaseWaiting;
             }
             return false;
         }
@@ -777,6 +782,7 @@ pub(crate) struct PendingProxySettlementRecoveryReport {
     pub incompatible_receipt: u64,
     incompatible_by_reason: std::collections::BTreeMap<ReceiptMismatch, u64>,
     pub deferred: u64,
+    discovery_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1909,6 +1915,7 @@ impl Journal {
             generation,
             started,
             names: discovered.into(),
+            db_handoff: false,
         };
         let changed = !self
             .complete_namespaces()
@@ -2651,6 +2658,30 @@ impl Journal {
         progressed
     }
 
+    fn defer_probe_to_database(&self, receipt_id: Uuid, generation: u64) {
+        let mut discovery = self
+            .receipt_discovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if discovery.probe_generation != generation {
+            return;
+        }
+        let Some(state) = discovery.probes.get_mut(&receipt_id) else {
+            return;
+        };
+        let waiting = *state == Probe::DatabaseWaiting;
+        *state = Probe::DatabaseOnly;
+        drop(discovery);
+        if waiting {
+            // The DB pass raced this local/orphan GET. Coalesce late handoffs
+            // once per inventory, without advancing its verification generation.
+            self.receipt_namespaces.send_if_modified(|current| {
+                let Some(index) = current else { return false };
+                index.generation == generation && !std::mem::replace(&mut index.db_handoff, true)
+            });
+        }
+    }
+
     /// A LIST hit is not settlement authority. Re-read the current key and
     /// reject divergent copies before the orphan path can race the DB page.
     async fn current_archive_snapshot(
@@ -2669,15 +2700,7 @@ impl Journal {
             .verified_archive_sources(archive, receipt_id, &inventory, path)
             .await?;
         let defer_to_database = || {
-            let mut discovery = self
-                .receipt_discovery
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if discovery.probe_generation == inventory.generation
-                && let Some(state) = discovery.probes.get_mut(&receipt_id)
-            {
-                *state = Probe::DatabaseOnly;
-            }
+            self.defer_probe_to_database(receipt_id, inventory.generation);
             crate::error::AppError::storage("terminal_receipt_replay_deferred")
         };
         let digest = archive
@@ -2974,6 +2997,77 @@ impl Journal {
         }
     }
 
+    /// Historical and legacy receipts require DB authority on both sides of a
+    /// complete LIST. Resume the same serial worker on discovery, not a second
+    /// writer or an extra LIST. Keep the periodic sweep for newly pending rows.
+    pub(crate) async fn run_settlement_recovery(
+        &self,
+        database: &Database,
+        period: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut ticks = tokio::time::interval(period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut inventory = self.receipt_namespaces.subscribe();
+        let mut resume = false;
+        let mut scan = crate::db::PendingProxySettlementRecoveryScan::default();
+        loop {
+            tokio::select! {
+                biased;
+                _ = crate::worker::wait_for_shutdown(&mut shutdown) => return,
+                _ = ticks.tick() => {},
+                Ok(()) = inventory.changed(), if resume => {
+                    if self.complete_namespaces().is_err() {
+                        continue;
+                    }
+                }
+            }
+            // Consume existing updates before scanning. A refresh during the
+            // pass stays visible even if the namespace names did not change.
+            drop(inventory.borrow_and_update());
+            let mut report = PendingProxySettlementRecoveryReport::default();
+            while !*shutdown.borrow() {
+                match self
+                    .recover_pending_proxy_settlements_page(database, 100, &mut scan)
+                    .await
+                {
+                    Ok(page) => {
+                        report.scanned += page.scanned;
+                        report.settled += page.settled;
+                        report.awaiting_evidence += page.awaiting_evidence;
+                        report.missing_receipt += page.missing_receipt;
+                        report.incompatible_receipt += page.incompatible_receipt;
+                        report.deferred += page.deferred;
+                        report.discovery_pending |= page.discovery_pending;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            error_category = error.diagnostic_category(),
+                            "worker failed to recover pending proxy settlements from durable operational terminals"
+                        );
+                        break;
+                    }
+                }
+                if !scan.has_more() {
+                    break;
+                }
+            }
+            resume = report.discovery_pending;
+            if report.scanned > 0 {
+                tracing::info!(
+                    scanned = report.scanned,
+                    settled = report.settled,
+                    awaiting_evidence = report.awaiting_evidence,
+                    missing_receipt = report.missing_receipt,
+                    incompatible_receipt = report.incompatible_receipt,
+                    deferred = report.deferred,
+                    discovery_pending = resume,
+                    "worker inspected pending proxy settlements from durable operational terminals"
+                );
+            }
+        }
+    }
+
     /// Recover terminal settlements from durable database authority instead of
     /// discovering receipts only by a process-local directory or namespace.
     /// The cursor advances after at most `limit` pending rows and remains
@@ -2995,7 +3089,9 @@ impl Journal {
             let (sources, mut copies) =
                 match self.recovery_receipt_sources(candidate.receipt_id).await {
                     Ok(sources) => sources,
-                    Err(_) => {
+                    Err(error) => {
+                        report.discovery_pending |=
+                            error.diagnostic_category() == "terminal_receipt_discovery_pending";
                         report.deferred += 1;
                         continue;
                     }

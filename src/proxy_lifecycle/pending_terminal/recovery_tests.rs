@@ -742,6 +742,86 @@ async fn legacy_v1_empty_dispatch_preserves_both_digests_and_unknown_usage() {
 }
 
 #[tokio::test]
+async fn worker_rechecks_v1_provider_receipt_on_discovery_before_next_reaper_tick() {
+    let fixture = Fixture::new().await;
+    let snapshot = fixture.snapshot(
+        200,
+        None,
+        None,
+        crate::model::RequestUsageBasis::ProviderReported,
+        provider_usage(),
+        false,
+    );
+    assert_eq!(
+        fixture.record_operational(&snapshot).await,
+        legacy_empty_dispatch_digest(&snapshot, true)
+    );
+    fixture
+        .store_wire(
+            CURRENT_NAMESPACE,
+            snapshot.receipt_id,
+            serde_json::to_vec(&legacy_v1(&snapshot, true)).unwrap(),
+        )
+        .await;
+    let journal = fixture.journal();
+    assert!(journal.refresh_namespaces(&fixture.archive).await);
+    let inventory = journal.complete_namespaces().unwrap();
+    let id = snapshot.receipt_id;
+    // Hold the orphan's probe across the first DB pass, then hand off the
+    // unrecognized wire exactly as current_archive_snapshot does.
+    let sources = journal
+        .verified_archive_sources(&fixture.archive, id, &inventory, ReceiptPath::Orphan)
+        .await
+        .unwrap();
+    assert!(serde_json::from_slice::<Snapshot>(&sources[0].1).is_err());
+    let observed = || {
+        journal
+            .receipt_discovery
+            .lock()
+            .unwrap()
+            .pending
+            .contains_key(&id)
+    };
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let recovery =
+        journal.run_settlement_recovery(&fixture.database, Duration::from_secs(300), shutdown);
+    let discovery = async {
+        while journal.receipt_discovery.lock().unwrap().probes.get(&id)
+            != Some(&Probe::DatabaseWaiting)
+        {
+            tokio::task::yield_now().await;
+        }
+        journal.defer_probe_to_database(id, inventory.generation);
+        while !observed() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            journal.complete_namespaces().unwrap().generation,
+            inventory.generation
+        );
+        let pending = fixture.financial().await;
+        assert_eq!((pending.1, pending.3, pending.4), (None, None, 0));
+        // Identical names, new complete generation. Stop only after the
+        // second probe consumes the observation; the in-flight page must finish.
+        assert!(!journal.refresh_namespaces(&fixture.archive).await);
+        while observed() {
+            tokio::task::yield_now().await;
+        }
+        stop.send(true).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(recovery, discovery);
+    })
+    .await
+    .expect("a fresh discovery must wake pending DB recovery");
+    let applied = fixture.financial().await;
+    assert_eq!(applied.0, "applied");
+    assert_eq!((applied.3, applied.4, applied.5), (Some(12), 1, 1));
+    assert_eq!(fixture.recover_page().await.0.settled, 0);
+    assert_eq!(fixture.financial().await, applied);
+}
+
+#[tokio::test]
 async fn legacy_v1_pinned_copy_requires_unambiguous_attribution_and_exact_evidence() {
     let fixture = pinned_fixture(&[OLD_NAMESPACE]).await;
     let snapshot = fixture.snapshot(
@@ -1155,6 +1235,7 @@ async fn cold_discovery_defers_replay_but_not_new_publications_or_db_pages() {
                 assert!(!journal.recover_local(&fixture.database).await);
                 let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
                 assert_eq!((page.scanned, page.deferred, page.missing_receipt), (1, 1, 0));
+                assert!(page.discovery_pending);
                 assert!(journal.publish_receipt(&live, None).await.is_some());
             } => {},
             _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("foreground work waited for LIST"),
