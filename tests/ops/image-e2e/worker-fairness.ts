@@ -1,6 +1,8 @@
 /** Manual, disposable GHA only. No mutation of queue state or recovery commands. */
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { evidence } from './image-contract.ts';
 
@@ -13,7 +15,7 @@ const now = () => performance.now();
 
 type Role = 'gateway' | 'control' | 'worker';
 
-function docker(operation: 'top' | 'control' | 'worker', args: string[]) {
+function docker(operation: 'top' | 'control', args: string[]) {
   const result = spawnSync('docker', args, {
     encoding: 'utf8', timeout: operation === 'top' ? 5000 : 15_000, stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -54,14 +56,65 @@ function roles(expected: Role[]) {
   assert(exact, 'unexpected process inventory');
 }
 
-export function startRole(role: 'control' | 'worker') {
+type SourceEvent = { at: number; cause: string };
+type SourceTrace = Map<string, SourceEvent[]>;
+
+// The worker already emits these JSON events at info/warn. Consume its pipe
+// in memory only; never forward a line, arbitrary field, ID or parse error.
+async function observeWorker(args: string[]) {
+  const events: SourceTrace = new Map();
+  const child = spawn('docker', ['exec', ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const lines = createInterface({ input: child.stdout });
+  let started = false, malformed = 0, workerLines = 0;
+  child.on('error', () => lines.close());
+  lines.on('error', () => { malformed++; lines.close(); });
+  lines.on('line', line => {
+    let event: Row;
+    try { event = JSON.parse(line); } catch { malformed++; return; }
+    const f = event?.fields;
+    if (f?.message === 'token center build') started = true;
+    if (event?.target !== 'memeloop_token_center::worker') return;
+    workerLines++;
+    if (!uuid.test(f?.request_id)) return;
+    let cause: string | undefined;
+    if (f.stage === 'raw_pending_defer') {
+      if (f.request_capture_pending === true) cause = f.raw_pending ? 'request_and_locator' : 'request_capture';
+      else if (f.raw_pending === true) cause = 'locator_pending';
+    } else if (f.stage === 'raw_binding_defer' && ['request', 'response'].includes(f.side)) {
+      cause = f.side === 'request' ? 'bind_request' : 'bind_response';
+    } else if (f.stage === 'source_prepare_failed' && typeof f.transient === 'boolean') {
+      cause = f.transient ? 'prepare_transient' : 'prepare_other';
+    }
+    if (!cause) return;
+    const at = Date.parse(event.timestamp);
+    if (!Number.isFinite(at)) { malformed++; return; }
+    const list = events.get(f.request_id) ?? [];
+    list.push({ at, cause });
+    events.set(f.request_id, list);
+  });
+  // Replace docker exec -d acknowledgement with the first process output,
+  // not readyz. Keep the same three processes in the disposable container.
+  const close = () => { lines.close(); child.stdout.destroy(); child.kill('SIGKILL'); };
+  try {
+    await once(lines, 'line', { signal: AbortSignal.timeout(15_000) });
+  } catch {
+    close();
+    throw new Error('worker launch not observed');
+  }
+  return { events, close, status: () => ({ started, malformed, worker_lines: workerLines,
+    connected: child.exitCode === null && !child.stdout.destroyed }) };
+}
+
+export async function startRole(role: 'control' | 'worker') {
   assert(process.env.GITHUB_ACTIONS === 'true' && process.env.IMAGE_WORKER_FAIRNESS === 'true');
   assert(process.env.IMAGE_WAVE === '64' && process.env.IMAGE_PGSS !== 'true');
   roles(role === 'control' ? ['gateway'] : ['gateway', 'control']);
   const port = role === 'control' ? 18081 : 18083;
   const at = now();
-  docker(role, ['exec', '-d', '-e', `MTC_LISTEN=127.0.0.1:${port}`,
-    '-e', 'MTC_RUN_MIGRATIONS_ON_START=false', service, binary, 'serve', '--role', role]);
+  const args = ['-e', `MTC_LISTEN=127.0.0.1:${port}`,
+    '-e', 'MTC_RUN_MIGRATIONS_ON_START=false', service, binary, 'serve', '--role', role];
+  const source = role === 'worker' ? await observeWorker(args) : undefined;
+  if (!source) docker('control', ['exec', '-d', ...args]);
   const launched = now();
   // Do not wait for readyz before issuing the new POSTs. Capture errors here
   // so even a failed readiness check cannot discard an in-flight wave.
@@ -82,7 +135,7 @@ export function startRole(role: 'control' | 'worker') {
     evidence({ phase: 'role_ready_timeout', role, last_status: status, since_exec_ms: now() - at });
     return false;
   })().catch(() => false);
-  return { at, launched, ready };
+  return { at, launched, ready, source };
 }
 
 function keys(ids: string[]) {
@@ -192,8 +245,15 @@ type BodyTrace = {
   firstBatch?: number; lastBatch?: number; maxUnownedDelay?: number;
 };
 
-function bodyMeter() {
+type DelayWindow = {
+  attempt: number; lastOwned?: number; firstHeld: number; lastHeld: number; due: number;
+  clearedBy?: number; openSeen?: number; reclaimedBy?: number;
+};
+
+function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
   const traces = new Map<string, BodyTrace>();
+  const waits = new Map<string, DelayWindow[]>();
+  const owned = new Map<string, { attempt: number; ms: number }>();
   const batches = new Map<string, Set<string>>();
   const sampledAttempt = new Map<string, number>();
   let peakLong = 0, peakBatches = 0;
@@ -215,9 +275,29 @@ function bodyMeter() {
       // A retry may be claimed AND completed between polls. Never attribute
       // the previous owner's timestamp to that unseen final attempt.
       if (sampledAttempt.get(r.id) !== r.body_attempts) delete trace.lastBatch;
+      // The deadline can be cleared by a wake before it expires. Bracket
+      // release with samples, including a reclaim completed between polls.
+      const windows = waits.get(r.id) ?? [];
+      const prev = windows.at(-1);
+      const held = r.body_at == null && !r.body_claimed && r.body_left > 0 && r.body_attempts > 0;
+      const due = offset + r.body_left;
+      if (prev && (r.body_attempts !== prev.attempt || !held || due !== prev.due)) {
+        prev.clearedBy ??= offset;
+        if (r.body_attempts > prev.attempt) prev.reclaimedBy ??= offset;
+        else if (r.body_open) prev.openSeen ??= offset;
+      }
       if (r.body_at != null) continue;
-      if (!r.body_claimed && r.body_left > 0 && r.body_attempts)
+      if (r.body_claimed) owned.set(r.id, { attempt: r.body_attempts, ms: offset });
+      if (held) {
         trace.maxUnownedDelay = Math.max(trace.maxUnownedDelay ?? 0, r.body_left);
+        if (prev && prev.clearedBy == null) prev.lastHeld = offset;
+        else {
+          const lease = owned.get(r.id);
+          windows.push({ attempt: r.body_attempts, lastOwned: lease?.attempt === r.body_attempts ? lease?.ms : undefined,
+            firstHeld: offset, lastHeld: offset, due });
+        }
+        waits.set(r.id, windows);
+      }
       // The worker generates one UUIDv7 immediately BEFORE each batch claim.
       // Its timestamp is not commit/start-of-execution. Fast leases can be
       // missed entirely; observed batch sizes are lower bounds. Never log IDs.
@@ -247,16 +327,31 @@ function bodyMeter() {
       : { n: 0 };
   }
   function report(rows: Row[], old: Map<string, Row>) {
-    evidence({ phase: 'worker_body_batches', sampled_members: stats([...batches.values()].map(ids => ids.size)),
+    evidence({ phase: 'worker_body_batches', source_pipe: source?.status(),
+      sampled_members: stats([...batches.values()].map(ids => ids.size)),
       peak_long_leases: peakLong, peak_simultaneous_long_batches: peakBatches });
     for (const group of ['old', 'live']) {
-      const paired = rows.filter(r => old.has(r.id) === (group === 'old') && r.terminal && r.body)
+      const projected = rows.filter(r => old.has(r.id) === (group === 'old') && r.terminal && r.body);
+      const causes = new Map<string, number>();
+      let withEvents = 0;
+      for (const r of projected) {
+        const events = (source?.events.get(r.id) ?? []).map(e => ({ ms: e.at - r.terminal_at, cause: e.cause }));
+        if (events.length) withEvents++;
+        for (const cause of new Set(events.map(e => e.cause))) causes.set(cause, (causes.get(cause) ?? 0) + 1);
+        const delays = waits.get(r.id);
+        // Keep source observations independent of the SQL deadline: even a
+        // failed bind can be superseded before the owner-fenced update.
+        if (delays) evidence({ phase: 'worker_body_delay', group, attempts: r.body_attempts,
+          terminal_to_body_ms: r.body_at - r.terminal_at, source_offsets_ms: events, delay_offsets_ms: delays });
+      }
+      const paired = projected
         .map(r => ({ ms: r.body_at - r.terminal_at, attempts: r.body_attempts, ...traces.get(r.id) }))
         .sort((a, b) => a.ms - b.ms);
       const ready = paired.filter(p => p.ready != null && p.firstSeen != null);
       const issued = paired.filter(p => p.firstBatch != null);
       const final = paired.filter(p => p.lastBatch != null);
       evidence({ phase: 'worker_body_segments', group, projected: paired.length,
+        requests_with_source_event: withEvents, requests_by_source_cause: Object.fromEntries(causes),
         attempts: stats(paired.map(p => p.attempts)),
         extra_claims: paired.reduce((sum, p) => sum + Math.max(0, p.attempts - 1), 0),
         once_ms: stats(paired.filter(p => p.attempts === 1).map(p => p.ms)),
@@ -278,10 +373,10 @@ function bodyMeter() {
   return { sample, report };
 }
 
-export function monitor(old: Map<string, Row>, at: number) {
+export function monitor(old: Map<string, Row>, at: number, source?: Awaited<ReturnType<typeof observeWorker>>) {
   const finished = new Map<string, number>();
   const last = new Map<string, string>();
-  const bodies = bodyMeter();
+  const bodies = bodyMeter(source);
   type Observation = {
     attempts: number; since: number; headFactOnce: boolean;
     ackHead?: { ticks: number; since: number };

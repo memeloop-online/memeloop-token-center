@@ -165,7 +165,7 @@ function resources() {
 export async function run64(waveSql: (ids: string[]) => string,
   assertWave: (ids: string[], complete: { requestId: string; keyId: string }[], rows: Row[], phase?: string) => void) {
   const began = now();
-  if (split) assert(await fairness.startRole('control').ready);
+  if (split) assert(await (await fairness.startRole('control')).ready);
   const fixtures: Fixture[] = [];
   for (let i = 0; i < width; i += 4)
     fixtures.push(...await Promise.all(Array.from({ length: 4 }, () => prepareImageFixture())));
@@ -175,7 +175,7 @@ export async function run64(waveSql: (ids: string[]) => string,
   const pg = observer();
   const received = new Map<number, string>();
   let old = new Map<string, Row>();
-  let worker: ReturnType<typeof fairness.startRole> | undefined;
+  let worker: Awaited<ReturnType<typeof fairness.startRole>> | undefined;
   let monitor: ReturnType<typeof fairness.monitor> | undefined;
   let sqlRead = false;
   const connections = `SELECT json_build_object('total',count(*),'active',count(*) FILTER (WHERE state='active'))
@@ -236,8 +236,8 @@ export async function run64(waveSql: (ids: string[]) => string,
       }
       await gate('arm');
       if (split && wave === 2) {
-        worker = fairness.startRole('worker');
-        monitor = fairness.monitor(old, worker.at);
+        worker = await fairness.startRole('worker');
+        monitor = fairness.monitor(old, worker.at, worker.source);
       }
       started.push(now());
       measuring = true;
@@ -498,6 +498,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     }
     throw error;
   } finally {
+    worker?.source?.close();
     for (const agent of agents) agent.destroy();
     pg.close();
     await gate('stop');
