@@ -3138,6 +3138,8 @@ async fn gated_completed_sse_upstream_endpoint(
     (endpoint, terminal_tx, accepted)
 }
 
+const TERMINAL_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn wait_for_request_settlement(fixture: &CodexRouteFixture, expected: usize) {
     wait_for_settled_rows(fixture, expected, |_| true).await;
 }
@@ -3150,7 +3152,7 @@ async fn wait_for_settled_rows(
     let lifecycles = &fixture.state.proxy_lifecycles;
     let mut observed = (0, 0);
     let mut operational = 0;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(TERMINAL_OBSERVATION_TIMEOUT, async {
         // Wake on finalization, but don't require unrelated streams to go idle
         // or archive writers to drain before checking the actual request rows.
         let mut idle = std::pin::pin!(lifecycles.wait_for_idle());
@@ -3213,6 +3215,17 @@ async fn drain_archive_capture(fixture: &CodexRouteFixture) {
     .await
     .expect("bounded stream persistence drain")
     .unwrap();
+}
+
+async fn drain_archive_capture_and_source(fixture: &CodexRouteFixture) {
+    let ((), uploads) = tokio::join!(
+        drain_archive_capture(fixture),
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.state.responses_request_spool.drain_uploads(),
+        ),
+    );
+    uploads.expect("bounded request source upload drain");
 }
 
 async fn drain_completed_response_archive(fixture: &CodexRouteFixture) {
@@ -4896,12 +4909,10 @@ async fn original_bodies_recover_after_object_storage_outage(streaming: bool) {
     std::fs::remove_file(&fixture.archive_path).unwrap();
     std::fs::create_dir_all(&fixture.archive_path).unwrap();
     retry_gate.release();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(
-            drain_archive_capture(&fixture),
-            fixture.state.responses_request_spool.drain_uploads(),
-        );
-    })
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        drain_archive_capture_and_source(&fixture),
+    )
     .await
     .expect("original writers must complete handoff before recovery receipts are listed");
     // This gateway-only fixture has no reaper process. Consume only genuine
@@ -5466,8 +5477,10 @@ async fn full_archive_budget_preserves_original_source_and_still_dispatches_upst
         .unwrap();
     assert_eq!(rows[0].status_code, Some(200));
     assert_eq!(rows[0].error_code, None);
+    // The spool worker can see zero outstanding rows before the independent
+    // source writer binds its metadata. Fence that writer before driving claims.
+    drain_archive_capture_and_source(&fixture).await;
     assert_exactly_once_side_effects(&fixture, rows[0].request_id, Some("resp-codex")).await;
-    drain_archive_capture(&fixture).await;
     let source = sqlx::query(
         "SELECT state, gap_reason, body_byte_count, body_blake3, cipher_bytes,
                 cleaned_at, bound_locator

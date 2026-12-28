@@ -330,6 +330,13 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     let retained_partition = fixture.state.config.proxy_memory_budget_bytes as usize / 4;
     assert!(held.try_grow(retained_partition, 1));
     assert!(held.finalize_request(tokio::time::Instant::now() + Duration::from_secs(1)));
+    // Keep both PUTs live, but fence their final SQL handoff from ingress
+    // and cancellation writes. One SQLite busy-BEGIN backoff alone consumes
+    // the entire drain budget. No database connection is held by these gates.
+    let handoff = fixture.state.db.saturate_gateway_persistence_for_test().await;
+    let journal = &fixture.state.pending_terminals;
+    let finance = journal.hold_writer_for_test().await;
+    let observation = journal.hold_operational_for_test().await;
     let dispatched = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let signal = dispatched.clone();
     let upstream = MockServer::start().await;
@@ -399,6 +406,7 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     }
     // Aborting the HTTP observer must not cancel a submitted original
     // upload. Its request-spool writer owns the last carrier segment.
+    drop(handoff);
     tokio::time::timeout(
         Duration::from_secs(5),
         fixture.state.responses_request_spool.drain_uploads(),
@@ -416,6 +424,7 @@ async fn concurrent_large_streams_dispatch_while_buffered_partition_is_busy() {
     );
     drop(held);
     assert_eq!(fixture.state.proxy_memory_budget.snapshot().0, 0);
+    drop((finance, observation));
     upstream.verify().await;
 }
 

@@ -1,8 +1,3 @@
-# Bound a stalled fixture as a whole, not the individual asynchronous writes.
-[[profile.default.overrides]]
-filter = 'test(api::operator_inference::tests::)'
-slow-timeout = { period = "30s", terminate-after = 2 }
-
 # These fixtures run concurrent database clients and assert real 25ms budgets.
 # Reserve the four CI suite slots while their own contention scenarios execute.
 [[profile.default.overrides]]
@@ -15,6 +10,12 @@ threads-required = 4
 filter = 'binary(=proxy_atomic_postgres) and test(=postgres_proxy_terminal_owner_is_exactly_once)'
 threads-required = 4
 
+# This fixture starts the full worker against PostgreSQL. Keep concurrent
+# database setup in other tests out of its real ten-second progress checks.
+[[profile.default.overrides]]
+filter = 'test(=db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker)'
+threads-required = 4
+
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.
@@ -22,6 +23,11 @@ threads-required = 4
 [[profile.default.overrides]]
 filter = '''
 test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
+or test(=api::proxy::tests::lifecycle_duration::sustained_stream_past_twenty_minutes_completes_or_cancels_and_settles_once)
+or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
+or test(=api::operator_inference::tests::control_messages_returns_tool_use_and_settles_selected_billing_key)
+or test(=api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation)
+or test(=api::operator_inference::tests::control_responses_preserves_image_generation_and_archives_the_conversation)
 or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
@@ -30,8 +36,17 @@ or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_
 '''
 threads-required = 4
 
+# Bound a stalled fixture as a whole, not the individual asynchronous writes.
+[[profile.default.overrides]]
+filter = 'test(api::operator_inference::tests::)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 # These fixtures drive background SQLite writers under short real-time
 # settlement deadlines. Limit competing fixtures, not their internal traffic.
 [[profile.default.overrides]]
-filter = 'test(/api::proxy::tests::(cancellation|chat_sse_usage|codex_delivery_validation|codex_protocol_contract|memory_admission|passthrough_reservation|streaming_response_error_null)/) or test(sqlite_source_failed_state_write_retries_and_lost_writer_converges)'
+filter = '''
+test(/api::proxy::tests::(cancellation|chat_sse_usage|codex_delivery_validation|codex_protocol_contract|memory_admission|passthrough_reservation|streaming_response_error_null)/)
+or test(/db::requests::conversations::archive_readiness_tests::(qualified_source_tests::)?sqlite_/)
+or test(=db::requests::conversations::archive_readiness_tests::rejected_raw_bind_yields_only_the_current_archive_claim)
+'''
 threads-required = 2

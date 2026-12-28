@@ -31,6 +31,7 @@ Feature: Black-box credential policy and tenant isolation acceptance
     Given a token center backed by SQLite and memory object storage
     Then malformed and oversized unauthenticated bodies are rejected as unauthorized
 
+  @serial
   Scenario: Self-service filters generation jobs and conversations cannot cross credentials
     Given a token center backed by SQLite and memory object storage
     And the mock OpenAI upstream returns a successful completion

@@ -6,10 +6,11 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { chromium, type Page } from 'playwright';
-import { createServer } from 'vite';
+import { useFixtureAddress } from './support/isolated-vite-server.js';
 import { revealWindowedTableRow } from './support/windowed-table.js';
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
+const fixtureAddress = useFixtureAddress('e2e/fixtures/request-diagnostics.html', '/e2e/fixtures/request-diagnostics.tsx');
 const artifactRoot = join(webRoot, 'e2e-artifacts', 'request-diagnostics');
 const stepTimeout = 5_000;
 const requestId = '5a3bc0cc-8d47-4cee-9b5e-2581f8d99d13';
@@ -63,10 +64,7 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the request diagnostics browser gate');
     return test.skip('a local Chromium runtime is required for request diagnostics layout assertions');
   }
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0, strictPort: false } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const address = fixtureAddress();
   const browser = await chromium.launch({ executablePath, headless: true });
   const context = await browser.newContext({ hasTouch: true });
   const history: string[] = [];
@@ -83,9 +81,15 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
     page.on('pageerror', (error) => { if (pageErrors.length < 10) pageErrors.push(error.message); });
     page.on('console', (message) => { if (message.type() === 'error' && consoleErrors.length < 10) consoleErrors.push(message.text()); });
     await stage('install fixture locale', () => page!.addInitScript(() => localStorage.setItem('mtc-locale', 'en')), history, current);
-    await stage('navigate fixture', () => page!.goto(`${origin}/e2e/fixtures/request-diagnostics.html`, { waitUntil: 'domcontentloaded', timeout: stepTimeout }), history, current);
+    // Playwright already owns both 5s deadlines. Avoid racing its visibility
+    // check against a second timer that starts before the command is sent.
+    current.value = 'navigate fixture';
+    history.push(current.value);
+    await page.goto(`${origin}/e2e/fixtures/request-diagnostics.html`, { waitUntil: 'domcontentloaded' });
     const fixture = page.locator('[data-fixture-ready="request-diagnostics"]');
-    await stage('wait fixture root', () => fixture.waitFor({ state: 'visible', timeout: stepTimeout }), history, current);
+    current.value = 'wait fixture root';
+    history.push(current.value);
+    await fixture.waitFor({ state: 'visible' });
     const recorded = fixture.locator('[data-fixture-request="recorded"]');
     const historicalGap = fixture.locator('[data-fixture-request="historical-gap"]');
     const recordedDiagnostics = recorded.locator('.request-diagnostics');
@@ -362,6 +366,5 @@ test('Request diagnostics remain copyable, session-linked, and contained on narr
   } finally {
     await context.close();
     await browser.close();
-    await server.close();
   }
 });

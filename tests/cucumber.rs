@@ -303,12 +303,13 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
     // A raw root may bind before terminal completion, so its archive event can
     // precede the finished event. Verify durable completed references through
     // the authorized detail API rather than depending on event arrival order.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut pending = request_ids.to_vec();
+    let mut completed_reads = 0;
+    let mut pending = request_ids.to_vec();
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
         let mut delay = Duration::from_millis(10);
         while !pending.is_empty() {
             let mut remaining = Vec::new();
-            for request_id in pending {
+            for request_id in &pending {
                 let response = world
                     .client
                     .get(format!(
@@ -321,8 +322,9 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
                     .expect("proxy archive detail");
                 assert_eq!(response.status(), StatusCode::OK);
                 let detail: Value = response.json().await.expect("proxy archive detail JSON");
+                completed_reads += 1;
                 if detail["archive_complete"] != true {
-                    remaining.push(request_id);
+                    remaining.push(*request_id);
                 }
             }
             pending = remaining;
@@ -331,8 +333,15 @@ async fn wait_for_bound_proxy_archives(world: &TokenCenterWorld, request_ids: &[
             }
         }
     })
-    .await
-    .expect("proxy originals reached durable completed references");
+    .await;
+    assert!(
+        result.is_ok(),
+        "proxy originals reached durable completed references: pending={pending:?}, completed detail reads={completed_reads}, worker finished={}",
+        world
+            .worker_task
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+    );
 }
 
 fn panic_message(panic: Box<dyn Any + Send>) -> String {
@@ -470,16 +479,46 @@ async fn assert_lifecycle_contract() {
     );
 }
 
+static SQLITE_SCHEMA: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+// Snapshot only the empty, migrated schema. VACUUM INTO includes committed WAL
+// pages without copying an open database. Each world still boots normally.
+async fn prepare_sqlite_schema() -> TempDir {
+    let dir = tempfile::tempdir().expect("Cucumber schema directory");
+    let source = dir.path().join("source.db");
+    let snapshot = dir.path().join("schema.db");
+    let url = format!("sqlite://{}?mode=rwc", source.display());
+    let db = memeloop_token_center::db::Database::connect_for_migration(&url, 1)
+        .await
+        .expect("open Cucumber schema source");
+    Box::pin(db.migrate())
+        .await
+        .expect("migrate Cucumber schema");
+    drop(db);
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(source);
+    let mut connection = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .expect("open migrated Cucumber schema");
+    sqlx::query("VACUUM INTO ?")
+        .bind(snapshot.to_str().expect("SQLite snapshot path"))
+        .execute(&mut connection)
+        .await
+        .expect("snapshot migrated Cucumber schema");
+    connection.close().await.unwrap();
+    SQLITE_SCHEMA.set(snapshot).expect("one schema per run");
+    dir
+}
+
 #[given("a token center backed by SQLite and memory object storage")]
 async fn start_test_service(world: &mut TokenCenterWorld) {
-    // Keep SQLite, its WAL and the terminal journals on the same scenario-local
-    // filesystem. Only the ephemeral SQLite fixture uses the runner's tmpfs.
-    let temp_dir = match std::env::var_os("MTC_CUCUMBER_SQLITE_DIR") {
-        Some(root) => tempfile::tempdir_in(root),
-        None => tempfile::tempdir(),
-    }
-    .expect("temporary SQLite scenario directory");
+    let temp_dir = tempfile::tempdir().expect("temporary SQLite scenario directory");
     let database_path = temp_dir.path().join("token-center.db");
+    tokio::fs::copy(
+        SQLITE_SCHEMA.get().expect("Cucumber schema"),
+        &database_path,
+    )
+    .await
+    .expect("copy isolated SQLite scenario schema");
     let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
     let mock = MockServer::start().await;
     let mut config = Config::for_test(database_url);
@@ -5490,7 +5529,11 @@ async fn matrix_request_id(world: &TokenCenterWorld, tenant: &str) -> Uuid {
         .send()
         .await
         .expect("list authorization-matrix tenant requests");
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "matrix request list: {tenant}"
+    );
     let requests: Value = response
         .json()
         .await
@@ -5525,7 +5568,7 @@ async fn prepare_authorization_matrix(world: &mut TokenCenterWorld) {
         .send()
         .await
         .expect("create authorization-matrix model price");
-    assert_eq!(price.status(), StatusCode::OK);
+    assert_eq!(price.status(), StatusCode::OK, "matrix model price");
 
     world.matrix_global_service_token = create_matrix_service_token(
         world,
@@ -5544,7 +5587,10 @@ async fn prepare_authorization_matrix(world: &mut TokenCenterWorld) {
     world.matrix_first_key = create_matrix_key(world, "matrix-first", "first-user").await;
     world.matrix_second_key = create_matrix_key(world, "matrix-second", "second-user").await;
 
-    for key in [&world.matrix_first_key, &world.matrix_second_key] {
+    for (tenant, key) in [
+        ("matrix-first", &world.matrix_first_key),
+        ("matrix-second", &world.matrix_second_key),
+    ] {
         let response = world
             .client
             .post(format!("{}/v1/chat/completions", world.service_url))
@@ -5561,7 +5607,7 @@ async fn prepare_authorization_matrix(world: &mut TokenCenterWorld) {
             .bytes()
             .await
             .expect("consume authorization-matrix model response");
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "matrix chat completion: {tenant}");
     }
     world.matrix_first_request_id = Some(matrix_request_id(world, "matrix-first").await);
     world.matrix_second_request_id = Some(matrix_request_id(world, "matrix-second").await);
@@ -7712,12 +7758,33 @@ async fn stats_contain_request(world: &mut TokenCenterWorld, requests: i64, toke
 }
 
 async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usize) -> Value {
+    let mut progress = None;
+    let mut history_reads = 0;
     tokio::time::timeout(Duration::from_secs(5), async {
         let state = world.state.as_ref().expect("state");
         let inspection = AnyPool::connect(&state.config.database_url)
             .await
             .expect("connect settled request inspection pool");
+        let key = world.stable_key_id.expect("settled key id").to_string();
+        let mut delay = Duration::from_millis(10);
         loop {
+            // Don't repeatedly authenticate and hydrate request history while
+            // the terminal writer is still committing this credential's usage.
+            let (finished, pending): (i64, i64) = sqlx::query_as(
+                "SELECT COUNT(completed_at),
+                        (SELECT COUNT(*) FROM terminal_projection_outbox WHERE key_id=$1 AND projected_at IS NULL)
+                 FROM request_records WHERE key_id=$1",
+            )
+            .bind(&key)
+            .fetch_one(&inspection)
+            .await
+            .expect("pending account and statistics buckets");
+            progress = Some((finished, pending));
+            if finished < expected as i64 || pending != 0 {
+                pause_archive_poll(&mut delay).await;
+                continue;
+            }
+            history_reads += 1;
             let requests = world
                 .client
                 .get(format!("{}/self/v1/requests", world.service_url))
@@ -7734,22 +7801,19 @@ async fn wait_for_settled_request_stats(world: &TokenCenterWorld, expected: usiz
                         .iter()
                         .all(|request| request["completed_at"].as_i64().is_some())
             });
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM terminal_projection_outbox WHERE key_id = $1 AND projected_at IS NULL",
-            )
-            .bind(world.stable_key_id.expect("settled key id").to_string())
-            .fetch_one(&inspection)
-            .await
-            .expect("pending account and statistics buckets");
-            if completed && pending == 0 {
+            if completed {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            pause_archive_poll(&mut delay).await;
         }
         inspection.close().await;
     })
     .await
-    .expect("authoritative usage must settle before statistics are asserted");
+    .unwrap_or_else(|_| {
+        panic!(
+            "authoritative usage must settle before statistics are asserted: expected={expected}, (finished,pending)={progress:?}, history_reads={history_reads}"
+        )
+    });
     let response = world
         .client
         .get(format!("{}/self/v1/stats", world.service_url))
@@ -9341,6 +9405,7 @@ async fn main() {
             .expect("install write diagnostics subscriber");
     }
     assert_lifecycle_contract().await;
+    let _schema = prepare_sqlite_schema().await;
     let postgres_enabled = std::env::var_os("MTC_TEST_POSTGRES_URL").is_some();
     TokenCenterWorld::cucumber()
         // Every scenario boots an isolated application, database and plugin runtime. Cucumber's

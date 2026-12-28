@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -18,7 +19,7 @@ test('request filters find older astra routes, accept historical names, and prev
   try {
     for (const locale of ['en', 'zh-CN']) {
       const page = await browser.newPage({ viewport: { width: 320, height: 900 } });
-      page.setDefaultTimeout(8_000);
+      setFixtureTimeouts(page, 8_000);
       const errors: string[] = [];
       page.on('pageerror', (error) => errors.push(error.message));
       await page.addInitScript((value) => localStorage.setItem('mtc-locale', value), locale);

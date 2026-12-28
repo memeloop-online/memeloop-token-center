@@ -256,6 +256,11 @@ impl ArchiveStore {
         }
         let mut cleaned = 0;
         for (store, identity) in stores {
+            // A release on either primary can still name a bare legacy body.
+            // Preserve both the intent and its owner on the frozen store.
+            if identity.is_none() && self.legacy_staging_frozen() {
+                continue;
+            }
             let mut listed = store.list(Some(&prefix));
             while let Some(item) = listed.next().await {
                 let release = async {
@@ -360,6 +365,14 @@ mod tests {
         )
         .await
         .unwrap();
+        let frozen = super::super::cutover::split_memory(&archive);
+        assert!(frozen.release_carrier_object(&owner).await.is_err());
+        assert_eq!(frozen.reap_released_carrier_objects(None).await.unwrap(), 0);
+        assert_eq!(frozen.get(&locator).await.unwrap(), bytes);
+        for prefix in [OWNERS, RELEASES] {
+            let path = owner.path(prefix).unwrap();
+            archive.inner.head(&path).await.unwrap();
+        }
         assert_eq!(
             archive
                 .clone()

@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
 import { quotaReadFixtureResponse } from './support/quota-batch.js';
 
+const getOrigin = fixtureOrigin(['authorization-code']);
+
 test('real ProvidersPage propagates saved-account read failure without conflating statistics or replaying OAuth', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -44,7 +42,7 @@ test('real ProvidersPage propagates saved-account read failure without conflatin
       if (path.includes('monitoring') || path.includes('availability')) return route.fulfill({ status: 503, json: { error: { message: 'fixture statistics failed' } } });
       return route.fulfill({ json: [] });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?full-page`);
+    await page.goto(`${origin}/e2e/fixtures/authorization-code.html?full-page`);
     await page.locator('.create-journey [data-workspace-toggle]').click();
     const startLogin = page.locator('.create-journey').getByRole('button', { name: '开始登录', exact: true });
     await startLogin.waitFor();
@@ -80,5 +78,5 @@ test('real ProvidersPage propagates saved-account read failure without conflatin
     assert.equal(completeCalls, 1, 'list retry and continuing statistics failures never resend the authorization code');
     assert.deepEqual(mutations, mutationsBeforeRetry, 'successful retry also performs reads only');
     assert.equal(await page.getByRole('alert').count(), 0, 'successful directory recovery and catalog loading leave no residual failure feedback');
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

@@ -22,6 +22,10 @@ async fn archive_tail(db: &Database, id: Uuid) -> Option<String> {
 }
 
 async fn enqueue_archive_tail(db: &Database, key: &AuthenticatedKey, id: Uuid) {
+    enqueue_archive(db, key, id, true).await;
+}
+
+async fn enqueue_archive(db: &Database, key: &AuthenticatedKey, id: Uuid, with_gap: bool) {
     use crate::db::history_immutable_outbox::{ArchiveEventTransition, EventDraft};
     use crate::response_archive_spool::BufferedArchivePurpose;
     let mut tx = db.begin_write_transaction().await.unwrap();
@@ -32,10 +36,15 @@ async fn enqueue_archive_tail(db: &Database, key: &AuthenticatedKey, id: Uuid) {
             .await
             .unwrap();
     }
-    for (kind, previous, transition) in [
-        ("archive_gap", "capturing", ArchiveEventTransition::Gap),
-        ("archive_bound", "gap", ArchiveEventTransition::Bound),
-    ] {
+    let events: &[_] = if with_gap {
+        &[
+            ("archive_gap", "capturing", ArchiveEventTransition::Gap),
+            ("archive_bound", "gap", ArchiveEventTransition::Bound),
+        ]
+    } else {
+        &[("archive_bound", "absent", ArchiveEventTransition::Bound)]
+    };
+    for &(kind, previous, transition) in events {
         let prepared = EventDraft {
             event_id: Uuid::nil().to_string(),
             tenant_id: key.tenant_id.to_string(),
@@ -67,6 +76,40 @@ async fn enqueue_archive_tail(db: &Database, key: &AuthenticatedKey, id: Uuid) {
         .unwrap();
     }
     tx.commit().await.unwrap();
+}
+
+// Older starts fill FIFO. Both live scans select this same identity, which
+// may be displaced by new arrivals before the next scan.
+pub(super) async fn live_archive_predecessor(db: &Database) {
+    let (key, reservation, id) = admitted(db, true).await;
+    enqueue_archive(db, &key, id, false).await;
+    finish_deferred(db, &key, &reservation, id).await;
+    let writer = Uuid::now_v7();
+    let claims = db.claim_terminal_batch(writer, 1, true).await.unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].request_id, id);
+    assert!(
+        db.write_claimed_terminal_stats_with_timings(writer, claims[0])
+            .await
+            .0
+            .unwrap()
+    );
+    assert_financial_counts(db, id, reservation.id, 1).await;
+    assert_eq!(pending(db, id).await, (1, 1));
+    assert!(archive_tail(db, id).await.is_some());
+    db.publish_pending_proxy_started_events().await.unwrap();
+    assert!(archive_tail(db, id).await.is_none());
+    assert_eq!(pending(db, id).await, (0, 1));
+    db.publish_pending_proxy_started_events().await.unwrap();
+    let order: Vec<String> = sqlx::query_scalar(
+        "SELECT event_kind FROM request_events WHERE request_id=$1 ORDER BY event_at,event_id",
+    )
+    .bind(id.to_string())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(order, ["started", "archive_bound", "finished"]);
+    assert_counts_for_event(db, id, reservation.id, 1, "finished").await;
 }
 
 async fn exact_finished(db: Database) {

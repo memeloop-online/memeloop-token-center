@@ -46,10 +46,17 @@ async fn minio_put_get_list_missing_and_read_limit() {
         .await
         .expect("construct MinIO archive store");
 
-    store
-        .readiness_check()
-        .await
-        .expect("verify MinIO object I/O");
+    store.readiness_check().await.unwrap_or_else(|error| {
+        let metrics = store.readiness_metrics();
+        let outcome = metrics
+            .lines()
+            .find(|line| {
+                line.starts_with("memeloop_token_center_archive_canary_total{")
+                    && !line.ends_with(" 0")
+            })
+            .unwrap_or("no canary outcome");
+        panic!("verify MinIO object I/O: {error}; {outcome}");
+    });
     store
         .delete_prefix("tenants/test-tenant/objects")
         .await
