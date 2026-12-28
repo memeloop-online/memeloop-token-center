@@ -73,6 +73,7 @@ pub(super) struct Receipt<'a> {
     pub claim: &'a PendingProxySettlementClaim,
     pub id: Uuid,
     pub digest: String,
+    legacy_undelivered_digest: Option<&'a str>,
 }
 
 fn conflict() -> AppError {
@@ -856,6 +857,7 @@ impl Database {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn finish_pending_proxy_settlement(
         &self,
         claim: &PendingProxySettlementClaim,
@@ -864,6 +866,32 @@ impl Database {
         input: FinishProxyRequest<'_>,
         upstream_attribution: ProxyRequestUpstreamAttribution,
     ) -> Result<PendingProxySettlementAck, AppError> {
+        self.finish_pending_proxy_settlement_with_legacy_proof(
+            claim,
+            receipt_id,
+            evidence,
+            input,
+            upstream_attribution,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn finish_pending_proxy_settlement_with_legacy_proof(
+        &self,
+        claim: &PendingProxySettlementClaim,
+        receipt_id: Uuid,
+        evidence: PendingProxySettlementEvidence,
+        input: FinishProxyRequest<'_>,
+        upstream_attribution: ProxyRequestUpstreamAttribution,
+        legacy_undelivered_digest: Option<&str>,
+    ) -> Result<PendingProxySettlementAck, AppError> {
+        if legacy_undelivered_digest.is_some()
+            && (evidence != PendingProxySettlementEvidence::ConfirmedNotExecuted
+                || upstream_attribution != ProxyRequestUpstreamAttribution::LastDispatched(None))
+        {
+            return Err(conflict());
+        }
         if input.request_id != claim.request_id
             || input.tenant_id != claim.tenant_id
             || input.reservation.id != claim.reservation_id
@@ -924,6 +952,7 @@ impl Database {
             claim,
             id: receipt_id,
             digest: digest(&value)?,
+            legacy_undelivered_digest,
         };
         self.finish_proxy_request_with_pending_receipt(input, upstream_attribution, &receipt)
             .await?;
@@ -1008,17 +1037,41 @@ pub(super) async fn guard(
     }
     // Already-applied receipts remain replayable without a live source.
     // For pending receipts reuse the authoritative timestamp of the owner.
-    let sql = if tx.as_mut().backend_name() == "PostgreSQL" {
+    let mut sql = if tx.as_mut().backend_name() == "PostgreSQL" {
         let created_at = locked_created_at.ok_or_else(conflict)?;
         format!("{RESERVATION_CONTRACT_SQL} AND q.created_at = {created_at}")
     } else {
         RESERVATION_CONTRACT_SQL.to_owned()
     };
-    let reservation = sqlx::query(sqlx::AssertSqlSafe(sql))
+    // The original v1 writer recorded no dispatch on the operational row
+    // but left the selected route on the request. Recheck that exact receipt
+    // under the owner lock; a scan-time match is not settlement authority.
+    if receipt.legacy_undelivered_digest.is_some() {
+        sql.push_str(
+            " AND q.proxy_owner_token=$4 AND EXISTS (
+                SELECT 1 FROM proxy_operational_terminals o
+                WHERE o.request_id=q.id AND o.request_created_at=q.created_at
+                  AND o.tenant_id=q.tenant_id AND o.key_id=q.key_id
+                  AND o.account_id=r.account_id AND o.reservation_id=r.id
+                  AND o.owner_token=q.proxy_owner_token AND o.fence=$5
+                  AND o.contract_digest=$6 AND o.receipt_id=$7 AND o.operational_digest=$8
+                  AND o.upstream_account_id IS NULL AND o.model_route_id IS NULL)",
+        );
+    }
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .persistent(false)
         .bind(claim.reservation_id.to_string())
         .bind(claim.key_id.to_string())
-        .bind(claim.request_id.to_string())
+        .bind(claim.request_id.to_string());
+    if let Some(expected) = receipt.legacy_undelivered_digest {
+        query = query
+            .bind(claim.owner_token.to_string())
+            .bind(claim.fence.to_string())
+            .bind(&claim.contract_digest)
+            .bind(receipt.id.to_string())
+            .bind(expected);
+    }
+    let reservation = query
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(conflict)?;
@@ -1037,12 +1090,19 @@ pub(super) async fn guard(
         claim.output_token_ceiling,
         &claim.requested_service_tier,
     )?;
-    // Only the same operational receipt can have replaced the selected
-    // candidate. Verify its published triple before checking the original
-    // contract against the live reservation, price and ceilings.
-    if let ProxyRequestUpstreamAttribution::LastDispatched(dispatch) = attribution
+    if receipt.legacy_undelivered_digest.is_some() {
+        // No substitution: every live term, including the still-selected
+        // triple, must match the frozen contract and its digest below.
+        let frozen: Value = serde_json::from_str(&row.try_get::<String, _>("contract_json")?)
+            .map_err(|_| conflict())?;
+        if live != frozen {
+            return Err(conflict());
+        }
+    } else if let ProxyRequestUpstreamAttribution::LastDispatched(dispatch) = attribution
         && row.try_get::<Option<String>, _>("operational_receipt")? == Some(receipt.id.to_string())
     {
+        // Only the same operational receipt can have replaced the selected
+        // candidate. Verify its published triple before restoring contract terms.
         let (account, route, model) = match dispatch {
             Some((account, route, model)) => (Some(account), Some(route), Some(model)),
             None => (None, None, None),

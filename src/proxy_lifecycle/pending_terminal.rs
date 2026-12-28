@@ -287,6 +287,9 @@ pub(crate) struct Snapshot {
     conversation_state: ConversationState,
     #[serde(default)]
     reconciliation_required: bool,
+    // Only set after DB-backed verification. A wire field cannot opt in.
+    #[serde(skip)]
+    legacy_undelivered_digest: Option<String>,
 }
 
 impl Snapshot {
@@ -340,6 +343,7 @@ impl Snapshot {
             separate_conversation: true,
             conversation_state: ConversationState::NotRequested,
             reconciliation_required: false,
+            legacy_undelivered_digest: None,
         }
     }
 
@@ -886,8 +890,10 @@ fn recovery_snapshot(
     bytes: &[u8],
     candidate: &crate::db::PendingProxySettlementRecovery,
 ) -> Result<Snapshot, ReceiptMismatch> {
-    let snapshot =
-        serde_json::from_slice::<Snapshot>(bytes).or_else(|_| legacy_recovery_snapshot(bytes))?;
+    let (mut snapshot, legacy) = match serde_json::from_slice::<Snapshot>(bytes) {
+        Ok(snapshot) => (snapshot, false),
+        Err(_) => (legacy_recovery_snapshot(bytes)?, true),
+    };
     if snapshot.receipt_id != candidate.receipt_id
         || snapshot.request_id != candidate.claim.request_id
         || snapshot.tenant_id != candidate.claim.tenant_id
@@ -900,12 +906,19 @@ fn recovery_snapshot(
     if !snapshot.operational_fields_match() {
         return Err(ReceiptMismatch::OperationalFields);
     }
-    snapshot
+    let input = snapshot
         .terminal()
         .map_err(|_| ReceiptMismatch::InvalidTerminal)?;
     if snapshot.operational_digest().ok().as_deref() != Some(candidate.operational_digest.as_str())
     {
         return Err(ReceiptMismatch::OperationalDigest);
+    }
+    if legacy
+        && snapshot.attribution == ProxyRequestUpstreamAttribution::LastDispatched(None)
+        && snapshot.transport_not_delivered
+        && confirmed_not_executed(&input, snapshot.transport_not_delivered)
+    {
+        snapshot.legacy_undelivered_digest = Some(candidate.operational_digest.clone());
     }
     Ok(snapshot)
 }
@@ -937,14 +950,18 @@ fn verified_recovery_snapshot(
         // ACK is historical bookkeeping and must never suppress the guarded
         // financial transaction.
         snapshot.financial_ack = None;
-        if let Some(first) = &selected {
+        if let Some(first) = &mut selected {
             // Only overlapping receipt sources need a normalized comparison.
-            let existing = selected_value.get_or_insert_with(|| serde_json::to_value(first));
+            let existing = selected_value.get_or_insert_with(|| serde_json::to_value(&*first));
             let (Ok(existing), Ok(value)) = (existing, serde_json::to_value(&snapshot)) else {
                 return RecoveryReceipt::Incompatible(ReceiptMismatch::ConflictingCopies);
             };
             if *existing != value {
                 return RecoveryReceipt::Incompatible(ReceiptMismatch::ConflictingCopies);
+            }
+            // A current copy must never inherit the legacy exception.
+            if snapshot.legacy_undelivered_digest.is_none() {
+                first.legacy_undelivered_digest = None;
             }
         } else {
             selected = Some(snapshot);
@@ -3075,12 +3092,13 @@ impl Journal {
                             pending_settlement_evidence(&input, snapshot.transport_not_delivered);
                         if let Some(evidence) = evidence {
                             database
-                                .finish_pending_proxy_settlement(
+                                .finish_pending_proxy_settlement_with_legacy_proof(
                                     claim,
                                     receipt_id,
                                     evidence,
                                     input,
                                     attribution,
+                                    snapshot.legacy_undelivered_digest.as_deref(),
                                 )
                                 .await
                                 .and_then(|ack| {
