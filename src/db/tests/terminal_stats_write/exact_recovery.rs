@@ -2,6 +2,7 @@ use super::*;
 use crate::db::{TerminalRecoveryIdentity, test_support::PostgresTestDatabase};
 
 mod finished;
+mod native_points;
 mod reviewed_body;
 
 async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation, Uuid) {
@@ -609,14 +610,10 @@ async fn exact_contract(db: &Database) {
         apply: false,
     };
     let leaves = if matches!(db.backend, DatabaseBackend::PostgreSql) {
-        let mode: String = sqlx::query_scalar("SHOW plan_cache_mode")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-        assert_eq!(mode, "force_generic_plan");
         sqlx::raw_sql("CREATE TABLE request_records_old_a PARTITION OF request_records FOR VALUES FROM (86400000) TO (172800000);
                        CREATE TABLE request_records_old_b PARTITION OF request_records FOR VALUES FROM (172800000) TO (259200000);")
             .execute(&db.pool).await.unwrap();
+        native_points::assert_same_day_reads(db, &key, &neighbor_key).await;
         let mut blocker = db.pool.begin().await.unwrap();
         sqlx::query(
             "LOCK TABLE request_records_old_a,request_records_old_b IN ACCESS EXCLUSIVE MODE",
