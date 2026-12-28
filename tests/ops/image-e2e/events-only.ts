@@ -1,7 +1,9 @@
 /** Disposable image only. The gateway settles; only the real CLI can project before Worker starts. */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { evidence, sendImageStream, sha256, verifyImageReadback } from './image-contract.ts';
 
@@ -54,6 +56,32 @@ function onceUpstream(streams: Stream[]) {
   assert.deepEqual(markers.sort(), streams.map(s => sha256(`synthetic image e2e ${s.fixture.nonce}`)).sort());
 }
 
+// Freeze the reviewed bytes once. The distroless service has no shell; copy a
+// read-only file owned by its nonroot UID without putting identities in argv.
+function pinEvents(rows: Row[]) {
+  assert.equal(rows.length, 4);
+  const manifest = JSON.stringify(rows.map(r => {
+    assert([r.id, r.tenant, r.key, r.account, r.reservation].every(v => typeof v === 'string' && uuid.test(v)));
+    return { request_id: r.id, tenant_id: r.tenant, key_id: r.key, account_id: r.account,
+      reservation_id: r.reservation, created_at: r.at };
+  }));
+  const dir = mkdtempSync(join(tmpdir(), 'image-events-'));
+  const name = 'reviewed-events.json';
+  const file = join(dir, name);
+  try {
+    writeFileSync(file, manifest, { flag: 'wx', mode: 0o400 });
+    const tar = spawnSync('tar', ['--owner=10001', '--group=10001', '--numeric-owner', '-cf', '-', '-C', dir, name],
+      { timeout: 5000 });
+    assert.equal(tar.status, 0);
+    const copy = spawnSync('docker', ['cp', '-a', '-', `${service[0]}:/tmp/`], { input: tar.stdout, timeout: 15_000 });
+    assert.equal(copy.status, 0);
+  } finally {
+    unlinkSync(file);
+    rmdirSync(dir);
+  }
+  return { path: `/tmp/${name}`, digest: sha256(manifest) };
+}
+
 function pilot(streams: Stream[], times: Row[]) {
   const ids = times.map(r => r.id);
   assert.equal(new Set(ids).size, 4);
@@ -95,7 +123,7 @@ function pilot(streams: Stream[], times: Row[]) {
       LEFT JOIN request_stats_facts f ON f.request_id=r.id AND f.tenant_id=r.tenant_id
         AND f.key_id=r.key_id AND f.created_at=r.created_at
       WHERE r.created_at IN (${times.map(r => r.at).join(',')}) AND r.id IN (${list(ids)}) ORDER BY r.created_at,r.id`);
-    assert.deepEqual(rows.map(r => r.id), ids);
+    assert.deepEqual(rows.map(({ id, at }) => ({ id, at })), times);
     assert.equal(new Set(rows.map(r => r.reservation)).size, 4);
     for (const r of rows) {
       assert(streams.some(s => s.requestId === r.id && s.fixture.issued.key_id === r.key));
@@ -104,19 +132,24 @@ function pilot(streams: Stream[], times: Row[]) {
     return rows;
   };
 
-  function recover(phase: string, events: boolean, apply: boolean, count: number, pending: number) {
+  function command(apply: boolean, pin?: ReturnType<typeof pinEvents>) {
     window();
     const args = [...service, 'terminal-projection', 'recover-batch',
       '--from-created-at', String(lo), '--to-created-at', String(hi), '--limit', '4'];
-    if (events) args.push('--events-only');
+    if (pin) args.push('--events-only', '--manifest', pin.path, '--manifest-sha256', pin.digest);
     if (apply) args.push('--apply');
-    const reports = docker(args, 60_000).split('\n').filter(line => line.startsWith('{') && line.includes('"examined"'));
+    return args;
+  }
+
+  function recover(phase: string, apply: boolean, count: number, pending: number, pin?: ReturnType<typeof pinEvents>) {
+    const reports = docker(command(apply, pin), 60_000).split('\n').filter(line => line.startsWith('{') && line.includes('"examined"'));
     assert.equal(reports.length, 1);
     const report = JSON.parse(reports[0]!);
     const { examined, eligible, applied, events_pending, busy, conflicts, next } = report;
-    evidence({ phase, examined, eligible, applied, events_pending, busy, conflicts });
+    // An exact replay still examines every reviewed identity, including already_done.
     assert.deepEqual([examined, eligible, applied, events_pending, busy, conflicts, next],
-      [count, count, apply ? count : 0, pending, 0, 0, count ? [hi - 1, ids[3]] : null]);
+      [4, count, apply ? count : 0, pending, 0, 0, [hi - 1, ids[3]]]);
+    evidence({ phase, pinned: !!pin, examined, eligible, applied, events_pending, busy, conflicts });
     return applied;
   }
 
@@ -127,9 +160,9 @@ function pilot(streams: Stream[], times: Row[]) {
     assert(r.pending === Number(r.envelope) && (r.envelope || r.tail));
     assert(!r.events.some(([kind]: string[]) => kind === 'finished' || kind === 'projected'));
   }
-  recover('stats_preview', false, false, 4, 0);
+  recover('stats_preview', false, 4, 0);
   assert.deepEqual(snapshot(), raw);
-  recover('stats_apply', false, true, 4, 4);
+  recover('stats_apply', true, 4, 4);
   const before = snapshot();
   for (const [i, r] of before.entries()) {
     const original = raw[i]!;
@@ -142,9 +175,20 @@ function pilot(streams: Stream[], times: Row[]) {
   evidence({ phase: 'events_only_window', usage: before.filter(r => r.fact && r.ack).length,
     finished_pending: before.filter(r => r.envelope || r.tail).length,
     terminal: before.filter(r => r.projected).length, body: before.filter(r => r.body).length });
-  recover('events_preview', true, false, 4, 4);
+  const pin = pinEvents(before);
+  recover('events_preview', false, 4, 4, pin);
   assert.deepEqual(snapshot(), before);
-  recover('events_apply', true, true, 4, 0);
+  const digest = (pin.digest.startsWith('0') ? '1' : '0') + pin.digest.slice(1);
+  const rejected = spawnSync('docker', ['exec', ...command(true, { ...pin, digest })],
+    { encoding: 'utf8', timeout: 60_000 });
+  assert.deepEqual(snapshot(), before);
+  assert.equal(rejected.status, 1);
+  const logs = [rejected.stdout, rejected.stderr].flatMap(text => text.split('\n').filter(line => line.startsWith('{')))
+    .map(line => JSON.parse(line));
+  assert(!logs.some(row => 'examined' in row));
+  assert(logs.some(row => row.level === 'ERROR' && row.fields?.error_code === 'terminal_event_manifest_digest_mismatch'));
+  evidence({ phase: 'events_digest_rejected', unchanged: true });
+  recover('events_apply', true, 4, 0, pin);
   const after = snapshot();
   for (const [i, r] of after.entries()) {
     const b = before[i]!;
@@ -154,7 +198,7 @@ function pilot(streams: Stream[], times: Row[]) {
       pending: 0, envelope: false, tail: false, archive: false, events: r.events });
     checkEvents(r, b, false);
   }
-  const second = recover('events_repeat', true, true, 0, 0);
+  const second = recover('events_repeat', true, 0, 0, pin);
   assert.deepEqual(snapshot(), after);
   return { snapshot, after, second, lo, hi };
 }
