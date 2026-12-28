@@ -498,7 +498,10 @@ mod exact_read_tests {
         let tenant = Uuid::now_v7();
         let request = Uuid::now_v7();
         let object = archive
-            .put_tenant_content(tenant, Bytes::from_static(b"request"))
+            .put_tenant_content(
+                tenant,
+                Bytes::from_static(br#"{"messages":[{"role":"user","content":"request"}]}"#),
+            )
             .await
             .unwrap();
         archive
@@ -526,6 +529,58 @@ mod exact_read_tests {
                 assert_eq!(store.heads.load(Ordering::SeqCst), 0);
             }
         }
+
+        // Publish real coverage, then model a reader that missed the fence
+        // and still saw the live reference before the retirement marker.
+        let response = r#"inline-json:{"choices":[{
+            "message":{"role":"assistant","content":"answer"},"finish_reason":"stop"
+        }]}"#;
+        let prepared = archive
+            .prepare_session_body_streamed(
+                tenant,
+                request,
+                crate::conversation::ConversationHints::default(),
+                object.object_locator.clone(),
+                Some(response.into()),
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(prepared.coverage_complete);
+        let proof = SemanticBindingProof {
+            tenant_id: tenant,
+            request_id: request,
+            node_hash: prepared.nodes.last().unwrap().node_hash.clone(),
+            projected_at: 1,
+        };
+        archive
+            .retire_covered_raw_roots(&prepared.publication, &proof)
+            .await
+            .unwrap();
+        active
+            .put(
+                &Path::from(reference.as_str()),
+                Bytes::from(serde_json::to_vec(&object).unwrap()).into(),
+            )
+            .await
+            .unwrap();
+        let coverage = format!(
+            "archive-primary/v1/tenants/{tenant}/semantic/v2/requests/{request}/{}-coverage.json",
+            prepared.publication.revision
+        );
+        active.gets.lock().unwrap().clear();
+        active.miss_once.store(true, Ordering::SeqCst);
+        assert_eq!(read().await.unwrap(), None);
+        assert_eq!(
+            *active.gets.lock().unwrap(),
+            [
+                qualified.as_str(),
+                reference.as_str(),
+                qualified.as_str(),
+                coverage.as_str()
+            ]
+        );
 
         // A fence becomes visible between the two reads. Its mere presence
         // cannot authorize retirement, nor may the reader return the old body.
