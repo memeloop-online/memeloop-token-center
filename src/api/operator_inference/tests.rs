@@ -680,71 +680,99 @@ async fn assert_inference_archive(
     .await
     .expect("operator inference request and response archives");
 
+    // One isolated request, no background worker. After the producer fences
+    // above, drive each dependency once and require the worker's ready claim.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        crate::response_archive_spool::upload_next_for_test(state, owner)
+            .await
+            .expect("upload response and hand off archive reference");
+        state
+            .db
+            .publish_pending_proxy_started_events()
+            .await
+            .unwrap();
+        for id in state
+            .db
+            .claim_terminal_stats_write_tasks(owner, 1)
+            .await
+            .unwrap()
+        {
+            assert_eq!(id, request_id);
+            assert!(
+                state
+                    .db
+                    .write_claimed_terminal_stats_task(owner, id)
+                    .await
+                    .unwrap()
+            );
+        }
+        let tasks = state
+            .db
+            .claim_conversation_archive_tasks_from_turn(owner, 1, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks.len(),
+            1,
+            "terminal statistics must release the body claim"
+        );
+        assert_eq!(tasks[0].request_id, request_id);
+    })
+    .await
+    .expect("operator inference conversation archive handoff");
+
+    // This is the worker itself, not a visibility poll. Let the real write
+    // finish under nextest's fixture deadline; never reclaim a deferred body.
+    assert!(
+        crate::worker::recover_claimed_session_body(state, owner, request_id)
+            .await
+            .expect("archive operator conversation"),
+        "the ready conversation was not projected"
+    );
+    use sqlx::Row;
     let pool = sqlx::AnyPool::connect(&state.config.database_url)
         .await
         .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            // This fixture has no worker. Publish delayed source/terminal
-            // events before statistics and only then claim the body.
-            crate::response_archive_spool::upload_next_for_test(state, owner)
-                .await.expect("upload response and hand off archive reference");
-            state.db.publish_pending_proxy_started_events().await.unwrap();
-            for pending_id in state.db.claim_terminal_stats_write_tasks(owner, 32).await.unwrap() {
-                state.db.write_claimed_terminal_stats_task(owner, pending_id).await.unwrap();
-            }
-            let pending: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM terminal_projection_outbox WHERE request_id=$1 AND projected_at IS NULL",
-            )
-            .bind(request_id.to_string())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            if pending != 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                continue;
-            }
-            for task in state.db.claim_conversation_archive_tasks(owner, 32).await.unwrap() {
-                // Match the production worker: durable terminal receipts carry
-                // metadata seeds, so store their original source first.
-                crate::worker::recover_claimed_session_body(state, owner, task.request_id).await.unwrap();
-            }
-            use sqlx::Row;
-            let observation = sqlx::query("SELECT explicit_session_id, turn_id, parent_turn_id, leaf_node_hash FROM conversation_observations WHERE request_id = $1")
-                .bind(request_id.to_string()).fetch_optional(&pool).await.unwrap();
-            if let Some(row) = observation {
-                assert_eq!(row.get::<String, _>("explicit_session_id"), "playground-fixture");
-                assert_eq!(row.get::<String, _>("turn_id"), "turn-1");
-                assert_eq!(row.get::<String, _>("parent_turn_id"), "turn-0");
-                let mut expected_body =
-                    crate::conversation::session_body_from_documents(request, response);
-                for (turn, part, bytes) in expected_body.take_media_bytes() {
-                    let digest = blake3::hash(&bytes).to_hex().to_string();
-                    let locator: String = sqlx::query_scalar(
-                        "SELECT object_locator FROM conversation_media_parts \
-                         WHERE tenant_id = (SELECT tenant_id FROM request_records WHERE id = $1) \
-                         AND content_blake3 = $2 AND byte_length = $3",
-                    )
-                    .bind(request_id.to_string())
-                    .bind(digest)
-                    .bind(bytes.len() as i64)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-                    assert_eq!(
-                        state.archive.get(&locator).await.unwrap().as_ref(),
-                        bytes.as_slice(),
-                        "the projected media locator retains the original bytes"
-                    );
-                    expected_body.set_media_locator(turn, part, locator);
-                }
-                let (_, expected_prefix) = expected_body.into_prefix();
-                assert_eq!(row.get::<Option<String>, _>("leaf_node_hash").as_deref(), expected_prefix.last().map(|node| node.node_hash.as_str()));
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }).await.expect("operator inference conversation archive");
+    let row = sqlx::query(
+        "SELECT explicit_session_id, turn_id, parent_turn_id, leaf_node_hash \
+         FROM conversation_observations WHERE request_id = $1",
+    )
+    .bind(request_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("committed operator conversation");
+    assert_eq!(
+        row.get::<String, _>("explicit_session_id"),
+        "playground-fixture"
+    );
+    assert_eq!(row.get::<String, _>("turn_id"), "turn-1");
+    assert_eq!(row.get::<String, _>("parent_turn_id"), "turn-0");
+    let mut expected_body = crate::conversation::session_body_from_documents(request, response);
+    for (turn, part, bytes) in expected_body.take_media_bytes() {
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let locator: String = sqlx::query_scalar(
+            "SELECT object_locator FROM conversation_media_parts \
+             WHERE tenant_id = (SELECT tenant_id FROM request_records WHERE id = $1) \
+             AND content_blake3 = $2 AND byte_length = $3",
+        )
+        .bind(request_id.to_string())
+        .bind(digest)
+        .bind(bytes.len() as i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            state.archive.get(&locator).await.unwrap().as_ref(),
+            bytes.as_slice(),
+            "the projected media locator retains the original bytes"
+        );
+        expected_body.set_media_locator(turn, part, locator);
+    }
+    let (_, expected_prefix) = expected_body.into_prefix();
+    assert_eq!(
+        row.get::<Option<String>, _>("leaf_node_hash").as_deref(),
+        expected_prefix.last().map(|node| node.node_hash.as_str())
+    );
     pool.close().await;
 }
 
