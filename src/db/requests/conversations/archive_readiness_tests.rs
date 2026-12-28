@@ -3306,7 +3306,11 @@ async fn semantic_coverage_committed_recovery_contract(database_url: String) {
         .await
         .unwrap();
         assert_eq!(retained.as_deref(), Some("semantic-raw-retire-v1"));
-        db.recover_semantic_raw_retirement().await.unwrap();
+        assert!(db.recover_semantic_raw_retirement().await.unwrap());
+        assert!(
+            !db.recover_semantic_raw_retirement().await.unwrap(),
+            "an empty follow-up page must stop draining"
+        );
         let retired: Option<String> = sqlx::query_scalar(
             "SELECT lease_owner FROM conversation_projection_outbox WHERE request_id=$1",
         )
@@ -5863,7 +5867,8 @@ async fn historical_session_retirement_case(handoff_mode: bool) {
                 ReviewedStagingCleanup::Protected);
             assert_eq!(sqlx::query(set_target).bind(target.to_string()).bind(owner.to_string())
                 .bind(epoch).execute(&db.pool).await.unwrap().rows_affected(), 1);
-            db.recover_semantic_raw_retirement().await.unwrap();
+            assert!(!db.recover_semantic_raw_retirement().await.unwrap(),
+                "retry-clock rotation alone must not keep the reaper hot");
             assert!(db.historical_staging_retirement_held(lease.key).await.unwrap(),
                 "ordinary recovery cannot authorize a Shadow deletion");
             }
