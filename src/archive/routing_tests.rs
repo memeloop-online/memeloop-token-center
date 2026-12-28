@@ -29,9 +29,8 @@ impl super::ArchiveStore {
     }
 }
 
-#[tokio::test]
-async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generations()
--> Result<(), crate::error::AppError> {
+fn reader_and_legacy_bridge()
+-> Result<(super::ArchiveStore, super::ArchiveStore), crate::error::AppError> {
     let mut current = super::ArchiveStore::writer_memory_for_test();
     let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
     let cache = &current.staging_objects.as_ref().unwrap().identity;
@@ -51,6 +50,14 @@ async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generatio
     let mut bridge = current.clone();
     rules["defaults"]["legacy_root_writes"] = true.into();
     bridge.write_rules = Arc::new(parse(&rules)?);
+    Ok((current, bridge))
+}
+
+#[tokio::test]
+async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generations()
+-> Result<(), crate::error::AppError> {
+    let (current, bridge) = reader_and_legacy_bridge()?;
+    let durable = current.bound_objects.as_ref().unwrap().identity.as_str();
     assert!(bridge.staging_writer().is_none());
     let mut writers = bridge.root_sources().filter(|source| source.writer);
     assert!(Arc::ptr_eq(&writers.next().unwrap().store, &bridge.inner));
@@ -111,6 +118,72 @@ async fn legacy_root_bridge_keeps_qualified_bodies_and_reads_both_root_generatio
         Some((label, bytes))
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn bridge_control_health_cannot_satisfy_a_writer_probe() {
+    use crate::config::{Config, RuntimeRole};
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let (_, bridge) = reader_and_legacy_bridge().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("readiness.db").display()
+    );
+    let mut state = crate::AppState::initialize_for_maintenance(Config::for_test(url))
+        .await
+        .unwrap();
+    state.archive = bridge.clone();
+    let control = crate::api::router_for_role(state.clone(), RuntimeRole::Control);
+    for path in ["/ui-assets/service-status", "/readyz"] {
+        let response = control
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let bytes = axum::body::to_bytes(response.into_body(), 8192)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["status"],
+            "ready"
+        );
+    }
+    let before = bridge.readiness_metrics();
+    for operation in ["head", "list"] {
+        assert!(before.contains(&format!(
+            "operation=\"{operation}\",outcome=\"success\"}} 1"
+        )));
+    }
+    for operation in ["multipart_start", "put", "delete"] {
+        assert!(before.contains(&format!(
+            "operation=\"{operation}\",outcome=\"success\"}} 0"
+        )));
+    }
+    // Clones share both cache layers, but a reader's success is not a write proof.
+    let writer = crate::api::router_for_role(state, RuntimeRole::Gateway);
+    let response = writer
+        .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let after = bridge.readiness_metrics();
+    for operation in [
+        "multipart_start",
+        "multipart_part",
+        "multipart_complete",
+        "get",
+        "read",
+        "content",
+        "delete",
+    ] {
+        assert!(after.contains(&format!(
+            "operation=\"{operation}\",outcome=\"success\"}} 1"
+        )));
+    }
 }
 
 #[test]
