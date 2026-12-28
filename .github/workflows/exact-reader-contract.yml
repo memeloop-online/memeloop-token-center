@@ -32,6 +32,7 @@ on:
           - quota-outage
           - conversation-812
           - projection-scheduler-987
+          - postgres-body-claim
           - legacy-archive-bound
           - history-writer-984
           - history-capture-981
@@ -557,7 +558,7 @@ jobs:
           cargo test --locked --lib api::operator_inference::tests::control_responses_streams_image_events_and_archives_usage_and_conversation -- --exact 2>&1 | tee /tmp/contract-812-b.log
           grep -F '1 passed; 0 failed' /tmp/contract-812-b.log
   projection-scheduler-987-contract:
-    if: inputs.contract == 'projection-scheduler-987'
+    if: inputs.contract == 'projection-scheduler-987' || inputs.contract == 'postgres-body-claim'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -590,11 +591,43 @@ jobs:
         with:
           toolchain: 1.95.0
       - name: Verify exact release contracts
+        if: inputs.contract == 'projection-scheduler-987'
         run: |
           set -o pipefail
           git rev-parse HEAD
           cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::postgres_coverage_read_does_not_block_body_worker -- --exact --nocapture 2>&1 | tee /tmp/projection-scheduler.log
           grep -F '1 passed; 0 failed' /tmp/projection-scheduler.log
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        if: inputs.contract == 'postgres-body-claim'
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+      - name: Exercise the real PostgreSQL body claim lanes
+        if: inputs.contract == 'postgres-body-claim'
+        id: body
+        env:
+          EXPECTED: ${{ inputs.source_revision }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          cargo test --locked --all-features --lib db::requests::conversations::archive_readiness_tests::claim_plan_tests::postgres_body_claim_backlog -- --exact --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/body-claim.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/body-claim.log"
+      - name: Check actual claim plans, buffers and row locks
+        if: always() && inputs.contract == 'postgres-body-claim' && steps.body.outcome != 'skipped'
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -eo pipefail
+          docker logs "$PG_CONTAINER" 2>&1 | node tests/load/body-claim-plan.ts "$RUNNER_TEMP/body-claim.json" "$RUNNER_TEMP/body-claim.log"
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        if: always() && inputs.contract == 'postgres-body-claim'
+        with:
+          name: body-claim-${{ inputs.source_revision }}
+          path: ${{ runner.temp }}/body-claim.json
+          if-no-files-found: error
 
   legacy-archive-bound-contract:
     if: inputs.contract == 'legacy-archive-bound'

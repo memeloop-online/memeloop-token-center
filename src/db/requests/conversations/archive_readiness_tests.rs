@@ -4637,6 +4637,9 @@ async fn postgres_exact_legacy_body_rebuild_preserves_incomplete_and_financial_r
 #[path = "rebuild_partition_tests.rs"]
 mod rebuild_partition_tests;
 
+#[path = "claim_plan_tests.rs"]
+mod claim_plan_tests;
+
 #[tokio::test]
 async fn postgres_blocked_local_archive_queues_yield_the_current_lease() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").expect("requires CI PostgreSQL");
