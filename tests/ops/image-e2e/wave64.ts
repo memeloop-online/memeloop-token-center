@@ -282,7 +282,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       body_ms: distribution(rows.map(r => r.body_ms)),
       history_ack_observed_ms: distribution(final.map(r => {
         const first = seen.get(r.id);
-        return first?.revision === r.revision ? first.ms : now() - start;
+        return first && first.revision === r.revision ? first.ms : now() - start;
       })) });
     if (profile) await hotspots(pg, 'converged');
     const audited = now();
