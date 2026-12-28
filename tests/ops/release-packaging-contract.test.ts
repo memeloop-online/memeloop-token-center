@@ -537,36 +537,27 @@ test('signed host switches only for explicit DB outage or unavailable reads, nev
   assert.equal(shouldPreselect([{ name: 'registry', status: 'unhealthy' }]), 'false');
   assert.equal(shouldPreselect([database, { ...database, status: 'healthy' }]), 'false');
   assert.equal(shouldPreselect([database], 'healthy'), 'false');
-  const classifier = script.match(/^unavailable\(\) \{[\s\S]*?^\}/m)?.[0];
+  const classifier = script.match(/unavailable\(\) \{\s+local status=\$1\s+jq -Rse --argjson status "\$status" '([^']+)' crane\.err >\/dev\/null\s+\}/)?.[1];
   assert.ok(classifier);
-  // Pin the decision logic and exercise the action's actual patterns as data.
-  const lines = classifier.split('\n').map(line => line.trim());
-  const patterns = lines.splice(2, 4);
-  assert.deepEqual(lines, [
-    'unavailable() {',
-    "local status=$1 error=$2 last=${2##*$'\\n'}",
-    '[[ ! ${error,,} =~ $reject ]] || return 1',
-    '[[ $status == 124 && -z $error ]] ||',
-    '[[ $status -lt 124 && $last == Error:* && ( $last =~ $missing || $last =~ $gateway || $last =~ $interrupted ) ]]',
-    '}',
-  ]);
-  const [reject, ...retry] = ['reject', 'missing', 'gateway', 'interrupted'].map((name, i) => {
-    const pattern = patterns[i].match(new RegExp(`^local ${name}='([^']+)'$`))?.[1];
-    assert.ok(pattern, name);
-    return new RegExp(pattern.replaceAll('[:space:]', '\\s'), 'u');
-  });
   const decide = (error: string, status = 1) => {
-    if (reject.test(error.toLowerCase())) return 'stop';
-    if (status === 124 && !error) return 'switch';
-    const last = error.slice(error.lastIndexOf('\n') + 1);
-    return status < 124 && last.startsWith('Error:') && retry.some(rule => rule.test(last)) ? 'switch' : 'stop';
+    const decision = run('jq', ['-Rs', '--argjson', 'status', String(status), classifier],
+      { input: error, stdio: 'pipe' }).trim();
+    assert.match(decision, /^(true|false)$/);
+    return decision === 'true' ? 'switch' : 'stop';
   };
   const get = 'Error: fetching config: GET https://mirror.invalid/v2/repo/manifests/sha256:abc';
   assert.equal(decide(`${get}: MANIFEST_UNKNOWN: manifest unknown; map[Revision:sha256:abc]`), 'switch');
   assert.equal(decide(`${get} unexpected status code 503 Service Unavailable`), 'switch');
   assert.equal(decide('Error: exporting: unexpected EOF'), 'switch');
+  assert.equal(decide('retrying\nError: exporting: unexpected EOF\n\n'), 'switch');
   assert.equal(decide('', 124), 'switch');
+  assert.equal(decide('\n', 124), 'switch');
+  assert.equal(decide('Error: exporting: unexpected EOF\n', 124), 'stop');
   for (const error of [
+    `HTTP 407\nError: exporting: unexpected EOF\n`,
+    `Error: checksum failed\nError: exporting: unexpected EOF`,
+    `${get} unexpected status code 500 Internal Server Error`,
+    'Error: exporting: unexpected EOF\nunrecognized failure',
     `${get}: UNAUTHORIZED: dial tcp: connect: connection refused`,
     `${get} unexpected status code 403 Forbidden: unexpected EOF`,
     'Error: digest mismatch: unexpected EOF', 'Error: x509: certificate signed by unknown authority',
