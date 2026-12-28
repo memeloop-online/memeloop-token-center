@@ -63,14 +63,20 @@ runs:
         # Only a failed read can change transport. In particular Harbor can
         # return UNAUTHORIZED with "connection refused" in the same message.
         unavailable() {
-          local status=$1 error=$2 last=${2##*$'\n'}
-          local reject='auth|forbidden|denied|[[:space:]=](401|403|407)([^0-9]|$)|digest|checksum|certificate|signature|mismatch'
-          local missing='(GET|HEAD) https://[^ ]+/(manifests|blobs)/[^ ]+(: (MANIFEST_UNKNOWN|BLOB_UNKNOWN):| unexpected status code 404( |$))'
-          local gateway='(GET|HEAD) https://[^ ]+ unexpected status code (502|503|504)( |$)'
-          local interrupted=': (unexpected EOF|EOF|connection reset by peer|connection refused|i/o timeout|TLS handshake timeout|no such host|context deadline exceeded)$'
-          [[ ! ${error,,} =~ $reject ]] || return 1
-          [[ $status == 124 && -z $error ]] ||
-            [[ $status -lt 124 && $last == Error:* && ( $last =~ $missing || $last =~ $gateway || $last =~ $interrupted ) ]]
+          local status=$1
+          jq -Rse --argjson status "$status" '
+            sub("\n+\\z"; "") |
+            if test("auth|forbidden|denied|[[:space:]=](401|403|407)([^0-9]|$)|digest|checksum|certificate|signature|mismatch"; "i") then false
+            elif $status == 124 then . == ""
+            elif $status > 0 and $status < 124 then
+              (split("\n")[-1] // "") |
+              startswith("Error:") and (
+                test("(GET|HEAD) https://[^ ]+/(manifests|blobs)/[^ ]+(: (MANIFEST_UNKNOWN|BLOB_UNKNOWN):| unexpected status code 404( |$))") or
+                test("(GET|HEAD) https://[^ ]+ unexpected status code (502|503|504)( |$)") or
+                test(": (unexpected EOF|EOF|connection reset by peer|connection refused|i/o timeout|TLS handshake timeout|no such host|context deadline exceeded)$")
+              )
+            else false end
+          ' crane.err >/dev/null
         }
         # Keep the existing three-attempt budget. A new source must pass
         # its own config check before exporting to a fresh, isolated tar.
@@ -92,7 +98,7 @@ runs:
           else
             status=$?
           fi
-          if (( attempt == 3 )) || ! unavailable "$status" "$(<crane.err)"; then
+          if (( attempt == 3 )) || ! unavailable "$status"; then
             echo "Pinned installer read failed (exit $status); stopping" >&2
             exit "$status"
           fi
