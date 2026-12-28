@@ -769,13 +769,35 @@ async fn proven_kimi_concurrency_retries_same_once_then_authorized_sibling_with_
             serde_json::from_slice::<Value>(&body).unwrap()["choices"][0]["message"]["content"],
             "ok"
         );
-        tokio::time::timeout(Duration::from_secs(3),async {
+        // This fixture has one fully consumed response. Let its owner release
+        // SQLite before probing; idle alone does not prove financial completion.
+        let lifecycles = &fixture.state.proxy_lifecycles;
+        let mut phase = "owner release";
+        tokio::time::timeout(Duration::from_secs(15), async {
+            lifecycles.wait_for_idle().await;
+            phase = "financial completion";
             loop {
-                let done:i64=sqlx::query_scalar("SELECT COUNT(*) FROM request_records WHERE key_id=$1 AND completed_at IS NOT NULL")
-                    .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
-                if done==1 { break; } tokio::task::yield_now().await;
+                let (requests, completed): (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COUNT(completed_at) FROM request_records WHERE key_id=$1",
+                )
+                .bind(fixture.key_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert!(requests <= 1, "retry created {requests} requests");
+                if completed == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "Kimi retry: recovers={recovers}, standby={has_standby}, phase={phase}, owners={}",
+                lifecycles.active()
+            )
+        });
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM request_records WHERE key_id=$1),(SELECT COUNT(*) FROM usage_reservations WHERE key_id=$1),(SELECT COUNT(*) FROM ledger_entries WHERE source IN (SELECT reservation_id FROM request_records WHERE key_id=$1) AND kind='usage')")
             .bind(fixture.key_id.to_string()).fetch_one(&pool).await.unwrap();
         assert_eq!(counts, (1, 1, 1));

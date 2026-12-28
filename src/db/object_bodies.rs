@@ -3,6 +3,7 @@ use crate::archive::{ArchiveStore, ConversationBodyReference};
 use bytes::Bytes;
 
 use super::archive_staging::HistoricalStagingHold;
+mod qualified_source;
 
 pub(in crate::db) struct VerifiedLegacyStaging {
     hold: HistoricalStagingHold,
@@ -11,6 +12,7 @@ pub(in crate::db) struct VerifiedLegacyStaging {
 
 enum StagingOrigin {
     Recorded { updated_at: i64 },
+    QualifiedSource(qualified_source::Proof),
     PublishedBareRequest { digest: String },
 }
 
@@ -501,7 +503,15 @@ impl Database {
                         && old != &effective.object_locator
                         && old != &format!("gap://{request_id}/{side}")
                 }) {
-                    let staging = match self.inspect_legacy_staging(request_id, side, &old).await? {
+                    let staging = match self
+                        .inspect_legacy_staging(
+                            request_id,
+                            side,
+                            &old,
+                            published.then_some((tenant_id, &effective)),
+                        )
+                        .await?
+                    {
                         Some(staging) => staging,
                         // Publication may beat the gateway's SQL registration.
                         // Recover an exact hold, not a writer lease or a spool.
@@ -524,7 +534,8 @@ impl Database {
                     // receipt, but its interrupted staging PUT may never have
                     // created an object. Match the receipt to the original
                     // pointer and bytes before falling back to a legacy read.
-                    let recovered = published
+                    let recovered = matches!(staging.origin, StagingOrigin::QualifiedSource(_))
+                        || published
                         && side == "request"
                         && sqlx::query("SELECT 1 FROM request_archive_spools WHERE request_id=$1 AND tenant_id=$2 AND state='bound' AND bound_locator=$3 AND body_blake3=$4 AND body_byte_count=$5")
                             .bind(request_id.to_string())
@@ -688,7 +699,7 @@ impl Database {
         let tenant = exact.tenant_id.to_string();
         let key = exact.key_id.to_string();
         let Some(staging) = self
-            .inspect_legacy_staging(exact.request_id, "request", &exact.old_locator)
+            .inspect_legacy_staging(exact.request_id, "request", &exact.old_locator, None)
             .await?
         else {
             return Ok(false);
@@ -1080,11 +1091,18 @@ impl Database {
         request_id: Uuid,
         side: &str,
         old: &str,
+        replacement: Option<(Uuid, &crate::archive::CasArchiveObject)>,
     ) -> Result<Option<VerifiedLegacyStaging>, AppError> {
         let bare = is_bare_legacy_request(request_id, side, old);
         let receipt = sqlx::query("SELECT attempt_id, backend_identity, updated_at FROM archive_staging_attempts WHERE owner_kind='proxy_request' AND owner_id=$1 AND purpose=$2 AND (($4=0 AND bound_locator=$3 AND state='bound') OR ($4=1 AND attempt_id=$1 AND backend_identity IS NULL AND state='cleanup_pending')) AND historical_retirement IS NULL AND empty_observed_at IS NULL AND lease_owner IS NULL AND lease_token IS NULL AND lease_expires_at IS NULL")
             .bind(request_id.to_string()).bind(side).bind(old).bind(i64::from(bare))
             .fetch_optional(&self.pool).await?;
+        if receipt.is_none()
+            && side == "request"
+            && let Some((tenant, object)) = replacement
+        {
+            return qualified_source::inspect(self, request_id, tenant, old, object).await;
+        }
         receipt
             .map(|row| {
                 Ok(VerifiedLegacyStaging {
@@ -1122,7 +1140,7 @@ impl Database {
                 continue;
             }
             let Some(staging) = self
-                .inspect_legacy_staging(exact.request_id, side, old)
+                .inspect_legacy_staging(exact.request_id, side, old, Some((exact.tenant_id, new)))
                 .await?
             else {
                 return Err(AppError::storage("exact_session_body_staging_unprotected"));
@@ -1146,6 +1164,9 @@ impl Database {
         let marker = proof.marker()?;
         let updated_at = match &proof.origin {
             StagingOrigin::Recorded { updated_at } => *updated_at,
+            StagingOrigin::QualifiedSource(source) => {
+                return source.hold(transaction, request_id, hold, &marker).await;
+            }
             StagingOrigin::PublishedBareRequest { digest } => {
                 // Never take over a concurrent writer, retired attempt or
                 // active spool. The surrounding transaction also compares

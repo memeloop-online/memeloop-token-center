@@ -76,9 +76,10 @@ env:
     echo "path=$path" >> "$GITHUB_OUTPUT"
 
 concurrency:
-  # Supersede older runs for the same PR or master push; other events remain independent.
+  # Keep the running master push and only the newest pending push (default queue).
+  # Only a newer run of the same PR may interrupt work in progress.
   group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master' || format('run-{0}', github.run_id)) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
@@ -371,6 +372,8 @@ jobs:
         run: node --test tests/load/test-durable-archive-memory.ts
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Verify exact terminal receipt recovery and settlement fences
+        run: cargo test --locked --all-features --lib -- proxy_lifecycle::pending_terminal::recovery_tests archive::terminal_receipts::tests
       - name: Verify object-store SigV4 and presigning against upstream golden vectors
         run: |
           # Path dependencies do not resolve their own dev dependencies in the
@@ -1802,6 +1805,16 @@ jobs:
         id: npm-downloads
         timeout-minutes: 2
         continue-on-error: true
+      - name: Restore pinned strict Helm schemas
+        id: helm-schemas
+        if: needs.changes.outputs.schemas != 'false'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/helm-kubeconform-schemas
+          key: helm-strict-v0.6.7-${{ hashFiles('tests/ops/helm-packaging-contract.test.ts') }}-${{ hashFiles('charts/memeloop-token-center/templates/**') }}
+          restore-keys: helm-strict-v0.6.7-${{ hashFiles('tests/ops/helm-packaging-contract.test.ts') }}-
       - name: Preview bilingual release notes when the version summary changes
         if: github.event_name == 'pull_request'
         id: preview
@@ -1832,7 +1845,6 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm --prefix web ci --ignore-scripts
-      - run: npm run typecheck
       - name: Save npm downloads once after both locked installs
         if: >-
           github.repository == 'memeloop-online/memeloop-token-center' &&
@@ -1844,6 +1856,7 @@ jobs:
         with:
           path: ~/.npm/_cacache
           key: ${{ steps.npm-downloads.outputs.key }}
+      - run: npm run typecheck
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
       - name: Install pinned Kubernetes schema validator
         if: env.KUBECONFORM_BIN != ''
@@ -1945,3 +1958,15 @@ jobs:
         env:
           MTC_SKIP_DOCKER_BUILD: "1"
         run: node --test tests/ops/plugin-installer-image-contract.test.ts
+      - name: Save validated Helm schemas after successful packaging
+        if: >-
+          success() && github.repository == 'memeloop-online/memeloop-token-center' &&
+          github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+          steps.helm-schemas.outcome == 'success' && steps.helm-schemas.outputs.cache-primary-key != '' &&
+          steps.helm-schemas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        timeout-minutes: 2
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/helm-kubeconform-schemas
+          key: ${{ steps.helm-schemas.outputs.cache-primary-key }}

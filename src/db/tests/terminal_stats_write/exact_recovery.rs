@@ -1,6 +1,9 @@
 use super::*;
 use crate::db::{TerminalRecoveryIdentity, test_support::PostgresTestDatabase};
 
+mod finished;
+mod reviewed_body;
+
 async fn deferred_success(db: &Database) -> (AuthenticatedKey, UsageReservation, Uuid) {
     let (key, reservation, request_id) = admitted(db, true).await;
     let owner = ProxyRequestOwner {
@@ -694,7 +697,15 @@ async fn exact_contract(db: &Database) {
     assert_eq!(receipt.state, "event_pending");
     assert!(receipt.account_acknowledged && receipt.statistics_acknowledged && receipt.fact_exists);
     batch.events_only = true;
-    let busy = db.recover_terminal_stats_batch(batch).await.unwrap();
+    // Only PostgreSQL has a held event cursor here. On SQLite an applying
+    // events-only pass would now drain finished and project immediately.
+    let busy = db
+        .recover_terminal_stats_batch(TerminalRecoveryBatch {
+            apply: gate.is_some(),
+            ..batch
+        })
+        .await
+        .unwrap();
     assert_eq!((busy.applied, busy.events_pending), (0, 1));
     assert!(
         db.claim_terminal_stats_write_tasks(Uuid::now_v7(), 1)
