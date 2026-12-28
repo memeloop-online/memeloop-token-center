@@ -131,6 +131,15 @@ export function progressSql(ids: string[]) {
     'account',t.account_projected_at IS NOT NULL,
     'terminal',t.projected_at IS NOT NULL AND t.statistics_outcome='applied',
     'body',c.projected_at IS NOT NULL AND c.statistics_outcome='session_body',
+    'sample_ms',clock.ms,'terminal_at',t.projected_at,'body_at',c.projected_at,
+    'body_attempts',c.attempts,
+    'body_open',t.projected_at IS NOT NULL AND c.projected_at IS NULL
+      AND (c.terminal_lease_expires_at IS NULL OR c.terminal_lease_expires_at <= clock.ms)
+      AND (c.lease_expires_at IS NULL OR c.lease_expires_at <= clock.ms OR c.lease_owner='session-body-rebuild'
+        OR (c.lease_owner='terminal-v118' AND c.lease_expires_at=9223372036854775807
+          AND (c.semantic_snapshot_json IS NOT NULL OR c.semantic_payload_snapshot_json IS NOT NULL))),
+    'body_owner',CASE WHEN c.projected_at IS NULL THEN COALESCE(c.terminal_lease_owner,c.lease_owner) END,
+    'body_left',COALESCE(c.terminal_lease_expires_at,NULLIF(c.lease_expires_at,9223372036854775807)) - clock.ms,
     'finished',o.finished_event_pending=0 AND e.finished=1,
     'events',e.total,'acked',e.acked,'projected',e.projected,
     'native',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',
@@ -174,9 +183,104 @@ function complete(r: Row) {
   return r.account && r.terminal && r.finished && r.body && r.native && r.projected === 2 && r.acked === r.events;
 }
 
+// Offsets use the persisted terminal marker, not the JS poll clock.
+// maxUnownedDelay is remaining time to a deadline, not time spent asleep.
+// A fresh owner can pass body_open; SKIP LOCKED and page selection are invisible.
+type BodyTrace = {
+  ready?: number; lastZero?: number; firstSeen?: number; retrySeen?: number;
+  firstBatch?: number; lastBatch?: number; maxUnownedDelay?: number;
+};
+
+function bodyMeter() {
+  const traces = new Map<string, BodyTrace>();
+  const batches = new Map<string, Set<string>>();
+  const sampledAttempt = new Map<string, number>();
+  let peakLong = 0, peakBatches = 0;
+  function sample(rows: Row[]) {
+    const owners = new Set<string>();
+    let long = 0;
+    for (const r of rows) {
+      if (r.terminal_at == null) continue;
+      const trace: BodyTrace = traces.get(r.id) ?? {};
+      traces.set(r.id, trace);
+      const offset = r.sample_ms - r.terminal_at;
+      if (!r.body_attempts) {
+        trace.lastZero = offset;
+        if (r.body_open) trace.ready ??= offset;
+      } else {
+        trace.firstSeen ??= offset;
+        if (r.body_attempts > 1) trace.retrySeen ??= offset;
+      }
+      // A retry may be claimed AND completed between polls. Never attribute
+      // the previous owner's timestamp to that unseen final attempt.
+      if (sampledAttempt.get(r.id) !== r.body_attempts) delete trace.lastBatch;
+      if (r.body_at != null) continue;
+      if (!r.body_claimed && r.body_left > 0 && r.body_attempts)
+        trace.maxUnownedDelay = Math.max(trace.maxUnownedDelay ?? 0, r.body_left);
+      // The worker generates one UUIDv7 immediately BEFORE each batch claim.
+      // Its timestamp is not commit/start-of-execution. Fast leases can be
+      // missed entirely; observed batch sizes are lower bounds. Never log IDs.
+      const owner = r.body_owner;
+      if (!uuid.test(owner) || owner[14] !== '7') continue;
+      const members = batches.get(owner) ?? new Set<string>();
+      members.add(r.id);
+      batches.set(owner, members);
+      sampledAttempt.set(r.id, r.body_attempts);
+      trace.lastBatch = parseInt(owner.slice(0, 13).replace('-', ''), 16) - r.terminal_at;
+      if (r.body_attempts === 1) trace.firstBatch ??= trace.lastBatch;
+      // Normal leases are 300s; retained-owner retry deadlines can be <=60s.
+      // Count long outstanding leases, not executing threads.
+      if (r.body_left > 60_000) {
+        long++;
+        owners.add(owner);
+      }
+    }
+    peakLong = Math.max(peakLong, long);
+    peakBatches = Math.max(peakBatches, owners.size);
+  }
+
+  function stats(values: number[]) {
+    values.sort((a, b) => a - b);
+    const n = values.length;
+    return n ? { n, p50: values[Math.ceil(n * .5) - 1], p95: values[Math.ceil(n * .95) - 1], max: values.at(-1) }
+      : { n: 0 };
+  }
+  function report(rows: Row[], old: Map<string, Row>) {
+    evidence({ phase: 'worker_body_batches', sampled_members: stats([...batches.values()].map(ids => ids.size)),
+      peak_long_leases: peakLong, peak_simultaneous_long_batches: peakBatches });
+    for (const group of ['old', 'live']) {
+      const paired = rows.filter(r => old.has(r.id) === (group === 'old') && r.terminal && r.body)
+        .map(r => ({ ms: r.body_at - r.terminal_at, attempts: r.body_attempts, ...traces.get(r.id) }))
+        .sort((a, b) => a.ms - b.ms);
+      const ready = paired.filter(p => p.ready != null && p.firstSeen != null);
+      const issued = paired.filter(p => p.firstBatch != null);
+      const final = paired.filter(p => p.lastBatch != null);
+      evidence({ phase: 'worker_body_segments', group, projected: paired.length,
+        attempts: stats(paired.map(p => p.attempts)),
+        extra_claims: paired.reduce((sum, p) => sum + Math.max(0, p.attempts - 1), 0),
+        once_ms: stats(paired.filter(p => p.attempts === 1).map(p => p.ms)),
+        retried_ms: stats(paired.filter(p => p.attempts > 1).map(p => p.ms)),
+        max_unowned_remaining_ms: stats(paired.flatMap(p => p.maxUnownedDelay ?? [])),
+        // Bracket the transition to a visible claim from first sampled
+        // readiness. Rows already claimed at first sight are not zero waits.
+        ready_to_last_zero_ms: stats(ready.map(p => p.lastZero! - p.ready!)),
+        ready_to_first_seen_ms: stats(ready.map(p => p.firstSeen! - p.ready!)),
+        terminal_to_first_batch_ms: stats(issued.map(p => p.firstBatch!)),
+        first_batch_to_body_ms: stats(issued.map(p => p.ms - p.firstBatch!)),
+        first_to_last_batch_retry_ms: stats(final.filter(p => p.attempts > 1 && p.firstBatch != null)
+          .map(p => p.lastBatch! - p.firstBatch!)),
+        last_batch_to_body_ms: stats(final.map(p => p.ms - p.lastBatch!)),
+        // Nearest-rank P95 through max. Absent markers were not sampled.
+        tail_offsets_ms: paired.slice(Math.ceil(paired.length * .95) - 1) });
+    }
+  }
+  return { sample, report };
+}
+
 export function monitor(old: Map<string, Row>, at: number) {
   const finished = new Map<string, number>();
   const last = new Map<string, string>();
+  const bodies = bodyMeter();
   type Observation = {
     attempts: number; since: number; headFactOnce: boolean;
     ackHead?: { ticks: number; since: number };
@@ -188,6 +292,8 @@ export function monitor(old: Map<string, Row>, at: number) {
     tick(rows: Row[], checkpoint = 'drain') {
       const observed = now();
       assert.equal(new Set(rows.map(r => r.id)).size, rows.length);
+      bodies.sample(rows);
+      if (checkpoint === 'end_of_drain') bodies.report(rows, old);
       // The default ordered worker probes 2 * 32 recent rows before filtering
       // leases and events. Rank only the complete fixture, not a partial wave.
       // This is the observed head, not the worker's in-memory retry cursor.
@@ -254,6 +360,10 @@ export function monitor(old: Map<string, Row>, at: number) {
           same_open_attempts: unchanged, max_same_open_observed_ms: longest,
           same_head_fact_once: head ? sameHeadFactOnce : null,
           handoff: batch.filter(r => r.handoff).length, body_claimed: batch.filter(r => r.body_claimed).length,
+          body_open_first: batch.filter(r => r.body_open && r.body_attempts === 0).length,
+          body_open_retry: batch.filter(r => r.body_open && r.body_attempts > 0).length,
+          body_unowned_delay: batch.filter(r => r.terminal && !r.body && !r.body_claimed && r.body_left > 0).length,
+          body_long_leases: batch.filter(r => r.body_claimed && r.body_left > 60_000).length,
         };
         const state = { observed: batch.length, projected, ...counts, queue, event_heads: batch.reduce((n,r) => n+r.events, 0),
           event_acks: batch.reduce((n,r) => n+r.acked, 0), complete: batch.filter(complete).length };
