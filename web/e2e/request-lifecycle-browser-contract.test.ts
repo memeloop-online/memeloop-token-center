@@ -332,6 +332,8 @@ test('request detail follows terminal events and fences late responses after sel
     await page.keyboard.press('Escape');
     await metadata.waitFor({ state: 'detached' });
     assert.equal(await page.locator('.drawer').count(), 1, 'Escape closes the supplemental metadata, not the request drawer');
+    // Fluent restores focus asynchronously after the popover unmounts.
+    await modelDetails.and(page.locator(':focus')).waitFor();
     const drawerClose = page.locator('.drawer .close');
     const technical = page.getByRole('button', { name: 'Technical details', exact: true });
     await drawerClose.focus();
