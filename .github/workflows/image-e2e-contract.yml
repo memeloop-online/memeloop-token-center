@@ -2,10 +2,6 @@ name: image-e2e-contract
 on:
   workflow_dispatch:
     inputs:
-      image:
-        description: Exact candidate image digest
-        required: false
-        default: ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a
       burst:
         description: Exercise simultaneous independent streams and verify their background work
         type: boolean
@@ -19,10 +15,6 @@ on:
         description: Report planning and execution costs for the 64-stream run
         type: boolean
         default: false
-  pull_request:
-    paths:
-      - .github/workflows/image-e2e-contract.yml
-      - tests/ops/image-e2e/**
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -31,7 +23,7 @@ permissions:
 jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
@@ -42,6 +34,50 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
+      - uses: ./.github/actions/setup-hosted-buildx
+      - name: Pin the combined candidate
+        id: revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "time=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke one input for both pressure and upgrade
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile
+          target: release-input-export
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/export
+          build-args: |
+            MTC_BUILD_GIT_SHA_INPUT=${{ github.sha }}
+            MTC_BUILD_TIMESTAMP_INPUT=${{ steps.revision.outputs.time }}
+            MTC_BUILD_TARGET_INPUT=linux/amd64
+          cache-from: type=gha,scope=service-release-input
+      - name: Seal the isolated input
+        run: |
+          src="$RUNNER_TEMP/export"
+          dst="$RUNNER_TEMP/release-service-input"
+          node scripts/ci/create-memory-binary-manifest.ts "$src/memeloop-token-center" "$GITHUB_SHA" "$dst"
+          cp -R "$src"/{libgcc_s.so.1,libstdc++.so.6,install-plugin-oci,cosign,LICENSE,THIRD_PARTY_NOTICES.md,web,third-party-licenses} "$dst/"
+          node scripts/ci/create-release-service-input-manifest.ts "$dst" "$GITHUB_SHA"
+          node scripts/ci/verify-release-service-input.ts "$dst" "$GITHUB_SHA"
+      - name: Retain only this revision for the upgrade rehearsal
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: combined-test-input-${{ github.sha }}
+          path: ${{ runner.temp }}/release-service-input
+          if-no-files-found: error
+          retention-days: 1
+      - name: Load without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mtc-image-under-test:verified
+          build-contexts: |
+            release-input=${{ runner.temp }}/release-service-input
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
@@ -93,9 +129,9 @@ jobs:
       - name: Start exact candidate
         env:
           HISTORY: ${{ inputs.burst }}
-          IMAGE: ${{ inputs.image || 'ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a' }}
         run: |
-          [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
+          IMAGE=$(docker image inspect --format '{{.Id}}' mtc-image-under-test:verified)
+          [[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
           history_args=()
           if [[ "$HISTORY" == true ]]; then
             history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
