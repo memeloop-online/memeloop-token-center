@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { Agent, request } from 'node:http';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
-import { evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
+import { diagnosePublished, evidence, prepareImageFixture, sha256, verifyImageReadback, verifyStream } from './image-contract.ts';
 
 type Fixture = Awaited<ReturnType<typeof prepareImageFixture>>;
 type Row = Record<string, any>;
@@ -228,7 +228,7 @@ export async function run64(waveSql: (ids: string[]) => string,
     const sql = waveSql(ids);
     const complete = ok.map(({ id, body, end }, i) => {
       verifyStream(body);
-      evidence({ phase: 'wave_stream', request_id: id, stream_ms: end - start, bytes: body.length, sha256: sha256(body) });
+      evidence({ phase: 'wave_stream', lane: i, stream_ms: end - start, bytes: body.length });
       return { requestId: id, keyId: fixtures[i]!.issued.key_id as string };
     });
     evidence({ phase: 'wave_throughput', synthetic_rps: width * 1000 / elapsed,
@@ -262,9 +262,16 @@ export async function run64(waveSql: (ids: string[]) => string,
       cumulative_containers: snapshot() });
     const rows = await pg.query(sql);
     sqlRead = true;
-    assertWave(ids, complete, rows);
-    const final = await pg.query(probe);
-    assert.equal(final.length, width);
+    let final: Row[];
+    try {
+      assertWave(ids, complete, rows);
+      final = await pg.query(probe);
+      assert.equal(final.length, width);
+    } catch (error) {
+      if (rows.length === width && rows.every(r => r.finished === true && r.body === true))
+        await diagnose('projection_check_failed');
+      throw error;
+    }
     evidence({ phase: 'wave_stages', full_sql: width,
       delivery_ms: distribution(ok.map(r => r.end - start)),
       operational_ms: distribution(rows.map(r => r.operational_ms)),
@@ -278,12 +285,56 @@ export async function run64(waveSql: (ids: string[]) => string,
       })) });
     if (profile) await hotspots(pg, 'converged');
     const audited = now();
-    // Fixed, evenly spaced sample chosen by launch index, never by speed.
-    for (let i = 0; i < width; i += 16)
-      await Promise.all([i, i + 8].map(j => verifyImageReadback(fixtures[j]!, { verifyPublished: true }, ok[j]!.id, ok[j]!.body)));
-    assertWave(ids, complete, await pg.query(sql), 'burst_recheck');
-    evidence({ phase: 'wave_audit', content_samples: 8, content_and_recheck_ms: now() - audited });
+    // Fixed sample, two lanes at a time. Never let one failure hide the rest.
+    async function sample<T>(read: (lane: number) => Promise<T>) {
+      const results: PromiseSettledResult<T>[] = [];
+      for (let i = 0; i < width; i += 16)
+        results.push(...await Promise.allSettled([i, i + 8].map(read)));
+      return results;
+    }
+    async function diagnose(checkpoint: string) {
+      const samples = await sample(j => diagnosePublished(fixtures[j]!, ok[j]!.id, ok[j]!.body));
+      for (const [index, result] of samples.entries())
+        evidence({ phase: 'wave_detail', checkpoint, lane: index * 8,
+          ...(result.status === 'fulfilled' ? result.value : { failed: true }) });
+      evidence({ phase: 'wave_semantic', checkpoint, sampled: samples.length,
+        exact: samples.filter(r => r.status === 'fulfilled' && r.value.exact).length });
+    }
+    await diagnose('projected');
+
+    // One shared cleanup budget, not eight independent 90-poll HTTP loops.
+    // Clearing leases alone cannot replace dual receipts and exact content.
+    const cleanup = `SELECT json_build_object(
+        'total',count(*),'leased',count(*) FILTER (WHERE c.lease_owner IS NOT NULL OR c.terminal_lease_owner IS NOT NULL),
+        'coverage',count(*) FILTER (WHERE c.lease_owner='semantic-coverage-v2'),
+        'retiring',count(*) FILTER (WHERE c.lease_owner='semantic-raw-retire-v1'),
+        'protected',count(*) FILTER (WHERE EXISTS (
+          SELECT 1 FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
+          AND a.owner_id=c.request_id AND a.historical_retirement IS NOT NULL
+          AND a.historical_retirement NOT LIKE 'verified:%')))
+      FROM conversation_projection_outbox c WHERE c.request_id IN ('${ids.join("','")}')
+      AND c.projected_at IS NOT NULL AND c.statistics_outcome='session_body';`;
+    let cleared = false;
+    for (let attempt = 0; attempt < 90 && now() - audited < 180_000; attempt++) {
+      const [state] = await pg.query(cleanup);
+      assert(state);
+      cleared = state.total === width && state.leased === 0 && state.protected === 0;
+      if (cleared || attempt % 10 === 0 || attempt === 89)
+        evidence({ phase: 'wave_cleanup', attempt, elapsed_ms: now() - audited, ...state });
+      if (cleared) break;
+      await delay(Math.min(2000, Math.max(0, 180_000 - (now() - audited))));
+    }
+    if (!cleared) await diagnose('cleanup_timeout');
+    const strict = cleared ? await sample(j => verifyImageReadback(fixtures[j]!,
+      { verifyPublished: true, waveSnapshot: true }, ok[j]!.id, ok[j]!.body)) : [];
+    if (strict.some(r => r.status === 'rejected')) await diagnose('strict_failed');
+    const recheck = await pg.query(sql);
+    evidence({ phase: 'wave_audit', cleared, content_samples: strict.length,
+      strict_passed: strict.filter(r => r.status === 'fulfilled').length, content_and_recheck_ms: now() - audited });
     if (profile) await hotspots(pg, 'rechecked');
+    assertWave(ids, complete, recheck, 'burst_recheck');
+    assert(cleared && recheck.every(r => r.protected === 0 && r.leases_clear === true), 'cleanup incomplete');
+    assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
   } catch (error) {
     // Even a non-200 or truncated stream can already own a durable receipt.
     // Read each known ID exactly once, keeping its original lane/key mapping.
@@ -296,7 +347,7 @@ export async function run64(waveSql: (ids: string[]) => string,
         try {
           const rows = await diagnostic.query(waveSql(ids));
           const present = new Set(rows.map(row => row.request_id));
-          evidence({ phase: 'wave_missing_rows', ids: ids.filter(id => !present.has(id)) });
+          evidence({ phase: 'wave_missing_rows', count: ids.filter(id => !present.has(id)).length });
           assertWave(ids, [...received].map(([i, requestId]) => ({
             requestId, keyId: fixtures[i]!.issued.key_id as string,
           })), rows, 'burst_failure_readback');
