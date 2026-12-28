@@ -4809,12 +4809,31 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
         .execute(&mut *identity)
         .await
         .unwrap();
-    let at: i64 =
-        sqlx::query_scalar("SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1")
-            .bind(&request)
-            .fetch_one(&mut *identity)
+    let (at, projected): (i64, i64) = sqlx::query_as(
+        "SELECT created_at,projected_at FROM terminal_projection_outbox WHERE request_id=$1",
+    )
+    .bind(&request)
+    .fetch_one(&mut *identity)
+    .await
+    .unwrap();
+    // Another transaction can revoke eligibility after the pre-read. Even
+    // the correct timestamp cannot substitute for the locked state check.
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=NULL WHERE request_id=$1")
+        .bind(&request)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(
+        !independent_body::try_lock_membership(&mut identity, fixture.request_id, None, at)
             .await
-            .unwrap();
+            .unwrap()
+    );
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=$2 WHERE request_id=$1")
+        .bind(&request)
+        .bind(projected)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     // Flip the low bit to stay within the same UTC day even at midnight.
     for (time, expected) in [(at ^ 1, false), (at, true)] {
         assert_eq!(

@@ -25,10 +25,7 @@ pub(super) async fn try_lock(
 // Plan-time pruning even with a generic plan. Only the UTC day is literal;
 // every execution still fences the exact millisecond on both r and t.
 fn membership_sql(created_at: i64) -> String {
-    const DAY_MS: i64 = 86_400_000;
-    let offset = created_at.rem_euclid(DAY_MS);
-    let first = created_at.saturating_sub(offset);
-    let last = created_at.saturating_add(DAY_MS - 1 - offset);
+    let partition = Database::native_day_guard(created_at);
     format!(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
                   p.upstream_response_id,o.id AS observation_id,
@@ -44,7 +41,7 @@ fn membership_sql(created_at: i64) -> String {
            JOIN terminal_projection_outbox t ON t.request_id=p.request_id
                 AND t.tenant_id=p.tenant_id AND t.key_id=p.key_id AND t.projected_at IS NOT NULL
            JOIN request_records r ON r.id=p.request_id AND r.created_at=t.created_at
-                AND r.created_at=$3 AND r.created_at BETWEEN {first} AND {last}
+                AND r.created_at=$3{partition}
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
            WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
              AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
