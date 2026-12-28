@@ -2,23 +2,16 @@ name: image-e2e-contract
 on:
   workflow_dispatch:
     inputs:
-      image:
-        description: Exact candidate image digest
-        required: false
-        default: ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a
       burst:
         description: Exercise simultaneous independent streams and verify their background work
         type: boolean
-        default: false
-  pull_request:
-    paths:
-      - .github/workflows/image-e2e-contract.yml
-      - tests/ops/image-e2e/**
+        default: true
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
+  actions: read
 jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
@@ -30,6 +23,26 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
+      - name: Download the fixed PR 1813 merge binary
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: memory-binary-2d1a8a1bba67c11d1e6e58dd5334fc38b9b56dff
+          run-id: 52369592641
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-service-input
+      - name: Verify service input against the exact CI merge commit
+        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 2d1a8a1bba67c11d1e6e58dd5334fc38b9b56dff
+      - uses: ./.github/actions/setup-hosted-buildx
+      - name: Assemble a local test image without publishing
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: mtc-image-under-test:verified
+          build-contexts: |
+            release-input=${{ runner.temp }}/release-service-input
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
@@ -77,9 +90,10 @@ jobs:
       - name: Start exact candidate
         env:
           HISTORY: ${{ inputs.burst }}
-          IMAGE: ${{ inputs.image || 'ghcr.io/memeloop-online/memeloop-token-center@sha256:f49638a10a866087073b06b7a79d2f25da12e19bed1f83032a3f059209560d2a' }}
         run: |
-          [[ "$IMAGE" =~ ^ghcr\.io/memeloop-online/memeloop-token-center@sha256:[0-9a-f]{64}$ ]]
+          IMAGE=$(docker image inspect --format '{{.Id}}' mtc-image-under-test:verified)
+          [[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "Local comparison image: $IMAGE"
           history_args=()
           if [[ "$HISTORY" == true ]]; then
             history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
