@@ -1654,7 +1654,7 @@ async fn pending_archive_wake_contract(database_url: String) {
             fixture
                 .state
                 .db
-                .defer_pending_session_body_archive(owner, fixture.request_id)
+                .defer_pending_session_body_archive(owner, fixture.request_id, None)
                 .await
                 .unwrap();
         } else {
@@ -1723,7 +1723,7 @@ async fn pending_archive_wake_contract(database_url: String) {
         fixture
             .state
             .db
-            .defer_pending_session_body_archive(owner, fixture.request_id)
+            .defer_pending_session_body_archive(owner, fixture.request_id, None)
             .await
             .unwrap();
         let row = sqlx::query("SELECT terminal_lease_owner, terminal_lease_expires_at FROM conversation_projection_outbox WHERE request_id = $1")
@@ -2201,15 +2201,47 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
         let db = &fixture.state.db;
         let request = fixture.request_id;
         let tenant = fixture.key.tenant_id;
-        let object = fixture
-            .state
-            .archive
-            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+        let [(_, question), (_, answer)] = archive_bodies();
+        let archive = &fixture.state.archive;
+        let initial = db.session_body_locators(request).await.unwrap().unwrap();
+        let input = archive.put_tenant_content(tenant, question).await.unwrap();
+        archive
+            .publish_raw_capture(tenant, request, "request", &input)
             .await
             .unwrap();
-        fixture
-            .state
-            .archive
+        assert!(
+            db.bind_raw_capture(tenant, request, "request", &input)
+                .await
+                .unwrap()
+        );
+        // A matching request alone must not cancel the pending response's delay.
+        let started = unix_millis();
+        db.defer_pending_session_body_archive(
+            owner,
+            request,
+            Some((&initial, "request", &input.object_locator)),
+        )
+        .await
+        .unwrap();
+        let deadline = || {
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+                 WHERE request_id=$1 AND terminal_lease_owner IS NULL",
+            )
+            .bind(request.to_string())
+            .fetch_one(&db.pool)
+        };
+        assert!(
+            deadline()
+                .await
+                .unwrap()
+                .is_some_and(|at| at >= started + 5000)
+        );
+        let owner = fixture.claim().await;
+        let observed = db.session_body_locators(request).await.unwrap().unwrap();
+        assert!(observed.pending);
+        let object = archive.put_tenant_content(tenant, answer).await.unwrap();
+        archive
             .publish_raw_capture(tenant, request, "response", &object)
             .await
             .unwrap();
@@ -2227,7 +2259,13 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
             .unwrap();
         assert!(!busy);
         writer.rollback().await.unwrap();
-        assert!(bind(owner).await.unwrap());
+        // The gateway wins the bind after SKIP LOCKED, before the worker
+        // releases its claim. Its wake cannot touch the active owner.
+        assert!(
+            db.bind_raw_capture(tenant, request, "response", &object)
+                .await
+                .unwrap()
+        );
         let versions = || {
             sqlx::query_as::<_, (String, String)>(
                 "SELECT r.xmin::text, o.xmin::text FROM request_records r
@@ -2238,10 +2276,38 @@ async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rew
             .bind(&object.object_locator)
             .fetch_one(&db.pool)
         };
+        let conflict = Some((&observed, "response", object.object_locator.as_str()));
+        db.defer_pending_session_body_archive(owner, request, conflict)
+            .await
+            .unwrap();
+        // No deadline override: the usual second retry would wait ten seconds.
+        assert_eq!(deadline().await.unwrap(), None);
+        let replacement = fixture.claim_ready().await;
         let before = versions().await.unwrap();
+        db.defer_pending_session_body_archive(owner, request, conflict)
+            .await
+            .unwrap();
         assert!(!bind(Uuid::now_v7()).await.unwrap());
-        assert!(bind(owner).await.unwrap());
+        assert!(bind(replacement).await.unwrap());
         assert_eq!(versions().await.unwrap(), before);
+
+        // Contention with the exact same pointer is not a fresh bind.
+        let unchanged = db.session_body_locators(request).await.unwrap().unwrap();
+        let started = unix_millis();
+        db.defer_pending_session_body_archive(
+            replacement,
+            request,
+            Some((&unchanged, "response", &object.object_locator)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            deadline()
+                .await
+                .unwrap()
+                .is_some_and(|at| at >= started + 20_000)
+        );
+        fixture.assert_completed(true).await;
     })
     .await;
 }

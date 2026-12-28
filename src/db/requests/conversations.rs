@@ -265,12 +265,25 @@ pub struct ConversationArchiveTask {
 }
 
 pub(crate) struct SessionBodyLocators {
+    tenant_id: String,
+    key_id: String,
+    reservation_id: String,
     pub(crate) request: String,
     pub(crate) response: Option<String>,
     pub(crate) pending: bool,
     pub(crate) source_identity: Option<ArchiveSpoolIdentity>,
     pub(crate) source_failed: bool,
     pub(crate) source_recorded: bool,
+}
+
+impl SessionBodyLocators {
+    fn matches_capture(&self, side: &str, expected: &str) -> bool {
+        match side {
+            "request" => self.request == expected,
+            "response" => self.response.as_deref() == Some(expected),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct ConversationArchiveEnqueueInput<'a> {
@@ -1419,7 +1432,7 @@ impl Database {
         request_id: Uuid,
     ) -> Result<Option<SessionBodyLocators>, AppError> {
         let row = sqlx::query(
-            "SELECT r.request_object, r.response_object, r.tenant_id, r.reservation_id, q.state AS source_state,
+            "SELECT r.request_object, r.response_object, r.tenant_id, r.key_id, r.reservation_id, q.state AS source_state,
              CAST(CASE WHEN s.state IN ('capturing', 'pending', 'uploading')
                 OR (s.request_id IS NULL AND r.response_object = 'gap://' || r.id || '/response')
                 THEN 1 ELSE 0 END AS BIGINT) AS response_pending,
@@ -1453,6 +1466,9 @@ impl Database {
         })
         .transpose()?;
         Ok(Some(SessionBodyLocators {
+            tenant_id: row.try_get("tenant_id")?,
+            key_id: row.try_get("key_id")?,
+            reservation_id: row.try_get("reservation_id")?,
             request,
             response: row.try_get("response_object")?,
             pending: row.try_get::<i64, _>("response_pending")? != 0
@@ -1467,24 +1483,52 @@ impl Database {
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
+        binding: Option<(&SessionBodyLocators, &str, &str)>,
     ) -> Result<(), AppError> {
+        // An unchanged pointer is not a new readiness signal (e.g. a busy
+        // settlement row). Do not turn persistent contention into a hot loop.
+        if let Some((before, side, expected)) = binding
+            && before.matches_capture(side, expected)
+        {
+            return self
+                .defer_session_body_archive(lease_owner, request_id)
+                .await;
+        }
         let mut transaction = self.begin_write_transaction().await?;
         let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE $1 + {SESSION_BODY_RETRY_DELAY_SQL} END, terminal_lease_owner = NULL, terminal_lease_expires_at = $1 + {SESSION_BODY_RETRY_DELAY_SQL} WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3",
+            "UPDATE conversation_projection_outbox SET lease_owner = CASE WHEN lease_owner = 'terminal-v118' THEN lease_owner ELSE NULL END, lease_expires_at = CASE WHEN lease_owner = 'terminal-v118' THEN lease_expires_at ELSE $1 + {SESSION_BODY_RETRY_DELAY_SQL} END, terminal_lease_owner = NULL, terminal_lease_expires_at = $1 + {SESSION_BODY_RETRY_DELAY_SQL}
+             WHERE request_id = $2 AND projected_at IS NULL AND COALESCE(terminal_lease_owner, lease_owner) = $3
+               AND (CAST($4 AS TEXT) IS NULL OR (tenant_id = $4 AND key_id = $5
+                    AND COALESCE(terminal_lease_expires_at, lease_expires_at) > $1))",
         )))
         .bind(unix_millis())
         .bind(request_id.to_string())
         .bind(lease_owner.to_string())
+        .bind(binding.map(|(before, ..)| before.tenant_id.as_str()))
+        .bind(binding.map(|(before, ..)| before.key_id.as_str()))
         .execute(&mut *transaction)
         .await?;
-        if updated.rows_affected() == 1
+        // A competing bind can commit while our lease still excludes its
+        // wake. Re-read without locking the request behind the outbox lock.
+        let ready = updated.rows_affected() == 1
             && Self::session_body_locators_on(&mut transaction, request_id)
                 .await?
-                .is_some_and(|locators| !locators.pending)
-        {
+                .is_some_and(|now| {
+                    !now.pending
+                        && binding.is_none_or(|(before, side, expected)| {
+                            now.tenant_id == before.tenant_id
+                                && now.key_id == before.key_id
+                                && now.reservation_id == before.reservation_id
+                                && now.matches_capture(side, expected)
+                        })
+                });
+        if ready {
             wake_session_body_archive_in_transaction(&mut transaction, request_id).await?;
         }
         transaction.commit().await?;
+        if ready && let Some((_, side, _)) = binding {
+            tracing::info!(%request_id, side, stage = "raw_binding_ready_after_conflict", "conversation archive stage");
+        }
         Ok(())
     }
 

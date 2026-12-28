@@ -1948,16 +1948,19 @@ async fn archive_session_body_with_result(
     crate::db::Database::wait_raw_archive_gate_for_test(request_id).await;
     // A gateway can change the locator or staging hold between verification
     // and binding. A rejected bind is not proof that we lost the archive lease.
-    // Yield our own unfinished claim with the normal backoff; the owner fence
-    // leaves a replacement worker's lease and completed rows untouched.
-    let bind_capture = async |side: &str, object: &crate::archive::CasArchiveObject| {
+    // Yield our own claim, rechecking for a bind that raced our active lease.
+    let bind_capture = async |side: &str, object: &crate::archive::CasArchiveObject, before: &_| {
         let bound = db
             .bind_raw_capture_for_archive(tenant_id, request_id, side, object, lease_owner)
             .await?;
         if !bound {
             tracing::warn!(%request_id, side, stage = "raw_binding_defer", "conversation archive binding deferred");
-            db.defer_session_body_archive(lease_owner, request_id)
-                .await?;
+            db.defer_pending_session_body_archive(
+                lease_owner,
+                request_id,
+                Some((before, side, &object.object_locator)),
+            )
+            .await?;
         }
         Ok::<_, AppError>(bound)
     };
@@ -1982,7 +1985,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none() && !bind_capture("response", &response).await? {
+        if exact.is_none() && !bind_capture("response", &response, &locators).await? {
             return Ok(false);
         }
         locators.response = Some(response.object_locator);
@@ -2011,7 +2014,7 @@ async fn archive_session_body_with_result(
         {
             return Ok(false);
         }
-        if exact.is_none() && !bind_capture("request", &request).await? {
+        if exact.is_none() && !bind_capture("request", &request, &locators).await? {
             return Ok(false);
         }
         locators.request = request.object_locator;
@@ -2036,7 +2039,7 @@ async fn archive_session_body_with_result(
         tracing::info!(%request_id, raw_pending = locators.pending, request_capture_pending, stage = "raw_pending_defer", "conversation archive stage");
         db.update_claimed_conversation_identity(lease_owner, request_id)
             .await?;
-        db.defer_pending_session_body_archive(lease_owner, request_id)
+        db.defer_pending_session_body_archive(lease_owner, request_id, None)
             .await?;
         return Ok(false);
     }
