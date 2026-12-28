@@ -628,69 +628,67 @@ async fn assert_inference_archive(
     .unwrap();
     drop(writers);
     let owner = Uuid::now_v7();
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let refs = state
-                .db
-                .request_archive_refs(key_id, request_id)
-                .await
-                .unwrap();
-            let detail = crate::api::request_detail::request_detail(state, refs.clone()).await;
-            if detail.archive_complete {
-                if let Some(expected) = expected_sse {
-                    let canonical_response =
-                        crate::api::request_detail::request_archive_content_response(
-                            state,
-                            &axum::http::HeaderMap::new(),
-                            &refs,
-                            crate::api::request_detail::RequestArchiveSide::Response,
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(canonical_response.status(), StatusCode::OK);
-                    let archived = axum::body::to_bytes(canonical_response.into_body(), 65_536)
-                        .await
-                        .unwrap();
-                    assert_eq!(
-                        archived.as_ref(),
-                        expected,
-                        "archive retains every delivered SSE frame, not only the completed JSON"
-                    );
-                }
-                assert_eq!(&detail.request_body, request);
-                let archived_response = if let Some(sse) = detail.response_body.as_str() {
-                    sse.lines()
-                        .filter_map(|line| line.strip_prefix("data: "))
-                        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-                        .find(|event| event["type"] == "response.completed")
-                        .expect("archived SSE retains the terminal response")["response"]
-                        .clone()
-                } else {
-                    detail.response_body
-                };
-                assert_eq!(&archived_response, response);
-                break;
-            }
-            crate::response_archive_spool::upload_next_for_test(state, owner)
-                .await
-                .expect("upload operator response");
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("operator inference request and response archives");
-
-    // One isolated request, no background worker. After the producer fences
-    // above, drive each dependency once and require the worker's ready claim.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let pool = sqlx::AnyPool::connect(&state.config.database_url)
+        .await
+        .unwrap();
+    // One isolated request, no background worker. After the producer fences,
+    // drive each dependency once under the same deadline as the final readback.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut phase = "response upload";
+    let result = tokio::time::timeout_at(deadline, async {
         crate::response_archive_spool::upload_next_for_test(state, owner)
             .await
             .expect("upload response and hand off archive reference");
+        phase = "originals";
+        let refs = state
+            .db
+            .request_archive_refs(key_id, request_id)
+            .await
+            .unwrap();
+        let detail = crate::api::request_detail::request_detail(state, refs.clone()).await;
+        assert!(
+            detail.archive_complete,
+            "operator request and response archives"
+        );
+        if let Some(expected) = expected_sse {
+            let canonical_response = crate::api::request_detail::request_archive_content_response(
+                state,
+                &axum::http::HeaderMap::new(),
+                &refs,
+                crate::api::request_detail::RequestArchiveSide::Response,
+            )
+            .await
+            .unwrap();
+            assert_eq!(canonical_response.status(), StatusCode::OK);
+            let archived = axum::body::to_bytes(canonical_response.into_body(), 65_536)
+                .await
+                .unwrap();
+            assert_eq!(
+                archived.as_ref(),
+                expected,
+                "archive retains every delivered SSE frame, not only the completed JSON"
+            );
+        }
+        assert_eq!(&detail.request_body, request);
+        let archived_response = if let Some(sse) = detail.response_body.as_str() {
+            sse.lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                .find(|event| event["type"] == "response.completed")
+                .expect("archived SSE retains the terminal response")["response"]
+                .clone()
+        } else {
+            detail.response_body
+        };
+        assert_eq!(&archived_response, response);
+
+        phase = "event publication";
         state
             .db
             .publish_pending_proxy_started_events()
             .await
             .unwrap();
+        phase = "terminal statistics";
         for id in state
             .db
             .claim_terminal_stats_write_tasks(owner, 1)
@@ -706,6 +704,7 @@ async fn assert_inference_archive(
                     .unwrap()
             );
         }
+        phase = "body claim";
         let tasks = state
             .db
             .claim_conversation_archive_tasks_from_turn(owner, 1, 0)
@@ -717,61 +716,62 @@ async fn assert_inference_archive(
             "terminal statistics must release the body claim"
         );
         assert_eq!(tasks[0].request_id, request_id);
-    })
-    .await
-    .expect("operator inference conversation archive handoff");
 
-    // This is the worker itself, not a visibility poll. Let the real write
-    // finish under nextest's fixture deadline; never reclaim a deferred body.
-    assert!(
-        crate::worker::recover_claimed_session_body(state, owner, request_id)
-            .await
-            .expect("archive operator conversation"),
-        "the ready conversation was not projected"
-    );
-    use sqlx::Row;
-    let pool = sqlx::AnyPool::connect(&state.config.database_url)
-        .await
-        .unwrap();
-    let row = sqlx::query(
-        "SELECT explicit_session_id, turn_id, parent_turn_id, leaf_node_hash \
-         FROM conversation_observations WHERE request_id = $1",
-    )
-    .bind(request_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .expect("committed operator conversation");
-    assert_eq!(
-        row.get::<String, _>("explicit_session_id"),
-        "playground-fixture"
-    );
-    assert_eq!(row.get::<String, _>("turn_id"), "turn-1");
-    assert_eq!(row.get::<String, _>("parent_turn_id"), "turn-0");
-    let mut expected_body = crate::conversation::session_body_from_documents(request, response);
-    for (turn, part, bytes) in expected_body.take_media_bytes() {
-        let digest = blake3::hash(&bytes).to_hex().to_string();
-        let locator: String = sqlx::query_scalar(
-            "SELECT object_locator FROM conversation_media_parts \
-             WHERE tenant_id = (SELECT tenant_id FROM request_records WHERE id = $1) \
-             AND content_blake3 = $2 AND byte_length = $3",
+        phase = "body recovery";
+        assert!(
+            crate::worker::recover_claimed_session_body(state, owner, request_id)
+                .await
+                .expect("archive operator conversation"),
+            "the ready conversation was not projected"
+        );
+        use sqlx::Row;
+        phase = "conversation readback";
+        let row = sqlx::query(
+            "SELECT explicit_session_id, turn_id, parent_turn_id, leaf_node_hash \
+             FROM conversation_observations WHERE request_id = $1",
         )
         .bind(request_id.to_string())
-        .bind(digest)
-        .bind(bytes.len() as i64)
         .fetch_one(&pool)
         .await
-        .unwrap();
+        .expect("committed operator conversation");
         assert_eq!(
-            state.archive.get(&locator).await.unwrap().as_ref(),
-            bytes.as_slice(),
-            "the projected media locator retains the original bytes"
+            row.get::<String, _>("explicit_session_id"),
+            "playground-fixture"
         );
-        expected_body.set_media_locator(turn, part, locator);
-    }
-    let (_, expected_prefix) = expected_body.into_prefix();
-    assert_eq!(
-        row.get::<Option<String>, _>("leaf_node_hash").as_deref(),
-        expected_prefix.last().map(|node| node.node_hash.as_str())
+        assert_eq!(row.get::<String, _>("turn_id"), "turn-1");
+        assert_eq!(row.get::<String, _>("parent_turn_id"), "turn-0");
+        phase = "media and prefix";
+        let mut expected_body = crate::conversation::session_body_from_documents(request, response);
+        for (turn, part, bytes) in expected_body.take_media_bytes() {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let locator: String = sqlx::query_scalar(
+                "SELECT object_locator FROM conversation_media_parts \
+                 WHERE tenant_id = (SELECT tenant_id FROM request_records WHERE id = $1) \
+                 AND content_blake3 = $2 AND byte_length = $3",
+            )
+            .bind(request_id.to_string())
+            .bind(digest)
+            .bind(bytes.len() as i64)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                state.archive.get(&locator).await.unwrap().as_ref(),
+                bytes.as_slice(),
+                "the projected media locator retains the original bytes"
+            );
+            expected_body.set_media_locator(turn, part, locator);
+        }
+        let (_, expected_prefix) = expected_body.into_prefix();
+        assert_eq!(
+            row.get::<Option<String>, _>("leaf_node_hash").as_deref(),
+            expected_prefix.last().map(|node| node.node_hash.as_str())
+        );
+    })
+    .await;
+    assert!(
+        result.is_ok() && tokio::time::Instant::now() <= deadline,
+        "operator inference conversation archive exceeded 5s: {phase}"
     );
     pool.close().await;
 }
