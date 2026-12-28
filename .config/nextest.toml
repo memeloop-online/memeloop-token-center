@@ -19,10 +19,12 @@ threads-required = 4
 # Reserve the entire shard during real filesystem + SQLite handoffs and the
 # 65-way SQLite prepaid-rate contract. Keep the five- and ten-second deadlines
 # and all concurrent writers inside each test.
+# The 750ms headers-to-FIN check includes SQLite authentication on real TCP.
 # This must precede the broader memory_admission override (first match).
 [[profile.default.overrides]]
 filter = '''
-test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
+test(=api::auth::http1_rejection_tests::http1_declared_oversize_rejects_headers_only_with_and_without_expect)
+or test(=api::proxy::tests::lifecycle_activity::sixty_five_small_streams_keep_activity_and_settle_once)
 or test(=api::proxy::tests::lifecycle_duration::sustained_stream_past_twenty_minutes_completes_or_cancels_and_settles_once)
 or test(=api::proxy::tests::codex_http2_failure_safety::http_502_does_not_inherit_an_earlier_attempt_reset)
 or test(=api::operator_inference::tests::control_messages_returns_tool_use_and_settles_selected_billing_key)
