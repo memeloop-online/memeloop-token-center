@@ -10,7 +10,12 @@ const size = process.env.IMAGE_WAVE || '16';
 assert(['16', '64'].includes(size));
 if (size === '64') {
   const { run64 } = await import('./wave64.ts');
-  await run64(waveSql, assertWave);
+  try { await run64(waveSql, assertWave); }
+  catch (error) {
+    // Do not dump assert operands, upstream bodies or SQL rows.
+    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
+  }
 } else {
   await run16();
 }
@@ -78,7 +83,7 @@ function waveSql(ids: string[]) {
   return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
-      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at," : ''}
+      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
       'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
       'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
       'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND length(h.acknowledged_hash)>0,
@@ -115,7 +120,14 @@ function waveSql(ids: string[]) {
 }
 
 function assertWave(ids: string[], complete: { requestId: string; keyId: string }[], rows: Record<string, any>[], phase = 'burst_readback') {
-  for (const row of rows) evidence({ phase, ...row });
+  for (const row of rows) {
+    if (size === '16') evidence({ phase, ...row });
+    else {
+      const { stats, finished, body, usage, history_ack, protected: protectedCount, event_pending, leases_clear } = row;
+      evidence({ phase, lane: ids.indexOf(row.request_id), stats, finished, body, usage, history_ack,
+        protected: protectedCount, event_pending, leases_clear });
+    }
+  }
   assert.equal(rows.length, ids.length);
   assert.deepEqual(new Set(rows.map(r => r.request_id)), new Set(ids));
   assert.equal(new Set(rows.map(r => r.reservation_id).filter(Boolean)).size, ids.length);
