@@ -26,6 +26,21 @@ function forwardedHeaders(message: IncomingMessage, response = false): string[] 
   return result;
 }
 
+// Bound cardinality by purpose. A repeat is not proof a lookup can be removed:
+// the source can change between calls. Do not export keys or query strings.
+function readPurpose(key: string) {
+  if (!key) return 'bucket';
+  if (/\/retired-(request|response)\.json$/.test(key)) return 'retirement';
+  if (key.endsWith('-coverage.json')) return 'coverage';
+  if (key.includes('/semantic/v2/requests/')) return 'semantic';
+  if (/\/raw\/v1\/[^/]+\/(request|response)\.json$/.test(key)) return 'raw';
+  if (key.includes('/attempts/')) return 'attempt';
+  if (key.endsWith('/supplier-summary.json')) return 'supplier';
+  if (key.includes('/cas/v1/')) return 'cas';
+  if (key.startsWith('staging/')) return 'staging';
+  return 'other';
+}
+
 // One lifetime counter, independent of the resettable fault injection modes.
 // Observe attempts before any delay, failure, cancellation or upstream retry.
 function rootMeter() {
@@ -33,7 +48,9 @@ function rootMeter() {
   let unclassified = 0, misplaced = 0;
   const traffic = Object.fromEntries(stores.map(role => [role, {
     reads: 0, markers: 0, writes: 0, attempts: {} as Record<string, number>, stored: {} as Record<string, number>,
+    probes: {} as Record<string, { total: number; repeated: number; hits: number; misses: number; errors: number }>,
   }]));
+  const seen = new Set<string>();
   const written = new Set<string>(), readBack = new Set<string>();
   const nodes = new Set<string>(), verifiedNodes = new Set<string>();
   return {
@@ -50,6 +67,18 @@ function rootMeter() {
       const node = kind === 'semanticNode' && role === 'active';
       const afterNodeWrite = node && nodes.has(physical);
       const mutation = method !== 'GET' && method !== 'HEAD';
+      const frozenRead = !mutation && kind !== 'marker' && (role === 'historical' || role === 'legacy');
+      const probe = frozenRead ? counts.probes[`${method}_${readPurpose(physical)}`] ??=
+        { total: 0, repeated: 0, hits: 0, misses: 0, errors: 0 } : null;
+      if (probe) {
+        probe.total++;
+        // Bucket lists can differ by query; never treat them as repeated object reads.
+        if (physical && !path.includes('?')) {
+          const identity = `${method}:${key}`;
+          if (seen.has(identity)) probe.repeated++;
+          seen.add(identity);
+        }
+      }
       if (kind === 'semanticNode') {
         if (!node) misplaced++;
       } else if (mutation && ((role === 'active' && !['primary', 'cas', 'canary', 'bucket'].includes(kind))
@@ -63,6 +92,11 @@ function rootMeter() {
       const raw = /^\/image-e2e\/archive-primary\/v1\/tenants\/[0-9a-f-]+\/raw\/v1\/[0-9a-f-]+\/(request|response)\.json$/.test(key);
       const afterWrite = written.has(key);
       return (status: number) => {
+        if (probe) {
+          if (status === 404) probe.misses++;
+          else if (status >= 200 && status < 300) probe.hits++;
+          else probe.errors++;
+        }
         if (status >= 200 && status < 300 && mutation) {
           // Part PUTs, initiations, aborts and bulk deletes aren't completed objects.
           const params = new URLSearchParams(path.slice(key.length));

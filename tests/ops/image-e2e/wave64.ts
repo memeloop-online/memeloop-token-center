@@ -357,6 +357,17 @@ export async function run64(waveSql: (ids: string[]) => string,
       assert(response.ok);
       const report = await response.json() as Row;
       assert(Array.isArray(report.pairs));
+      for (const role of ['historical', 'legacy']) {
+        const { reads, probes } = report.traffic[role];
+        let total = 0;
+        for (const [category, counts] of Object.entries(probes) as [string, Row][]) {
+          const outstanding = counts.total - counts.hits - counts.misses - counts.errors;
+          assert(outstanding >= 0 && counts.repeated <= counts.total);
+          total += counts.total;
+          evidence({ phase: 'frozen_probes', role, category, ...counts, outstanding });
+        }
+        assert.equal(total, reads);
+      }
       const pairs = new Set(report.pairs);
       const matched = ids.filter(id => pairs.has(sha256(id))).length;
       evidence({ phase: 'wave_active_roots', paired_put_then_get: matched, target: width,
