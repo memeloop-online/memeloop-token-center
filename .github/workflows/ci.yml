@@ -83,17 +83,17 @@ concurrency:
 
 jobs:
   changes:
-    # Only read-only, Docker-free checks use the ephemeral pool. Forks, tags
-    # and non-master dispatches stay on GitHub-hosted runners.
-    runs-on: >-
-      ${{ github.repository == 'memeloop-online/memeloop-token-center' &&
-          ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-           (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User' &&
-            github.triggering_actor == github.actor)) &&
-          'k3s-staging-runner' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     outputs:
-      isolated: ${{ job.status == 'success' && runner.environment == 'self-hosted' && 'true' || 'false' }}
+      # Derive downstream eligibility from GitHub metadata, never checkout or step outputs.
+      # Each consumer also checks the current triggering actor on partial reruns.
+      isolated: >-
+        ${{ job.status == 'success' && github.repository == 'memeloop-online/memeloop-token-center' &&
+            github.triggering_actor == github.actor &&
+            ((github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+             (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+              github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User')) &&
+            'true' || 'false' }}
       rust: ${{ steps.scope.outputs.rust }}
       unit_only: ${{ steps.scope.outputs.unit_only }}
       web: ${{ steps.scope.outputs.web }}

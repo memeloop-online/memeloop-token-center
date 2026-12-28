@@ -115,19 +115,14 @@ test('ARC shares only locked registry data across compilers and publishes it onc
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  const selector = jobs.changes?.['runs-on'] ?? '';
+  assert.equal(jobs.changes?.['runs-on'], 'ubuntu-latest');
+  assert.doesNotMatch(JSON.stringify(jobs.changes), /secrets\.|ci-storage\.sh/);
   const downstreamChecks = ['api-contract', 'archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
-  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
   for (const key of downstreamChecks) {
     const selector = jobs['api-contract']!['runs-on']!;
     assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
   }
-  const isolated = (environment: string, status: string) => runInNewContext(
-    jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
-  );
-  assert.equal(isolated('self-hosted', 'success'), 'true');
-  assert.equal(isolated('github-hosted', 'success'), 'false');
-  assert.equal(isolated('self-hosted', 'failure'), 'false');
   const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs['api-contract']!['runs-on']!.slice(3, -2), {
     needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
   });
@@ -146,13 +141,16 @@ test('only trusted checks use the isolated runner and cancellation skips browser
     }
   }
   const repo = 'memeloop-online/memeloop-token-center';
-  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
-    runInNewContext(selector.slice(3, -2), { github: {
+  const isolated = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author', status = 'success') =>
+    runInNewContext(jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, github: {
       event_name: event, ref, repository, actor: 'author', triggering_actor: trigger,
       event: { sender: { type: sender }, pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
     } });
+  const runner = (...args: Parameters<typeof isolated>) => downstream(isolated(...args));
   const master = 'refs/heads/master';
   const pr = 'refs/pull/1/merge';
+  assert.equal(isolated('pull_request', pr, repo, 'User', repo, 'User', 'author', 'failure'), 'false');
+  assert.equal(isolated('push', master, repo, 'User', repo, 'User', 'other'), 'false');
   assert.equal(runner('push', master), 'k3s-staging-runner');
   assert.equal(runner('workflow_dispatch', master), 'k3s-staging-runner');
   assert.equal(runner('pull_request', pr), 'k3s-staging-runner');
