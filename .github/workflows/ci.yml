@@ -1746,9 +1746,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - run: docker compose config --quiet
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24.18.0
+      - name: Enforce repository TypeScript-only script policy
+        run: node --test tests/ops/repository-script-language-contract.test.ts
       - uses: ./.github/actions/restore-npm
         id: npm-downloads
         timeout-minutes: 2
@@ -1896,6 +1899,3 @@ jobs:
         env:
           MTC_SKIP_DOCKER_BUILD: "1"
         run: node --test tests/ops/plugin-installer-image-contract.test.ts
-      - name: Enforce repository TypeScript-only script policy
-        run: node --test tests/ops/repository-script-language-contract.test.ts
-      - run: docker compose config --quiet
