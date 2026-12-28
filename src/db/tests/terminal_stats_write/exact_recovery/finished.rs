@@ -275,8 +275,228 @@ async fn exact_finished(db: Database) {
         assert_eq!(totals, (1, 10));
     }
     batch_finished(&db).await;
+    reviewed_events(&db).await;
     exact_stats_only(&db).await;
     db.close().await;
+}
+
+async fn reviewed_events(db: &Database) {
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (key, reservation, request_id) = deferred_success(db).await;
+        let created_at = sqlx::query_scalar(
+            "SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1",
+        )
+        .bind(request_id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        ids.push(TerminalRecoveryIdentity {
+            request_id,
+            tenant_id: key.tenant_id,
+            key_id: key.key_id,
+            account_id: key.account_id,
+            reservation_id: reservation.id,
+            created_at,
+        });
+    }
+    ids.sort_by_key(|id| (id.created_at, id.request_id));
+    let (first, neighbor, last) = (ids[0], ids[1], ids[2]);
+    let reviewed = [first, last];
+    let batch = TerminalRecoveryBatch {
+        from_created_at: first.created_at,
+        to_created_at: last.created_at + 1,
+        after: None,
+        limit: 2,
+        events_only: true,
+        apply: true,
+    };
+    db.recover_one_terminal_stats_only(first, true)
+        .await
+        .unwrap();
+    // A valid first row cannot be published before the entire set passes.
+    assert!(
+        db.recover_reviewed_terminal_events(batch, &reviewed)
+            .await
+            .is_err()
+    );
+    assert_eq!(pending(db, last.request_id).await, (1, 0));
+    db.recover_one_terminal_stats_only(last, true)
+        .await
+        .unwrap();
+    assert!(
+        db.recover_reviewed_terminal_events(batch, &reviewed[..1])
+            .await
+            .is_err()
+    );
+    for bad in [
+        [first, first],
+        [last, first],
+        [
+            first,
+            TerminalRecoveryIdentity {
+                key_id: first.key_id,
+                ..last
+            },
+        ],
+        [
+            first,
+            TerminalRecoveryIdentity {
+                reservation_id: first.reservation_id,
+                ..last
+            },
+        ],
+    ] {
+        assert!(
+            db.recover_reviewed_terminal_events(batch, &bad)
+                .await
+                .is_err()
+        );
+    }
+    let preview = db
+        .recover_reviewed_terminal_events(
+            TerminalRecoveryBatch {
+                apply: false,
+                ..batch
+            },
+            &reviewed,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (preview.examined, preview.events_pending, preview.applied),
+        (2, 2, 0)
+    );
+    assert_eq!(pending(db, first.request_id).await, (1, 1));
+    assert_eq!(pending(db, last.request_id).await, (1, 1));
+
+    // A new eligible neighbor would displace the last row on a window rescan.
+    db.recover_one_terminal_stats_only(neighbor, true)
+        .await
+        .unwrap();
+    if matches!(db.backend, DatabaseBackend::PostgreSql) {
+        let mut gate = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 FOR UPDATE",
+        )
+        .bind(last.request_id.to_string())
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+        assert!(
+            db.recover_reviewed_terminal_events(batch, &reviewed)
+                .await
+                .is_err()
+        );
+        gate.rollback().await.unwrap();
+    } else {
+        db.recover_one_terminal_stats_write(first, true)
+            .await
+            .unwrap();
+    }
+    assert_eq!(pending(db, first.request_id).await, (0, 2));
+    assert_eq!(pending(db, last.request_id).await, (1, 1));
+    for expected in [1, 0] {
+        let report = db
+            .recover_reviewed_terminal_events(batch, &reviewed)
+            .await
+            .unwrap();
+        assert_eq!(
+            (report.examined, report.applied, report.events_pending),
+            (2, expected, 0)
+        );
+        assert_eq!(report.next, Some((last.created_at, last.request_id)));
+    }
+    for id in reviewed {
+        assert_eq!(pending(db, id.request_id).await, (0, 2));
+        assert_counts_for_event(db, id.request_id, id.reservation_id, 1, "finished").await;
+        assert_counts(db, id.request_id, id.reservation_id, 1).await;
+    }
+    assert_eq!(pending(db, neighbor.request_id).await, (1, 1));
+    assert_financial_counts(db, neighbor.request_id, neighbor.reservation_id, 1).await;
+    changed_after_claim(db, neighbor, TerminalRecoveryBatch { limit: 1, ..batch }).await;
+}
+
+async fn changed_after_claim(
+    db: &Database,
+    id: TerminalRecoveryIdentity,
+    batch: TerminalRecoveryBatch,
+) {
+    // The finished predecessor commits while valid. Invalidate success at
+    // the exact lease transition, before the independent projected writer.
+    let (inject, remove) = match db.backend {
+        DatabaseBackend::Sqlite => (
+            "CREATE TRIGGER lose_success AFTER UPDATE OF lease_owner ON terminal_projection_outbox
+             WHEN NEW.lease_owner IS NOT NULL BEGIN
+                UPDATE request_records SET error_code='lost_success' WHERE id=NEW.request_id;
+             END;",
+            "DROP TRIGGER lose_success",
+        ),
+        DatabaseBackend::PostgreSql => (
+            "CREATE FUNCTION lose_success() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+               UPDATE request_records SET error_code='lost_success' WHERE id=NEW.request_id AND created_at=NEW.created_at;
+               RETURN NEW; END $$;
+             CREATE TRIGGER lose_success AFTER UPDATE OF lease_owner ON terminal_projection_outbox
+             FOR EACH ROW WHEN (NEW.lease_owner IS NOT NULL) EXECUTE FUNCTION lose_success()",
+            "DROP TRIGGER lose_success ON terminal_projection_outbox; DROP FUNCTION lose_success()",
+        ),
+    };
+    sqlx::raw_sql(inject).execute(&db.pool).await.unwrap();
+    assert!(matches!(
+        db.recover_reviewed_terminal_events(batch, &[id]).await,
+        Err(AppError::Conflict(_))
+    ));
+    sqlx::raw_sql(remove).execute(&db.pool).await.unwrap();
+    let request = id.request_id.to_string();
+    let owner: String = sqlx::query_scalar(
+        "SELECT t.lease_owner FROM terminal_projection_outbox t JOIN request_records r
+         ON r.id=t.request_id AND r.created_at=t.created_at
+         WHERE t.request_id=$1 AND r.error_code='lost_success' AND t.projected_at IS NULL",
+    )
+    .bind(&request)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let owner = Uuid::parse_str(&owner).unwrap();
+    assert_eq!(pending(db, id.request_id).await, (0, 2));
+    let reject = async || {
+        assert!(matches!(
+            db.write_claimed_events_for_test(owner, id).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(projected_event_ids(db, id.request_id).await.is_empty());
+        assert_financial_counts(db, id.request_id, id.reservation_id, 1).await;
+    };
+    reject().await;
+    sqlx::query("UPDATE request_records SET error_code=NULL WHERE id=$1 AND created_at=$2")
+        .bind(&request)
+        .bind(id.created_at)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // A matching request UUID and lease alone cannot authorize publication.
+    for account in [Uuid::now_v7(), id.account_id] {
+        sqlx::query("UPDATE terminal_projection_outbox SET account_id=$1 WHERE request_id=$2")
+            .bind(account.to_string())
+            .bind(&request)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        if account != id.account_id {
+            reject().await;
+        }
+    }
+    sqlx::query("INSERT INTO observability_prune_boundaries(scope,before_day,recorded_at) VALUES ('global',$1,$2)")
+        .bind(id.created_at / 86_400_000 + 1).bind(unix_millis()).execute(&db.pool).await.unwrap();
+    reject().await;
+    sqlx::query("DELETE FROM observability_prune_boundaries WHERE scope='global'")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The same unconsumed lease succeeds only after the source is restored.
+    assert!(db.write_claimed_events_for_test(owner, id).await.unwrap());
+    assert_counts(db, id.request_id, id.reservation_id, 1).await;
 }
 
 async fn exact_stats_only(db: &Database) {
