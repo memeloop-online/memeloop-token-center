@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import { buckets, placement, stores } from './root-layout.ts';
 
 type Mode = 'normal' | 'slow' | 'fail';
 const methods = new Set(['POST', 'PUT', 'GET', 'HEAD', 'DELETE']);
@@ -29,23 +30,41 @@ function forwardedHeaders(message: IncomingMessage, response = false): string[] 
 // Observe attempts before any delay, failure, cancellation or upstream retry.
 function rootMeter() {
   const epoch = randomUUID();
-  let oldReads = 0, oldWrites = 0, unclassified = 0;
+  let unclassified = 0, misplaced = 0;
+  const traffic = Object.fromEntries(stores.map(role => [role, {
+    reads: 0, markers: 0, writes: 0, attempts: {} as Record<string, number>, stored: {} as Record<string, number>,
+  }]));
   const written = new Set<string>(), readBack = new Set<string>();
   return {
     observe(method: string, path: string, host?: string) {
       const key = path.split('?', 1)[0]!;
-      if (host !== '127.0.0.1:19001' || !/^\/image-e2e(?:-old)?(?:\/|$)/.test(key) || /\/\.\.?(\/|$)|%2e/i.test(key)) {
+      const role = stores.find(s => key === `/${buckets[s]}` || key.startsWith(`/${buckets[s]}/`));
+      if (!role || host !== '127.0.0.1:19001' || /\/\.\.?(\/|$)|%2e/i.test(key)) {
         unclassified++;
         return;
       }
-      if (/^\/image-e2e-old(?:\/|$)/.test(key)) {
-        if (method === 'GET' || method === 'HEAD') oldReads++;
-        else oldWrites++;
-        return;
+      const counts = traffic[role]!;
+      const kind = placement(key.slice(buckets[role].length + 2));
+      const mutation = method !== 'GET' && method !== 'HEAD';
+      if (mutation) {
+        counts.writes++;
+        counts.attempts[kind] = (counts.attempts[kind] ?? 0) + 1;
+        if ((role === 'active' && !['primary', 'cas', 'canary', 'bucket'].includes(kind))
+          || (role === 'staging' && !['staging', 'canary', 'bucket'].includes(kind))) misplaced++;
+      } else if (kind !== 'marker') {
+        counts.reads++;
       }
-      if (!/^\/image-e2e\/archive-primary\/v1\/tenants\/[0-9a-f-]+\/raw\/v1\/[0-9a-f-]+\/(request|response)\.json$/.test(key) || path.includes('?')) return;
+      const raw = /^\/image-e2e\/archive-primary\/v1\/tenants\/[0-9a-f-]+\/raw\/v1\/[0-9a-f-]+\/(request|response)\.json$/.test(key);
       const afterWrite = written.has(key);
       return (status: number) => {
+        if (status >= 200 && status < 300 && mutation) {
+          // Part PUTs, initiations, aborts and bulk deletes aren't completed objects.
+          const params = new URLSearchParams(path.slice(key.length));
+          if ((method === 'PUT' && !params.has('uploadId')) || (method === 'POST' && params.has('uploadId')))
+            counts.stored[kind] = (counts.stored[kind] ?? 0) + 1;
+        }
+        if (method === 'GET' && kind === 'marker' && status === 200) counts.markers++;
+        if (!raw || path.includes('?')) return;
         if (status !== 200) return;
         if (method === 'PUT') written.add(key);
         if (method === 'GET' && afterWrite) readBack.add(key);
@@ -53,7 +72,8 @@ function rootMeter() {
     },
     report() {
       const pairs = [...readBack].filter(k => k.endsWith('/request.json') && readBack.has(k.replace(/request\.json$/, 'response.json')));
-      return { epoch, oldReads, oldWrites, unclassified, written: written.size, readBack: readBack.size,
+      return { epoch, oldReads: traffic.historical!.reads, oldWrites: traffic.historical!.writes,
+        legacyWrites: traffic.legacy!.writes, traffic, unclassified, misplaced, written: written.size, readBack: readBack.size,
         pairs: pairs.map(k => createHash('sha256').update(k.split('/').at(-2)!).digest('hex')) };
     },
   };

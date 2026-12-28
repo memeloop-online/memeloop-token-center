@@ -16,7 +16,7 @@ on:
         type: boolean
         default: false
       root_audit:
-        description: '64 only: verify frozen historical and active roots on the isolated RustFS'
+        description: '64 only: frozen legacy and historical roots, active CAS and dedicated staging'
         type: boolean
         default: false
 concurrency:
@@ -32,6 +32,9 @@ jobs:
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_ROOT_AUDIT: ${{ inputs.burst && inputs.burst_size == '64' && inputs.root_audit }}
+      INPUT_SHA: 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
+      INPUT_RUN: '52378892981'
+      INPUT_ID: '18085482462'
     steps:
       - name: Require a full 64-lane wave for a requested root audit
         if: inputs.root_audit && env.IMAGE_ROOT_AUDIT != 'true'
@@ -42,15 +45,32 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Download the fixed PR 1813 merge binary
+      - name: Verify the combined producer and immutable artifact identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
+            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("combined-test-input-" + env.INPUT_SHA)
+              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
+              and .digest == "sha256:1da0d0133e633c0ead20f978676f09d573bed71b30c903d5ea339fe0af0876b4"'
+      - name: Download the fixed combined test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: memory-binary-2d1a8a1bba67c11d1e6e58dd5334fc38b9b56dff
-          run-id: 52369592641
+          artifact-ids: ${{ env.INPUT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: ${{ env.INPUT_RUN }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
-      - name: Verify service input against the exact CI merge commit
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 2d1a8a1bba67c11d1e6e58dd5334fc38b9b56dff
+      - name: Verify both sealed manifests against the combined revision
+        run: |
+          dir="$RUNNER_TEMP/release-service-input"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
       - uses: ./.github/actions/setup-hosted-buildx
       - name: Assemble a local test image without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
@@ -105,7 +125,7 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
-      - name: Seed and inventory the isolated historical bucket before startup
+      - name: Seed all isolated buckets and check listener classification
         if: env.IMAGE_ROOT_AUDIT == 'true'
         run: node tests/ops/image-e2e/root-audit.ts seed
       - name: Start the isolated history database
@@ -127,11 +147,14 @@ jobs:
             history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
           fi
           root_args=()
+          primary=image-e2e
           if [[ "$IMAGE_ROOT_AUDIT" == true ]]; then
+            primary=image-e2e-legacy
             root_args=(-e MTC_ARCHIVE_RESPONSE_WRITE_RULES)
-            for role in OBJECT HISTORICAL_OBJECT; do
+            for role in OBJECT HISTORICAL_OBJECT STAGING; do
               bucket=image-e2e
               if [[ "$role" == HISTORICAL_OBJECT ]]; then bucket=image-e2e-old; fi
+              if [[ "$role" == STAGING ]]; then bucket=image-e2e-staging; fi
               prefix="MTC_ARCHIVE_${role}_S3"
               root_args+=(-e "${prefix}_BUCKET=$bucket" -e "${prefix}_ENDPOINT=http://127.0.0.1:19001"
                 -e "${prefix}_ALLOW_HTTP=true" -e "${prefix}_REGION=us-east-1"
@@ -145,12 +168,15 @@ jobs:
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
             -e MTC_KEY_PEPPER="$E2E_KEY_PEPPER" \
             -e MTC_SERVICE_TOKEN="$E2E_SERVICE_TOKEN" \
-            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET=image-e2e -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
+            -e MTC_ARCHIVE_BACKEND=s3 -e MTC_S3_BUCKET="$primary" -e MTC_S3_ENDPOINT=http://127.0.0.1:19001 -e MTC_S3_REGION=us-east-1 -e MTC_S3_ALLOW_HTTP=true \
             -e MTC_S3_ACCESS_KEY=rustfs-test-fixture -e MTC_S3_SECRET_KEY="$E2E_S3_PASSWORD" \
             "$IMAGE"
           for n in $(seq 1 120); do curl -fsS http://127.0.0.1:18080/readyz && exit 0; sleep 2; done
           docker logs --tail 40 image-e2e-service
           exit 1
+      - name: Verify effective root endpoints and placement on the running service
+        if: env.IMAGE_ROOT_AUDIT == 'true'
+        run: node tests/ops/image-e2e/root-audit.ts config
       - name: Activate the verified empty history reader and start incremental delivery
         if: inputs.burst
         env:
@@ -188,7 +214,7 @@ jobs:
         run: |
           kill -0 "$DELIVERY_PID"
           grep -Eo '(attempted|acked)=[0-9]+|batch deadline exceeded|delivery deferred' "$RUNNER_TEMP/history-delivery.log" | sort | uniq -c || true
-      - name: Check historical inventory and attempted writes across all fixture modes
+      - name: Check all inventories and both frozen roots across all fixture modes
         if: ${{ !cancelled() && env.IMAGE_ROOT_AUDIT == 'true' }}
         run: node tests/ops/image-e2e/root-audit.ts verify
       - name: Safe diagnostics

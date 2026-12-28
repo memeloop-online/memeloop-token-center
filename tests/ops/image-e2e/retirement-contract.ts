@@ -16,9 +16,9 @@ export function blake3(bytes: Uint8Array): string {
 // Same identity tuple as archive/backend.rs. Never accept a locator-provided
 // backend, endpoint or bucket, even when its content digest is valid.
 export const auditRoots = process.env.GITHUB_ACTIONS === 'true' && process.env.IMAGE_ROOT_AUDIT === 'true';
-export const activeIdentity = auditRoots
-  ? blake3(Buffer.from(JSON.stringify(['mtc-training-s3-v1', 'http://127.0.0.1:19001', 'image-e2e', 'us-east-1'])))
-  : '';
+export const backendIdentity = (bucket: string) =>
+  blake3(Buffer.from(JSON.stringify(['mtc-training-s3-v1', 'http://127.0.0.1:19001', bucket, 'us-east-1'])));
+export const activeIdentity = auditRoots ? backendIdentity('image-e2e') : '';
 const casPrefix = auditRoots ? `stores/training/${activeIdentity}/` : '';
 function generation(revision: string): string {
   const hex = BigInt(revision).toString(16).padStart(32, '0'); assert.equal(hex.length, 32);
@@ -66,8 +66,9 @@ function exactMetadataBytes(key: string): Buffer {
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'metadata adapter is GHA-isolated only');
   assert(/^tenants\/[0-9a-f-]+\/(semantic\/v2\/requests\/[0-9a-f-]+\/(?:[0-9]+(?:-coverage)?|retired-(?:request|response))\.json|cas\/v1\/blake3\/[a-f0-9/]+)$/.test(key), 'unsupported metadata locator');
   const password = process.env.E2E_S3_PASSWORD; assert(password, 'isolated S3 fixture credential required');
-  // Retirement fences use root_writer(); semantic indexes stay in inner.
-  if (auditRoots && /\/retired-(request|response)\.json$/.test(key)) key = `archive-primary/v1/${key}`;
+  // The full overlay puts both semantic indexes and fences under primary.
+  // Qualified CAS still bypasses the prefix, with no fallback on a miss.
+  if (auditRoots && key.includes('/semantic/')) key = `archive-primary/v1/${key}`;
   // Bypass only the fault proxy, never the configured store; no LIST/HEAD/body source reads.
   const result = spawnSync('curl', ['--silent', '--fail', '--max-time', '10', '--max-filesize', '262144', '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', `rustfs-test-fixture:${password}`, `http://127.0.0.1:19000/image-e2e/${key}`], { timeout: 15_000, maxBuffer: 262_144 });
   assert.equal(result.status, 0, 'isolated metadata download failed (output withheld)');
