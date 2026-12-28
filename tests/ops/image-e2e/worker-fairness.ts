@@ -177,7 +177,10 @@ function complete(r: Row) {
 export function monitor(old: Map<string, Row>, at: number) {
   const finished = new Map<string, number>();
   const last = new Map<string, string>();
-  type Observation = { attempts: number; since: number; headFactOnce: boolean };
+  type Observation = {
+    attempts: number; since: number; headFactOnce: boolean;
+    ackHead?: { ticks: number; since: number };
+  };
   let prior = new Map<string, Observation>();
   return {
     finished,
@@ -205,18 +208,35 @@ export function monitor(old: Map<string, Row>, at: number) {
         // prove the row was unlocked, or that the worker scanned this page.
         const open = waiting.filter(r => r.recent && !r.locator_missing && !r.finish_gate && !r.archive_gate
           && !r.unavailable && (r.no_fact || (r.fact && r.account)));
+        const ackBucket = () => ({ open: 0, head: head ? { count: 0, same: 0, max_ticks: 0, max_ms: 0 } : null });
+        const ackOnce = ackBucket(), ackRetry = ackBucket();
         let unchanged = 0, sameHeadFactOnce = 0, longest = 0;
         for (const r of open) {
-          const prev = prior.get(r.id);
+          const priorRow = prior.get(r.id);
+          const prev = priorRow?.attempts === r.attempts ? priorRow : undefined;
           const headFactOnce = head?.has(r.id) === true && r.fact && r.attempts === 1;
           let since = observed;
-          if (prev && prev.attempts === r.attempts) {
+          if (prev) {
             unchanged++;
             since = prev.since;
             longest = Math.max(longest, observed - since);
             if (headFactOnce && prev.headFactOnce) sameHeadFactOnce++;
           }
-          next.set(r.id, { attempts: r.attempts, since, headFactOnce });
+          const current: Observation = { attempts: r.attempts, since, headFactOnce };
+          if (r.account && r.no_fact && r.attempts > 0) {
+            const bucket = r.attempts === 1 ? ackOnce : ackRetry;
+            bucket.open++;
+            // Consecutive samples of this exact ID at the head, not worker polls.
+            if (bucket.head && head?.has(r.id)) {
+              const lastHead = prev?.ackHead;
+              current.ackHead = { ticks: (lastHead?.ticks ?? 0) + 1, since: lastHead?.since ?? observed };
+              bucket.head.count++;
+              if (lastHead) bucket.head.same++;
+              bucket.head.max_ticks = Math.max(bucket.head.max_ticks, current.ackHead.ticks);
+              bucket.head.max_ms = Math.max(bucket.head.max_ms, observed - current.ackHead.since);
+            }
+          }
+          next.set(r.id, current);
         }
         const queue = {
           full_scope: head !== null,
@@ -230,6 +250,7 @@ export function monitor(old: Map<string, Row>, at: number) {
           fact_once: open.filter(r => r.fact && r.attempts === 1).length,
           fact_retry: open.filter(r => r.fact && r.attempts > 1).length,
           account_without_fact: open.filter(r => r.account && r.no_fact).length,
+          account_without_fact_once: ackOnce, account_without_fact_retry: ackRetry,
           same_open_attempts: unchanged, max_same_open_observed_ms: longest,
           same_head_fact_once: head ? sameHeadFactOnce : null,
           handoff: batch.filter(r => r.handoff).length, body_claimed: batch.filter(r => r.body_claimed).length,
