@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
-import { buckets, placement, stores } from './root-layout.ts';
+import { buckets, nodeInventory, placement, stores } from './root-layout.ts';
 
 type Mode = 'normal' | 'slow' | 'fail';
 const methods = new Set(['POST', 'PUT', 'GET', 'HEAD', 'DELETE']);
@@ -35,6 +35,7 @@ function rootMeter() {
     reads: 0, markers: 0, writes: 0, attempts: {} as Record<string, number>, stored: {} as Record<string, number>,
   }]));
   const written = new Set<string>(), readBack = new Set<string>();
+  const nodes = new Set<string>(), verifiedNodes = new Set<string>();
   return {
     observe(method: string, path: string, host?: string) {
       const key = path.split('?', 1)[0]!;
@@ -44,13 +45,18 @@ function rootMeter() {
         return;
       }
       const counts = traffic[role]!;
-      const kind = placement(key.slice(buckets[role].length + 2));
+      const physical = key.slice(buckets[role].length + 2);
+      const kind = placement(physical);
+      const node = kind === 'semanticNode' && role === 'active';
+      const afterNodeWrite = node && nodes.has(physical);
       const mutation = method !== 'GET' && method !== 'HEAD';
+      if (kind === 'semanticNode') {
+        if (!node) misplaced++;
+      } else if (mutation && ((role === 'active' && !['primary', 'cas', 'canary', 'bucket'].includes(kind))
+        || (role === 'staging' && !['staging', 'canary', 'bucket'].includes(kind)))) misplaced++;
       if (mutation) {
         counts.writes++;
         counts.attempts[kind] = (counts.attempts[kind] ?? 0) + 1;
-        if ((role === 'active' && !['primary', 'cas', 'semanticNode', 'canary', 'bucket'].includes(kind))
-          || (role === 'staging' && !['staging', 'canary', 'bucket'].includes(kind))) misplaced++;
       } else if (kind !== 'marker') {
         counts.reads++;
       }
@@ -63,6 +69,10 @@ function rootMeter() {
           if ((method === 'PUT' && !params.has('uploadId')) || (method === 'POST' && params.has('uploadId')))
             counts.stored[kind] = (counts.stored[kind] ?? 0) + 1;
         }
+        if (node && status === 200 && !path.includes('?')) {
+          if (method === 'PUT') nodes.add(physical);
+          if (method === 'GET' && afterNodeWrite) verifiedNodes.add(physical);
+        }
         if (method === 'GET' && kind === 'marker' && status === 200) counts.markers++;
         if (!raw || path.includes('?')) return;
         if (status !== 200) return;
@@ -73,6 +83,7 @@ function rootMeter() {
     report() {
       const pairs = [...readBack].filter(k => k.endsWith('/request.json') && readBack.has(k.replace(/request\.json$/, 'response.json')));
       return { epoch, oldReads: traffic.historical!.reads, oldWrites: traffic.historical!.writes,
+        nodeWrites: nodes.size, nodeReads: verifiedNodes.size, nodeDigest: nodeInventory(verifiedNodes),
         legacyWrites: traffic.legacy!.writes, traffic, unclassified, misplaced, written: written.size, readBack: readBack.size,
         pairs: pairs.map(k => createHash('sha256').update(k.split('/').at(-2)!).digest('hex')) };
     },

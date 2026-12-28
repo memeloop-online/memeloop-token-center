@@ -341,10 +341,12 @@ export async function run64(waveSql: (ids: string[]) => string,
       const pairs = new Set(report.pairs);
       const matched = ids.filter(id => pairs.has(sha256(id))).length;
       evidence({ phase: 'wave_active_roots', paired_put_then_get: matched, target: width,
+        node_writes: report.nodeWrites, node_read_after_write: report.nodeReads,
         old_write_attempts: report.unclassified === 0 ? report.oldWrites : null,
         legacy_write_attempts: report.unclassified === 0 ? report.legacyWrites : null,
         misplaced: report.misplaced, traffic: report.traffic });
       assert(matched === width && report.pairs.length === width && report.unclassified === 0
+        && report.nodeWrites > 0 && report.nodeReads === report.nodeWrites
         && report.oldWrites === 0 && report.legacyWrites === 0 && report.misplaced === 0);
     }
     assert(cleared && recheck.every(r => r.protected === 0 && r.leases_clear === true), 'cleanup incomplete');

@@ -1,9 +1,15 @@
+import { createHash } from 'node:crypto';
+
 // Full cutover requires staging distinct from all three durable sources.
 export const buckets = {
   active: 'image-e2e', historical: 'image-e2e-old', legacy: 'image-e2e-legacy', staging: 'image-e2e-staging',
 } as const;
 export type Store = keyof typeof buckets;
 export const stores = Object.keys(buckets) as Store[];
+
+export function nodeInventory(keys: Iterable<string>) {
+  return createHash('sha256').update(JSON.stringify([...keys].sort())).digest('hex');
+}
 
 // Physical keys only. Never publish a raw path, bucket or query string.
 export function placement(key: string) {

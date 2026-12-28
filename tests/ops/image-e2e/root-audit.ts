@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { activeIdentity, auditRoots, backendIdentity } from './retirement-contract.ts';
-import { buckets, placement, stores, type Store } from './root-layout.ts';
+import { buckets, nodeInventory, placement, stores, type Store } from './root-layout.ts';
 
 const rules = { version: 1, rules: [], defaults: {
   cas_backend_identity: activeIdentity, staging_backend_identity: backendIdentity(buckets.staging),
@@ -53,7 +53,8 @@ function inventory(role: Store) {
     tokens.add(token);
   }
   assert(Number.isSafeInteger(bytes));
-  return { count: entries.length, bytes, pages: tokens.size + 1, classes, digest: hash(JSON.stringify(entries.sort())) };
+  return { count: entries.length, bytes, pages: tokens.size + 1, classes, digest: hash(JSON.stringify(entries.sort())),
+    nodeDigest: nodeInventory([...keys].filter(key => placement(key) === 'semanticNode')) };
 }
 
 function checkConfiguration() {
@@ -131,8 +132,12 @@ async function main() {
       product_reads: traffic.reads, misplaced: stats.misplaced }));
     if (frozen) passed &&= unchanged && traffic.writes === 0 && traffic.reads > 0;
     passed &&= !list.classes.other && !list.classes.unqualified;
-    if (role === 'active') passed &&= (list.classes.semanticNode ?? 0) > 0 && traffic.stored.semanticNode > 0;
-    else passed &&= !list.classes.semanticNode;
+    if (role === 'active') {
+      const matched = list.nodeDigest === stats.nodeDigest && list.classes.semanticNode === stats.nodeReads;
+      console.log(JSON.stringify({ phase: 'root_semantic_nodes', written: stats.nodeWrites,
+        read_after_write: stats.nodeReads, inventory_matches: matched }));
+      passed &&= matched && stats.nodeWrites > 0 && stats.nodeReads === stats.nodeWrites && traffic.stored.semanticNode > 0;
+    } else passed &&= !list.classes.semanticNode;
   }
   const { active, staging } = stats.traffic;
   assert(passed && active.stored.cas > 0 && active.stored.primary > 0 && staging.stored.staging > 0);
