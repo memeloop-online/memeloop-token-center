@@ -831,10 +831,19 @@ impl Database {
             limit - (limit / 4).max(1)
         };
         let mut tasks = Vec::new();
-        // First attempts precede retries. A transient event cursor conflict
-        // must not send a recent, still-unwritten success to the backlog.
+        // Keep first attempts ahead of retries. Once event fences clear, a
+        // receipt from the independent facts lane still needs live publication.
+        let live_retry = if require_events {
+            " AND (statistics_outcome IS NULL OR (statistics_outcome = 'applied' AND account_projected_at IS NOT NULL))"
+        } else {
+            " AND statistics_outcome IS NULL"
+        };
         // Our own updated leases exclude prior picks in the same transaction.
-        for (live, filter) in [(true, " AND attempts = 0"), (true, ""), (false, "")] {
+        for (live, filter) in [
+            (true, " AND attempts = 0 AND statistics_outcome IS NULL"),
+            (true, live_retry),
+            (false, ""),
+        ] {
             let capacity = if live { live_limit } else { limit };
             let remaining = capacity - tasks.len() as i64;
             if remaining <= 0 {
@@ -842,7 +851,7 @@ impl Database {
             }
             let (success, order) = if live {
                 (
-                    " AND completed_at >= $5 AND statistics_outcome IS NULL AND status_code BETWEEN 200 AND 399 AND error_code = ''",
+                    " AND completed_at >= $5 AND status_code BETWEEN 200 AND 399 AND error_code = ''",
                     "completed_at DESC, request_id DESC",
                 )
             } else {
