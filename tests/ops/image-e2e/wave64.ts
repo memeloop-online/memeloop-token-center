@@ -243,7 +243,8 @@ export async function run64(waveSql: (ids: string[]) => string,
       JOIN conversation_projection_outbox c ON c.request_id=h.request_id
       JOIN proxy_operational_terminals o ON o.request_id=h.request_id
       WHERE h.source='native' AND h.request_id IN ('${ids.join("','")}')
-        AND h.head_revision=h.acknowledged_revision AND t.projected_at IS NOT NULL
+        AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$'
+        AND t.projected_at IS NOT NULL
         AND c.projected_at IS NOT NULL AND o.finished_event_pending=0;`;
     const background: Row[] = [];
     for (let attempt = 0; attempt < 90; attempt++) {
@@ -328,6 +329,25 @@ export async function run64(waveSql: (ids: string[]) => string,
     const strict = cleared ? await sample(j => verifyImageReadback(fixtures[j]!,
       { verifyPublished: true, waveSnapshot: true }, ok[j]!.id, ok[j]!.body)) : [];
     if (strict.some(r => r.status === 'rejected')) await diagnose('strict_failed');
+    // Logical retirement releases coverage before the reaper has observed a
+    // stable empty prefix. Do not count a verified hold as a cleaned object.
+    if (cleared) {
+      const physical = `SELECT json_build_object(
+        'writing',count(*) FILTER (WHERE state='writing'),
+        'pending',count(*) FILTER (WHERE state='cleanup_pending'),
+        'cleaned',count(*) FILTER (WHERE state='cleaned'))
+        FROM archive_staging_attempts
+        WHERE owner_kind='proxy_request' AND owner_id IN ('${ids.join("','")}');`;
+      for (let attempt = 0; attempt < 90 && now() - audited < 180_000; attempt++) {
+        const [state] = await pg.query(physical);
+        assert(state);
+        const done = state.writing === 0 && state.pending === 0;
+        if (done || attempt % 10 === 0)
+          evidence({ phase: 'wave_staging', elapsed_ms: now() - audited, ...state });
+        if (done) break;
+        await delay(Math.min(2000, Math.max(0, 180_000 - (now() - audited))));
+      }
+    }
     const recheck = await pg.query(sql);
     evidence({ phase: 'wave_audit', cleared, content_samples: strict.length,
       strict_passed: strict.filter(r => r.status === 'fulfilled').length, content_and_recheck_ms: now() - audited });
@@ -350,6 +370,7 @@ export async function run64(waveSql: (ids: string[]) => string,
         && report.oldWrites === 0 && report.legacyWrites === 0 && report.misplaced === 0);
     }
     assert(cleared && recheck.every(r => r.protected === 0 && r.leases_clear === true), 'cleanup incomplete');
+    assert(recheck.every(r => r.pending_cleanup === 0), 'staging cleanup incomplete');
     assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
   } catch (error) {
     // Even a non-200 or truncated stream can already own a durable receipt.

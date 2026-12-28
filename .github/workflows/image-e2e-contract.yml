@@ -35,6 +35,7 @@ jobs:
       INPUT_SHA: 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
       INPUT_RUN: '52378892981'
       INPUT_ID: '18085482462'
+      IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
     steps:
       - name: Require a full 64-lane wave for a requested root audit
         if: inputs.root_audit && env.IMAGE_ROOT_AUDIT != 'true'
@@ -111,8 +112,6 @@ jobs:
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
       - name: Start isolated synthetic mock
-        env:
-          IMAGE_WAVE: ${{ inputs.burst_size }}
         run: |
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
           for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
@@ -188,27 +187,25 @@ jobs:
       - name: Measure concurrent delivery and verify usage, events and published conversations
         id: burst
         if: inputs.burst
-        env:
-          IMAGE_WAVE: ${{ inputs.burst_size }}
-        continue-on-error: true
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify slow object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: slow
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify unavailable object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify durable retirement through exact receipts and formal session contents
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_REQUIRE_RETIRED: both
         run: node tests/ops/image-e2e/verify.ts
-      - name: Enforce concurrent verification independently of single-stream checks
-        if: ${{ !cancelled() && inputs.burst && steps.burst.outcome != 'success' }}
-        run: exit 1
       - name: Check history process and report batch counts without source contents
         if: ${{ !cancelled() && inputs.burst }}
         run: |
