@@ -2174,11 +2174,14 @@ async fn archive_session_body_with_result(
         .await?;
     }
     if exact.is_none() {
-        for side in ["request", "response"] {
+        for (side, prior) in [
+            ("request", Some(locators.request.as_str())),
+            ("response", locators.response.as_deref()),
+        ] {
             if let Some(object) = archive
                 .raw_capture_reference(tenant_id, request_id, side)
                 .await?
-                && !bind_capture(side, &object).await?
+                && !bind_capture(side, &object, prior).await?
             {
                 return Ok(false);
             }
