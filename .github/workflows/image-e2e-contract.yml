@@ -29,10 +29,10 @@ jobs:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_WORKER_FAIRNESS: ${{ inputs.burst && inputs.burst_size == 'worker-fairness' }}
       IMAGE_WAVE: ${{ inputs.burst && (inputs.burst_size == 'worker-fairness' && '64' || inputs.burst_size) || '' }}
-      INPUT_SHA: cbccaf1e3d683a131345818ff6163af860b89506
-      INPUT_RUN: '52389261817'
-      INPUT_ID: '18090522079'
-      INPUT_DIGEST: sha256:07519b3c8bfddc3694c46a4eb0ce7d03f50cd2555ce1322617beaccdafeb3573
+      INPUT_SHA: e0f7dafb852554c2ef13812cbd3443c61313d949
+      INPUT_RUN: '52392690503'
+      INPUT_ID: '18092460383'
+      INPUT_DIGEST: sha256:2a83df65abe67bb882a4f42d4d2cef74ab0918af38c56f8d57a1253c0738a286
     steps:
       - name: Reject an ambiguous worker comparison before provisioning
         if: ${{ inputs.burst_size == 'worker-fairness' && (!inputs.burst || inputs.pg_stat_statements) }}
