@@ -53,6 +53,9 @@ if (streams.size) {
   const sql = `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
+      'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
+      'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
+      'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND length(h.acknowledged_hash)>0,
       'stats',t.projected_at IS NOT NULL AND t.account_projected_at IS NOT NULL
         AND t.statistics_outcome='applied' AND t.status_code=200 AND t.created_at=r.created_at
         AND t.account_id=u.account_id AND t.reservation_id=u.id
@@ -81,6 +84,7 @@ if (streams.size) {
     LEFT JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
     LEFT JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.key_id=r.key_id AND o.tenant_id=r.tenant_id
     LEFT JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.tenant_id=r.tenant_id AND c.key_id=r.key_id
+    LEFT JOIN request_history_identities h ON h.source='native' AND h.request_id=r.id AND h.tenant_id=r.tenant_id AND h.key_id=r.key_id AND h.created_at=r.created_at
     WHERE r.id IN ('${ids.join("','")}'); ROLLBACK;`;
   const read = spawnSync('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
     '-U', 'token_center', '-d', 'token_center_test', '-c', sql], { encoding: 'utf8', timeout: 15_000 });
@@ -91,7 +95,7 @@ if (streams.size) {
   assert.deepEqual(new Set(rows.map(r => r.request_id)), new Set(ids));
   assert.equal(new Set(rows.map(r => r.reservation_id).filter(Boolean)).size, ids.length);
   for (const { requestId, keyId } of complete) assert(rows.some(r => r.request_id === requestId && r.key_id === keyId));
-  assert(rows.every(r => [r.stats, r.finished, r.body, r.usage].every(ok => ok === true)));
+  assert(rows.every(r => [r.stats, r.finished, r.body, r.usage, r.history_ack].every(ok => ok === true)));
 }
 const failure = results.find(r => r.status === 'rejected');
 if (failure) throw failure.reason;
