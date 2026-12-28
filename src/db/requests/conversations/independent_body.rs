@@ -8,22 +8,28 @@ pub(super) async fn try_lock(
     tx: &mut Transaction<'_, Any>,
     request_id: Uuid,
     owner: Uuid,
-) -> Result<bool, ConversationContentError> {
+) -> Result<Option<i64>, ConversationContentError> {
     if !crate::db::stats_lock::try_lock_request_stats_writer_in_transaction(tx).await? {
         return Err(ConversationContentError::WriterBusy("stats_shared_busy"));
     }
-    try_lock_membership(tx, request_id, Some(owner)).await
+    // Move the writer's terminal read before the join. Only return its time
+    // once the same projected terminal is locked for the rest of this tx.
+    let Some((created_at, Some(_))) = conversation_terminal_times(tx, request_id).await? else {
+        return Ok(None);
+    };
+    Ok(try_lock_membership(tx, request_id, Some(owner), created_at)
+        .await?
+        .then_some(created_at))
 }
 
-/// Identity publication already holds the eligible outbox row under the
-/// shared gate. It may move an unlinked fact, never acknowledge a body lease.
-pub(super) async fn try_lock_membership(
-    tx: &mut Transaction<'_, Any>,
-    request_id: Uuid,
-    body_owner: Option<Uuid>,
-) -> Result<bool, ConversationContentError> {
-    let request = request_id.to_string();
-    let row = sqlx::query(
+// Plan-time pruning even with a generic plan. Only the UTC day is literal;
+// every execution still fences the exact millisecond on both r and t.
+fn membership_sql(created_at: i64) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    let offset = created_at.rem_euclid(DAY_MS);
+    let first = created_at.saturating_sub(offset);
+    let last = created_at.saturating_add(DAY_MS - 1 - offset);
+    format!(
         r#"SELECT p.tenant_id,p.principal_id,p.key_id,p.hints_json,
                   p.upstream_response_id,o.id AS observation_id,
                   o.explicit_session_id,o.turn_id,o.parent_turn_id,u.parent_reference,
@@ -38,6 +44,7 @@ pub(super) async fn try_lock_membership(
            JOIN terminal_projection_outbox t ON t.request_id=p.request_id
                 AND t.tenant_id=p.tenant_id AND t.key_id=p.key_id AND t.projected_at IS NOT NULL
            JOIN request_records r ON r.id=p.request_id AND r.created_at=t.created_at
+                AND r.created_at=$3 AND r.created_at BETWEEN {first} AND {last}
                 AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id
            WHERE p.request_id=$1 AND p.projected_at IS NULL AND p.statistics_outcome IS NULL
              AND ($2::text IS NULL OR COALESCE(p.terminal_lease_owner,p.lease_owner)=$2)
@@ -49,12 +56,25 @@ pub(super) async fn try_lock_membership(
              AND ((o.id IS NULL AND r.conversation_cluster_id IS NULL
                    AND t.session_id='unlinked:' || p.key_id)
                OR (o.key_id=p.key_id AND k.cluster_id=t.session_id AND r.conversation_cluster_id=c.id))
-           FOR UPDATE OF p,r,t"#,
+           FOR UPDATE OF p,r,t"#
     )
-    .bind(&request)
-    .bind(body_owner.map(|owner| owner.to_string()))
-    .fetch_optional(&mut **tx)
-    .await?;
+}
+
+/// Identity publication already holds the eligible outbox row under the
+/// shared gate. It may move an unlinked fact, never acknowledge a body lease.
+pub(super) async fn try_lock_membership(
+    tx: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+    body_owner: Option<Uuid>,
+    created_at: i64,
+) -> Result<bool, ConversationContentError> {
+    let request = request_id.to_string();
+    let row = sqlx::query(sqlx::AssertSqlSafe(membership_sql(created_at)))
+        .bind(&request)
+        .bind(body_owner.map(|owner| owner.to_string()))
+        .bind(created_at)
+        .fetch_optional(&mut **tx)
+        .await?;
     let Some(row) = row else { return Ok(false) };
     let hints: ConversationHints = serde_json::from_str(&row.try_get::<String, _>("hints_json")?)
         .map_err(|_| AppError::internal("conversation_prepare_hints"))?;
@@ -170,4 +190,14 @@ pub(super) async fn try_lock_membership(
         return Ok(false);
     }
     Ok(true)
+}
+
+#[test]
+fn membership_statement_is_shared_only_within_a_utc_day() {
+    assert_eq!(membership_sql(0), membership_sql(86_399_999));
+    assert_eq!(membership_sql(-86_400_000), membership_sql(-1));
+    assert_ne!(membership_sql(-1), membership_sql(0));
+    assert_ne!(membership_sql(86_399_999), membership_sql(86_400_000));
+    assert!(membership_sql(i64::MIN).contains(&i64::MIN.to_string()));
+    assert!(membership_sql(i64::MAX).contains(&i64::MAX.to_string()));
 }
