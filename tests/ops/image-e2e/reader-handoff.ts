@@ -84,7 +84,8 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history')
   const args = role === 'migrate' ? ['--rm'] : ['-d', '--name', role === 'history' ? 'image-e2e-delivery' : name(role)];
   const command = role === 'migrate' ? ['migrate'] : role === 'history'
     ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16'] : ['serve', '--role', role];
-  docker(['run', '--network=host', '--tmpfs', '/tmp/spool:rw,mode=1777', ...args,
+  // A private on-disk container layer per role: no shared spool across restarts.
+  docker(['run', '--network=host', ...args,
     ...Object.keys(env).flatMap(key => ['-e', key]), id, ...command],
     env, role === 'migrate' ? 180_000 : 15_000);
 }
