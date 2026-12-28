@@ -34,15 +34,15 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Download the fixed PR 1813 merge binary
+      - name: Download the fixed PR 1812 merge binary
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: memory-binary-2d1a8a1bba67c11d1e6e58dd5334fc38b9b56dff
-          run-id: 52369592641
+          name: memory-binary-089e32a4c9c9c3aa69a8abddd81e3fd42920fbf4
+          run-id: 52374673681
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
       - name: Verify service input against the exact CI merge commit
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 2d1a8a1bba67c11d1e6e58dd5334fc38b9b56dff
+        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 089e32a4c9c9c3aa69a8abddd81e3fd42920fbf4
       - uses: ./.github/actions/setup-hosted-buildx
       - name: Assemble a local test image without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
