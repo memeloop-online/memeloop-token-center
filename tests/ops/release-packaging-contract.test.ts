@@ -259,12 +259,15 @@ test('the signed host and release HTTP checks share the verified installer and g
   const handoff = job.steps![setup - 1]!;
   assert.equal(handoff.id, 'fixture-download');
   assert.equal(handoff.if, "runner.environment == 'self-hosted' && needs.memory-binary.outputs.fixture_sha256 != ''");
-  assert.equal(handoff['continue-on-error'], undefined);
+  assert.equal(handoff['continue-on-error'], true);
+  assert.equal(handoff['timeout-minutes'], 5);
   assert.equal(handoff.with?.name, 'signed-host-installer-${{ github.sha }}');
   assert.equal(handoff.with?.path, '${{ runner.temp }}/signed-host-installer');
   assert.equal(job.steps![setup]?.env?.FIXTURE_SHA256, '${{ needs.memory-binary.outputs.fixture_sha256 }}');
+  assert.equal(job.steps![setup]?.env?.FIXTURE_DOWNLOAD, '${{ steps.fixture-download.outcome }}');
   inOrder(prepare, [
-    'crane config', 'org.opencontainers.image.revision', 'if [[ -n "${FIXTURE_SHA256:-}" ]]',
+    'for attempt in 1 2 3', 'if [[ "$attempt" == 1 && "${FIXTURE_DOWNLOAD:-}" == failure ]]', 'continue',
+    'crane config', 'org.opencontainers.image.revision', 'if [[ "${FIXTURE_DOWNLOAD:-}" == success ]]',
     '[[ "$FIXTURE_SHA256" =~ ^[a-f0-9]{64}$ ]]', 'install -m600 "$bundle" installer.tar',
     'echo "$FIXTURE_SHA256  installer.tar" | sha256sum --check --strict',
     '"$MTC_FIXTURE_INSTALLER" "$MTC_FIXTURE_INSTALLER_REVISION" > expected-source',
@@ -725,8 +728,8 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(memoryBinary?.needs, undefined);
   assert.deepEqual(memoryBinary?.outputs, {
     memory: '${{ steps.memory-scope.outputs.memory }}',
-    gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
     fixture_sha256: "${{ steps.fixture-upload.outcome == 'success' && steps.fixture-pack.outputs.sha256 || '' }}",
+    gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
   });
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   const compressedGateway = '${{ runner.temp }}/http-gateway/memeloop-token-center.xz';
@@ -774,7 +777,14 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(memoryDockerBuild?.if, buildGateway);
   const [pack, upload, ...scopedSteps] = memoryBinary!.steps!.slice(memoryBinary!.steps!.indexOf(memoryScope!) + 1);
   assert.equal(pack?.id, 'fixture-pack');
-  assert.equal(pack?.if, "steps.memory-scope.outputs.rust == 'true'");
+  assert.equal(pack?.if?.replace(/\s+/g, ' '), [
+    "steps.memory-scope.outputs.rust == 'true' && github.repository == 'memeloop-online/memeloop-token-center' &&",
+    "github.triggering_actor == github.actor && ((github.event_name == 'push' && github.ref == 'refs/heads/master') ||",
+    "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&",
+    "github.event.pull_request.user.type == 'User' && github.event.sender.type == 'User'))",
+  ].join(' '));
+  assert.equal(pack?.['continue-on-error'], true);
+  assert.equal(pack?.['timeout-minutes'], 2);
   const pins = parsed.jobs!['signed-host-contracts']!.env!;
   assert.deepEqual(pack?.env, { image: pins.MTC_FIXTURE_INSTALLER, revision: pins.MTC_FIXTURE_INSTALLER_REVISION });
   inOrder(pack?.run ?? '', [
