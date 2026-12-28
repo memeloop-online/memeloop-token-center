@@ -288,14 +288,24 @@ async fn postgres_worker_commits_new_and_old_facts_while_events_are_blocked() {
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].request_id, middle);
+    assert!(
+        db.claim_terminal_stats_batch(Uuid::now_v7(), 4)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     cursor.rollback().await.unwrap();
     // A settled envelope can follow the operational one on a later pass.
     db.publish_pending_proxy_started_events().await.unwrap();
     db.publish_pending_proxy_started_events().await.unwrap();
-    let owner = Uuid::now_v7();
-    let notifications = db.claim_terminal_stats_write_tasks(owner, 4).await.unwrap();
-    for (id, reservation) in [(oldest, oldest_reservation), (newest, newest_reservation)] {
-        assert!(notifications.contains(&id));
+    // The first ordered turn is live even though both facts are already
+    // applied. The next single-slot turn still serves the FIFO backlog.
+    for (id, reservation) in [(newest, newest_reservation), (oldest, oldest_reservation)] {
+        let owner = Uuid::now_v7();
+        assert_eq!(
+            db.claim_terminal_stats_write_tasks(owner, 1).await.unwrap(),
+            [id]
+        );
         assert!(
             db.write_claimed_terminal_stats_task(owner, id)
                 .await
