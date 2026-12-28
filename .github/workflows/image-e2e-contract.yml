@@ -10,6 +10,15 @@ on:
         description: Exercise simultaneous independent streams and verify their background work
         type: boolean
         default: false
+      burst_size:
+        description: '16: all contents; 64: simultaneous streams, all SQL records and eight content samples'
+        type: choice
+        options: ['16', '64']
+        default: '16'
+      pg_stat_statements:
+        description: Report planning and execution costs for the 64-stream run
+        type: boolean
+        default: false
   pull_request:
     paths:
       - .github/workflows/image-e2e-contract.yml
@@ -23,6 +32,8 @@ jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -51,10 +62,16 @@ jobs:
           echo "E2E_S3_PASSWORD=$s3pass" >> "$GITHUB_ENV"
       - name: Start isolated PostgreSQL
         run: |
-          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine
+          pg_args=()
+          if [[ "$IMAGE_PGSS" == true ]]; then
+            pg_args=(-c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=top -c pg_stat_statements.track_utility=off -c pg_stat_statements.track_planning=on)
+          fi
+          docker run -d --name image-e2e-postgres -p 127.0.0.1:5432:5432 -e POSTGRES_USER=token_center -e POSTGRES_PASSWORD="$E2E_PG_PASSWORD" -e POSTGRES_DB=token_center_test postgres:16-alpine "${pg_args[@]}"
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
       - name: Start isolated synthetic mock
+        env:
+          IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
         run: |
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
           for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
@@ -107,25 +124,29 @@ jobs:
       - name: Measure concurrent delivery and verify usage, events and published conversations
         id: burst
         if: inputs.burst
-        continue-on-error: true
+        env:
+          IMAGE_WAVE: ${{ inputs.burst_size }}
         run: node tests/ops/image-e2e/burst.ts
+      # Keep the failure on the step that detected it. Still collect the
+      # independent single-stream checks after a failed concurrency probe.
       - name: Verify stream, request, usage, session and both archives
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify slow object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: slow
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify unavailable object publication preserves complete stream
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify durable retirement through exact receipts and formal session contents
+        if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
         env:
           E2E_REQUIRE_RETIRED: both
         run: node tests/ops/image-e2e/verify.ts
-      - name: Enforce concurrent verification independently of single-stream checks
-        if: ${{ !cancelled() && inputs.burst && steps.burst.outcome != 'success' }}
-        run: exit 1
       - name: Check history process and report batch counts without source contents
         if: ${{ !cancelled() && inputs.burst }}
         run: |
