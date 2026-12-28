@@ -1,0 +1,397 @@
+/** Manual, disposable GHA fixture. No configurable host, customer data or business SQL writes. */
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { evidence, runImageContract, sha256 } from './image-contract.ts';
+import { readerIdentity } from './retirement-contract.ts';
+
+assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && readerIdentity);
+const { E2E_PG_PASSWORD: pg, E2E_S3_PASSWORD: s3, E2E_KEY_PEPPER: pepper, E2E_SERVICE_TOKEN: service } = process.env;
+assert(pg && s3 && service && pepper && /^[a-f0-9]{40}$/.test(pg));
+const old = '9d5ff3ef94e7d86ab1823f2f82f3965380d50539';
+const next = process.env.PR_BINARY === 'true' ? '054c63ce40630e0e7cc686ec73d62f5e11df2196' : 'b4c5702e2b3a798fc7e2c19c19f201f1085f6a3e';
+const registry = 'ghcr.io/memeloop-online/memeloop-token-center@sha256:';
+const ports = { gateway: 18080, control: 18081, worker: 18083, 'conversation-projector': 18084 };
+type Role = keyof typeof ports;
+const psql = ['image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1', '-U', 'token_center', '-d', 'token_center_test'];
+let phase = 'input';
+
+function docker(args: string[], env: NodeJS.ProcessEnv = {}, timeout = 20_000, input?: string) {
+  const result = spawnSync('docker', args, { encoding: 'utf8', timeout, input, env: { PATH: process.env.PATH, ...env } });
+  assert.equal(result.status, 0, 'isolated docker command failed');
+  return result.stdout.trim();
+}
+function sql(query: string) {
+  return docker(['exec', '-i', ...psql], {}, 10_000,
+    `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout='5s'; ${query}; ROLLBACK;`);
+}
+async function until(seconds: number, check: () => boolean | Promise<boolean>) {
+  const end = performance.now() + seconds * 1000;
+  while (!await check()) {
+    assert(performance.now() < end, 'convergence deadline');
+    await delay(750);
+  }
+}
+function image(ref: string, revision: string) {
+  if (ref.startsWith(registry)) docker(['pull', '--platform=linux/amd64', ref], {}, 180_000);
+  const [id, arch, label] = docker(['image', 'inspect', '--format',
+    '{{.Id}} {{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}', ref]).split(' ');
+  assert(id && /^sha256:[a-f0-9]{64}$/.test(id) && arch === 'amd64' && label === revision);
+  evidence({ phase: 'image', revision, ref, id });
+  return id;
+}
+
+const buckets = { MTC_S3: 'image-e2e', MTC_ARCHIVE_OBJECT_S3: 'image-e2e-active',
+  MTC_ARCHIVE_HISTORICAL_OBJECT_S3: 'image-e2e-old', MTC_ARCHIVE_STAGING_S3: 'image-e2e-stage' };
+function storage(operation: string, bucket: string, prefix?: string) {
+  const result = spawnSync('aws', ['s3api', operation, '--endpoint-url', 'http://127.0.0.1:19000',
+    '--region', 'us-east-1', '--bucket', bucket, '--no-paginate', '--output', 'json',
+    ...(prefix ? ['--prefix', prefix] : [])], { encoding: 'utf8', timeout: 10_000,
+    env: { PATH: process.env.PATH, AWS_EC2_METADATA_DISABLED: 'true', AWS_PAGER: '', AWS_MAX_ATTEMPTS: '1',
+      AWS_ACCESS_KEY_ID: 'rustfs-test-fixture', AWS_SECRET_ACCESS_KEY: s3 } });
+  assert.equal(result.status, 0);
+  const page = JSON.parse(result.stdout || '{}');
+  if (prefix) assert(page.IsTruncated === false && page.KeyCount === (page.Contents ?? []).length);
+  return (page.Contents ?? []) as { Key: string; ETag: string; Size: number }[];
+}
+
+const name = (role: Role) => role === 'gateway' ? 'image-e2e-service' : `image-e2e-${role}`;
+function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history') {
+  const env: NodeJS.ProcessEnv = {
+    MTC_DATABASE_URL: `postgres://mtc_fixture:${pg}@127.0.0.1:5432/token_center_test`,
+    MTC_SERVICE_TOKEN: service, MTC_KEY_PEPPER: pepper, MTC_ALLOW_OAUTH_LOOPBACK: 'true',
+    MTC_RESPONSES_REQUEST_SPOOL_PATH: '/tmp/spool',
+    MTC_RUN_MIGRATIONS_ON_START: 'false', MTC_TERMINAL_PROJECTION_ENABLED: 'true',
+    MTC_DEFERRED_REQUEST_EVENTS: 'terminal_and_archive', MTC_REQUEST_HISTORY_URL: 'http://127.0.0.1:8123',
+    MTC_ARCHIVE_BACKEND: 's3', MTC_ARCHIVE_RESPONSE_WRITE_RULES: JSON.stringify({
+      version: 1, rules: [], ...(bridge ? { staging_rollout: 'reader' } : {}),
+      defaults: { cas_backend_identity: readerIdentity,
+        ...(bridge ? { staging_backend_identity: readerIdentity, legacy_root_writes: true } : {}) },
+    }),
+  };
+  for (const [prefix, bucket] of Object.entries(buckets)) {
+    if (!bridge && prefix === 'MTC_ARCHIVE_STAGING_S3') continue;
+    Object.assign(env, { [`${prefix}_ENDPOINT`]: 'http://127.0.0.1:19001', [`${prefix}_BUCKET`]: bucket,
+      [`${prefix}_REGION`]: 'us-east-1', [`${prefix}_ALLOW_HTTP`]: 'true',
+      [`${prefix}_ACCESS_KEY`]: 'rustfs-test-fixture', [`${prefix}_SECRET_KEY`]: s3 });
+  }
+  if (role !== 'migrate' && role !== 'history') env.MTC_LISTEN = `127.0.0.1:${ports[role]}`;
+  if (role === 'conversation-projector') Object.assign(env, {
+    MTC_DATABASE_MAX_CONNECTIONS: '4', MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS: '2',
+    MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1', MTC_PROJECTION_BATCH_LIMIT: '4',
+  });
+  const args = role === 'migrate' ? ['--rm'] : ['-d', '--name', role === 'history' ? 'image-e2e-delivery' : name(role)];
+  const command = role === 'migrate' ? ['migrate'] : role === 'history'
+    ? ['request-history', 'deliver-incremental', '--enabled', '--page-size', '16'] : ['serve', '--role', role];
+  docker(['run', '--network=host', '--tmpfs', '/tmp/spool:rw,mode=1777', ...args,
+    ...Object.keys(env).flatMap(key => ['-e', key]), id, ...command],
+    env, role === 'migrate' ? 180_000 : 15_000);
+}
+async function start(id: string, bridge: boolean, role: Role) {
+  launch(id, bridge, role);
+  await until(75, async () => {
+    const reply = await fetch(`http://127.0.0.1:${ports[role]}/readyz`, { signal: AbortSignal.timeout(2000) }).catch(() => null);
+    await reply?.body?.cancel();
+    return reply?.status === 200;
+  });
+  evidence({ phase, ready: role, bridge });
+}
+function stop(role: Role | 'history', fault = false) {
+  const container = role === 'history' ? 'image-e2e-delivery' : name(role);
+  assert(!fault || role === 'gateway');
+  // Never count a forced stop as a clean writer handoff.
+  docker(fault ? ['kill', container] : ['stop', '--time', '75', container], {}, 85_000);
+  assert.equal(docker(['inspect', '--format', '{{.State.ExitCode}} {{.State.OOMKilled}}', container]),
+    fault ? '137 false' : '0 false');
+  docker(['rm', container]);
+}
+
+// The release migrator checks the full key order and predicates on every invocation.
+// Also require the actual post-commit catalog: migration 178 alone is insufficient.
+function schema(generation: 177 | 178) {
+  const row = JSON.parse(sql(`WITH expected(idx,tbl) AS (VALUES
+    ('terminal_pending_fact_order_idx','terminal_projection_outbox'),
+    ('terminal_projection_session_idx','terminal_projection_outbox'),
+    ('conversation_semantic_retirement_due_idx','conversation_projection_outbox'),
+    ('archive_staging_eligible_cleanup_idx','archive_staging_attempts'),
+    ('archive_staging_writing_owner_idx','archive_staging_attempts'))
+    SELECT json_build_object(
+      'generation',(SELECT max(version) FROM schema_migrations),
+      'base',(SELECT json_agg(row_to_json(m) ORDER BY version) FROM schema_migrations m WHERE version<=177),
+      'started',(SELECT source_digest FROM request_started_duty_receipt WHERE singleton=1
+         AND contract='proxy.started-duty.v1/replaces-164' AND NOT legacy_writers_active AND legacy_sweep_complete),
+      'quota',EXISTS(SELECT FROM schema_migrations WHERE version=178 AND name='upstream_quota_history'),
+      'relation',to_regclass('upstream_quota_history') IS NOT NULL,
+      'present',count(to_regclass(idx)), 'ready',count(*) FILTER (WHERE i.indrelid=to_regclass(tbl)
+        AND i.indisvalid AND i.indisready AND i.indislive),
+      'upgrade',(SELECT row_to_json(m) FROM schema_migrations m WHERE version=178),
+      'definitions',json_agg(json_build_array(i.indexrelid,pg_get_indexdef(i.indexrelid)) ORDER BY idx),
+      'building',(SELECT count(*) FROM pg_stat_progress_create_index WHERE datname=current_database()))
+    FROM expected LEFT JOIN pg_index i ON i.indexrelid=to_regclass(idx)`));
+  const upgraded = generation === 178;
+  assert(row.generation === generation && row.base.at(-1).name === 'model_route_context_window');
+  assert(/^[a-f0-9]{64}$/.test(row.started) && row.quota === upgraded && row.relation === upgraded);
+  assert(row.present === (upgraded ? 5 : 0) && row.ready === row.present && row.building === 0);
+  evidence({ phase, generation, indexes_ready: row.ready, quota: row.quota });
+  return { prefix: sha256(JSON.stringify([row.base, row.started])), indexes: sha256(JSON.stringify([row.upgrade, row.definitions])) };
+}
+
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const barrier = `SELECT pid FROM pg_locks JOIN pg_stat_activity USING(pid)
+  WHERE application_name='handoff-gate' AND relation='ledger_entries'::regclass AND mode='ShareLock' AND granted`;
+async function holdBilling() {
+  // Key creation (including its grant) has finished. Only the synthetic usage insert must wait.
+  const gate = spawn('docker', ['exec', '-i', '-e', 'PGAPPNAME=handoff-gate', ...psql], {
+    stdio: ['pipe', 'ignore', 'ignore'], env: { PATH: process.env.PATH },
+  });
+  const closed = new Promise(resolve => gate.once('close', resolve));
+  gate.stdin.on('error', () => { /* checked by close status and pg_locks */ });
+  gate.stdin.write("BEGIN; SET LOCAL idle_in_transaction_session_timeout='150s'; SET LOCAL lock_timeout='5s'; LOCK TABLE ledger_entries IN SHARE MODE;\n");
+  try {
+    await until(10, () => /^\d+$/.test(sql(barrier)));
+  } catch (error) {
+    gate.stdin.end();
+    throw error;
+  }
+  return async () => {
+    gate.stdin.end('ROLLBACK;\n');
+    assert.equal(await closed, 0);
+    assert.equal(sql(barrier), '');
+  };
+}
+
+const claimDigest = `md5(jsonb_build_array(p.request_id,p.tenant_id,p.key_id,p.account_id,p.reservation_id,
+  p.owner_token,p.fence,p.contract_digest,o.receipt_id,o.operational_digest)::text)`;
+function pending(id: string, key: string) {
+  assert(uuid.test(id) && uuid.test(key));
+  const text = sql(`SELECT json_build_object('receipt',o.receipt_id,'tenant',o.tenant_id,
+      'claim',${claimDigest})
+    FROM pending_proxy_settlements p JOIN proxy_operational_terminals o
+      USING(request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest)
+    JOIN usage_reservations u ON u.id=p.reservation_id AND u.account_id=p.account_id AND u.key_id=p.key_id
+    WHERE p.request_id='${id}' AND p.key_id='${key}' AND o.status_code=200 AND p.state='pending'
+      AND p.applied_at IS NULL AND u.status='reserved' AND u.settled_at IS NULL
+      AND NOT EXISTS (SELECT FROM ledger_entries WHERE source=u.id AND kind='usage')`);
+  if (!text) return null;
+  const row = JSON.parse(text);
+  assert(uuid.test(row.tenant) && uuid.test(row.receipt));
+  return row as { tenant: string; receipt: string; claim: string };
+}
+
+function durable(id: string, key: string) {
+  const row = pending(id, key);
+  if (!row) return null;
+  const receipts = storage('list-objects-v2', buckets.MTC_S3, 'terminal-receipts/v1/')
+    .filter(entry => entry.Key.endsWith(`/${row.receipt}.json`) && entry.Size > 0);
+  const prefix = `tenants/${row.tenant}/raw/v1/${id}/`;
+  const roots = storage('list-objects-v2', buckets.MTC_S3, prefix);
+  if (receipts.length !== 1 || !['request', 'response'].every(side =>
+    roots.some(entry => entry.Key === `${prefix}${side}.json` && entry.Size > 0))) return null;
+  return { ...row, version: receipts[0]!.ETag };
+}
+
+// The live writer must no longer be able to settle when the gate is released.
+async function drained() {
+  await until(30, () => sql(`SELECT count(*) FROM pg_stat_activity
+    WHERE datname=current_database() AND usename='mtc_fixture'`) === '0');
+}
+async function interrupt(id: string, key: string) {
+  phase = 'old-remote-receipt';
+  await until(60, () => durable(id, key) !== null && sql(`SELECT EXISTS(
+    SELECT FROM pg_locks WHERE relation='ledger_entries'::regclass AND NOT granted
+      AND mode='RowExclusiveLock' AND (${barrier})=ANY(pg_blocking_pids(pid)))`) === 't');
+  const before = pending(id, key);
+  assert(before);
+  stop('gateway', true);
+  await drained();
+  const proof = durable(id, key);
+  assert(proof && proof.claim === before.claim && proof.version);
+  assert(/^\d+$/.test(sql(barrier)));
+  evidence({ phase, raw_sides: 2, remote_receipts: 1, charged: 0, old_connections: 0, ledger_wait_confirmed: true });
+  return proof;
+}
+
+function settled(id: string, key: string) {
+  assert(uuid.test(id) && uuid.test(key));
+  const text = sql(`SELECT json_build_object('claim',${claimDigest},'receipt',p.receipt_id,
+      'financial',md5(jsonb_build_array(l,u,p.receipt_digest,p.applied_at)::text))
+    FROM pending_proxy_settlements p JOIN proxy_operational_terminals o
+      USING(request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest)
+    JOIN usage_reservations u ON u.id=p.reservation_id AND u.key_id=p.key_id AND u.account_id=p.account_id
+    JOIN ledger_entries l ON l.source=u.id AND l.key_id=u.key_id AND l.account_id=u.account_id
+    WHERE p.request_id='${id}' AND p.key_id='${key}' AND p.state='applied' AND p.receipt_id=o.receipt_id
+      AND o.status_code=200 AND p.status_code=200 AND p.applied_at IS NOT NULL AND length(p.receipt_digest)>0
+      AND u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=4 AND p.cost_micros=u.actual_micros
+      AND l.kind='usage' AND l.amount_micros=-4 AND l.idempotency_key='metered-usage:'||u.id
+      AND (SELECT count(*) FROM ledger_entries WHERE source=u.id AND kind='usage')=1`);
+  return text ? JSON.parse(text) : null;
+}
+
+async function published(id: string, key: string) {
+  assert(uuid.test(id) && uuid.test(key));
+  const read = sql(`WITH verified AS (
+      SELECT r.id,r.tenant_id,r.created_at,r.key_id FROM request_records r
+      JOIN request_record_locators l ON l.id=r.id AND l.created_at=r.created_at AND l.tenant_id=r.tenant_id AND l.key_id=r.key_id
+      JOIN proxy_operational_terminals o ON o.request_id=r.id AND o.request_created_at=r.created_at
+        AND o.key_id=r.key_id AND o.tenant_id=r.tenant_id AND o.reservation_id=r.reservation_id
+      JOIN terminal_projection_outbox t ON t.request_id=r.id AND t.created_at=r.created_at AND t.key_id=r.key_id
+        AND t.tenant_id=r.tenant_id AND t.account_id=o.account_id AND t.reservation_id=r.reservation_id
+      JOIN request_stats_facts f ON f.request_id=r.id AND f.key_id=r.key_id AND f.tenant_id=r.tenant_id AND f.created_at=r.created_at
+      JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.tenant_id=r.tenant_id AND c.key_id=r.key_id
+      WHERE r.id='${id}' AND r.key_id='${key}' AND r.status_code=200 AND r.completed_at IS NOT NULL
+        AND r.cost_micros=4 AND f.cost_micros=4 AND t.cost_micros=4 AND f.input_tokens=2 AND f.output_tokens=1
+        AND o.finished_event_pending=0 AND o.finished_event_envelope_json IS NULL
+        AND l.finished_event_envelope_json IS NULL AND l.archive_event_envelope_json IS NULL
+        AND t.statistics_outcome='applied' AND t.account_projected_at IS NOT NULL AND t.projected_at IS NOT NULL
+        AND c.projected_at IS NOT NULL AND c.statistics_outcome='session_body'
+    ), expected AS (
+      SELECT 'native' AS source,id,tenant_id,created_at,key_id FROM verified UNION ALL
+      SELECT 'event',e.event_id,e.tenant_id,e.event_at,e.key_id FROM request_events e
+      JOIN verified v ON e.request_id=v.id AND e.tenant_id=v.tenant_id AND e.key_id=v.key_id WHERE e.event_kind='finished'
+    )
+    SELECT json_build_object('id',e.id,'tenant',e.tenant_id,'key',e.key_id,'source',e.source,
+      'ts',e.created_at::text,'rev',h.head_revision::text,'hash',h.acknowledged_hash)
+    FROM expected e LEFT JOIN request_history_identities h ON h.source=e.source AND h.request_id=e.id
+      AND h.tenant_id=e.tenant_id AND h.key_id=e.key_id AND h.created_at=e.created_at
+      AND h.head_revision=h.acknowledged_revision AND h.head_revision>0
+    WHERE (SELECT mode FROM request_history_state WHERE id=1)='clickhouse' ORDER BY e.source`);
+  if (!read) return null;
+  const rows = read.split('\n').map(line => JSON.parse(line));
+  assert(rows.length <= 2);
+  if (rows.length !== 2 || !rows.every(row => row.hash?.length === 64)) return null;
+  assert(rows[0].source === 'event' && uuid.test(rows[0].id) && rows[1].source === 'native' && rows[1].id === id);
+  const response = await fetch('http://127.0.0.1:8123/', { method: 'POST', signal: AbortSignal.timeout(5000),
+    body: `SELECT toString(request_id) AS id,toString(tenant_id) AS tenant,toString(key_id) AS key,source,
+      toString(created_at) AS ts,toString(revision) AS rev,snapshot_hash AS hash
+      FROM request_history_v1 FINAL WHERE deleted=0 AND request_id IN ('${id}','${rows[0].id}')
+      AND source IN ('native','event') ORDER BY source FORMAT JSONEachRow` });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.text()).trim().split('\n').map(line => JSON.parse(line)), rows);
+  return rows[0].id as string;
+}
+
+type Stream = Awaited<ReturnType<typeof runImageContract>>;
+async function checkpoint({ requestId, keyId }: Stream) {
+  const payment = settled(requestId, keyId);
+  assert(payment);
+  let event: string | null = null;
+  await until(90, async () => Boolean(event = await published(requestId, keyId)));
+  return { payment, event };
+}
+
+async function prepare(oldImage: string, candidate: string) {
+  phase = 'old-177';
+  for (const bucket of Object.values(buckets).slice(1)) storage('create-bucket', bucket);
+  // A disconnected PostgreSQL client may leave a waiter until lock_timeout.
+  // Keep the fence held past that deadline; never unlock with an old backend alive.
+  docker(['exec', '-i', ...psql], {}, 10_000, `CREATE ROLE mtc_fixture LOGIN NOSUPERUSER PASSWORD '${pg}';
+    ALTER ROLE mtc_fixture SET lock_timeout='10s';
+    ALTER DATABASE token_center_test OWNER TO mtc_fixture;`);
+  launch(oldImage, false, 'migrate');
+  const base = schema(177);
+  await start(oldImage, false, 'gateway');
+  const install = spawnSync(process.execPath, ['tests/ops/projector-delivery-reader/install.ts'], {
+    timeout: 180_000, env: { PATH: process.env.PATH, GITHUB_ACTIONS: 'true', E2E_HISTORY_IMAGE: '1', E2E_PG_PASSWORD: pg },
+  });
+  assert.equal(install.status, 0);
+  launch(oldImage, false, 'history');
+  await start(oldImage, false, 'control');
+  await start(oldImage, false, 'worker');
+  const original = await runImageContract({ verifyPublished: true });
+  const baseline = await checkpoint(original);
+  stop('worker');
+  phase = 'reader-on-177';
+  await start(candidate, true, 'worker');
+  assert.deepEqual(schema(177), base);
+  // Old gateway produces, the replacement Worker publishes, old readers consume.
+  const mixed = await runImageContract({ verifyPublished: true });
+  const observed = await checkpoint(mixed);
+  assert.deepEqual(await checkpoint(original), baseline);
+  stop('worker');
+  stop('history');
+  evidence({ phase, original: 1, mixed: 1, old_worker_graceful: true });
+  return { base, prior: [{ stream: original, proof: baseline }, { stream: mixed, proof: observed }] };
+}
+
+async function main() {
+  const oldImage = image(registry + 'b6976b2bbb0483eca8fd0ba9ac53731bec28314ec922e7f16f5d094feda6087d', old);
+  const candidate = image(process.env.PR_BINARY === 'true' ? 'reader-control:verified'
+    : registry + '8ec7b542508f9143202466855bba87bb9e7e4551622885a5ec44797725a3b8b7', next);
+  const { base, prior } = await prepare(oldImage, candidate);
+  let release: Awaited<ReturnType<typeof holdBilling>> | undefined;
+  phase = 'gate-after-grant';
+  const interrupted = await runImageContract({
+    verifyPublished: true,
+    beforeStream: async () => {
+      stop('control');
+      release = await holdBilling();
+    },
+    afterStream: async (id, key) => {
+      assert(release);
+      const proof = await interrupt(id, key);
+      await release();
+      release = undefined;
+      phase = 'migrate-178';
+      assert.deepEqual(schema(177), base);
+      launch(candidate, true, 'migrate');
+      const upgraded = schema(178);
+      assert.equal(upgraded.prefix, base.prefix);
+      launch(candidate, true, 'migrate');
+      assert.deepEqual(schema(178), upgraded);
+      await drained();
+      assert.deepEqual(durable(id, key), proof);
+      phase = 'worker-only-recovery';
+      await start(candidate, true, 'worker');
+      try {
+        await until(120, () => Boolean(settled(id, key)));
+      } catch {
+        evidence({ phase, still_pending: Boolean(pending(id, key)),
+          unknown: sql(`SELECT EXISTS(SELECT FROM pending_proxy_settlements
+            WHERE request_id='${id}' AND unknown_reason IS NOT NULL)`) === 't',
+          remote_still_present: Boolean(durable(id, key)) });
+        throw new Error('settlement not proved');
+      }
+      const recovered = settled(id, key);
+      assert(recovered.claim === proof.claim && recovered.receipt === proof.receipt);
+      evidence({ phase, recovered: 1, original_receipt: true, usage_entries: 1, cost_micros: 4 });
+      phase = 'reader-on-178';
+      launch(candidate, true, 'history');
+      await start(candidate, true, 'conversation-projector');
+      await start(candidate, true, 'control');
+      await start(candidate, true, 'gateway');
+      assert.deepEqual(settled(id, key), recovered);
+    },
+  }).finally(async () => { if (release) await release(); });
+  prior.push({ stream: interrupted, proof: await checkpoint(interrupted) });
+  phase = 'restart';
+  stop('conversation-projector');
+  stop('worker');
+  await start(candidate, true, 'worker');
+  await start(candidate, true, 'conversation-projector');
+  // Require real post-restart work, not merely a second readiness response.
+  const fresh = await runImageContract({ verifyPublished: true });
+  prior.push({ stream: fresh, proof: await checkpoint(fresh) });
+  for (const { stream, proof } of prior) {
+    assert(stream.rereadPublished);
+    await stream.rereadPublished();
+    assert.deepEqual(await checkpoint(stream), proof);
+  }
+  assert.equal(new Set(prior.map(row => row.stream.requestId)).size, 4);
+  assert.equal(new Set(prior.map(row => row.proof.event)).size, 4);
+  const markers = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line).marker_sha256);
+  assert.deepEqual(markers.sort(), prior.map(({ stream }) => sha256(`synthetic image e2e ${stream.nonce}`)).sort());
+  assert.equal(sql(`SELECT count(*) FROM ledger_entries WHERE kind='usage'`), '4');
+  assert.equal(sql(`SELECT count(*) FROM pending_proxy_settlements WHERE state='pending'`), '0');
+  assert.equal(storage('list-objects-v2', buckets.MTC_ARCHIVE_OBJECT_S3, 'archive-primary/v1/').length, 0);
+  assert.equal(schema(178).prefix, base.prefix);
+  evidence({ phase: 'accepted', old, next, upgrade: '177->178', indexes: 5, recovered: 1,
+    streams: 4, usage_entries: 4, finished: 4, bodies: 4, history_pairs: 4, replayed: 0 });
+}
+
+main().catch(() => {
+  // No service logs, object keys, SQL, request payloads or credential-bearing errors.
+  evidence({ phase, next, accepted: false });
+  process.exitCode = 1;
+});

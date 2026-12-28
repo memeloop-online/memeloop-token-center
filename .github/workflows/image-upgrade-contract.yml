@@ -3,15 +3,23 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: Exact candidate image digest
+        description: '163→165 image digest, reader-177-178 (b4 release), or reader-177-178-pr1814 (fixed PR binary)'
         required: true
         type: string
 permissions:
   contents: read
+  actions: read
 jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      READER: ${{ inputs.image == 'reader-177-178' || inputs.image == 'reader-177-178-pr1814' }}
+      PR_BINARY: ${{ inputs.image == 'reader-177-178-pr1814' }}
+      INPUT_SHA: 054c63ce40630e0e7cc686ec73d62f5e11df2196
+      INPUT_HEAD: 7f410991cf3c5a0f77401eb2a735ba175fb3f0ad
+      INPUT_RUN: '52371241991'
+      INPUT_ID: '18081764806'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -19,10 +27,58 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
+      - name: Verify the optional compatibility control, not a release
+        if: env.PR_BINARY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
+            jq -e '.head_sha == env.INPUT_HEAD and .event == "pull_request" and .run_attempt == 1
+              and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
+              and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/161987726572" |
+            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .name == "memory-binary" and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
+            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("memory-binary-" + env.INPUT_SHA)
+              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_HEAD
+              and .digest == "sha256:501c65b33e09742a1d248c12ae21cbfc34a2b7ad997a109f2cee951f35449030"'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: env.PR_BINARY == 'true'
+        with:
+          artifact-ids: ${{ env.INPUT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: ${{ env.INPUT_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release-service-input
+      - name: Verify sealed service and binary manifests
+        if: env.PR_BINARY == 'true'
+        run: |
+          dir="$RUNNER_TEMP/release-service-input"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
+      - uses: ./.github/actions/setup-hosted-buildx
+        if: env.PR_BINARY == 'true'
+      - name: Package the verified binary locally without compiling or pushing
+        if: env.PR_BINARY == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.release
+          platforms: linux/amd64
+          load: true
+          tags: reader-control:verified
+          labels: org.opencontainers.image.revision=${{ env.INPUT_SHA }}
+          build-contexts: |
+            release-input=${{ runner.temp }}/release-service-input
       - name: Install trusted BLAKE3 fixture oracle
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y b3sum
+          packages=(b3sum)
+          if [[ "$READER" == true ]]; then packages+=(postgresql-client); fi
+          sudo apt-get install --no-install-recommends -y "${packages[@]}"
           b3sum --version
       - name: Generate isolated credentials
         run: |
@@ -56,7 +112,20 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
+      - name: Start empty loopback history target for the reader
+        if: env.READER == 'true'
+        run: |
+          docker run -d --name image-e2e-history -p 127.0.0.1:8123:8123 \
+            -e CLICKHOUSE_SKIP_USER_SETUP=1 clickhouse/clickhouse-server:25.8
+          for n in $(seq 1 60); do curl -fsS http://127.0.0.1:8123/ping && exit 0; sleep 1; done
+          exit 1
+      - name: Rehearse the pinned reader upgrade and recover a real pending settlement
+        if: env.READER == 'true'
+        env:
+          IMAGE_READER_HANDOFF: 'true'
+        run: node tests/ops/image-e2e/reader-handoff.ts
       - name: Migrate using the currently deployed image
+        if: env.READER != 'true'
         run: |
           docker run --rm --network host \
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
@@ -66,6 +135,7 @@ jobs:
             ghcr.io/memeloop-online/memeloop-token-center@sha256:18db7198ca41a501ca9165881b04bfe97218a144ef607d0c8dba8c4b0530be5d migrate
           test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc 'SELECT max(version) FROM schema_migrations')" = 163
       - name: Start exact candidate
+        if: env.READER != 'true'
         env:
           IMAGE: ${{ inputs.image }}
         run: |
@@ -82,11 +152,13 @@ jobs:
           docker logs --tail 40 image-e2e-service
           exit 1
       - name: Verify in-place migration and replay
+        if: env.READER != 'true'
         run: |
           test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc 'SELECT max(version) FROM schema_migrations')" = 165
           test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc 'SELECT count(*) FROM schema_migrations WHERE version IN (164,165)')" = 2
           docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc "SELECT 1 FROM information_schema.columns WHERE table_name='request_records' AND column_name='started_event_pending'" | grep -x 1
       - name: Verify deployed image remains ready after schema upgrade
+        if: env.READER != 'true'
         run: |
           docker run -d --name image-e2e-rollback --network host \
             -e MTC_LISTEN=127.0.0.1:18084 -e MTC_RUN_MIGRATIONS_ON_START=false \
@@ -99,6 +171,7 @@ jobs:
           docker logs --tail 20 image-e2e-rollback
           exit 1
       - name: Verify stream, request, usage, session and both archives
+        if: env.READER != 'true'
         run: |
           set -o pipefail
           node tests/ops/image-e2e/verify.ts | tee "$RUNNER_TEMP/image-upgrade-request.jsonl"
@@ -106,10 +179,12 @@ jobs:
           [[ "$rid" =~ ^[0-9a-f-]{36}$ ]]
           test "$(docker exec -e PGPASSWORD="$E2E_PG_PASSWORD" image-e2e-postgres psql -U token_center -d token_center_test -Atqc "SELECT count(*) FROM request_records WHERE id='$rid' AND started_event_pending IN (0,1)")" = 1
       - name: Verify slow object publication preserves complete stream
+        if: env.READER != 'true'
         env:
           E2E_FAULT_MODE: slow
         run: node tests/ops/image-e2e/verify.ts
       - name: Verify unavailable object publication preserves complete stream
+        if: env.READER != 'true'
         env:
           E2E_FAULT_MODE: fail
         run: node tests/ops/image-e2e/verify.ts

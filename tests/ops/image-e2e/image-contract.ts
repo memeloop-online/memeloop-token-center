@@ -73,6 +73,7 @@ export async function runImageContract(options: {
   messages?: (nonce: string) => Value[];
   linkedSession?: boolean;
   beforeStream?: () => Promise<void>;
+  afterStream?: (requestId: string, keyId: string) => Promise<void>;
   verifyPublished?: boolean;
   captured?: (requestId: string) => void;
   contract?: 'strict-live-raw';
@@ -81,11 +82,13 @@ export async function runImageContract(options: {
   assert(options.contract !== 'strict-live-raw' || requireRetired === undefined, 'strict live raw cannot request retirement'); assert(requireRetired === undefined || requireRetired === 'both');
   const service = process.env.E2E_SERVICE_TOKEN; assert(service, 'E2E_SERVICE_TOKEN required');
   const http = client('http://127.0.0.1:18080', service);
+  const handoff = process.env.GITHUB_ACTIONS === 'true' && process.env.IMAGE_READER_HANDOFF === 'true';
+  const control = handoff ? client('http://127.0.0.1:18081', service) : http;
   const nonce = randomUUID().replaceAll('-', ''), tenant = `image-e2e-${nonce}`, model = `${tenant}-model`, session = `${tenant}-session`;
-  const upstream = await http.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
-  const route = await http.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
-  await http.post(`/internal/v1/prices/USD/${model}`, { input_per_million: '0.01', output_per_million: '0.02' });
-  const issued = (await http.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
+  const upstream = await control.post('/internal/v1/upstreams', { tenant_external_id: tenant, name: model, driver: 'http-json', config: { base_url: 'http://127.0.0.1:18082/scenario/normal', network_scope: 'private' }, credential: { type: 'none' } });
+  const route = await control.post('/internal/v1/model-routes', { tenant_external_id: tenant, public_model: model, upstream_account_id: upstream.id, upstream_model: model, protocol: 'openai', priority: 0, custom_model_confirmed: true });
+  await control.post(`/internal/v1/prices/USD/${model}`, handoff ? { input_per_million: '1', output_per_million: '2' } : { input_per_million: '0.01', output_per_million: '0.02' });
+  const issued = (await control.post('/internal/v1/keys', { tenant_external_id: tenant, principal_external_id: tenant, alias: 'isolated image e2e', currency: 'USD', initial_balance: '100', route_ids: [route.id], policy: keyPolicy }));
   const key = issued.key as string;
   const messages = options.messages?.(nonce) ?? [{ role: 'user', content: `synthetic image e2e ${nonce}` }];
   const requestWire = JSON.stringify({ model, messages, stream: true, max_tokens: 1, benchmark: { mode: 'stream', bytes: 4096, chunk_bytes: 4096, delay_ms: 0 } });
@@ -105,6 +108,7 @@ export async function runImageContract(options: {
   const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
   assert.equal(observed.filter((row) => row.marker_sha256 === marker).length, 1);
   options.captured?.(requestId);
+  if (options.afterStream) await options.afterStream(requestId, issued.key_id);
   evidence({ request_id: requestId, stream_status: 200, stream_bytes: body.length, stream_sha256: sha256(body), terminal: true });
   let record: Value | undefined;
   for (let attempt = 0; attempt < 90; attempt++) {
@@ -148,6 +152,7 @@ export async function runImageContract(options: {
     await delay(2000);
   }
   if (matched.length !== 1) { evidence({ session_list_count: listing.sessions?.length, matching_request_count: matched.length, request_id: requestId, worker_role: 'all' }); throw new Error('same request did not appear in session list'); }
+  let rereadPublished: (() => Promise<void>) | undefined;
   if (retired.length || options.verifyPublished) {
     const current = object((await http.request(`/self/v1/requests/${requestId}`, 'GET', undefined, key)).raw);
     assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
@@ -158,7 +163,9 @@ export async function runImageContract(options: {
     const expected = messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
     const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
     expected.push({ role: 'assistant', text: assistant });
-    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
+    const read = () => verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
+    await read();
+    if (handoff) rereadPublished = read;
     evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
     if (retired.length) {
       const identity = fixtureIdentity(requestId, issued.key_id);
@@ -173,5 +180,6 @@ export async function runImageContract(options: {
     }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
-  return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives };
+  return { http, nonce, key, keyId: issued.key_id as string, requestId, sessionId: matched[0]!, archives,
+    ...(rereadPublished ? { rereadPublished } : {}) };
 }
