@@ -85,14 +85,27 @@ pub(super) async fn assert_same_day_reads(
         (&wrong_tenant, false),
         (&wrong_time, false),
     ];
-    for archive in [false, true] {
+    for path in ["view", "archive", "capture"] {
         let before = if cached {
             Some(plans(&mut tx).await)
         } else {
             None
         };
         for (id, found) in cases {
-            let view = if archive {
+            let view = if path == "capture" {
+                match Database::history_native_views_in_transaction(&mut tx, id, &[]).await {
+                    Ok((view, refs)) => {
+                        assert!(found);
+                        assert_eq!(refs.request_object, format!("gap://{}", id.request_id));
+                        assert!(
+                            refs.view.credential_identity.is_none() && refs.view.egress.is_none()
+                        );
+                        view
+                    }
+                    Err(AppError::NotFound) => None,
+                    Err(error) => panic!("native capture point read failed: {error:?}"),
+                }
+            } else if path == "archive" {
                 match Database::history_native_archive_in_transaction(&mut tx, id).await {
                     Ok(refs) => {
                         assert_eq!(refs.request_object, format!("gap://{}", id.request_id));
@@ -102,19 +115,18 @@ pub(super) async fn assert_same_day_reads(
                     Err(error) => panic!("native archive point read failed: {error:?}"),
                 }
             } else {
-                // Match the worker: egress is already captured, so there is
-                // exactly one SQL execution per point in either path.
+                // The separate view remains the reference for the merged read.
                 Database::history_view_with_attempts(&mut tx, id, Some(&[]))
                     .await
                     .unwrap()
             };
-            assert_eq!(view.is_some(), found, "archive={archive}, identity={id:?}");
+            assert_eq!(view.is_some(), found, "path={path}, identity={id:?}");
             if let Some(view) = view {
                 assert_eq!(
                     (view.request_id, view.created_at),
                     (id.request_id, id.created_at)
                 );
-                if !archive {
+                if path != "archive" {
                     assert_eq!(view.credential_identity.unwrap().key_id, id.key_id);
                 }
             }
@@ -126,7 +138,7 @@ pub(super) async fn assert_same_day_reads(
                 .map(|(name, count)| count - before.get(&name).copied().unwrap_or(0))
                 .filter(|delta| *delta != 0)
                 .collect();
-            assert_eq!(deltas, [cases.len() as i64], "archive={archive}");
+            assert_eq!(deltas, [cases.len() as i64], "path={path}");
         }
     }
     let unrelated: i64 = sqlx::query_scalar(
