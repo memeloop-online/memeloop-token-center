@@ -352,6 +352,10 @@ export async function run64(waveSql: (ids: string[]) => string,
             .map(r => r.end - launchById.get(r.id)!)),
           operational_ms: times('operational_ms'), settled_ms: times('settled_ms'),
           account_ms: times('account_ms'), terminal_ms: times('terminal_ms'), body_ms: times('body_ms'),
+          // Pair timestamps within each request before computing percentiles.
+          settled_to_account_ms: distribution(batch.map(r => r.account_ms - r.settled_ms)),
+          account_to_terminal_ms: distribution(batch.map(r => r.terminal_ms - r.account_ms)),
+          terminal_to_body_ms: distribution(batch.map(r => r.body_ms - r.terminal_ms)),
           finished_observed_since_launch_ms: distribution(batch.map(r =>
             monitor!.finished.get(r.request_id)! - launchById.get(r.request_id)!)),
           complete_with_ack_observed_since_worker_ms: distribution(batch.map(r => {

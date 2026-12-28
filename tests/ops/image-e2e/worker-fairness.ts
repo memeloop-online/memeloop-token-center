@@ -135,11 +135,27 @@ export function progressSql(ids: string[]) {
     'events',e.total,'acked',e.acked,'projected',e.projected,
     'native',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',
     'terminal_lease',t.lease_owner IS NOT NULL,
+    'attempts',t.attempts,'completion',t.completed_at,
+    'recent',t.status_code BETWEEN 200 AND 399 AND t.error_code='' AND t.completed_at >= clock.ms - 900000,
+    'pending',t.projected_at IS NULL,'no_fact',t.statistics_outcome IS NULL,
+    'fact',t.statistics_outcome IS NOT DISTINCT FROM 'applied',
+    'unavailable',COALESCE(t.lease_expires_at > clock.ms,false),
+    'locator_missing',p.id IS NULL,'sync_marker',o.finished_event_pending IS NULL,
+    'finish_gate',o.finished_event_pending IS NOT DISTINCT FROM 1 OR p.finished_event_envelope_json IS NOT NULL,
+    'archive_gate',p.archive_event_envelope_json IS NOT NULL,
+    'handoff',c.projected_at IS NULL AND c.terminal_lease_owner IS NULL
+      AND COALESCE(c.lease_owner='terminal-v118' AND c.lease_expires_at=9223372036854775807,false),
+    'body_claimed',c.projected_at IS NULL AND COALESCE(
+      CASE WHEN c.terminal_lease_owner IS NOT NULL THEN c.terminal_lease_expires_at > clock.ms
+        ELSE c.lease_owner ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' AND c.lease_expires_at > clock.ms END,false),
     'body_lease',c.lease_owner IS NOT NULL OR c.terminal_lease_owner IS NOT NULL,
     'coverage',c.lease_owner='semantic-coverage-v2','retiring',c.lease_owner='semantic-raw-retire-v1')
     FROM terminal_projection_outbox t
     JOIN proxy_operational_terminals o USING (request_id,tenant_id,key_id)
     JOIN conversation_projection_outbox c USING (request_id,tenant_id,key_id)
+    CROSS JOIN (SELECT floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint AS ms) clock
+    LEFT JOIN request_record_locators p ON p.id=t.request_id AND p.created_at=t.created_at
+      AND p.tenant_id=t.tenant_id AND p.key_id=t.key_id
     LEFT JOIN request_history_identities h ON h.source='native' AND h.request_id=t.request_id
       AND h.tenant_id=t.tenant_id AND h.key_id=t.key_id AND h.created_at=t.created_at
     CROSS JOIN LATERAL (SELECT count(*) AS total,
@@ -161,12 +177,21 @@ function complete(r: Row) {
 export function monitor(old: Map<string, Row>, at: number) {
   const finished = new Map<string, number>();
   const last = new Map<string, string>();
+  type Observation = { attempts: number; since: number; headFactOnce: boolean };
+  let prior = new Map<string, Observation>();
   return {
     finished,
     observedOverlap: false,
     tick(rows: Row[], checkpoint = 'drain') {
       const observed = now();
       assert.equal(new Set(rows.map(r => r.id)).size, rows.length);
+      // The default ordered worker probes 2 * 32 recent rows before filtering
+      // leases and events. Rank only the complete fixture, not a partial wave.
+      // This is the observed head, not the worker's in-memory retry cursor.
+      const head = rows.length === 192 ? new Set(rows.filter(r => r.pending)
+        .sort((a, b) => b.completion - a.completion || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+        .slice(0, 64).map(r => r.id)) : null;
+      const next = new Map<string, Observation>();
       for (const row of rows) if (row.finished && !finished.has(row.id)) finished.set(row.id, observed);
       let bothInProgress = true;
       for (const [group, target] of [['old', 128], ['live', 64]] as const) {
@@ -175,13 +200,48 @@ export function monitor(old: Map<string, Row>, at: number) {
           'terminal_lease', 'body_lease', 'coverage', 'retiring'].map(name => [name, batch.filter(r => r[name]).length]));
         const projected = batch.filter(r => r.terminal && r.body).length;
         bothInProgress &&= projected > 0 && projected < batch.length;
-        const state = { observed: batch.length, projected, ...counts, event_heads: batch.reduce((n,r) => n+r.events, 0),
+        const waiting = batch.filter(r => r.pending);
+        // A fresh owner can claim an expired lease. Visible predicates do not
+        // prove the row was unlocked, or that the worker scanned this page.
+        const open = waiting.filter(r => r.recent && !r.locator_missing && !r.finish_gate && !r.archive_gate
+          && !r.unavailable && (r.no_fact || (r.fact && r.account)));
+        let unchanged = 0, sameHeadFactOnce = 0, longest = 0;
+        for (const r of open) {
+          const prev = prior.get(r.id);
+          const headFactOnce = head?.has(r.id) === true && r.fact && r.attempts === 1;
+          let since = observed;
+          if (prev && prev.attempts === r.attempts) {
+            unchanged++;
+            since = prev.since;
+            longest = Math.max(longest, observed - since);
+            if (headFactOnce && prev.headFactOnce) sameHeadFactOnce++;
+          }
+          next.set(r.id, { attempts: r.attempts, since, headFactOnce });
+        }
+        const queue = {
+          full_scope: head !== null,
+          missing: waiting.filter(r => r.locator_missing).length,
+          sync_marker: waiting.filter(r => r.sync_marker).length,
+          finish_gate: waiting.filter(r => r.finish_gate).length,
+          archive_gate: waiting.filter(r => r.archive_gate).length,
+          unexpired: waiting.filter(r => r.unavailable).length,
+          open: open.length, open_head: head ? open.filter(r => head.has(r.id)).length : null,
+          first: open.filter(r => r.attempts === 0 && r.no_fact).length,
+          fact_once: open.filter(r => r.fact && r.attempts === 1).length,
+          fact_retry: open.filter(r => r.fact && r.attempts > 1).length,
+          account_without_fact: open.filter(r => r.account && r.no_fact).length,
+          same_open_attempts: unchanged, max_same_open_observed_ms: longest,
+          same_head_fact_once: head ? sameHeadFactOnce : null,
+          handoff: batch.filter(r => r.handoff).length, body_claimed: batch.filter(r => r.body_claimed).length,
+        };
+        const state = { observed: batch.length, projected, ...counts, queue, event_heads: batch.reduce((n,r) => n+r.events, 0),
           event_acks: batch.reduce((n,r) => n+r.acked, 0), complete: batch.filter(complete).length };
         const fingerprint = JSON.stringify(state);
         if (checkpoint !== 'drain' || last.get(group) !== fingerprint)
           evidence({ phase: 'worker_progress', checkpoint, group, target, since_worker_ms: observed - at, ...state });
         last.set(group, fingerprint);
       }
+      prior = next;
       this.observedOverlap ||= bothInProgress;
       return rows.filter(complete);
     },
