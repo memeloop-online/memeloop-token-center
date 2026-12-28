@@ -321,12 +321,12 @@ impl Database {
                 );
             for event in ["INSERT", "UPDATE", "DELETE"] {
                 // Older catalogs must retain their exact function body and manifest.
-                let key_update = table == "key_records"
-                    && event == "UPDATE"
+                let projected_key = table == "key_records"
                     && matches!(
                         dependencies,
                         DependencyCapture::ChangedEgressAndProjectedKeys
                     );
+                let key_update = projected_key && event == "UPDATE";
                 let record = if event == "DELETE" { "OLD" } else { "NEW" };
                 let select = if let Some((source, id, created_at)) = identity {
                     format!(
@@ -368,8 +368,14 @@ impl Database {
                 let mut enqueue = format!(
                     "INSERT INTO request_history_export ({COLUMNS}) {select} ON CONFLICT (source, request_id) DO UPDATE SET revision = {revision}, snapshot = NULL;"
                 );
-                // The source view already includes events with this same key_id.
+                // The view already selects events by key_id, including events
+                // predating the key or lacking a parent request. On PostgreSQL
+                // a second pass would scan every event partition again.
+                let key_insert = projected_key
+                    && event == "INSERT"
+                    && matches!(self.backend, DatabaseBackend::PostgreSql);
                 if !key_update
+                    && !key_insert
                     && table != "request_events"
                     && table != "session_archive_unlinked_requests"
                     && table != "session_archive_correlations"
