@@ -48,12 +48,12 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   const { outputs, runs: { steps } } = parse(read('.github/actions/rust-cache/action.yml')) as {
     outputs: Record<string, { value: string }>; runs: { steps: WorkflowStep[] };
   };
-  const [hosted, arc, registry, index, fetch, reader] = steps;
+  const [hosted, arc, registry, index, fetch] = steps;
   assert.equal(hosted?.if, "runner.environment != 'self-hosted'");
   assert.equal(arc?.if, "runner.environment == 'self-hosted'");
   assert.ok(arc?.run?.includes("inputs.save-if == 'true' && github.ref == 'refs/heads/master'"));
   assert.equal(arc?.shell, 'node {0}');
-  assert.match(arc?.run ?? '', /target=.*\$\{compiler\}.*hashFiles\('Cargo.lock'\)/);
+  assert.doesNotMatch(JSON.stringify(steps), /arc-target-|target\/debug/);
   assert.ok(arc?.run?.includes('registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-'));
   assert.ok(arc?.run?.includes("createHash('sha256').update(fs.readFileSync(config))"));
   assert.equal(registry?.with?.key, "${{ steps.arc.outputs.registry }}${{ hashFiles('Cargo.lock') }}");
@@ -65,7 +65,6 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(index?.if, "runner.environment == 'self-hosted' && (steps.registry.outputs.cache-matched-key == '' || steps.arc.outputs.writer == 'true')");
   assert.deepEqual(index?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1' });
   assert.deepEqual(registry?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
-  assert.deepEqual(reader?.env, { SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2' });
   assert.deepEqual(index?.with, {
     path: '~/.cargo/registry/index',
     key: `sparse-${registry?.with?.key}`,
@@ -82,22 +81,16 @@ test('ARC shares only locked registry data across compilers and publishes it onc
     "format('{0}-{1}-{2}', steps.index.outputs.cache-primary-key, github.run_id, github.run_attempt) || '' }}",
   ].join(' '));
   assert.equal(outputs['registry-key']?.value, "${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}");
-  assert.equal(outputs['target-key']?.value, "${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}");
-  assert.equal(outputs['target-paths']?.value, '${{ steps.arc.outputs.paths }}');
-  assert.equal(reader?.id, 'target');
-  assert.equal(reader?.if, "runner.environment == 'self-hosted'");
+  assert.deepEqual(Object.keys(outputs).sort(), ['index-key', 'registry-key']);
   const { jobs } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  assert.match(reader?.uses ?? '', /^actions\/cache\/restore@/);
-  assert.deepEqual(reader?.with, { path: '${{ steps.arc.outputs.paths }}', key: '${{ steps.arc.outputs.target }}' });
-  assert.ok(arc.run?.includes('target/debug/deps/*.*'));
   assert.ok(!steps.some(step => /^actions\/cache(?:@|\/save@)/.test(step.uses ?? '')));
   const suite = jobs?.['rust-suite']?.steps ?? [];
   const writer = suite.find(step => step.id === 'rust-cache');
   assert.equal(writer?.with?.['save-if'], "${{ github.repository == 'memeloop-online/memeloop-token-center' && github.event_name == 'push' && github.ref == 'refs/heads/master' && runner.environment == 'self-hosted' && matrix.name == 'suite' }}");
   const saves = suite.filter(step => step.uses?.startsWith('actions/cache/save@'));
-  assert.equal(saves.length, 3);
-  const [sparse, early, late] = saves;
-  assert.ok(sparse && early && late);
+  assert.equal(saves.length, 2);
+  const [sparse, early] = saves;
+  assert.ok(sparse && early);
   for (const save of saves) {
     assert.equal(save['timeout-minutes'], save === sparse ? 1 : 2);
     assert.equal(save['continue-on-error'], true);
@@ -106,28 +99,41 @@ test('ARC shares only locked registry data across compilers and publishes it onc
   assert.equal(sparse.if, "steps.rust-cache.outputs.index-key != ''");
   assert.deepEqual(sparse.with, { path: index?.with?.path, key: '${{ steps.rust-cache.outputs.index-key }}' });
   const tests = suite.findIndex(step => step.run?.includes('cargo nextest run'));
-  assert.ok(suite.indexOf(early) < tests && tests < suite.indexOf(late));
+  assert.ok(suite.indexOf(early) < tests);
   assert.equal(early.if, "steps.rust-cache.outputs.registry-key != ''");
   assert.deepEqual(early.with, { path: registry?.with?.path, key: '${{ steps.rust-cache.outputs.registry-key }}' });
-  assert.equal(late.if, "success() && steps.rust-cache.outputs.target-key != ''");
-  assert.deepEqual(late.with, { path: '${{ steps.rust-cache.outputs.target-paths }}', key: '${{ steps.rust-cache.outputs.target-key }}' });
+});
+
+test('ARC compiler cache starts before Cargo without repository credentials', () => {
+  const workflow = read('.github/workflows/ci.yml');
+  assert.doesNotMatch(workflow + read('.github/actions/restore-gateway/action.yml') +
+    read('.github/actions/rust-cache/action.yml'), /CI_STORAGE_SECRET|storage-secret/);
+  const { jobs = {} } = parse(workflow) as Workflow;
+  const compilers: string[] = [];
+  for (const [job, { steps = [] }] of Object.entries(jobs)) {
+    for (const step of steps) {
+      if (step.run !== 'bash /opt/github-ci-hooks/ci-storage.sh compiler') continue;
+      compilers.push(job);
+      assert.equal(step.if, (job === 'migration-smoke' ? "needs.memory-binary.outputs.memory != 'true' && " : '') +
+        "runner.environment == 'self-hosted'");
+      assert.equal(step['continue-on-error'], true);
+      const build = job === 'archive-contract' ? 'archive-contract' : 'rust-cache';
+      assert.ok(steps.indexOf(step) < steps.findIndex(s => s.uses === `./.github/actions/${build}`));
+    }
+  }
+  assert.deepEqual(compilers.sort(), ['archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts']);
 });
 
 test('only trusted checks use the isolated runner and cancellation skips browser evidence upload', () => {
   const { jobs = {} } = parse(read('.github/workflows/ci.yml')) as Workflow;
-  const selector = jobs.changes?.['runs-on'] ?? '';
+  assert.equal(jobs.changes?.['runs-on'], 'ubuntu-latest');
+  assert.doesNotMatch(JSON.stringify(jobs.changes), /secrets\.|ci-storage\.sh/);
   const downstreamChecks = ['api-contract', 'archive-contract', 'migration-smoke', 'rust-suite', 'signed-host-contracts', 'web-browser', 'web-e2e'];
-  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), ['changes', ...downstreamChecks].sort());
+  assert.deepEqual(Object.keys(jobs).filter(key => jobs[key]?.['runs-on']?.includes('k3s-staging-runner')).sort(), [...downstreamChecks].sort());
   for (const key of downstreamChecks) {
     const selector = jobs['api-contract']!['runs-on']!;
     assert.equal(jobs[key]?.['runs-on'], key === 'archive-contract' ? selector.replace('ubuntu-latest', 'ubuntu-24.04') : selector);
   }
-  const isolated = (environment: string, status: string) => runInNewContext(
-    jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, runner: { environment } },
-  );
-  assert.equal(isolated('self-hosted', 'success'), 'true');
-  assert.equal(isolated('github-hosted', 'success'), 'false');
-  assert.equal(isolated('self-hosted', 'failure'), 'false');
   const downstream = (value?: string, trigger = 'author') => runInNewContext(jobs['api-contract']!['runs-on']!.slice(3, -2), {
     needs: { changes: { outputs: { isolated: value } } }, github: { actor: 'author', triggering_actor: trigger },
   });
@@ -146,13 +152,16 @@ test('only trusted checks use the isolated runner and cancellation skips browser
     }
   }
   const repo = 'memeloop-online/memeloop-token-center';
-  const runner = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author') =>
-    runInNewContext(selector.slice(3, -2), { github: {
+  const isolated = (event: string, ref: string, head = repo, user = 'User', repository = repo, sender = 'User', trigger = 'author', status = 'success') =>
+    runInNewContext(jobs.changes!.outputs!.isolated!.slice(3, -2), { job: { status }, github: {
       event_name: event, ref, repository, actor: 'author', triggering_actor: trigger,
       event: { sender: { type: sender }, pull_request: { head: { repo: { full_name: head } }, user: { type: user } } },
     } });
+  const runner = (...args: Parameters<typeof isolated>) => downstream(isolated(...args));
   const master = 'refs/heads/master';
   const pr = 'refs/pull/1/merge';
+  assert.equal(isolated('pull_request', pr, repo, 'User', repo, 'User', 'author', 'failure'), 'false');
+  assert.equal(isolated('push', master, repo, 'User', repo, 'User', 'other'), 'false');
   assert.equal(runner('push', master), 'k3s-staging-runner');
   assert.equal(runner('workflow_dispatch', master), 'k3s-staging-runner');
   assert.equal(runner('pull_request', pr), 'k3s-staging-runner');
@@ -351,7 +360,14 @@ test('changes checks out only scope and release inputs without waiting for artif
   assert.equal(checkout.with?.['fetch-depth'], 2);
   assert.equal(checkout.with?.['persist-credentials'], false);
   assert.equal(checkout.with?.['sparse-checkout-cone-mode'], false);
-  assert.ok(checkout.with?.['sparse-checkout']);
+  assert.match(String(checkout.with?.['sparse-checkout']), /^\/\.github\/workflows\/ci\.yml$/m);
+  const prefetch = steps.find(step => step.run?.includes('cat-file blob'));
+  assert.ok(prefetch);
+  assert.equal(prefetch.if, "github.event_name == 'pull_request'");
+  assert.equal(prefetch['continue-on-error'], true);
+  assert.equal(prefetch.run, 'timeout 30s git --no-replace-objects cat-file blob "$GITHUB_SHA^1:.github/workflows/ci.yml" > /dev/null');
+  assert.ok(steps.indexOf(checkout) < steps.indexOf(prefetch));
+  assert.ok(steps.indexOf(prefetch) < steps.findIndex(step => step.id === 'scope'));
   const fetchBase = steps.find(step => step.env?.BEFORE === '${{ github.event.before }}')!;
   assert.equal(fetchBase.if, "github.event_name == 'push'");
   assert.ok(steps.indexOf(checkout) < steps.indexOf(fetchBase));
@@ -689,6 +705,7 @@ test('release contains only runtime images and no retired migration delivery sur
     memory: '${{ steps.memory-scope.outputs.memory }}',
     fixture_sha256: "${{ steps.fixture-upload.outcome == 'success' && steps.fixture-pack.outputs.sha256 || '' }}",
     gateway_sha256: '${{ steps.gateway.outputs.sha256 }}',
+    gateway_xz_sha256: '${{ steps.gateway-xz.outputs.sha256 }}',
   });
   const gateway = memoryBinary?.steps?.find(step => step.with?.name === 'http-gateway-${{ github.sha }}');
   const compressedGateway = '${{ runner.temp }}/http-gateway/memeloop-token-center.xz';
@@ -697,6 +714,8 @@ test('release contains only runtime images and no retired migration delivery sur
   const compressGateway = memoryBinary?.steps?.find(step => step.name === 'Compress the gateway for artifact transport');
   const buildGateway = "steps.release-input.outcome == 'success'";
   assert.equal(compressGateway?.if, buildGateway);
+  assert.equal(compressGateway?.id, 'gateway-xz');
+  assert.match(compressGateway?.run ?? '', /sha256sum < "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz".*GITHUB_OUTPUT/);
   assert.match(compressGateway?.run ?? '', /xz -6 -c "\$RUNNER_TEMP\/memory-binary\/memeloop-token-center"/);
   assert.match(compressGateway?.run ?? '', /> "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz"/);
   for (const name of ['signed-host-contracts', 'web-e2e', 'migration-smoke']) {
@@ -705,11 +724,15 @@ test('release contains only runtime images and no retired migration delivery sur
     const action: WorkflowStep | undefined = job?.steps?.find(step => step.uses === './.github/actions/restore-gateway');
     assert.equal(action?.if, name === 'web-e2e' ? undefined : "needs.memory-binary.outputs.memory == 'true'");
     assert.equal(action?.with?.sha256, '${{ needs.memory-binary.outputs.gateway_sha256 }}');
+    assert.equal(action?.with?.['compressed-sha256'], '${{ needs.memory-binary.outputs.gateway_xz_sha256 }}');
   }
   const { runs: restoreGateway } = parse(read('.github/actions/restore-gateway/action.yml')) as { runs: { steps: WorkflowStep[] } };
-  assert.equal(restoreGateway.steps.length, 3);
-  const [downloadGateway, fallbackGateway, verifyGateway] = restoreGateway.steps;
+  const [internal, downloadGateway, fallbackGateway, verifyGateway, seed] = restoreGateway.steps;
+  assert.equal(internal?.if, "runner.environment == 'self-hosted'");
+  assert.equal(internal?.['continue-on-error'], true);
+  assert.match(internal?.run ?? '', /ci-storage\.sh get gateway\.xz gateway\.xz "\$XZ_SHA256"[\s\S]*sha256sum --check --strict/);
   assert.equal(downloadGateway?.id, 'gateway');
+  assert.equal(downloadGateway?.if, "steps.internal.outcome != 'success'");
   assert.match(downloadGateway?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
   assert.equal(downloadGateway?.['continue-on-error'], true);
   assert.equal(downloadGateway?.with?.name, gateway?.with?.name);
@@ -723,10 +746,14 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.equal(fallbackGateway?.['continue-on-error'], undefined);
   assert.equal(verifyGateway?.if, undefined);
   assert.equal(verifyGateway?.['continue-on-error'], undefined);
-  assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, '${{ steps.gateway.outcome }}');
+  assert.equal(verifyGateway?.env?.DOWNLOAD_OUTCOME, "${{ steps.internal.outcome == 'success' && 'success' || steps.gateway.outcome }}");
   assert.equal(verifyGateway?.env?.GATEWAY_SHA256, '${{ inputs.sha256 }}');
+  assert.equal(verifyGateway?.env?.XZ_SHA256, '${{ inputs.compressed-sha256 }}');
+  assert.equal(seed?.if, "runner.environment == 'self-hosted' && steps.gateway.outcome == 'success'");
+  assert.equal(seed?.['continue-on-error'], true);
+  assert.match(seed?.run ?? '', /ci-storage\.sh put gateway\.xz memeloop-token-center\.xz "\$XZ_SHA256"/);
   const restoreScript = verifyGateway?.run ?? '';
-  assert.match(restoreScript, /success\) xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz" > memeloop-token-center/);
+  assert.match(restoreScript, /success\)\s+printf .*"\$XZ_SHA256".*sha256sum --check --strict\s+xz -dc "\$RUNNER_TEMP\/http-gateway\/memeloop-token-center\.xz" > memeloop-token-center/);
   assert.match(restoreScript, /failure\) cp "\$RUNNER_TEMP\/gateway-fallback\/memeloop-token-center" memeloop-token-center/);
   assert.match(restoreScript, /esac\s+printf .*"\$GATEWAY_SHA256" \| sha256sum --check --strict\s+chmod 0755 memeloop-token-center\s+echo "MTC_RELEASE_GATEWAY_BINARY=/);
   assert.doesNotMatch(restoreScript, /\bcargo\b/);
@@ -803,6 +830,11 @@ test('release contains only runtime images and no retired migration delivery sur
   assert.match(verification, /container=\$\(docker create "\$IMAGE"\)/);
   assert.ok(verification.includes('docker cp "$container:/usr/share/licenses/memeloop-token-center/third-party/." "$RUNNER_TEMP/final-licenses"'));
   assert.match(verification, /for name in object_store-LICENSE object_store-NOTICE humantime-duration-LICENSE-APACHE humantime-duration-LICENSE-MIT; do\s+test -s "\$RUNNER_TEMP\/final-licenses\/\$name"\s+cmp "\$RUNNER_TEMP\/release-service-input\/third-party-licenses\/\$name" "\$RUNNER_TEMP\/final-licenses\/\$name"\s+done/);
+  const installerContract = assemblySteps[buildIndex + 2];
+  assert.equal(installerContract?.if, "github.event_name == 'pull_request' && matrix.cache_scope == 'plugin-installer'");
+  assert.deepEqual(installerContract?.env, { MTC_PLUGIN_INSTALLER_IMAGE: localTag });
+  assert.equal(installerContract?.run, 'node --test tests/ops/plugin-installer-image-contract.test.ts');
+  assert.equal(installerContract?.['continue-on-error'], undefined);
   assert.equal(parsed.jobs?.packaging?.if, undefined, 'packaging must remain unconditional');
   assert.equal(parsed.jobs?.['archive-contract']?.needs, 'changes');
   assert.equal(parsed.jobs?.['archive-contract']?.if, "github.event_name == 'pull_request' && needs.changes.outputs.archive != 'false'");
@@ -864,6 +896,8 @@ test('release contains only runtime images and no retired migration delivery sur
     assert.equal(packaging?.steps?.find((step) => step.uses?.startsWith('actions/upload-artifact@') && step.with?.name === name)?.if, backupIf, name);
   }
   const cachedPluginBuild = packaging?.steps?.find((step) => step.name === 'Build the cached hardened plugin installer contract image');
+  assert.equal(cachedPluginBuild?.with?.file, 'Dockerfile.plugin-installer');
+  assert.equal(cachedPluginBuild?.if, "needs.changes.outputs.plugin_installer == 'true' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')");
   assert.deepEqual(String(cachedPluginBuild?.with?.['cache-from']).trim().split('\n'), [
     'type=gha,scope=plugin-installer',
     'type=gha,scope=service-release-input',

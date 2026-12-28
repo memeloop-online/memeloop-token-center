@@ -1,5 +1,5 @@
 name: Rust cache
-description: Restore the shared Cargo cache and only write it when explicitly enabled.
+description: Restore Cargo dependencies. Trusted ARC jobs use the runner's compiler cache separately.
 inputs:
   save-if:
     description: Whether this job may populate master caches.
@@ -16,12 +16,6 @@ outputs:
   registry-key:
     description: ARC registry key only after a successful locked fetch
     value: ${{ steps.fetch.outcome == 'success' && steps.registry.outputs.cache-primary-key || '' }}
-  target-key:
-    description: ARC target key only for the designated writer on a miss
-    value: ${{ steps.arc.outputs.writer == 'true' && steps.target.outputs.cache-hit != 'true' && steps.target.outputs.cache-primary-key || '' }}
-  target-paths:
-    description: Same dependency paths used for the ARC restore
-    value: ${{ steps.arc.outputs.paths }}
 runs:
   using: composite
   steps:
@@ -39,18 +33,9 @@ runs:
         const config = [`${home}/config`, `${home}/config.toml`].find(file => fs.existsSync(file));
         const source = config ? process.getBuiltinModule('node:crypto').createHash('sha256').update(fs.readFileSync(config)).digest('hex') : 'default';
         const version = process.getBuiltinModule('node:child_process').execFileSync('rustc', ['-vV'], { encoding: 'utf8' });
-        const compiler = process.getBuiltinModule('node:crypto').createHash('sha256').update(version).digest('hex');
         process.getBuiltinModule('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, [
           "writer=${{ inputs.save-if == 'true' && github.ref == 'refs/heads/master' }}",
           `registry=arc-registry-v2-${{ runner.os }}-${{ runner.arch }}-${source}-`,
-          `target=arc-target-v2-${{ runner.os }}-${{ runner.arch }}-${compiler}-${source}-${{ hashFiles('Cargo.lock') }}`,
-          // ARC runs Linux. Keep dependency libraries, dep-info, fingerprints and
-          // build script outputs, not extensionless test executables or binaries.
-          'paths<<END_PATHS',
-          'target/debug/.fingerprint',
-          'target/debug/build',
-          'target/debug/deps/*.*',
-          'END_PATHS',
           `host=${version.match(/^host: (\S+)/m)[1]}\n`
         ].join('\n'));
     - id: registry
@@ -86,11 +71,3 @@ runs:
       shell: node {0}
       run: |
         process.getBuiltinModule('node:child_process').execFileSync('cargo', ['fetch', '--locked', '--target', '${{ steps.arc.outputs.host }}'], { stdio: 'inherit' });
-    - id: target
-      if: runner.environment == 'self-hosted'
-      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-      env:
-        SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
-      with:
-        path: ${{ steps.arc.outputs.paths }}
-        key: ${{ steps.arc.outputs.target }}

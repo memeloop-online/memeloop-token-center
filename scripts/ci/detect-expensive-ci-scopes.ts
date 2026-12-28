@@ -93,8 +93,9 @@ const rustTestsOnly = verifiedPr && paths.every(path =>
   /^src\/worker\/(?:background_actions|oauth_pool|oauth_refresh_cas|oauth_role|supervision)_tests\.rs$/.test(path));
 // Both Rust module trees are under #[cfg(test)] in api/proxy.rs and db/mod.rs.
 // Keep signed fixtures and archive selection independent of web and migration.
+const requestUnitTest = /^src\/(?:api\/proxy\/tests|db\/tests\/terminal_stats_write)(?:\/\w+)*\.rs$/;
 const requestTestsOnly = verifiedPr && paths.every(path =>
-  /^(?:tests\/cucumber|tests\/steps(?:\/\w+)+|src\/(?:api\/proxy\/tests|db\/tests\/terminal_stats_write)(?:\/\w+)*)\.rs$/.test(path));
+  requestUnitTest.test(path) || /^tests\/(?:cucumber|steps(?:\/\w+)+)\.rs$/.test(path));
 // Online operator SQL is not embedded in the binary or replayed by migration
 // smoke. Its low-lock and index contracts run in the mandatory packaging job.
 const postgresOpsInputs = new Set([
@@ -135,7 +136,48 @@ const runtimeInputs = new Set([
 // database migrations. Keep schema and plugin code on its image-build path.
 const serviceOnly = (path: string) => runtimeInputs.has(path) || requestModule.test(path)
   || /^src\/db\/migrations(?:\/\w+)*\.rs$/.test(path);
-const installerUnchanged = rustTestsOnly || (verifiedPr && paths.every(serviceOnly));
+
+// The scope check runs before npm install. For workflow edits require the
+// standalone Buildx setup, build and runtime test to be byte-for-byte unchanged.
+function sameInstallerRecipe(base: string): boolean {
+  const recipe = (tree: string) => {
+    const workflow = execFileSync('git', ['--no-replace-objects', 'show', `${tree}:.github/workflows/ci.yml`], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, GIT_NO_LAZY_FETCH: '1' },
+    });
+    const steps = workflow.split(/^      - /m);
+    const builds = steps.filter(step => step.includes('\n          file: Dockerfile.plugin-installer\n'));
+    if (builds.length !== 1) return undefined;
+    const index = steps.indexOf(builds[0]!);
+    if (!steps[index - 1]?.startsWith('uses: ./.github/actions/setup-hosted-buildx\n')
+      || !steps[index + 1]?.includes('run: node --test tests/ops/plugin-installer-image-contract.test.ts\n')) return undefined;
+    return steps.slice(index - 1, index + 2).join('      - ');
+  };
+  try {
+    const before = recipe(base);
+    return before !== undefined && before === recipe('HEAD');
+  } catch {
+    return false;
+  }
+}
+
+// Only reviewed test/CI changes can substitute the same-revision assembly
+// contract. Never infer eligibility from the absence of a known build input.
+const installerTestInputs = new Set([
+  '.config/nextest.toml', '.github/workflows/compact-carrier.yml',
+  '.github/workflows/conversation-objects.yml', '.github/workflows/request-capture-timing.yml',
+  '.github/workflows/ci.yml', 'scripts/ci/detect-expensive-ci-scopes.ts',
+  'scripts/ci/migration-sqlite.ts', 'scripts/ci/run-release-source-contracts.ts',
+  '.github/actions/archive-contract/archive.ts',
+  'src/db/requests/conversations/archive_readiness_tests.rs', 'tests/cucumber.rs',
+  'tests/ops/ci-scope-contract.test.ts', 'tests/ops/release-packaging-contract.test.ts',
+  'tests/ops/helm-packaging-contract.test.ts', 'tests/ops/candidate-publish-contract.test.ts',
+  'tests/ops/session-detail-bounded-query-contract.test.ts', 'tests/ops/session-list-bounded-query-contract.test.ts',
+]);
+const assemblyCoversInstaller = verifiedPr && memory && paths.every(path =>
+  installerTestInputs.has(path) || requestUnitTest.test(path) || /^(?:web\/e2e|tests\/deployment)\//.test(path)
+  || /^\.github\/actions\/(?:archive-contract|archive-rustfs|install-signed-host-fixture|local-debian-tools|prepare-signed-host|restore-gateway|rust-cache)\/action\.yml$/.test(path))
+  && (!paths.includes('.github/workflows/ci.yml') || sameInstallerRecipe(merge.base));
+const installerUnchanged = rustTestsOnly || (verifiedPr && paths.every(serviceOnly)) || assemblyCoversInstaller;
 const pluginInstaller = fullCoverage || (!installerUnchanged && paths.some((path) => /^(?:\.cargo\/|\.dockerignore$|\.github\/workflows\/ci\.yml$|Cargo\.(?:toml|lock)$|Dockerfile\.plugin-installer(?:\.release)?$|packaging\/cosign\/|src\/|migrations\/|schemas\/|wit\/|vendor\/|tests\/ops\/plugin-installer-image-contract\.test\.ts$)/.test(path)));
 
 const forwardingInputs = new Set([
