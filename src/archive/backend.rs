@@ -285,6 +285,7 @@ impl ArchiveStore {
             historical_objects,
             write_rules: Arc::new(write_rules),
             readiness: Arc::new(tokio::sync::Mutex::new(ReadinessCache::default())),
+            reader_readiness: Arc::default(),
             readiness_path,
             readiness_deadline: Duration::from_millis(config.s3_timeouts.readiness_millis.into()),
             readiness_metrics: Arc::default(),

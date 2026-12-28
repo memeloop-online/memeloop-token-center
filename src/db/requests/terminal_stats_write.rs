@@ -40,7 +40,8 @@ impl From<Uuid> for TerminalStatsClaim {
 pub(super) enum TerminalWriteMode {
     Worker,
     Exact(super::TerminalRecoveryIdentity),
-    HistoricalStats,
+    // Only recover-one carries a reviewed identity through both transactions.
+    HistoricalStats(Option<super::TerminalRecoveryIdentity>),
 }
 
 pub(super) enum ExactEventStep {
@@ -406,7 +407,7 @@ impl Database {
                 SELECT backlog.*, CAST(0 AS BIGINT) AS priority FROM backlog
                 UNION ALL {recent}
              ), selected AS (
-                SELECT id,created_at,tenant_id,key_id,generation FROM candidates
+                SELECT id,created_at,tenant_id,key_id,generation,MIN(priority) AS priority FROM candidates
                 GROUP BY id,created_at,tenant_id,key_id,generation
                 ORDER BY MIN(priority),created_at DESC,id DESC,generation LIMIT {limit}
              )
@@ -474,7 +475,9 @@ impl Database {
     ) -> Result<bool, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
         let mut published = false;
-        for row in rows {
+        let mut rows = rows.into_iter().map(|row| (row, None));
+        let mut released = None;
+        while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
             let id: String = row.try_get("id")?;
             let created_at: i64 = row.try_get("created_at")?;
             let tenant_id: String = row.try_get("tenant_id")?;
@@ -645,7 +648,11 @@ impl Database {
                         .bind(&key_id)
                         .fetch_optional(&mut *transaction)
                         .await?;
-                if lock_on_read && operational.is_none() {
+                // A follow-up must lock the same pending envelope. Leave any
+                // changed predecessor chain to a fresh candidate scan.
+                if (lock_on_read && operational.is_none())
+                    || (expected.is_some() && (!lock_on_read || operational != expected))
+                {
                     transaction.rollback().await?;
                     continue;
                 }
@@ -680,6 +687,7 @@ impl Database {
                     if !waits_for_terminal {
                         let (delivery, rest) =
                             batch.prepare_first(mode, (&tenant_id, &key_id, &id))?;
+                        let last_archive = rest.is_none();
                         if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
                             continue;
@@ -691,6 +699,18 @@ impl Database {
                         }
                         transaction.commit().await?;
                         published = true;
+                        // A newer page can displace this live identity before
+                        // the next scan. Give only its just-unblocked finished
+                        // one fresh transaction, never another archive or retry.
+                        // FIFO keeps its full page; exact recovery owns its loop.
+                        if last_archive
+                            && exact.is_none()
+                            && matches!(self.backend, DatabaseBackend::PostgreSql)
+                            && let Some((envelope, TerminalEventAuthority::Operational)) = selected
+                            && row.try_get::<i64, _>("priority")? > 0
+                        {
+                            released = Some((row, Some(envelope)));
+                        }
                         continue;
                     }
                 }
@@ -930,10 +950,19 @@ impl Database {
             limit - (limit / 4).max(1)
         };
         let mut tasks = Vec::new();
-        // First attempts precede retries. A transient event cursor conflict
-        // must not send a recent, still-unwritten success to the backlog.
+        // Keep first attempts ahead of retries. Once event fences clear, a
+        // receipt from the independent facts lane still needs live publication.
+        let live_retry = if require_events {
+            " AND (statistics_outcome IS NULL OR (statistics_outcome = 'applied' AND account_projected_at IS NOT NULL))"
+        } else {
+            " AND statistics_outcome IS NULL"
+        };
         // Our own updated leases exclude prior picks in the same transaction.
-        for (live, filter) in [(true, " AND attempts = 0"), (true, ""), (false, "")] {
+        for (live, filter) in [
+            (true, " AND attempts = 0 AND statistics_outcome IS NULL"),
+            (true, live_retry),
+            (false, ""),
+        ] {
             let capacity = if live { live_limit } else { limit };
             let remaining = capacity - tasks.len() as i64;
             if remaining <= 0 {
@@ -941,7 +970,7 @@ impl Database {
             }
             let (success, order) = if live {
                 (
-                    " AND completed_at >= $5 AND statistics_outcome IS NULL AND status_code BETWEEN 200 AND 399 AND error_code = ''",
+                    " AND completed_at >= $5 AND status_code BETWEEN 200 AND 399 AND error_code = ''",
                     "completed_at DESC, request_id DESC",
                 )
             } else {
@@ -1018,7 +1047,7 @@ impl Database {
         claim: TerminalStatsClaim,
     ) -> (Result<bool, AppError>, TerminalStatsWriteTimings) {
         let mode = if claim.facts_only {
-            TerminalWriteMode::HistoricalStats
+            TerminalWriteMode::HistoricalStats(None)
         } else {
             TerminalWriteMode::Worker
         };
@@ -1035,10 +1064,17 @@ impl Database {
         let request_id = claim.request_id;
         let mut timings = TerminalStatsWriteTimings::new();
         let result: Result<bool, AppError> = async {
+        let exact_stats = match mode {
+            TerminalWriteMode::HistoricalStats(identity) => identity,
+            _ => None,
+        };
+        if exact_stats.is_some_and(|identity| identity.request_id != request_id) {
+            return Err(AppError::Conflict("terminal stats recovery identity changed".into()));
+        }
         // A committed account receipt skips a second checkout on retries.
         // The locked stats read below still requires the live receipt and lease.
         if !claim.account_projected && !self
-            .apply_terminal_account_receipt(lease_owner, request_id)
+            .apply_terminal_account_receipt(lease_owner, request_id, exact_stats)
             .await?
         {
             return Ok(false);
@@ -1090,19 +1126,22 @@ impl Database {
         }
         timings.enter(StatsWriteStage::FactWrite);
         let pruned = task.try_get::<i64, _>("pruned")? != 0;
-        if pruned && claim.facts_only {
+        if pruned && (claim.facts_only || exact_stats.is_some()) {
             // Retention advanced after claim. Only the event-fenced lane can
             // publish a pruned acknowledgement.
             transaction.rollback().await?;
             self.release_terminal_stats_write_lease(&request_id, &owner).await?;
             return Ok(false);
         }
+        if let Some(identity) = exact_stats {
+            self.verify_locked_terminal_stats(&mut transaction, identity, lease_owner).await?;
+        }
         // Historical recovery commits statistics before notification. Only the
         // durable receipt plus its matching fact authorizes a publication-only retry.
         let notification_only = task.try_get::<Option<String>, _>("statistics_outcome")?.as_deref() == Some("applied");
         let mut daily_replaced = false;
         if notification_only {
-            if matches!(mode, TerminalWriteMode::HistoricalStats) {
+            if matches!(mode, TerminalWriteMode::HistoricalStats(_)) {
                 return Ok(false);
             }
             let (fact_join, lock) = if pruned {
@@ -1150,7 +1189,7 @@ impl Database {
             .map(|row| row.try_get::<i64, _>("replaceable"))
             .transpose()?
             == Some(1);
-        if existing_fact.is_some() && !replacing_unknown {
+        if existing_fact.is_some() && (exact_stats.is_some() || !replacing_unknown) {
             return Err(AppError::Conflict(
                 "unacknowledged terminal statistics write already has a fact".into(),
             ));
@@ -1192,7 +1231,7 @@ impl Database {
         let _key_id: String = task.try_get("key_id")?;
         // The claimed outbox row and its acknowledgement are the financial
         // publication fence; semantic archive also use this event kind.
-        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats) && !pruned;
+        let defer_notification = matches!(mode, TerminalWriteMode::HistoricalStats(_)) && !pruned;
         // Build the event from the exact row acknowledged by this owner.
         let draft_row = sqlx::query(
             "UPDATE terminal_projection_outbox SET projected_at = $1, statistics_outcome = $2, lease_owner = NULL, lease_expires_at = NULL WHERE request_id = $3 AND projected_at IS NULL AND lease_owner = $4 AND account_projected_at IS NOT NULL
@@ -1319,16 +1358,31 @@ impl Database {
         &self,
         lease_owner: Uuid,
         request_id: Uuid,
+        exact_stats: Option<super::TerminalRecoveryIdentity>,
     ) -> Result<bool, AppError> {
         let mut transaction = self.begin_write_transaction().await?;
         let now = unix_millis();
         // Lock without rewriting the row or firing history triggers. SQLite
         // already serializes writers at BEGIN IMMEDIATE.
-        let task = sqlx::query(match self.backend {
-            DatabaseBackend::PostgreSql => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3 FOR NO KEY UPDATE",
-            DatabaseBackend::Sqlite => "SELECT reservation_id, account_id, key_id, cost_micros, account_projected_at, statistics_outcome FROM terminal_projection_outbox WHERE request_id = $1 AND projected_at IS NULL AND lease_owner = $2 AND lease_expires_at > $3",
-        })
-            .bind(request_id.to_string()).bind(lease_owner.to_string()).bind(now).fetch_optional(&mut *transaction).await?;
+        let lock = match self.backend {
+            DatabaseBackend::PostgreSql => " FOR NO KEY UPDATE OF t",
+            DatabaseBackend::Sqlite => "",
+        };
+        let task = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT t.reservation_id, t.account_id, t.key_id, t.cost_micros,
+                    t.account_projected_at, t.statistics_outcome,
+                    (SELECT COUNT(*) FROM metered_usage_projection_outbox m
+                     WHERE m.reservation_id=t.reservation_id AND m.account_id=t.account_id
+                       AND m.key_id=t.key_id AND m.actual_micros=t.cost_micros
+                       AND m.projected_at IS NULL AND m.lease_owner='terminal-v118') AS matched
+             FROM terminal_projection_outbox t WHERE t.request_id=$1 AND t.projected_at IS NULL
+               AND t.lease_owner=$2 AND t.lease_expires_at>$3{lock}"
+        )))
+        .bind(request_id.to_string())
+        .bind(lease_owner.to_string())
+        .bind(now)
+        .fetch_optional(&mut *transaction)
+        .await?;
         let Some(task) = task else {
             return Ok(false);
         };
@@ -1336,6 +1390,10 @@ impl Database {
             .try_get::<Option<i64>, _>("account_projected_at")?
             .is_none()
         {
+            if let Some(identity) = exact_stats {
+                self.verify_locked_terminal_stats(&mut transaction, identity, lease_owner)
+                    .await?;
+            }
             if task
                 .try_get::<Option<String>, _>("statistics_outcome")?
                 .is_some()
@@ -1348,9 +1406,7 @@ impl Database {
             let account_id: String = task.try_get("account_id")?;
             let key_id: String = task.try_get("key_id")?;
             let cost_micros: i64 = task.try_get("cost_micros")?;
-            let matched: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM metered_usage_projection_outbox WHERE reservation_id = $1 AND account_id = $2 AND key_id = $3 AND actual_micros = $4 AND projected_at IS NULL AND lease_owner = 'terminal-v118'")
-                .bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).fetch_one(&mut *transaction).await?;
-            if matched != 1 {
+            if task.try_get::<i64, _>("matched")? != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt does not match its settlement".into(),
                 ));
@@ -1362,8 +1418,10 @@ impl Database {
                 now,
             )
             .await?;
-            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118'")
-                .bind(now).bind(&reservation_id).execute(&mut *transaction).await?;
+            // Recheck the settlement at the write fence even if the initial
+            // statement had to wait for the terminal row lock.
+            let acknowledged = sqlx::query("UPDATE metered_usage_projection_outbox SET projected_at = $1, lease_owner = NULL, lease_expires_at = NULL WHERE reservation_id = $2 AND projected_at IS NULL AND lease_owner = 'terminal-v118' AND account_id=$3 AND key_id=$4 AND actual_micros=$5")
+                .bind(now).bind(&reservation_id).bind(&account_id).bind(&key_id).bind(cost_micros).execute(&mut *transaction).await?;
             if acknowledged.rows_affected() != 1 {
                 return Err(AppError::Conflict(
                     "terminal account receipt ownership changed".into(),

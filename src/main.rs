@@ -224,6 +224,10 @@ enum TerminalStatsWriteCommand {
         reservation_id: uuid::Uuid,
         #[arg(long)]
         created_at: i64,
+        /// Apply the original account receipt and historical statistics only.
+        /// Leave all request events pending for their normal publisher.
+        #[arg(long)]
+        stats_only: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -582,22 +586,30 @@ async fn run(cli: Cli) -> Result<(), &'static str> {
                     account_id,
                     reservation_id,
                     created_at,
+                    stats_only,
                     ..
-                } => state
-                    .db
-                    .recover_one_terminal_stats_write(
-                        memeloop_token_center::db::TerminalRecoveryIdentity {
-                            request_id,
-                            tenant_id,
-                            key_id,
-                            account_id,
-                            reservation_id,
-                            created_at,
-                        },
-                        apply,
-                    )
-                    .await
-                    .map(|report| serde_json::to_string(&report)),
+                } => {
+                    let identity = memeloop_token_center::db::TerminalRecoveryIdentity {
+                        request_id,
+                        tenant_id,
+                        key_id,
+                        account_id,
+                        reservation_id,
+                        created_at,
+                    };
+                    if stats_only {
+                        state
+                            .db
+                            .recover_one_terminal_stats_only(identity, apply)
+                            .await
+                    } else {
+                        state
+                            .db
+                            .recover_one_terminal_stats_write(identity, apply)
+                            .await
+                    }
+                    .map(|report| serde_json::to_string(&report))
+                }
                 TerminalStatsWriteCommand::RecoverBatch {
                     from_created_at,
                     to_created_at,
@@ -1270,7 +1282,7 @@ mod terminal_recovery_cli_tests {
             Cli::try_parse_from(["mtc", "terminal-projection", "recover-one", "--apply"]).is_err()
         );
         let id = "00000000-0000-0000-0000-000000000001";
-        let cli = Cli::try_parse_from([
+        let args = [
             "mtc",
             "terminal-projection",
             "recover-one",
@@ -1286,13 +1298,34 @@ mod terminal_recovery_cli_tests {
             id,
             "--created-at",
             "1",
-        ])
-        .unwrap();
+        ];
         assert!(matches!(
-            cli.command,
+            Cli::try_parse_from(args).unwrap().command,
             Command::TerminalStatsWrite {
-                command: TerminalStatsWriteCommand::RecoverOne { apply: false, .. }
+                command: TerminalStatsWriteCommand::RecoverOne {
+                    stats_only: false,
+                    apply: false,
+                    ..
+                }
             }
         ));
+        assert!(matches!(
+            Cli::try_parse_from(args.into_iter().chain(["--stats-only"]))
+                .unwrap()
+                .command,
+            Command::TerminalStatsWrite {
+                command: TerminalStatsWriteCommand::RecoverOne {
+                    stats_only: true,
+                    apply: false,
+                    ..
+                }
+            }
+        ));
+        for field in (3..args.len()).step_by(2) {
+            let mut incomplete = args.to_vec();
+            incomplete.drain(field..field + 2);
+            incomplete.extend(["--stats-only", "--apply"]);
+            assert!(Cli::try_parse_from(incomplete).is_err());
+        }
     }
 }

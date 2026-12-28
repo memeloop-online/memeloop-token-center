@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
 import { existsSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -48,7 +49,7 @@ test('HTTP settings save full documents, preserve inheritance and drafts, and ex
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ locale: 'zh-CN', viewport: { width: 1440, height: 1000 } });
-    page.setDefaultTimeout(8_000);
+    setFixtureTimeouts(page, 8_000);
     await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/request-config-settings.html`);
     const runtime = page.locator('.runtime-settings');
     await runtime.getByRole('button', { name: '查看运行策略' }).click();

@@ -125,7 +125,58 @@ async fn contract(database_url: &str) {
             .as_deref(),
         Some(locator.as_str()),
     );
+    frozen_cleanup_contract(&database, &legacy).await.unwrap();
     database.pool.close().await;
+}
+
+async fn frozen_cleanup_contract(
+    database: &Database,
+    legacy: &ArchiveStagingWriteLease,
+) -> Result<(), AppError> {
+    let old = ArchiveStore::memory_for_test();
+    let split = old.cutover_for_test();
+    let active = database.clone().with_archive(split.clone());
+    assert!(database.abandon_archive_staging_attempt(legacy).await?);
+    // A bare attempt heads the queue even if both transactions share one tick.
+    sqlx::query(
+        "UPDATE archive_staging_attempts SET created_at=0, next_cleanup_at=0 WHERE attempt_id=$1",
+    )
+    .bind(legacy.key.attempt_id.to_string())
+    .execute(&database.pool)
+    .await?;
+    let id = legacy.key.attempt_id;
+    let before = database.archive_staging_attempt(id).await?.unwrap();
+    let BeginArchiveStagingResult::Created(live) =
+        active.begin_archive_staging_attempt(input()).await?
+    else {
+        panic!("fresh staging attempt")
+    };
+    assert!(live.key.backend_identity.is_some());
+    let locator = format!("{}/asset", live.key.canonical_prefix());
+    split
+        .put(&locator, bytes::Bytes::from_static(b"live"))
+        .await?;
+    assert!(active.abandon_archive_staging_attempt(&live).await?);
+
+    // The proof reader may differ from the actual cleanup store.
+    let owner = ArchiveStagingLeaseOwner::new("split-reaper").unwrap();
+    let pass = crate::archive_reaper::ArchiveReaper::new(
+        database.clone().with_archive(old),
+        split.clone(),
+        owner.clone(),
+    )
+    .reap_once()
+    .await?;
+    assert_eq!((pass.claimed, pass.observed_empty), (1, 1));
+    assert!(split.archive_staging_segment_is_empty(live.key).await?);
+    assert_eq!(database.archive_staging_attempt(id).await?, Some(before));
+    // No lease, backoff or acknowledgement was written for the frozen duty.
+    let pending = database
+        .claim_archive_staging_cleanup(owner)
+        .await?
+        .unwrap();
+    assert_eq!(pending.attempt.key, legacy.key);
+    Ok(())
 }
 
 #[tokio::test]
