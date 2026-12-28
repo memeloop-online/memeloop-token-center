@@ -216,16 +216,31 @@ jobs:
       IMAGE_PGSS: 'false'
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
       DOCKER_BUILD_SUMMARY: 'false'
-      # Gate on the newer producer first, before downloading either input.
+      # A is the accepted B from the previous comparison.
+      A_SHA: 5cf9a61abf535156701f107ad635322aa00985bb
+      A_RUN: '52394184982'
+      A_ID: '18091163455'
+      A_DIGEST: sha256:f323ee500b6b4199f08124831bff7df3f8492abddbb7ba759503020ddc57b4c6
+      # B: replace all four pins after the body-fairness producer succeeds.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 5cf9a61abf535156701f107ad635322aa00985bb
-      INPUT_RUN: '52394184982'
-      INPUT_ID: '18091163455'
-      INPUT_DIGEST: sha256:f323ee500b6b4199f08124831bff7df3f8492abddbb7ba759503020ddc57b4c6
+      INPUT_SHA: 'PENDING_B_SHA'
+      INPUT_RUN: 'PENDING_B_RUN'
+      INPUT_ID: 'PENDING_B_ARTIFACT_ID'
+      INPUT_DIGEST: 'PENDING_B_DIGEST'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
         run: exit 1
+      - name: Require a distinct pinned B before contacting either producer
+        shell: bash
+        run: |
+          [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ && "$INPUT_RUN" =~ ^[1-9][0-9]*$ &&
+             "$INPUT_ID" =~ ^[1-9][0-9]*$ && "$INPUT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ &&
+             "$INPUT_SHA" != "$A_SHA" && "$INPUT_RUN" != "$A_RUN" &&
+             "$INPUT_ID" != "$A_ID" && "$INPUT_DIGEST" != "$A_DIGEST" ]] || {
+            echo "::error::Pin the successful body-fairness B revision, run, artifact ID and digest."
+            exit 1
+          }
       - *producer
       - *checkout
       - *node
@@ -237,10 +252,10 @@ jobs:
         run: |
           echo "B_SHA=$INPUT_SHA" >> "$GITHUB_ENV"
           echo "IMAGE_SLOT=a-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
-          echo "INPUT_SHA=cbccaf1e3d683a131345818ff6163af860b89506" >> "$GITHUB_ENV"
-          echo "INPUT_RUN=52389261817" >> "$GITHUB_ENV"
-          echo "INPUT_ID=18090522079" >> "$GITHUB_ENV"
-          echo "INPUT_DIGEST=sha256:07519b3c8bfddc3694c46a4eb0ce7d03f50cd2555ce1322617beaccdafeb3573" >> "$GITHUB_ENV"
+          echo "INPUT_SHA=$A_SHA" >> "$GITHUB_ENV"
+          echo "INPUT_RUN=$A_RUN" >> "$GITHUB_ENV"
+          echo "INPUT_ID=$A_ID" >> "$GITHUB_ENV"
+          echo "INPUT_DIGEST=$A_DIGEST" >> "$GITHUB_ENV"
       - *producer
       - *download
       - *verify

@@ -138,7 +138,8 @@ export function progressSql(ids: string[]) {
       AND (c.lease_expires_at IS NULL OR c.lease_expires_at <= clock.ms OR c.lease_owner='session-body-rebuild'
         OR (c.lease_owner='terminal-v118' AND c.lease_expires_at=9223372036854775807
           AND (c.semantic_snapshot_json IS NOT NULL OR c.semantic_payload_snapshot_json IS NOT NULL))),
-    'body_owner',CASE WHEN c.projected_at IS NULL THEN COALESCE(c.terminal_lease_owner,c.lease_owner) END,
+    'body_owner',CASE WHEN c.projected_at IS NULL AND c.attempts > 0
+      THEN COALESCE(c.terminal_lease_owner,NULLIF(c.lease_owner,'terminal-v118')) END,
     'body_left',COALESCE(c.terminal_lease_expires_at,NULLIF(c.lease_expires_at,9223372036854775807)) - clock.ms,
     'finished',o.finished_event_pending=0 AND e.finished=1,
     'events',e.total,'acked',e.acked,'projected',e.projected,
