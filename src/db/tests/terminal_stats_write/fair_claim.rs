@@ -144,6 +144,51 @@ async fn postgres_fair_terminal_claims() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn postgres_fair_terminal_claims_short_page_revisits_released_head() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    db.deferred_operational_events_test = (true, false);
+    let a = enqueue(&db, 1, 0, None).await;
+    let b = enqueue(&db, 2, 0, None).await;
+    let claim = async |owner| {
+        db.clone()
+            .claim_terminal_stats_write_tasks(owner, 1)
+            .await
+            .unwrap()
+    };
+    // Model the owner's release after a busy event cursor, retaining attempts.
+    let release = async |id: Uuid, owner: Uuid| {
+        let result = sqlx::query(
+            "UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL
+             WHERE request_id=$1 AND lease_owner=$2 AND projected_at IS NULL",
+        )
+        .bind(id.to_string())
+        .bind(owner.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+    };
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    assert_eq!(claim(first).await, [a]);
+    release(a, first).await;
+    assert_eq!(claim(second).await, [b]);
+    assert_eq!(claim(Uuid::now_v7()).await, [a]);
+
+    // The fourth single-slot turn is still FIFO, then the fifth is live.
+    release(b, second).await;
+    let fresh = enqueue(&db, unix_millis(), 0, None).await;
+    assert_eq!(claim(Uuid::now_v7()).await, [b]);
+    assert_eq!(claim(Uuid::now_v7()).await, [fresh]);
+    db.pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn postgres_fair_terminal_claims_page_blocked_prefixes_and_wrap() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;

@@ -1010,11 +1010,18 @@ impl Database {
         let window = limit.saturating_mul(2).max(32);
         // Always probe the newest first attempts. The retry and FIFO passes
         // can continue through a blocked page, independently of each other.
-        for (live, first, filter) in [
-            (true, true, " AND attempts = 0 AND statistics_outcome IS NULL"),
-            (true, false, live_retry),
-            (false, false, ""),
+        let first_attempt = " AND attempts = 0 AND statistics_outcome IS NULL";
+        for (live, first, filter, wrap) in [
+            (true, true, first_attempt, false),
+            (true, false, live_retry, false),
+            (false, false, "", false),
+            (false, false, "", true),
         ] {
+            // If a partial batch exhausted an old sweep, lend its unused slots
+            // to one fresh FIFO page. Idle polls yield at the wrap as usual.
+            if wrap && (previous.fifo.is_none() || next.fifo.is_some() || tasks.is_empty()) {
+                continue;
+            }
             let capacity = if live { live_limit } else { limit };
             let remaining = capacity - tasks.len() as i64;
             if remaining <= 0 {
@@ -1028,10 +1035,11 @@ impl Database {
             } else {
                 ("", "ASC")
             };
+            let fifo = previous.fifo.as_ref().filter(|_| !live && !wrap);
             let cursor = if live {
                 previous.live_before.as_ref().filter(|_| !first)
             } else {
-                previous.fifo.as_ref().map(|(after, _)| after)
+                fifo.map(|(after, _)| after)
             };
             let (scope, lock) = if pg {
                 (
@@ -1068,9 +1076,7 @@ impl Database {
                 query = query.bind(window);
                 if let Some((at, id)) = cursor {
                     query = query.bind(*at).bind(id);
-                    if !live
-                        && let Some((_, (end_at, end_id))) = &previous.fifo
-                    {
+                    if let Some((_, (end_at, end_id))) = fifo {
                         query = query.bind(*end_at).bind(end_id);
                     }
                 }
@@ -1089,7 +1095,8 @@ impl Database {
                     tracing::error!(sqlstate, "terminal statistics write claim database failure");
                 })?;
             let mut edge = rows.last();
-            for row in &rows {
+            let mut more = rows.len() as i64 == window;
+            for (index, row) in rows.iter().enumerate() {
                 if pg && row.try_get::<Option<String>, _>("picked")?.is_none() {
                     continue;
                 }
@@ -1099,14 +1106,14 @@ impl Database {
                         .is_some(),
                 ));
                 if tasks.len() as i64 == capacity {
-                    // Resume after the last lease, not past unexamined siblings.
+                    // Even the first short page may have unexamined siblings.
+                    // A released lease must not win every subsequent poll.
+                    more |= index + 1 < rows.len();
                     edge = Some(row);
                     break;
                 }
             }
             if pg && !first {
-                let more = rows.len() as i64 == window
-                    || (cursor.is_some() && tasks.len() as i64 == capacity);
                 let resume = if let Some(row) = edge.filter(|_| more) {
                     Some((row.try_get("completed_at")?, row.try_get("request_id")?))
                 } else {
@@ -1115,7 +1122,7 @@ impl Database {
                 if live {
                     next.live_before = resume;
                 } else if let Some(after) = resume {
-                    let through = match &previous.fifo {
+                    let through = match fifo {
                         Some((_, end)) => end.clone(),
                         None => (rows[0].try_get("end_at")?, rows[0].try_get("end_id")?),
                     };
