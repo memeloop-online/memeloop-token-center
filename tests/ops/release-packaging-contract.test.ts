@@ -381,7 +381,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     assert.equal(step['continue-on-error'], true);
     assert.equal(step['timeout-minutes'], step.id === 'source-download' ? 8 : 2);
   };
-  const [checkout, pack, upload] = jobs['memory-binary']!.steps!;
+  const [checkout, pack, upload, digestUpload] = jobs['memory-binary']!.steps!;
   assert.match(checkout?.uses ?? '', /^actions\/checkout@/);
   assert.equal(checkout?.with?.['fetch-depth'], 0);
   assert.equal(checkout?.with?.['persist-credentials'], false);
@@ -393,29 +393,48 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.ok(pack!.run!.includes(`git ls-tree -r -t --format='%(objectmode) %(objectname)' "$revision"`));
   assert.match(pack!.run!, /awk '\$1 == "160000" \{ exit 1 \} \{ print \$2 \}'\s+done \| sort -u \| comm -23 - "\$base" \| git pack-objects --stdout > "\$RUNNER_TEMP\/source\.pack"/);
   assert.doesNotMatch(pack!.run!, /--revs|--all\b|TOKEN/);
-  assert.match(pack!.run!, /sha256sum < "\$RUNNER_TEMP\/source\.pack".*GITHUB_OUTPUT/);
+  inOrder(pack!.run!, [
+    'sha256sum < "$RUNNER_TEMP/source.pack" | cut -d \' \' -f1 > "$RUNNER_TEMP/source.sha256"',
+    'echo "sha256=$(<"$RUNNER_TEMP/source.sha256")" >> "$GITHUB_OUTPUT"',
+  ]);
   optional(upload!);
   assert.equal(upload?.id, 'source-upload');
   assert.equal(upload?.if, "steps.source-pack.outcome == 'success'");
   assert.match(upload?.uses ?? '', /^actions\/upload-artifact@[0-9a-f]{40}$/);
-  assert.equal(upload?.with?.name, 'ci-source-${{ github.sha }}-${{ steps.source-pack.outputs.sha256 }}');
-  assert.equal(upload?.with?.path, '${{ runner.temp }}/source.pack');
+  assert.equal(upload?.with?.name, 'ci-source-${{ github.sha }}');
+  assert.equal(String(upload?.with?.path).trim(), '${{ runner.temp }}/source.pack\n${{ runner.temp }}/source.sha256');
   assert.equal(upload?.with?.overwrite, true);
   assert.equal(upload?.with?.['retention-days'], 1);
+  assert.equal(digestUpload?.uses, upload?.uses);
+  assert.equal(digestUpload?.if, "steps.source-upload.outcome == 'success'");
+  assert.equal(digestUpload?.['continue-on-error'], true);
+  assert.equal(digestUpload?.['timeout-minutes'], 1);
+  assert.deepEqual(digestUpload?.with, {
+    name: 'ci-pack-digest-${{ github.sha }}', path: '${{ runner.temp }}/source.sha256',
+    overwrite: true, 'if-no-files-found': 'error', 'retention-days': 1,
+  });
+  for (const artifact of [upload, digestUpload]) {
+    assert.deepEqual(Object.entries(jobs).flatMap(([job, { steps = [] }]) =>
+      steps.filter(step => step.uses?.startsWith('actions/upload-artifact@') &&
+        step.with?.name === artifact?.with?.name).map(() => job)), ['memory-binary']);
+  }
   const probe = env!.TRY_INTERNAL_SOURCE!;
   inOrder(probe, [
-    'sha="${SOURCE_SHA256:-}"', 'if [[ -z "$sha" ]]', '$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts',
-    'prefix "ci-source-$GITHUB_SHA-"', '(.workflow_run.id|tostring) == $run', 'select(startswith($prefix))',
-    'select(length == 1)', '[[ "$sha" =~ ^[0-9a-f]{64}$ ]]', 'echo "sha256=$sha" >> "$GITHUB_OUTPUT"',
+    'sha="${SOURCE_SHA256:-}"', 'if [[ -z "$sha" ]]', 'digest="$RUNNER_TEMP/ci-source-digest/source.sha256"',
+    '[[ -f "$digest" && ! -L "$digest" ]]', 'sha=$(<"$digest")',
+    '[[ "$sha" =~ ^[0-9a-f]{64}$ ]]', 'echo "sha256=$sha" >> "$GITHUB_OUTPUT"',
     'mktemp -d', 'timeout 45s bash /opt/github-ci-hooks/ci-storage.sh get source.pack source.pack "$sha"',
     'SOURCE_SHA256="$sha" INTERNAL_PACK="$PWD/source.pack" bash -c "$RESTORE_CI_SOURCE"',
   ]);
-  assert.doesNotMatch(probe, /TOKEN|secrets\.|\.digest|Authorization/);
+  assert.doesNotMatch(probe, /TOKEN|secrets\.|\.digest|Authorization|curl|GITHUB_API_URL/);
   const restoreScript = env!.RESTORE_CI_SOURCE!;
   inOrder(restoreScript, [
     'pack="${INTERNAL_PACK:-$RUNNER_TEMP/ci-source/source.pack}"',
-    '[[ -f "$pack" && ! -L "$pack" ]]', '[[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]',
-    '"$SOURCE_SHA256" "$pack" | sha256sum --check --strict', 'test -z "${INTERNAL_PACK:-}"',
+    '[[ -f "$pack" && ! -L "$pack" ]]', 'if [[ -z "${INTERNAL_PACK:-}" ]]',
+    'digest="$RUNNER_TEMP/ci-source/source.sha256"', '[[ -f "$digest" && ! -L "$digest" ]]',
+    'bundled=$(<"$digest")', '[[ -z "${SOURCE_SHA256:-}" || "$SOURCE_SHA256" == "$bundled" ]]',
+    'SOURCE_SHA256="$bundled"', '[[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]',
+    '"$SOURCE_SHA256" "$pack" | sha256sum --check --strict',
     'git index-pack --stdin --fsck-objects < "$pack"', 'git cat-file -p "$GITHUB_SHA"',
   ]);
   assert.match(restoreScript, /test "\$\{#entries\[@\]\}" -eq 0[\s\S]+mktemp -d[\s\S]+cd "\$stage"\s+git init --quiet --template=/);
@@ -424,7 +443,7 @@ test('isolated checks use only a verified same-run source snapshot or their orig
   assert.ok(restoreScript.includes('for parent in "${parents[@]}"; do git cat-file -e "$parent^{commit}"; done'));
   assert.match(restoreScript, /git checkout --quiet --detach "\$GITHUB_SHA"\s+test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"\s+git rev-parse 'HEAD\^@' \| cmp - \.git\/shallow\s+git fsck --connectivity-only --no-dangling/);
   inOrder(restoreScript, [
-    'git fsck --connectivity-only --no-dangling', 'if [[ -z "${INTERNAL_PACK:-}" && -n "${SOURCE_SHA256:-}" ]]',
+    'git fsck --connectivity-only --no-dangling', 'if [[ -z "${INTERNAL_PACK:-}" ]]',
     'timeout 20s bash /opt/github-ci-hooks/ci-storage.sh put source.pack source.pack "$SOURCE_SHA256") ||',
     'mv -T "$stage" "$GITHUB_WORKSPACE"',
   ]);
@@ -437,18 +456,27 @@ test('isolated checks use only a verified same-run source snapshot or their orig
     const start = steps.findIndex(step => step.id === 'source-internal');
     const [internal, download, restore, fallback] = steps.slice(start, start + 4);
     optional(internal!);
-    assert.equal(internal?.if, "runner.environment == 'self-hosted'");
     assert.equal(internal?.['working-directory'], '.');
     assert.equal(internal?.run, '${{ env.TRY_INTERNAL_SOURCE }}');
     const waits = ['web-e2e', 'migration-smoke', 'signed-host-contracts'].includes(name);
+    assert.equal(internal?.if, waits ? "runner.environment == 'self-hosted'" : "steps.source-digest.outcome == 'success'");
+    if (!waits) {
+      const digest = steps[start - 1];
+      assert.equal(digest?.id, 'source-digest');
+      assert.equal(digest?.if, "runner.environment == 'self-hosted'");
+      assert.equal(digest?.uses, download?.uses);
+      assert.equal(digest?.['timeout-minutes'], 1);
+      assert.equal(digest?.['continue-on-error'], true);
+      assert.deepEqual(digest?.with, { name: digestUpload?.with?.name, path: '${{ runner.temp }}/ci-source-digest' });
+    }
     assert.deepEqual(jobs[name]?.needs, waits ? ['changes', 'memory-binary'] : 'changes');
     assert.deepEqual(internal?.env, waits ? { SOURCE_SHA256: '${{ needs.memory-binary.outputs.source_sha256 }}' } : undefined);
     assert.equal(download?.id, 'source-download');
     optional(download!);
     assert.equal(download?.if, "runner.environment == 'self-hosted' && steps.source-internal.outcome != 'success'");
-    assert.match(download?.uses ?? '', /^actions\/download-artifact@[0-9a-f]{40}$/);
+    assert.equal(download?.uses, 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c');
     assert.deepEqual(download?.with, {
-      pattern: "ci-source-${{ github.sha }}-${{ steps.source-internal.outputs.sha256 || '*' }}",
+      name: upload?.with?.name,
       path: '${{ runner.temp }}/ci-source',
     });
     optional(restore!);
