@@ -21,7 +21,7 @@ function distribution(values: number[]) {
 }
 
 // A dedicated HTTP/1.1 lane must reuse its live socket. Never retry a POST.
-function exchange(agent: Agent, fixture?: Fixture) {
+function exchange(agent: Agent, fixture?: Fixture, onId?: (id: string) => void) {
   return new Promise<{ id: string; body: Buffer; end: number }>((resolve, reject) => {
     const req = request({
       host: '127.0.0.1', port: 18080, agent, signal: AbortSignal.timeout(60_000),
@@ -32,12 +32,13 @@ function exchange(agent: Agent, fixture?: Fixture) {
         'content-length': Buffer.byteLength(fixture.requestWire),
       } : {},
     }, res => {
+      const id = res.headers['x-mtc-request-id'];
+      if (typeof id === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) onId?.(id);
       const chunks: Buffer[] = [];
       res.on('data', chunk => chunks.push(chunk));
       res.once('error', reject);
       res.once('end', () => {
         if (res.statusCode !== 200) return reject(new Error(`fixture HTTP ${res.statusCode}`));
-        const id = res.headers['x-mtc-request-id'];
         if (fixture && (!req.reusedSocket || typeof id !== 'string' || !id))
           return reject(new Error('cold connection or missing request ID'));
         resolve({ end: now(), id: typeof id === 'string' ? id : '', body: Buffer.concat(chunks) });
@@ -108,6 +109,8 @@ export async function run64(waveSql: (ids: string[]) => string,
   const prepared = now();
   const agents = fixtures.map(() => new Agent({ keepAlive: true, maxSockets: 1 }));
   const pg = observer();
+  const received = new Map<number, string>();
+  let sqlRead = false;
   const connections = `SELECT json_build_object('total',count(*),'active',count(*) FILTER (WHERE state='active'))
     FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid<>pg_backend_pid();`;
   const gate = async (action: string) => {
@@ -132,26 +135,34 @@ export async function run64(waveSql: (ids: string[]) => string,
       } while (measuring);
     };
     const sampling = observe().catch(() => false);
-    const attempts = await Promise.allSettled(agents.map((agent, i) => exchange(agent, fixtures[i])));
+    const attempts = await Promise.allSettled(agents.map((agent, i) =>
+      exchange(agent, fixtures[i], id => received.set(i, id))));
     measuring = false;
     const containers = snapshot();
     assert.notEqual(await sampling, false, 'resource sampling failed');
     await gate('stop');
-    const upstream = await (await fetch(`${mock}/evidence`, { signal: AbortSignal.timeout(5000) })).json() as Row;
+    const report = await fetch(`${mock}/evidence`, { signal: AbortSignal.timeout(5000) });
+    const upstream = await report.json() as Row;
+    const { traffic, completedChat, spanMs } = JSON.parse(report.headers.get('x-image-traffic') ?? 'null');
+    const chatPosts = traffic['POST /chat/completions'] ?? 0;
     const ok = attempts.flatMap(a => a.status === 'fulfilled' ? [a.value] : []);
     const elapsed = Math.max(0, ...ok.map(a => a.end - start));
     evidence({ phase: 'gated_synthetic_delivery', target: width, warm_responses: ok.length,
       prepare_ms: prepared - began, warmup_ms: start - prepared, elapsed_ms: elapsed,
-      upstream_peak: upstream.peak_streams, upstream_requests: upstream.accepted_total,
+      upstream_peak: upstream.peak_streams, scenario_total: upstream.accepted_total,
+      traffic, chat_posts: chatPosts, chat_completed: completedChat,
       pg_baseline: idle, pg_samples: samples.length, pg_peak: Math.max(...samples.map(s => s.total)),
       pg_active_peak: Math.max(...samples.map(s => s.active)), containers });
     const failure = attempts.find(a => a.status === 'rejected');
     if (failure) throw failure.reason;
     assert.equal(upstream.peak_streams, width);
-    assert.equal(upstream.accepted_total, width);
-    assert.equal(upstream.completed, width);
+    assert.equal(chatPosts, width);
+    assert.equal(completedChat, width);
+    assert.equal(upstream.completed, upstream.accepted_total);
     const observed = readFileSync('/tmp/mtc-image-e2e-mock.jsonl', 'utf8').trim().split('\n').map(l => JSON.parse(l).marker_sha256);
-    assert.deepEqual(observed.sort(), fixtures.map(f => sha256(`synthetic image e2e ${f.nonce}`)).sort());
+    const expected = fixtures.map(f => sha256(`synthetic image e2e ${f.nonce}`));
+    assert.equal(new Set(expected).size, width);
+    assert.deepEqual(observed.sort(), expected.sort());
     const ids = ok.map(r => r.id);
     assert.equal(new Set(ids).size, width);
     const sql = waveSql(ids);
@@ -160,9 +171,8 @@ export async function run64(waveSql: (ids: string[]) => string,
       evidence({ phase: 'wave_stream', request_id: id, stream_ms: end - start, bytes: body.length, sha256: sha256(body) });
       return { requestId: id, keyId: fixtures[i]!.issued.key_id as string };
     });
-    const arrivals = upstream.streams.map((s: Row) => Date.parse(s.accepted_at));
     evidence({ phase: 'wave_throughput', synthetic_rps: width * 1000 / elapsed,
-      mock_arrival_span_ms: Math.max(...arrivals) - Math.min(...arrivals),
+      mock_arrival_span_ms: spanMs,
       bytes_per_second: ok.reduce((sum, r) => sum + r.body.length, 0) * 1000 / elapsed });
 
     // Poll only these identities. ACK has no timestamp: report the observation
@@ -191,6 +201,7 @@ export async function run64(waveSql: (ids: string[]) => string,
       pg_peak: Math.max(...background.map(s => s.total)), pg_active_peak: Math.max(...background.map(s => s.active)),
       cumulative_containers: snapshot() });
     const rows = await pg.query(sql);
+    sqlRead = true;
     assertWave(ids, complete, rows);
     const final = await pg.query(probe);
     assert.equal(final.length, width);
@@ -211,6 +222,28 @@ export async function run64(waveSql: (ids: string[]) => string,
       await Promise.all([i, i + 8].map(j => verifyImageReadback(fixtures[j]!, { verifyPublished: true }, ok[j]!.id, ok[j]!.body)));
     assertWave(ids, complete, await pg.query(sql), 'burst_recheck');
     evidence({ phase: 'wave_audit', content_samples: 8, content_and_recheck_ms: now() - audited });
+  } catch (error) {
+    // Even a non-200 or truncated stream can already own a durable receipt.
+    // Read each known ID exactly once, keeping its original lane/key mapping.
+    if (!sqlRead) {
+      const ids = [...new Set(received.values())];
+      evidence({ phase: 'wave_failure_scope', valid_headers: received.size, distinct_ids: ids.length,
+        missing_or_invalid: width - received.size });
+      if (ids.length) {
+        const diagnostic = observer();
+        try {
+          const rows = await diagnostic.query(waveSql(ids));
+          const present = new Set(rows.map(row => row.request_id));
+          evidence({ phase: 'wave_missing_rows', ids: ids.filter(id => !present.has(id)) });
+          assertWave(ids, [...received].map(([i, requestId]) => ({
+            requestId, keyId: fixtures[i]!.issued.key_id as string,
+          })), rows, 'burst_failure_readback');
+        } catch (readError) {
+          throw new AggregateError([error, readError], 'wave and SQL readback failed');
+        } finally { diagnostic.close(); }
+      }
+    }
+    throw error;
   } finally {
     for (const agent of agents) agent.destroy();
     pg.close();
