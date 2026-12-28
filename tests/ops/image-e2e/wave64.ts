@@ -135,6 +135,35 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
       ...Object.fromEntries(metrics.map(k => [k, row[k]])) };
   });
   evidence({ phase: 'pgss_since_warmup', checkpoint, top });
+  // Faster point lookups may leave the top fifteen. Classify on the server;
+  // never copy SQL or any query parameters into the job output.
+  const lookups = await pg.query(`WITH originals AS (
+      SELECT regexp_replace(lower(query), '[[:space:]]+', '', 'g') AS shape,
+             calls, plans, total_plan_time, total_exec_time
+      FROM public.pg_stat_statements(true)
+      WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+        AND toplevel AND queryid IS NOT NULL AND calls>0
+        AND position('request_records' in lower(query))>0),
+    classified AS (
+      SELECT CASE
+        WHEN starts_with(shape, 'select*fromrequest_recordswhereid=$1andtenant_id=$2andkey_id=$3andcreated_at=$4')
+          OR starts_with(shape, 'selectr.*fromrequest_recordsrwherer.id=$1andr.tenant_id=$2andr.key_id=$3andr.created_at=$4')
+          THEN 'original'
+        WHEN position('conversation_projection_outbox' in shape)>0 AND position('forupdateofp,r,t' in shape)>0
+          THEN 'membership'
+      END AS path, position('created_at>=' in shape)>0 AS bounded, calls, plans, total_plan_time, total_exec_time
+      FROM originals)
+    SELECT json_build_object('path', path, 'bounded', bounded,
+      'calls',sum(calls),'plans',sum(plans),
+      'plan_ms',sum(total_plan_time),'exec_ms',sum(total_exec_time))
+    FROM classified WHERE path IS NOT NULL GROUP BY path,bounded;`);
+  assert.deepEqual(new Set(lookups.map(row => row.path)), new Set(['original', 'membership']));
+  for (const row of lookups) {
+    assert(typeof row.bounded === 'boolean' && row.calls > 0);
+    assert(['calls','plans','plan_ms','exec_ms'].every(k => Number.isFinite(row[k]) && row[k] >= 0));
+    evidence({ phase: 'point_lookup', checkpoint, path: row.path, bounded: row.bounded,
+      calls: row.calls, plans: row.plans, plan_ms: row.plan_ms, exec_ms: row.exec_ms });
+  }
 }
 
 // Host cgroup v2 counters cover all processes in each fixture container.
