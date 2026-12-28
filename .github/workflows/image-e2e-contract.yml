@@ -20,11 +20,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
-  actions: read
 jobs:
   exact-image-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
     steps:
@@ -34,16 +33,40 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Download the fixed PR 1816 merge binary
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: memory-binary-c3c22c58a85ab7d81a36b7dbbfeca83faafcb7b9
-          run-id: 52377827159
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/release-service-input
-      - name: Verify service input against the exact CI merge commit
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" c3c22c58a85ab7d81a36b7dbbfeca83faafcb7b9
       - uses: ./.github/actions/setup-hosted-buildx
+      - name: Resolve the checked out integration revision
+        id: revision
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "time=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke the isolated combination once
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile
+          target: release-input-export
+          platforms: linux/amd64
+          outputs: type=local,dest=${{ runner.temp }}/export
+          build-args: |
+            MTC_BUILD_GIT_SHA_INPUT=${{ github.sha }}
+            MTC_BUILD_TIMESTAMP_INPUT=${{ steps.revision.outputs.time }}
+            MTC_BUILD_TARGET_INPUT=linux/amd64
+          cache-from: type=gha,scope=service-release-input
+      - name: Verify the combined service artifact before testing
+        run: |
+          src="$RUNNER_TEMP/export"
+          dst="$RUNNER_TEMP/release-service-input"
+          node scripts/ci/create-memory-binary-manifest.ts "$src/memeloop-token-center" "$GITHUB_SHA" "$dst"
+          cp -R "$src"/{libgcc_s.so.1,libstdc++.so.6,install-plugin-oci,cosign,LICENSE,THIRD_PARTY_NOTICES.md,web,third-party-licenses} "$dst/"
+          node scripts/ci/create-release-service-input-manifest.ts "$dst" "$GITHUB_SHA"
+          node scripts/ci/verify-release-service-input.ts "$dst" "$GITHUB_SHA"
+      - name: Retain only the isolated test input for the paired storage probe
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: combined-test-input-${{ github.sha }}
+          path: ${{ runner.temp }}/release-service-input
+          if-no-files-found: error
+          retention-days: 1
       - name: Assemble a local test image without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
         with:
