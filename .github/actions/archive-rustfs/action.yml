@@ -10,6 +10,7 @@ runs:
     - shell: bash
       env:
         OPERATION: ${{ inputs.operation }}
+        RUSTFS_SCANNER_ENABLED: "false"
       run: |
         set -euo pipefail
         if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
@@ -17,7 +18,7 @@ runs:
             start)
               docker run --detach --name rustfs-contract --publish 127.0.0.1:19000:9000 \
                 --memory 1g --cpus 2 \
-                --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY \
+                --env RUSTFS_ACCESS_KEY --env RUSTFS_SECRET_KEY --env RUSTFS_SCANNER_ENABLED \
                 --env RUSTFS_ADDRESS=:9000 --env RUSTFS_CONSOLE_ENABLE=false \
                 --env RUSTFS_OBS_LOG_DIRECTORY= --env RUSTFS_OBS_LOGGER_LEVEL=warn \
                 --entrypoint /usr/bin/rustfs \
