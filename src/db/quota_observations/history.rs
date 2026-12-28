@@ -25,17 +25,41 @@ pub(super) async fn record(
 ) -> Result<(), AppError> {
     let evidence =
         serde_json::to_string(sample).map_err(|_| AppError::internal("quota_history_serialize"))?;
-    for (window, start, reset) in cycles(sample) {
-        sqlx::query("INSERT INTO upstream_quota_history
+    // Keep the latest sample at the root for existing readers. A legacy row's
+    // first accepted sample is unknown, not its last reading before upgrade.
+    let (initial, refresh) = if tx.as_mut().backend_name() == "PostgreSQL" {
+        (
+            "jsonb_set($7::text::jsonb, '{first_observation}', $7::text::jsonb)::text",
+            "jsonb_set($7::text::jsonb, '{first_observation}',
+                COALESCE(upstream_quota_history.observation_json::jsonb->'first_observation', 'null'::jsonb))::text",
+        )
+    } else {
+        (
+            "json_set($7, '$.first_observation', json($7))",
+            "json_set($7, '$.first_observation',
+                json_extract(upstream_quota_history.observation_json, '$.first_observation'))",
+        )
+    };
+    let statement = format!(
+        "INSERT INTO upstream_quota_history
             (tenant_id,upstream_account_id,reset_at,window_id,window_start,observed_at,observation_json)
-            VALUES ($1,$2,$3,$4,$5,$6,$7)
+            VALUES ($1,$2,$3,$4,$5,$6,{initial})
             ON CONFLICT(tenant_id,upstream_account_id,reset_at,window_id) DO UPDATE SET
               window_start=excluded.window_start,observed_at=excluded.observed_at,
-              observation_json=excluded.observation_json
-            WHERE upstream_quota_history.observed_at < excluded.observed_at")
-            .bind(tenant.to_string()).bind(sample.account_id.to_string()).bind(reset)
-            .bind(&window.id).bind(start).bind(sample.observed_at).bind(&evidence)
-            .execute(&mut **tx).await?;
+              observation_json={refresh}
+            WHERE upstream_quota_history.observed_at < excluded.observed_at"
+    );
+    for (window, start, reset) in cycles(sample) {
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .bind(tenant.to_string())
+            .bind(sample.account_id.to_string())
+            .bind(reset)
+            .bind(&window.id)
+            .bind(start)
+            .bind(sample.observed_at)
+            .bind(&evidence)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(())
 }

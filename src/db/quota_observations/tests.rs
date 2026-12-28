@@ -836,6 +836,11 @@ async fn verify_scoped_supplier_usage_recovery(db: &Database, tenant: &str, pepp
     let saved: RoutingQuotaObservation = serde_json::from_str(&evidence).unwrap();
     assert_eq!(saved.observed_at, now);
     assert_eq!(saved.windows[0].remaining_fraction, Some(0.88));
+    let history: serde_json::Value = serde_json::from_str(&evidence).unwrap();
+    assert_eq!(
+        history["first_observation"],
+        serde_json::to_value(&value).unwrap()
+    );
     let mut rejected = newer.clone();
     rejected.started_at += 1;
     rejected.observed_at = now;
