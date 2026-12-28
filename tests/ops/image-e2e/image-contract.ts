@@ -153,6 +153,13 @@ export async function runImageContract(options: {
     assert.equal(current.request_id, requestId); const authority = current.semantic_archive; assert(authority, 'missing authorized semantic authority');
     const revision = authority.manifest_revision, leaf = authority.semantic_head?.node_hash;
     assert(typeof revision === 'string' && /^[1-9][0-9]*$/.test(revision));
+    // A mixed pair can still carry a cleanup lease. Report actual readability
+    // before testing that separate obligation, without relaxing its proof.
+    const expected = messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
+    const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
+    expected.push({ role: 'assistant', text: assistant });
+    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
+    evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true, retired_sides: retired });
     if (retired.length) {
       const identity = fixtureIdentity(requestId, issued.key_id);
       const prefix = `tenants/${identity.tenant_id}/semantic/v2/requests/${requestId}/`;
@@ -161,18 +168,8 @@ export async function runImageContract(options: {
       const receipt = exactFixtureMetadata(`${prefix}${revision}-coverage.json`);
       const manifest = boundManifest(publication, scope);
       for (const side of retired) verifyRetirementProof(scope, side, exactFixtureMetadata(`${prefix}retired-${side}.json`), receipt, publication, manifest);
-    }
-    const expected = messages.map((message) => { assert.equal(typeof message.content, 'string'); return { role: message.role, text: message.content }; });
-    const assistant = decode(body).trim().split('\n\n').filter((frame) => frame.startsWith('data: ') && frame !== 'data: [DONE]').map((frame) => JSON.parse(frame.slice(6))).flatMap((frame) => frame.choices ?? []).map((choice) => choice.delta?.content ?? '').join('');
-    expected.push({ role: 'assistant', text: assistant });
-    await verifyPublishedContents(http, key, matched[0]!, requestId, revision, expected);
-    if (retired.length) {
-      fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the full user-facing read.
+      fixtureIdentity(requestId, issued.key_id); // Recheck SQL ownership/one charge after the receipts.
       evidence({ phase: 'retired_archive_verified', request_id: requestId, sides: retired, revision, dual_source_receipts: retired.length === 2, formal_content_exact: true, upstream_count: 1, ledger_count: 1 });
-    } else {
-      // A published conversation can be readable while physical retirement is still protected.
-      // The burst checks the entire wave's ledger and event state after all API reads.
-      evidence({ phase: 'published_archive_verified', request_id: requestId, revision, formal_content_exact: true });
     }
   }
   evidence({ request_id: requestId, session_status: sessionStatus, usage: record.usage, archive_complete: true });
