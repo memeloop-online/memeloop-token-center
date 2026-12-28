@@ -1,6 +1,6 @@
 /** Manual, disposable GHA only. No mutation of queue state or recovery commands. */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { evidence } from './image-contract.ts';
 
@@ -11,12 +11,47 @@ const service = 'image-e2e-service';
 const binary = '/usr/local/bin/memeloop-token-center';
 const now = () => performance.now();
 
-function roles(expected: string[]) {
-  const output = execFileSync('docker', ['top', service, '-eo', 'args'],
-    { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
-  const actual = output.trim().split('\n').slice(1).map(line =>
-    line.trim().match(/^(?:\S+\/)?memeloop-token-center serve --role (gateway|control|worker)$/)?.[1]);
-  assert.deepEqual(actual.sort(), [...expected].sort());
+type Role = 'gateway' | 'control' | 'worker';
+
+function docker(operation: 'top' | 'control' | 'worker', args: string[]) {
+  const result = spawnSync('docker', args, {
+    encoding: 'utf8', timeout: operation === 'top' ? 5000 : 15_000, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (result.error || result.status !== 0) {
+    // Docker diagnostics can include arbitrary command arguments. Only report
+    // fixed categories, never the process table, child output or error object.
+    const text = result.stderr ?? '';
+    const reason = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT' ? 'timeout'
+      : /find PID field/i.test(text) ? 'missing_pid_column'
+      : /no such container|not running|restarting/i.test(text) ? 'container_unavailable'
+      : /permission denied/i.test(text) ? 'permission_denied'
+      : /invalid option|unknown flag|conflicting|ps:/i.test(text) ? 'ps_arguments'
+      : result.error ? 'spawn_failed' : 'docker_failed';
+    evidence({ phase: 'role_docker_failed', operation, exit: result.status, reason });
+    throw new Error('role docker operation failed');
+  }
+  return result.stdout;
+}
+
+function roles(expected: Role[]) {
+  // Docker adds its own PID selection and requires the literal PID header.
+  // Leave args last and untruncated so trailing options cannot hide a mismatch.
+  const [header, ...rows] = docker('top', ['top', service, '-ww', '-o', 'pid,args']).trim().split(/\r?\n/);
+  const headerOk = /^PID\s+(COMMAND|CMD|ARGS)$/.test(header ?? '');
+  const pids = new Set<string>();
+  const actual: Role[] = [];
+  for (const line of rows) {
+    const [pid, executable, command, flag, role, ...extra] = line.trim().split(/\s+/);
+    if (pid && /^[1-9]\d*$/.test(pid)) pids.add(pid);
+    if ((executable === binary || executable === 'memeloop-token-center') && command === 'serve'
+      && flag === '--role' && !extra.length && (role === 'gateway' || role === 'control' || role === 'worker'))
+      actual.push(role);
+  }
+  const exact = headerOk && rows.length === expected.length && pids.size === rows.length
+    && actual.length === rows.length && expected.every(role => actual.filter(r => r === role).length === 1);
+  evidence({ phase: 'role_inventory', expected, header_ok: headerOk, processes: rows.length,
+    distinct_pids: pids.size, unrecognized: rows.length - actual.length, roles: actual, exact });
+  assert(exact, 'unexpected process inventory');
 }
 
 export function startRole(role: 'control' | 'worker') {
@@ -25,16 +60,17 @@ export function startRole(role: 'control' | 'worker') {
   roles(role === 'control' ? ['gateway'] : ['gateway', 'control']);
   const port = role === 'control' ? 18081 : 18083;
   const at = now();
-  execFileSync('docker', ['exec', '-d', '-e', `MTC_LISTEN=127.0.0.1:${port}`,
-    '-e', 'MTC_RUN_MIGRATIONS_ON_START=false', service, binary, 'serve', '--role', role],
-    { timeout: 15_000, stdio: 'ignore' });
+  docker(role, ['exec', '-d', '-e', `MTC_LISTEN=127.0.0.1:${port}`,
+    '-e', 'MTC_RUN_MIGRATIONS_ON_START=false', service, binary, 'serve', '--role', role]);
   const launched = now();
   // Do not wait for readyz before issuing the new POSTs. Capture errors here
   // so even a failed readiness check cannot discard an in-flight wave.
   const ready = (async () => {
+    let status = 0;
     do {
       const response = await fetch(`http://127.0.0.1:${port}/readyz`,
         { signal: AbortSignal.timeout(2000) }).catch(() => null);
+      status = response?.status ?? 0;
       await response?.body?.cancel();
       if (response?.status === 200) {
         roles(role === 'worker' ? ['gateway', 'control', 'worker'] : ['gateway', 'control']);
@@ -43,6 +79,7 @@ export function startRole(role: 'control' | 'worker') {
       }
       await delay(250);
     } while (now() - at < 60_000);
+    evidence({ phase: 'role_ready_timeout', role, last_status: status, since_exec_ms: now() - at });
     return false;
   })().catch(() => false);
   return { at, launched, ready };
