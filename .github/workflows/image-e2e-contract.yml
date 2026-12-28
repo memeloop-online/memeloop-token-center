@@ -15,6 +15,10 @@ on:
         description: '64 only: report cumulative PostgreSQL hotspots by fingerprint'
         type: boolean
         default: false
+      root_audit:
+        description: '64 only: verify frozen historical and active roots on the isolated RustFS'
+        type: boolean
+        default: false
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -27,7 +31,11 @@ jobs:
     timeout-minutes: 30
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
+      IMAGE_ROOT_AUDIT: ${{ inputs.burst && inputs.burst_size == '64' && inputs.root_audit }}
     steps:
+      - name: Require a full 64-lane wave for a requested root audit
+        if: inputs.root_audit && env.IMAGE_ROOT_AUDIT != 'true'
+        run: exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
@@ -97,6 +105,9 @@ jobs:
           exit 1
       - name: Start loopback fault proxy
         run: node tests/ops/image-e2e/object_proxy.ts >"$RUNNER_TEMP/object-proxy.log" 2>&1 &
+      - name: Seed and inventory the isolated historical bucket before startup
+        if: env.IMAGE_ROOT_AUDIT == 'true'
+        run: node tests/ops/image-e2e/root-audit.ts seed
       - name: Start the isolated history database
         if: inputs.burst
         run: |
@@ -115,7 +126,20 @@ jobs:
           if [[ "$HISTORY" == true ]]; then
             history_args=(-e MTC_REQUEST_HISTORY_URL=http://127.0.0.1:8123 -e MTC_DEFERRED_REQUEST_EVENTS=terminal)
           fi
+          root_args=()
+          if [[ "$IMAGE_ROOT_AUDIT" == true ]]; then
+            root_args=(-e MTC_ARCHIVE_RESPONSE_WRITE_RULES)
+            for role in OBJECT HISTORICAL_OBJECT; do
+              bucket=image-e2e
+              if [[ "$role" == HISTORICAL_OBJECT ]]; then bucket=image-e2e-old; fi
+              prefix="MTC_ARCHIVE_${role}_S3"
+              root_args+=(-e "${prefix}_BUCKET=$bucket" -e "${prefix}_ENDPOINT=http://127.0.0.1:19001"
+                -e "${prefix}_ALLOW_HTTP=true" -e "${prefix}_REGION=us-east-1"
+                -e "${prefix}_ACCESS_KEY=rustfs-test-fixture" -e "${prefix}_SECRET_KEY=$E2E_S3_PASSWORD")
+            done
+          fi
           docker run -d --name image-e2e-service --network host \
+            "${root_args[@]}" \
             "${history_args[@]}" \
             -e MTC_LISTEN=127.0.0.1:18080 -e MTC_ALLOW_OAUTH_LOOPBACK=true \
             -e MTC_DATABASE_URL=postgres://token_center:$E2E_PG_PASSWORD@127.0.0.1:5432/token_center_test \
@@ -164,6 +188,9 @@ jobs:
         run: |
           kill -0 "$DELIVERY_PID"
           grep -Eo '(attempted|acked)=[0-9]+|batch deadline exceeded|delivery deferred' "$RUNNER_TEMP/history-delivery.log" | sort | uniq -c || true
+      - name: Check historical inventory and attempted writes across all fixture modes
+        if: ${{ !cancelled() && env.IMAGE_ROOT_AUDIT == 'true' }}
+        run: node tests/ops/image-e2e/root-audit.ts verify
       - name: Safe diagnostics
         if: failure()
         run: docker ps -a --filter name=image-e2e --format '{{.Names}} {{.Status}}'

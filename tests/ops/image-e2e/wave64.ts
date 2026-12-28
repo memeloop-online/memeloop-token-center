@@ -101,7 +101,13 @@ async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged'
     'request_history_identities', 'request_events', 'usage_reservations', 'ledger_entries',
     'archive_staging_attempts', 'archive_staging', 'conversation_', 'semantic_archive',
     'request_history_', 'account_usage', 'key_usage', 'model_routes', 'upstream_accounts',
-    'pg_catalog', 'pg_advisory', 'skip locked', 'returning', 'on conflict'];
+    'pg_catalog', 'pg_advisory', 'skip locked', 'returning', 'on conflict',
+    'generation_jobs', 'pending_proxy_settlements', 'request_archive_spools',
+    'identity_reservation', 'captured_hints_json', 'current_cost_micros',
+    'archive_state', 'key_records', 'conversation_observations', 'request_stats',
+    'request_finished', 'generation_stats_facts', 'credit_accounts',
+    'session_archive_', 'account_projected_at', 'request_identities', 'model_prices',
+    'order by', 'limit', 'with ', 'union all', 'values (', 'select count('];
   const rows = await pg.query(`SELECT json_build_object(
       'fingerprint',encode(sha256(convert_to(queryid::text,'UTF8')),'hex'),
       'flags',json_build_array(${tables.map(name => `bool_or(position('${name}' in lower(query)) > 0)`).join(',')}),
@@ -327,6 +333,17 @@ export async function run64(waveSql: (ids: string[]) => string,
       strict_passed: strict.filter(r => r.status === 'fulfilled').length, content_and_recheck_ms: now() - audited });
     if (profile) await hotspots(pg, 'rechecked');
     assertWave(ids, complete, recheck, 'burst_recheck');
+    if (process.env.IMAGE_ROOT_AUDIT === 'true') {
+      const response = await fetch('http://127.0.0.1:19001/__test__/roots', { signal: AbortSignal.timeout(3000) });
+      assert(response.ok);
+      const report = await response.json() as Row;
+      assert(Array.isArray(report.pairs));
+      const pairs = new Set(report.pairs);
+      const matched = ids.filter(id => pairs.has(sha256(id))).length;
+      evidence({ phase: 'wave_active_roots', paired_put_then_get: matched, target: width,
+        old_write_attempts: report.unclassified === 0 ? report.oldWrites : null });
+      assert(matched === width && report.pairs.length === width && report.unclassified === 0 && report.oldWrites === 0);
+    }
     assert(cleared && recheck.every(r => r.protected === 0 && r.leases_clear === true), 'cleanup incomplete');
     assert(strict.length === 8 && strict.every(r => r.status === 'fulfilled'), 'sample proof incomplete');
   } catch (error) {

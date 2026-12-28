@@ -13,6 +13,13 @@ export function blake3(bytes: Uint8Array): string {
   const result = spawnSync('b3sum', ['--no-names'], { input: bytes, encoding: 'utf8', timeout: 15_000, maxBuffer: 1024 });
   assert.equal(result.status, 0, 'trusted BLAKE3 CLI unavailable'); const value = result.stdout.trim(); assert(digest.test(value)); return value;
 }
+// Same identity tuple as archive/backend.rs. Never accept a locator-provided
+// backend, endpoint or bucket, even when its content digest is valid.
+export const auditRoots = process.env.GITHUB_ACTIONS === 'true' && process.env.IMAGE_ROOT_AUDIT === 'true';
+export const activeIdentity = auditRoots
+  ? blake3(Buffer.from(JSON.stringify(['mtc-training-s3-v1', 'http://127.0.0.1:19001', 'image-e2e', 'us-east-1'])))
+  : '';
+const casPrefix = auditRoots ? `stores/training/${activeIdentity}/` : '';
 function generation(revision: string): string {
   const hex = BigInt(revision).toString(16).padStart(32, '0'); assert.equal(hex.length, 32);
   return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
@@ -38,8 +45,7 @@ export function verifyRetirementProof(scope: Value, side: 'request' | 'response'
   for (const name of ['request', 'response']) {
     const source = manifest.raw_sources[name]; assert(source && digest.test(source.blake3_digest));
     assert(Number.isSafeInteger(source.size_bytes) && source.size_bytes > 0);
-    // This fixture has one primary store. Qualified alternative locators need their own authorized fixture.
-    assert.equal(source.object_locator, `tenants/${scope.tenant_id}/cas/v1/blake3/${source.blake3_digest.slice(0, 2)}/${source.blake3_digest}` + (source.object_locator.endsWith('.mtcz1') ? '.mtcz1' : ''));
+    assert.equal(source.object_locator, `${casPrefix}tenants/${scope.tenant_id}/cas/v1/blake3/${source.blake3_digest.slice(0, 2)}/${source.blake3_digest}` + (source.object_locator.endsWith('.mtcz1') ? '.mtcz1' : ''));
     assert.equal(source.size_bytes, scope.lengths[name]); assert.equal(source.blake3_digest, scope.digests[name]);
   }
   assert.deepEqual(fence.source, manifest.raw_sources[side]);
@@ -60,6 +66,8 @@ function exactMetadataBytes(key: string): Buffer {
   assert.equal(process.env.GITHUB_ACTIONS, 'true', 'metadata adapter is GHA-isolated only');
   assert(/^tenants\/[0-9a-f-]+\/(semantic\/v2\/requests\/[0-9a-f-]+\/(?:[0-9]+(?:-coverage)?|retired-(?:request|response))\.json|cas\/v1\/blake3\/[a-f0-9/]+)$/.test(key), 'unsupported metadata locator');
   const password = process.env.E2E_S3_PASSWORD; assert(password, 'isolated S3 fixture credential required');
+  // Retirement fences use root_writer(); semantic indexes stay in inner.
+  if (auditRoots && /\/retired-(request|response)\.json$/.test(key)) key = `archive-primary/v1/${key}`;
   // Bypass only the fault proxy, never the configured store; no LIST/HEAD/body source reads.
   const result = spawnSync('curl', ['--silent', '--fail', '--max-time', '10', '--max-filesize', '262144', '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', `rustfs-test-fixture:${password}`, `http://127.0.0.1:19000/image-e2e/${key}`], { timeout: 15_000, maxBuffer: 262_144 });
   assert.equal(result.status, 0, 'isolated metadata download failed (output withheld)');
@@ -71,8 +79,9 @@ export function boundManifest(publication: Value, scope: Value): Value {
   assert.equal(publication.request_id, scope.request_id); assert.equal(String(publication.revision), scope.revision);
   const reference = publication.manifest; assert(reference && digest.test(reference.blake3_digest));
   assert(Number.isSafeInteger(reference.size_bytes) && reference.size_bytes > 0 && reference.size_bytes <= 262144);
-  assert.equal(reference.object_locator, `tenants/${scope.tenant_id}/cas/v1/blake3/${reference.blake3_digest.slice(0,2)}/${reference.blake3_digest}`);
-  const bytes = exactMetadataBytes(reference.object_locator); assert.equal(bytes.length, reference.size_bytes);
+  const key = `tenants/${scope.tenant_id}/cas/v1/blake3/${reference.blake3_digest.slice(0,2)}/${reference.blake3_digest}`;
+  assert.equal(reference.object_locator, casPrefix + key);
+  const bytes = exactMetadataBytes(key); assert.equal(bytes.length, reference.size_bytes);
   assert.equal(blake3(bytes), reference.blake3_digest); return preciseJson(utf8(bytes));
 }
 
