@@ -16,6 +16,20 @@ declare global {
 const getOrigin = fixtureOrigin(['tenant-management'], [operatorFixturePlugin('/e2e/fixtures/tenant-management.html')]);
 const screenshotWidths = [320, 390, 768, 1024, 1440, 1920, 2560] as const;
 
+// Share only the server and browser process. Each browser.newPage() owns a fresh context.
+let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+let origin: string;
+before(async () => {
+  const executablePath = await localChromiumExecutable();
+  if (!executablePath) {
+    if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for tenant management');
+    return;
+  }
+  origin = await getOrigin();
+  browser = await chromium.launch({ executablePath, headless: true });
+}, { timeout: 30_000 });
+after(async () => { await browser?.close(); }, { timeout: 30_000 });
+
 function fixture(origin: string, scenario: 'default' | 'multiple' | 'denied' | 'empty' | 'slow' | 'management-denied' | 'management-error' | 'background-refresh' | 'services-denied' | 'services-empty', view = 'tenants') {
   return `${origin}/operator?scenario=${scenario}&view=${view}`;
 }
@@ -40,12 +54,9 @@ function recordIdentityProgress(context: TestContext, page: Page) {
 }
 
 test('tenant management has one sidebar route and single-default scope stays implicit through refresh and history', { timeout: 30_000 }, async context => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) return context.skip('a local Chromium runtime is required for tenant navigation assertions');
-  const origin = await getOrigin();
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('a local Chromium runtime is required for tenant navigation assertions');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const progress = recordIdentityProgress(context, page);
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await page.goto(fixture(origin, 'default', 'overview'));
@@ -127,19 +138,17 @@ test('tenant management has one sidebar route and single-default scope stays imp
     assert.equal((await fixtureCalls(page)).filter((call) => call === 'GET /internal/v1/tenant-management').length, lifecycleCallsBeforeBack + 1, 'leaving identity must not fetch tenant CRUD');
     progress('sidebar and history contract complete');
   } finally {
-    context.diagnostic('sidebar cleanup: closing browser');
-    await browser.close();
+    context.diagnostic('sidebar cleanup: closing page');
+    await page.close();
     context.diagnostic('sidebar cleanup complete');
   }
 });
 
 test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization boundaries, and screenshot widths', { timeout: 30_000 }, async (context) => {
-  const executablePath = await localChromiumExecutable();
-  if (!executablePath) return context.skip('a local Chromium runtime is required for tenant lifecycle assertions');
-  const origin = await getOrigin();
-  const browser = await chromium.launch({ executablePath, headless: true });
+  if (!browser) return context.skip('a local Chromium runtime is required for tenant lifecycle assertions');
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  let denied: Page | undefined;
   try {
-    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await seedNavigationIdentity(page, 'en', true);
     await page.goto(fixture(origin, 'multiple'));
     await page.getByRole('heading', { name: 'Tenant management', exact: true }).waitFor();
@@ -217,7 +226,7 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
     }
     await captureNavigationIdentity(page, 'identity', 'tenant-lifecycle', 'en');
 
-    const denied = await browser.newPage({ viewport: { width: 1024, height: 720 } });
+    denied = await browser.newPage({ viewport: { width: 1024, height: 720 } });
     await denied.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
     await denied.goto(fixture(origin, 'denied'));
     await denied.getByRole('alert').getByText('This account does not have access to the admin center. Ask an administrator for access.', { exact: true }).waitFor();
@@ -225,26 +234,11 @@ test('multi-tenant scope exposes tenant CRUD, dependency refusal, authorization 
     assert.equal(await denied.getByRole('button', { name: 'Sign out', exact: true }).count(), 1);
     assert.equal((await fixtureCalls(denied)).some((call) => call.includes('/internal/v1/tenant-management')), false, 'an unauthorized credential cannot load tenant CRUD');
   } finally {
-    await browser.close();
+    await Promise.all([page.close(), denied?.close()]);
   }
 });
 
 describe('independent management routes retain deep links, denial boundaries and bilingual screenshots', () => {
-  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-  let origin: string;
-  before(async () => {
-    const executablePath = await localChromiumExecutable();
-    if (!executablePath) return;
-    console.info('identity matrix setup: starting shared fixture server and browser');
-    origin = await getOrigin();
-    browser = await chromium.launch({ executablePath, headless: true });
-    console.info('identity matrix setup complete');
-  });
-  after(async () => {
-    console.info('identity matrix cleanup: closing browser');
-    await browser?.close();
-    console.info('identity matrix cleanup complete');
-  });
   for (const locale of ['zh-CN', 'en']) {
     for (const scenario of ['default', 'slow', 'management-denied', 'management-error', 'background-refresh', 'services-denied', 'services-empty'] as const) {
       test(`${locale}: ${scenario}`, { timeout: 30_000 }, async context => {

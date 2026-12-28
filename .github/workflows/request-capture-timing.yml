@@ -34,3 +34,6 @@ jobs:
       - uses: ./.github/actions/checkout-plugin-examples
       - name: Verify independent capture timing gates and cancellation
         run: cargo test --locked --all-features --lib request_capture_timing -- --nocapture
+      - uses: ./.github/actions/compiler-stats
+        if: ${{ !cancelled() && runner.environment == 'self-hosted' }}
+        continue-on-error: true

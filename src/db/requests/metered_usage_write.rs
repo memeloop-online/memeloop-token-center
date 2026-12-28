@@ -209,16 +209,13 @@ pub(super) async fn write_metered_request_fact_in_transaction(
     project_session_rollups: bool,
     direction: i64,
 ) -> Result<(), AppError> {
-    if project_session_rollups {
-        super::super::session_rollup::add_request_fact_to_session_rollup_with_stats_gate_held(
-            transaction,
-            request_id,
-            direction,
-        )
-        .await?;
-    }
-    let audio =
-        update_metered_request_analysis_in_transaction(transaction, request_id, direction).await?;
+    let audio = update_metered_request_analysis_in_transaction(
+        transaction,
+        request_id,
+        project_session_rollups,
+        direction,
+    )
+    .await?;
     // The daily upsert preserves audio-transcription in its conflict key.
     // Use the actual fact (including during reversal), not the incoming receipt.
     if !audio {
@@ -263,27 +260,27 @@ pub(super) async fn write_metered_request_fact_in_transaction(
 async fn update_metered_request_analysis_in_transaction(
     transaction: &mut Transaction<'_, Any>,
     request_id: &str,
+    project_session_rollups: bool,
     direction: i64,
 ) -> Result<bool, AppError> {
     use std::sync::LazyLock;
     let statement = if transaction.as_mut().backend_name() == "PostgreSQL" {
-        // Consume the hourly RETURNING row before the daily upsert. Both
-        // directions use the same locked fact, including placeholder reversal.
-        static BOTH: LazyLock<String> = LazyLock::new(|| {
-            let hourly = analysis_sql("usage_analysis_hourly", "hour_bucket", 3_600_000, "fact");
-            let daily = analysis_sql(
-                "usage_analysis_daily",
-                "day_bucket",
-                86_400_000,
-                "fact CROSS JOIN hourly AS done(written_protocol)",
-            );
-            format!(
-                "WITH fact AS MATERIALIZED (SELECT * FROM request_stats_facts WHERE request_id=$1),
-                     hourly AS ({hourly}) {daily}"
-            )
-        });
-        BOTH.as_str()
+        static WITH_SESSION: LazyLock<String> = LazyLock::new(|| postgres_analysis_sql(true));
+        static ANALYSIS_ONLY: LazyLock<String> = LazyLock::new(|| postgres_analysis_sql(false));
+        if project_session_rollups {
+            WITH_SESSION.as_str()
+        } else {
+            ANALYSIS_ONLY.as_str()
+        }
     } else {
+        if project_session_rollups {
+            super::super::session_rollup::add_request_fact_to_session_rollup_with_stats_gate_held(
+                transaction,
+                request_id,
+                direction,
+            )
+            .await?;
+        }
         static HOURLY: LazyLock<String> = LazyLock::new(|| {
             analysis_sql(
                 "usage_analysis_hourly",
@@ -313,6 +310,39 @@ async fn update_metered_request_analysis_in_transaction(
         .fetch_optional(&mut **transaction)
         .await?;
     Ok(protocol.as_deref() == Some("audio-transcription"))
+}
+
+fn postgres_analysis_sql(project_session_rollups: bool) -> String {
+    // Consume each prior RETURNING row to preserve the lock order for both
+    // addition and reversal: session totals/hour/day, then analysis hour/day.
+    let (session, source) = if project_session_rollups {
+        let [totals, hour, day] = super::super::session_rollup::session_rollup_sql([
+            "fact",
+            "fact CROSS JOIN session_totals",
+            "fact CROSS JOIN session_hour",
+        ]);
+        (
+            format!(
+                "session_totals AS ({totals} RETURNING 1 AS written),
+                 session_hour AS ({hour} RETURNING 1 AS written),
+                 session_day AS ({day} RETURNING 1 AS written),"
+            ),
+            "fact CROSS JOIN session_day",
+        )
+    } else {
+        (String::new(), "fact")
+    };
+    let hourly = analysis_sql("usage_analysis_hourly", "hour_bucket", 3_600_000, source);
+    let daily = analysis_sql(
+        "usage_analysis_daily",
+        "day_bucket",
+        86_400_000,
+        "fact CROSS JOIN hourly AS done(written_protocol)",
+    );
+    format!(
+        "WITH fact AS MATERIALIZED (SELECT * FROM request_stats_facts WHERE request_id=$1),
+              {session} hourly AS ({hourly}) {daily}"
+    )
 }
 
 fn analysis_sql(table: &str, bucket_column: &str, divisor: i64, source: &str) -> String {

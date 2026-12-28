@@ -132,6 +132,26 @@ async fn original_native_envelope(
     Ok((history_identity, envelope))
 }
 
+async fn assert_native_bytes(
+    tx: &mut Transaction<'_, Any>,
+    request: &str,
+    identity: &AnyRow,
+) -> Value {
+    let expected = original_native_envelope(tx, request, identity)
+        .await
+        .unwrap();
+    let actual = source_native_envelope_in_transaction(tx, request, identity)
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        serde_json::to_string(&actual.1).unwrap(),
+        serde_json::to_string(&expected.1).unwrap(),
+        "the immutable outbox retry compares serialized snapshots"
+    );
+    actual.1
+}
+
 #[tokio::test]
 async fn postgres_native_capture_reuse_is_exactly_equal() {
     let Ok(url) = std::env::var("MTC_TEST_POSTGRES_URL") else {
@@ -150,24 +170,19 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
     }
     let mut tx = db.begin_write_transaction().await.unwrap();
     let identity=sqlx::query("SELECT CAST(1 AS BIGINT) revision,CAST($1 AS TEXT) tenant_id,CAST($2 AS TEXT) key_id,CAST(1000 AS BIGINT) created_at").bind(&tenant).bind(&key).fetch_one(&mut *tx).await.unwrap();
-    let before = original_native_envelope(&mut tx, &request, &identity)
-        .await
-        .unwrap();
-    let after = source_native_envelope_in_transaction(&mut tx, &request, &identity)
-        .await
-        .unwrap();
-    assert_eq!(before.0, after.0);
+    let after = assert_native_bytes(&mut tx, &request, &identity).await;
+    assert!(after["payload"].is_null());
     assert_eq!(
-        after.1["read_model"]["transport_diagnostics"][0]["observed_at"],
+        after["read_model"]["archive"]["view"]["request_id"],
+        request
+    );
+    assert_eq!(
+        after["read_model"]["transport_diagnostics"][0]["observed_at"],
         1000
     );
     assert_eq!(
-        after.1["read_model"]["transport_diagnostics"][1]["observed_at"],
+        after["read_model"]["transport_diagnostics"][1]["observed_at"],
         2000
-    );
-    assert_eq!(
-        before.1, after.1,
-        "all original/read-model fields and None values remain equal"
     );
     let route = Uuid::now_v7().to_string();
     let upstream = Uuid::now_v7().to_string();
@@ -179,6 +194,28 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
         .unwrap();
     // The operator view requires a tenant-scoped key or a retained reservation.
     let principal = Uuid::now_v7().to_string();
+    assert!(assert_native_bytes(&mut tx, &request, &identity).await["payload"].is_null());
+    sqlx::query(
+        "INSERT INTO credit_accounts (id,tenant_id,principal_id,currency,available_micros,reserved_micros,created_at,updated_at)
+         VALUES ($1,$2,$3,'USD',0,0,1000,1000)",
+    ).bind(&key).bind(Uuid::now_v7().to_string()).bind(&principal).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO usage_reservations(id,account_id,key_id,price_id,reserved_micros,reserved_tokens,rate_window_start,status,created_at)
+         SELECT reservation_id,key_id,key_id,$2,0,0,0,'reserved',1000 FROM request_records WHERE id=$1 AND created_at=1000",
+    ).bind(&request).bind(Uuid::now_v7().to_string()).execute(&mut *tx).await.unwrap();
+    // A reservation for this key in a different tenant is not an identity.
+    assert!(assert_native_bytes(&mut tx, &request, &identity).await["payload"].is_null());
+    sqlx::query("UPDATE credit_accounts SET tenant_id=$2 WHERE id=$1")
+        .bind(&key)
+        .bind(&tenant)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let retired = assert_native_bytes(&mut tx, &request, &identity).await;
+    let credential = &retired["payload"]["credential_identity"];
+    assert_eq!(credential["key_alias"], "__retired_credential__");
+    assert_eq!(credential["principal_external_id"], "__retired_principal__");
+    assert!(retired["read_model"]["archive"]["view"]["credential_identity"].is_null());
     sqlx::query(
         "INSERT INTO principals(id,tenant_id,external_id,created_at) VALUES($1,$2,$1,1000)",
     )
@@ -230,15 +267,60 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
         .await
         .unwrap();
     }
-    let expected = original_native_envelope(&mut tx, &request, &identity)
+    let actual = assert_native_bytes(&mut tx, &request, &identity).await;
+    assert_eq!(actual["read_model"]["fact"]["route_id"], route);
+    let payload = &actual["payload"];
+    let archive = &actual["read_model"]["archive"]["view"];
+    assert_eq!(payload["egress"]["observed_at"], 1100);
+    assert_eq!(payload["credential_identity"]["key_alias"], "fixture");
+    assert!(archive["egress"].is_null() && archive["credential_identity"].is_null());
+    assert!(payload["completed_at"].is_null() && payload["cost"].is_null());
+    assert!(payload["input_tokens"].is_null() && payload["output_tokens"].is_null());
+    assert_eq!(payload["archive_state"], "capturing");
+    assert_eq!(archive["archive_state"], "gap");
+
+    // Make the request distinguishable from the fact. The facts-first ACK
+    // must not expose the latter as history statistics until publication.
+    sqlx::query(
+        "UPDATE request_records SET completed_at=1010,status_code=200,duration_ms=10,
+         input_tokens=41,output_tokens=9,cache_known_read_tokens=0,cost_micros=7
+         WHERE id=$1 AND created_at=1000",
+    )
+    .bind(&request)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO terminal_projection_outbox
+         (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,
+          model,protocol,status_code,error_code,upstream_account_id,model_route_id,
+          duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,
+          generation_units,billing_unit,service_tier,currency,cost_micros,usage_basis,
+          session_id,response_object,account_projected_at,statistics_outcome)
+         SELECT id,reservation_id,tenant_id,key_id,key_id,created_at,completed_at,
+          model,protocol,status_code,'',$2,$3,duration_ms,1,2,0,0,0,'','default',currency,
+          3,'provider_reported','session','gap://fixture/response',1011,'applied'
+         FROM request_records WHERE id=$1 AND created_at=1000",
+    )
+    .bind(&request)
+    .bind(&upstream)
+    .bind(&route)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let pending = assert_native_bytes(&mut tx, &request, &identity).await;
+    assert_eq!(pending["statistics"]["input_tokens"], 41);
+    assert_eq!(pending["statistics"]["cache_known_read_tokens"], 0);
+    assert!(pending["statistics"]["cache_known_input_tokens"].is_null());
+    assert_eq!(pending["statistics"]["cost_micros"], 7);
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=1012 WHERE request_id=$1")
+        .bind(&request)
+        .execute(&mut *tx)
         .await
         .unwrap();
-    let actual = source_native_envelope_in_transaction(&mut tx, &request, &identity)
-        .await
-        .unwrap();
-    assert_eq!(actual.1["read_model"]["fact"]["route_id"], route);
-    assert_eq!(actual.1["payload"]["egress"]["observed_at"], 1100);
-    assert_eq!(actual.1, expected.1);
+    let published = assert_native_bytes(&mut tx, &request, &identity).await;
+    assert_eq!(published["statistics"]["input_tokens"], 1);
+    assert_eq!(published["statistics"]["cost_micros"], 3);
     let other_key = sqlx::query(
         "SELECT 1::bigint revision, $1::text tenant_id, $2::text key_id, 1000::bigint created_at",
     )
