@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use super::{ClickHouse, DailyBucket, HistoryError, HistoryQuery, HistoryScope};
+use super::{ClickHouse, DailyBucket, HistoryError, HistoryIdentity, HistoryQuery, HistoryScope};
 use crate::{
     AppState,
     config::Config,
@@ -475,9 +475,54 @@ pub(super) struct ExportFailure {
     pub(super) stage: &'static str,
     pub(super) attempted: usize,
     pub(super) acked: Option<usize>,
-    source: Option<String>,
+    source: Option<&'static str>,
     revision: Option<i64>,
     pub(super) error: HistoryError,
+}
+
+// Keep the identity at the failing operation, not in a shared "current row":
+// several rows can finish concurrently and a later page error can mask one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExportItem {
+    source: Option<&'static str>,
+    request_id: uuid::Uuid,
+    revision: i64,
+}
+
+impl ExportItem {
+    pub(crate) fn new(identity: &HistoryIdentity, revision: i64) -> Self {
+        let source = super::HistorySource::value_variants()
+            .iter()
+            .map(|source| source.as_str())
+            .find(|source| *source == identity.source.as_str());
+        Self {
+            source,
+            request_id: identity.request_id,
+            revision,
+        }
+    }
+
+    fn batch(snapshots: &[super::HistorySnapshot], indices: &[usize]) -> Self {
+        if let [index] = indices
+            && let Some(row) = snapshots.get(*index)
+        {
+            return Self::new(&row.identity, row.revision);
+        }
+        Self::default()
+    }
+
+    pub(crate) fn failed(self, stage: &'static str) {
+        if let Some(source) = self.source
+            && self.revision > 0
+        {
+            tracing::warn!(parent: None, stage, source, request_id = %self.request_id,
+                revision = self.revision, "request history export item failed");
+        }
+    }
+
+    pub(crate) fn materialize_error<E>(self) -> impl FnOnce(&E) {
+        move |_| self.failed("capture_materialize")
+    }
 }
 
 pub(super) async fn export_batch(
@@ -567,10 +612,12 @@ async fn export_ordered(
             for (scope, rows) in window.iter().zip(prepared) {
                 let rows = rows.map_err(|error| failure("capture_materialize", error))?;
                 if rows.iter().any(|row| !scope.matches(row)) {
+                    ExportItem::new(&scope.identity, scope.revision).failed("scope");
                     return Err(failure("scope", HistoryError::Mismatch));
                 }
                 if scope.identity.source == "native" {
                     if rows.iter().any(|row| row.statistics.is_none()) {
+                        ExportItem::new(&scope.identity, scope.revision).failed("scope");
                         return Err(failure("scope", HistoryError::Changed));
                     }
                     native.push((scope, !rows.is_empty()));
@@ -588,7 +635,9 @@ async fn export_ordered(
         stage,
         attempted: snapshots.len(),
         acked,
-        source: snapshots.first().map(|row| row.identity.source.clone()),
+        source: snapshots
+            .first()
+            .and_then(|row| ExportItem::new(&row.identity, row.revision).source),
         revision: snapshots.first().map(|row| row.revision),
         error,
     };
@@ -608,9 +657,11 @@ async fn export_ordered(
     let mut acked = 0_usize;
     for batch in prepared {
         let phase = std::time::Instant::now();
+        let item = ExportItem::batch(&snapshots, &batch.snapshot_indices);
         let indices = client
             .append_prepared(batch)
             .await
+            .inspect_err(|_| item.failed("append"))
             .map_err(|error| failure("append", Some(acked), error))?;
         append_ms += phase.elapsed().as_millis() as u64;
         let phase = std::time::Instant::now();
@@ -621,6 +672,7 @@ async fn export_ordered(
         acked += database
             .history_acknowledge_refs(&acknowledged)
             .await
+            .inspect_err(|_| item.failed("acknowledge"))
             .map_err(|error| failure("acknowledge", None, error))?;
         acknowledge_ms += phase.elapsed().as_millis() as u64;
     }
@@ -759,6 +811,33 @@ fn failure_log_occurrences(
 #[cfg(test)]
 mod export_diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn export_failure_uses_only_the_actual_singleton_batch_and_known_sources() {
+        let row = |source: &str, revision| super::super::HistorySnapshot {
+            identity: HistoryIdentity {
+                source: source.into(),
+                request_id: uuid::Uuid::now_v7(),
+                tenant_id: uuid::Uuid::now_v7(),
+                key_id: uuid::Uuid::now_v7(),
+                created_at: 0,
+            },
+            revision,
+            filter_cost_micros: None,
+            payload: None,
+            statistics: None,
+            read_model: Value::Null,
+        };
+        let rows = [row("event", 1), row("native", 2), row("unsafe/path", 3)];
+        let item = ExportItem::batch(&rows, &[1]);
+        assert_eq!(item.source, Some("native"));
+        assert_eq!(item.request_id, rows[1].identity.request_id);
+        assert_eq!(item.revision, 2);
+        for indices in [&[][..], &[0, 1], &[2]] {
+            assert!(ExportItem::batch(&rows, indices).source.is_none());
+        }
+    }
+
     #[tokio::test]
     async fn postgres_history_proof_guard_rejects_missing_and_below_floor_catalog() {
         let url = std::env::var("MTC_TEST_POSTGRES_URL")

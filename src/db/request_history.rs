@@ -6,7 +6,7 @@ mod delivery_pool;
 #[cfg(test)]
 mod key_change_tests;
 use super::*;
-use crate::request_history::migration::PageOrder;
+use crate::request_history::migration::{ExportItem, PageOrder};
 
 pub(super) const EVENT_SOURCE_PAGE_SQL: &str = "SELECT 'event' AS source,event_id AS request_id,tenant_id,key_id,event_at AS created_at FROM request_events WHERE event_at >= $1 AND (event_at,event_id) > ($1,$2) ORDER BY event_at,event_id LIMIT $3";
 
@@ -1252,25 +1252,37 @@ impl Database {
         let mut snapshots = Vec::new();
         for row in rows {
             let revision: i64 = row.try_get("revision")?;
-            let frozen: Option<String> = row.try_get("snapshot")?;
+            // Use the journal key, never an identity from untrusted snapshot bytes.
+            let failed = || {
+                if let Ok(identity) = history_identity(&row) {
+                    ExportItem::new(&identity, revision).failed("capture_materialize");
+                }
+            };
+            let frozen: Option<String> = row.try_get("snapshot").inspect_err(|_| failed())?;
             if let Some(frozen) = frozen {
-                let snapshot: HistorySnapshot = serde_json::from_str(&frozen)?;
+                let snapshot: HistorySnapshot =
+                    serde_json::from_str(&frozen).inspect_err(|_| failed())?;
                 if scope.is_some_and(|scope| !scope.matches(&snapshot)) {
+                    failed();
                     return Err(HistoryError::Mismatch);
                 }
                 snapshots.push(snapshot);
                 continue;
             }
             let identity = history_identity(&row)?;
-            let snapshot = self.history_snapshot(identity, revision).await?;
+            let snapshot = self
+                .history_snapshot(identity, revision)
+                .await
+                .inspect_err(|_| failed())?;
             if scope.is_some_and(|scope| !scope.matches(&snapshot)) {
+                failed();
                 return Err(HistoryError::Mismatch);
             }
-            let frozen = serde_json::to_string(&snapshot)?;
+            let frozen = serde_json::to_string(&snapshot).inspect_err(|_| failed())?;
             let stored: Option<String> = sqlx::query_scalar("UPDATE request_history_export SET snapshot = COALESCE(snapshot, $1) WHERE revision = $2 AND source=$3 AND request_id=$4 AND tenant_id=$5 AND key_id=$6 AND created_at=$7 RETURNING snapshot")
-                .bind(frozen).bind(revision).bind(&snapshot.identity.source).bind(snapshot.identity.request_id.to_string()).bind(snapshot.identity.tenant_id.to_string()).bind(snapshot.identity.key_id.to_string()).bind(snapshot.identity.created_at).fetch_optional(&self.pool).await?;
+                .bind(frozen).bind(revision).bind(&snapshot.identity.source).bind(snapshot.identity.request_id.to_string()).bind(snapshot.identity.tenant_id.to_string()).bind(snapshot.identity.key_id.to_string()).bind(snapshot.identity.created_at).fetch_optional(&self.pool).await.inspect_err(|_| failed())?;
             if let Some(stored) = stored {
-                snapshots.push(serde_json::from_str(&stored)?);
+                snapshots.push(serde_json::from_str(&stored).inspect_err(|_| failed())?);
             }
         }
         Ok(snapshots)

@@ -275,17 +275,23 @@ impl ClickHouse {
             if snapshot.revision <= 0 {
                 return Err(HistoryError::Invalid("durable revision is required"));
             }
+            let failed = || {
+                super::migration::ExportItem::new(&snapshot.identity, snapshot.revision)
+                    .failed("append");
+            };
             let identity = (
                 snapshot.identity.source.clone(),
                 snapshot.identity.request_id,
                 snapshot.revision,
             );
-            let row = snapshot.row()?;
+            let row = snapshot.row().inspect_err(|_| failed())?;
             let hash = row["snapshot_hash"]
                 .as_str()
-                .ok_or(HistoryError::Mismatch)?;
+                .ok_or(HistoryError::Mismatch)
+                .inspect_err(|_| failed())?;
             if let Some((prior, batch_index)) = identities.get(&identity) {
                 if prior != hash {
+                    failed();
                     return Err(HistoryError::Mismatch);
                 }
                 if *batch_index == batches.len() {
@@ -295,7 +301,7 @@ impl ClickHouse {
                 }
                 continue;
             }
-            let mut line = serde_json::to_string(&row)?;
+            let mut line = serde_json::to_string(&row).inspect_err(|_| failed())?;
             line.push('\n');
             // A single oversized row remains its own request; smaller rows are
             // packed up to the target so ClickHouse does not receive per-row parts.
