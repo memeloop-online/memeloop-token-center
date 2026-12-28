@@ -32,9 +32,9 @@ jobs:
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_ROOT_AUDIT: ${{ inputs.burst && inputs.burst_size == '64' && inputs.root_audit }}
-      INPUT_SHA: 23ecd7a9a3c77d9087d89124492fb106cd768d6c
-      INPUT_RUN: '52383258811'
-      INPUT_ID: '18088695837'
+      INPUT_SHA: cbccaf1e3d683a131345818ff6163af860b89506
+      INPUT_RUN: '52389261817'
+      INPUT_ID: '18090522079'
       IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
     steps:
       - name: Require a full 64-lane wave for a requested root audit
@@ -56,7 +56,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
             jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("combined-test-input-" + env.INPUT_SHA)
               and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
-              and .digest == "sha256:7c2c9248cf5ec83777969a5ad44bd0af3ab918adee503d6e1b32c828288b91ba"'
+              and .digest == "sha256:07519b3c8bfddc3694c46a4eb0ce7d03f50cd2555ce1322617beaccdafeb3573"'
       - name: Download the fixed combined test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
