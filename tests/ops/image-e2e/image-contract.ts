@@ -18,7 +18,7 @@ export function object(bytes: Uint8Array): Value { const value = JSON.parse(deco
 export function segment(value: string): string { return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`); }
 export function evidence(value: Value): void {
   if (process.env.IMAGE_WAVE === '64') {
-    for (const field of ['request_id', 'revision', 'usage', 'sha256']) delete value[field];
+    for (const field of ['request_id', 'revision', 'usage', 'sha256', 'stream_sha256']) delete value[field];
   }
   console.log(JSON.stringify(value));
 }

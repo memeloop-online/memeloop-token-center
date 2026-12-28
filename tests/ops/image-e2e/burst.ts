@@ -86,7 +86,7 @@ function waveSql(ids: string[]) {
       ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at,'leases_clear',c.lease_owner IS NULL AND c.terminal_lease_owner IS NULL," : ''}
       'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
       'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
-      'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND length(h.acknowledged_hash)>0,
+      'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND h.acknowledged_hash ~ '^[0-9a-fA-F]{64}$',
       'stats',t.projected_at IS NOT NULL AND t.account_projected_at IS NOT NULL
         AND t.statistics_outcome='applied' AND t.status_code=200 AND t.created_at=r.created_at
         AND t.account_id=u.account_id AND t.reservation_id=u.id
@@ -100,11 +100,15 @@ function waveSql(ids: string[]) {
         (SELECT count(*) FROM request_events e WHERE e.tenant_id=r.tenant_id AND e.key_id=r.key_id
            AND e.request_id=r.id AND e.event_kind='finished')=1,
       'body',c.projected_at IS NOT NULL AND c.statistics_outcome='session_body',
-      'usage',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=f.cost_micros AND
-        (SELECT count(*)=1 AND bool_and(l.amount_micros=-u.actual_micros AND l.key_id=u.key_id
+      -- Fixture: ceil(2 * 10000 / 1M) + ceil(1 * 20000 / 1M) = 2 USD micros.
+      'usage',u.status='settled' AND u.settled_at IS NOT NULL AND u.actual_micros=2
+        AND u.actual_micros=f.cost_micros AND f.currency='USD' AND
+        (SELECT count(*)=1 AND bool_and(l.amount_micros=-2 AND l.currency='USD' AND l.key_id=u.key_id
            AND l.account_id=u.account_id AND l.idempotency_key='metered-usage:'||u.id)
          FROM ledger_entries l WHERE l.source=u.id AND l.kind='usage'),
       'cleanup_stage',c.lease_owner,
+      'pending_cleanup',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
+         AND a.owner_id=r.id AND a.state IN ('writing','cleanup_pending')),
       'protected',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
          AND a.owner_id=r.id AND a.historical_retirement IS NOT NULL AND a.historical_retirement NOT LIKE 'verified:%')
     )
@@ -125,6 +129,7 @@ function assertWave(ids: string[], complete: { requestId: string; keyId: string 
     else {
       const { stats, finished, body, usage, history_ack, protected: protectedCount, event_pending, leases_clear } = row;
       evidence({ phase, lane: ids.indexOf(row.request_id), stats, finished, body, charged_once: usage === true, history_ack,
+        pending_cleanup: row.pending_cleanup,
         protected: protectedCount, event_pending, leases_clear });
     }
   }
