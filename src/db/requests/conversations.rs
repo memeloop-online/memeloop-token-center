@@ -44,6 +44,18 @@ use super::super::session_rollup::{
 };
 use archive_retry::ConversationContentError;
 
+async fn conversation_terminal_times(
+    tx: &mut Transaction<'_, Any>,
+    request_id: Uuid,
+) -> Result<Option<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
+    )
+    .bind(request_id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+}
+
 #[derive(Default)]
 pub(crate) struct ArchiveWriters {
     locks: archive_retry::ArchiveWriters,
@@ -2401,33 +2413,26 @@ impl Database {
             };
             let mut transaction = self.begin_write_transaction().await?;
             let result: Result<ArchiveWriteOutcome, ConversationContentError> = async {
-        if independent {
-            if !independent_body::try_lock(&mut transaction, request_id, lease_owner).await? {
-                return Err(ConversationContentError::RequiresRebuild);
+        let (now, terminal_created_at) = if independent {
+            let created_at = independent_body::try_lock(&mut transaction, request_id, lease_owner)
+                .await?.ok_or(ConversationContentError::RequiresRebuild)?;
+            (unix_millis(), Some(created_at))
+        } else {
+            if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
+                return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
             }
-        } else if !super::super::stats_lock::try_lock_request_stats_rebuild_in_transaction(&mut transaction).await? {
-            return Err(ConversationContentError::WriterBusy("stats_exclusive_busy"));
-        }
-        let now = unix_millis();
-        let terminal = sqlx::query(
-            "SELECT created_at, projected_at FROM terminal_projection_outbox WHERE request_id = $1",
-        )
-        .bind(request_id.to_string())
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if let Some(terminal) = terminal.as_ref()
-            && terminal
-                .try_get::<Option<i64>, _>("projected_at")?
-                .is_none()
-        {
-            // Release ownership after rollback so the next worker can retry
-            // as soon as the terminal statistics write commits.
-            return Ok(ArchiveWriteOutcome::Deferred("terminal_pending"));
-        }
-        if let Some(terminal) = terminal.as_ref()
+            let now = unix_millis();
+            let terminal = conversation_terminal_times(&mut transaction, request_id).await?;
+            match terminal {
+                Some((_, None)) => return Ok(ArchiveWriteOutcome::Deferred("terminal_pending")),
+                Some((created_at, Some(_))) => (now, Some(created_at)),
+                None => (now, None),
+            }
+        };
+        if let Some(created_at) = terminal_created_at
             && super::terminal_stats_write::statistics_pruned_in_transaction(
                 &mut transaction,
-                terminal.try_get("created_at")?,
+                created_at,
             )
             .await?
         {

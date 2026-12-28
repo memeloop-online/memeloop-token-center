@@ -160,6 +160,12 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
     let db = Database::connect_with_max(fixture.url(), 4).await.unwrap();
     db.migrate().await.unwrap();
+    sqlx::query(
+        "CREATE TABLE original_previous_day PARTITION OF request_records FOR VALUES FROM (-86400000) TO (0)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let request = Uuid::now_v7().to_string();
     let tenant = Uuid::now_v7().to_string();
     let key = Uuid::now_v7().to_string();
@@ -169,6 +175,51 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
             .bind(&request).bind(Uuid::now_v7().to_string()).bind(Uuid::now_v7().to_string()).bind(observed).execute(&db.pool).await.unwrap();
     }
     let mut tx = db.begin_write_transaction().await.unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode=force_generic_plan")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Both ends of the day miss the row at 1000. A miss runs only the
+    // original point read, so later envelope queries cannot mask its locks.
+    let misses = sqlx::query(
+        "SELECT 1::bigint revision, $1::text tenant_id, $2::text key_id, at_ms AS created_at
+         FROM (VALUES (0::bigint), (86399999::bigint)) AS points(at_ms)",
+    )
+    .bind(&tenant)
+    .bind(&key)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    for miss in &misses {
+        assert!(
+            optional_native_envelope(&mut tx, &request, miss)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let (uses, locked): (Option<i64>, bool) = sqlx::query_as(
+        "SELECT (SELECT generic_plans FROM pg_prepared_statements
+                 WHERE statement LIKE 'SELECT r.* FROM request_records r WHERE %'),
+                EXISTS(SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND granted
+                       AND relation='original_previous_day'::regclass)",
+    )
+    .persistent(false)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(!locked);
+    if db
+        .pool
+        .connect_options()
+        .database_url
+        .query_pairs()
+        .filter(|(name, _)| name == "statement-cache-capacity")
+        .last()
+        .is_none_or(|(_, capacity)| capacity.parse::<usize>().unwrap() != 0)
+    {
+        assert_eq!(uses, Some(2));
+    }
     let identity=sqlx::query("SELECT CAST(1 AS BIGINT) revision,CAST($1 AS TEXT) tenant_id,CAST($2 AS TEXT) key_id,CAST(1000 AS BIGINT) created_at").bind(&tenant).bind(&key).fetch_one(&mut *tx).await.unwrap();
     let after = assert_native_bytes(&mut tx, &request, &identity).await;
     assert!(after["payload"].is_null());

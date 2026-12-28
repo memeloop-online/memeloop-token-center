@@ -120,17 +120,23 @@ async fn optional_native_envelope(
     identity: &AnyRow,
 ) -> Result<Option<(crate::request_history::HistoryIdentity, Value)>, AppError> {
     let revision: i64 = identity.try_get("revision")?;
-    // The revision owns this typed timestamp. Prune before generic plans take
-    // locks on unrelated leaves, without caching a statement per timestamp.
     let created_at: i64 = identity.try_get("created_at")?;
-    let Some(request) =
-        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM request_records WHERE id=$1 AND tenant_id=$2 AND key_id=$3 AND created_at={created_at}")))
-            .persistent(false)
-            .bind(request_id)
-            .bind(identity.try_get::<String, _>("tenant_id")?)
-            .bind(identity.try_get::<String, _>("key_id")?)
-            .fetch_optional(&mut **transaction)
-            .await? else {
+    let postgres = transaction.as_mut().backend_name() == "PostgreSQL";
+    let mut sql = String::from(
+        "SELECT r.* FROM request_records r WHERE r.id=$1 AND r.tenant_id=$2 AND r.key_id=$3 AND r.created_at=$4",
+    );
+    if postgres {
+        sql.push_str(&Database::native_day_guard(created_at));
+    }
+    let Some(request) = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .persistent(postgres)
+        .bind(request_id)
+        .bind(identity.try_get::<String, _>("tenant_id")?)
+        .bind(identity.try_get::<String, _>("key_id")?)
+        .bind(created_at)
+        .fetch_optional(&mut **transaction)
+        .await?
+    else {
         return Ok(None);
     };
     let terminal = sqlx::query("SELECT * FROM terminal_projection_outbox WHERE request_id=$1")

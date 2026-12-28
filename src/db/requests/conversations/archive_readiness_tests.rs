@@ -4737,9 +4737,10 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
         .unwrap();
     let mut body = db.pool.begin().await.unwrap();
     assert!(
-        !independent_body::try_lock(&mut body, fixture.request_id, owner)
+        independent_body::try_lock(&mut body, fixture.request_id, owner)
             .await
-            .unwrap(),
+            .unwrap()
+            .is_none(),
         "a body that resolves the waiting child still requires an exclusive restart"
     );
     body.rollback().await.unwrap();
@@ -4747,10 +4748,61 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
     lock_request_stats_writer_in_transaction(&mut identity)
         .await
         .unwrap();
+    sqlx::query("SET LOCAL plan_cache_mode = force_generic_plan")
+        .execute(&mut *identity)
+        .await
+        .unwrap();
+    let (at, projected): (i64, i64) = sqlx::query_as(
+        "SELECT created_at,projected_at FROM terminal_projection_outbox WHERE request_id=$1",
+    )
+    .bind(&request)
+    .fetch_one(&mut *identity)
+    .await
+    .unwrap();
+    // Another transaction can revoke eligibility after the pre-read. Even
+    // the correct timestamp cannot substitute for the locked state check.
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=NULL WHERE request_id=$1")
+        .bind(&request)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     assert!(
-        independent_body::try_lock_membership(&mut identity, fixture.request_id, None)
+        !independent_body::try_lock_membership(&mut identity, fixture.request_id, None, at)
             .await
             .unwrap()
+    );
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=$2 WHERE request_id=$1")
+        .bind(&request)
+        .bind(projected)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // Flip the low bit to stay within the same UTC day even at midnight.
+    for (time, expected) in [(at ^ 1, false), (at, true)] {
+        assert_eq!(
+            independent_body::try_lock_membership(&mut identity, fixture.request_id, None, time)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let leaves: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT l.relation) FROM pg_locks l JOIN pg_inherits i ON i.inhrelid=l.relation
+         WHERE l.pid=pg_backend_pid() AND l.granted AND i.inhparent='request_records'::regclass",
+    )
+    .fetch_one(&mut *identity)
+    .await
+    .unwrap();
+    assert_eq!(leaves, 1, "membership locked an unrelated request day");
+    assert!(
+        !independent_body::try_lock_membership(
+            &mut identity,
+            fixture.request_id,
+            None,
+            at + 86_400_000
+        )
+        .await
+        .unwrap()
     );
     let reference = format!(
         "{}:{}:{}:earlier-response",
@@ -4783,9 +4835,10 @@ async fn postgres_identity_can_queue_a_parent_without_publishing_its_own_respons
     assert_eq!(mapped, 1);
     let mut body = db.pool.begin().await.unwrap();
     assert!(
-        !independent_body::try_lock(&mut body, fixture.request_id, owner)
+        independent_body::try_lock(&mut body, fixture.request_id, owner)
             .await
-            .unwrap(),
+            .unwrap()
+            .is_none(),
         "enrichment must still reconcile children waiting for this response"
     );
     body.rollback().await.unwrap();
@@ -5094,9 +5147,10 @@ async fn independent_body_with_references(with_parent: bool) {
             .bind(&request).bind(prior_request.to_string()).bind(reference).execute(&mut *pending_parent).await.unwrap();
         assert_eq!(inserted.rows_affected(), 1);
         assert!(
-            !independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
+            independent_body::try_lock(&mut pending_parent, fixture.request_id, owner)
                 .await
-                .unwrap(),
+                .unwrap()
+                .is_none(),
             "resolving {reference} must use the exclusive transaction"
         );
         pending_parent.rollback().await.unwrap();
@@ -5106,10 +5160,17 @@ async fn independent_body_with_references(with_parent: bool) {
         .await
         .unwrap();
     let mut same_session = db.pool.begin().await.unwrap();
-    assert!(
+    let expected_at: i64 =
+        sqlx::query_scalar("SELECT created_at FROM terminal_projection_outbox WHERE request_id=$1")
+            .bind(&request)
+            .fetch_one(&mut *same_session)
+            .await
+            .unwrap();
+    assert_eq!(
         independent_body::try_lock(&mut same_session, fixture.request_id, owner)
             .await
-            .unwrap()
+            .unwrap(),
+        Some(expected_at)
     );
     // An independent stats writer can coexist; another writer of this
     // explicit session cannot enter until the first transaction finishes.
