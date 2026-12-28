@@ -285,7 +285,19 @@ impl ArchiveStore {
         let Some(bytes) = self.raw_optional(&key).await? else {
             return Ok(None);
         };
-        let fence: RawRetirement = serde_json::from_slice(&bytes)
+        self.validate_raw_retirement(tenant, request, side, &bytes)
+            .await
+            .map(Some)
+    }
+
+    async fn validate_raw_retirement(
+        &self,
+        tenant: Uuid,
+        request: Uuid,
+        side: &str,
+        bytes: &[u8],
+    ) -> Result<RawRetirement, AppError> {
+        let fence: RawRetirement = serde_json::from_slice(bytes)
             .map_err(|_| AppError::storage("raw_retirement_invalid"))?;
         fence.source.validate_tenant(tenant)?;
         if fence.format_version != 1
@@ -330,7 +342,7 @@ impl ArchiveStore {
         {
             return Err(AppError::storage("raw_retirement_coverage_invalid"));
         }
-        Ok(Some(fence))
+        Ok(fence)
     }
 
     // Both checks are necessary: retirement may race an already in-flight PUT.
@@ -564,7 +576,23 @@ impl ArchiveStore {
         let Some(encoded) = self.raw_optional(&key).await? else {
             return Ok(None);
         };
-        if self.raw_retirement(tenant, request, side).await?.is_some() {
+        // The first lookup missed this exact fence on every root. Only after
+        // full cutover are both previous roots frozen: a concurrent retirement
+        // can then appear only on the active writer. Never reuse a miss across
+        // calls or during the rolling reader/writer phases.
+        if self.legacy_staging_frozen() {
+            let path = archive_path(&retirement_root(tenant, request, side)?)?;
+            match self.root_writer()?.get(&path).await {
+                Ok(result) => {
+                    let bytes = storage::bounded(result, 4096).await?;
+                    self.validate_raw_retirement(tenant, request, side, &bytes)
+                        .await?;
+                    return Ok(None);
+                }
+                Err(object_store::Error::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else if self.raw_retirement(tenant, request, side).await?.is_some() {
             return Ok(None);
         }
         decode_reference(tenant, &encoded).map(Some)
