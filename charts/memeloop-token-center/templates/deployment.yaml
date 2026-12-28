@@ -197,7 +197,11 @@ spec:
               value: {{ $.Values.config.terminalProjectionEnabled | default false | quote }}
             {{- end }}
             - name: MTC_DEFERRED_REQUEST_EVENTS
+              {{- if and (eq $role "gateway") (hasKey $roleConfig "deferredRequestEvents") }}
+              value: {{ $roleConfig.deferredRequestEvents | quote }}
+              {{- else }}
               value: {{ $.Values.config.deferredRequestEvents | default "off" | quote }}
+              {{- end }}
             {{- include "memeloop-token-center.runtimeInventory.env" (dict "root" $ "writer" $runtimeWriter) | nindent 12 }}
             - name: MTC_GATEWAY_POD_NAME
               valueFrom:

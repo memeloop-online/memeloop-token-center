@@ -44,16 +44,22 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 
 {{- define "memeloop-token-center.env" -}}
 {{- $role := .role -}}
+{{- $projector := eq $role "conversation-projector" -}}
 {{- with .root -}}
+{{- $limits := .Values.config -}}
+{{- if $projector -}}
+{{- $limits = merge (dict) (index .Values.roles $role) .Values.config -}}
+{{- end -}}
 - name: MTC_DATABASE_URL
   valueFrom:
     secretKeyRef:
       name: {{ .Values.config.databaseUrlSecret.name }}
       key: {{ .Values.config.databaseUrlSecret.key }}
 - name: MTC_DATABASE_MAX_CONNECTIONS
-  value: {{ printf "%d" (int64 .Values.config.databaseMaxConnections) | quote }}
+  value: {{ printf "%d" (int64 $limits.databaseMaxConnections) | quote }}
 - name: MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS
-  value: {{ printf "%d" (int64 .Values.config.databaseAuxPoolMaxConnections) | quote }}
+  value: {{ printf "%d" (int64 $limits.databaseAuxPoolMaxConnections) | quote }}
+{{- if not $projector }}
 {{- if hasKey .Values.config "terminalNamespace" }}
 - name: MTC_TERMINAL_NAMESPACE
   value: {{ .Values.config.terminalNamespace | quote }}
@@ -65,14 +71,16 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 - name: MTC_TERMINAL_HISTORY_NAMESPACES
   value: {{ join "," . | quote }}
 {{- end }}
-{{- if hasKey .Values.config "projectionBatchLimit" }}
+{{- end }}
+{{- if hasKey $limits "projectionBatchLimit" }}
 - name: MTC_PROJECTION_BATCH_LIMIT
-  value: {{ printf "%d" (int64 .Values.config.projectionBatchLimit) | quote }}
+  value: {{ printf "%d" (int64 $limits.projectionBatchLimit) | quote }}
 {{- end }}
-{{- if hasKey .Values.config "conversationProjectionConcurrency" }}
+{{- if hasKey $limits "conversationProjectionConcurrency" }}
 - name: MTC_CONVERSATION_PROJECTION_CONCURRENCY
-  value: {{ printf "%d" (int64 .Values.config.conversationProjectionConcurrency) | quote }}
+  value: {{ printf "%d" (int64 $limits.conversationProjectionConcurrency) | quote }}
 {{- end }}
+{{- if not $projector }}
 {{- if hasKey .Values.config "maxTcpConnections" }}
 - name: MTC_MAX_TCP_CONNECTIONS
   value: {{ printf "%d" (int64 .Values.config.maxTcpConnections) | quote }}
@@ -99,12 +107,14 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ .Values.config.responsesBodyReadConcurrency | quote }}
 - name: MTC_AUDIO_BODY_MAX_BYTES
   value: {{ printf "%d" (int64 .Values.config.audioBodyMaxBytes) | quote }}
+{{- end }}
 - name: MTC_RAW_BODY_BACKUP_ENABLED
   value: {{ ternary "1" "0" .Values.config.rawBodyBackup.enabled | quote }}
 - name: MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED
   value: {{ .Values.config.archiveSpoolCompression.enabled | quote }}
 - name: MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED
   value: {{ .Values.config.archiveObjectCompression.enabled | quote }}
+{{- if not $projector }}
 - name: MTC_UPSTREAM_HEALTH_PROBE_LEASE_MILLIS
   value: {{ .Values.config.upstreamHealth.probeLeaseMillis | quote }}
 - name: MTC_UPSTREAM_HEALTH_PROBE_HEARTBEAT_MILLIS
@@ -119,6 +129,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
   value: {{ .Values.config.upstreamHealth.connectionCooldownMillis | quote }}
 - name: MTC_UPSTREAM_HEALTH_FAILURE_DOMAIN_ENFORCEMENT_ENABLED
   value: {{ .Values.config.upstreamHealth.failureDomainEnforcementEnabled | quote }}
+{{- end }}
 - name: MTC_KEY_PEPPER
   valueFrom:
     secretKeyRef:
@@ -126,38 +137,59 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
       key: {{ .Values.config.keyPepperSecret.key }}
 - name: MTC_ARCHIVE_BACKEND
   value: {{ .Values.config.archiveBackend | quote }}
-- name: MTC_S3_BUCKET
-  value: {{ .Values.config.s3.bucket | quote }}
+{{- $primary := deepCopy .Values.config.s3 }}
+{{- if .Values.rustfs.connectArchive }}
+{{- $_ := set $primary "endpoint" (printf "http://%s:9000" (include "memeloop-token-center.rustfsName" .)) }}
+{{- $_ := set $primary "allowHttp" true }}
+{{- end }}
+{{- $stores := dict "S3" $primary "ARCHIVE_OBJECT_S3" .Values.config.archiveObjectS3 "ARCHIVE_STAGING_S3" .Values.config.archiveStagingS3 }}
+{{- $seen := dict }}
+{{- range $kind := list "S3" "ARCHIVE_OBJECT_S3" "ARCHIVE_STAGING_S3" }}
+{{- with index $stores $kind }}
+{{- if $.root.Values.config.archiveStagingS3 }}
+{{- $identity := toJson (list (regexReplaceAll "/+$" .endpoint "") .bucket) }}
+{{- if hasKey $seen $identity }}{{ fail "split archive stores must use distinct endpoint/bucket pairs" }}{{ end }}
+{{- $_ := set $seen $identity true }}
+{{- end }}
+- name: MTC_{{ $kind }}_BUCKET
+  value: {{ .bucket | quote }}
+{{- if eq $kind "S3" }}
 - name: MTC_S3_CONNECT_TIMEOUT_MILLIS
-  value: {{ .Values.config.s3.connectTimeoutMillis | quote }}
+  value: {{ .connectTimeoutMillis | quote }}
 - name: MTC_S3_REQUEST_TIMEOUT_MILLIS
-  value: {{ .Values.config.s3.requestTimeoutMillis | quote }}
+  value: {{ .requestTimeoutMillis | quote }}
 - name: MTC_S3_READINESS_DEADLINE_MILLIS
-  value: {{ .Values.config.s3.readinessDeadlineMillis | quote }}
-- name: MTC_S3_ENDPOINT
-  {{- if .Values.rustfs.connectArchive }}
-  value: {{ printf "http://%s:9000" (include "memeloop-token-center.rustfsName" .) | quote }}
-  {{- else }}
-  value: {{ .Values.config.s3.endpoint | quote }}
-  {{- end }}
-- name: MTC_S3_REGION
-  value: {{ .Values.config.s3.region | quote }}
-- name: MTC_S3_ALLOW_HTTP
-  {{- if .Values.rustfs.connectArchive }}
-  value: "true"
-  {{- else }}
-  value: {{ .Values.config.s3.allowHttp | quote }}
-  {{- end }}
-- name: MTC_S3_ACCESS_KEY
+  value: {{ .readinessDeadlineMillis | quote }}
+{{- end }}
+- name: MTC_{{ $kind }}_ENDPOINT
+  value: {{ .endpoint | quote }}
+- name: MTC_{{ $kind }}_REGION
+  value: {{ .region | quote }}
+- name: MTC_{{ $kind }}_ALLOW_HTTP
+  value: {{ .allowHttp | quote }}
+- name: MTC_{{ $kind }}_ACCESS_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.config.s3.credentialsSecret.name }}
-      key: {{ .Values.config.s3.credentialsSecret.accessKey }}
-- name: MTC_S3_SECRET_KEY
+      name: {{ .credentialsSecret.name | quote }}
+      key: {{ .credentialsSecret.accessKey | quote }}
+- name: MTC_{{ $kind }}_SECRET_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.config.s3.credentialsSecret.name }}
-      key: {{ .Values.config.s3.credentialsSecret.secretKey }}
+      name: {{ .credentialsSecret.name | quote }}
+      key: {{ .credentialsSecret.secretKey | quote }}
+{{- end }}
+{{- end }}
+{{- with .Values.config.archiveResponseWriteRulesSecret }}
+- name: MTC_ARCHIVE_RESPONSE_WRITE_RULES
+  valueFrom:
+    secretKeyRef:
+      name: {{ .name | quote }}
+      key: {{ .key | quote }}
+{{- end }}
+{{- if and .Values.config.archiveStagingS3 (not .Values.config.archiveResponseWriteRulesSecret) }}
+{{- fail "config.archiveStagingS3 requires config.archiveResponseWriteRulesSecret" }}
+{{- end }}
+{{- if not $projector }}
 - name: MTC_UPSTREAM_OPENAI_URL
   value: {{ .Values.config.upstream.openaiUrl | quote }}
 - name: MTC_UPSTREAM_ANTHROPIC_URL
@@ -165,6 +197,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if .Values.plugins.enabled }}
 - name: MTC_PLUGIN_DIR
   value: {{ .Values.plugins.mountPath | quote }}
+{{- end }}
 {{- end }}
 {{- if .Values.history.enabled }}
 - name: MTC_REQUEST_HISTORY_URL
@@ -189,6 +222,19 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
       key: {{ required (printf "history.%s.passwordKey is required for role %s" $kind $role) $credential.passwordKey | quote }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- end -}}
+
+{{/* Policies are additive: exclude the projector from every general client policy. */}}
+{{- define "memeloop-token-center.clientSelector" -}}
+matchLabels:
+  app.kubernetes.io/name: {{ include "memeloop-token-center.name" . }}
+  app.kubernetes.io/instance: {{ .Release.Name }}
+{{- if (index .Values.roles "conversation-projector" | default dict).enabled }}
+matchExpressions:
+  - key: app.kubernetes.io/component
+    operator: NotIn
+    values: [conversation-projector]
 {{- end }}
 {{- end -}}
 
