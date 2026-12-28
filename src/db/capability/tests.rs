@@ -229,11 +229,42 @@ async fn postgres_capability_reader_permissions_do_not_authorize_gateway_writes(
             .await
             .unwrap();
         }
+        // The relation manifest cannot grant a column-only privilege. Prove
+        // the v179 receipt fence before adding just that grant to the fixture.
+        let writes_receipt = matches!(
+            capability_role,
+            CapabilityRole::Gateway | CapabilityRole::Worker
+        );
+        if writes_receipt {
+            let mut tx = db.pool.begin().await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            assert!(matches!(
+                super::catalog::inspect(&mut tx, capability_role).await,
+                Err(sqlx::Error::Protocol(message))
+                    if message.contains("request bound receipt column or write permission differs")
+            ));
+            tx.rollback().await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "GRANT UPDATE (request_bound_receipt) ON request_record_locators TO {role}"
+            )))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
         let mut tx = db.pool.begin().await.unwrap();
         sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {role}")))
             .execute(&mut *tx)
             .await
             .unwrap();
+        let table_update: bool =
+            sqlx::query_scalar("SELECT has_table_privilege('request_record_locators', 'UPDATE')")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert!(!table_update);
         super::catalog::inspect(&mut tx, capability_role)
             .await
             .unwrap()
@@ -259,6 +290,14 @@ async fn postgres_capability_reader_permissions_do_not_authorize_gateway_writes(
                 .is_err()
         );
         tx.rollback().await.unwrap();
+        if writes_receipt {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "REVOKE UPDATE (request_bound_receipt) ON request_record_locators FROM {role}"
+            )))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
     }
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP OWNED BY {role}; DROP ROLE {role}"
