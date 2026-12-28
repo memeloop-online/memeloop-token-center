@@ -45,7 +45,7 @@ export function createStagingMock() {
       if(request.url==="/v1/chat/completions") {
         const chunks:Buffer[]=[];for await(const chunk of request)chunks.push(Buffer.from(chunk));const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
         const id=`chatcmpl-${randomUUID()}`;
-        if(body.stream||body.benchmark?.mode==="stream"){await streamChatSse(request,response,state,Number(body.benchmark?.bytes??4096),Math.max(4096,Math.min(Number(body.benchmark?.chunk_bytes??4096),1048576)),Number(body.benchmark?.delay_ms??0),undefined,id);return;}
+        if(body.stream||body.benchmark?.mode==="stream"){await streamChatSse(request,response,state,Number(body.benchmark?.bytes??4096),Math.max(4096,Math.min(Number(body.benchmark?.chunk_bytes??4096),1048576)),Number(body.benchmark?.delay_ms??0),state.streamStartBarrier,id);return;}
         const text=body.benchmark?"x".repeat(Number(body.benchmark.bytes)):"ok";
         response.writeHead(200,{"content-type":"application/json"});response.end(JSON.stringify({id,object:"chat.completion",model:body.model,choices:[{index:0,message:{role:"assistant",content:text},finish_reason:"stop"}],usage:{prompt_tokens:2,completion_tokens:1,total_tokens:3}}));return;
       }

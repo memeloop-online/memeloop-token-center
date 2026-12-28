@@ -6,6 +6,11 @@ on:
         description: Exercise simultaneous independent streams and verify their background work
         type: boolean
         default: true
+      burst_size:
+        description: '16: original full proof; 64: gated synthetic wave, full SQL and 8 content samples'
+        type: choice
+        options: ['16', '64']
+        default: '16'
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -68,6 +73,8 @@ jobs:
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
       - name: Start isolated synthetic mock
+        env:
+          IMAGE_WAVE: ${{ inputs.burst_size }}
         run: |
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
           for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
@@ -121,6 +128,8 @@ jobs:
       - name: Measure concurrent delivery and verify usage, events and published conversations
         id: burst
         if: inputs.burst
+        env:
+          IMAGE_WAVE: ${{ inputs.burst_size }}
         continue-on-error: true
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives

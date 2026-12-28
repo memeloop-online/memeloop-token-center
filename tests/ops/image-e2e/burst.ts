@@ -6,6 +6,16 @@ import { evidence, runImageContract } from './image-contract.ts';
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.E2E_REQUIRE_RETIRED, undefined);
 assert.equal(process.env.E2E_FAULT_MODE, undefined);
+const size = process.env.IMAGE_WAVE || '16';
+assert(['16', '64'].includes(size));
+if (size === '64') {
+  const { run64 } = await import('./wave64.ts');
+  await run64(waveSql, assertWave);
+} else {
+  await run16();
+}
+
+async function run16() {
 const concurrency = 16;
 const barrier = Promise.withResolvers<void>();
 let ready = 0;
@@ -49,10 +59,26 @@ evidence({ phase: 'burst', concurrency, ready, streams: streams.size, verified: 
 // Inspect the exact wave, including streams whose later readback failed. No request replay.
 if (streams.size) {
   const ids = [...streams.keys()];
+  const sql = waveSql(ids);
+  const read = spawnSync('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
+    '-U', 'token_center', '-d', 'token_center_test', '-c', sql], { encoding: 'utf8', timeout: 15_000 });
+  assert.equal(read.status, 0, read.stderr.slice(0, 240));
+  const rows = read.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  assertWave(ids, complete, rows);
+}
+const failure = results.find(r => r.status === 'rejected');
+if (failure) throw failure.reason;
+assert.equal(streams.size, concurrency);
+assert.equal(new Set(complete.map(r => r.keyId)).size, concurrency);
+}
+
+function waveSql(ids: string[]) {
+  assert(ids.length > 0 && ids.length <= 64);
   for (const id of ids) assert.match(id, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
-  const sql = `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
+  return `BEGIN READ ONLY; SET LOCAL statement_timeout='5s';
     SELECT json_build_object(
       'request_id',r.id,'key_id',r.key_id,'reservation_id',u.id,
+      ${size === '64' ? "'operational_ms',o.recorded_at-r.created_at,'settled_ms',u.settled_at-r.created_at," : ''}
       'terminal_ms',t.projected_at-r.created_at,'account_ms',t.account_projected_at-r.created_at,
       'body_ms',c.projected_at-r.created_at,'event_pending',o.finished_event_pending,
       'history_ack',h.head_revision>0 AND h.head_revision=h.acknowledged_revision AND length(h.acknowledged_hash)>0,
@@ -86,18 +112,13 @@ if (streams.size) {
     LEFT JOIN conversation_projection_outbox c ON c.request_id=r.id AND c.tenant_id=r.tenant_id AND c.key_id=r.key_id
     LEFT JOIN request_history_identities h ON h.source='native' AND h.request_id=r.id AND h.tenant_id=r.tenant_id AND h.key_id=r.key_id AND h.created_at=r.created_at
     WHERE r.id IN ('${ids.join("','")}'); ROLLBACK;`;
-  const read = spawnSync('docker', ['exec', 'image-e2e-postgres', 'psql', '-XqAt', '-v', 'ON_ERROR_STOP=1',
-    '-U', 'token_center', '-d', 'token_center_test', '-c', sql], { encoding: 'utf8', timeout: 15_000 });
-  assert.equal(read.status, 0, read.stderr.slice(0, 240));
-  const rows = read.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
-  for (const row of rows) evidence({ phase: 'burst_readback', ...row });
+}
+
+function assertWave(ids: string[], complete: { requestId: string; keyId: string }[], rows: Record<string, any>[], phase = 'burst_readback') {
+  for (const row of rows) evidence({ phase, ...row });
   assert.equal(rows.length, ids.length);
   assert.deepEqual(new Set(rows.map(r => r.request_id)), new Set(ids));
   assert.equal(new Set(rows.map(r => r.reservation_id).filter(Boolean)).size, ids.length);
   for (const { requestId, keyId } of complete) assert(rows.some(r => r.request_id === requestId && r.key_id === keyId));
   assert(rows.every(r => [r.stats, r.finished, r.body, r.usage, r.history_ack].every(ok => ok === true)));
 }
-const failure = results.find(r => r.status === 'rejected');
-if (failure) throw failure.reason;
-assert.equal(streams.size, concurrency);
-assert.equal(new Set(complete.map(r => r.keyId)).size, concurrency);
