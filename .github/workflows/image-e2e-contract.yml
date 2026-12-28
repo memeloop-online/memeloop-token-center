@@ -223,10 +223,10 @@ jobs:
       A_DIGEST: sha256:f323ee500b6b4199f08124831bff7df3f8492abddbb7ba759503020ddc57b4c6
       # B: replace all four pins after the body-fairness producer succeeds.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: 'PENDING_B_SHA'
-      INPUT_RUN: 'PENDING_B_RUN'
-      INPUT_ID: 'PENDING_B_ARTIFACT_ID'
-      INPUT_DIGEST: 'PENDING_B_DIGEST'
+      INPUT_SHA: '7dfb4a099b1214ea4b075c8ff4e3b199a3e62374'
+      INPUT_RUN: '52401301984'
+      INPUT_ID: '18093828725'
+      INPUT_DIGEST: 'sha256:53e5b1100885627b91dcf56511cf726ac212f16555a12cb2db19051e5778fcb5'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
