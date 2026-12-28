@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { chromium } from 'playwright';
 import { localChromiumExecutable } from './support/browser-executable.js';
-import { createServer } from 'vite';
+import { fixtureOrigin } from './support/fixture-origin.js';
 
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
+const getOrigin = fixtureOrigin(['usage-analysis']);
 const viewportWidths = [320, 390, 768, 1024, 1440, 1920, 2560] as const;
 const displayValuesByLabel: Record<string, string> = {
   'Total tokens': '3.13T',
@@ -29,16 +28,13 @@ test('UsageAnalysis renders the omitted TPS card as a dash with a note, never a 
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the usage numeric metric CI gate');
     return context.skip('a local Chromium runtime is required for UsageAnalysis layout assertions');
   }
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0, strictPort: false } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.clock.install({ time: new Date('2026-10-02T12:00:00Z') });
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html`);
+    await page.goto(`${origin}/e2e/fixtures/usage-analysis.html`);
     await page.locator('.usage-metrics').waitFor();
     await page.getByRole('button', { name: 'Filter', exact: true }).click();
     const dialog = page.getByRole('dialog');
@@ -73,7 +69,6 @@ test('UsageAnalysis renders the omitted TPS card as a dash with a note, never a 
     }
   } finally {
     await browser.close();
-    await server.close();
   }
 });
 
@@ -83,15 +78,12 @@ test('UsageAnalysis keeps every rendered NumericMetric exact value on one readab
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for the usage numeric metric CI gate');
     return context.skip('a local Chromium runtime is required for UsageAnalysis layout assertions');
   }
-  const server = await createServer({ root: webRoot, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0, strictPort: false } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ executablePath, headless: true });
   try {
     const page = await browser.newPage();
     await page.addInitScript(() => localStorage.setItem('mtc-locale', 'en'));
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/usage-analysis.html`);
+    await page.goto(`${origin}/e2e/fixtures/usage-analysis.html`);
     await page.locator('.usage-metrics .metric-exact').first().waitFor();
     await page.locator('.usage-metrics .metric-label').getByText('Average TPS', { exact: true }).focus();
     const tpsDefinition = page.getByRole('tooltip').filter({ hasText: 'Provider-reported output tokens of successful, non-compaction requests' });
@@ -153,6 +145,5 @@ test('UsageAnalysis keeps every rendered NumericMetric exact value on one readab
     }
   } finally {
     await browser.close();
-    await server.close();
   }
 });
