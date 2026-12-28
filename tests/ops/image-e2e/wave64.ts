@@ -93,28 +93,38 @@ function resetProfile() {
   assert.equal(result.status, 0, 'isolated profiling setup/reset failed');
 }
 
-// Both reports start at the same reset. Never retrieve statement text, even
-// locally. Aggregate across roles before ranking by total execution time.
+// Classify inside PostgreSQL. Only boolean flags for fixed identifiers can
+// leave the database; never return a statement, argument or arbitrary label.
 async function hotspots(pg: ReturnType<typeof observer>, checkpoint: 'converged' | 'rechecked') {
+  const tables = ['request_records', 'request_record_locators', 'proxy_operational_terminals',
+    'request_stats_facts', 'terminal_projection_outbox', 'conversation_projection_outbox',
+    'request_history_identities', 'request_events', 'usage_reservations', 'ledger_entries',
+    'archive_staging_attempts', 'archive_staging', 'conversation_', 'semantic_archive',
+    'request_history_', 'account_usage', 'key_usage', 'model_routes', 'upstream_accounts',
+    'pg_catalog', 'pg_advisory', 'skip locked', 'returning', 'on conflict'];
   const rows = await pg.query(`SELECT json_build_object(
       'fingerprint',encode(sha256(convert_to(queryid::text,'UTF8')),'hex'),
+      'flags',json_build_array(${tables.map(name => `bool_or(position('${name}' in lower(query)) > 0)`).join(',')}),
+      'plans',sum(plans),'total_plan_ms',sum(total_plan_time),
       'calls',sum(calls),'total_exec_ms',sum(total_exec_time),
       'mean_exec_ms',sum(total_exec_time)/sum(calls)::float8,
       'shared_hits',sum(shared_blks_hit),'shared_reads',sum(shared_blks_read),
       'shared_dirtied',sum(shared_blks_dirtied),'shared_writes',sum(shared_blks_written),
       'local_reads',sum(local_blks_read),'local_writes',sum(local_blks_written),
       'temp_reads',sum(temp_blks_read),'temp_writes',sum(temp_blks_written))
-    FROM public.pg_stat_statements(false)
+    FROM public.pg_stat_statements(true)
     WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
       AND toplevel AND queryid IS NOT NULL AND calls>0
-    GROUP BY queryid ORDER BY sum(total_exec_time) DESC, queryid LIMIT 15;`);
+    GROUP BY queryid ORDER BY sum(total_exec_time + total_plan_time) DESC, queryid LIMIT 15;`);
   assert(rows.length > 0 && rows.length <= 15, 'missing PostgreSQL profile');
-  const metrics = ['calls', 'total_exec_ms', 'mean_exec_ms', 'shared_hits', 'shared_reads',
+  const metrics = ['calls', 'plans', 'total_plan_ms', 'total_exec_ms', 'mean_exec_ms', 'shared_hits', 'shared_reads',
     'shared_dirtied', 'shared_writes', 'local_reads', 'local_writes', 'temp_reads', 'temp_writes'];
   const top = rows.map(row => {
     assert(typeof row.fingerprint === 'string' && /^[0-9a-f]{64}$/.test(row.fingerprint));
     assert(metrics.every(k => Number.isFinite(row[k]) && row[k] >= 0) && row.calls > 0);
-    return { fingerprint: row.fingerprint, ...Object.fromEntries(metrics.map(k => [k, row[k]])) };
+    assert(Array.isArray(row.flags) && row.flags.length === tables.length);
+    return { fingerprint: row.fingerprint, tags: tables.filter((_, i) => row.flags[i] === true),
+      ...Object.fromEntries(metrics.map(k => [k, row[k]])) };
   });
   evidence({ phase: 'pgss_since_warmup', checkpoint, top });
 }
