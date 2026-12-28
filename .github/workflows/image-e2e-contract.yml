@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 30
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
+      IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -83,8 +84,6 @@ jobs:
           for n in $(seq 1 60); do docker exec image-e2e-postgres pg_isready -U token_center -d token_center_test && exit 0; sleep 1; done
           exit 1
       - name: Start isolated synthetic mock
-        env:
-          IMAGE_WAVE: ${{ inputs.burst_size }}
         run: |
           node tests/ops/image-e2e/mock.ts >"$RUNNER_TEMP/mock.log" 2>&1 &
           for n in $(seq 1 30); do curl -fsS http://127.0.0.1:18082/healthz && exit 0; sleep 1; done
@@ -138,8 +137,6 @@ jobs:
       - name: Measure concurrent delivery and verify usage, events and published conversations
         id: burst
         if: inputs.burst
-        env:
-          IMAGE_WAVE: ${{ inputs.burst_size }}
         run: node tests/ops/image-e2e/burst.ts
       - name: Verify stream, request, usage, session and both archives
         if: ${{ !cancelled() && (success() || steps.burst.outcome == 'failure') }}
