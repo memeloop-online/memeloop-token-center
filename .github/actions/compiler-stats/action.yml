@@ -1,0 +1,10 @@
+name: Report compiler cache counters
+description: Only print numeric sccache counters, never its backend configuration.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        [[ "${RUSTC_WRAPPER:-}" == "$RUNNER_TEMP"/compiler.*/sccache ]] || exit 0
+        timeout 5s "$RUSTC_WRAPPER" --show-stats 2>/dev/null |
+          awk '/^(Compile requests|Cache hits|Cache misses|Cache errors|Cache timeouts|Non-cacheable calls|Cache write errors) +[0-9]+ *$/'

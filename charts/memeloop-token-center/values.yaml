@@ -76,6 +76,8 @@ roles:
   # only after scripts/deploy/archive-budget-rollout.ts approves live evidence.
   gateway:
     enabled: true
+    # Optional gateway-only override; omission inherits config.deferredRequestEvents.
+    # deferredRequestEvents: "terminal"
     replicaCount: 2
     service:
       enabled: true
@@ -135,6 +137,23 @@ roles:
       metrics: []
       behavior: {}
     podDisruptionBudget: { enabled: false, minAvailable: 1 }
+  conversation-projector:
+    enabled: false
+    replicaCount: 1
+    # Dedicated process, no Service or plugin inventory. May override affinity,
+    # databaseMaxConnections, databaseAuxPoolMaxConnections, projectionBatchLimit
+    # conversationProjectionConcurrency and terminationGracePeriodSeconds.
+    # When history is enabled it uses only history.reader, never history.writer.
+    resources:
+      requests: { cpu: 100m, memory: 192Mi, ephemeral-storage: 64Mi }
+      limits: { cpu: "1", memory: 512Mi, ephemeral-storage: 512Mi }
+    tmpSizeLimit: 128Mi
+    # Required when enabled. One TCP target per dependency (database, stores,
+    # history); optional namespaceSelector, otherwise release namespace only.
+    # Existing dependency ingress policies must separately allow this client.
+    egress: []
+    # - podSelector: { matchLabels: { app: example-database } }
+    #   port: 5432
   all:
     enabled: false
     replicaCount: 1
@@ -166,6 +185,11 @@ config:
   # Example: {session: 8640000, membership: 600, flow: 240}
   operatorOidcSeconds: {}
   terminalProjectionEnabled: false
+  # Optional: pin the existing journal directory name before changing the database URL.
+  # Use the same value across roles, unique per database. Omit for the legacy URL hash.
+  # terminalNamespace: "example-ledger"
+  # Only list previous names for this same database. New writes use terminalNamespace.
+  # terminalHistoryNamespaces: ["example-ledger-old"]
   deferredRequestEvents: "off"
   # Keep the sum across replicas below the PostgreSQL/PgBouncer connection budget.
   databaseMaxConnections: 4
@@ -242,6 +266,10 @@ config:
   # External S3 remains the default. rustfs.connectArchive selects the dedicated
   # chart-managed S3 service after bucket provisioning and reader validation.
   archiveBackend: s3
+  # Optional archiveObjectS3 and archiveStagingS3 each take bucket, endpoint,
+  # region, allowHttp and credentialsSecret as below, sharing s3 timeouts.
+  # Staging requires archiveResponseWriteRulesSecret: {name: ..., key: ...}
+  # containing the reviewed JSON placement rules for this rollout phase.
   s3:
     # Shared by all roles; configuration changes need a rolling restart, not a build.
     # connect/readiness: 100..30000; request: 100..120000; connect <= request.

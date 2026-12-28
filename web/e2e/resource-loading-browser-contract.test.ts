@@ -1,19 +1,17 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer as createServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['resource-loading']);
 
 test('plugin configuration is lazy and isolated while resource reads cancel on tenant changes', { timeout: 60_000 }, async () => {
   if (!existsSync(chromium.executablePath())) {
     if (process.env.MTC_REQUIRE_BROWSER === '1') throw new Error('Chromium is required for resource loading acceptance');
     return test.skip('Chromium is required');
   }
-  const server = await createServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address();
-  assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   let releaseAlpha: (() => void) | undefined;
   try {
@@ -36,7 +34,7 @@ test('plugin configuration is lazy and isolated while resource reads cancel on t
     await Promise.all([
       page.waitForRequest((request) => new URL(request.url()).pathname === '/internal/v1/fixture/resource'
         && new URL(request.url()).searchParams.get('tenant') === 'alpha'),
-      page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/resource-loading.html`),
+      page.goto(`${origin}/e2e/fixtures/resource-loading.html`),
     ]);
     await page.getByText('first', { exact: true }).waitFor();
     assert.equal(reads.length, 0, 'catalog rendering must not fan out configuration requests');
@@ -63,6 +61,5 @@ test('plugin configuration is lazy and isolated while resource reads cancel on t
   } finally {
     releaseAlpha?.();
     await browser.close();
-    await server.close();
   }
 });

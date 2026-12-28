@@ -160,7 +160,8 @@
       "properties": {
         "gateway": { "$ref": "#/definitions/role" },
         "control": { "$ref": "#/definitions/clusterInternalRole" },
-        "worker": { "$ref": "#/definitions/role" },
+        "worker": { "$ref": "#/definitions/nonGatewayRole" },
+        "conversation-projector": { "$ref": "#/definitions/conversationProjector" },
         "all": { "$ref": "#/definitions/clusterInternalRole" }
       },
       "allOf": [
@@ -177,7 +178,8 @@
             "properties": {
               "gateway": { "properties": { "enabled": { "const": false } } },
               "control": { "properties": { "enabled": { "const": false } } },
-              "worker": { "properties": { "enabled": { "const": false } } }
+              "worker": { "properties": { "enabled": { "const": false } } },
+              "conversation-projector": { "properties": { "enabled": { "const": false } } }
             }
           }
         }
@@ -195,6 +197,7 @@
     "config": {
       "type": "object",
       "additionalProperties": false,
+      "dependencies": { "terminalHistoryNamespaces": ["terminalNamespace"] },
       "required": [
         "databaseMaxConnections",
         "proxyMemoryBudgetBytes",
@@ -220,6 +223,16 @@
         "projectionBatchLimit": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "conversationProjectionConcurrency": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "terminalProjectionEnabled": { "type": "boolean" },
+        "terminalNamespace": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": { "enum": [".", ".."] }
+        },
+        "terminalHistoryNamespaces": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/properties/config/properties/terminalNamespace" }
+        },
         "deferredRequestEvents": { "type": "string", "enum": ["off", "terminal", "terminal_and_archive"] },
         "maxTcpConnections": { "type": "integer", "minimum": 1 },
         "maxTcpConnectionsPerIp": { "type": "integer", "minimum": 1 },
@@ -313,6 +326,9 @@
           "const": "s3",
           "description": "The Kubernetes chart deliberately supports only S3-compatible external object storage. Filesystem and memory backends remain test-only runtime options."
         },
+        "archiveObjectS3": { "$ref": "#/definitions/archiveStore" },
+        "archiveStagingS3": { "$ref": "#/definitions/archiveStore" },
+        "archiveResponseWriteRulesSecret": { "$ref": "#/definitions/secretKeyRef" },
         "s3": {
           "type": "object",
           "additionalProperties": false,
@@ -1113,6 +1129,53 @@
         { "required": ["maxUnavailable"] }
       ]
     },
+    "archiveStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bucket", "endpoint", "region", "allowHttp", "credentialsSecret"],
+      "properties": {
+        "bucket": { "$ref": "#/properties/config/properties/s3/properties/bucket" },
+        "endpoint": { "type": "string", "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[^/@?#:\\s\\\\\\[\\]]+)(:[0-9]+)?(/[^?#\\s\\\\]*)?$" },
+        "region": { "$ref": "#/properties/config/properties/s3/properties/region" },
+        "allowHttp": { "type": "boolean" },
+        "credentialsSecret": { "$ref": "#/properties/config/properties/s3/properties/credentialsSecret" }
+      },
+      "if": { "properties": { "allowHttp": { "const": false } } },
+      "then": { "properties": { "endpoint": { "pattern": "^https://" } } }
+    },
+    "conversationProjector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "replicaCount", "resources", "tmpSizeLimit", "egress"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 0 },
+        "image": { "$ref": "#/definitions/role/properties/image" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "affinity": { "$ref": "#/definitions/affinity" },
+        "tmpSizeLimit": { "type": "string", "pattern": "^[1-9][0-9]*(Ki|Mi|Gi)$" },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 30 },
+        "databaseMaxConnections": { "$ref": "#/properties/config/properties/databaseMaxConnections" },
+        "databaseAuxPoolMaxConnections": { "$ref": "#/properties/config/properties/databaseAuxPoolMaxConnections" },
+        "projectionBatchLimit": { "$ref": "#/properties/config/properties/projectionBatchLimit" },
+        "conversationProjectionConcurrency": { "$ref": "#/properties/config/properties/conversationProjectionConcurrency" },
+        "egress": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["podSelector", "port"],
+            "properties": {
+              "podSelector": { "$ref": "#/definitions/nonEmptyLabelSelector" },
+              "namespaceSelector": { "$ref": "#/definitions/nonEmptyLabelSelector" },
+              "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": { "properties": { "egress": { "minItems": 1 } } }
+    },
     "role": {
       "type": "object",
       "additionalProperties": false,
@@ -1130,15 +1193,22 @@
         },
         "enabled": { "type": "boolean" },
         "replicaCount": { "type": "integer", "minimum": 0 },
+        "deferredRequestEvents": { "$ref": "#/properties/config/properties/deferredRequestEvents" },
         "service": { "$ref": "#/definitions/service" },
         "resources": { "$ref": "#/definitions/resources" },
         "autoscaling": { "$ref": "#/definitions/autoscaling" },
         "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" }
       }
     },
-    "clusterInternalRole": {
+    "nonGatewayRole": {
       "allOf": [
         { "$ref": "#/definitions/role" },
+        { "not": { "required": ["deferredRequestEvents"] } }
+      ]
+    },
+    "clusterInternalRole": {
+      "allOf": [
+        { "$ref": "#/definitions/nonGatewayRole" },
         {
           "properties": {
             "service": { "$ref": "#/definitions/clusterInternalService" }

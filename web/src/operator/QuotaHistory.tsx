@@ -10,6 +10,10 @@ type Scope = { accountId: string; tenant: string; token: string; provider: strin
 type Cycle = {
   upstream_account_id: string; window_id: string; period_seconds: number;
   reset_at: number; observed_at: number; remaining_fraction: number | null;
+  first_observation?: {
+    observed_at: number; remaining_fraction: number;
+    weekly: { id: string; reset_at: number; remaining_fraction: number }[];
+  } | null;
   weekly: { id: string; period_seconds: number; remaining_fraction: number | null }[];
   costs: { model: string; currency: string; requests: number; cost_micros: number }[];
 };
@@ -73,6 +77,13 @@ function HistoryPage({ accountId, tenant, token, provider, to }: Scope & { to: n
       <section className="upstream-quota-window" key={`${row.window_id}:${row.reset_at}`}>
         <b>{name(row.window_id, row.period_seconds)}</b>
         <p>{t('quota.resetAt', { time: new Date(row.reset_at).toLocaleString(locale) })}</p>
+        <p>{t('quota.historyFirst', { time: row.first_observation
+          ? new Date(row.first_observation.observed_at).toLocaleString(locale) : unknown })}</p>
+        {row.first_observation && <p>{t('quota.historyFirstBalance', {
+          value: percent(row.first_observation.remaining_fraction),
+          weekly: row.first_observation.weekly.map(w =>
+            `${name(w.id, 604800)} ${percent(w.remaining_fraction)}`).join(' · ') || unknown,
+        })}</p>}
         <p>{t('quota.historyObserved', { time: new Date(row.observed_at).toLocaleString(locale) })}</p>
         <p>{t('quota.historyUsed', { value: percent(row.remaining_fraction == null ? null : 1 - row.remaining_fraction) })}</p>
         <p>{t('quota.historyWeekly', { value: row.weekly.map(w =>

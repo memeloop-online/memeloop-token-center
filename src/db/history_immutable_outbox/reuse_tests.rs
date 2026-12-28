@@ -169,6 +169,127 @@ async fn postgres_native_capture_reuse_is_exactly_equal() {
         before.1, after.1,
         "all original/read-model fields and None values remain equal"
     );
+    let route = Uuid::now_v7().to_string();
+    let upstream = Uuid::now_v7().to_string();
+    sqlx::query("INSERT INTO tenants (id,external_id,created_at) VALUES ($1,$2,1000)")
+        .bind(&tenant)
+        .bind(Uuid::now_v7().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // The operator view requires a tenant-scoped key or a retained reservation.
+    let principal = Uuid::now_v7().to_string();
+    sqlx::query(
+        "INSERT INTO principals(id,tenant_id,external_id,created_at) VALUES($1,$2,$1,1000)",
+    )
+    .bind(&principal)
+    .bind(&tenant)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO key_records(id,tenant_id,principal_id,account_id,alias,currency,policy_json,
+         status,credential_generation,created_at,updated_at)
+         VALUES($1,$2,$3,$1,'fixture','USD','{}','active',1,1000,1000)",
+    )
+    .bind(&key)
+    .bind(&tenant)
+    .bind(&principal)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO request_stats_facts (request_id,tenant_id,key_id,created_at,model,protocol,
+         status_class,error_code,upstream_account_id,model_route_id,duration_ms,input_tokens,
+         output_tokens,currency,cost_micros,session_id)
+         VALUES ($1,$2,$3,1000,'fixture','openai','success','',$4,$5,10,1,2,'USD',3,'session')",
+    )
+    .bind(&request)
+    .bind(&tenant)
+    .bind(&key)
+    .bind(&upstream)
+    .bind(&route)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (attempt, observed, final_response) in [(1_i64, 1100_i64, 1_i64), (2, 1200, 0)] {
+        sqlx::query(
+            r#"INSERT INTO request_egress_attempts (request_id,attempt_id,outbound_attempt,
+               connect_attempt,route_id,upstream_account_id,credential_generation,transport_revision,
+               observed_at,snapshot_json,transport_json,final_response)
+               VALUES ($1,$2,$3,1,$4,$5,1,1,$6,'{"kind":"direct"}','{}',$7)"#,
+        )
+        .bind(&request)
+        .bind(Uuid::now_v7().to_string())
+        .bind(attempt)
+        .bind(&route)
+        .bind(&upstream)
+        .bind(observed)
+        .bind(final_response)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    let expected = original_native_envelope(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    let actual = source_native_envelope_in_transaction(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    assert_eq!(actual.1["read_model"]["fact"]["route_id"], route);
+    assert_eq!(actual.1["payload"]["egress"]["observed_at"], 1100);
+    assert_eq!(actual.1, expected.1);
+
+    // Make the request distinguishable from the fact. The facts-first ACK
+    // must not expose the latter as history statistics until publication.
+    sqlx::query(
+        "UPDATE request_records SET completed_at=1010,status_code=200,duration_ms=10,
+         input_tokens=41,output_tokens=9,cache_known_read_tokens=0,cost_micros=7
+         WHERE id=$1 AND created_at=1000",
+    )
+    .bind(&request)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO terminal_projection_outbox
+         (request_id,reservation_id,tenant_id,key_id,account_id,created_at,completed_at,
+          model,protocol,status_code,error_code,upstream_account_id,model_route_id,
+          duration_ms,input_tokens,output_tokens,cached_input_tokens,cache_write_tokens,
+          generation_units,billing_unit,service_tier,currency,cost_micros,usage_basis,
+          session_id,response_object,account_projected_at,statistics_outcome)
+         SELECT id,reservation_id,tenant_id,key_id,key_id,created_at,completed_at,
+          model,protocol,status_code,'',$2,$3,duration_ms,1,2,0,0,0,'','default',currency,
+          3,'provider_reported','session','gap://fixture/response',1011,'applied'
+         FROM request_records WHERE id=$1 AND created_at=1000",
+    )
+    .bind(&request)
+    .bind(&upstream)
+    .bind(&route)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let expected = original_native_envelope(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    let pending = source_native_envelope_in_transaction(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    assert_eq!(pending, expected);
+    assert_eq!(pending.1["statistics"]["input_tokens"], 41);
+    assert_eq!(pending.1["statistics"]["cache_known_read_tokens"], 0);
+    assert!(pending.1["statistics"]["cache_known_input_tokens"].is_null());
+    assert_eq!(pending.1["statistics"]["cost_micros"], 7);
+    sqlx::query("UPDATE terminal_projection_outbox SET projected_at=1012 WHERE request_id=$1")
+        .bind(&request)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let published = source_native_envelope_in_transaction(&mut tx, &request, &identity)
+        .await
+        .unwrap();
+    assert_eq!(published.1["statistics"]["input_tokens"], 1);
+    assert_eq!(published.1["statistics"]["cost_micros"], 3);
     let other_key = sqlx::query(
         "SELECT 1::bigint revision, $1::text tenant_id, $2::text key_id, 1000::bigint created_at",
     )

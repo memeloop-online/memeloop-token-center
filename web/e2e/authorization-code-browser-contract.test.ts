@@ -1,16 +1,15 @@
 import { proxyCheckbox } from './support/provider-proxy-options.js';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['authorization-code']);
 
 test('plugin first OAuth start sends the chosen tenant group snapshot without individual proxy authority', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
@@ -28,7 +27,7 @@ test('plugin first OAuth start sends the chosen tenant group snapshot without in
       starts.push(route.request().postDataJSON());
       return route.fulfill({ json: { login_url: 'https://login.example.invalid/authorize', session_token: 'fixture-session', expires_at: Date.now() + 600_000 } });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?groups`);
+    await page.goto(`${origin}/e2e/fixtures/authorization-code.html?groups`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
     const singleProxy = await proxyCheckbox(page);
     await singleProxy.check();
@@ -47,14 +46,11 @@ test('plugin first OAuth start sends the chosen tenant group snapshot without in
     for (const field of ['proxy_url', 'proxy_network_scope', 'client', 'upstream_account_id']) assert.equal(field in starts[0], false);
     assert.doesNotMatch(await page.locator('body').innerText(), /fixture-only|fixture-session/);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('selected OAuth group fails closed during refresh and after exit removal, then scope change clears the draft', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
@@ -72,7 +68,7 @@ test('selected OAuth group fails closed during refresh and after exit removal, t
       return route.fulfill({ json: { items: [{ id: 'fixture-group', tenant_external_id: 'fixture-a', name: 'Shared network', version: groupReads, bound_account_count: 0, members: [{ id: groupReads === 1 ? 'original-member' : 'replacement-member', label: 'Existing exit', scheme: 'socks5h', remote_dns: true, has_auth: false }] }] } });
     });
     await page.route('**/internal/v1/oauth/**', async route => { starts++; return route.fulfill({ status: 500, json: {} }); });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?groups`);
+    await page.goto(`${origin}/e2e/fixtures/authorization-code.html?groups`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
     await proxyCheckbox(page);
     await page.getByLabel('目标代理组', { exact: true }).selectOption('fixture-group');
@@ -96,14 +92,11 @@ test('selected OAuth group fails closed during refresh and after exit removal, t
     assert.equal(await page.getByLabel('目标代理组', { exact: true }).inputValue(), '');
     assert.equal(await start.isEnabled(), true, 'new tenant has a separate direct draft');
     assert.equal(starts, 0);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('plugin OAuth uses default client, full callback once, safe errors and isolated scope', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
@@ -141,7 +134,7 @@ test('plugin OAuth uses default client, full callback once, safe errors and isol
       if (completes === 3) return route.fulfill({ status: 202, json: { status: 'pending', retry_after_seconds: 5 } });
       return route.fulfill({ status: 502, json: { error: { message: 'must-not-display-sensitive-token' } } });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html`);
+    await page.goto(`${origin}/e2e/fixtures/authorization-code.html`);
     const start = page.getByRole('button', { name: '开始登录', exact: true });
     assert.equal(await start.isEnabled(), true, 'plugin OAuth starts directly when the current network can reach the provider');
     await (await proxyCheckbox(page)).check();
@@ -164,7 +157,8 @@ test('plugin OAuth uses default client, full callback once, safe errors and isol
     assert.equal(completes, 1); assert.doesNotMatch(await page.locator('body').innerText(), /must-not-display|fixture-code|fixture-session-secret/);
     assert.match(await page.locator('body').innerText(), /可继续接入至/);
     assert.equal(await page.getByRole('button', { name: '完成授权', exact: true }).count(), 0);
-    const artifacts = `${root}/e2e-artifacts/oauth-authorization-code`; await mkdir(artifacts, { recursive: true });
+    const artifacts = fileURLToPath(new URL('../e2e-artifacts/oauth-authorization-code', import.meta.url));
+    await mkdir(artifacts, { recursive: true });
     await page.screenshot({ path: `${artifacts}/mobile-safe-error.png`, fullPage: true });
     await page.getByRole('button', { name: 'Switch scope' }).click();
     await start.waitFor();
@@ -204,14 +198,11 @@ test('plugin OAuth uses default client, full callback once, safe errors and isol
     assert.equal(tokenCalls, 3, 'issued continuation must not exchange the original code again');
     assert.equal(continuations, 2);
     assert.equal(await page.getByRole('button', { name: '继续完成接入', exact: true }).count(), 0);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('fragment-manual providers paste code#state into the same bounded once-only completion', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
@@ -228,7 +219,7 @@ test('fragment-manual providers paste code#state into the same bounded once-only
       assert.deepEqual(Object.keys(body).sort(), ['callback_url', 'session_token']);
       return route.fulfill({ status: 201, json: { id: 'fixture-account', name: 'Fixture OAuth' } });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?fragment=1`);
+    await page.goto(`${origin}/e2e/fixtures/authorization-code.html?fragment=1`);
     await page.getByRole('button', { name: '开始登录', exact: true }).click();
     const paste = page.getByLabel('提供商页面显示的授权码', { exact: true });
     await paste.waitFor();
@@ -243,14 +234,11 @@ test('fragment-manual providers paste code#state into the same bounded once-only
     await page.getByText('账号已创建；可在上游列表查看状态和代理配置。', { exact: true }).waitFor();
     assert.equal(completes, 1);
     assert.doesNotMatch(await page.locator('body').innerText(), /fixture-code|fixture-session-secret/);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
 
 test('an exact pre-exchange fragment rejection keeps the same session paste-ready without replay', { timeout: 60_000 }, async () => {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const server = await createIsolatedFixtureServer({ root, configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 900 } });
@@ -272,7 +260,7 @@ test('an exact pre-exchange fragment rejection keeps the same session paste-read
       assert.equal(body.callback_url, 'fixture-code#fixture-state');
       return route.fulfill({ status: 201, json: { id: 'fixture-account', name: 'Fixture OAuth' } });
     });
-    await page.goto(`http://127.0.0.1:${address.port}/e2e/fixtures/authorization-code.html?fragment=1`);
+    await page.goto(`${origin}/e2e/fixtures/authorization-code.html?fragment=1`);
     await page.getByRole('button', { name: '开始登录', exact: true }).click();
     const paste = page.getByLabel('提供商页面显示的授权码', { exact: true });
     await paste.fill('stale-code#stale-state');
@@ -289,5 +277,5 @@ test('an exact pre-exchange fragment rejection keeps the same session paste-read
     await page.getByText('账号已创建；可在上游列表查看状态和代理配置。', { exact: true }).waitFor();
     assert.equal(starts, 1); assert.equal(completes, 2); assert.equal(continuations, 0);
     assert.doesNotMatch(await page.locator('body').innerText(), /stale-code|fixture-code|fixture-session-secret/);
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });

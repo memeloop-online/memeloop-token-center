@@ -21,7 +21,7 @@ const MAX_PENDING_WRITES: usize = 64;
 const WRITE_DEADLINE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Journal {
-    directory: PathBuf,
+    directories: Vec<PathBuf>,
     database: Database,
     wake: Arc<Notify>,
     writes: Arc<tokio::sync::Mutex<()>>,
@@ -37,16 +37,24 @@ pub(crate) struct Journal {
 impl Journal {
     #[cfg(test)]
     pub(crate) fn new(directory: PathBuf, database: Database) -> Arc<Self> {
-        Self::with_background(directory, database, true)
+        Self::with_background(directory, None, database, true)
     }
 
     pub(crate) fn with_background(
         directory: PathBuf,
+        scope: Option<&[String]>,
         database: Database,
         background: bool,
     ) -> Arc<Self> {
+        let directories = match scope {
+            Some(names) => names
+                .iter()
+                .map(|name| directory.with_file_name(name))
+                .collect(),
+            None => vec![directory],
+        };
         let journal = Arc::new(Self {
-            directory,
+            directories,
             database: database.clone(),
             wake: Arc::new(Notify::new()),
             writes: Arc::new(tokio::sync::Mutex::new(())),
@@ -178,11 +186,17 @@ impl Journal {
             }
         }
         drop(pending);
-        let Ok(mut entries) = tokio::fs::read_dir(&self.directory).await else {
+        for directory in &self.directories {
+            self.replay_directory(database, directory).await;
+        }
+    }
+
+    async fn replay_directory(&self, database: &Database, directory: &std::path::Path) {
+        let Ok(mut entries) = crate::terminal_journal::read_directory(directory).await else {
             return;
         };
         let mut processed = 0;
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        'records: while let Ok(Some(entry)) = entries.next_entry().await {
             if processed >= REPLAY_BATCH {
                 break;
             }
@@ -191,17 +205,9 @@ impl Journal {
                 continue;
             }
             processed += 1;
-            if !entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let Ok(metadata) = entry.metadata().await else {
-                continue;
-            };
-            if !metadata.is_file() || metadata.len() > MAX_RECORD_BYTES {
+            let Ok(bytes) = crate::terminal_journal::read_copy(&path, MAX_RECORD_BYTES).await
+            else {
                 self.failed.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let Ok(bytes) = tokio::fs::read(&path).await else {
                 continue;
             };
             let Ok(record) = serde_json::from_slice::<EarlyRequestTerminal>(&bytes) else {
@@ -213,6 +219,20 @@ impl Journal {
             {
                 self.failed.fetch_add(1, Ordering::Relaxed);
                 continue;
+            }
+            for other in &self.directories {
+                if other == directory {
+                    continue;
+                }
+                let peer = other.join(entry.file_name());
+                match crate::terminal_journal::read_copy(&peer, MAX_RECORD_BYTES).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Ok(copy) if copy == bytes => continue,
+                    _ => {}
+                }
+                self.failed.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(request_id = %record.request_id, "conflicting or unreadable early terminal copies retained");
+                continue 'records;
             }
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -255,7 +275,11 @@ impl Journal {
                     .is_empty()
                     && self.inflight.load(Ordering::Acquire) == 0;
                 let mut pending = false;
-                if let Ok(mut entries) = tokio::fs::read_dir(&self.directory).await {
+                for directory in &self.directories {
+                    let Ok(mut entries) = crate::terminal_journal::read_directory(directory).await
+                    else {
+                        continue;
+                    };
                     while let Ok(Some(entry)) = entries.next_entry().await {
                         pending |= entry.path().extension().and_then(|value| value.to_str())
                             == Some("json");

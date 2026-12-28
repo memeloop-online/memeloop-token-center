@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -10,9 +10,15 @@ import { occurrences, read, repository, run } from './contract-helpers.ts';
 const chart = join(repository, 'charts/memeloop-token-center');
 const helm = process.env.HELM_BIN ?? 'helm';
 const kubeconform = process.env.KUBECONFORM_BIN;
-const schemaCache = kubeconform ? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+// kubeconform's disk keys omit the registry and strictness. Keep this pin in
+// the file hashed by packaging and never share its directory with other suites.
+const schemaRegistry = 'https://raw.githubusercontent.com/yannh/kubernetes-json-schema/d1c4696e4196b30341bd6831f1eaead0585ce936';
+const persistentCache = process.env.GITHUB_JOB === 'packaging' && process.env.RUNNER_TEMP
+  ? join(process.env.RUNNER_TEMP, 'helm-kubeconform-schemas') : undefined;
+const schemaCache = kubeconform ? persistentCache ?? mkdtempSync(join(tmpdir(), 'helm-schemas-')) : undefined;
+if (kubeconform && persistentCache) mkdirSync(persistentCache, { recursive: true });
 after(() => {
-  if (schemaCache) rmSync(schemaCache, { recursive: true, force: true });
+  if (schemaCache && !persistentCache) rmSync(schemaCache, { recursive: true, force: true });
 });
 
 function onlySchemaDownloads(stdout: string): boolean {
@@ -40,7 +46,8 @@ test('only isolated kubeconform schema download failures allow another pass', ()
 
 function validateManifest(input: string) {
   assert.ok(kubeconform && schemaCache);
-  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-cache', schemaCache, '-output', 'json'];
+  const args = ['-strict', '-summary', '-ignore-missing-schemas', '-schema-location', schemaRegistry,
+    '-cache', schemaCache, '-output', 'json'];
   for (let attempt = 0; ; attempt++) {
     const result = spawnSync(kubeconform, args, { cwd: repository, input, encoding: 'utf8', timeout: 90_000 });
     if (result.error) throw result.error;
@@ -167,6 +174,176 @@ test('dedicated RustFS is isolated and archive routing requires explicit cutover
   if (kubeconform) validateManifest(run(helm, ['template', 'rustfs-test', chart, ...flags]));
 });
 
+const projector = 'conversation-projector';
+const component = 'app.kubernetes.io/component';
+const projectorTargets = [
+  { podSelector: { matchLabels: { app: 'example-db' } }, port: 5432 },
+  { podSelector: { matchLabels: { app: 'example-store' } }, port: 9000 },
+  { podSelector: { matchLabels: { app: 'example-history' } }, namespaceSelector: { matchLabels: { team: 'example' } }, port: 8123 },
+];
+const setJson = (key: string, value: unknown) => ['--set-json', `${key}=${JSON.stringify(value)}`];
+const enableProjector = ['--set', `roles.${projector}.enabled=true`, ...setJson(`roles.${projector}.egress`, projectorTargets)];
+const renderProjector = (...flags: string[]) => run(helm, ['template', 'projection-test', chart, ...flags]);
+const documentsOf = (manifest: string): any[] => parseAllDocuments(manifest).map(doc => doc.toJSON()).filter(Boolean);
+const roleEnv = (documents: any[], role: string) => {
+  const deployment = documents.find(doc => doc.kind === 'Deployment' && doc.metadata.labels?.[component] === role);
+  assert.ok(deployment, `expected deployment for ${role}`);
+  const env = deployment.spec.template.spec.containers[0].env;
+  const result = Object.fromEntries(env.map((entry: any) => [entry.name, entry]));
+  assert.equal(Object.keys(result).length, env.length, `unique env names for ${role}`);
+  return result;
+};
+
+test('conversation projector is opt-in with only private probes, bounded scratch and explicit dependency egress', () => {
+  const baseline = renderProjector();
+  assert.equal(renderProjector('--set', `roles.${projector}.enabled=false`), baseline);
+  assert.doesNotMatch(baseline, /conversation-projector|MTC_ARCHIVE_(OBJECT_S3|STAGING_S3|RESPONSE_WRITE_RULES)/);
+  const manifest = renderProjector(...enableProjector, ...runtimeFlags,
+    '--values', join(chart, 'values-rustfs-test.yaml'),
+    '--set', 'config.outboundProxy.url=http://example.invalid:8080',
+    '--set', 'networkPolicy.egress.allowSameNamespace=true',
+    '--set', `roles.${projector}.image.repository=example.invalid/projection`,
+    '--set', `roles.${projector}.image.digest=${artifact}`,
+    '--set', `roles.${projector}.resources.limits.memory=768Mi`,
+    '--set', `roles.${projector}.terminationGracePeriodSeconds=120`,
+    '--set', `roles.${projector}.tmpSizeLimit=96Mi`);
+  if (kubeconform) validateManifest(manifest);
+  const documents = documentsOf(manifest);
+  const dedicated = documents.filter(doc => doc.metadata.labels?.[component] === projector);
+  assert.deepEqual(dedicated.map(doc => doc.kind).sort(), ['Deployment', 'NetworkPolicy']);
+  const deployment = dedicated.find(doc => doc.kind === 'Deployment');
+  assert.equal(deployment.spec.strategy.type, 'Recreate');
+  assert.equal(deployment.spec.replicas, 1);
+  const pod = deployment.spec.template.spec;
+  assert.equal(pod.terminationGracePeriodSeconds, 120);
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.equal(pod.enableServiceLinks, false);
+  assert.equal(pod.securityContext.runAsNonRoot, true);
+  assert.equal(pod.initContainers, undefined);
+  assert.deepEqual(pod.volumes, [{ name: 'work', emptyDir: { sizeLimit: '96Mi' } }]);
+  assert.equal(pod.containers.length, 1);
+  const container = pod.containers[0];
+  assert.equal(container.image, `example.invalid/projection@${artifact}`);
+  assert.deepEqual(container.args, ['serve', '--role', projector]);
+  assert.equal(container.resources.limits.memory, '768Mi');
+  assert.deepEqual(container.volumeMounts, [{ name: 'work', mountPath: '/tmp' }]);
+  assert.equal(container.securityContext.readOnlyRootFilesystem, true);
+  assert.deepEqual(container.securityContext.capabilities.drop, ['ALL']);
+  assert.deepEqual([container.startupProbe, container.readinessProbe, container.livenessProbe].map(p => p.httpGet.path),
+    ['/healthz', '/startupz', '/livez']);
+  const labels = deployment.spec.template.metadata.labels;
+  for (const service of documents.filter(doc => doc.kind === 'Service')) {
+    assert.ok(Object.entries(service.spec.selector).some(([key, value]) => labels[key] !== value), service.metadata.name);
+  }
+  const policy = dedicated.find(doc => doc.kind === 'NetworkPolicy').spec;
+  assert.deepEqual(policy.podSelector, deployment.spec.selector);
+  assert.equal(policy.podSelector.matchLabels[component], projector);
+  assert.deepEqual(policy.policyTypes, ['Ingress', 'Egress']);
+  assert.deepEqual(policy.ingress, []);
+  assert.deepEqual(policy.egress[0].ports, [{ protocol: 'UDP', port: 53 }, { protocol: 'TCP', port: 53 }]);
+  assert.deepEqual(policy.egress.slice(1), projectorTargets.map(({ port, ...peer }) => ({ to: [peer], ports: [{ protocol: 'TCP', port }] })));
+  const shared = documents.filter(doc => doc.kind === 'NetworkPolicy' && doc.spec.podSelector.matchLabels[component] === undefined);
+  assert.equal(shared.length, 2, 'general and bundled store client policies');
+  for (const doc of shared) {
+    assert.deepEqual(doc.spec.podSelector.matchExpressions, [{ key: component, operator: 'NotIn', values: [projector] }]);
+  }
+  assert.doesNotMatch(JSON.stringify(pod), /plugins?|HTTP_PROXY|PROFILING|UPSTREAM_|OIDC|POD_NAME/);
+});
+
+const archiveStore = (bucket: string) => ({
+  bucket, endpoint: `https://${bucket}.example.invalid`, region: `region-${bucket}`, allowHttp: false,
+  credentialsSecret: { name: `${bucket}-credentials`, accessKey: 'access', secretKey: 'secret' },
+});
+const rulesRef = { name: 'placement', key: 'rules' };
+
+test('projector uses the reader and a minimal environment; archive bindings are shared but gateway deferral is not', () => {
+  const credential = (kind: string) => ({ existingSecret: `${kind}-history`, userKey: 'username', passwordKey: 'password' });
+  const documents = documentsOf(renderProjector(...enableProjector,
+    ...setJson('history', { enabled: true, url: 'https://history.example.invalid', database: 'example',
+      reader: credential('reader'), writer: credential('writer') }),
+    ...setJson('config.archiveObjectS3', archiveStore('objects')),
+    ...setJson('config.archiveStagingS3', archiveStore('staging')),
+    ...setJson('config.archiveResponseWriteRulesSecret', rulesRef),
+    '--set', 'config.terminalProjectionEnabled=true', '--set', 'config.projectionBatchLimit=13',
+    '--set', 'config.conversationProjectionConcurrency=7', '--set', 'config.databaseMaxConnections=12',
+    '--set', 'config.databaseAuxPoolMaxConnections=6', '--set', 'config.deferredRequestEvents=terminal',
+    '--set-string', 'roles.gateway.deferredRequestEvents=off',
+    '--set', `roles.${projector}.databaseMaxConnections=5`, '--set', `roles.${projector}.databaseAuxPoolMaxConnections=3`,
+    '--set', `roles.${projector}.projectionBatchLimit=9`, '--set', `roles.${projector}.conversationProjectionConcurrency=2`));
+  for (const role of ['gateway', 'control', 'worker', projector]) {
+    const env = roleEnv(documents, role);
+    assert.equal(env.MTC_DEFERRED_REQUEST_EVENTS.value, role === 'gateway' ? 'off' : 'terminal');
+    assert.deepEqual([env.MTC_DATABASE_MAX_CONNECTIONS.value, env.MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS.value,
+      env.MTC_PROJECTION_BATCH_LIMIT.value, env.MTC_CONVERSATION_PROJECTION_CONCURRENCY.value],
+      role === projector ? ['5', '3', '9', '2'] : ['12', '6', '13', '7']);
+    for (const [kind, bucket] of [['OBJECT', 'objects'], ['STAGING', 'staging']] as const) {
+      const prefix = `MTC_ARCHIVE_${kind}_S3`;
+      assert.equal(env[`${prefix}_ENDPOINT`].value, `https://${bucket}.example.invalid`);
+      assert.equal(env[`${prefix}_BUCKET`].value, bucket);
+      assert.equal(env[`${prefix}_REGION`].value, `region-${bucket}`);
+      assert.equal(env[`${prefix}_ALLOW_HTTP`].value, 'false');
+      assert.deepEqual(env[`${prefix}_ACCESS_KEY`].valueFrom.secretKeyRef, { name: `${bucket}-credentials`, key: 'access' });
+      assert.deepEqual(env[`${prefix}_SECRET_KEY`].valueFrom.secretKeyRef, { name: `${bucket}-credentials`, key: 'secret' });
+    }
+    assert.deepEqual(env.MTC_ARCHIVE_RESPONSE_WRITE_RULES.valueFrom.secretKeyRef, rulesRef);
+  }
+  const env = roleEnv(documents, projector);
+  assert.deepEqual(Object.keys(env).sort(), [
+    'TMPDIR', 'MTC_RESPONSES_REQUEST_SPOOL_PATH', 'MTC_RUN_MIGRATIONS_ON_START', 'MTC_LISTEN', 'MTC_SERVICE_TOKEN',
+    'MTC_DATABASE_URL', 'MTC_KEY_PEPPER', 'MTC_DATABASE_MAX_CONNECTIONS', 'MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS',
+    'MTC_TERMINAL_PROJECTION_ENABLED', 'MTC_DEFERRED_REQUEST_EVENTS', 'MTC_PROJECTION_BATCH_LIMIT',
+    'MTC_CONVERSATION_PROJECTION_CONCURRENCY', 'MTC_RAW_BODY_BACKUP_ENABLED', 'MTC_ARCHIVE_BACKEND',
+    'MTC_ARCHIVE_SPOOL_COMPRESSION_ENABLED', 'MTC_ARCHIVE_OBJECT_COMPRESSION_ENABLED', 'MTC_ARCHIVE_RESPONSE_WRITE_RULES',
+    'MTC_S3_CONNECT_TIMEOUT_MILLIS', 'MTC_S3_REQUEST_TIMEOUT_MILLIS', 'MTC_S3_READINESS_DEADLINE_MILLIS',
+    ...['S3', 'ARCHIVE_OBJECT_S3', 'ARCHIVE_STAGING_S3'].flatMap(prefix =>
+      ['ENDPOINT', 'REGION', 'ALLOW_HTTP', 'BUCKET', 'ACCESS_KEY', 'SECRET_KEY'].map(field => `MTC_${prefix}_${field}`)),
+    'MTC_REQUEST_HISTORY_URL', 'MTC_REQUEST_HISTORY_DATABASE', 'MTC_REQUEST_HISTORY_READER_USER', 'MTC_REQUEST_HISTORY_READER_PASSWORD',
+  ].sort());
+  assert.equal(env.MTC_SERVICE_TOKEN.value, 'bootstrap-disabled-for-this-role');
+  assert.equal(env.MTC_TERMINAL_PROJECTION_ENABLED.value, 'true');
+  assert.equal(env.MTC_RUN_MIGRATIONS_ON_START.value, 'false');
+  assert.equal(env.MTC_RESPONSES_REQUEST_SPOOL_PATH.value, '/tmp/spool');
+  assert.deepEqual(env.MTC_REQUEST_HISTORY_READER_USER.valueFrom.secretKeyRef, { name: 'reader-history', key: 'username' });
+  assert.deepEqual(env.MTC_REQUEST_HISTORY_READER_PASSWORD.valueFrom.secretKeyRef, { name: 'reader-history', key: 'password' });
+});
+
+test('standalone projector keeps its own network policy and runtime defaults', () => {
+  const documents = documentsOf(renderProjector(...enableProjector, '--set', 'networkPolicy.enabled=false',
+    '--set', 'roles.gateway.enabled=false', '--set', 'roles.worker.enabled=false', '--set', 'roles.control.enabled=false',
+    '--set', 'migration.enabled=false', '--set', 'roles.gateway.deferredRequestEvents=terminal'));
+  assert.deepEqual(documents.filter(doc => ['NetworkPolicy', 'Deployment', 'Job', 'Service'].includes(doc.kind))
+    .map(doc => doc.kind).sort(), ['Deployment', 'NetworkPolicy']);
+  const env = roleEnv(documents, projector);
+  assert.equal(env.MTC_DEFERRED_REQUEST_EVENTS.value, 'off');
+  assert.equal(env.MTC_PROJECTION_BATCH_LIMIT, undefined);
+  assert.equal(env.MTC_CONVERSATION_PROJECTION_CONCURRENCY, undefined);
+  assert.equal(env.MTC_REQUEST_HISTORY_URL, undefined);
+});
+
+test('projector selectors, role overrides and split archive bindings fail closed', () => {
+  const path = `roles.${projector}`;
+  const staging = setJson('config.archiveStagingS3', archiveStore('staging'));
+  const rules = setJson('config.archiveResponseWriteRulesSecret', rulesRef);
+  for (const invalid of [
+    ['--set', `${path}.enabled=true`],
+    ...[{ port: 5432 }, { podSelector: {}, port: 5432 }, { ...projectorTargets[0], port: 0 }]
+      .map(target => ['--set', `${path}.enabled=true`, ...setJson(`${path}.egress`, [target])]),
+    ...['control', 'all', 'worker', projector].map(role => ['--set', `roles.${role}.deferredRequestEvents=terminal`]),
+    ['--set', 'roles.gateway.deferredRequestEvents=unknown'],
+    ['--set', `${path}.projectionBatchLimit=0`],
+    ['--set', `${path}.service.enabled=true`],
+    ['--set', `${path}.image.repository=example.invalid/unpinned`],
+    setJson('config.archiveObjectS3', { endpoint: 'https://objects.example.invalid' }),
+    setJson('config.archiveObjectS3', { ...archiveStore('objects'), endpoint: 'http://objects.example.invalid' }),
+    setJson('config.archiveObjectS3', { ...archiveStore('objects'), credentialsSecret: { name: 'incomplete' } }),
+  ]) assert.throws(() => renderProjector(...invalid), invalid.join(' '));
+  assert.throws(() => renderProjector(...staging), /requires config.archiveResponseWriteRulesSecret/);
+  assert.throws(() => renderProjector(...staging, ...rules, ...setJson('config.archiveObjectS3',
+    { ...archiveStore('staging'), endpoint: 'https://staging.example.invalid/' })), /distinct endpoint\/bucket/);
+  assert.throws(() => renderProjector(...staging, ...rules, '--set', 'config.s3.bucket=staging',
+    '--set', 'config.s3.endpoint=https://staging.example.invalid'), /distinct endpoint\/bucket/);
+});
+
 interface RuntimeDeployment {
   kind: string;
   metadata: { annotations: Record<string, string> };
@@ -197,6 +374,8 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ]), /runtimeInventory cannot be combined/);
     const output: Record<string, string> = {
       default: render('default'),
+      terminalNamespace: render('terminal-namespace', ['--show-only', 'templates/deployment.yaml', '--set-string', `config.terminalNamespace=${'a'.repeat(64)}`]),
+      terminalHistory: render('terminal-history', ['--show-only', 'templates/deployment.yaml', '--set-string', 'config.terminalNamespace=current', '--set-string', 'config.terminalHistoryNamespaces={first,second}']),
       terminalStatsDisabled: render('default', ['--set', 'config.terminalProjectionEnabled=false']),
       terminalProjectionEnabled: render('default', ['--set', 'config.terminalProjectionEnabled=true']),
       terminalStatsAll: render('terminal-projection-all', ['--set', 'config.terminalProjectionEnabled=true', '--set', 'config.proxyMemoryBudgetBytes=536870912', '--set', 'roles.all.enabled=true', '--set', 'roles.gateway.enabled=false', '--set', 'roles.control.enabled=false', '--set', 'roles.worker.enabled=false']),
@@ -363,6 +542,10 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
     assert.match(gatewayDeployment, /requests:\s+cpu: [^\n]+\s+ephemeral-storage: 2Gi\s+memory: 512Mi/);
     has('fractionalMemory', 'memory: 0.75Gi');
     assert.ok(!output.default!.includes('MTC_RESPONSES_REQUEST_SPOOL_BYTES'));
+    lacks('default', 'name: MTC_TERMINAL_NAMESPACE');
+    count('terminalNamespace', /name: MTC_TERMINAL_NAMESPACE\n\s+value: "a{64}"/, 3);
+    lacks('terminalNamespace', 'name: MTC_TERMINAL_HISTORY_NAMESPACES');
+    count('terminalHistory', /name: MTC_TERMINAL_HISTORY_NAMESPACES\n\s+value: "first,second"/, 3);
     count('default', /name: MTC_RESPONSES_REQUEST_SPOOL_PATH\n\s+value: \/var\/lib\/memeloop-token-center\/request-spool/, 2);
     assert.ok(!output.default!.includes('responses-request-spool'));
     const deployments = parseAllDocuments(output.default!).map(document => document.toJSON() as RuntimeDeployment).filter(document => document?.kind === 'Deployment');
@@ -481,6 +664,12 @@ test('Helm chart packaging, security, ingress, and schema contracts', () => {
       ['serviceAccount.automount=true'], ['plugins.mountpath=/plugins'], ['hostAliases[0].ip=10.28.0.22'], ['config.databaseMaxConnection=8'], ['config.gatewayBodyReadConcurrency=8193'], ['config.responsesBodyMaxBytes=4294967296'], ['config.responsesBodyMaxBytes=-1'], ['config.audioBodyMaxBytes=-1'], ['config.responsesBodyReadConcurrency=9'],
       ['config.runtimeProfiling.enabled=not-a-boolean'], ['config.runtimeProfiling.unknown=true'],
       ['config.terminalProjectionEnabled=not-a-boolean'], ['config.terminalProjectionEnabled=1'],
+      ['config.terminalNamespace='], ['config.terminalNamespace=.'], ['config.terminalNamespace=..'],
+      ['config.terminalNamespace=../escape'], [`config.terminalNamespace=${'a'.repeat(129)}`],
+      ['config.terminalHistoryNamespaces[0]=old'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces[0]=current'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces[0]=../old'],
+      ['config.terminalNamespace=current', 'config.terminalHistoryNamespaces={old,old}'],
       ['config.archiveSpoolCompression.enabled=not-a-boolean'], ['config.archiveSpoolCompression.unknown=true'],
       ['config.archiveObjectCompression.enabled=not-a-boolean'], ['config.archiveObjectCompression.unknown=true'],
       ['config.proxyMemoryBudgetBytes=268435455'], ['config.proxyMemoryBudgetBytes=2147483649'],
