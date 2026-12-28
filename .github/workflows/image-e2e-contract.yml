@@ -28,9 +28,10 @@ jobs:
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_EVENTS_ONLY: ${{ inputs.burst && inputs.burst_size == 'events-only' }}
-      INPUT_SHA: 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
-      INPUT_RUN: '52378892981'
-      INPUT_ID: '18085482462'
+      INPUT_SHA: 34fb7e746dd3bf698e7b80356871d4409073cb3e
+      INPUT_HEAD: afa06ac818b8e35faf698f766e7f0e95a84166f8
+      INPUT_RUN: '52386654256'
+      INPUT_ID: '18088212814'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -38,19 +39,21 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Verify the combined producer and immutable artifact identity
+      - name: Verify the PR build job and immutable artifact identity
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1
-              and .path == ".github/workflows/image-e2e-contract.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
-              and .status == "completed" and .conclusion == "success"'
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_HEAD and .event == "pull_request" and .run_attempt == 1
+              and .path == ".github/workflows/ci.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
+              and .pull_requests[0].number == 1818 and .pull_requests[0].base.sha == "692cbc699c3ad77518f256d87a7267d36ca112e4"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/162040494991" |
+            jq -e '.run_id == (env.INPUT_RUN|tonumber) and .name == "memory-binary" and .conclusion == "success"'
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
-            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("combined-test-input-" + env.INPUT_SHA)
-              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
-              and .digest == "sha256:1da0d0133e633c0ead20f978676f09d573bed71b30c903d5ea339fe0af0876b4"'
-      - name: Download the fixed combined test input
+            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("memory-binary-" + env.INPUT_SHA)
+              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_HEAD
+              and .digest == "sha256:9f28a820902f22dbafec7e8a8c7a53b1d9eb8e257c74b6817979c0899b22d020"'
+      - name: Download the fixed PR 1818 test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           artifact-ids: ${{ env.INPUT_ID }}
@@ -59,7 +62,7 @@ jobs:
           run-id: ${{ env.INPUT_RUN }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
-      - name: Verify both sealed manifests against the combined revision
+      - name: Verify both sealed manifests against the PR merge revision
         run: |
           dir="$RUNNER_TEMP/release-service-input"
           node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
