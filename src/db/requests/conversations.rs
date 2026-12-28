@@ -106,11 +106,15 @@ const RECENT_ORDER: &str = "observed_at DESC, request_id DESC";
 
 // A one-slot refill must not probe the same gated terminal on every turn.
 // Keep the original one-window budget, including when revisiting the head.
-fn recent_claim_page(resume: bool, update: &str) -> String {
-    let seek = if resume {
-        "AND (observed_at, request_id) < ($5, $6)"
-    } else {
-        ""
+fn recent_claim_page(resume: bool, revisit: bool, update: &str) -> String {
+    let seek = match (resume, revisit) {
+        (false, false) => "",
+        (true, false) => "AND (observed_at, request_id) < ($5, $6)",
+        (false, true) => "AND (observed_at, request_id) >= ($5, $6)",
+        (true, true) => {
+            "AND (observed_at, request_id) < ($5, $6)
+             AND (observed_at, request_id) >= ($7, $8)"
+        }
     };
     format!(
         "WITH page AS MATERIALIZED (
@@ -1278,7 +1282,7 @@ impl Database {
                 ClaimScan::default()
             };
             let mut scan = previous.clone();
-            if scan.forward.is_some() {
+            if scan.forward.is_some() || (recent && scan.prefix_end.is_some()) {
                 scan.visits += 1;
             }
             let probe = scan.visits == CLAIM_REVISIT_INTERVAL;
@@ -1286,7 +1290,7 @@ impl Database {
                 scan.visits = 0;
                 // Freeze the skipped range for this sweep, even if the
                 // forward cursor keeps moving under continuous arrivals.
-                if !recent && scan.prefix_end.is_none() {
+                if scan.prefix_end.is_none() {
                     scan.prefix_end.clone_from(&scan.forward);
                 }
             }
@@ -1301,7 +1305,7 @@ impl Database {
                     &scan.forward
                 };
                 let statement = if paged && recent {
-                    recent_claim_page(cursor.is_some(), &statement)
+                    recent_claim_page(cursor.is_some(), revisit, &statement)
                 } else if paged {
                     due_claim_page(index, lane, cursor.is_some(), revisit, &statement)
                 } else {
@@ -1312,20 +1316,18 @@ impl Database {
                     .bind(expires_at)
                     .bind(now)
                     .bind(remaining);
-                if paged && recent {
-                    if let Some(key) = cursor {
-                        query = query.bind(key.observed_at).bind(&key.request_id);
+                if paged {
+                    if !recent {
+                        query = query.bind(budget.max(CLAIM_PAGE_MIN));
                     }
-                } else if paged {
-                    query = query.bind(budget.max(CLAIM_PAGE_MIN));
                     for key in cursor
                         .iter()
                         .chain(scan.prefix_end.iter().filter(|_| revisit))
                     {
-                        query = query
-                            .bind(key.due)
-                            .bind(key.observed_at)
-                            .bind(&key.request_id);
+                        if !recent {
+                            query = query.bind(key.due);
+                        }
+                        query = query.bind(key.observed_at).bind(&key.request_id);
                     }
                 }
                 let before = rows.len();
@@ -1341,20 +1343,26 @@ impl Database {
                         rows.push(row);
                     }
                 }
-                // A full claim may leave eligible rows on this page. Only move
-                // past an exhausted page; a short page wraps back to the head.
                 remaining -= (rows.len() - before) as i64;
-                // Recent revisits spend this turn on the head alone. Keep
-                // the descending cursor for the next turn, even on a miss.
-                if !paged || remaining == 0 || (recent && revisit) {
+                // A due page can outsize the claim. A recent revisit instead
+                // consumes exactly one window: advance past it even on a hit,
+                // so newer arrivals cannot continually displace its next row.
+                if !paged || (remaining == 0 && !(recent && revisit)) {
                     break;
                 }
                 if revisit {
+                    if recent && next == scan.prefix_end {
+                        next = None;
+                    }
                     scan.prefix_after = next;
                     if scan.prefix_after.is_none() {
                         scan.prefix_end = None;
                     }
-                } else if next.is_some() {
+                    if recent {
+                        break;
+                    }
+                } else if next.is_some() || (recent && scan.prefix_end.is_some()) {
+                    // Wrapping the forward scan must not discard a pending revisit.
                     scan.forward = next;
                 } else {
                     scan = ClaimScan::default();
