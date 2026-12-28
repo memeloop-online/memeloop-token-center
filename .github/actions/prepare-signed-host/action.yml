@@ -88,6 +88,17 @@ runs:
           if timeout 60 "${proxy[@]}" ./crane config --platform linux/amd64 "$installer" > config.json 2> crane.err; then
             jq -es --arg revision "$MTC_FIXTURE_INSTALLER_REVISION" \
               'length==1 and .[0].config.Labels["org.opencontainers.image.revision"] == $revision' config.json
+            if [[ -n "${FIXTURE_SHA256:-}" ]]; then
+              [[ "$FIXTURE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+              bundle="$RUNNER_TEMP/signed-host-installer/fixture.tar.gz"
+              [[ -f "$bundle" && ! -L "$bundle" ]]
+              install -m600 "$bundle" installer.tar
+              echo "$FIXTURE_SHA256  installer.tar" | sha256sum --check --strict
+              printf '%s\n' "$MTC_FIXTURE_INSTALLER" "$MTC_FIXTURE_INSTALLER_REVISION" > expected-source
+              tar -xOf installer.tar source | cmp - expected-source
+              echo 'Verified same-run pinned installer; skipping registry export'
+              break
+            fi
             echo "Exporting pinned installer (attempt $attempt)"
             if timeout 300 "${proxy[@]}" ./crane export --platform linux/amd64 "$installer" "installer-$attempt.tar" 2> crane.err; then
               mv "installer-$attempt.tar" installer.tar
