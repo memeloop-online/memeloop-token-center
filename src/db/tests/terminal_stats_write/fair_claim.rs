@@ -144,6 +144,85 @@ async fn postgres_fair_terminal_claims() {
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL"]
+async fn postgres_fair_terminal_claims_first_publication_revisits_gated_facts_once() {
+    let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
+    let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
+    let mut db = Database::connect_with_max(fixture.url(), 4).await.unwrap();
+    db.migrate().await.unwrap();
+    db.deferred_operational_events_test = (true, false);
+
+    let oldest = enqueue(&db, 1, 0, None).await;
+    let second = enqueue(&db, 2, 0, None).await;
+    let third = enqueue(&db, 3, 0, None).await;
+    let now = unix_millis();
+    // A retry below the pick keeps the live page open even with fewer than 32 rows.
+    let tail = enqueue(&db, now - 3, 2, None).await;
+    let pick = enqueue(&db, now - 2, 2, None).await;
+    let sibling = enqueue(&db, now - 1, 1, Some("applied")).await;
+    let newest = enqueue(&db, now, 1, Some("applied")).await;
+    // The facts lane already consumed attempt one. Neither ordered publication
+    // is eligible until its deferred finished envelope has been drained.
+    sqlx::raw_sql(
+        "UPDATE terminal_projection_outbox SET account_projected_at=completed_at
+         WHERE statistics_outcome='applied';
+         INSERT INTO request_record_locators (id,created_at,tenant_id,key_id,finished_event_envelope_json)
+         SELECT request_id,created_at,tenant_id,key_id,'{}' FROM terminal_projection_outbox
+         WHERE statistics_outcome='applied';",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let claim = async |owner| {
+        db.clone()
+            .claim_terminal_stats_write_tasks(owner, 2)
+            .await
+            .unwrap()
+    };
+    assert_eq!(claim(Uuid::now_v7()).await, [pick, oldest]);
+    assert_eq!(
+        db.terminal_fifo_turn
+            .ordered
+            .pages
+            .lock()
+            .unwrap()
+            .live_before,
+        Some((now - 2, pick.to_string()))
+    );
+
+    let cleared = sqlx::query(
+        "UPDATE request_record_locators SET finished_event_envelope_json=NULL
+         WHERE id IN ($1,$2) AND finished_event_envelope_json IS NOT NULL",
+    )
+    .bind(newest.to_string())
+    .bind(sibling.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(cleared.rows_affected(), 2);
+    let owner = Uuid::now_v7();
+    let ready = claim(owner).await;
+    assert_eq!(ready, [newest, second], "must not resume at retry {tail}");
+
+    // Model a failed ordered publication: release only this owner's lease,
+    // retaining the account ACK and both attempts. The sibling now goes first.
+    let released = sqlx::query(
+        "UPDATE terminal_projection_outbox SET lease_owner=NULL,lease_expires_at=NULL
+         WHERE request_id=$1 AND lease_owner=$2 AND projected_at IS NULL
+           AND attempts=2 AND statistics_outcome='applied' AND account_projected_at IS NOT NULL",
+    )
+    .bind(newest.to_string())
+    .bind(owner.to_string())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(released.rows_affected(), 1);
+    assert_eq!(claim(Uuid::now_v7()).await, [sibling, third]);
+    db.pool.close().await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
 async fn postgres_fair_terminal_claims_short_page_revisits_released_head() {
     let url = std::env::var("MTC_TEST_POSTGRES_URL").unwrap();
     let fixture = crate::db::test_support::PostgresTestDatabase::create(&url).await;
