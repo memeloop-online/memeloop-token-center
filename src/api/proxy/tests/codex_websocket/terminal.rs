@@ -215,13 +215,30 @@ async fn websocket_interrupt_requires_matching_ack_and_terminal_and_never_commit
         })
         .await
         .unwrap();
-        wait_for_request_settlement(&fixture, 1).await;
-        let rows = fixture
-            .state
-            .db
-            .list_requests(fixture.key_id, 10)
-            .await
-            .unwrap();
+        // This fixture owns one request. The operational ACK can precede
+        // finance; join the producer before the journal, then read the view
+        // once instead of competing with the SQLite writer on every poll.
+        let mut phase = "stream owner";
+        let rows = tokio::time::timeout(TERMINAL_OBSERVATION_TIMEOUT, async {
+            fixture.state.proxy_lifecycles.wait_for_idle().await;
+            phase = "terminal journal";
+            fixture.state.pending_terminals.drain().await;
+            phase = "settlement readback";
+            fixture
+                .state
+                .db
+                .list_requests(fixture.key_id, 10)
+                .await
+                .unwrap()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{ack}/{reason}: stalled at {phase}"));
+        assert_eq!(rows.len(), 1, "{ack}/{reason}");
+        assert!(
+            rows[0].completed_at.is_some(),
+            "{ack}/{reason}: drained without settlement, usage_basis={:?}",
+            rows[0].usage_basis
+        );
         assert_eq!(rows[0].status_code, Some(status));
         assert_eq!(rows[0].error_code.as_deref(), Some(code));
         assert_eq!(
@@ -232,6 +249,20 @@ async fn websocket_interrupt_requires_matching_ack_and_terminal_and_never_commit
         assert_ne!(rows[0].cost, "0");
         assert_eq!(preparations.load(Ordering::Relaxed), 1);
         assert_exactly_once_side_effects(&fixture, rows[0].request_id, None).await;
+        // Reject a persisted parent as well as an in-memory continuation.
+        let pool = sqlx::AnyPool::connect(&fixture.database_url).await.unwrap();
+        let parent: Option<String> = sqlx::query_scalar(
+            "SELECT upstream_response_id FROM conversation_observations WHERE request_id = $1",
+        )
+        .bind(rows[0].request_id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            parent.is_none(),
+            "{ack}/{reason}: committed an incomplete parent"
+        );
+        pool.close().await;
         gateway.abort();
     }
 }
