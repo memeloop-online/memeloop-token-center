@@ -610,7 +610,7 @@ mod readiness_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::{future::Future, time::Duration};
+    use std::{future::Future, sync::atomic::Ordering, time::Duration};
 
     use super::*;
 
@@ -668,25 +668,45 @@ mod tests {
                 .expect("hold competing SQLite write reservation");
         assert_eq!(updated.rows_affected(), 1);
 
+        // This fixture owns the pool. Only the contender can be in BEGIN
+        // now; waiting for a connection is not evidence of SQLite contention.
+        let beginning = &database.pool.diagnostics().begin_inflight;
         let operation = tokio::spawn(operation);
+        while beginning.load(Ordering::Relaxed) == 0 {
+            assert!(
+                !operation.is_finished(),
+                "route mutation finished before waiting at BEGIN"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !operation.is_finished(),
-            "route mutation must wait for the competing SQLite writer"
+        assert_eq!(
+            beginning.load(Ordering::Relaxed),
+            1,
+            "route mutation must wait at BEGIN for the competing SQLite writer"
         );
         writer
             .commit()
             .await
             .expect("release competing SQLite writer");
-        tokio::time::timeout(Duration::from_secs(2), operation)
+        operation
             .await
-            .expect("route mutation resumed after competing writer")
             .expect("route mutation task completed")
             .expect("route mutation succeeded")
     }
 
     #[tokio::test]
     async fn sqlite_route_mutations_wait_for_a_competing_writer() {
+        // Bound the fixture, not the SQL and disk commit after each unlock.
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            verify_route_mutations_under_contention(),
+        )
+        .await
+        .expect("SQLite route mutation contention fixture stalled");
+    }
+
+    async fn verify_route_mutations_under_contention() {
         let (_directory, database, upstream_account_id) = sqlite_database().await;
 
         let operation_database = database.clone();
