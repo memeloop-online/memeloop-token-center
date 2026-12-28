@@ -1595,6 +1595,53 @@ impl Database {
             .statistics(identity, payload)
             .await
     }
+
+    /// The request fallback is not a settled fact: keep unknown measurements
+    /// nullable, and never count transcription units as tokens.
+    pub(super) fn native_request_statistics(
+        row: &AnyRow,
+        payload: &Value,
+    ) -> Result<HistoryStatistics, HistoryError> {
+        let completed = row.try_get::<Option<i64>, _>("completed_at")?.is_some();
+        let tokens = completed && row.try_get::<String, _>("protocol")? != "audio-transcription";
+        let token_count = |name: &str| {
+            if tokens {
+                row.try_get::<i64, _>(name)
+            } else {
+                Ok(0)
+            }
+        };
+        let measurement = |name: &str| {
+            if completed {
+                row.try_get::<Option<i64>, _>(name)
+            } else {
+                Ok(None)
+            }
+        };
+        Ok(HistoryStatistics {
+            status: source_statistics_status(payload).into(),
+            input_tokens: token_count("input_tokens")?,
+            output_tokens: token_count("output_tokens")?,
+            cache_known_read_tokens: measurement("cache_known_read_tokens")?,
+            cache_known_input_tokens: measurement("cache_known_input_tokens")?,
+            cost_micros: measurement("cost_micros")?,
+            currency: row.try_get("currency")?,
+        })
+    }
+}
+
+fn source_statistics_status(payload: &Value) -> &'static str {
+    if !payload["operational_terminal"].is_object() && payload["completed_at"].is_null() {
+        "pending"
+    } else if payload["status_code"]
+        .as_i64()
+        .is_some_and(|status| (200..400).contains(&status))
+        && payload["error_code"].as_str().is_none_or(str::is_empty)
+    {
+        "success"
+    } else {
+        "error"
+    }
 }
 
 #[cfg(test)]
@@ -1702,22 +1749,9 @@ impl HistoryRead<'_> {
                 }));
             }
         }
-        let terminal =
-            payload["operational_terminal"].is_object() || !payload["completed_at"].is_null();
-        let status = if !terminal {
-            "pending"
-        } else if payload["status_code"]
-            .as_i64()
-            .is_some_and(|status| (200..400).contains(&status))
-            && payload["error_code"].as_str().is_none_or(str::is_empty)
-        {
-            "success"
-        } else {
-            "error"
-        };
         let sql = match identity.source.as_str() {
             "native" => {
-                "SELECT CASE WHEN completed_at IS NOT NULL AND protocol != 'audio-transcription' THEN input_tokens ELSE 0 END AS input_tokens, CASE WHEN completed_at IS NOT NULL AND protocol != 'audio-transcription' THEN output_tokens ELSE 0 END AS output_tokens, CASE WHEN completed_at IS NOT NULL THEN cache_known_read_tokens ELSE NULL END AS cache_known_read_tokens, CASE WHEN completed_at IS NOT NULL THEN cache_known_input_tokens ELSE NULL END AS cache_known_input_tokens, CASE WHEN completed_at IS NOT NULL THEN cost_micros ELSE NULL END AS cost_micros, currency FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND created_at = $4"
+                "SELECT completed_at, protocol, input_tokens, output_tokens, cache_known_read_tokens, cache_known_input_tokens, cost_micros, currency FROM request_records WHERE id = $1 AND tenant_id = $2 AND key_id = $3 AND created_at = $4"
             }
             "generation" => {
                 "SELECT CAST(0 AS BIGINT) AS input_tokens, CAST(0 AS BIGINT) AS output_tokens, CAST(NULL AS BIGINT) AS cache_known_read_tokens, CAST(NULL AS BIGINT) AS cache_known_input_tokens, cost_micros, currency FROM generation_stats_facts WHERE job_id = $1 AND tenant_id = $2 AND key_id = $3 AND created_at = $4"
@@ -1726,8 +1760,11 @@ impl HistoryRead<'_> {
         };
         let row = self.row(sql, identity).await?;
         if let Some(row) = row {
+            if identity.source == "native" {
+                return Database::native_request_statistics(&row, payload).map(Some);
+            }
             Ok(Some(HistoryStatistics {
-                status: status.into(),
+                status: source_statistics_status(payload).into(),
                 input_tokens: row.try_get("input_tokens")?,
                 output_tokens: row.try_get("output_tokens")?,
                 cache_known_read_tokens: row.try_get("cache_known_read_tokens")?,
