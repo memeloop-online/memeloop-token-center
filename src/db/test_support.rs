@@ -3,6 +3,8 @@ pub(crate) use super::requests::pending_settlement::tests::Fixture as DispatchFi
 
 tokio::task_local! {
     pub(crate) static DISPATCH_COMMITTED: std::sync::Arc<tokio::sync::Notify>;
+    // None = periodic cursor; Some(n) = recheck of n exact requests.
+    pub(crate) static SETTLEMENT_READ: std::sync::Arc<dyn Fn(Option<usize>) -> Result<(), super::AppError> + Send + Sync>;
 }
 
 /// A second runtime over an already migrated fixture must verify its own track.

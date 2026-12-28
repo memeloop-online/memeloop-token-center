@@ -4,6 +4,26 @@ use rust_decimal::Decimal;
 const OLD_NAMESPACE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const CURRENT_NAMESPACE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
+impl Journal {
+    async fn recover_pending_proxy_settlements_page(
+        &self,
+        database: &Database,
+        limit: i64,
+        scan: &mut crate::db::PendingProxySettlementRecoveryScan,
+    ) -> Result<PendingProxySettlementRecoveryReport, crate::error::AppError> {
+        let mut report = PendingProxySettlementRecoveryReport::default();
+        self.recover_periodic_page(
+            database,
+            limit,
+            scan,
+            &mut RecoveryWaiters::new(),
+            &mut report,
+        )
+        .await?;
+        Ok(report)
+    }
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     database: Database,
@@ -751,7 +771,106 @@ async fn legacy_v1_empty_dispatch_preserves_both_digests_and_unknown_usage() {
 }
 
 #[tokio::test]
-async fn worker_observes_staggered_v1_handoffs_before_the_next_discovery() {
+async fn discovery_waiters_exclude_io_errors_and_leave_overflow_to_periodic_recovery() {
+    let (fixture, _) = legacy_undelivered_fixture().await;
+    let mut candidate = fixture
+        .database
+        .pending_proxy_settlement_operational_recovery_page(1, &mut Default::default())
+        .await
+        .unwrap()
+        .candidates
+        .pop()
+        .unwrap();
+    let mut waiting = RecoveryWaiters::new();
+    let mut report = PendingProxySettlementRecoveryReport::default();
+    let pending = crate::error::AppError::storage("terminal_receipt_discovery_pending");
+    let io = crate::error::AppError::storage("terminal_receipt_read_failed");
+    report.defer_source::<1>(&mut waiting, candidate.clone(), &io);
+    assert!(waiting.is_empty());
+    let key = (candidate.receipt_id, candidate.claim.request_id);
+    candidate.unknown_reason = Some("not authority".into());
+    report.defer_source::<1>(&mut waiting, candidate.clone(), &pending);
+    candidate.claim.request_id = Uuid::now_v7();
+    report.defer_source::<1>(&mut waiting, candidate, &pending);
+    assert_eq!(
+        (waiting.len(), report.deferred, report.discovery_overflow),
+        (1, 3, 1)
+    );
+    assert!(waiting[&key].unknown_reason.is_none());
+}
+
+#[tokio::test]
+async fn exact_rechecks_retain_failed_batches_and_reject_replaced_authority() {
+    let (fixture, _) = legacy_undelivered_fixture().await;
+    let original = fixture
+        .database
+        .pending_proxy_settlement_operational_recovery_page(1, &mut Default::default())
+        .await
+        .unwrap()
+        .candidates
+        .pop()
+        .unwrap();
+    let mut queue = RecoveryQueue::default();
+    // Two batches with one live request at the tail. A failed first query
+    // must neither pop the tail nor block it behind a retry.
+    for n in 1..2 * RECOVERY_BATCH_SIZE {
+        let mut expired = original.clone();
+        expired.receipt_id = Uuid::from_u128(n as u128);
+        expired.claim.request_id = Uuid::from_u128(n as u128);
+        queue
+            .waiting
+            .insert((expired.receipt_id, expired.claim.request_id), expired);
+    }
+    let key = (original.receipt_id, original.claim.request_id);
+    queue.waiting.insert(key, original.clone());
+    queue.schedule_inventory();
+    let mut report = PendingProxySettlementRecoveryReport::default();
+    let fail = Arc::new(|size: Option<usize>| {
+        assert_eq!(size, Some(RECOVERY_BATCH_SIZE));
+        Err(crate::error::AppError::internal("test_exact_read_failed"))
+    });
+    assert!(
+        crate::db::test_support::SETTLEMENT_READ
+            .scope(fail, queue.recheck_batch(&fixture.database, &mut report))
+            .await
+            .is_err()
+    );
+    queue.schedule_inventory();
+    assert_eq!(queue.waiting.len(), 2 * RECOVERY_BATCH_SIZE);
+    assert_eq!(queue.ready.len(), 2 * RECOVERY_BATCH_SIZE);
+    let live = queue
+        .recheck_batch(&fixture.database, &mut report)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].claim, original.claim);
+    assert_eq!(report.scanned, RECOVERY_BATCH_SIZE as u64);
+    assert!(
+        queue
+            .recheck_batch(&fixture.database, &mut report)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(report.scanned, RECOVERY_BATCH_SIZE as u64);
+    assert!(queue.waiting.is_empty() && queue.ready.is_empty() && queue.queued.is_empty());
+
+    let mut replaced = [original.clone(), original.clone(), original];
+    replaced[0].claim.fence = Uuid::now_v7();
+    replaced[1].receipt_id = Uuid::now_v7();
+    replaced[2].operational_digest.push('0');
+    assert!(
+        fixture
+            .database
+            .recheck_pending_proxy_settlements(&[&replaced[0], &replaced[1], &replaced[2]])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn worker_observes_staggered_v1_handoffs_past_a_failed_cursor_without_rescanning() {
     async fn wait(journal: &Journal, ready: impl Fn(&ReceiptDiscovery) -> bool) {
         while !ready(&journal.receipt_discovery.lock().unwrap()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -789,6 +908,33 @@ async fn worker_observes_staggered_v1_handoffs_before_the_next_discovery() {
         snapshot.receipt_id
     };
     let ids = [store(&fixture).await, store(&second).await];
+    // Both requests precede more than two pages of unrelated pending rows
+    // without operational evidence. Fail page two with the cursor past B.
+    let mut tx = fixture.database.begin_write_transaction().await.unwrap();
+    let tail = sqlx::query(
+        "WITH RECURSIVE tail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM tail WHERE n<205)
+         INSERT INTO pending_proxy_settlements
+         (request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest,contract_json,state,created_at,updated_at)
+         SELECT 'tail-'||n,tenant_id,key_id,account_id,'tail-'||n,owner_token,fence,contract_digest,contract_json,state,created_at,
+                (SELECT MAX(updated_at) FROM pending_proxy_settlements)
+         FROM pending_proxy_settlements CROSS JOIN tail WHERE request_id=$1",
+    )
+    .bind(fixture.claim.request_id.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(tail.rows_affected(), 205);
+    tx.commit().await.unwrap();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let trace = reads.clone();
+    let on_read = Arc::new(move |batch: Option<usize>| {
+        let mut trace = trace.lock().unwrap();
+        trace.push(batch);
+        if trace.len() == 2 && batch.is_none() {
+            return Err(crate::error::AppError::internal("test_cursor_read_failed"));
+        }
+        Ok(())
+    });
     let journal = fixture.journal();
     assert!(journal.refresh_namespaces(&fixture.archive).await);
     let inventory = journal.complete_namespaces().unwrap();
@@ -810,12 +956,11 @@ async fn worker_observes_staggered_v1_handoffs_before_the_next_discovery() {
         .await;
         for (id, request) in ids.into_iter().zip([&fixture, &second]) {
             journal.defer_probe_to_database(id, inventory.generation);
-            // finish_pass clears `seen` only after the whole page. In particular,
-            // B cannot be handed off until A's rescan has already passed B.
+            // B hands off only after A's exact probe, in the same generation.
             wait(&journal, |d| {
                 d.pending
                     .get(&id)
-                    .is_some_and(|entry| entry.path == ReceiptPath::Database && !entry.seen)
+                    .is_some_and(|entry| entry.path == ReceiptPath::Database && entry.seen)
             })
             .await;
             let pending = request.financial().await;
@@ -832,10 +977,17 @@ async fn worker_observes_staggered_v1_handoffs_before_the_next_discovery() {
         stop.send(true).unwrap();
     };
     tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(recovery, discovery);
+        tokio::join!(
+            crate::db::test_support::SETTLEMENT_READ.scope(on_read, recovery),
+            discovery
+        );
     })
     .await
     .expect("a fresh discovery must wake pending DB recovery");
+    assert_eq!(
+        *reads.lock().unwrap(),
+        [None, None, Some(1), Some(1), Some(2)]
+    );
     let applied = [fixture.financial().await, second.financial().await];
     for row in &applied {
         assert_eq!(row.0, "applied");
@@ -1260,9 +1412,11 @@ async fn cold_discovery_defers_replay_but_not_new_publications_or_db_pages() {
             () = async {
                 assert!(journal.current_archive_snapshot(&fixture.archive, snapshot.receipt_id, None).await.is_err());
                 assert!(!journal.recover_local(&fixture.database).await);
-                let page = journal.recover_pending_proxy_settlements_page(&fixture.database, 100, &mut scan).await.unwrap();
+                let mut waiting = RecoveryWaiters::new();
+                let mut page = PendingProxySettlementRecoveryReport::default();
+                journal.recover_periodic_page(&fixture.database, 100, &mut scan, &mut waiting, &mut page).await.unwrap();
                 assert_eq!((page.scanned, page.deferred, page.missing_receipt), (1, 1, 0));
-                assert!(page.discovery_pending);
+                assert!(waiting.contains_key(&(snapshot.receipt_id, fixture.claim.request_id)));
                 assert!(journal.publish_receipt(&live, None).await.is_some());
             } => {},
             _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("foreground work waited for LIST"),
