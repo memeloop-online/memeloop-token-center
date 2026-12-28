@@ -28,6 +28,9 @@ jobs:
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_EVENTS_ONLY: ${{ inputs.burst && inputs.burst_size == 'events-only' }}
+      INPUT_SHA: 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
+      INPUT_RUN: '52378892981'
+      INPUT_ID: '18085482462'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -35,15 +38,34 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 24.18.0
-      - name: Download the fixed PR 1812 merge binary
+      - name: Verify the combined producer and immutable artifact identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1
+              and .path == ".github/workflows/image-e2e-contract.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY
+              and .status == "completed" and .conclusion == "success"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
+            jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("combined-test-input-" + env.INPUT_SHA)
+              and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
+              and .digest == "sha256:1da0d0133e633c0ead20f978676f09d573bed71b30c903d5ea339fe0af0876b4"'
+      - name: Download the fixed combined test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: memory-binary-089e32a4c9c9c3aa69a8abddd81e3fd42920fbf4
-          run-id: 52374673681
+          artifact-ids: ${{ env.INPUT_ID }}
+          merge-multiple: true
+          digest-mismatch: error
+          run-id: ${{ env.INPUT_RUN }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/release-service-input
-      - name: Verify service input against the exact CI merge commit
-        run: node scripts/ci/verify-release-service-input.ts "$RUNNER_TEMP/release-service-input" 089e32a4c9c9c3aa69a8abddd81e3fd42920fbf4
+      - name: Verify both sealed manifests against the combined revision
+        run: |
+          dir="$RUNNER_TEMP/release-service-input"
+          node scripts/ci/verify-release-service-input.ts "$dir" "$INPUT_SHA"
+          jq -e --slurpfile release "$dir/release-service-input.json" '
+            .schema_version == 1 and .name == "memeloop-token-center" and .revision == env.INPUT_SHA
+            and .sha256 == $release[0].files["memeloop-token-center"]' "$dir/memory-binary.json"
       - uses: ./.github/actions/setup-hosted-buildx
       - name: Assemble a local test image without publishing
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
