@@ -1010,7 +1010,16 @@ impl Database {
         let window = limit.saturating_mul(2).max(32);
         // Always probe the newest first attempts. The retry and FIFO passes
         // can continue through a blocked page, independently of each other.
-        let first_attempt = " AND attempts = 0 AND statistics_outcome IS NULL";
+        // A successful facts claim already incremented attempts. Its first
+        // ordered publication can become ready *behind* the retry cursor.
+        // Include it in the existing head probe, not a new poll. Claiming
+        // increments attempts again, so a released write rejoins the sweep.
+        let first_attempt = if require_events && previous.live_before.is_some() {
+            " AND ((attempts = 0 AND statistics_outcome IS NULL)
+                 OR (attempts = 1 AND statistics_outcome = 'applied' AND account_projected_at IS NOT NULL))"
+        } else {
+            " AND attempts = 0 AND statistics_outcome IS NULL"
+        };
         for (live, first, filter, wrap) in [
             (true, true, first_attempt, false),
             (true, false, live_retry, false),
