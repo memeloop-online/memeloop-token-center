@@ -1,5 +1,5 @@
 /** Loopback-only S3 fault transport. Signed path, query and end-to-end headers stay intact. */
-import { createServer, request, type IncomingMessage } from 'node:http';
+import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http';
 import { pipeline } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
@@ -8,6 +8,38 @@ import { fileURLToPath } from 'node:url';
 type Mode = 'normal' | 'slow' | 'fail';
 const methods = new Set(['POST', 'PUT', 'GET', 'HEAD', 'DELETE']);
 const hopHeaders = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
+
+// Passive transport evidence, armed only for the isolated reader handoff. A
+// successful GET does not prove that a specific recovery lane accepted it.
+function receiptTraffic(receipt: string) {
+  const start = Date.now();
+  const stats = { directory_ok: 0, listing_ok: 0, get_ok: 0, denied: 0, not_found: 0, other_failure: 0,
+    first_directory_done_ms: -1, first_get_ms: -1, last_directory_start_ms: -1, directory_after_get: 0 };
+  function observe(path: string, outgoing: ServerResponse) {
+    const [key, query] = path.split('?', 2);
+    const params = new URLSearchParams(query);
+    const prefix = params.get('prefix');
+    const list = prefix === 'terminal-receipts/v1' || prefix?.startsWith('terminal-receipts/v1/');
+    const directory = list && params.get('delimiter') === '/';
+    if (!list && !(key?.includes('/terminal-receipts/v1/') && key.endsWith(`/${receipt}.json`))) return;
+    const began = Date.now() - start;
+    outgoing.once('close', () => {
+      const code = outgoing.statusCode;
+      if (!outgoing.writableFinished) stats.other_failure++;
+      else if (code === 401 || code === 403) stats.denied++;
+      else if (code === 404) stats.not_found++;
+      else if (code < 200 || code >= 300) stats.other_failure++;
+      else if (directory) {
+        stats.directory_ok++;
+        if (stats.first_directory_done_ms < 0) stats.first_directory_done_ms = Date.now() - start;
+        stats.last_directory_start_ms = began;
+        if (stats.first_get_ms >= 0 && began > stats.first_get_ms) stats.directory_after_get++;
+      } else if (list) stats.listing_ok++;
+      else if (++stats.get_ok === 1) stats.first_get_ms = Date.now() - start;
+    });
+  }
+  return { start, stats, observe };
+}
 
 /** Preserve original header values, duplicate fields and signed Host; only remove hop-by-hop fields. */
 function forwardedHeaders(message: IncomingMessage, response = false): string[] {
@@ -29,6 +61,7 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
   const slowMillis = options.slowMillis ?? 3000;
   let mode: Mode = 'normal';
   let faults = 0;
+  let traffic: ReturnType<typeof receiptTraffic> | undefined;
   const server = createServer((incoming, outgoing) => {
     const controller = new AbortController();
     let upstream: ReturnType<typeof request> | undefined;
@@ -50,11 +83,22 @@ export function createObjectProxy(options: { upstreamPort?: number; slowMillis?:
       if (path.startsWith('/__test__/')) {
         const selected = path.slice(path.lastIndexOf('/') + 1);
         incoming.resume();
+        if (process.env.READER === 'true' && path === '/__test__/receipt-traffic') {
+          const target = incoming.headers['x-fixture-receipt'];
+          if (method === 'POST' && !traffic && typeof target === 'string' && /^[a-f0-9-]{36}$/.test(target)) {
+            traffic = receiptTraffic(target);
+            outgoing.writeHead(204, { 'x-fixture-start-ms': String(traffic.start) }); outgoing.end();
+          } else if (method === 'GET' && traffic) {
+            outgoing.writeHead(200); outgoing.end(JSON.stringify(traffic.stats));
+          } else { outgoing.writeHead(400); outgoing.end(); }
+          return;
+        }
         if (selected === 'normal' || selected === 'slow' || selected === 'fail') {
           mode = selected; faults = 0; outgoing.writeHead(204); outgoing.end();
         } else { outgoing.writeHead(200); outgoing.end(String(faults)); }
         return;
       }
+      if (method === 'GET') traffic?.observe(path, outgoing);
       const selected = mode;
       if (method === 'PUT' && selected !== 'normal') {
         faults += 1;

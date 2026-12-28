@@ -91,6 +91,49 @@ const publicCodes = new Set(['service_initializing', 'database_initialization_fa
   'database_storage_full', 'database_unavailable', 'database_schema_outdated']);
 const checkValue = (value: unknown) => typeof value === 'string' && ['initializing', 'failed', 'ok', 'outdated'].includes(value) ? value : 'unknown';
 const boundedNumber = (value: unknown) => typeof value === 'number' && Number.isInteger(value) && value >= 0 && value < 10000 ? value : null;
+const recoveryMessages = new Map([
+  ['worker inspected pending proxy settlements from durable operational terminals', 'scan'],
+  ['worker failed to recover pending proxy settlements from durable operational terminals', 'scan_error'],
+  ['pending terminal recovery page retained incompatible evidence', 'incompatible'],
+  ['pending terminal receipt is unavailable or conflicts; unknown annotation deferred', 'annotation_deferred'],
+  ['recovered terminal observation remains pending', 'observation_pending'],
+  ['pending terminal authority conflict; receipt retained without acknowledgement', 'authority_conflict'],
+  ['terminal awaits authoritative provider usage; receipt retained without zero-usage settlement', 'awaiting_usage'],
+  ['terminal settlement requires retry', 'settlement_retry'],
+  ['terminal settlement acknowledged independently of receipt publication', 'acknowledged'],
+]);
+const mismatchReasons = ['Decode', 'LegacyDispatchWithoutModel', 'Identity', 'Claim', 'OperationalFields',
+  'InvalidTerminal', 'OperationalDigest', 'ConflictingCopies'];
+const errorCategories = new Set(['unauthorized', 'forbidden', 'not_found', 'conflict', 'invalid_request',
+  'database_storage_full', 'database_unavailable', 'service_overloaded', 'terminal_receipt_read_failed',
+  'terminal_receipt_discovery_pending', 'terminal_receipt_source_changed']);
+
+// Only fixed event labels, counts and offsets leave memory. A zero-row pass has
+// no summary in the pinned Worker; absence is not evidence of a successful scan.
+function recoveryEvents(started: number) {
+  if (!running.has('worker') || !state('worker').image_match) return { status: 'unverified_worker' };
+  const log = spawnSync('docker', ['logs', '--tail', '1000', name('worker')],
+    { encoding: 'utf8', timeout: 3000, maxBuffer: 2_097_152, env: { PATH: process.env.PATH } });
+  if (log.status !== 0) return { status: 'log_unavailable' };
+  const events = [];
+  for (const line of `${log.stdout}\n${log.stderr}`.split('\n')) {
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const fields = row?.fields;
+    const kind = recoveryMessages.get(fields?.message);
+    if (!kind) continue;
+    const offset = typeof row.timestamp === 'string' ? Date.parse(row.timestamp) - started : NaN;
+    events.push({ kind, ms: Number.isFinite(offset) ? offset : null,
+      ...(kind === 'scan' ? Object.fromEntries(['scanned', 'settled', 'awaiting_evidence', 'missing_receipt',
+        'incompatible_receipt', 'deferred'].map(key => [key, boundedNumber(fields[key])])) : {}),
+      ...(kind === 'incompatible' ? { reasons: mismatchReasons.filter(reason =>
+        typeof fields.reasons === 'string' && fields.reasons.includes(`${reason}:`)) } : {}),
+      ...(fields.error_category ? { category: errorCategories.has(fields.error_category) ? fields.error_category : 'other' } : {}),
+    });
+  }
+  return { status: events.some(event => event.kind === 'scan') ? 'scan_reported' : 'no_scan_report', events: events.slice(-12) };
+}
+
 async function probe(role: Role) {
   try {
     const response = await fetch(`http://127.0.0.1:${ports[role]}/readyz`, { redirect: 'error', signal: AbortSignal.timeout(2000) });
@@ -127,6 +170,7 @@ function launch(id: string, bridge: boolean, role: Role | 'migrate' | 'history')
       [`${prefix}_ACCESS_KEY`]: 'rustfs-test-fixture', [`${prefix}_SECRET_KEY`]: s3 });
   }
   if (role !== 'migrate' && role !== 'history') env.MTC_LISTEN = `127.0.0.1:${ports[role]}`;
+  if (phase === 'worker-only-recovery' && role === 'worker') env.RUST_LOG = 'info';
   if (role === 'conversation-projector') Object.assign(env, {
     MTC_DATABASE_MAX_CONNECTIONS: '4', MTC_DATABASE_AUX_POOL_MAX_CONNECTIONS: '2',
     MTC_CONVERSATION_PROJECTION_CONCURRENCY: '1', MTC_PROJECTION_BATCH_LIMIT: '4',
@@ -294,6 +338,47 @@ function settled(id: string, key: string) {
   return text ? JSON.parse(text) : null;
 }
 
+// Eligibility at observation time, not a substitute for the Worker's own
+// digest/claim validation. The recovery scan does not filter on owner expiry.
+function recoveryState(id: string, key: string) {
+  assert(uuid.test(id) && uuid.test(key));
+  const before = Date.now();
+  const text = sql(`WITH tick AS (SELECT (extract(epoch FROM clock_timestamp())*1000)::bigint AS ms)
+    SELECT json_build_object('db_after_probe_start_ms',ms-${before},
+      'pending',p.state='pending','unknown',p.unknown_reason IS NOT NULL,
+      'scan_due',p.state='pending' AND p.updated_at<=ms,'updated_age_ms',ms-p.updated_at,
+      'recorded_age_ms',ms-o.recorded_at,'operational_identity',o.receipt_id IS NOT NULL,
+      'request_owner',CASE WHEN r.id IS NULL THEN 'absent' WHEN r.proxy_owner_token IS NULL THEN 'cleared'
+        WHEN r.proxy_owner_token=p.owner_token THEN 'same' ELSE 'different' END,
+      'lease_remaining_ms',r.proxy_owner_expires_at-ms,
+      'scan_select',has_table_privilege('mtc_fixture','pending_proxy_settlements','SELECT')
+        AND has_table_privilege('mtc_fixture','proxy_operational_terminals','SELECT'),
+      'settlement_acl',has_table_privilege('mtc_fixture','pending_proxy_settlements','UPDATE')
+        AND has_table_privilege('mtc_fixture','usage_reservations','UPDATE')
+        AND has_table_privilege('mtc_fixture','ledger_entries','INSERT'),
+      'lock_waiters',(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+        AND usename='mtc_fixture' AND wait_event_type='Lock'))
+    FROM pending_proxy_settlements p CROSS JOIN tick LEFT JOIN proxy_operational_terminals o
+      USING(request_id,tenant_id,key_id,account_id,reservation_id,owner_token,fence,contract_digest)
+    LEFT JOIN request_records r ON r.id=p.request_id AND r.created_at=o.request_created_at
+      AND r.tenant_id=p.tenant_id AND r.key_id=p.key_id AND r.reservation_id=p.reservation_id
+    WHERE p.request_id='${id}' AND p.key_id='${key}'`);
+  return text ? { ...JSON.parse(text), probe_ms: Date.now() - before } : { missing: true };
+}
+
+const trafficUrl = 'http://127.0.0.1:19001/__test__/receipt-traffic';
+async function recoveryProbe(id: string, key: string, started: number, stage: string) {
+  const db = recoveryState(id, key);
+  const worker = recoveryEvents(started);
+  const response = await fetch(trafficUrl, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+  assert.equal(response.status, 200);
+  const stats = await response.json() as Record<string, number>;
+  const traffic = Object.fromEntries(['directory_ok', 'listing_ok', 'get_ok', 'denied', 'not_found',
+    'other_failure', 'first_directory_done_ms', 'first_get_ms', 'last_directory_start_ms', 'directory_after_get'].map(field =>
+    [field, Number.isSafeInteger(stats[field]) && stats[field]! >= 0 ? stats[field] : null]));
+  evidence({ phase, stage, elapsed_ms: Date.now() - started, db, worker, traffic });
+}
+
 async function published(id: string, key: string) {
   assert(uuid.test(id) && uuid.test(key));
   const read = sql(`WITH verified AS (
@@ -411,16 +496,34 @@ async function upgrade(candidate: string, base: ReturnType<typeof schema>) {
       await drained();
       assert.deepEqual(durable(id, key), proof);
       phase = 'worker-only-recovery';
+      evidence({ phase, stage: 'before_launch', db: recoveryState(id, key) });
+      const armed = await fetch(trafficUrl, { method: 'POST', headers: { 'x-fixture-receipt': proof.receipt },
+        redirect: 'error', signal: AbortSignal.timeout(1500) });
+      assert.equal(armed.status, 204);
+      const started = Number(armed.headers.get('x-fixture-start-ms'));
+      assert(Number.isSafeInteger(started) && started > 0);
       await start(candidate, true, 'worker');
+      // Sample the startup scan, subsequent namespace discovery and owner
+      // expiry within the unchanged settlement deadline. Do not wake a lane.
+      const milestones = [5000, 65000, 95000];
       try {
-        await until(120, () => Boolean(settled(id, key)));
+        await until(120, async () => {
+          if (settled(id, key)) return true;
+          if (milestones.length && Date.now() - started >= milestones[0]!) {
+            milestones.shift();
+            await recoveryProbe(id, key, started, 'pending');
+          }
+          return false;
+        });
       } catch {
         evidence({ phase, still_pending: Boolean(pending(id, key)),
           unknown: sql(`SELECT EXISTS(SELECT FROM pending_proxy_settlements
             WHERE request_id='${id}' AND unknown_reason IS NOT NULL)`) === 't',
           remote_still_present: Boolean(durable(id, key)) });
+        await recoveryProbe(id, key, started, 'failed');
         throw new Error('settlement not proved');
       }
+      await recoveryProbe(id, key, started, 'settled');
       const recovered = settled(id, key);
       assert(recovered.claim === proof.claim && recovered.receipt === proof.receipt);
       evidence({ phase, recovered: 1, original_receipt: true, usage_entries: 1, cost_micros: 4 });
