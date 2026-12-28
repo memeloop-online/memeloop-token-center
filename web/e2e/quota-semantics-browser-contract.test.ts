@@ -4,18 +4,18 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { hasDefaultChromium } from './support/browser-executable.js';
-import { createIsolatedFixtureServer } from './support/isolated-vite-server.js';
+import { setFixtureTimeouts } from './support/fixture-navigation.js';
+import { fixtureOrigin } from './support/fixture-origin.js';
+
+const getOrigin = fixtureOrigin(['quota-semantics']);
 
 test('failed quota refresh labels retained zeroes as historical and hides unobserved zeroes', { timeout: 30_000 }, async context => {
   if (!hasDefaultChromium(context)) return;
-  const server = await createIsolatedFixtureServer({ root: fileURLToPath(new URL('..', import.meta.url)), configFile: false, logLevel: 'silent', server: { host: '127.0.0.1', port: 0 } });
-  await server.listen();
-  const address = server.httpServer?.address(); assert.ok(address && typeof address !== 'string');
-  const origin = `http://127.0.0.1:${address.port}`;
+  const origin = await getOrigin();
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage();
-    page.setDefaultTimeout(5_000);
+    setFixtureTimeouts(page, 5_000);
     await page.clock.install({ time: new Date('2026-09-14T12:30:00Z') });
     const forbiddenRequests: string[] = [];
     const pageErrors: string[] = [];
@@ -153,5 +153,5 @@ test('failed quota refresh labels retained zeroes as historical and hides unobse
       assert.equal(await summary.locator('meter').count(), 0, 'themed Fluent component, not a browser-colored native meter');
       await page.keyboard.press('Escape');
     }
-  } finally { await browser.close(); await server.close(); }
+  } finally { await browser.close(); }
 });
