@@ -47,6 +47,9 @@ async fn run_postgres<F: Future<Output = ()>>(
 #[path = "retention_tests.rs"]
 mod retention_tests;
 
+#[path = "qualified_source_tests.rs"]
+mod qualified_source_tests;
+
 async fn postgres_claim_revisits_under_continuous_arrivals(fixture: &Fixture) {
     let db = &fixture.state.db;
     let prefix = 2 * CLAIM_PAGE_MIN;
@@ -1840,6 +1843,50 @@ async fn transient_archive_read_contract(url: String) {
 }
 
 #[tokio::test]
+async fn late_preparation_transport_failure_does_not_inherit_five_minute_backoff() {
+    run_sqlite(|url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url,
+            false,
+            None,
+            None,
+            ArchiveBeforeTerminal::Bound,
+            true,
+        )
+        .await;
+        let owner = fixture.claim_ready().await;
+        let id = fixture.request_id;
+        let db = &fixture.state.db;
+        sqlx::query("UPDATE conversation_projection_outbox SET attempts=7 WHERE request_id=$1")
+            .bind(id.to_string())
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let start = unix_millis();
+        let error = Database::with_semantic_coverage_fault(
+            "source_prepare_transport",
+            crate::worker::archive_session_body(&fixture.state, owner, id),
+        )
+        .await
+        .unwrap_err();
+        assert!(db.is_transient_archive_failure(&error));
+        let until: i64 = sqlx::query_scalar(
+            "SELECT terminal_lease_expires_at FROM conversation_projection_outbox
+             WHERE request_id=$1 AND projected_at IS NULL AND attempts=7
+               AND lease_owner='terminal-v118' AND terminal_lease_owner IS NULL",
+        )
+        .bind(id.to_string())
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!((start + 1000..=unix_millis() + 2000).contains(&until));
+        let replacement = fixture.claim().await;
+        fixture.assert_completed_by(replacement, true).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sqlite_transient_object_read_yields_unfinished_archive() {
     run_sqlite(transient_archive_read_contract).await;
 }
@@ -1947,6 +1994,48 @@ async fn postgres_archive_pool_timeout_hands_back_claim_outside_worker_pool() {
 }
 
 #[tokio::test]
+async fn cold_archive_handoff_can_connect_past_one_worker_tick() {
+    run_sqlite(|url| async move {
+        let fixture = Fixture::new_with_source_order(
+            url,
+            false,
+            None,
+            None,
+            ArchiveBeforeTerminal::Bound,
+            true,
+        )
+        .await;
+        let owner = fixture.claim_ready().await;
+        let db = &fixture.state.db;
+        let mut auxiliary = fixture.state.persistence_db.clone();
+        auxiliary.pool = db
+            .pool
+            .options()
+            .clone()
+            .min_connections(0)
+            .after_connect(|_, _| {
+                Box::pin(async {
+                    tokio::time::sleep(
+                        crate::worker::WRITE_INTERVAL + std::time::Duration::from_millis(100),
+                    )
+                    .await;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(db.pool.connect_options().as_ref().clone())
+            .into();
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        let start = unix_millis();
+        auxiliary
+            .defer_transient_archive_failure(db, owner, fixture.request_id, &error)
+            .await
+            .unwrap();
+        assert_short_archive_retry(&fixture, owner, &error, start).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn postgres_retry_handoff_survives_one_slow_write_tick() {
     run_postgres(None, |url| async move {
         let fixture = Fixture::new_with_source_order(
@@ -2029,6 +2118,59 @@ async fn sqlite_missing_capture_never_becomes_final_from_elapsed_time() {
         .await
         .unwrap();
     fixture.assert_deferred().await;
+}
+
+#[tokio::test]
+async fn postgres_response_binding_yields_to_settlement_and_rechecks_without_rewriting() {
+    run_postgres(None, |url| async move {
+        let fixture = Fixture::new(url, true).await;
+        let owner = fixture.claim().await;
+        let db = &fixture.state.db;
+        let request = fixture.request_id;
+        let tenant = fixture.key.tenant_id;
+        let object = fixture
+            .state
+            .archive
+            .put_tenant_content(tenant, Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        fixture
+            .state
+            .archive
+            .publish_raw_capture(tenant, request, "response", &object)
+            .await
+            .unwrap();
+        let bind =
+            |lease| db.bind_raw_capture_for_archive(tenant, request, "response", &object, lease);
+        let mut writer = db.pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM request_records WHERE id=$1 FOR UPDATE")
+            .bind(request.to_string())
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
+        let busy = tokio::time::timeout(std::time::Duration::from_secs(5), bind(owner))
+            .await
+            .expect("binding must yield before the settlement transaction ends")
+            .unwrap();
+        assert!(!busy);
+        writer.rollback().await.unwrap();
+        assert!(bind(owner).await.unwrap());
+        let versions = || {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT r.xmin::text, o.xmin::text FROM request_records r
+                 JOIN conversation_projection_outbox o ON o.request_id=r.id
+                 WHERE r.id=$1 AND r.response_object=$2",
+            )
+            .bind(request.to_string())
+            .bind(&object.object_locator)
+            .fetch_one(&db.pool)
+        };
+        let before = versions().await.unwrap();
+        assert!(!bind(Uuid::now_v7()).await.unwrap());
+        assert!(bind(owner).await.unwrap());
+        assert_eq!(versions().await.unwrap(), before);
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -283,21 +283,16 @@ async fn contract(url: &str) {
             .await
             .unwrap();
     assert_eq!(nodes_before, PREFIX as i64);
-    let mut expected_nodes = PREFIX;
-    let mut requests = Vec::new();
+    let expected_nodes = PREFIX + OBSERVATIONS;
+    let mut body = base_body.clone();
     for index in 0..OBSERVATIONS {
-        let mut messages = base.clone();
         // Half are growing continuations, half are siblings with the same long prefix.
-        for tail in 0..=index / 2 {
-            messages.push(json!({"role":"assistant", "content":format!("tail {tail}")}));
-        }
-        if index % 2 == 1 {
-            messages.push(json!({"role":"user", "content":format!("branch {index}")}));
-            expected_nodes += 1;
+        let entry = if index % 2 == 0 {
+            json!({"role":"assistant", "content":format!("tail {}", index / 2)})
         } else {
-            expected_nodes += 1;
-        }
-        let body = json!({"input": messages});
+            json!({"role":"user", "content":format!("branch {index}")})
+        };
+        body["input"].as_array_mut().unwrap().push(entry);
         let request = Uuid::now_v7();
         assert_eq!(
             observe(
@@ -331,7 +326,9 @@ async fn contract(url: &str) {
             encoded.len() < 128,
             "reference storage must stay independent of prefix length"
         );
-        requests.push(request);
+        if index % 2 == 1 {
+            body["input"].as_array_mut().unwrap().pop().unwrap();
+        }
     }
     let nodes_after: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM context_nodes WHERE tenant_id = $1")
@@ -637,7 +634,26 @@ async fn contract(url: &str) {
             .unwrap();
         assert_eq!(prefix.paths.node_count(), PREFIX);
         assert!(prefix.paths.deferred_keys.as_ref().unwrap().is_empty());
+        let expected: Vec<_> = nodes
+            .chunks(CONVERSATION_INSERT_BATCH_BIND_LIMIT - 1)
+            .map(|batch| batch.len())
+            .collect();
+        assert_eq!(prefix.paths.atom_probe_sizes, expected);
+        assert_eq!(prefix.paths.node_probe_sizes, expected);
         let mut read = database.pool.begin().await.unwrap();
+        // Existing hashes in another tenant must not satisfy a conflict read.
+        let mut foreign = PrefixPaths::for_worker();
+        let keys: Vec<_> = nodes
+            .iter()
+            .take(PREFIX_READ_KEYS)
+            .map(|node| node.node_hash.as_str())
+            .collect();
+        let other_tenant = Uuid::now_v7().to_string();
+        assert!(matches!(
+            foreign.read_keys(&mut read, &other_tenant, &keys).await,
+            Err(ConversationContentError::Application(error)) if matches!(*error, AppError::Conflict(_))
+        ));
+        assert_eq!(foreign.node_count(), 0);
         let prepared = PreparedCandidatePaths::load(
             &mut read,
             prefix.tenant_id.clone(),
@@ -649,6 +665,7 @@ async fn contract(url: &str) {
         .unwrap();
         read.commit().await.unwrap();
         assert!(prepared.paths.page_sizes.is_empty());
+        assert_eq!(prepared.paths.node_probe_sizes, expected);
         assert_eq!(
             prepared
                 .paths

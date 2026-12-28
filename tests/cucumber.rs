@@ -472,11 +472,18 @@ async fn assert_lifecycle_contract() {
 
 #[given("a token center backed by SQLite and memory object storage")]
 async fn start_test_service(world: &mut TokenCenterWorld) {
-    let temp_dir = tempfile::tempdir().expect("temporary directory");
+    // Keep SQLite, its WAL and the terminal journals on the same scenario-local
+    // filesystem. Only the ephemeral SQLite fixture uses the runner's tmpfs.
+    let temp_dir = match std::env::var_os("MTC_CUCUMBER_SQLITE_DIR") {
+        Some(root) => tempfile::tempdir_in(root),
+        None => tempfile::tempdir(),
+    }
+    .expect("temporary SQLite scenario directory");
     let database_path = temp_dir.path().join("token-center.db");
     let database_url = format!("sqlite://{}?mode=rwc", database_path.display());
     let mock = MockServer::start().await;
     let mut config = Config::for_test(database_url);
+    config.responses_request_spool_path = temp_dir.path().join("spool").display().to_string();
     config.upstream_openai_url = Some(mock.uri());
     config.upstream_anthropic_url = Some(mock.uri());
     let state = AppState::initialize(config)
@@ -8276,13 +8283,15 @@ async fn wait_for_key_conversation_archive(
         .expect("connect conversation archive inspection pool");
     let expected_rows = i64::try_from(expected).expect("bounded conversation fixture size");
     let mut last_counts = None;
-    // The first session-body retry alone can take five seconds. Allow a
-    // worker pass after that retry while still bounding a stalled projection.
-    let result = tokio::time::timeout(Duration::from_secs(10), async {
-        let mut delay = Duration::from_millis(10);
-        loop {
-            let counts = sqlx::query_as::<_, (i64, i64)>(
-                "SELECT COUNT(*), COUNT(CASE WHEN o.projected_at IS NOT NULL
+    // The worker cannot claim a body while its terminal outbox is pending.
+    // Bound that prerequisite separately so it cannot consume the archive
+    // observation window (the first body retry alone can take five seconds).
+    let terminal = "SELECT COUNT(*), COUNT(CASE WHEN NOT EXISTS (
+                    SELECT 1 FROM terminal_projection_outbox t
+                    WHERE t.request_id = o.request_id AND t.projected_at IS NULL
+                 ) THEN 1 END)
+                 FROM conversation_projection_outbox o WHERE o.key_id = $1";
+    let archive = "SELECT COUNT(*), COUNT(CASE WHEN o.projected_at IS NOT NULL
                     AND o.statistics_outcome = 'session_body'
                     AND EXISTS (
                         SELECT 1 FROM conversation_observations observation
@@ -8293,21 +8302,32 @@ async fn wait_for_key_conversation_archive(
                             AND event.event_kind = 'projected'
                     ) THEN 1 END)
                  FROM conversation_projection_outbox o
-                 WHERE o.key_id = $1",
-            )
-            .bind(key_id)
-            .fetch_one(&inspection)
-            .await
-            .expect("conversation archive readiness");
-            last_counts = Some(counts);
-            if counts == (expected_rows, expected_rows) {
-                return;
+                 WHERE o.key_id = $1";
+    let mut timed_out = None;
+    for (phase, sql) in [("terminal", terminal), ("session_body", archive)] {
+        last_counts = None;
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut delay = Duration::from_millis(10);
+            loop {
+                let counts = sqlx::query_as::<_, (i64, i64)>(sql)
+                    .bind(key_id)
+                    .fetch_one(&inspection)
+                    .await
+                    .expect("conversation archive readiness");
+                last_counts = Some(counts);
+                if counts == (expected_rows, expected_rows) {
+                    return;
+                }
+                pause_archive_poll(&mut delay).await;
             }
-            pause_archive_poll(&mut delay).await;
+        })
+        .await;
+        if result.is_err() {
+            timed_out = Some(phase);
+            break;
         }
-    })
-    .await;
-    if result.is_err() {
+    }
+    if timed_out.is_some() {
         let sampled_at = memeloop_token_center::db::unix_millis();
         // One post-timeout statement/snapshot; no locks, body or locator values.
         // This sample may be later than the final readiness poll above.
@@ -8365,7 +8385,7 @@ async fn wait_for_key_conversation_archive(
                     "archive_timeout_diagnostics {}",
                     json!({
                         "sampled_at": sampled_at, "sample_after_timeout": true,
-                        "last_counts": last_counts, "rows": rows
+                        "phase": timed_out, "last_counts": last_counts, "rows": rows
                     })
                 );
             }
@@ -8376,8 +8396,8 @@ async fn wait_for_key_conversation_archive(
     }
     inspection.close().await;
     assert!(
-        result.is_ok(),
-        "expected {expected} committed conversation archives for key {key_id}, last (total, ready): {last_counts:?}"
+        timed_out.is_none(),
+        "expected {expected} committed conversation archives for key {key_id}, timeout={timed_out:?}, last (total, ready): {last_counts:?}"
     );
 }
 

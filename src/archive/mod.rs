@@ -78,6 +78,7 @@ pub(crate) use session_body_archive::same_raw_bytes;
 mod staging;
 mod supplier_summary;
 mod terminal_receipts;
+pub(crate) use terminal_receipts::{TERMINAL_RECEIPT_READ_LIMIT, valid_receipt_namespace};
 mod text;
 
 pub(crate) use carrier_ownership::CarrierObjectOwner;
@@ -106,6 +107,7 @@ pub use staging::ArchiveStagingObjectStore;
 
 #[derive(Clone)]
 pub struct ArchiveStore {
+    terminal_scope: Option<Arc<[String]>>,
     inner: Arc<dyn ObjectStore>,
     bound_objects: Option<routing::BoundObjectBackend>,
     staging_objects: Option<routing::BoundObjectBackend>,

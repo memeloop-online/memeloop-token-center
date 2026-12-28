@@ -27,15 +27,15 @@ impl ArchiveStore {
         }
         let (store, path) = self.resolve_read(location)?;
         let requested_range = range.clone();
-        let result = store
-            .get_opts(
-                &path,
-                GetOptions {
-                    range: range.map(GetRange::Bounded),
-                    ..GetOptions::default()
-                },
-            )
-            .await?;
+        let options = GetOptions {
+            range: range.map(GetRange::Bounded),
+            ..GetOptions::default()
+        };
+        let result = if super::durable_roots::routed_root(location) {
+            self.find_root(&path, options).await?.1
+        } else {
+            store.get_opts(&path, options).await?
+        };
         let object_size = result.meta.size;
         let returned_range = result.range.clone();
         let expected_bytes =
@@ -88,9 +88,9 @@ pub(super) fn verified_download_stream(
                                 (source, 0, true),
                             ));
                         }
-                        Some(Err(_)) => {
+                        Some(Err(error)) => {
                             return Some((
-                                Err(std::io::Error::other("archive download stream failed")),
+                                Err(std::io::Error::other(AppError::from(error))),
                                 (source, 0, true),
                             ));
                         }
@@ -100,9 +100,9 @@ pub(super) fn verified_download_stream(
 
             loop {
                 match source.next().await {
-                    Some(Err(_)) => {
+                    Some(Err(error)) => {
                         return Some((
-                            Err(std::io::Error::other("archive download stream failed")),
+                            Err(std::io::Error::other(AppError::from(error))),
                             (source, remaining, true),
                         ));
                     }
@@ -140,11 +140,9 @@ pub(super) fn verified_download_stream(
                                             (source, 0, true),
                                         ));
                                     }
-                                    Some(Err(_)) => {
+                                    Some(Err(error)) => {
                                         return Some((
-                                            Err(std::io::Error::other(
-                                                "archive download stream failed",
-                                            )),
+                                            Err(std::io::Error::other(AppError::from(error))),
                                             (source, 0, true),
                                         ));
                                     }

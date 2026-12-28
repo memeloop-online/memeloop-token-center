@@ -189,6 +189,9 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum TerminalStatsWriteCommand {
     /// Inspect successful historical requests; apply statistics or drain their pending events.
+    ///
+    /// `next` advances past busy rows. If `busy` is nonzero, finish paging,
+    /// then rescan the affected window without either --after flag once leases clear.
     RecoverBatch {
         /// Inclusive creation timestamp in milliseconds.
         #[arg(long)]

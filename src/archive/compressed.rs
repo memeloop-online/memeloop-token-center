@@ -22,6 +22,10 @@ fn invalid() -> std::io::Error {
     std::io::Error::other("archive compressed object integrity failure")
 }
 
+fn stream_error(error: object_store::Error) -> std::io::Error {
+    std::io::Error::other(AppError::from(error))
+}
+
 fn storage(_: impl std::fmt::Debug) -> AppError {
     AppError::storage("archive_compressed_object_integrity_failure")
 }
@@ -206,7 +210,7 @@ impl ArchiveStore {
                         return Err(invalid());
                     }
                     while let Some(extra) = state.source.next().await {
-                        if !extra.map_err(|_| invalid())?.is_empty() {
+                        if !extra.map_err(stream_error)?.is_empty() {
                             return Err(invalid());
                         }
                     }
@@ -289,7 +293,7 @@ impl Decoder {
                     .next()
                     .await
                     .ok_or_else(invalid)?
-                    .map_err(|_| invalid())?;
+                    .map_err(stream_error)?;
                 continue;
             }
             let length = (size - output.len()).min(self.carry.len());
@@ -297,5 +301,51 @@ impl Decoder {
         }
         self.physical = self.physical.checked_add(size as u64).ok_or_else(invalid)?;
         Ok(output.freeze())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::{GetResultPayload, ObjectStoreExt, memory::InMemory, path::Path};
+
+    async fn assert_transport_failure(after_footer: bool) {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"x");
+        let mut wire = MAGIC.to_vec();
+        wire.extend_from_slice(&frame(b"x").unwrap());
+        wire.extend_from_slice(&footer(1, &hash));
+        let store = InMemory::new();
+        let path = Path::from("test.mtcz1");
+        store.put(&path, wire.clone().into()).await.unwrap();
+        let mut result = store.get(&path).await.unwrap();
+        if !after_footer {
+            wire.truncate(MAGIC.len() + FRAME_HEADER + 1);
+        }
+        let failure = object_store::Error::Generic {
+            store: "test",
+            source: Box::new(std::io::Error::other("SECRET")),
+        };
+        result.payload =
+            GetResultPayload::Stream(stream::iter([Ok(Bytes::from(wire)), Err(failure)]).boxed());
+        let mut download = ArchiveStore::compressed_candidate(result, 1, hash.finalize()).unwrap();
+        // Even a failure after the footer must withhold the final plaintext frame.
+        let error = download.stream.next().await.unwrap().unwrap_err();
+        assert!(!format!("{error:?}").contains("SECRET"));
+        assert!(matches!(
+            error.get_ref().and_then(|inner| inner.downcast_ref::<AppError>()),
+            Some(AppError::Storage { code: "object_storage_failed", facts })
+                if facts.kind == Some("transport_or_service")
+        ));
+    }
+
+    #[tokio::test]
+    async fn compressed_transport_failure_mid_frame_preserves_retry_facts() {
+        assert_transport_failure(false).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_transport_failure_after_footer_preserves_retry_facts() {
+        assert_transport_failure(true).await;
     }
 }

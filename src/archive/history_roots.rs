@@ -1,8 +1,7 @@
 use bytes::Bytes;
-use object_store::{PutMode, PutOptions, PutPayload};
 use uuid::Uuid;
 
-use super::{ArchiveStore, CasArchiveObject, path::archive_path};
+use super::{ArchiveStore, CasArchiveObject};
 use crate::error::AppError;
 
 /// An immutable owner of an already verified CAS object. Publishing or ACKing
@@ -56,43 +55,11 @@ impl ArchiveStore {
         root: &HistoryArchiveRoot,
     ) -> Result<String, AppError> {
         let location = root.location()?;
-        self.verify_tenant_content(root.tenant_id, &root.object)
-            .await?;
         let bytes = Bytes::from(
             serde_json::to_vec(root)
                 .map_err(|_| AppError::storage("history_archive_root_invalid"))?,
         );
-        let path = archive_path(&location)?;
-        match self
-            .inner
-            .put_opts(
-                &path,
-                PutPayload::from_bytes(bytes.clone()),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(_) => {}
-            Err(object_store::Error::AlreadyExists { .. }) => {
-                if self.get_bounded(&location, bytes.len()).await? != bytes {
-                    return Err(AppError::Conflict(
-                        "history archive root content conflict".into(),
-                    ));
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-        // A successful or ambiguous retry must prove the durable owner too.
-        if Self::read_history_root_bytes(
-            &location,
-            &self.get_bounded(&location, bytes.len()).await?,
-        )? != *root
-        {
-            return Err(AppError::storage("history_archive_root_identity_mismatch"));
-        }
+        self.restore_durable_root(&location, bytes).await?;
         Ok(location)
     }
 
@@ -108,6 +75,67 @@ impl ArchiveStore {
 mod tests {
     use super::*;
     use futures_util::TryStreamExt;
+
+    #[tokio::test]
+    async fn history_keeps_logical_keys_across_binding_cutover_and_rotation() {
+        let old = ArchiveStore::memory_for_test();
+        let tenant_id = Uuid::now_v7();
+        let mut root = HistoryArchiveRoot {
+            version: 1,
+            tenant_id,
+            key_id: Uuid::now_v7(),
+            source: "native".into(),
+            request_id: Uuid::now_v7(),
+            created_at: 1,
+            revision: 1,
+            object: old
+                .put_tenant_content(tenant_id, Bytes::from_static(b"old"))
+                .await
+                .unwrap(),
+        };
+        let first = old.publish_history_root(&root).await.unwrap();
+        let mut active = ArchiveStore::bound_object_memory_for_test();
+        active.inner = old.inner.clone();
+        let mut wrong = root.clone();
+        wrong.key_id = Uuid::now_v7();
+        assert!(active.publish_history_root(&wrong).await.is_err());
+        assert_eq!(
+            active.get(&first).await.unwrap(),
+            old.get(&first).await.unwrap()
+        );
+        root.revision += 1;
+        root.object = active
+            .put_tenant_content(tenant_id, Bytes::from_static(b"new"))
+            .await
+            .unwrap();
+        let second = active.publish_history_root(&root).await.unwrap();
+        assert!(!old.source_object_exists(&second).await.unwrap());
+        let encoded = active.get(&second).await.unwrap();
+        active
+            .restore_durable_root(&second, encoded.clone())
+            .await
+            .unwrap();
+        let keys: Vec<_> = active.durable_roots().try_collect().await.unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&first) && keys.contains(&second));
+        let split = super::super::cutover::split_for_test(&old, active.clone());
+        assert_eq!(split.get(&second).await.unwrap(), encoded);
+        assert_eq!(
+            split.get(&first).await.unwrap(),
+            old.get(&first).await.unwrap()
+        );
+        active.historical_objects = active.bound_objects.take();
+        active.set_write_defaults_for_test(Some(false), None);
+        assert_eq!(
+            active.head_size(&second).await.unwrap(),
+            encoded.len() as u64
+        );
+        assert_eq!(active.get(&second).await.unwrap(), encoded);
+        assert_eq!(
+            active.open_stream(&second, Some(0..2)).await.unwrap().range,
+            0..2
+        );
+    }
 
     #[tokio::test]
     async fn request_history_roots_reuse_cas_and_keep_exact_owner_after_retry() {

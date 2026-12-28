@@ -5,6 +5,20 @@ use crate::{
 };
 use futures_util::TryStreamExt;
 use std::collections::BTreeMap;
+mod history;
+
+fn valid_windows(value: &RoutingQuotaObservation, now: i64) -> bool {
+    !value.windows.is_empty()
+        && value.windows.len() <= 64
+        && value.windows.iter().all(|window| {
+            !window.id.is_empty()
+                && window.id.len() <= 512
+                && window
+                    .remaining_fraction
+                    .is_none_or(|fraction| fraction.is_finite() && (0.0..=1.0).contains(&fraction))
+                && window.reset_at.is_none_or(|at| at > now)
+        })
+}
 
 #[derive(Clone, Default)]
 pub(super) struct QuotaBatch {
@@ -296,30 +310,42 @@ impl Database {
         if observation.started_at < 0
             || observation.started_at > observation.observed_at
             || observation.observed_at > now
-            || observation.valid_until <= observation.observed_at
+            || observation.valid_until <= now
+            || !valid_windows(observation, now)
         {
             return Ok(());
         }
         let json = serde_json::to_string(observation)
             .map_err(|_| AppError::internal("quota_observation_serialize"))?;
-        let published = sqlx::query("INSERT INTO upstream_quota_observations
+        let published: Option<String> = sqlx::query_scalar("INSERT INTO upstream_quota_observations
             (upstream_account_id,tenant_id,credential_generation,config_revision,observation_json,valid_until,observed_at,started_at)
             SELECT id,tenant_id,$2,$3,$4,$5,$6,$7 FROM upstream_accounts
-            WHERE id=$1 AND credential_generation=$2 AND updated_at=$3 AND status='active'
+            WHERE id=$1 AND credential_generation=$2 AND updated_at=$3 AND status='active' AND driver=$8
             ON CONFLICT(upstream_account_id) DO UPDATE SET
                 tenant_id=excluded.tenant_id,credential_generation=excluded.credential_generation,
                 config_revision=excluded.config_revision,observation_json=excluded.observation_json,
                 valid_until=excluded.valid_until,observed_at=excluded.observed_at,started_at=excluded.started_at
             WHERE upstream_quota_observations.credential_generation<>excluded.credential_generation
                OR upstream_quota_observations.config_revision<>excluded.config_revision
-               OR upstream_quota_observations.started_at<excluded.started_at
-               OR (upstream_quota_observations.started_at=excluded.started_at AND upstream_quota_observations.observed_at<excluded.observed_at)")
+               OR (upstream_quota_observations.started_at<excluded.started_at
+                   AND upstream_quota_observations.observed_at<=excluded.observed_at)
+               OR (upstream_quota_observations.started_at=excluded.started_at AND upstream_quota_observations.observed_at<excluded.observed_at)
+            RETURNING tenant_id")
             .bind(observation.account_id.to_string()).bind(observation.generation)
             .bind(observation.config_revision).bind(json).bind(observation.valid_until)
-            .bind(observation.observed_at).bind(observation.started_at).execute(&mut **transaction).await?.rows_affected();
-        if published == 1 {
-            self.recover_supplier_quota_from_usage(transaction, observation)
-                .await?;
+            .bind(observation.observed_at).bind(observation.started_at).bind(&observation.provider)
+            .fetch_optional(&mut **transaction).await?;
+        let Some(tenant) = published else {
+            return Ok(());
+        };
+        self.recover_supplier_quota_from_usage(transaction, observation)
+            .await?;
+        // Retain the last reading even if the worker exits at the reset boundary.
+        // Only quota refreshes reach this transaction; cost queries run on demand.
+        if self.supports_quota_history() && history::cycles(observation).next().is_some() {
+            let tenant =
+                Uuid::parse_str(&tenant).map_err(|_| AppError::internal("quota_history_tenant"))?;
+            history::record(transaction, tenant, observation).await?;
         }
         Ok(())
     }
@@ -431,15 +457,7 @@ impl Database {
                 && value.observed_at >= 0
                 && value.observed_at <= now
                 && value.valid_until > now
-                && value.windows.len() <= 64
-                && value.windows.iter().all(|window| {
-                    !window.id.is_empty()
-                        && window.id.len() <= 512
-                        && window.remaining_fraction.is_none_or(|fraction| {
-                            fraction.is_finite() && (0.0..=1.0).contains(&fraction)
-                        })
-                        && window.reset_at.is_none_or(|at| at > now)
-                })
+                && valid_windows(value, now)
                 && candidates.iter().any(|candidate| {
                     candidate.account_id == value.account_id
                         && candidate.credential_generation == value.generation

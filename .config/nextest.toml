@@ -25,6 +25,7 @@ or test(=api::operator_inference::tests::control_responses_preserves_image_gener
 or test(=api::proxy::tests::memory_admission::concurrent_large_streams_dispatch_while_buffered_partition_is_busy)
 or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does_not_replay_or_double_settle)
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
+or test(=api::proxy::tests::pending_delivery::second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack)
 or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_preserve_prepaid_finance_and_recovery)
 '''
 threads-required = 4

@@ -12,6 +12,13 @@ const DEFAULT_ARCHIVE_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 impl ArchiveStore {
     pub(crate) async fn source_object_exists(&self, location: &str) -> Result<bool, AppError> {
+        if super::durable_roots::routed_root(location) {
+            return match self.head_size(location).await {
+                Ok(_) => Ok(true),
+                Err(AppError::NotFound) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         let (store, path) = self.resolve_read(location)?;
         match store.head(&path).await {
             Ok(_) => Ok(true),
@@ -73,6 +80,11 @@ impl ArchiveStore {
     }
 
     pub async fn get_bounded(&self, location: &str, maximum: usize) -> Result<Bytes, AppError> {
+        if super::durable_roots::routed_root(location) {
+            let path = archive_path(location)?;
+            let (_, result) = self.find_root(&path, Default::default()).await?;
+            return Self::bounded_result(result, maximum).await;
+        }
         if location.ends_with(super::compressed::SUFFIX) {
             let download = self.open_stream(location, None).await?;
             if download.object_size > maximum as u64 {
@@ -91,15 +103,29 @@ impl ArchiveStore {
             return Ok(body.freeze());
         }
         let (store, path) = self.resolve_read(location)?;
-        let metadata = store.head(&path).await?;
-        if metadata.size > maximum as u64 {
+        Self::read_bounded_from(store.as_ref(), &path, maximum).await
+    }
+
+    pub(super) async fn read_bounded_from(
+        store: &dyn object_store::ObjectStore,
+        path: &object_store::path::Path,
+        maximum: usize,
+    ) -> Result<Bytes, AppError> {
+        Self::bounded_result(store.get(path).await?, maximum).await
+    }
+
+    pub(super) async fn bounded_result(
+        result: object_store::GetResult,
+        maximum: usize,
+    ) -> Result<Bytes, AppError> {
+        if result.meta.size > maximum as u64 {
             return Err(AppError::storage("archive_object_exceeds_byte_read_limit"));
         }
 
-        let initial_capacity = usize::try_from(metadata.size)
+        let initial_capacity = usize::try_from(result.meta.size)
             .map_err(|_| AppError::storage("archive_object_size_exceeds_this_platform"))?;
         let mut body = BytesMut::with_capacity(initial_capacity);
-        let mut stream = store.get(&path).await?.into_stream();
+        let mut stream = result.into_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             if body.len().saturating_add(chunk.len()) > maximum {
@@ -115,6 +141,21 @@ impl ArchiveStore {
     }
 
     pub async fn head_size(&self, location: &str) -> Result<u64, AppError> {
+        if super::durable_roots::routed_root(location) {
+            let path = archive_path(location)?;
+            return Ok(self
+                .find_root(
+                    &path,
+                    object_store::GetOptions {
+                        head: true,
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .1
+                .meta
+                .size);
+        }
         if location.ends_with(super::compressed::SUFFIX) {
             return self.compressed_size(location).await;
         }
