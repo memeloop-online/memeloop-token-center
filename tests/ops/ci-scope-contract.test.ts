@@ -47,6 +47,19 @@ test('request test scope stays behind Rust test-only module boundaries', () => {
   assert.match(readFileSync(join(repository, 'src/db/requests/conversations.rs'), 'utf8'), /^#\[cfg\(test\)\]\s+mod archive_readiness_tests;$/m);
 });
 
+test('mandatory packaging preserves the Rust include_str! bootstrap token check for Helm-only PRs', () => {
+  // role_bootstrap_tests::chart_disabled_tokens_are_the_reserved_non_authenticating_values
+  // checks raw UTF-8, not just the rendered gateway environment.
+  const auth = readFileSync(join(repository, 'src/api/auth.rs'), 'utf8');
+  const tokens = auth.match(/^const DISABLED_BOOTSTRAP_SERVICE_TOKENS: \[&str; 2\] = \[\s*"([\w-]+)",\s*"([\w-]+)",\s*\];$/m);
+  assert.ok(tokens, 'review the Helm-only scope if the Rust bootstrap token contract changes');
+  const utf8 = new TextDecoder('utf-8', { fatal: true });
+  for (const [index, name] of ['deployment', 'migration-job'].entries()) {
+    const template = readFileSync(join(repository, `charts/memeloop-token-center/templates/${name}.yaml`));
+    assert.ok(utf8.decode(template).includes(`value: "${tokens[index + 1]}"`), name);
+  }
+});
+
 test('verified merge scope ignores a stale event base and fails closed for an unverified checkout', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'mtc-ci-merge-scope-contract-'));
   const env = {
@@ -67,6 +80,19 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     mkdirSync(join(temporary, 'web'));
     writeFileSync(join(temporary, 'src/runtime.rs'), 'old base\n');
     writeFileSync(join(temporary, 'web/App.tsx'), 'old UI\n');
+    // Reproduce the seven modifications and one new template in #1815.
+    const chart = 'charts/memeloop-token-center';
+    const deployment = `${chart}/templates/deployment.yaml`;
+    const projector = `${chart}/templates/conversation-projector.yaml`;
+    const helmEdits = [
+      deployment, `${chart}/templates/_helpers.tpl`, `${chart}/templates/networkpolicy.yaml`,
+      `${chart}/templates/rustfs.yaml`, `${chart}/values.yaml`, `${chart}/values.schema.json`,
+      'tests/ops/helm-packaging-contract.test.ts',
+    ];
+    for (const path of helmEdits) {
+      mkdirSync(join(temporary, dirname(path)), { recursive: true });
+      writeFileSync(join(temporary, path), `original ${path}\n`);
+    }
     git('add', '.');
     const eventBase = commit('original event base');
     writeFileSync(join(temporary, 'web/App.tsx'), 'new UI\n');
@@ -147,7 +173,15 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const terminal = 'src/db/requests/terminal_stats_write.rs';
     const conversation = 'src/db/requests/conversations.rs';
     const manifest = 'schemas/plugin-manifest.schema.json';
+    const chartBuild = { ...full, memory: 'false' }; // web=true still builds the service input.
     const matrix: [paths: string[], verified: typeof full, fileListScope?: typeof full][] = [
+      [[...helmEdits, projector], staticContractsOnly, chartBuild],
+      [[deployment], staticContractsOnly, chartBuild],
+      [[deployment, `${chart}/templates/unknown.yaml`], chartBuild, chartBuild],
+      [[deployment, `${chart}/Chart.yaml`], chartBuild, chartBuild],
+      [[deployment, 'tests/ops/other.test.ts'], chartBuild, chartBuild],
+      [[deployment, 'web/App.tsx'], chartBuild, chartBuild],
+      [[deployment, 'src/api/auth.rs'], fullPlugin],
       [['src/worker/oauth_refresh_cas_tests.rs'], { ...staticContractsOnly, rust: 'true' }],
       [['src/api/proxy/tests/soonest_reset.rs'], requestTestsOnly],
       [[proxyTests], requestTestsOnly],
@@ -220,6 +254,20 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       git('update-ref', 'HEAD', checkout);
       const result = resolve(checkout, candidate);
       assert.deepEqual(result.scopes, expected, paths.join(', '));
+      if (paths.includes(deployment)) {
+        assert.equal(result.backup, 'true');
+        assert.equal(result.schemas, 'true');
+        assert.equal(result.evidence.helm_only_pr, expected.web === 'false');
+      }
+      if (paths.includes(projector)) {
+        assert.equal(result.evidence.change_count, 8);
+        const output = join(temporary, 'helm-push.txt');
+        run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], {
+          cwd: temporary, env: { ...env, GITHUB_SHA: checkout, GITHUB_EVENT_BEFORE: actualBase, GITHUB_EVENT_AFTER: checkout },
+        });
+        assert.deepEqual(Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('=', 2))),
+          { ...full, backup: 'true' }, 'the same eight paths on master must still build and test the service');
+      }
       assert.equal(result.unit_only, String(expected.rust === 'true' && expected.web === 'false'
         && paths.every(path => path.startsWith('src/'))), paths.join(', '));
       if (paths.some(path => path.startsWith('src/db/') || path === 'src/api/proxy.rs')) {
@@ -233,6 +281,12 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.deepEqual(scopes('workflow_dispatch', changes), fullPlugin);
       assert.deepEqual(scopes('push', changes), fullPlugin);
     }
+    git('read-tree', actualBase);
+    git('update-index', '--add', '--cacheinfo', `120000,${git('rev-parse', `${actualBase}:${deployment}`)},${projector}`);
+    const link = commit('projector symlink', actualBase);
+    const linkMerge = commit('merge projector symlink', actualBase, link);
+    git('update-ref', 'HEAD', linkMerge);
+    assert.deepEqual(resolve(linkMerge, link).scopes, chartBuild, 'a symlink is not a reviewed template');
     const scopeCases: readonly [paths: string[], backup: string, schemas?: string, archive?: string][] = [
       [['README.md'], 'false'],
       [['tests/deployment/cnpg-backup/contract.test.ts'], 'true'],
@@ -311,6 +365,7 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       assert.equal(result.evidence.change_count, extra ? 9 : 8);
     }
     for (const [from, to, expected, archive] of [
+      [deployment, projector, chartBuild, false],
       [leaf, 'web/moved.rs', fullPlugin, false], ['web/moved.rs', leaf, fullPlugin, false],
       [sql, 'migrations/moved.sql', fullPlugin, false], ['migrations/moved.sql', sql, fullPlugin, false],
       [statsLock, 'src/config.rs', rustWithoutBrowser, true], ['src/config.rs', statsLock, rustWithoutBrowser, true],
