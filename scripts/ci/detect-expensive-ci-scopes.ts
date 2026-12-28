@@ -117,7 +117,9 @@ const helmInputs = new Set([
   'charts/memeloop-token-center/values.yaml',
   'tests/ops/helm-packaging-contract.test.ts',
 ]);
-function regularHelmInputs(paths: string[]): boolean {
+function reviewedEdits(inputs: ReadonlySet<string>, addition: string): boolean {
+  if (!verifiedPr || !changes.every(({ status, paths }) => paths.every(path =>
+    (status === 'M' && inputs.has(path)) || (status === 'A' && path === addition)))) return false;
   // A new symlink or gitlink is also reported as A. Check the merge tree,
   // not the working directory: changes uses a sparse checkout.
   try {
@@ -129,13 +131,21 @@ function regularHelmInputs(paths: string[]): boolean {
     return false;
   }
 }
-const helmOnlyPr = verifiedPr && paths.some(path => path.startsWith('charts/'))
-  && changes.every(({ status, paths }) => paths.every(path =>
-    (status === 'M' && helmInputs.has(path)) || (status === 'A' && path === projector)))
-  && regularHelmInputs(paths);
+const helmOnlyPr = paths.some(path => path.startsWith('charts/')) && reviewedEdits(helmInputs, projector);
+// The image contract runs these fixtures against a pinned image, not the
+// service built by ci.yml. Require a path triggering that PR workflow: the
+// shared staging mock alone (or changes to its memory harness) stays full.
+const wave64 = 'tests/ops/image-e2e/wave64.ts';
+const imageInputs = new Set([
+  '.github/workflows/image-e2e-contract.yml', 'tests/load/staging-peak/mock.ts',
+  'tests/ops/image-e2e/burst.ts', 'tests/ops/image-e2e/image-contract.ts',
+  'tests/ops/image-e2e/mock.ts', 'tests/ops/image-e2e/retirement-contract.ts',
+  'tests/ops/image-e2e/verify.ts', wave64,
+]);
+const imageOnlyPr = paths.some(path => path.startsWith('tests/ops/image-e2e/')) && reviewedEdits(imageInputs, wave64);
 // Docs has its own site build and Chromium preview. Keep release builds on push.
 const siteOnlyPr = verifiedPr && paths.every(path => path === '.github/workflows/docs.yml' || path.startsWith('docs/'));
-const staticPr = siteOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
+const staticPr = siteOnlyPr || imageOnlyPr || (verifiedPr && paths.every(path => postgresOpsInputs.has(path)));
 const memory = eventName === 'push' || fullCoverage || (!staticPr && !rustTestsOnly && paths.some((path) => !memorySafe.test(path)));
 // Both sides of rename/copy records participate, so a move to or from any
 // executable path stays full. Documentation and the browser application have
@@ -286,4 +296,4 @@ appendFileSync(
   `rust=${String(rust)}\nweb=${String(web)}\nbrowser_contracts=${String(browserContracts)}\nmigration=${String(migration)}\nmemory=${String(memory)}\nbackup=${String(backup)}\nplugin_installer=${String(pluginInstaller)}\n`,
   'utf8',
 );
-console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, helm_only_pr: helmOnlyPr, rust, web, browser_contracts: browserContracts, migration, memory, backup, plugin_installer: pluginInstaller }));
+console.log(JSON.stringify({ event: eventName, comparison_base: merge?.base, force_full: forceFull, change_count: changes.length, presentation_only: presentationOnly, static_contracts_only: staticContractsOnly, helm_only_pr: helmOnlyPr, image_only_pr: imageOnlyPr, rust, web, browser_contracts: browserContracts, migration, memory, backup, plugin_installer: pluginInstaller }));

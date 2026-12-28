@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { rejected, repository, run } from './contract-helpers.ts';
+import { parse } from 'yaml';
+import { read, rejected, repository, run } from './contract-helpers.ts';
 
 type Change = readonly [status: string, ...paths: string[]];
 
@@ -60,6 +61,16 @@ test('mandatory packaging preserves the Rust include_str! bootstrap token check 
   }
 });
 
+test('the image fixture PR gate remains independent of the service build', () => {
+  const path = '.github/workflows/image-e2e-contract.yml';
+  const workflow = parse(read(path));
+  assert.deepEqual(workflow.on.pull_request, { paths: [path, 'tests/ops/image-e2e/**'] });
+  const job = workflow.jobs['exact-image-e2e'];
+  assert.equal(job.if, undefined);
+  assert.equal(job['continue-on-error'], undefined);
+  assert.ok(job.steps.some((step: { run?: string }) => step.run === 'node tests/ops/image-e2e/verify.ts'));
+});
+
 test('verified merge scope ignores a stale event base and fails closed for an unverified checkout', () => {
   const temporary = mkdtempSync(join(tmpdir(), 'mtc-ci-merge-scope-contract-'));
   const env = {
@@ -89,7 +100,14 @@ test('verified merge scope ignores a stale event base and fails closed for an un
       `${chart}/templates/rustfs.yaml`, `${chart}/values.yaml`, `${chart}/values.schema.json`,
       'tests/ops/helm-packaging-contract.test.ts',
     ];
-    for (const path of helmEdits) {
+    const sharedMock = 'tests/load/staging-peak/mock.ts';
+    const wave64 = 'tests/ops/image-e2e/wave64.ts';
+    const imageEdits = [
+      '.github/workflows/image-e2e-contract.yml', sharedMock,
+      'tests/ops/image-e2e/burst.ts', 'tests/ops/image-e2e/image-contract.ts',
+      'tests/ops/image-e2e/mock.ts', 'tests/ops/image-e2e/retirement-contract.ts', 'tests/ops/image-e2e/verify.ts',
+    ];
+    for (const path of [...helmEdits, ...imageEdits]) {
       mkdirSync(join(temporary, dirname(path)), { recursive: true });
       writeFileSync(join(temporary, path), `original ${path}\n`);
     }
@@ -175,6 +193,10 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     const manifest = 'schemas/plugin-manifest.schema.json';
     const chartBuild = { ...full, memory: 'false' }; // web=true still builds the service input.
     const matrix: [paths: string[], verified: typeof full, fileListScope?: typeof full][] = [
+      [[...imageEdits, wave64], staticContractsOnly, full],
+      [[sharedMock], full, full],
+      [[...imageEdits, 'tests/load/benchmark-memory.ts'], full, full],
+      [[...imageEdits, 'src/runtime.rs'], fullPlugin],
       [[...helmEdits, projector], staticContractsOnly, chartBuild],
       [[deployment], staticContractsOnly, chartBuild],
       [[deployment, `${chart}/templates/unknown.yaml`], chartBuild, chartBuild],
@@ -259,9 +281,14 @@ test('verified merge scope ignores a stale event base and fails closed for an un
         assert.equal(result.schemas, 'true');
         assert.equal(result.evidence.helm_only_pr, expected.web === 'false');
       }
-      if (paths.includes(projector)) {
+      if (paths.includes(wave64)) {
+        assert.equal(result.evidence.image_only_pr, true);
+        assert.equal(result.backup, 'true');
+      }
+      if (paths.includes(projector) || paths.includes(wave64)) {
         assert.equal(result.evidence.change_count, 8);
-        const output = join(temporary, 'helm-push.txt');
+        const output = join(temporary, 'push-output.txt');
+        writeFileSync(output, '');
         run(process.execPath, [join(repository, 'scripts/ci/detect-expensive-ci-scopes.ts'), 'push', '--verified-merge', output], {
           cwd: temporary, env: { ...env, GITHUB_SHA: checkout, GITHUB_EVENT_BEFORE: actualBase, GITHUB_EVENT_AFTER: checkout },
         });
