@@ -125,6 +125,7 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.github/workflows/ci.yml
             /Cargo.toml
             /Cargo.lock
             /package.json
@@ -140,6 +141,12 @@ jobs:
             /scripts/ci/github-release-notes.ts
             /scripts/ci/detect-expensive-ci-scopes.ts
             /scripts/ci/resolve-release-metadata.ts
+      # Sparse checkout materializes the merge workflow, not its previous blob.
+      # The offline recipe comparison keeps the standalone build on a miss.
+      - name: Prefetch the merge first parent's installer workflow
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: timeout 30s git --no-replace-objects cat-file blob "$GITHUB_SHA^1:.github/workflows/ci.yml" > /dev/null
       - name: Fetch the exact pre-push commit if missing
         if: github.event_name == 'push'
         env:

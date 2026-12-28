@@ -360,7 +360,14 @@ test('changes checks out only scope and release inputs without waiting for artif
   assert.equal(checkout.with?.['fetch-depth'], 2);
   assert.equal(checkout.with?.['persist-credentials'], false);
   assert.equal(checkout.with?.['sparse-checkout-cone-mode'], false);
-  assert.ok(checkout.with?.['sparse-checkout']);
+  assert.match(String(checkout.with?.['sparse-checkout']), /^\/\.github\/workflows\/ci\.yml$/m);
+  const prefetch = steps.find(step => step.run?.includes('cat-file blob'));
+  assert.ok(prefetch);
+  assert.equal(prefetch.if, "github.event_name == 'pull_request'");
+  assert.equal(prefetch['continue-on-error'], true);
+  assert.equal(prefetch.run, 'timeout 30s git --no-replace-objects cat-file blob "$GITHUB_SHA^1:.github/workflows/ci.yml" > /dev/null');
+  assert.ok(steps.indexOf(checkout) < steps.indexOf(prefetch));
+  assert.ok(steps.indexOf(prefetch) < steps.findIndex(step => step.id === 'scope'));
   const fetchBase = steps.find(step => step.env?.BEFORE === '${{ github.event.before }}')!;
   assert.equal(fetchBase.if, "github.event_name == 'push'");
   assert.ok(steps.indexOf(checkout) < steps.indexOf(fetchBase));

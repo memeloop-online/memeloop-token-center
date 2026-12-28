@@ -281,6 +281,9 @@ test('verified merge scope ignores a stale event base and fails closed for an un
     }
     git('add', ci, ...runnerInputs);
     const recipeBase = commit('existing native installer contract', actualBase);
+    const missingBase = commit('merge adding the workflow', actualBase, recipeBase);
+    git('update-ref', 'HEAD', missingBase);
+    assert.deepEqual(resolve(missingBase, recipeBase).scopes, fullPlugin, 'missing first-parent recipe keeps the standalone build');
     assert.deepEqual(scopes('pull_request', [ci, ...runnerInputs].map(path => ['M', path] as Change)), fullPlugin);
     for (const [body, extra, expected] of [
       [workflow, undefined, 'false'],
