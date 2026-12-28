@@ -1,7 +1,7 @@
 /** Explicit manual image exercise. Use the same synthetic identity and readback contract as single requests. */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { evidence, runImageContract } from './image-contract.ts';
+import { evidence, runImageContract, verifySafely } from './image-contract.ts';
 
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.E2E_REQUIRE_RETIRED, undefined);
@@ -10,12 +10,7 @@ const size = process.env.IMAGE_WAVE || '16';
 assert(['16', '64'].includes(size));
 if (size === '64') {
   const { run64 } = await import('./wave64.ts');
-  try { await run64(waveSql, assertWave); }
-  catch (error) {
-    // Do not dump assert operands, upstream bodies or SQL rows.
-    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|burst|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
-    throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
-  }
+  await verifySafely(() => run64(waveSql, assertWave));
 } else {
   await run16();
 }
@@ -108,7 +103,7 @@ function waveSql(ids: string[]) {
          FROM ledger_entries l WHERE l.source=u.id AND l.kind='usage'),
       'cleanup_stage',c.lease_owner,
       'pending_cleanup',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
-         AND a.owner_id=r.id AND a.state IN ('writing','cleanup_pending')),
+         AND a.owner_id=r.id AND a.state IS DISTINCT FROM 'cleaned'),
       'protected',(SELECT count(*) FROM archive_staging_attempts a WHERE a.owner_kind='proxy_request'
          AND a.owner_id=r.id AND a.historical_retirement IS NOT NULL AND a.historical_retirement NOT LIKE 'verified:%')
     )

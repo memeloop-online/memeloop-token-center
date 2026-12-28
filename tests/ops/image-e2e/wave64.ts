@@ -333,15 +333,14 @@ export async function run64(waveSql: (ids: string[]) => string,
     // stable empty prefix. Do not count a verified hold as a cleaned object.
     if (cleared) {
       const physical = `SELECT json_build_object(
-        'writing',count(*) FILTER (WHERE state='writing'),
-        'pending',count(*) FILTER (WHERE state='cleanup_pending'),
+        'pending',count(*) FILTER (WHERE state IS DISTINCT FROM 'cleaned'),
         'cleaned',count(*) FILTER (WHERE state='cleaned'))
         FROM archive_staging_attempts
         WHERE owner_kind='proxy_request' AND owner_id IN ('${ids.join("','")}');`;
       for (let attempt = 0; attempt < 90 && now() - audited < 180_000; attempt++) {
         const [state] = await pg.query(physical);
         assert(state);
-        const done = state.writing === 0 && state.pending === 0;
+        const done = state.pending === 0;
         if (done || attempt % 10 === 0)
           evidence({ phase: 'wave_staging', elapsed_ms: now() - audited, ...state });
         if (done) break;

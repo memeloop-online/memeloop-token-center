@@ -16,6 +16,15 @@ export function sha256(bytes: string | Uint8Array): string { return createHash('
 export function decode(bytes: Uint8Array): string { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
 export function object(bytes: Uint8Array): Value { const value = JSON.parse(decode(bytes)); assert(value && typeof value === 'object' && !Array.isArray(value)); return value; }
 export function segment(value: string): string { return encodeURIComponent(value).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`); }
+export async function verifySafely(run: () => Promise<unknown>): Promise<void> {
+  try { await run(); }
+  catch (error) {
+    if (process.env.IMAGE_WAVE !== '64') throw error;
+    // Do not dump assert operands, upstream bodies or SQL rows.
+    const frame = error instanceof Error ? error.stack?.match(/(?:wave64|burst|verify|image-contract|retirement-contract)\.ts:\d+:\d+/)?.[0] : undefined;
+    throw new Error(`64-stream acceptance failed at ${frame ?? 'unknown stage'}`);
+  }
+}
 export function evidence(value: Value): void {
   if (process.env.IMAGE_WAVE === '64') {
     for (const field of ['request_id', 'revision', 'usage', 'sha256', 'stream_sha256']) delete value[field];
