@@ -35,6 +35,7 @@ or test(=api::proxy::tests::codex_http2_failure_safety::post_header_silence_does
 or test(=api::proxy::tests::supplier_quota::stream::preoutput_nonquota_sse_error_remains_failure_without_replay)
 or test(=api::proxy::tests::pending_delivery::second_candidate_claim_failure_records_original_responsibility_without_waiting_for_ack)
 or test(=db::requests::settlement::optional_limits::sqlite_optional_rate_limits_preserve_prepaid_finance_and_recovery)
+or test(=db::tests::proxy_lifecycle::concurrent_proxy_starts_serialize_in_sqlite)
 '''
 threads-required = 4
 
