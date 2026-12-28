@@ -37,36 +37,62 @@ async function checkAnalyticsInteraction(browser: Browser, origin: string) {
       await targetPage.waitForFunction((expected: string) => document.querySelector<HTMLElement>('[role="slider"][aria-label="Requests"]')?.getAttribute('aria-valuetext')?.endsWith(expected) ?? false, suffix);
     };
     const visibleTooltips = (targetPage: Page) => targetPage.locator('[role="tooltip"]:visible');
-    for(const theme of ['light','dark'])for(const width of [390,1440,2560]){
-      await page.setViewportSize({width,height:1000});
-      await page.evaluate(theme=>{document.documentElement.dataset.theme=theme;},theme);
-      await metric.focus();await page.keyboard.press('Home');
-      await waitForMetricValue(page,'Requests: 2');
-      assert.match(await metric.getAttribute('aria-valuetext')??'',/UTC · Requests: 2$/);
-      await page.keyboard.press('ArrowRight');await waitForMetricValue(page,'Requests: —');assert.match(await metric.getAttribute('aria-valuetext')??'',/Requests: —$/);
-      const box=await metric.boundingBox();assert.ok(box);
-      await page.mouse.move(box.x+box.width*.7,box.y+box.height*.7);
-      await waitForMetricValue(page,'Requests: 10');
-      assert.match(await metric.getAttribute('aria-valuetext')??'',/Requests: 10$/);
-      const trendTooltip = visibleTooltips(page).filter({ hasText: 'Requests: 10' });
-      await trendTooltip.waitFor({ state: 'visible' });
-      await page.keyboard.press('Escape');await trendTooltip.waitFor({state:'hidden'});
-      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
-      if(width===2560)assert.ok(await page.locator('.app-main-content').evaluate(el=>el.getBoundingClientRect().width)>2500,'analytics must not retain 2048px shell cap');
-      if(width===2560)assert.ok(await page.locator('.usage-page').evaluate(el=>el.getBoundingClientRect().width)>2400,'late operator CSS must not restore the 1360px inner page cap');
+    // Measure every layout before opening any portals. Finish on desktop and
+    // mobile respectively; bucket selection uses the same four samples in each.
+    for (const [target, slider, widths, themes] of [
+      [page, metric, [390, 1440, 2560], ['light', 'dark']],
+      [touchPage, touchMetric, [2560, 1440, 390], ['dark', 'light']],
+    ] as const) {
+      for (const theme of themes) {
+        await target.evaluate(async theme => {
+          document.documentElement.dataset.theme = theme;
+          // Let the Fluent provider observe the theme before measuring.
+          await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+        }, theme);
+        for (const width of widths) {
+          await target.setViewportSize({ width, height: 1000 });
+          const layout = await slider.evaluate(card => {
+            const box = card.getBoundingClientRect();
+            return {
+              rendered: box.width > 0 && box.height > 0,
+              overflow: document.documentElement.scrollWidth > innerWidth,
+              shell: card.closest('.app-main-content')!.getBoundingClientRect().width,
+              usage: card.closest('.usage-page')!.getBoundingClientRect().width,
+            };
+          });
+          assert.ok(layout.rendered, `${theme} ${width}: Requests must have a hit area`);
+          assert.equal(layout.overflow, false, `${theme} ${width}: horizontal overflow`);
+          if (width === 2560) {
+            assert.ok(layout.shell > 2500, 'analytics must not retain 2048px shell cap');
+            assert.ok(layout.usage > 2400, 'late operator CSS must not restore the 1360px inner page cap');
+          }
+        }
+      }
     }
-    for(const theme of ['light','dark'])for(const width of [390,1440,2560]){
-      await touchPage.setViewportSize({width,height:1000});
-      await touchPage.evaluate(theme=>{document.documentElement.dataset.theme=theme;},theme);
-      await touchMetric.focus();await touchPage.keyboard.press('Home');
-      const box=await touchMetric.boundingBox();assert.ok(box);
-      await touchPage.touchscreen.tap(box.x+box.width-4,box.y+box.height*.7);
-      await waitForMetricValue(touchPage,'Requests: 5');
-      assert.match(await touchMetric.getAttribute('aria-valuetext')??'',/Requests: 5$/);
-      const trendTooltip = visibleTooltips(touchPage).filter({ hasText: 'Requests: 5' });
+    const checkTrendTooltip = async (target: Page, text: string) => {
+      const trendTooltip = visibleTooltips(target).filter({ hasText: text });
       await trendTooltip.waitFor({ state: 'visible' });
-      await touchPage.keyboard.press('Escape');await trendTooltip.waitFor({state:'hidden'});
-    }
+      await target.keyboard.press('Escape');
+      await visibleTooltips(target).waitFor({ state: 'hidden' });
+    };
+    await metric.focus();
+    await page.keyboard.press('ArrowRight');
+    await waitForMetricValue(page, 'Requests: —');
+    assert.match(await metric.getAttribute('aria-valuetext') ?? '', /Requests: —$/);
+    await page.keyboard.press('Home');
+    await waitForMetricValue(page, 'Requests: 2');
+    assert.match(await metric.getAttribute('aria-valuetext') ?? '', /UTC · Requests: 2$/);
+    const box = await metric.boundingBox(); assert.ok(box);
+    await page.mouse.move(box.x + box.width * .7, box.y + box.height * .7);
+    await waitForMetricValue(page, 'Requests: 10');
+    assert.match(await metric.getAttribute('aria-valuetext') ?? '', /Requests: 10$/);
+    await checkTrendTooltip(page, 'Requests: 10');
+
+    const touchBox = await touchMetric.boundingBox(); assert.ok(touchBox);
+    await touchPage.touchscreen.tap(touchBox.x + touchBox.width - 4, touchBox.y + touchBox.height * .7);
+    await waitForMetricValue(touchPage, 'Requests: 5');
+    assert.match(await touchMetric.getAttribute('aria-valuetext') ?? '', /Requests: 5$/);
+    await checkTrendTooltip(touchPage, 'Requests: 5');
     assert.equal(await page.getByRole('slider').count(),3,'missing series must not invent samples');
     await page.getByRole('slider',{name:'All zero'}).focus();assert.match(await page.getByRole('slider',{name:'All zero'}).getAttribute('aria-valuetext')??'',/: 0$/);
     const assertSettlementDetail = async (targetPage: Page, action: 'pointer' | 'keyboard' | 'touch') => {
