@@ -64,10 +64,12 @@ window.fetch = async (_input, init) => {
     };
     Object.assign(window, { quotaObservedAt: cycle.observed_at });
     return Response.json({ cost_basis: 'mtc_recorded', cost_coverage: 'recorded_usage', results: body.to <= cycle.reset_at ? [] : [
-      { ...cycle, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 1 },
+      { ...cycle, window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 1,
+        first_observation: { observed_at: now - 120000, remaining_fraction: 0.95,
+          weekly: [{ id: 'code:secondary_window', reset_at: cycle.reset_at, remaining_fraction: 0.42 }] } },
       { ...cycle, reset_at: cycle.reset_at - 18000000, observed_at: cycle.observed_at - 18000000,
         window_id: 'code:primary_window', period_seconds: 18000, remaining_fraction: 0.5, costs: [] },
-      { ...cycle, window_id: 'code:secondary_window', period_seconds: 604800, remaining_fraction: null, weekly: [] },
+      { ...cycle, window_id: 'code:secondary_window', period_seconds: 604800, remaining_fraction: null, weekly: [], first_observation: null },
     ] });
   }
   const quota = '/internal/v1/upstreams/quota-account/quota';
