@@ -406,7 +406,7 @@ impl Database {
                 SELECT backlog.*, CAST(0 AS BIGINT) AS priority FROM backlog
                 UNION ALL {recent}
              ), selected AS (
-                SELECT id,created_at,tenant_id,key_id,generation FROM candidates
+                SELECT id,created_at,tenant_id,key_id,generation,MIN(priority) AS priority FROM candidates
                 GROUP BY id,created_at,tenant_id,key_id,generation
                 ORDER BY MIN(priority),created_at DESC,id DESC,generation LIMIT {limit}
              )
@@ -474,7 +474,9 @@ impl Database {
     ) -> Result<bool, AppError> {
         let deferred = self.can_drain_deferred_terminal_events();
         let mut published = false;
-        for row in rows {
+        let mut rows = rows.into_iter().map(|row| (row, None));
+        let mut released = None;
+        while let Some((row, expected)) = released.take().or_else(|| rows.next()) {
             let id: String = row.try_get("id")?;
             let created_at: i64 = row.try_get("created_at")?;
             let tenant_id: String = row.try_get("tenant_id")?;
@@ -645,7 +647,11 @@ impl Database {
                         .bind(&key_id)
                         .fetch_optional(&mut *transaction)
                         .await?;
-                if lock_on_read && operational.is_none() {
+                // A follow-up must lock the same pending envelope. Leave any
+                // changed predecessor chain to a fresh candidate scan.
+                if (lock_on_read && operational.is_none())
+                    || (expected.is_some() && (!lock_on_read || operational != expected))
+                {
                     transaction.rollback().await?;
                     continue;
                 }
@@ -680,6 +686,7 @@ impl Database {
                     if !waits_for_terminal {
                         let (delivery, rest) =
                             batch.prepare_first(mode, (&tenant_id, &key_id, &id))?;
+                        let last_archive = rest.is_none();
                         if !delivery.try_publish(&mut transaction).await? {
                             transaction.rollback().await?;
                             continue;
@@ -691,6 +698,18 @@ impl Database {
                         }
                         transaction.commit().await?;
                         published = true;
+                        // A newer page can displace this live identity before
+                        // the next scan. Give only its just-unblocked finished
+                        // one fresh transaction, never another archive or retry.
+                        // FIFO keeps its full page; exact recovery owns its loop.
+                        if last_archive
+                            && exact.is_none()
+                            && matches!(self.backend, DatabaseBackend::PostgreSql)
+                            && let Some((envelope, TerminalEventAuthority::Operational)) = selected
+                            && row.try_get::<i64, _>("priority")? > 0
+                        {
+                            released = Some((row, Some(envelope)));
+                        }
                         continue;
                     }
                 }
