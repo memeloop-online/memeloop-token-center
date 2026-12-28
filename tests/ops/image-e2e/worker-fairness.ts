@@ -63,6 +63,13 @@ type SourceTrace = Map<string, SourceEvent[]>;
 // in memory only; never forward a line, arbitrary field, ID or parse error.
 async function observeWorker(args: string[]) {
   const events: SourceTrace = new Map();
+  const statsBatches: Row[] = [];
+  const startedAt = Date.now();
+  const fields = ['claim_ms', 'claimed', 'projected', 'deferred', 'failed', 'cursor_busy',
+    'events_pending', 'concurrency', 'batch_wall_ms'];
+  const stages = ['account_receipt', 'tx_begin', 'stats_gate', 'outbox_claim', 'fact_write',
+    'ack_update', 'native_capture', 'event_prepare', 'event_publish', 'commit'];
+  const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
   const child = spawn('docker', ['exec', ...args], { stdio: ['ignore', 'pipe', 'ignore'] });
   const lines = createInterface({ input: child.stdout });
   let started = false, malformed = 0, workerLines = 0;
@@ -75,6 +82,22 @@ async function observeWorker(args: string[]) {
     if (f?.message === 'token center build') started = true;
     if (event?.target !== 'memeloop_token_center::worker') return;
     workerLines++;
+    if (f?.message === 'terminal statistics batch timing') {
+      try {
+        const end = Date.parse(event.timestamp) - startedAt;
+        const sums = JSON.parse(f.stage_sum_us);
+        if (!Number.isFinite(end) || typeof f.facts_only !== 'boolean' || !fields.every(k => count(f[k]))
+          || JSON.stringify(JSON.parse(f.stage_names)) !== JSON.stringify(stages)
+          || !Array.isArray(sums) || sums.length !== stages.length || !sums.every(count)) {
+          malformed++;
+          return;
+        }
+        statsBatches.push({ end_ms: end, facts_only: f.facts_only,
+          ...Object.fromEntries(fields.map(k => [k, f[k]])),
+          sum_us: Object.fromEntries(stages.map((stage, i) => [stage, sums[i]])) });
+      } catch { malformed++; }
+      return;
+    }
     if (!uuid.test(f?.request_id)) return;
     let cause: string | undefined;
     if (f.stage === 'raw_pending_defer') {
@@ -82,6 +105,10 @@ async function observeWorker(args: string[]) {
       else if (f.raw_pending === true) cause = 'locator_pending';
     } else if (f.stage === 'raw_binding_defer' && ['request', 'response'].includes(f.side)) {
       cause = f.side === 'request' ? 'bind_request' : 'bind_response';
+      // An older worker has no contention classification. Keep that case
+      // separate from a verified rejection, which must retain its backoff.
+      if (f.busy === true) cause += f.already_bound === true ? '_busy_bound' : '_busy';
+      else if (f.busy === false) cause += '_rejected';
     } else if (f.stage === 'source_prepare_failed' && typeof f.transient === 'boolean') {
       cause = f.transient ? 'prepare_transient' : 'prepare_other';
     }
@@ -101,7 +128,7 @@ async function observeWorker(args: string[]) {
     close();
     throw new Error('worker launch not observed');
   }
-  return { events, close, status: () => ({ started, malformed, worker_lines: workerLines,
+  return { events, statsBatches, close, status: () => ({ started, malformed, worker_lines: workerLines,
     connected: child.exitCode === null && !child.stdout.destroyed }) };
 }
 
@@ -327,6 +354,7 @@ function bodyMeter(source?: Awaited<ReturnType<typeof observeWorker>>) {
       : { n: 0 };
   }
   function report(rows: Row[], old: Map<string, Row>) {
+    for (const batch of source?.statsBatches ?? []) evidence({ phase: 'worker_stats_batch', ...batch });
     evidence({ phase: 'worker_body_batches', source_pipe: source?.status(),
       sampled_members: stats([...batches.values()].map(ids => ids.size)),
       peak_long_leases: peakLong, peak_simultaneous_long_batches: peakBatches });

@@ -217,16 +217,16 @@ jobs:
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
       DOCKER_BUILD_SUMMARY: 'false'
       # A is the accepted B from the previous comparison.
-      A_SHA: 5cf9a61abf535156701f107ad635322aa00985bb
-      A_RUN: '52394184982'
-      A_ID: '18091163455'
-      A_DIGEST: sha256:f323ee500b6b4199f08124831bff7df3f8492abddbb7ba759503020ddc57b4c6
-      # B: replace all four pins after the body-fairness producer succeeds.
+      A_SHA: 7dfb4a099b1214ea4b075c8ff4e3b199a3e62374
+      A_RUN: '52401301984'
+      A_ID: '18093828725'
+      A_DIGEST: sha256:53e5b1100885627b91dcf56511cf726ac212f16555a12cb2db19051e5778fcb5
+      # B: the same workload with scoped membership and original reads.
       IMAGE_SLOT: b-${{ github.run_id }}-${{ github.run_attempt }}
-      INPUT_SHA: '7dfb4a099b1214ea4b075c8ff4e3b199a3e62374'
-      INPUT_RUN: '52401301984'
-      INPUT_ID: '18093828725'
-      INPUT_DIGEST: 'sha256:53e5b1100885627b91dcf56511cf726ac212f16555a12cb2db19051e5778fcb5'
+      INPUT_SHA: '3153c018635737649408bb797689a4adc69ca582'
+      INPUT_RUN: '52407678265'
+      INPUT_ID: '18096629007'
+      INPUT_DIGEST: 'sha256:1c127f01eb2c05c871db90254ebd4f084f08660480c4f8c30c13d558df8a34bb'
     steps:
       - name: Require the exact mixed scenario
         if: ${{ !inputs.burst || inputs.pg_stat_statements }}
