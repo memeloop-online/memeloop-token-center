@@ -32,9 +32,9 @@ jobs:
     env:
       IMAGE_PGSS: ${{ inputs.burst && inputs.burst_size == '64' && inputs.pg_stat_statements }}
       IMAGE_ROOT_AUDIT: ${{ inputs.burst && inputs.burst_size == '64' && inputs.root_audit }}
-      INPUT_SHA: 67a0f22cee5412515f09c1a799ae75f0cd82ff4d
-      INPUT_RUN: '52378892981'
-      INPUT_ID: '18085482462'
+      INPUT_SHA: 23ecd7a9a3c77d9087d89124492fb106cd768d6c
+      INPUT_RUN: '52383258811'
+      INPUT_ID: '18088695837'
       IMAGE_WAVE: ${{ inputs.burst && inputs.burst_size || '' }}
     steps:
       - name: Require a full 64-lane wave for a requested root audit
@@ -51,11 +51,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" |
-            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1'
+            jq -e '.id == (env.INPUT_RUN|tonumber) and .head_sha == env.INPUT_SHA and .event == "workflow_dispatch" and .run_attempt == 1
+              and .path == ".github/workflows/image-e2e-contract.yml" and .head_repository.full_name == env.GITHUB_REPOSITORY'
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$INPUT_ID" |
             jq -e '.id == (env.INPUT_ID|tonumber) and .expired == false and .name == ("combined-test-input-" + env.INPUT_SHA)
               and .workflow_run.id == (env.INPUT_RUN|tonumber) and .workflow_run.head_sha == env.INPUT_SHA
-              and .digest == "sha256:1da0d0133e633c0ead20f978676f09d573bed71b30c903d5ea339fe0af0876b4"'
+              and .digest == "sha256:7c2c9248cf5ec83777969a5ad44bd0af3ab918adee503d6e1b32c828288b91ba"'
       - name: Download the fixed combined test input
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
