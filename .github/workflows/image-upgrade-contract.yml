@@ -44,8 +44,9 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN/artifacts" |
             jq -er '[.artifacts[] | select(.name == ("combined-test-input-" + env.INPUT_SHA))]
               | if length == 1 and .[0].expired == false and .[0].workflow_run.id == (env.INPUT_RUN|tonumber)
-                and .[0].workflow_run.head_sha == env.INPUT_SHA and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
-                and (.[0].id | type) == "number" then "artifact_id=\(.[0].id)" else error("isolated input not verified") end' >> "$GITHUB_OUTPUT"
+                and .[0].workflow_run.head_sha == env.INPUT_SHA
+                and .[0].digest == "sha256:753b9acfdbd339e140c93b5e9b3cb5332239de97d7d085209031667b3a417fc4"
+                and .[0].id == 18093123819 then "artifact_id=\(.[0].id)" else error("isolated input not verified") end' >> "$GITHUB_OUTPUT"
       - name: Verify the optional compatibility control, not a release
         if: env.PR_BINARY == 'true' && env.JOINED_BINARY != 'true'
         env:
