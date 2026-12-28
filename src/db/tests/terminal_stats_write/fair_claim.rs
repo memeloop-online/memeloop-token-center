@@ -195,9 +195,23 @@ async fn postgres_fair_terminal_claims_page_blocked_prefixes_and_wrap() {
             .await
             .unwrap()
     };
+    // Use PostgreSQL's own text ordering to check both exact page edges.
     // LIMIT after the anti-joins would claim both tails on the first poll.
-    assert!(claim().await.is_empty());
-    assert!(claim().await.is_empty());
+    let keys: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT completed_at,request_id FROM terminal_projection_outbox ORDER BY completed_at,request_id",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    for end in [32, 64] {
+        assert!(claim().await.is_empty());
+        let pages = db.terminal_fifo_turn.ordered.pages.lock().unwrap();
+        assert_eq!(pages.live_before.as_ref(), keys.get(keys.len() - end));
+        assert_eq!(
+            pages.fifo,
+            Some((keys[end - 1].clone(), keys.last().unwrap().clone()))
+        );
+    }
     let mut gate = db.pool.begin().await.unwrap();
     sqlx::query("SELECT request_id FROM terminal_projection_outbox WHERE request_id=$1 FOR UPDATE")
         .bind(locked.to_string())
@@ -245,27 +259,38 @@ async fn postgres_fair_terminal_claims_page_blocked_prefixes_and_wrap() {
     .unwrap();
     assert_eq!(touched, 0);
 
-    // One applied receipt becomes publishable behind the cursor. A newly
-    // settled fact may bypass its own event gate, never the applied prefix.
+    // Clear the exact last key of the original FIFO page behind the cursor.
     let cleared: String = sqlx::query_scalar(
         "UPDATE request_record_locators SET finished_event_envelope_json=NULL
-         WHERE id=(SELECT MIN(id) FROM request_record_locators) RETURNING id",
+         WHERE id=$1 RETURNING id",
     )
+    .bind(&keys[31].1)
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    // The 33rd newest fact is just outside the live page and not in the
+    // first FIFO fact page. Applied receipts must not consume that page.
     let fact: String = sqlx::query_scalar(
         "INSERT INTO usage_reservations
          (id,account_id,key_id,price_id,reserved_micros,reserved_tokens,rate_window_start,
           actual_micros,status,created_at,settled_at)
          SELECT reservation_id,account_id,key_id,'price',1,1,1,cost_micros,'settled',1,completed_at
-         FROM terminal_projection_outbox WHERE completed_at=$1 ORDER BY request_id DESC LIMIT 1
+         FROM terminal_projection_outbox WHERE request_id=$1
          RETURNING id",
     )
-    .bind(now)
+    .bind(&keys[keys.len() - 33].1)
     .fetch_one(&db.pool)
     .await
     .unwrap();
+    assert!(
+        db.claim_terminal_batch(Uuid::now_v7(), 2, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let fact_pages = db.terminal_fifo_turn.facts.pages.lock().unwrap().clone();
+    assert_eq!(fact_pages.live_before.as_ref(), keys.get(keys.len() - 32));
+    assert_eq!(fact_pages.fifo.unwrap().0, keys[64 + 31]);
     let facts = db
         .claim_terminal_batch(Uuid::now_v7(), 2, true)
         .await

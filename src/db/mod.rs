@@ -326,10 +326,25 @@ fn postgres_application_name(role: &str) -> String {
     format!("{role}/{suffix}")
 }
 
+type TerminalClaimKey = (i64, String);
+
+#[derive(Clone, Default, PartialEq)]
+struct TerminalClaimPages {
+    live_before: Option<TerminalClaimKey>,
+    // Freeze the far end of each FIFO sweep so appends cannot prevent wrapping.
+    fifo: Option<(TerminalClaimKey, TerminalClaimKey)>,
+}
+
+#[derive(Default)]
+struct TerminalClaimLane {
+    fifo_turn: std::sync::atomic::AtomicBool,
+    pages: std::sync::Mutex<TerminalClaimPages>,
+}
+
 #[derive(Default)]
 struct TerminalFifoTurns {
-    ordered: std::sync::atomic::AtomicBool,
-    facts: std::sync::atomic::AtomicBool,
+    ordered: TerminalClaimLane,
+    facts: TerminalClaimLane,
 }
 
 #[derive(Clone)]

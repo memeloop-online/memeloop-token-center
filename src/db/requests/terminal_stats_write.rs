@@ -18,44 +18,12 @@ pub(super) const TERMINAL_CLAIM_TTL_MILLIS: i64 = 300_000;
 // Older successes remain eligible in the FIFO sweep.
 const LIVE_STATS_WINDOW_MILLIS: i64 = 15 * 60 * 1_000;
 
-type TerminalKey = (i64, String);
-
-#[derive(Clone, Default, PartialEq)]
-struct ClaimPages {
-    live_before: Option<TerminalKey>,
-    // Freeze the far end of the sweep so new arrivals cannot prevent wrapping.
-    fifo: Option<(TerminalKey, TerminalKey)>,
-}
-
-// Scheduling hints only. Share them across the same clones as the single-slot
-// turns, never across databases. No lock spans I/O or keeps a pool alive.
-fn with_claim_pages<R>(
-    turns: &std::sync::Arc<TerminalFifoTurns>,
-    facts_only: bool,
-    access: impl FnOnce(&mut ClaimPages) -> R,
-) -> R {
-    use std::sync::{Arc, Mutex, Weak};
-    type Entry = (Weak<TerminalFifoTurns>, [ClaimPages; 2]);
-    static PAGES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let mut pages = PAGES.lock().unwrap();
-    pages.retain(|(key, _)| key.strong_count() != 0);
-    let key = Arc::downgrade(turns);
-    let index = pages
-        .iter()
-        .position(|(k, _)| k.ptr_eq(&key))
-        .unwrap_or_else(|| {
-            pages.push((key, Default::default()));
-            pages.len() - 1
-        });
-    access(&mut pages[index].1[usize::from(facts_only)])
-}
-
 fn paged_terminal_claim(
     claim: &str,
     facts_only: bool,
     live: bool,
     continuing: bool,
-    order: &str,
+    direction: &str,
 ) -> String {
     // Match the completion/fact partial indexes. Attempts, leases and event
     // or settlement probes must not extend either index walk.
@@ -86,12 +54,13 @@ fn paged_terminal_claim(
     // Return page boundaries even if no candidate survived the readiness checks.
     format!(
         "WITH page AS MATERIALIZED (
-             SELECT completed_at,request_id FROM terminal_projection_outbox
+             SELECT completed_at,request_id FROM terminal_projection_outbox AS src
              WHERE {pending} AND completed_at >= $5 {seek}
-             ORDER BY {order} LIMIT $6
+             ORDER BY src.completed_at {direction}, src.request_id {direction} LIMIT $6
          ), claimed AS ({claim})
          SELECT page.*, claimed.request_id AS picked, claimed.account_projected_at {end}
-         FROM page LEFT JOIN claimed USING (request_id) {tail} ORDER BY {order}"
+         FROM page LEFT JOIN claimed USING (request_id) {tail}
+         ORDER BY page.completed_at {direction}, page.request_id {direction}"
     )
 }
 
@@ -1012,12 +981,13 @@ impl Database {
         }
         // Always reserve FIFO progress. A single-slot worker alternates across
         // ticks, including when different Database clones service those ticks.
+        let lane = if facts_only {
+            &self.terminal_fifo_turn.facts
+        } else {
+            &self.terminal_fifo_turn.ordered
+        };
         let live_limit = if limit == 1 {
-            let turn = if facts_only {
-                &self.terminal_fifo_turn.facts
-            } else {
-                &self.terminal_fifo_turn.ordered
-            };
+            let turn = &lane.fifo_turn;
             i64::from(!turn.fetch_xor(true, std::sync::atomic::Ordering::Relaxed))
         } else {
             limit - (limit / 4).max(1)
@@ -1031,9 +1001,9 @@ impl Database {
             " AND statistics_outcome IS NULL"
         };
         let previous = if pg {
-            with_claim_pages(&self.terminal_fifo_turn, facts_only, |p| p.clone())
+            lane.pages.lock().unwrap().clone()
         } else {
-            ClaimPages::default()
+            TerminalClaimPages::default()
         };
         let mut next = previous.clone();
         // Leave room for competing claims and for the live picks in this transaction.
@@ -1050,13 +1020,13 @@ impl Database {
             if remaining <= 0 {
                 continue;
             }
-            let (success, order) = if live {
+            let (success, direction) = if live {
                 (
                     " AND completed_at >= $5 AND status_code BETWEEN 200 AND 399 AND error_code = ''",
-                    "completed_at DESC, request_id DESC",
+                    "DESC",
                 )
             } else {
-                ("", "completed_at, request_id")
+                ("", "ASC")
             };
             let cursor = if live {
                 previous.live_before.as_ref().filter(|_| !first)
@@ -1077,12 +1047,12 @@ impl Database {
                  WHERE request_id IN (
                      SELECT request_id FROM terminal_projection_outbox{alias}
                      WHERE {scope}{eligibility}{success}{filter}
-                     ORDER BY {order} LIMIT $4{lock}
+                     ORDER BY completed_at {direction}, request_id {direction} LIMIT $4{lock}
                  ) RETURNING request_id, account_projected_at"
             );
             if pg {
                 statement =
-                    paged_terminal_claim(&statement, facts_only, live, cursor.is_some(), order);
+                    paged_terminal_claim(&statement, facts_only, live, cursor.is_some(), direction);
             }
             let mut query = sqlx::query(sqlx::AssertSqlSafe(statement))
                 .bind(lease_owner.to_string())
@@ -1157,11 +1127,11 @@ impl Database {
         }
         transaction.commit().await?;
         if pg && next != previous {
-            with_claim_pages(&self.terminal_fifo_turn, facts_only, |current| {
-                if *current == previous {
-                    *current = next;
-                }
-            });
+            // Never hold a scheduling lock over I/O or overwrite a concurrent advance.
+            let mut current = lane.pages.lock().unwrap();
+            if *current == previous {
+                *current = next;
+            }
         }
         // A malformed historical TEXT key keeps its normal lease for inspection
         // and retry. It must neither roll back nor hide valid sibling claims.
